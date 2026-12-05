@@ -3993,37 +3993,36 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     fn fire_document_end(&mut self) {
-        let ready_state = self.world.borrow().main_ready_state();
-        if ready_state == ReadyState::Complete || self.dom_content_loaded_fired {
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — `document.open()` puts readiness back to "loading", so the new script-created parser runs the end steps again even though DOMContentLoaded already fired for the previous document.
+        if self.world.borrow().main_ready_state() != ReadyState::Loading {
             return;
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
         if self.has_waiting_deferred_modules() {
             return;
         }
-        if ready_state == ReadyState::Loading {
-            // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-            self.run_parser_deferred_scripts();
-            if self.has_waiting_deferred_modules() {
-                return;
-            }
-            self.world
-                .borrow_mut()
-                .set_main_ready_state(ReadyState::Interactive);
-            self.fire_js(crate::js::JsRealm::fire_ready_state_change);
-            // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write — a write during the "interactive" event opened a new document.
-            if self.world.borrow().main_ready_state() != ReadyState::Interactive {
-                return;
-            }
-            // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-            self.run_deferred_modules();
+        // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+        self.run_parser_deferred_scripts();
+        if self.has_waiting_deferred_modules() {
+            return;
         }
-        self.dom_content_loaded_fired = true;
-        self.fire_js(crate::js::JsRealm::fire_dom_content_loaded);
+        self.world
+            .borrow_mut()
+            .set_main_ready_state(ReadyState::Interactive);
+        self.fire_js(crate::js::JsRealm::fire_ready_state_change);
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write — a write during the "interactive" event opened a new document.
         if self.world.borrow().main_ready_state() != ReadyState::Interactive {
             return;
         }
+        // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+        self.run_deferred_modules();
+        self.dom_content_loaded_fired = true;
+        self.fire_js(crate::js::JsRealm::fire_dom_content_loaded);
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — apply the open reset before deciding whether this run still owns the document; otherwise the reset lands after the reopened document's end steps and readiness stays "loading" forever.
         self.adopt_js_work();
+        if self.world.borrow().main_ready_state() != ReadyState::Interactive {
+            return;
+        }
         self.record_event(RendererEvent::Browser(BrowserEvent::DomContentLoaded));
         // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
         self.adopt_pending_frames();
@@ -4851,6 +4850,138 @@ mod tests {
             events.iter().any(|(_, event)| *event == BrowserEvent::Load),
             "the load event must survive a console flood that fills the retained event queue: {events:?}"
         );
+    }
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    #[test]
+    fn document_open_in_dom_content_loaded_completes_the_reopened_document() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let body = "<!doctype html><script>\
+             window.__runs = 0;\
+             addEventListener('DOMContentLoaded', function () {\
+                 window.__runs += 1;\
+                 if (window.__runs === 1) {\
+                     document.open();\
+                     document.close();\
+                 }\
+             });\
+             </script><p>body</p>";
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/open".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__runs")
+                .expect("runs"),
+            "1",
+            "document.open() must erase the window listener, so the reopened document's DOMContentLoaded does not re-run it"
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "document.readyState")
+                .expect("readyState"),
+            "complete",
+            "the reopened document must run its end steps instead of staying at loading"
+        );
+        let events = engine.take_browser_events().expect("events");
+        assert!(
+            events.iter().any(|(_, event)| *event == BrowserEvent::Load),
+            "the reopened document must fire load: {events:?}"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    #[test]
+    fn document_open_erases_the_associated_window_listeners_and_handlers() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/listeners".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><body>body</body>".to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.__hits = 0;\
+                 window.addEventListener('focus', function () { window.__hits += 1; });\
+                 window.onunload = function () { window.__hits += 10; };\
+                 document.open();\
+                 window.dispatchEvent(new Event('focus'));\
+                 document.close();\
+                 String(window.__hits) + ':' + String(window.onunload)",
+            )
+            .expect("open erases window targets");
+        assert_eq!(result, "0:null");
+    }
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    #[test]
+    fn document_open_keeps_window_listeners_for_a_windowless_document() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/windowless".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><body>body</body>".to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.__hits = 0;\
+                 window.addEventListener('focus', function () { window.__hits += 1; });\
+                 const other = document.implementation.createHTMLDocument('');\
+                 other.open();\
+                 window.dispatchEvent(new Event('focus'));\
+                 String(window.__hits)",
+            )
+            .expect("a windowless document open must keep window listeners");
+        assert_eq!(result, "1");
     }
 
     #[test]
