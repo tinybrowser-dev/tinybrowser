@@ -1266,14 +1266,26 @@ impl EventTargetState {
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-    fn clear_document(&mut self, document: u32) {
-        self.listeners.retain(|key, _| match key {
-            EventTargetKey::Node(node) => node.document_id() != document,
-            EventTargetKey::Attribute { scope, .. } => scope.document_id() != document,
-            EventTargetKey::Window | EventTargetKey::Standalone(_) => true,
+    fn clear_document(&mut self, document: u32, erase_window: bool) {
+        self.listeners.retain(|key, list| {
+            let erase = match key {
+                EventTargetKey::Node(node) => node.document_id() == document,
+                EventTargetKey::Attribute { scope, .. } => scope.document_id() == document,
+                EventTargetKey::Window => erase_window,
+                EventTargetKey::Standalone(_) => false,
+            };
+            if erase {
+                // https://dom.spec.whatwg.org/#concept-event-listener-remove — a dispatch holding this listener must skip it.
+                for listener in list.iter() {
+                    listener.removed.set(true);
+                }
+            }
+            !erase
         });
-        self.handlers
-            .retain(|(node, _), _| node.is_none_or(|node| node.document_id() != document));
+        self.handlers.retain(|(node, _), _| match node {
+            None => !erase_window,
+            Some(node) => node.document_id() != document,
+        });
     }
 
     fn forget_realm(&mut self, realm: crate::task_queue::RealmId) {
@@ -3180,7 +3192,12 @@ impl World {
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     pub(crate) fn clear_document_event_targets(&self, document: u32) {
-        self.win.borrow_mut().events.clear_document(document);
+        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — the relevant global object's listeners are erased only when this document is its associated Document.
+        let erase_window = self.doc.borrow().document == Some(document);
+        self.win
+            .borrow_mut()
+            .events
+            .clear_document(document, erase_window);
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
