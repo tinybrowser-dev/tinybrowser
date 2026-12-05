@@ -3059,6 +3059,72 @@ mod realm_tests {
         drop(shared);
     }
 
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
+    #[test]
+    fn multipart_form_data_uses_one_encoder_for_fetch_and_forms() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        eval(
+            "(function() {\n\
+             window.sample = {};\n\
+             const form = new FormData();\n\
+             form.append('a\\nb', 'v\\nw');\n\
+             form.append('file', new File(['DATA'], 'x\\ny.txt', { type: 'text/plain' }));\n\
+             const response = new Response(form);\n\
+             window.sample.type = response.headers.get('content-type');\n\
+             response.arrayBuffer().then(\n\
+               buffer => { window.sample.body = new TextDecoder().decode(buffer); },\n\
+               error => { window.sample.error = String(error); });\n\
+             })()",
+        );
+        let content_type = eval("window.sample.type");
+        let body = eval("window.sample.body");
+        let error = eval("window.sample.error");
+        assert!(
+            error.is_empty(),
+            "the response body reads without error: {error}"
+        );
+        assert!(
+            content_type.starts_with("multipart/form-data; boundary=----tinybrowser"),
+            "unexpected content type: {content_type}"
+        );
+        assert!(
+            body.contains("name=\"a%0D%0Ab\""),
+            "the encoder normalizes line endings in the field name: {body}"
+        );
+        assert!(
+            body.contains("filename=\"x%0Ay.txt\""),
+            "the filename keeps a raw LF escaped as %0A: {body}"
+        );
+        assert!(
+            !body.contains("x%0D%0Ay.txt"),
+            "the filename is escaped without line-ending normalization: {body}"
+        );
+        assert!(
+            body.contains("v\r\nw"),
+            "the encoder normalizes line endings in the field value: {body}"
+        );
+        assert!(
+            body.contains("DATA"),
+            "the file bytes reach the body: {body}"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
     #[test]
     fn the_cookie_url_ignores_the_document_base() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());

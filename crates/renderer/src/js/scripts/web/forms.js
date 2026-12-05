@@ -641,31 +641,10 @@
   };
   // https://encoding.spec.whatwg.org/#encode
   const charsetBytes = (text, label) =>
-    host.__tbEncodeFormBytes(toWellFormed(String(text)), label);
+    host.__tbEncodeFormBytes(__tbIDLUSVString(text), label);
   // https://url.spec.whatwg.org/#concept-urlencoded-byte-serializer
   const urlEncodeByte = (text, label) =>
-    host.__tbUrlEncodeForm(toWellFormed(String(text)), label);
-  // https://encoding.spec.whatwg.org/#encode
-  const toWellFormed = text => {
-    let out = '';
-    for (let index = 0; index < text.length; index++) {
-      const code = text.charCodeAt(index);
-      if (code >= 0xD800 && code <= 0xDBFF) {
-        const next = text.charCodeAt(index + 1);
-        if (next >= 0xDC00 && next <= 0xDFFF) {
-          out += text[index] + text[index + 1];
-          index++;
-        } else {
-          out += '\uFFFD';
-        }
-      } else if (code >= 0xDC00 && code <= 0xDFFF) {
-        out += '\uFFFD';
-      } else {
-        out += text[index];
-      }
-    }
-    return out;
-  };
+    host.__tbUrlEncodeForm(__tbIDLUSVString(text), label);
   // https://infra.spec.whatwg.org/#javascript-string-convert
   const wellFormedSetter = (prototype, property, nullToEmpty = false) => {
     if (!prototype) return;
@@ -674,9 +653,11 @@
     Object.defineProperty(prototype, property, {
       get: descriptor.get,
       set(value) {
-        const text = nullToEmpty && value === null ? '' : String(value);
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-long
-        descriptor.set.call(this, toWellFormed(text));
+        descriptor.set.call(
+          this,
+          __tbIDLUSVString(nullToEmpty && value === null ? '' : value),
+        );
       },
       enumerable: descriptor.enumerable,
       configurable: true,
@@ -716,17 +697,6 @@
   };
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
-  const escapeMultipartName = value =>
-    String(value)
-      .replace(/\r\n|\r|\n/g, '\r\n')
-      .replace(/\r/g, '%0D')
-      .replace(/\n/g, '%0A')
-      .replace(/"/g, '%22');
-  const escapeMultipartFilename = value =>
-    String(value)
-      .replace(/\r/g, '%0D')
-      .replace(/\n/g, '%0A')
-      .replace(/"/g, '%22');
   let __tbFormEncoder;
   const encodeUtf8 = text => (__tbFormEncoder || (__tbFormEncoder = new TextEncoder())).encode(text);
   const concatBytes = chunks => {
@@ -740,41 +710,6 @@
       offset += chunk.length;
     }
     return out;
-  };
-
-  const encodeMultipart = (formData, label) => {
-    const boundary = `----tinybrowser${Math.random().toString(16).slice(2)}`;
-    const chunks = __tbPrivateArray();
-    const push = text => __tbArray.push(chunks, encodeUtf8(text));
-    for (const entry of formData) {
-      const name = escapeMultipartName(entry[0]);
-      const value = entry[1];
-      push(`--${boundary}\r\n`);
-      if (value !== null && typeof value === 'object' && typeof value.name === 'string') {
-        push(`Content-Disposition: form-data; name="`);
-        __tbArray.push(chunks, charsetBytes(name, label));
-        push(`"; filename="`);
-        __tbArray.push(chunks, charsetBytes(escapeMultipartFilename(value.name), label));
-        push(`"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`);
-        const data = __tbBlobData.get(value);
-        __tbArray.push(chunks, data === undefined ? encodeUtf8(String(value)) : data.bytes);
-        push('\r\n');
-      } else {
-        push(`Content-Disposition: form-data; name="`);
-        __tbArray.push(chunks, charsetBytes(name, label));
-        push(`"\r\n\r\n`);
-        __tbArray.push(
-          chunks,
-          charsetBytes(String(value).replace(/\r\n|\r|\n/g, '\r\n'), label),
-        );
-        push('\r\n');
-      }
-    }
-    push(`--${boundary}--\r\n`);
-    return {
-      body: concatBytes(chunks),
-      contentType: `multipart/form-data; boundary=${boundary}`,
-    };
   };
 
   const encodeTextPlain = (formData, label) => {
@@ -853,7 +788,12 @@
     let body;
     let contentType;
     if (enctype === 'multipart/form-data') {
-      ({ body, contentType } = encodeMultipart(formData, label));
+      const encoded = __tbMultipartFormData(
+        formData,
+        text => charsetBytes(text, label),
+      );
+      body = encoded.bytes;
+      contentType = encoded.type;
     } else if (enctype === 'text/plain') {
       body = encodeTextPlain(formData, label);
       contentType = 'text/plain';

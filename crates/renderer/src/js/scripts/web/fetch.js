@@ -11,28 +11,6 @@ const __tbByteString = value => {
   }
   return text;
 };
-// https://webidl.spec.whatwg.org/#es-USVString
-const __tbToUSVString = value => {
-  const text = __tbToDOMString(value);
-  let result = '';
-  for (let index = 0; index < text.length; index++) {
-    const code = text.charCodeAt(index);
-    if (code >= 0xD800 && code <= 0xDBFF) {
-      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
-      if (next >= 0xDC00 && next <= 0xDFFF) {
-        result += text[index] + text[index + 1];
-        index += 1;
-      } else {
-        result += '\uFFFD';
-      }
-    } else if (code >= 0xDC00 && code <= 0xDFFF) {
-      result += '\uFFFD';
-    } else {
-      result += text[index];
-    }
-  }
-  return result;
-};
 const __tbIsHeaderName = value => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value);
 const __tbHeaderName = value => {
   const name = __tbByteString(value);
@@ -282,10 +260,11 @@ const __tbConcatBytes = chunks => {
   return bytes;
 };
 const __tbNormalizeLineEndings = value => String(value).replace(/\r\n|\r|\n/g, '\r\n');
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
 const __tbMultipartEscape = value =>
-  __tbNormalizeLineEndings(value).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+  String(value).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
 const __tbMultipartBoundary = () => {
-  const bytes = new Uint8Array(16);
+  const bytes = new __tbUint8Array(16);
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     crypto.getRandomValues(bytes);
   } else {
@@ -296,30 +275,32 @@ const __tbMultipartBoundary = () => {
   return boundary;
 };
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
-const __tbFormDataBody = formData => {
+const __tbMultipartFormData = (entries, encode) => {
   const boundary = __tbMultipartBoundary();
   const type = 'multipart/form-data; boundary=' + boundary;
   const chunks = [];
-  for (const entry of formData) {
-    const name = entry[0];
+  const push = text => __tbArray.push(chunks, encode(text));
+  for (const entry of entries) {
+    const name = __tbMultipartEscape(__tbNormalizeLineEndings(entry[0]));
     const value = entry[1];
-    let head = '--' + boundary + '\r\nContent-Disposition: form-data; name="' + __tbMultipartEscape(name) + '"';
-    let fileBytes = null;
-    if (value instanceof Blob) {
-      head += '; filename="' + __tbMultipartEscape(value.name === undefined ? 'blob' : value.name) + '"\r\n';
-      head += 'Content-Type: ' + (value.type === '' ? 'application/octet-stream' : value.type) + '\r\n';
-      fileBytes = __tbBytesCopy(__tbBlobData.get(value).bytes);
+    const stored = value !== null && typeof value === 'object'
+      ? __tbBlobData.get(value)
+      : undefined;
+    push('--' + boundary + '\r\nContent-Disposition: form-data; name="' + name + '"');
+    if (stored !== undefined) {
+      const filename = __tbMultipartEscape(value.name === undefined ? 'blob' : value.name);
+      push('; filename="' + filename + '"\r\nContent-Type: '
+        + (value.type === '' ? 'application/octet-stream' : value.type) + '\r\n\r\n');
+      __tbArray.push(chunks, __tbBytesCopy(stored.bytes));
     } else {
-      head += '\r\n';
+      push('\r\n\r\n' + __tbNormalizeLineEndings(value));
     }
-    head += '\r\n';
-    __tbArray.push(chunks, __tbUtf8Encode(head));
-    __tbArray.push(chunks, fileBytes === null ? __tbUtf8Encode(__tbNormalizeLineEndings(String(value))) : fileBytes);
-    __tbArray.push(chunks, __tbUtf8Encode('\r\n'));
+    push('\r\n');
   }
-  __tbArray.push(chunks, __tbUtf8Encode('--' + boundary + '--\r\n'));
+  push('--' + boundary + '--\r\n');
   return { bytes: __tbConcatBytes(chunks), type };
 };
+const __tbFormDataBody = formData => __tbMultipartFormData(formData, __tbUtf8Encode);
 const __tbExtractBody = body => {
   if (body === null || body === undefined) return { bytes: null, type: null, stream: null };
   if (body instanceof ReadableStream) {
@@ -690,7 +671,7 @@ globalThis.Response = class Response {
     let resolved;
     try {
       const base = host.__tbResolveUrl('', undefined);
-      resolved = new URL(__tbToUSVString(url), base === null ? undefined : base).href;
+      resolved = new URL(__tbIDLUSVString(url), base === null ? undefined : base).href;
     } catch (error) {
       throw new TypeError('Invalid URL');
     }
@@ -798,7 +779,7 @@ globalThis.Request = class Request {
     const source = input instanceof globalThis.Request ? __tbBrand(input, __tbRequestData) : null;
     let url;
     if (source === null) {
-      const resolved = host.__tbResolveUrl(__tbToUSVString(input), undefined);
+      const resolved = host.__tbResolveUrl(__tbIDLUSVString(input), undefined);
       if (resolved == null) throw new TypeError('Invalid URL');
       const parsed = new URL(resolved);
       if (parsed.username !== '' || parsed.password !== '') throw new TypeError('URL with credentials');
@@ -836,7 +817,7 @@ globalThis.Request = class Request {
       if (value === '' || value === 'about:client') {
         referrer = value;
       } else {
-        const resolved = host.__tbResolveUrl(__tbToUSVString(value), undefined);
+        const resolved = host.__tbResolveUrl(__tbIDLUSVString(value), undefined);
         if (resolved == null) throw new TypeError('Invalid referrer');
         // https://fetch.spec.whatwg.org/#dom-request-referrer
         const origin = host.__tbOrigin();
