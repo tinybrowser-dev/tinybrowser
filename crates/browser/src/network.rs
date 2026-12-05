@@ -173,6 +173,7 @@ pub(crate) struct NetworkContext {
     next_stream: Arc<AtomicU64>,
     broker: Arc<NetworkBroker>,
     user_context: crate::context::UserContextId,
+    emulation: Arc<crate::context::ContextEmulation>,
 }
 
 impl NetworkContext {
@@ -181,6 +182,7 @@ impl NetworkContext {
         transport: Arc<dyn Transport>,
         broker: Arc<NetworkBroker>,
         user_context: crate::context::UserContextId,
+        emulation: Arc<crate::context::ContextEmulation>,
     ) -> Self {
         if options.timeout_per_call.is_none() {
             options.timeout_per_call = Some(dial::PAGE_FETCH_TIMEOUT);
@@ -194,6 +196,7 @@ impl NetworkContext {
             next_stream: Arc::new(AtomicU64::new(1)),
             broker,
             user_context,
+            emulation,
         }
     }
 
@@ -210,6 +213,7 @@ impl NetworkContext {
             user_context: self.user_context.clone(),
             tab_id: None,
             overrides: Arc::new(Mutex::new(net::RequestOverrides::default())),
+            emulation: Arc::clone(&self.emulation),
         }
     }
 
@@ -257,6 +261,7 @@ pub(crate) struct TabNetworkHandle {
     user_context: crate::context::UserContextId,
     tab_id: Option<TabId>,
     overrides: Arc<Mutex<net::RequestOverrides>>,
+    emulation: Arc<crate::context::ContextEmulation>,
 }
 
 impl TabNetworkHandle {
@@ -277,10 +282,21 @@ impl TabNetworkHandle {
     }
 
     fn current_overrides(&self) -> net::RequestOverrides {
-        self.overrides
+        let mut overrides = self
+            .overrides
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        if overrides.identity.is_none() {
+            overrides.identity = self.emulation.identity();
+        }
+        overrides
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    #[must_use]
+    pub(crate) fn identity_override(&self) -> Option<net::ValidIdentity> {
+        self.current_overrides().identity
     }
 
     pub(crate) fn set_identity(&self, identity: Option<net::ValidIdentity>) {
@@ -305,11 +321,7 @@ impl TabNetworkHandle {
 
     #[must_use]
     pub(crate) fn identity(&self) -> net::ValidIdentity {
-        self.overrides
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .identity
-            .clone()
+        self.identity_override()
             .unwrap_or_else(|| self.dialer.agent().identity().clone())
     }
 
@@ -1195,6 +1207,7 @@ mod tests {
             transport,
             Arc::new(NetworkBroker::new()),
             crate::context::UserContextId::default_context(),
+            Arc::new(crate::context::ContextEmulation::default()),
         )
     }
 

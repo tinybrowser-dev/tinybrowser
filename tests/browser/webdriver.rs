@@ -1068,6 +1068,223 @@ fn bidi_session_roundtrip() {
     });
 }
 
+struct Bidi {
+    socket: BidiSocket,
+    next_id: u64,
+}
+
+impl Bidi {
+    async fn connect(addr: &str) -> Self {
+        let created = request(
+            addr,
+            "POST",
+            "/session",
+            Some(r#"{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}"#),
+        );
+        let url = created["value"]["capabilities"]["webSocketUrl"]
+            .as_str()
+            .expect("webSocketUrl capability");
+        let (socket, _response) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("bidi websocket");
+        Self { socket, next_id: 1 }
+    }
+
+    async fn ok(&mut self, method: &str, params: Value) -> Value {
+        let reply = bidi_call(&mut self.socket, &mut self.next_id, method, params).await;
+        assert!(reply.get("error").is_none(), "{method}: {reply}");
+        reply["result"].clone()
+    }
+
+    async fn user_context(&mut self) -> String {
+        self.ok("browser.createUserContext", json!({})).await["userContext"]
+            .as_str()
+            .expect("user context")
+            .to_owned()
+    }
+
+    async fn navigate(&mut self, context: &str, url: &str) {
+        self.ok(
+            "browsingContext.navigate",
+            json!({"context": context, "url": url, "wait": "complete"}),
+        )
+        .await;
+    }
+
+    async fn open_tab(&mut self, user_context: &str, url: &str) -> String {
+        let created = self
+            .ok(
+                "browsingContext.create",
+                json!({"type": "tab", "userContext": user_context}),
+            )
+            .await;
+        let context = created["context"].as_str().expect("context").to_owned();
+        self.navigate(&context, url).await;
+        context
+    }
+
+    async fn emulate(&mut self, command: &str, field: &str, value: Value, scope: &str, id: &str) {
+        let mut params = serde_json::Map::new();
+        params.insert(field.to_owned(), value);
+        params.insert(scope.to_owned(), json!([id]));
+        self.ok(&format!("emulation.{command}"), Value::Object(params))
+            .await;
+    }
+
+    async fn time_zone(&mut self, value: Value, scope: &str, id: &str) {
+        self.emulate("setTimezoneOverride", "timezone", value, scope, id)
+            .await;
+    }
+
+    async fn user_agent(&mut self, value: Value, scope: &str, id: &str) {
+        self.emulate("setUserAgentOverride", "userAgent", value, scope, id)
+            .await;
+    }
+
+    async fn emulation_probe(&mut self, context: &str) -> String {
+        let evaluated = self
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "new Date(Date.UTC(2024, 0, 1)).getTimezoneOffset() + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone + ' ' + navigator.userAgent",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        evaluated["result"]["value"]
+            .as_str()
+            .expect("probe value")
+            .to_owned()
+    }
+}
+
+fn bidi_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+#[test]
+fn bidi_user_context_emulation_reaches_tabs_created_later() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>zone</title>")),
+            (
+                "/later",
+                ok("text/html", b"<!doctype html><title>later</title>"),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let user_context = bidi.user_context().await;
+        let other_context = bidi.user_context().await;
+        bidi.time_zone(json!("Asia/Kathmandu"), "userContexts", &user_context)
+            .await;
+        bidi.user_agent(json!("later-tab/1.0"), "userContexts", &user_context)
+            .await;
+
+        let later = bidi
+            .open_tab(&user_context, &format!("{origin}/later"))
+            .await;
+        let outside = bidi.open_tab(&other_context, &format!("{origin}/")).await;
+        assert_eq!(
+            bidi.emulation_probe(&later).await,
+            "-345 Asia/Kathmandu later-tab/1.0",
+            "a tab created after the command reads the user context overrides"
+        );
+        assert!(
+            server
+                .wait("/later")
+                .to_ascii_lowercase()
+                .contains("user-agent: later-tab/1.0"),
+            "the navigation request of a later tab carries the emulated User-Agent"
+        );
+        let host = bidi.emulation_probe(&outside).await;
+        assert!(
+            !host.contains("Asia/Kathmandu") && !host.contains("later-tab/1.0"),
+            "the overrides stay inside their user context: {host}"
+        );
+
+        bidi.time_zone(json!("Europe/Berlin"), "contexts", &later)
+            .await;
+        assert_eq!(
+            bidi.emulation_probe(&later).await,
+            "-60 Europe/Berlin later-tab/1.0",
+            "a navigable override takes precedence over its user context"
+        );
+        bidi.time_zone(json!(null), "contexts", &later).await;
+        assert_eq!(
+            bidi.emulation_probe(&later).await,
+            "-345 Asia/Kathmandu later-tab/1.0",
+            "removing the navigable override falls back to the user context"
+        );
+
+        bidi.time_zone(json!(null), "userContexts", &user_context)
+            .await;
+        bidi.user_agent(json!(null), "userContexts", &user_context)
+            .await;
+        bidi.navigate(&later, &format!("{origin}/")).await;
+        assert_eq!(
+            bidi.emulation_probe(&later).await,
+            host,
+            "the next document of an existing tab drops the overrides"
+        );
+        let cleared = bidi.open_tab(&user_context, &format!("{origin}/")).await;
+        assert_eq!(
+            bidi.emulation_probe(&cleared).await,
+            host,
+            "a later tab starts without them"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
+#[test]
+fn bidi_session_end_clears_its_user_context_emulation() {
+    let server = TestServer::start(
+        vec![("/", ok("text/html", b"<!doctype html><title>zone</title>"))],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut first = Bidi::connect(&addr).await;
+        let user_context = first.user_context().await;
+        let other_context = first.user_context().await;
+        first
+            .time_zone(json!("Asia/Kathmandu"), "userContexts", &user_context)
+            .await;
+        first
+            .user_agent(json!("first-session/1.0"), "userContexts", &user_context)
+            .await;
+        let emulated = first.open_tab(&user_context, &url).await;
+        assert_eq!(
+            first.emulation_probe(&emulated).await,
+            "-345 Asia/Kathmandu first-session/1.0"
+        );
+        first.ok("session.end", json!({})).await;
+
+        let mut second = Bidi::connect(&addr).await;
+        let outside = second.open_tab(&other_context, &url).await;
+        let host = second.emulation_probe(&outside).await;
+        let later = second.open_tab(&user_context, &url).await;
+        assert_eq!(
+            second.emulation_probe(&later).await,
+            host,
+            "a user context does not carry an ended session's overrides"
+        );
+    });
+}
+
 #[test]
 fn bidi_viewport_scale_roundtrip() {
     let (addr, _fixture) = start(Vec::new());

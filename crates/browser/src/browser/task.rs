@@ -577,12 +577,8 @@ impl BrowserTask {
         let _ = self.closed.send(true);
     }
 
-    fn create_tab(&mut self, mut tab: NewTab) -> Result<TabHandle, BrowserError> {
+    fn create_tab(&mut self, tab: NewTab) -> Result<TabHandle, BrowserError> {
         let user_context = tab.user_context.clone();
-        if tab.time_zone.is_none() {
-            // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
-            tab.time_zone = self.context.user_context_time_zone(&user_context);
-        }
         let network = self
             .context
             .tab_network(&user_context)

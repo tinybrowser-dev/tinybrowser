@@ -139,6 +139,60 @@ impl ContextInitScripts {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#module-emulation
+#[derive(Default)]
+pub(crate) struct ContextEmulation {
+    // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
+    default_time_zone: Option<renderer::TimeZone>,
+    // https://w3c.github.io/webdriver-bidi/#timezone-overrides-map
+    time_zone: RwLock<Option<renderer::TimeZone>>,
+    // https://w3c.github.io/webdriver-bidi/#emulated-user-agent-user-context-user-agent
+    identity: RwLock<Option<net::ValidIdentity>>,
+}
+
+impl ContextEmulation {
+    fn new(default_time_zone: Option<renderer::TimeZone>) -> Self {
+        Self {
+            default_time_zone,
+            time_zone: RwLock::new(None),
+            identity: RwLock::new(None),
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+    #[must_use]
+    pub(crate) fn time_zone(&self) -> Option<renderer::TimeZone> {
+        self.time_zone
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.default_time_zone.clone())
+    }
+
+    fn set_time_zone(&self, time_zone: Option<renderer::TimeZone>) {
+        *self
+            .time_zone
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = time_zone;
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    #[must_use]
+    pub(crate) fn identity(&self) -> Option<net::ValidIdentity> {
+        self.identity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_identity(&self, identity: Option<net::ValidIdentity>) {
+        *self
+            .identity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = identity;
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PartitionServices {
     pub(crate) cookies: Arc<CookieStore>,
@@ -147,14 +201,13 @@ pub(crate) struct PartitionServices {
     pub(crate) object_urls: Arc<webstorage::ObjectUrlStore<crate::wire::RendererAssignmentId>>,
     pub(crate) events: Arc<RendererEventHub>,
     pub(crate) init_scripts: Arc<ContextInitScripts>,
+    pub(crate) emulation: Arc<ContextEmulation>,
 }
 
 struct StoragePartition {
     network: NetworkContext,
     services: PartitionServices,
     identity: net::ValidIdentity,
-    // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
-    time_zone: Option<renderer::TimeZone>,
 }
 
 pub(crate) struct BrowserContext {
@@ -180,11 +233,13 @@ impl BrowserContext {
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
         let default_transport = transport(&default_options);
+        let emulation = Arc::new(ContextEmulation::default());
         let network = NetworkContext::new(
             default_options,
             default_transport,
             Arc::clone(&broker),
             UserContextId::default_context(),
+            Arc::clone(&emulation),
         );
         let identity = network.identity();
         let local_storage = Arc::new(StorageAreas::default());
@@ -199,7 +254,6 @@ impl BrowserContext {
             default_partition: Arc::new(StoragePartition {
                 network,
                 identity,
-                time_zone: None,
                 services: PartitionServices {
                     cookies,
                     local_storage,
@@ -207,6 +261,7 @@ impl BrowserContext {
                     object_urls: Arc::new(webstorage::ObjectUrlStore::default()),
                     events: Arc::new(RendererEventHub::default()),
                     init_scripts: Arc::new(ContextInitScripts::default()),
+                    emulation,
                 },
             }),
             ephemeral: RwLock::new(HashMap::new()),
@@ -238,11 +293,13 @@ impl BrowserContext {
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
         let transport = (self.transport)(&agent_options);
+        let emulation = Arc::new(ContextEmulation::new(options.time_zone));
         let network = NetworkContext::new(
             agent_options,
             transport,
             Arc::clone(&self.broker),
             id.clone(),
+            Arc::clone(&emulation),
         );
         self.ephemeral
             .write()
@@ -252,7 +309,6 @@ impl BrowserContext {
                 Arc::new(StoragePartition {
                     network,
                     identity,
-                    time_zone: options.time_zone,
                     services: PartitionServices {
                         cookies,
                         local_storage: Arc::new(StorageAreas::default()),
@@ -260,6 +316,7 @@ impl BrowserContext {
                         object_urls: Arc::new(webstorage::ObjectUrlStore::default()),
                         events: Arc::new(RendererEventHub::default()),
                         init_scripts: Arc::new(ContextInitScripts::default()),
+                        emulation,
                     },
                 }),
             );
@@ -315,14 +372,28 @@ impl BrowserContext {
             .map(|partition| partition.identity.clone())
     }
 
-    // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
     #[must_use]
-    pub(crate) fn user_context_time_zone(
+    pub(crate) fn set_user_context_time_zone(
         &self,
         context: &UserContextId,
-    ) -> Option<renderer::TimeZone> {
+        time_zone: Option<renderer::TimeZone>,
+    ) -> bool {
         self.partition(context)
-            .and_then(|partition| partition.time_zone.clone())
+            .map(|partition| partition.services.emulation.set_time_zone(time_zone))
+            .is_some()
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    #[must_use]
+    pub(crate) fn set_user_context_identity_override(
+        &self,
+        context: &UserContextId,
+        identity: Option<net::ValidIdentity>,
+    ) -> bool {
+        self.partition(context)
+            .map(|partition| partition.services.emulation.set_identity(identity))
+            .is_some()
     }
 
     pub(crate) fn add_context_init_script(
@@ -494,6 +565,16 @@ mod tests {
         net::ValidIdentity::parse_spec(spec).expect("valid identity")
     }
 
+    fn emulation(
+        context: &BrowserContext,
+        user_context: &UserContextId,
+    ) -> Arc<super::ContextEmulation> {
+        context
+            .partition_services(user_context)
+            .expect("partition")
+            .emulation
+    }
+
     #[test]
     fn a_user_context_keeps_its_own_identity() {
         let context = context();
@@ -533,12 +614,82 @@ mod tests {
             time_zone: Some(zone.clone()),
         });
 
-        assert_eq!(context.user_context_time_zone(&user_context), Some(zone));
+        assert_eq!(emulation(&context, &user_context).time_zone(), Some(zone));
         assert_eq!(
-            context.user_context_time_zone(&UserContextId::default_context()),
+            emulation(&context, &UserContextId::default_context()).time_zone(),
             None,
             "the default context keeps the host zone"
         );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+    #[test]
+    fn a_time_zone_override_shadows_the_context_default_until_cleared() {
+        let context = context();
+        let default = renderer::TimeZone::parse("Asia/Jakarta").expect("time zone");
+        let emulated = renderer::TimeZone::parse("Europe/Berlin").expect("time zone");
+        let user_context = context.create_user_context(ResolvedUserContextOptions {
+            identity: None,
+            time_zone: Some(default.clone()),
+        });
+        let other = context.create_user_context(ResolvedUserContextOptions::default());
+
+        assert!(context.set_user_context_time_zone(&user_context, Some(emulated.clone())));
+        assert_eq!(
+            emulation(&context, &user_context).time_zone(),
+            Some(emulated)
+        );
+        assert_eq!(
+            emulation(&context, &other).time_zone(),
+            None,
+            "an override stays inside its user context"
+        );
+        assert!(context.set_user_context_time_zone(&user_context, None));
+        assert_eq!(
+            emulation(&context, &user_context).time_zone(),
+            Some(default),
+            "clearing the override restores the context default"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    #[test]
+    fn an_identity_override_reaches_tabs_created_after_it() {
+        let context = context();
+        let custom = identity("emulated-agent/2.0");
+        let user_context = context.create_user_context(ResolvedUserContextOptions::default());
+        let before = context.tab_network(&user_context).expect("network");
+        let base = before.identity();
+
+        assert!(context.set_user_context_identity_override(&user_context, Some(custom.clone())));
+        let after = context.tab_network(&user_context).expect("network");
+        assert_eq!(after.identity(), custom, "a later tab reads the override");
+        assert_eq!(before.identity(), custom, "an existing tab reads it too");
+        assert_eq!(
+            context
+                .tab_network(&UserContextId::default_context())
+                .expect("network")
+                .identity(),
+            context.identity(),
+            "an override stays inside its user context"
+        );
+
+        let own = identity("tab-agent/3.0");
+        after.set_identity(Some(own.clone()));
+        assert_eq!(after.identity(), own, "a tab override takes precedence");
+        after.set_identity(None);
+        assert_eq!(after.identity(), custom);
+
+        assert!(context.set_user_context_identity_override(&user_context, None));
+        assert_eq!(after.identity(), base);
+    }
+
+    #[test]
+    fn a_missing_user_context_takes_no_emulation_override() {
+        let context = context();
+        let missing = UserContextId::parse("user-context-999").expect("user context id");
+        assert!(!context.set_user_context_time_zone(&missing, None));
+        assert!(!context.set_user_context_identity_override(&missing, None));
     }
 
     #[test]

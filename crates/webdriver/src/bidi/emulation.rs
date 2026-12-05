@@ -9,10 +9,15 @@ use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::protocol::{BidiError, BidiResult, require_object};
 
-async fn resolve_target_tabs(
+enum Targets {
+    Contexts(Vec<TabHandle>),
+    UserContexts(Vec<UserContextId>),
+}
+
+async fn resolve_targets(
     state: &Arc<BidiState>,
     map: &serde_json::Map<String, Value>,
-) -> Result<Vec<TabHandle>, BidiError> {
+) -> Result<Targets, BidiError> {
     let has_ctx = map.contains_key("contexts");
     let has_uc = map.contains_key("userContexts");
     if has_ctx && has_uc {
@@ -20,12 +25,6 @@ async fn resolve_target_tabs(
             "cannot specify both contexts and userContexts",
         ));
     }
-    if !has_ctx && !has_uc {
-        return Err(BidiError::invalid_argument(
-            "contexts or userContexts is required",
-        ));
-    }
-    let mut tabs = Vec::new();
     if let Some(val) = map.get("contexts") {
         let Some(arr) = val.as_array() else {
             return Err(BidiError::invalid_argument("contexts must be an array"));
@@ -33,6 +32,7 @@ async fn resolve_target_tabs(
         if arr.is_empty() {
             return Err(BidiError::invalid_argument("contexts must not be empty"));
         }
+        let mut tabs = Vec::with_capacity(arr.len());
         for item in arr {
             let Some(raw) = item.as_str() else {
                 return Err(BidiError::invalid_argument("context must be a string"));
@@ -45,64 +45,135 @@ async fn resolve_target_tabs(
             }
             tabs.push(tab);
         }
-    } else if let Some(val) = map.get("userContexts") {
-        let Some(arr) = val.as_array() else {
-            return Err(BidiError::invalid_argument("userContexts must be an array"));
-        };
-        if arr.is_empty() {
-            return Err(BidiError::invalid_argument(
-                "userContexts must not be empty",
-            ));
-        }
-        let known = state.browser.user_contexts().unwrap_or_default();
-        for item in arr {
-            let Some(raw) = item.as_str() else {
-                return Err(BidiError::invalid_argument("userContext must be a string"));
-            };
-            let Some(uc) = UserContextId::parse(raw) else {
-                return Err(BidiError::no_such_user_context(raw));
-            };
-            if !known.contains(&uc) {
-                return Err(BidiError::no_such_user_context(raw));
-            }
-            if let Ok(ids) = state.browser.tabs_in(&uc) {
-                for id in ids {
-                    if let Ok(tab) = state.browser.tab(id) {
-                        tabs.push(tab);
-                    }
-                }
-            }
-        }
+        return Ok(Targets::Contexts(tabs));
     }
-    Ok(tabs)
+    let Some(val) = map.get("userContexts") else {
+        return Err(BidiError::invalid_argument(
+            "contexts or userContexts is required",
+        ));
+    };
+    let Some(arr) = val.as_array() else {
+        return Err(BidiError::invalid_argument("userContexts must be an array"));
+    };
+    if arr.is_empty() {
+        return Err(BidiError::invalid_argument(
+            "userContexts must not be empty",
+        ));
+    }
+    let known = state.browser.user_contexts().unwrap_or_default();
+    let mut user_contexts = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            return Err(BidiError::invalid_argument("userContext must be a string"));
+        };
+        let Some(uc) = UserContextId::parse(raw) else {
+            return Err(BidiError::no_such_user_context(raw));
+        };
+        if !known.contains(&uc) {
+            return Err(BidiError::no_such_user_context(raw));
+        }
+        user_contexts.push(uc);
+    }
+    Ok(Targets::UserContexts(user_contexts))
+}
+
+fn tabs_in(state: &Arc<BidiState>, user_context: &UserContextId) -> Vec<TabHandle> {
+    state
+        .browser
+        .tabs_in(user_context)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| state.browser.tab(id).ok())
+        .collect()
+}
+
+fn user_context_error(error: browser::BrowserError, user_context: &UserContextId) -> BidiError {
+    match error {
+        browser::BrowserError::UnknownUserContext => {
+            BidiError::no_such_user_context(user_context.as_str())
+        }
+        browser::BrowserError::UnknownTab
+        | browser::BrowserError::InvalidOrigin
+        | browser::BrowserError::InvalidStorageState
+        | browser::BrowserError::PersistFailed
+        | browser::BrowserError::TabIdExhausted
+        | browser::BrowserError::TooManyTabs
+        | browser::BrowserError::InvalidTimeZone
+        | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
+    }
+}
+
+async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[UserContextId]) {
+    let Some(sid) = state.session_id.lock().await.clone() else {
+        return;
+    };
+    let mut guard = state.sessions.lock().await;
+    if let Some(session) = guard.open.get_mut(&sid) {
+        session
+            .emulated_user_contexts
+            .extend(user_contexts.iter().cloned());
+    }
+}
+
+fn emulated_identity(
+    base: &ValidIdentity,
+    user_agent: &UserAgent,
+) -> Result<ValidIdentity, BidiError> {
+    let mut identity = Identity::clone(base);
+    identity.user_agent = user_agent.clone();
+    ValidIdentity::try_from(identity).map_err(|err| BidiError::invalid_argument(err.to_string()))
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
 pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
-    let ua = match map.get("userAgent") {
+    let user_agent = match map.get("userAgent") {
         Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::String(s)) => {
+            Some(UserAgent::parse(s).map_err(|err| BidiError::invalid_argument(err.to_string()))?)
+        }
         _ => {
             return Err(BidiError::invalid_argument(
                 "userAgent must be a string or null",
             ));
         }
     };
-    let tabs = resolve_target_tabs(state, map).await?;
-    let identity = match ua {
-        Some(ua) => {
-            let mut id = Identity::clone(state.browser.identity());
-            id.user_agent =
-                UserAgent::parse(ua).map_err(|err| BidiError::invalid_argument(err.to_string()))?;
-            let valid = ValidIdentity::try_from(id)
-                .map_err(|err| BidiError::invalid_argument(err.to_string()))?;
-            Some(valid)
+    match resolve_targets(state, map).await? {
+        Targets::Contexts(tabs) => {
+            let identity = user_agent
+                .as_ref()
+                .map(|user_agent| emulated_identity(state.browser.identity(), user_agent))
+                .transpose()?;
+            for tab in tabs {
+                let _ = tab.set_identity(identity.clone()).await;
+            }
         }
-        None => None,
-    };
-    for tab in tabs {
-        let _ = tab.set_identity(identity.clone()).await;
+        Targets::UserContexts(user_contexts) => {
+            record_emulated_user_contexts(state, &user_contexts).await;
+            let mut overrides = Vec::with_capacity(user_contexts.len());
+            for user_context in user_contexts {
+                let identity = match &user_agent {
+                    Some(user_agent) => {
+                        let base = state
+                            .browser
+                            .user_context_identity(&user_context)
+                            .map_err(|error| user_context_error(error, &user_context))?;
+                        Some(emulated_identity(&base, user_agent)?)
+                    }
+                    None => None,
+                };
+                overrides.push((user_context, identity));
+            }
+            for (user_context, identity) in overrides {
+                state
+                    .browser
+                    .set_user_context_identity_override(&user_context, identity)
+                    .map_err(|error| user_context_error(error, &user_context))?;
+                for tab in tabs_in(state, &user_context) {
+                    let _ = tab.sync_identity().await;
+                }
+            }
+        }
     }
     Ok(json!({}))
 }
@@ -116,7 +187,7 @@ pub(crate) async fn set_scripting_enabled(state: &Arc<BidiState>, params: &Value
             return Err(BidiError::invalid_argument("enabled must be false or null"));
         }
     }
-    let _tabs = resolve_target_tabs(state, map).await?;
+    let _targets = resolve_targets(state, map).await?;
     Ok(json!({}))
 }
 
@@ -135,12 +206,31 @@ pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value
             ));
         }
     };
-    for tab in resolve_target_tabs(state, map).await? {
-        tab.set_time_zone(time_zone.clone())
-            .await
-            .map_err(|error| BidiError::unknown_error(error.to_string()))?;
+    let tabs = match resolve_targets(state, map).await? {
+        Targets::Contexts(tabs) => tabs,
+        Targets::UserContexts(user_contexts) => {
+            record_emulated_user_contexts(state, &user_contexts).await;
+            let mut tabs = Vec::new();
+            for user_context in user_contexts {
+                state
+                    .browser
+                    .set_user_context_time_zone(&user_context, time_zone.clone())
+                    .map_err(|error| user_context_error(error, &user_context))?;
+                tabs.extend(tabs_in(state, &user_context));
+            }
+            tabs
+        }
+    };
+    let mut failure = None;
+    for tab in tabs {
+        if let Err(error) = tab.set_time_zone(time_zone.clone()).await {
+            failure.get_or_insert(error);
+        }
     }
-    Ok(json!({}))
+    match failure {
+        Some(error) => Err(BidiError::unknown_error(error.to_string())),
+        None => Ok(json!({})),
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
@@ -155,7 +245,7 @@ pub(crate) async fn set_locale_override(state: &Arc<BidiState>, params: &Value) 
             ));
         }
     }
-    let _tabs = resolve_target_tabs(state, map).await?;
+    let _targets = resolve_targets(state, map).await?;
     Ok(json!({}))
 }
 
@@ -264,7 +354,7 @@ pub(crate) async fn set_geolocation_override(state: &Arc<BidiState>, params: &Va
             )));
         }
     }
-    let _tabs = resolve_target_tabs(state, map).await?;
+    let _targets = resolve_targets(state, map).await?;
     Ok(json!({}))
 }
 
@@ -332,7 +422,7 @@ pub(crate) async fn set_forced_colors_mode_theme_override(
             ));
         }
     }
-    let _tabs = resolve_target_tabs(state, map).await?;
+    let _targets = resolve_targets(state, map).await?;
     Ok(json!({}))
 }
 
@@ -364,6 +454,6 @@ pub(crate) async fn set_screen_orientation_override(
             return Err(BidiError::invalid_argument("invalid orientation type"));
         }
     }
-    let _tabs = resolve_target_tabs(state, map).await?;
+    let _targets = resolve_targets(state, map).await?;
     Ok(json!({}))
 }

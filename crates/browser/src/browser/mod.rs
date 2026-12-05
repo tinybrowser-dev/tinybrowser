@@ -363,6 +363,40 @@ impl BrowserHandle {
             .ok_or(BrowserError::UnknownUserContext)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+    pub fn set_user_context_time_zone(
+        &self,
+        user_context: &UserContextId,
+        time_zone: Option<renderer::TimeZone>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        if self
+            .context
+            .set_user_context_time_zone(user_context, time_zone)
+        {
+            Ok(())
+        } else {
+            Err(BrowserError::UnknownUserContext)
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    pub fn set_user_context_identity_override(
+        &self,
+        user_context: &UserContextId,
+        identity: Option<net::ValidIdentity>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        if self
+            .context
+            .set_user_context_identity_override(user_context, identity)
+        {
+            Ok(())
+        } else {
+            Err(BrowserError::UnknownUserContext)
+        }
+    }
+
     pub fn add_context_init_script(
         &self,
         user_context: &UserContextId,

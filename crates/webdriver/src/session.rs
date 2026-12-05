@@ -1,7 +1,7 @@
 // https://w3c.github.io/webdriver/#sessions
 // https://w3c.github.io/webdriver-bidi/#module-session
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -638,6 +638,8 @@ pub(crate) struct Session {
     pub(crate) prompt_text: Option<String>,
     pub(crate) window_rect: [f64; 4],
     pub(crate) permissions: HashMap<String, String>,
+    // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
+    pub(crate) emulated_user_contexts: HashSet<UserContextId>,
     pub(crate) preload_scripts: HashMap<String, PreloadScriptEntry>,
     pub(crate) strict_file_interactability: bool,
 }
@@ -861,6 +863,7 @@ pub(crate) async fn create_session(
             prompt_text: None,
             window_rect: [0.0, 0.0, 800.0, 600.0],
             permissions: HashMap::new(),
+            emulated_user_contexts: HashSet::new(),
             preload_scripts: HashMap::new(),
             strict_file_interactability: caps.strict_file_interactability,
         },
@@ -907,6 +910,7 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         owns_user_context,
         automation,
         windows,
+        emulated_user_contexts,
         ..
     } = session;
     drop(automation);
@@ -916,6 +920,17 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         let _ = browser.clear_cookies_in(&user_context);
         for window in windows.into_values() {
             let _ = browser.close_tab(window.tab.id()).await;
+        }
+    }
+    for emulated in emulated_user_contexts {
+        // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
+        let _ = browser.set_user_context_identity_override(&emulated, None);
+        // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+        let _ = browser.set_user_context_time_zone(&emulated, None);
+        for id in browser.tabs_in(&emulated).unwrap_or_default() {
+            if let Ok(tab) = browser.tab(id) {
+                let _ = tab.sync_identity().await;
+            }
         }
     }
 }

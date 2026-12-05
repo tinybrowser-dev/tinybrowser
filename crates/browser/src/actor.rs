@@ -231,6 +231,9 @@ enum Command {
         time_zone: Option<renderer::TimeZone>,
         reply: ReplySender<()>,
     },
+    SyncIdentity {
+        reply: ReplySender<()>,
+    },
     Identity {
         reply: ReplySender<net::ValidIdentity>,
     },
@@ -580,6 +583,11 @@ impl TabHandle {
     ) -> Result<(), TabError> {
         self.ask(|reply| Command::SetTimeZone { time_zone, reply })
             .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    pub async fn sync_identity(&self) -> Result<(), TabError> {
+        self.ask(|reply| Command::SyncIdentity { reply }).await
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
@@ -985,7 +993,8 @@ impl Tab {
             auxiliary_with_opener: tabs.opener(id).is_some(),
             popup_sandbox: tab.popup_sandbox,
             secure_context: tab.creator_secure_context,
-            time_zone: tab.time_zone,
+            // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+            time_zone: tab.time_zone.or_else(|| partition.emulation.time_zone()),
         });
         Self {
             id,
@@ -1238,6 +1247,15 @@ impl Tab {
             )
             .await
             .map_err(|error| renderer_unavailable(&error.to_string()))?;
+        // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+        if let Some(identity) = self.network.identity_override() {
+            handle
+                .request(RendererCommand::SetIdentity {
+                    identity: Box::new(identity),
+                })
+                .await
+                .and_then(reply_unit)?;
+        }
         self.drop_renderer();
         self.crashed = false;
         self.events_rx = Some(handle.subscribe());
@@ -1587,8 +1605,15 @@ impl Tab {
             auxiliary_with_opener: self.auxiliary_with_opener(),
             popup_sandbox: self.popup_sandbox,
             secure_context: None,
-            time_zone: self.tabs.time_zone(self.id),
+            time_zone: self.time_zone(),
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
+    fn time_zone(&self) -> Option<renderer::TimeZone> {
+        self.tabs
+            .time_zone(self.id)
+            .or_else(|| self.partition.emulation.time_zone())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -2565,6 +2590,7 @@ impl Command {
             | Command::SetViewport { reply, .. }
             | Command::SetIdentity { reply, .. }
             | Command::SetTimeZone { reply, .. }
+            | Command::SyncIdentity { reply }
             | Command::SetExtraHeaders { reply, .. }
             | Command::AddBinding { reply, .. } => reply.is_closed(),
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
@@ -2633,6 +2659,7 @@ impl Command {
             Command::SetTimeZone { time_zone, reply } => {
                 answer(reply, set_time_zone(tab, time_zone).await);
             }
+            Command::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
             Command::Identity { reply } => answer(reply, Ok(tab.network.identity())),
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));
@@ -2870,6 +2897,11 @@ async fn set_viewport(
 
 async fn set_identity(tab: &mut Tab, identity: Option<net::ValidIdentity>) -> Result<(), TabError> {
     tab.network.set_identity(identity);
+    sync_identity(tab).await
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+async fn sync_identity(tab: &mut Tab) -> Result<(), TabError> {
     let effective = tab.network.identity();
     if tab.renderer.is_some() {
         tab.renderer_request(RendererCommand::SetIdentity {
@@ -2885,7 +2917,8 @@ async fn set_time_zone(
     tab: &mut Tab,
     time_zone: Option<renderer::TimeZone>,
 ) -> Result<(), TabError> {
-    tab.tabs.set_time_zone(tab.id, time_zone.clone());
+    tab.tabs.set_time_zone(tab.id, time_zone);
+    let time_zone = tab.time_zone();
     if let Some(mount) = tab.pending_mount.as_mut() {
         mount.tab.time_zone.clone_from(&time_zone);
     }
