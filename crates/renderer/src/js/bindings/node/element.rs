@@ -202,24 +202,6 @@ impl InsertPosition {
             _ => None,
         }
     }
-
-    // https://dom.spec.whatwg.org/#interface-parentnode
-    // https://dom.spec.whatwg.org/#interface-childnode
-    fn accepts(self, data: &NodeData) -> bool {
-        match self {
-            Self::Append | Self::Prepend => {
-                matches!(data, NodeData::Element(_) | NodeData::ShadowRoot { .. })
-            }
-            Self::Before | Self::After | Self::ReplaceWith => matches!(
-                data,
-                NodeData::Element(_)
-                    | NodeData::Text(_)
-                    | NodeData::CDataSection { .. }
-                    | NodeData::Comment { .. }
-                    | NodeData::ProcessingInstruction { .. }
-            ),
-        }
-    }
 }
 
 struct InsertionPoint {
@@ -242,120 +224,100 @@ fn insertion_point(
     let Some(parsed) = owner.document(target) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    let Some(node) = parsed.document.base.get_node(target.node) else {
+    let base = &parsed.document.base;
+    let Some(node) = base.get_node(target.node) else {
         return Err(Exception::throw_type(ctx, "stale node"));
     };
-    if !position.accepts(&node.data) {
-        return Err(Exception::throw_type(
-            ctx,
-            "the method requires an element or character data",
-        ));
-    }
     match position {
         InsertPosition::Append | InsertPosition::Prepend => {
-            container_point(ctx, &owner, &parsed, target, position).map(Some)
+            let (container, context) = match &node.data {
+                NodeData::Element(element) => (
+                    template_contents_target(&parsed.document, target),
+                    html_fragment_context(&element.name),
+                ),
+                NodeData::ShadowRoot { host, .. } => (
+                    target,
+                    html_fragment_context(
+                        &base
+                            .get_node(*host)
+                            .and_then(|host| host.data.downcast_element())
+                            .ok_or_else(|| Exception::throw_type(ctx, "shadow root has no host"))?
+                            .name,
+                    ),
+                ),
+                _ => return Err(insertion_receiver_error(ctx)),
+            };
+            let container_base = owner
+                .document(container)
+                .ok_or_else(|| Exception::throw_type(ctx, "no document"))?;
+            let reference = if matches!(position, InsertPosition::Prepend) {
+                container_base
+                    .document
+                    .base
+                    .get_node(container.node)
+                    .and_then(|node| node.children.first().copied())
+                    .map(|node| NodeId {
+                        document: container.document,
+                        node,
+                    })
+            } else {
+                None
+            };
+            Ok(Some(InsertionPoint {
+                container,
+                reference,
+                context,
+                upgrade_root: container,
+                replaced: None,
+            }))
         }
         InsertPosition::Before | InsertPosition::After | InsertPosition::ReplaceWith => {
-            child_point(ctx, &owner, &parsed, target, position)
+            match &node.data {
+                NodeData::Element(_)
+                | NodeData::Text(_)
+                | NodeData::CDataSection { .. }
+                | NodeData::Comment { .. }
+                | NodeData::ProcessingInstruction { .. } => {}
+                _ => return Err(insertion_receiver_error(ctx)),
+            }
+            let Some(parent) = node.parent.map(|node| NodeId {
+                document: target.document,
+                node,
+            }) else {
+                return Ok(None);
+            };
+            let Some(parent_node) = base.get_node(parent.node) else {
+                return Err(Exception::throw_type(ctx, "stale node"));
+            };
+            let context = parent_context(ctx, &owner, &parsed, &parent_node.data)?;
+            // https://dom.spec.whatwg.org/#concept-node-replace
+            let reference = match position {
+                InsertPosition::Before => Some(target),
+                _ => sibling(base, target.node, true).map(|node| NodeId {
+                    document: target.document,
+                    node,
+                }),
+            };
+            let replaced = if matches!(position, InsertPosition::ReplaceWith) {
+                Some(target)
+            } else {
+                None
+            };
+            Ok(Some(InsertionPoint {
+                container: parent,
+                reference,
+                context,
+                upgrade_root: parent,
+                replaced,
+            }))
         }
     }
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#target-for-html-insertion
-fn container_point(
-    ctx: &Ctx<'_>,
-    world: &World,
-    parsed: &Parsed,
-    target: NodeId,
-    position: InsertPosition,
-) -> Result<InsertionPoint> {
-    let base = &parsed.document.base;
-    let Some(node) = base.get_node(target.node) else {
-        return Err(Exception::throw_type(ctx, "stale node"));
-    };
-    let context = match &node.data {
-        NodeData::Element(element) => html_fragment_context(&element.name),
-        NodeData::ShadowRoot { host, .. } => {
-            let host = base
-                .get_node(*host)
-                .and_then(|host| host.data.downcast_element())
-                .ok_or_else(|| Exception::throw_type(ctx, "shadow root has no host"))?;
-            html_fragment_context(&host.name)
-        }
-        _ => unreachable!(),
-    };
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#target-for-html-insertion
-    let container = match node.data {
-        NodeData::Element(_) => template_contents_target(&parsed.document, target),
-        _ => target,
-    };
-    let container_base = world
-        .document(container)
-        .ok_or_else(|| Exception::throw_type(ctx, "no document"))?;
-    let reference = if matches!(position, InsertPosition::Prepend) {
-        container_base
-            .document
-            .base
-            .get_node(container.node)
-            .and_then(|node| node.children.first().copied())
-            .map(|node| NodeId {
-                document: container.document,
-                node,
-            })
-    } else {
-        None
-    };
-    Ok(InsertionPoint {
-        container,
-        reference,
-        context,
-        upgrade_root: container,
-        replaced: None,
-    })
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#parent-for-html-insertion
-fn child_point(
-    ctx: &Ctx<'_>,
-    world: &World,
-    parsed: &Parsed,
-    target: NodeId,
-    position: InsertPosition,
-) -> Result<Option<InsertionPoint>> {
-    let base = &parsed.document.base;
-    let Some(node) = base.get_node(target.node) else {
-        return Err(Exception::throw_type(ctx, "stale node"));
-    };
-    let Some(parent) = node.parent.map(|node| NodeId {
-        document: target.document,
-        node,
-    }) else {
-        return Ok(None);
-    };
-    let Some(parent_node) = base.get_node(parent.node) else {
-        return Err(Exception::throw_type(ctx, "stale node"));
-    };
-    let context = parent_context(ctx, world, parsed, &parent_node.data)?;
-    // https://dom.spec.whatwg.org/#concept-node-replace
-    let reference = match position {
-        InsertPosition::Before => Some(target),
-        _ => sibling(base, target.node, true).map(|node| NodeId {
-            document: target.document,
-            node,
-        }),
-    };
-    let replaced = if matches!(position, InsertPosition::ReplaceWith) {
-        Some(target)
-    } else {
-        None
-    };
-    Ok(Some(InsertionPoint {
-        container: parent,
-        reference,
-        context,
-        upgrade_root: parent,
-        replaced,
-    }))
+// https://dom.spec.whatwg.org/#interface-parentnode
+// https://dom.spec.whatwg.org/#interface-childnode
+fn insertion_receiver_error(ctx: &Ctx<'_>) -> rquickjs::Error {
+    Exception::throw_type(ctx, "the method requires an element or character data")
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#parent-for-html-insertion

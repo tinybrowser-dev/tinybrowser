@@ -3059,6 +3059,46 @@ mod realm_tests {
         drop(shared);
     }
 
+    // https://dom.spec.whatwg.org/#interface-parentnode
+    // https://dom.spec.whatwg.org/#interface-childnode
+    #[test]
+    fn insert_html_parses_its_receiver_once() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        eval("window.host = document.createElement('div'); document.body.appendChild(host)");
+        eval(
+            "window.root = host.attachShadow({ mode: 'open' }); root.appendHTMLUnsafe('<b>bold</b>')",
+        );
+        assert_eq!(eval("root.innerHTML"), "<b>bold</b>");
+        eval("root.prependHTMLUnsafe('<i>it</i>')");
+        assert_eq!(eval("root.innerHTML"), "<i>it</i><b>bold</b>");
+        eval("window.text = document.createTextNode('t'); document.body.appendChild(text)");
+        eval("text.beforeHTMLUnsafe('<u>u</u>')");
+        assert_eq!(eval("text.previousSibling.localName"), "u");
+        eval("text.replaceWithHTMLUnsafe('<em>em</em>')");
+        assert_eq!(eval("document.body.lastElementChild.localName"), "em");
+        assert_eq!(
+            eval("text.isConnected"),
+            "false",
+            "replaceWith removes the target"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
     #[test]
     fn the_cookie_url_ignores_the_document_base() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
