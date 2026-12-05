@@ -80,6 +80,7 @@
     "__tbMakeBlob": "readonly",
     "__tbMaterializePort": "readonly",
     "__tbMaterializePorts": "readonly",
+    "__tbMultipartFormData": "readonly",
     "__tbNativeEndings": "readonly",
     "__tbNumberCtor": "readonly",
     "__tbNumberIsFinite": "readonly",

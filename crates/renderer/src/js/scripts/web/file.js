@@ -350,8 +350,6 @@ const __tbFileReaderRead = (reader, blob, kind, argument) => {
   }, 0);
 };
 Object.defineProperty(globalThis.FileReader.prototype, Symbol.toStringTag, { value: 'FileReader', writable: false, enumerable: false, configurable: true });
-// https://w3c.github.io/FileAPI/#dfn-createObjectURL
-// https://webidl.spec.whatwg.org/#idl-USVString
 
 // https://html.spec.whatwg.org/multipage/dnd.html#datatransfer
 const __tbDataTransferFiles = host.slots('tb-data-transfer-files');
