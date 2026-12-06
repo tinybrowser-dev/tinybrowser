@@ -3800,6 +3800,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_worker_bypass_requires_a_page_and_a_boolean() {
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        let mut request = json!({
+            "id": 1,
+            "method": "Network.setBypassServiceWorker",
+            "params": {"bypass": true},
+        });
+        let reply = session.handle(&request.to_string()).await;
+        assert_eq!(single(reply.messages)["error"]["code"], json!(-32601));
+
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        let session_id = session.mint(Target::Page(tab));
+        request["sessionId"] = json!(session_id);
+        for bypass in [true, false] {
+            request["params"] = json!({"bypass": bypass});
+            let reply = session.handle(&request.to_string()).await;
+            assert_eq!(
+                single(reply.messages),
+                json!({"id": 1, "sessionId": session_id, "result": {}})
+            );
+        }
+
+        for params in [
+            json!({}),
+            json!({"bypass": null}),
+            json!({"bypass": "false"}),
+            json!([true]),
+        ] {
+            request["params"] = params;
+            let reply = session.handle(&request.to_string()).await;
+            assert_eq!(
+                single(reply.messages)["error"]["code"],
+                json!(-32602),
+                "{request}"
+            );
+        }
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[tokio::test]
     async fn page_params_are_parsed_at_the_boundary() {
         let (browser, data_home) = test_browser();
         let mut session = test_session(&browser);

@@ -22,6 +22,9 @@ impl<'a> RawParams<'a> {
     }
 
     pub(crate) fn parse<T: DeserializeOwned>(self) -> Result<T, DispatchError> {
+        if !self.0.is_object() {
+            return Err(DispatchError::InvalidParams("params".to_owned()));
+        }
         T::deserialize(self.0).map_err(|error| DispatchError::InvalidParams(error.to_string()))
     }
 }
@@ -379,6 +382,12 @@ pub(crate) struct MediaFeature {
 pub(crate) struct SetEmulatedMedia {
     pub(crate) media: Option<String>,
     pub(crate) features: Option<Vec<MediaFeature>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetBypassServiceWorker {
+    pub(crate) bypass: bool,
 }
 
 #[derive(Debug, Deserialize)]

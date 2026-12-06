@@ -178,6 +178,7 @@ pub(crate) enum Accepted {
     PageHasNoChildTargets,
     RendererOwnsFonts,
     NoDownloadPipeline,
+    NoServiceWorkerInterception,
     DefaultEmulatedMedia,
 }
 
@@ -724,6 +725,11 @@ const ROUTES: &[Route] = &[
         handler: Handler::ClearBrowserCache,
     },
     Route {
+        method: "Network.setBypassServiceWorker",
+        target: TargetClass::Page,
+        handler: Handler::Accept(Accepted::NoServiceWorkerInterception),
+    },
+    Route {
         method: "Network.setCacheDisabled",
         target: TargetClass::Both,
         handler: Handler::SetCacheDisabled,
@@ -809,6 +815,12 @@ pub(crate) fn accept(reason: Accepted, params: RawParams<'_>) -> Result<Value, D
 
 fn premise_holds(reason: Accepted, params: RawParams<'_>) -> Result<bool, DispatchError> {
     match reason {
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBypassServiceWorker — both settings follow normal fetch until service workers can intercept requests (#301).
+        Accepted::NoServiceWorkerInterception => {
+            let params: crate::core::params::SetBypassServiceWorker = params.parse()?;
+            let _ = params.bypass;
+            Ok(true)
+        }
         Accepted::DefaultEmulatedMedia => {
             let params: crate::core::params::SetEmulatedMedia = params.parse()?;
             Ok(emulated_media_is_default(&params))
