@@ -633,6 +633,24 @@ macro_rules! string_prop {
         )?;
     };
 }
+macro_rules! enum_prop {
+    ($prototype:expr, $name:literal, $get:ident, $set:ident) => {
+        $prototype.prop(
+            $name,
+            Accessor::new(
+                |this: This<Object<'_>>| {
+                    with_canvas(this.0.ctx(), &this.0, |canvas| {
+                        canvas.$get().as_str().to_owned()
+                    })
+                },
+                |this: This<Object<'_>>, value: CanvasString| {
+                    with_canvas(this.0.ctx(), &this.0, |canvas| canvas.$set(&value))
+                },
+            ),
+        )?;
+    };
+}
+
 fn install_accessors(prototype: &Object<'_>) -> Result<()> {
     prototype.prop("canvas", Accessor::from(canvas_object))?;
     install_paint_accessors(prototype)?;
@@ -724,9 +742,9 @@ fn install_paint_accessors(prototype: &Object<'_>) -> Result<()> {
 
 fn install_text_accessors(prototype: &Object<'_>) -> Result<()> {
     prototype.prop("font", Accessor::new(get_font, set_font_binding))?;
-    string_prop!(prototype, "textAlign", text_align, set_text_align);
-    string_prop!(prototype, "textBaseline", text_baseline, set_text_baseline);
-    string_prop!(prototype, "direction", direction, set_direction);
+    enum_prop!(prototype, "textAlign", text_align, set_text_align);
+    enum_prop!(prototype, "textBaseline", text_baseline, set_text_baseline);
+    enum_prop!(prototype, "direction", direction, set_direction);
     string_prop!(
         prototype,
         "letterSpacing",
@@ -3246,13 +3264,8 @@ fn draw_text_cluster<'js>(
     };
     let align = options
         .align
-        .as_deref()
         .map_or(cluster_align, |value| resolve_alignment(value, record.rtl));
-    let baseline = options
-        .baseline
-        .as_deref()
-        .and_then(state::TextBaseline::parse)
-        .unwrap_or(cluster_baseline);
+    let baseline = options.baseline.unwrap_or(cluster_baseline);
     let scale_x = record.shaped.scale_x;
     let advance = cluster.advance * scale_x;
     let cluster_x = f64::from(
@@ -3331,8 +3344,8 @@ fn draw_text_with(
         with_canvas(ctx, &this.0, |canvas| {
             (
                 canvas.font().to_owned(),
-                canvas.text_align().to_owned(),
-                canvas.text_baseline().to_owned(),
+                canvas.text_align(),
+                canvas.text_baseline(),
                 canvas.letter_spacing().to_owned(),
                 canvas.word_spacing().to_owned(),
                 canvas.lang().to_owned(),
@@ -3367,11 +3380,10 @@ fn draw_text_with(
     let Some(path) = shaped.path.as_ref() else {
         return Ok(());
     };
-    let direction = with_canvas(ctx, &this.0, |canvas| canvas.direction().to_owned())?;
-    let resolved = resolved_alignment(ctx, &this.0, &align, &direction);
+    let direction = with_canvas(ctx, &this.0, |canvas| canvas.direction())?;
+    let resolved = resolved_alignment(ctx, &this.0, align, direction);
     let dx = alignment_offset(&shaped, resolved);
     // https://html.spec.whatwg.org/multipage/canvas.html#text-baselines
-    let baseline = state::TextBaseline::parse(&baseline).unwrap_or(state::TextBaseline::Alphabetic);
     let dy = baseline_offset(&shaped, baseline);
     let (x, y) = (f32_of(x) + dx, f32_of(y) + dy);
     with_canvas(ctx, &this.0, |canvas| {
@@ -3432,8 +3444,8 @@ fn text_range<'js>(
 
 #[derive(Default)]
 struct TextOptions {
-    align: Option<String>,
-    baseline: Option<String>,
+    align: Option<state::TextAlign>,
+    baseline: Option<state::TextBaseline>,
     x: Option<f64>,
     y: Option<f64>,
 }
@@ -3443,26 +3455,20 @@ fn read_text_options<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> Result<
     let Some(object) = value.and_then(Value::as_object) else {
         return Ok(options);
     };
-    options.align = object.get::<_, Option<String>>("align")?;
-    options.baseline = object.get::<_, Option<String>>("baseline")?;
+    if let Some(align) = object.get::<_, Option<String>>("align")? {
+        options.align = Some(
+            state::TextAlign::parse(&align)
+                .ok_or_else(|| Exception::throw_type(ctx, "invalid CanvasTextAlign value"))?,
+        );
+    }
+    if let Some(baseline) = object.get::<_, Option<String>>("baseline")? {
+        options.baseline = Some(
+            state::TextBaseline::parse(&baseline)
+                .ok_or_else(|| Exception::throw_type(ctx, "invalid CanvasTextBaseline value"))?,
+        );
+    }
     options.x = object.get::<_, Option<f64>>("x")?;
     options.y = object.get::<_, Option<f64>>("y")?;
-    if let Some(align) = &options.align
-        && !matches!(
-            align.as_str(),
-            "start" | "end" | "left" | "right" | "center"
-        )
-    {
-        return Err(Exception::throw_type(ctx, "invalid CanvasTextAlign value"));
-    }
-    if let Some(baseline) = &options.baseline
-        && state::TextBaseline::parse(baseline).is_none()
-    {
-        return Err(Exception::throw_type(
-            ctx,
-            "invalid CanvasTextBaseline value",
-        ));
-    }
     Ok(options)
 }
 
@@ -3570,13 +3576,8 @@ fn get_text_clusters<'js>(
     let options = read_text_options(ctx, options_value)?;
     let align = options
         .align
-        .as_deref()
         .map_or(record.align, |value| resolve_alignment(value, record.rtl));
-    let baseline = options
-        .baseline
-        .as_deref()
-        .and_then(state::TextBaseline::parse)
-        .unwrap_or(record.baseline);
+    let baseline = options.baseline.unwrap_or(record.baseline);
     let array = Array::new(ctx.clone())?;
     if start >= end {
         return Ok(array);
@@ -3696,9 +3697,9 @@ fn measure_text(this: This<Object<'_>>, text: CanvasString) -> Result<Value<'_>>
         with_canvas(ctx, &this.0, |canvas| {
             (
                 canvas.font().to_owned(),
-                canvas.text_align().to_owned(),
-                canvas.text_baseline().to_owned(),
-                canvas.direction().to_owned(),
+                canvas.text_align(),
+                canvas.text_baseline(),
+                canvas.direction(),
                 canvas.letter_spacing().to_owned(),
                 canvas.word_spacing().to_owned(),
                 canvas.lang().to_owned(),
@@ -3740,9 +3741,8 @@ fn measure_text(this: This<Object<'_>>, text: CanvasString) -> Result<Value<'_>>
         f64::from(unspaced.width) + spacing
     };
     let width = if width == 0.0 { 0.0 } else { width };
-    let rtl = resolved_direction(ctx, &this.0, &direction);
-    let align = resolve_alignment(&align, rtl);
-    let baseline = state::TextBaseline::parse(&baseline).unwrap_or(state::TextBaseline::Alphabetic);
+    let rtl = resolved_direction(ctx, &this.0, direction);
+    let align = resolve_alignment(align, rtl);
     let record = std::rc::Rc::new(text::TextMetricsRecord {
         text: text.to_owned(),
         shaped,
@@ -4318,11 +4318,11 @@ fn resolved_language(ctx: &Ctx<'_>, object: &Object<'_>, lang: &str) -> Option<S
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-textalign
-fn resolved_direction(ctx: &Ctx<'_>, object: &Object<'_>, direction: &str) -> bool {
+fn resolved_direction(ctx: &Ctx<'_>, object: &Object<'_>, direction: state::Direction) -> bool {
     match direction {
-        "rtl" => true,
-        "ltr" => false,
-        _ => context_canvas_node(ctx, object)
+        state::Direction::Rtl => true,
+        state::Direction::Ltr => false,
+        state::Direction::Inherit => context_canvas_node(ctx, object)
             .ok()
             .flatten()
             .and_then(|id| attribute_value(ctx, id, "dir").ok())
@@ -4330,21 +4330,21 @@ fn resolved_direction(ctx: &Ctx<'_>, object: &Object<'_>, direction: &str) -> bo
     }
 }
 
-fn resolve_alignment(align: &str, rtl: bool) -> text::ResolvedAlign {
+fn resolve_alignment(align: state::TextAlign, rtl: bool) -> text::ResolvedAlign {
     match align {
-        "start" if rtl => text::ResolvedAlign::Right,
-        "end" if rtl => text::ResolvedAlign::Left,
-        "end" | "right" => text::ResolvedAlign::Right,
-        "center" => text::ResolvedAlign::Center,
-        _ => text::ResolvedAlign::Left,
+        state::TextAlign::Start if rtl => text::ResolvedAlign::Right,
+        state::TextAlign::Start | state::TextAlign::Left => text::ResolvedAlign::Left,
+        state::TextAlign::End if rtl => text::ResolvedAlign::Left,
+        state::TextAlign::End | state::TextAlign::Right => text::ResolvedAlign::Right,
+        state::TextAlign::Center => text::ResolvedAlign::Center,
     }
 }
 
 fn resolved_alignment(
     ctx: &Ctx<'_>,
     object: &Object<'_>,
-    align: &str,
-    direction: &str,
+    align: state::TextAlign,
+    direction: state::Direction,
 ) -> text::ResolvedAlign {
     resolve_alignment(align, resolved_direction(ctx, object, direction))
 }

@@ -293,6 +293,29 @@ pub(crate) enum TextAlign {
     Center,
 }
 
+impl TextAlign {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "start" => Self::Start,
+            "end" => Self::End,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "center" => Self::Center,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::End => "end",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Center => "center",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextBaseline {
     Top,
@@ -410,6 +433,25 @@ pub(crate) enum Direction {
     Inherit,
     Ltr,
     Rtl,
+}
+
+impl Direction {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "inherit" => Self::Inherit,
+            "ltr" => Self::Ltr,
+            "rtl" => Self::Rtl,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Ltr => "ltr",
+            Self::Rtl => "rtl",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1093,29 +1135,18 @@ impl Canvas2D {
         self.state.font = font;
     }
 
-    pub(crate) fn text_align(&self) -> &'static str {
-        match self.state.text_align {
-            TextAlign::Start => "start",
-            TextAlign::End => "end",
-            TextAlign::Left => "left",
-            TextAlign::Right => "right",
-            TextAlign::Center => "center",
-        }
+    pub(crate) fn text_align(&self) -> TextAlign {
+        self.state.text_align
     }
 
     pub(crate) fn set_text_align(&mut self, value: &str) {
-        self.state.text_align = match value {
-            "start" => TextAlign::Start,
-            "end" => TextAlign::End,
-            "left" => TextAlign::Left,
-            "right" => TextAlign::Right,
-            "center" => TextAlign::Center,
-            _ => return,
-        };
+        if let Some(align) = TextAlign::parse(value) {
+            self.state.text_align = align;
+        }
     }
 
-    pub(crate) fn text_baseline(&self) -> &'static str {
-        self.state.text_baseline.as_str()
+    pub(crate) fn text_baseline(&self) -> TextBaseline {
+        self.state.text_baseline
     }
 
     pub(crate) fn set_text_baseline(&mut self, value: &str) {
@@ -1124,21 +1155,14 @@ impl Canvas2D {
         }
     }
 
-    pub(crate) fn direction(&self) -> &'static str {
-        match self.state.direction {
-            Direction::Inherit => "inherit",
-            Direction::Ltr => "ltr",
-            Direction::Rtl => "rtl",
-        }
+    pub(crate) fn direction(&self) -> Direction {
+        self.state.direction
     }
 
     pub(crate) fn set_direction(&mut self, value: &str) {
-        self.state.direction = match value {
-            "inherit" => Direction::Inherit,
-            "ltr" => Direction::Ltr,
-            "rtl" => Direction::Rtl,
-            _ => return,
-        };
+        if let Some(direction) = Direction::parse(value) {
+            self.state.direction = direction;
+        }
     }
 
     pub(crate) fn letter_spacing(&self) -> &str {

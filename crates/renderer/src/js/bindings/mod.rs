@@ -2303,6 +2303,53 @@ mod realm_tests {
         world
     }
 
+    // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-textalign
+    #[test]
+    fn canvas_text_enums_ignore_unknown_spellings() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><canvas id=c width=100 height=100></canvas>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        assert_eq!(
+            realm
+                .eval(
+                    r"
+                    var ctx = document.getElementById('c').getContext('2d');
+                    var kept = true;
+                    for (const [property, valid] of [
+                      ['textAlign', 'right'],
+                      ['textBaseline', 'bottom'],
+                      ['direction', 'rtl'],
+                    ]) {
+                      ctx[property] = valid;
+                      ctx[property] = 'nonsense';
+                      kept = kept && ctx[property] === valid;
+                    }
+                    var rejected = false;
+                    try {
+                      ctx.measureText('E').getTextClusters({align: 'nonsense'});
+                    } catch (e) { rejected = e instanceof TypeError; }
+                    String(kept && rejected);
+                    ",
+                )
+                .expect("eval"),
+            "true",
+            "an unknown enum spelling is ignored and an unknown option throws"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
     #[test]
     fn canvas_measure_text_freezes_alignment_and_rejects_foreign_clusters() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
