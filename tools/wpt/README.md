@@ -2,7 +2,7 @@
 
 `tools/wpt/cli.py` is the whole harness. `python3 tools/wpt/cli.py --help`
 lists its subcommands: `run in-process`, `run webdriver`, `run test262`,
-`score`, `merge`, and the rest.
+`score`, `merge`, `timings`, and the rest.
 
 It needs a dev-shell Python, so call it through `nix develop --command`. Every
 run builds the wpt-profile binary with cargo. Use `--binary PATH` to run a
@@ -94,7 +94,9 @@ cannot render (service worker, shared worker, module, shadow realm).
 
 `--total-chunks N --this-chunk K` splits by a hash of the test's source path.
 That keeps every variant of one source together and spreads the work evenly.
-The CI chunk counts are balanced by test count.
+CI uses `--shards N --shard FIRST-LAST` instead: the same selection is split
+by measured duration into N path sets, and one job runs several sets at once
+(see "CI shards" below).
 
 ## Reftests in-process
 
@@ -153,12 +155,54 @@ One process does not run a whole chunk. The engine keeps ~5 MB per file alive
 windows of 600 files and starts a fresh harness process for each. The journal
 carries the verdicts across windows, so a window boundary re-runs nothing and
 loses nothing. The window is a memory bound, not a result cache. Every file
-still runs exactly once per invocation.
+still runs exactly once per invocation. A sharded run keeps the same window
+because each of its harness processes journals, and a journal keeps one file in
+flight whatever `--jobs` says.
 
 Known gap: an async listener that leaves a host object borrowed makes rquickjs
 panic with `AlreadyBorrowed` in `Class::borrow_mut`. rquickjs converts that
 panic into a script exception, so the run still finishes and writes its report.
 It is an engine re-entrancy bug to fix, not a harness one.
+
+## CI shards
+
+CI has a fixed runner budget, so each job keeps all of its CPUs busy instead
+of owning one chunk. `--shards N` splits a lane's selection into N path sets
+of similar modelled wall time; `--shard FIRST-LAST` runs the named ones. A job
+owns twelve shards and hands them to a pool of three harness processes, each with
+its own journal and report; a process takes the next shard when it finishes, so
+a shard that runs long costs one tail rather than the job's wall time. The cli
+then merges the job's reports with `wpt-report merge`. The WebDriver lane runs
+one shard per job by writing an `--include-file` for wptrunner, which already
+work-steals inside `--processes`.
+
+Three processes is the measured budget of a four-vCPU runner. A pinned-CPU
+slice of 73 files capped 7 of them at four processes against 5 alone, and summed
+per-test time rose 26% (69.9 s against 55.4 s); three processes capped 5, the
+same as one, and cost 5% (58.4 s). The fourth CPU stays with the wptserve
+sidecar, so a file never runs beside the server on a core it needs. Twelve
+shards per job gives every process four rounds and leaves a slow shard a small
+tail.
+
+The weights come from `tools/wpt/timing.json.gz`, a checked-in table built from
+one scored run by `cli.py timings --in-process REPORT... --webdriver REPORT...`.
+A path's weight is the sum of its query variants, because a path selects
+every variant of its file (the harness matches paths without the query); an
+`/encoding` decoder file with eighteen variants costs whichever shard runs it
+for all eighteen, and taking only the largest variant made one shard 12x its
+modelled weight. Paths over 100 ms are listed; everything else gets the lane's
+average fast path. A test missing from the table (a new WPT directory, a bumped
+pin) therefore still has a weight and is still run: weights decide balance
+only, never membership. Use the `wpt-report-*` artifacts for the command;
+`wpt-merged`'s `merged.json` has no lane labels.
+
+The split is a tree cut: a directory heavier than the target share becomes its
+children plus the tests that sit directly in it. The leaves are packed
+longest-first into the lightest shard. A shard is therefore a list of directory
+prefixes and exact test URLs. Every job computes the plan from its own listing
+(`wpt-harness --list` or `wptrunner --list-tests-json`), so all jobs agree, and
+`run in-process` re-lists each shard before running it and refuses to start
+when the plan and the checkout disagree.
 
 ## Serving files
 
@@ -221,8 +265,49 @@ and a JSON member that size would make every commit huge. Publish also gives
 every index point at the current WPT revision the same corpus denominator. An
 older point then cannot show a fall that only changed the denominator. A WPT pin
 bump makes the diff incomparable, and publish says so instead of reporting
-phantom fixes. The `CI` workflow publishes this on a push to `main` and commits
-the result to `tinybrowser-dev/tinybrowser-wpt-results`.
+phantom fixes.
+
+## CI tiers
+
+`.github/workflows/ci.yml` runs three tiers.
+
+A pull request to `main` runs the fast tier: the `tools/check clippy` gate,
+`cargo test --workspace`, the wasm and Android cross-checks, packages, the
+blitz fork tests, the macOS and Windows sandbox job, and the Playwright
+upstream gate when the changed paths reach the browser. The fast tier never
+runs WPT.
+
+Add the `full-wpt` label to a pull request to run the WPT stage too; create it
+once with `gh label create full-wpt` if the repository lacks it. The job
+summary holds the regression summary against the published history. The report
+never fails the check and never pushes: it publishes into a scratch clone of
+`tinybrowser-dev/tinybrowser-wpt-results`. Pull requests from forks get a
+read-only token and no secrets.
+
+A push to `main` runs every suite, publishes the record, and commits it to
+`tinybrowser-dev/tinybrowser-wpt-results`. When the diff names regressions, the
+same job opens the issue labelled `wpt-regression`, or comments on the open
+one. The body names the commit, the previous scored commit, the compare range,
+and the regressed tests (truncated). CI closes nothing; close the issue when
+the regressions are fixed. A newer push to `main` cancels the run still in
+progress, so a burst of merges costs one run.
+
+`workflow_dispatch` on any branch runs every suite like a push to `main` and
+prints the diff against the published `main` baseline in the job summary.
+
+## Train runs
+
+To land several pull requests at once, merge them onto an integration branch
+and dispatch CI on that branch:
+
+```sh
+gh workflow run ci.yml --ref integration-wave
+```
+
+Read the regression diff in the run summary. Bisect only when the diff shows a
+regression, then fast-forward `main` onto the integration branch. One dispatch
+costs one full run instead of one per pull request, and the diff is against the
+last scored `main` commit.
 
 ## Timeouts
 

@@ -52,13 +52,15 @@ import re
 import shlex
 import shutil
 import signal
+import queue
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +74,18 @@ from results import (
     rerun_status,
     summarize,
     summary_main,
+    wpt_report_binary,
     write_corpus,
+)
+from sharding import (
+    lane_weights,
+    load_timing,
+    normalize_roots,
+    overlapping,
+    report_totals,
+    shard_paths,
+    timing_key,
+    timings_main,
 )
 from timeouts import DEFAULT_TIMEOUT, EXTRA_TIMEOUT, LONG_TIMEOUT
 from wpt_profile import print_timeline, profile_main
@@ -1118,6 +1131,16 @@ def run_main(options: Options, argv: list[str]) -> int:
 
 
 def webdriver_main(options: Options, argv: list[str]) -> int:
+    request = extract_shards(argv)
+    if request.error:
+        return die("run webdriver", request.error, 2)
+    if request.workers:
+        return die(
+            "run webdriver",
+            "--workers is for the in-process lane; upstream --processes drives this one",
+            2,
+        )
+    argv, shards, chosen = request.argv, request.total, request.chosen
     selection = selection_lane(argv)
     if selection is not None:
         argv = [
@@ -1177,6 +1200,40 @@ def webdriver_main(options: Options, argv: list[str]) -> int:
     paths, final, error = hoist_paths_after_test_types(paths, final)
     if error:
         return die("run webdriver", error, 2)
+    if shards > 1:
+        if len(chosen) != 1:
+            return die(
+                "run webdriver",
+                "one job runs one --shard; pass a single index",
+                2,
+            )
+        include = webdriver_shard(
+            wpt,
+            exe,
+            binary,
+            [*paths, *final],
+            paths,
+            options,
+            selection,
+            shards,
+            chosen[0],
+        )
+        if include is None:
+            return 1
+        try:
+            return run_wpt(
+                wpt,
+                venv,
+                exe,
+                binary,
+                [*paths, *final, "--include-file", str(include)],
+                manifest,
+                record,
+                options,
+                selection,
+            )
+        finally:
+            include.unlink(missing_ok=True)
     return run_wpt(
         wpt,
         venv,
@@ -1188,6 +1245,130 @@ def webdriver_main(options: Options, argv: list[str]) -> int:
         options,
         selection,
     )
+
+
+def webdriver_shard(
+    wpt: Path,
+    exe: Path,
+    binary: Path,
+    final: list[str],
+    paths: list[str],
+    options: Options,
+    selection: str | None,
+    shards: int,
+    index: int,
+) -> Path | None:
+    """Writes the include file that selects one duration-balanced shard.
+
+    The listing comes from wptrunner itself, so the shard plan covers exactly
+    the tests the run would have selected: the lane split, test types, excludes,
+    and manifest are the ones the run gets.
+    """
+    try:
+        listed = wpt_selection(wpt, exe, binary, final, options, selection)
+    except ShardFailure as failure:
+        eprint(f"wpt: run webdriver: {failure}")
+        return None
+    if not listed:
+        eprint("wpt: run webdriver: no tests selected")
+        return None
+    weights, default = lane_weights(load_timing(), "webdriver")
+    try:
+        plan = shard_paths(listed, shards, weights, default, paths)
+    except ValueError as error:
+        eprint(f"wpt: run webdriver: {error}")
+        return None
+    shard = plan[index - 1]
+    if not shard.paths:
+        eprint(f"wpt: run webdriver: shard {index}/{shards} selects no test")
+        return None
+    eprint(
+        f"wpt: webdriver shard {index}/{shards}: {len(shard.tests)} tests, "
+        f"{len(shard.paths)} paths, {shard.weight_ms / 1000:.0f}s modelled"
+    )
+    handle = tempfile.NamedTemporaryFile(
+        "w", prefix="wpt-webdriver-shard-", suffix=".txt", delete=False
+    )
+    with handle:
+        handle.write("\n".join(shard.paths))
+        handle.write("\n")
+    return Path(handle.name)
+
+
+def wpt_selection(
+    wpt: Path,
+    exe: Path,
+    binary: Path,
+    final: list[str],
+    options: Options,
+    selection: str | None,
+) -> list[str]:
+    """The test ids wptrunner would run for these flags, without running one."""
+    inner = [*inner_flags(wpt, options)]
+    if selection is not None:
+        inner.append(selection_flag(selection))
+    inner.extend(
+        [
+            "--",
+            "--binary",
+            str(binary),
+            "tinybrowser",
+            "--list-tests-json",
+            *final,
+        ]
+    )
+    try:
+        result = subprocess.run(
+            [str(exe), str(CLI), "_inner", *inner],
+            cwd=str(wpt),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise ShardFailure(f"cannot run {exe}: {error}") from error
+    if result.returncode != 0:
+        tail = "\n".join(result.stderr.strip().splitlines()[-10:])
+        raise ShardFailure(
+            f"cannot list the selection (exit {result.returncode}):\n{tail}"
+        )
+    data = _listing_json(result.stdout)
+    tests: set[str] = set()
+    for subsuite in data.values():
+        if not isinstance(subsuite, dict):
+            continue
+        for typed in subsuite.values():
+            if not isinstance(typed, dict):
+                continue
+            for test, meta in typed.items():
+                if isinstance(meta, dict) and meta.get("disabled"):
+                    continue
+                tests.add(test)
+    return sorted(tests)
+
+
+def _listing_json(stdout: str) -> dict[str, Any]:
+    """The `--list-tests-json` object, tolerating a log line around it.
+
+    The listing is a subsuite object whose members are test-type objects, so a
+    log line that happens to hold JSON of another shape is skipped instead of
+    read as an empty selection.
+    """
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(stdout):
+        if char != "{":
+            continue
+        try:
+            candidate, _ = decoder.raw_decode(stdout, index)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(candidate, dict)
+            and candidate
+            and all(isinstance(value, dict) for value in candidate.values())
+        ):
+            return candidate
+    raise ShardFailure("the selection listing printed no JSON object")
 
 
 def selection_lane(argv: list[str]) -> str | None:
@@ -1262,6 +1443,10 @@ def in_process_main(options: Options, argv: list[str]) -> int:
             "--score summarizes a webdriver run; use `score --report FILE`",
             2,
         )
+    request = extract_shards(argv)
+    if request.error:
+        return die("run in-process", request.error, 2)
+    argv, shards, chosen = request.argv, request.total, request.chosen
     wpt = resolve_wpt_root(options)
     if not (wpt / "wpt").is_file():
         eprint(f"WPT checkout not found at {wpt}")
@@ -1293,11 +1478,134 @@ def in_process_main(options: Options, argv: list[str]) -> int:
         ]
         for prefix in in_process_excludes(harness_paths(argv)):
             policy.extend(["--exclude", prefix])
+        if shards > 1:
+            return in_process_shards(
+                binary, wpt, policy, argv, shards, chosen, request.workers
+            )
         with tempfile.TemporaryDirectory(prefix="wpt-harness-journal-") as scratch:
             journal = Path(scratch) / "journal.jsonl"
             return run_harness_windows(binary, wpt, policy, argv, journal)
     finally:
         sidecar.stop()
+
+
+def in_process_shards(
+    binary: Path,
+    wpt: Path,
+    policy: list[str],
+    argv: list[str],
+    shards: int,
+    chosen: list[int],
+    workers: int,
+) -> int:
+    """Runs duration-balanced shards of one chunk with a work-stealing pool.
+
+    Each shard keeps the one-file-in-flight journal rule in its own process, so
+    an abort still costs one verdict. A job owns more shards than processes, and
+    a process takes the next shard when it finishes rather than being tied to
+    one, so a shard that runs longer than its model costs one tail instead of a
+    whole runner's wall time. The processes share this process's wptserve
+    sidecar and stay below the runner's CPU count, so no file runs beside the
+    sidecar on a core it needs.
+    """
+    report = opt_value(argv, "--report")
+    if report is None:
+        return die("run in-process", "--shards needs --report", 2)
+    for flag in ("--baseline", "--offset", "--limit"):
+        if flag in argv or any(arg.startswith(f"{flag}=") for arg in argv):
+            return die("run in-process", f"--shards does not combine with {flag}", 2)
+    flags = harness_flags_without_output(argv)
+    paths = harness_paths(argv)
+    try:
+        selected = harness_selection(binary, wpt, policy, [*flags, *paths])
+    except ShardFailure as failure:
+        return die("run in-process", str(failure))
+    if not selected:
+        return die("run in-process", "no tests selected", 2)
+    weights, default = lane_weights(load_timing(), "in_process")
+    try:
+        plan = shard_paths(selected, shards, weights, default, paths)
+    except ValueError as error:
+        return die("run in-process", str(error))
+    pool = min(max(1, workers or default_workers()), len(chosen))
+    slice_paths = [path for index in chosen for path in plan[index - 1].paths]
+    planned = sorted(test for index in chosen for test in plan[index - 1].tests)
+    if slice_paths:
+        try:
+            listed = harness_selection(binary, wpt, policy, [*flags, *slice_paths])
+        except ShardFailure as failure:
+            return die("run in-process", str(failure))
+        listed_keys = {timing_key(test) for test in listed}
+        if sorted(listed_keys) != planned:
+            missing = sorted(set(planned) - listed_keys)
+            extra = sorted(listed_keys - set(planned))
+            eprint(
+                f"wpt: shards {chosen[0]}-{chosen[-1]}: the plan and the "
+                f"checkout disagree ({len(missing)} missing, {len(extra)} extra)"
+            )
+            for test in missing[:5]:
+                eprint(f"wpt:   missing {test}")
+            for test in extra[:5]:
+                eprint(f"wpt:   extra {test}")
+            return 1
+    window = WINDOW_TESTS
+    with tempfile.TemporaryDirectory(prefix="wpt-shards-") as scratch:
+        workdir = Path(scratch)
+
+        def run_shard(index: int) -> int:
+            shard = plan[index - 1]
+            part = workdir / f"part-{index}.json"
+            journal = workdir / f"journal-{index}.jsonl"
+            log = workdir / f"log-{index}.log"
+            eprint(
+                f"wpt: shard {index}/{shards}: {len(shard.tests)} tests, "
+                f"{len(shard.paths)} paths, {shard.weight_ms / 1000:.0f}s modelled"
+            )
+            if not shard.paths:
+                part.write_text(json.dumps({"results": []}))
+                return 0
+            with log.open("w") as stream:
+                return run_harness_windows(
+                    binary,
+                    wpt,
+                    policy,
+                    [*flags, *shard.paths, "--report", str(part)],
+                    journal,
+                    window=window,
+                    stream=stream,
+                )
+
+        work: queue.Queue[int] = queue.Queue()
+        for index in chosen:
+            work.put(index)
+        codes: dict[int, int] = {}
+
+        def drain() -> None:
+            while True:
+                try:
+                    index = work.get_nowait()
+                except queue.Empty:
+                    return
+                codes[index] = run_shard(index)
+
+        with ThreadPoolExecutor(max_workers=pool) as executor:
+            futures = [executor.submit(drain) for _ in range(pool)]
+            for future in futures:
+                future.result()
+        for index in chosen:
+            log = workdir / f"log-{index}.log"
+            if log.is_file():
+                sys.stdout.write(log.read_text(errors="replace"))
+                sys.stdout.flush()
+        failed = [index for index in chosen if codes.get(index, 1) != 0]
+        if failed:
+            return die(
+                "run in-process",
+                f"shard(s) {', '.join(str(index) for index in failed)} did not finish",
+                codes.get(failed[0], 1),
+            )
+        parts = [workdir / f"part-{index}.json" for index in chosen]
+        return merge_shard_reports(parts, Path(report).resolve())
 
 
 class SidecarProcess:
@@ -1449,8 +1757,177 @@ def harness_paths(argv: list[str]) -> list[str]:
 WINDOW_TESTS = 600
 
 
+class ShardFailure(Exception):
+    """A sharded lane could not complete: selection, run, or merge."""
+
+
+def parse_shard_range(value: str) -> list[int]:
+    if "-" in value:
+        first, _, last = value.partition("-")
+        if not first.isdigit() or not last.isdigit():
+            raise ValueError(f"--shard {value} is not FIRST or FIRST-LAST")
+        start, end = int(first), int(last)
+        if start < 1 or end < start:
+            raise ValueError(f"--shard {value} is not an ascending 1-based range")
+        return list(range(start, end + 1))
+    if not value.isdigit() or int(value) < 1:
+        raise ValueError(f"--shard {value} is not a 1-based index")
+    return [int(value)]
+
+
+@dataclass
+class ShardRequest:
+    """The shard flags of a lane call, taken out of its argv."""
+
+    argv: list[str]
+    total: int = 1
+    chosen: list[int] = field(default_factory=list)
+    workers: int = 0
+    error: str | None = None
+
+
+def default_workers() -> int:
+    """Concurrent harness processes for a sharded in-process run.
+
+    Four processes on a four-vCPU runner leave the wptserve sidecar and the
+    journaling parent without a core: a pinned-CPU slice of 73 files capped 7 of
+    them at four processes against 5 alone, and summed per-test time rose 26%
+    (69.9 s against 55.4 s). Three processes capped 5, the same as one, and cost
+    5% (58.4 s). Three is therefore the whole CPU budget a runner needs to give
+    this lane.
+    """
+    return max(1, min(3, os.cpu_count() or 1))
+
+
+def extract_shards(argv: list[str]) -> ShardRequest:
+    """Takes `--shards N`, `--shard FIRST[-LAST]`, and `--workers P` out of argv."""
+    request = ShardRequest(argv=[])
+    chosen: list[int] | None = None
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            request.argv.extend(argv[index:])
+            break
+        name, _, inline = arg.partition("=")
+        if name in ("--shards", "--shard", "--workers"):
+            if inline:
+                value = inline
+                step = 1
+            else:
+                if index + 1 >= len(argv):
+                    request.error = f"{name} needs a value"
+                    return request
+                value = argv[index + 1]
+                step = 2
+            if name == "--shards":
+                if not value.isdigit() or int(value) < 1:
+                    request.error = "--shards needs a count of at least 1"
+                    return request
+                request.total = int(value)
+            elif name == "--workers":
+                if not value.isdigit() or int(value) < 1:
+                    request.error = "--workers needs a count of at least 1"
+                    return request
+                request.workers = int(value)
+            else:
+                try:
+                    chosen = parse_shard_range(value)
+                except ValueError as error:
+                    request.error = str(error)
+                    return request
+            index += step
+            continue
+        request.argv.append(arg)
+        index += 1
+    if chosen is None:
+        if request.total > 1:
+            request.error = "--shards needs --shard FIRST-LAST"
+            return request
+        chosen = [1]
+    outside = [number for number in chosen if number > request.total]
+    if outside:
+        request.error = f"--shard {outside[0]} is outside --shards {request.total}"
+        return request
+    request.chosen = sorted(set(chosen))
+    return request
+
+
+def harness_flags_without_output(argv: list[str]) -> list[str]:
+    """The base harness flags of a lane call, minus paths, windows, and output.
+
+    A shard re-uses the caller's selection flags (excludes, budgets, chunk
+    filters) but must add its own paths and write its own report instead of the
+    caller's.
+    """
+    driver_flags = {
+        "--report",
+        "--baseline",
+        "--journal",
+        "--stale",
+        "--offset",
+        "--limit",
+    }
+    kept: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            break
+        name = arg.split("=", 1)[0]
+        if name in HARNESS_VALUE_FLAGS and "=" not in arg:
+            if name not in driver_flags:
+                kept.extend(argv[index : index + 2])
+            index += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            kept.append(arg)
+        index += 1
+    return kept
+
+
+def harness_selection(
+    binary: Path, wpt: Path, policy: list[str], flags: list[str]
+) -> list[str]:
+    """The test URLs the same flags select, without running one."""
+    command = [str(binary), "--wpt-root", str(wpt), *policy, *flags, "--list"]
+    try:
+        result = subprocess.run(
+            command, cwd=str(ROOT), check=False, capture_output=True, text=True
+        )
+    except OSError as error:
+        raise ShardFailure(f"cannot run {binary}: {error}") from error
+    if result.returncode != 0:
+        raise ShardFailure(
+            f"cannot list the selection (exit {result.returncode}): "
+            f"{result.stderr.strip().splitlines()[-1] if result.stderr.strip() else ''}"
+        )
+    selected: list[str] = []
+    for line in result.stdout.splitlines():
+        _, _, relative = line.partition("\t")
+        if relative:
+            selected.append(relative)
+    return selected
+
+
+def merge_shard_reports(parts: list[Path], out: Path) -> int:
+    binary = wpt_report_binary()
+    command = [str(binary), "merge", "--out", str(out), *map(str, parts)]
+    try:
+        return subprocess.run(command, cwd=str(ROOT), check=False).returncode
+    except OSError as error:
+        eprint(f"wpt: cannot run {binary}: {error}")
+        return 1
+
+
 def run_harness_windows(
-    binary: Path, wpt: Path, policy: list[str], argv: list[str], journal: Path
+    binary: Path,
+    wpt: Path,
+    policy: list[str],
+    argv: list[str],
+    journal: Path,
+    window: int = WINDOW_TESTS,
+    stream: Any = None,
 ) -> int:
     """Runs the selection in windows, each in a fresh process.
 
@@ -1469,7 +1946,7 @@ def run_harness_windows(
     end = total if base_limit is None else min(total, base_limit)
     position = 0
     while position < end:
-        size = min(WINDOW_TESTS, end - position)
+        size = min(window, end - position)
         code = run_harness_supervised(
             binary,
             wpt,
@@ -1482,6 +1959,7 @@ def run_harness_windows(
                 str(size),
             ],
             journal,
+            stream,
         )
         if code != 0:
             return code
@@ -1545,7 +2023,12 @@ def harness_selection_count(
 
 
 def run_harness_supervised(
-    binary: Path, wpt: Path, policy: list[str], argv: list[str], journal: Path
+    binary: Path,
+    wpt: Path,
+    policy: list[str],
+    argv: list[str],
+    journal: Path,
+    stream: Any = None,
 ) -> int:
     """Runs the harness until every selected file has a verdict.
 
@@ -1578,7 +2061,9 @@ def run_harness_supervised(
         ]
         eprint("wpt: " + " ".join(command))
         try:
-            code = subprocess.run(command, cwd=str(ROOT), check=False).returncode
+            code = subprocess.run(
+                command, cwd=str(ROOT), check=False, stdout=stream, stderr=stream
+            ).returncode
         except OSError as error:
             return die("run in-process", f"cannot run {binary}: {error}")
         if code == 0:
@@ -2366,6 +2851,115 @@ def _selftest() -> None:
     _selftest_merge()
     _selftest_publish()
     _selftest_summary()
+    _selftest_shards()
+
+
+def _selftest_shards() -> None:
+    """The shard split covers every test once and the parsers reject junk."""
+    request = extract_shards(["dom/", "--shards", "4", "--shard", "2-3"])
+    assert request.error is None
+    assert (request.argv, request.total, request.chosen, request.workers) == (
+        ["dom/"],
+        4,
+        [2, 3],
+        0,
+    )
+    assert extract_shards(["--shard=7", "--shards=8"]).chosen == [7]
+    assert extract_shards(["dom/", "--workers", "3"]).workers == 3
+    assert extract_shards(["--workers=2"]).workers == 2
+    assert extract_shards(["dom/", "--workers", "0"]).error is not None
+    assert extract_shards(["--workers"]).error is not None
+    request = extract_shards(["dom/"])
+    assert request.error is None
+    assert (request.total, request.chosen, request.workers) == (1, [1], 0)
+    assert extract_shards(["--shards", "4"]).error is not None
+    assert extract_shards(["--shards", "2", "--shard", "3"]).error is not None
+    assert extract_shards(["--shards", "2", "--shard", "0"]).error is not None
+    assert extract_shards(["--shards", "2", "--shard", "2-1"]).error is not None
+    assert extract_shards(["--shard"]).error is not None
+    assert 1 <= default_workers() <= 3
+    assert harness_flags_without_output(
+        [
+            "dom/",
+            "--report",
+            "out.json",
+            "--jobs",
+            "1",
+            "--exclude=worker",
+            "--offset",
+            "6",
+        ]
+    ) == ["--jobs", "1", "--exclude=worker"]
+
+    weights = {
+        "css/heavy/a.html": 9000.0,
+        "css/heavy/b.html": 9000.0,
+        "css/light/c.html": 10.0,
+        "dom/x.html": 3000.0,
+        "root.html": 500.0,
+    }
+    tests = [f"/{name}" for name in weights]
+    bins = shard_paths(tests, 3, weights, 20.0)
+    covered = [test for shard in bins for test in shard.tests]
+    assert sorted(covered) == sorted(name for name in weights)
+    assert len(covered) == len(set(covered))
+    assert all(shard.paths for shard in bins)
+    assert overlapping([path for shard in bins for path in shard.paths]) is None
+    assert max(shard.weight_ms for shard in bins) <= 9500.0
+    assert all(test in weights for test in covered)
+
+    single = shard_paths(tests, 1, weights, 20.0)
+    assert single[0].tests == sorted(weights)
+
+    rooted = shard_paths(
+        ["/css/css-shadow/a.html", "/dom/ranges/b.html"],
+        1,
+        {},
+        1.0,
+        ["/css/css-shadow", "/dom/ranges"],
+    )
+    assert all(
+        path.startswith(("/css/css-shadow", "/dom/ranges")) for path in rooted[0].paths
+    )
+    single_file = shard_paths(
+        ["/dom/ranges/Range-set.html"], 1, {}, 1.0, ["/dom/ranges/Range-set.html"]
+    )
+    assert single_file[0].paths == ["/dom/ranges/Range-set.html"]
+    assert normalize_roots(["/dom/ranges", "/dom"]) == ["dom"]
+    assert normalize_roots(["/dom", "/dom/ranges/"]) == ["dom"]
+    assert normalize_roots(["/"]) == [""]
+    assert normalize_roots([]) == [""]
+
+    with tempfile.TemporaryDirectory() as scratch:
+        report = Path(scratch) / "report.json"
+        report.write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {"test": "/a/x.html?1-2", "duration": 1500},
+                        {"test": "/a/x.html?2-3", "duration": 700},
+                        {"test": "/a/y.html", "duration": 200},
+                        {"test": "/a/z.html", "duration": 50},
+                    ]
+                }
+            )
+        )
+        totals, default, _ = report_totals([report])
+        assert totals["a/x.html"] == 2200
+        assert totals["a/y.html"] == 200
+        assert default == 50
+
+    variants = shard_paths(["/a.html?x", "/a.html?y", "/b/c.html"], 2, {}, 1.0)
+    assert sorted(test for shard in variants for test in shard.tests) == [
+        "a.html",
+        "b/c.html",
+    ]
+
+    unknown = shard_paths(["/new/dir/a.html", "/new/dir/b.html"], 2, {}, 50.0)
+    assert sorted(test for shard in unknown for test in shard.tests) == [
+        "new/dir/a.html",
+        "new/dir/b.html",
+    ]
 
 
 def _selftest_profile() -> None:
@@ -2895,6 +3489,11 @@ Lanes — `run <lane>`, required, one executor each:
     rendered pixels. Testdriver files are never selected: `run webdriver`
     owns exactly the files this lane cannot run.
     --total-chunks N --this-chunk K splits by source directory.
+    --shards N --shard FIRST-LAST splits by measured duration and runs the
+    named shards through a pool of --workers harness processes, taking the next
+    shard when one ends, then merges their reports; CI uses it to keep the
+    runner's CPUs busy without oversubscribing them. Weights come from
+    tools/wpt/timing.json.gz, rebuilt by `timings`.
     A file that aborts the engine is one ERROR or TIMEOUT: the runner journals
     each file and this command restarts it until the selection is complete.
     The journal keeps one file in flight, so --jobs is accepted but ignored.
@@ -2974,10 +3573,22 @@ Utilities:
   manifest
     Build MANIFEST.json once per chunked CI run, so chunk jobs can skip the
     tree walk. Locally, rerun it after editing the WPT checkout.
+  timings --in-process REPORT... --webdriver REPORT...
+    Rebuild tools/wpt/timing.json.gz from one CI run's `wpt-report-*` chunk
+    reports. The table holds the slow tests only; sharding uses it to give
+    every job a similar wall time, and a test missing from it still runs.
   overnight [--save-report FILE] [--dry-run] [-- runner...]
     Full-suite run + score. Long; needs explicit approval per AGENTS.md.
   selftest
     Pure-function checks (worker filter, classify, arg grammars).
+
+Shard flags (`run in-process`, `run webdriver`):
+  --shards N            split the selection into N duration-balanced shards
+  --shard FIRST[-LAST]  run these 1-based shards; in-process hands them to a
+                        pool of --workers harness processes that take the next
+                        shard when one ends, webdriver runs one per process
+  --workers P           in-process harness processes for the pool (default 3:
+                        one CPU stays free for the wptserve sidecar)
 
 Harness flags (any subcommand, before `--`):
   --binary PATH          use a prebuilt browser binary as-is
@@ -3038,6 +3649,8 @@ def main(argv: list[str] | None = None) -> int:
         return baseline_main(options, args)
     if command == "manifest":
         return manifest_main(options, args)
+    if command == "timings":
+        return timings_main(args)
     if command == "overnight":
         return overnight_main(options, args)
     if command == "_inner":
