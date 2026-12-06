@@ -579,23 +579,17 @@ pub(crate) fn fire_node_error(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-set-ready
-pub(crate) fn font_face_settled(
-    ctx: &Ctx<'_>,
-    sheet: u64,
-    path: Vec<usize>,
-    loaded: bool,
-) -> Result<()> {
+pub(crate) fn font_face_settled(ctx: &Ctx<'_>, id: u64, loaded: bool) -> Result<()> {
     let hook: Option<Function> = crate::js::bridge::object(ctx)?.get("__tbFontFaceSettled")?;
     let Some(hook) = hook else {
         return Ok(());
     };
     #[expect(
         clippy::cast_precision_loss,
-        reason = "sheet ids and rule indices stay inside the exact integer range of f64"
+        reason = "font face rule ids stay inside the exact integer range of f64"
     )]
     {
-        let path: Vec<_> = path.into_iter().map(|index| index as f64).collect();
-        hook.call((sheet as f64, path, loaded))
+        hook.call((id as f64, loaded))
     }
 }
 

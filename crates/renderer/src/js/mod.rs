@@ -1375,15 +1375,10 @@ impl JsRealm {
         })
     }
 
-    pub(crate) fn font_face_settled(
-        &self,
-        sheet: u64,
-        path: Vec<usize>,
-        loaded: bool,
-    ) -> Result<(), JsError> {
+    pub(crate) fn font_face_settled(&self, id: u64, loaded: bool) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
-                bindings::font_face_settled(&ctx, sheet, path, loaded)?;
+                bindings::font_face_settled(&ctx, id, loaded)?;
                 Ok(())
             })
         })
