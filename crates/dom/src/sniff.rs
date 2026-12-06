@@ -127,11 +127,8 @@ fn bom_prefix(bytes: &[u8]) -> bool {
 // https://mimesniff.spec.whatwg.org/#parse-a-mime-type
 // https://encoding.spec.whatwg.org/#concept-encoding-get
 fn charset_from_content_type(content_type: &str) -> Option<&'static encoding_rs::Encoding> {
-    let parsed = parse_mime_type(content_type)?;
-    let (_, value) = parsed
-        .parameters
-        .iter()
-        .find(|(name, _)| name == "charset")?;
+    let parsed = net::mime::parse_mime_type(content_type)?;
+    let value = parsed.parameter("charset")?;
     // https://encoding.spec.whatwg.org/#concept-encoding-get
     encoding_rs::Encoding::for_label(
         value
@@ -179,48 +176,43 @@ pub struct MimeGuard {
 #[must_use]
 pub fn sniff_mime(
     header: &[u8],
-    supplied: Option<&str>,
+    supplied: Option<&MimeType>,
     no_sniff: bool,
     apache_bug: bool,
 ) -> String {
-    let parsed = supplied.and_then(parse_mime_type);
-    if parsed
-        .as_ref()
-        .is_some_and(|mime| mime.html() || mime.xml())
-    {
-        return supplied.unwrap_or("text/html").to_owned();
+    if supplied.is_some_and(|mime| mime.html() || mime.xml()) {
+        return supplied.map_or_else(|| "text/html".to_owned(), MimeType::serialize);
     }
-    let unknown = parsed.is_none()
-        || parsed.as_ref().is_some_and(|mime| {
-            matches!(
-                mime.essence.as_str(),
-                "unknown/unknown" | "application/unknown" | "*/*"
-            )
-        });
+    let unknown = supplied.is_none_or(|mime| {
+        matches!(
+            mime.essence(),
+            "unknown/unknown" | "application/unknown" | "*/*"
+        )
+    });
     if unknown {
         return identify_unknown(header, !no_sniff);
     }
     if no_sniff {
-        return supplied.unwrap_or_default().to_owned();
+        return supplied.map_or_else(String::new, MimeType::serialize);
     }
     if apache_bug {
         return text_or_binary(header).to_owned();
     }
-    if parsed
-        .as_ref()
-        .is_some_and(|mime| mime.image() && supported_image(&mime.essence))
+    if let Some(mime) = supplied
+        && mime.image()
+        && supported_image(mime.essence())
         && let Some(matched) = match_image(header)
     {
         return matched.to_owned();
     }
-    if parsed
-        .as_ref()
-        .is_some_and(|mime| mime.av() && supported_av(&mime.essence))
+    if let Some(mime) = supplied
+        && mime.av()
+        && supported_av(mime.essence())
         && let Some(matched) = match_av(header)
     {
         return matched.to_owned();
     }
-    supplied.unwrap_or_default().to_owned()
+    supplied.map_or_else(String::new, MimeType::serialize)
 }
 
 #[must_use]
@@ -250,232 +242,21 @@ pub fn headers_nosniff(headers: &[(String, String)]) -> bool {
 
 // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
 // https://mimesniff.spec.whatwg.org/#supplied-mime-type-detection-algorithm
-#[must_use]
-pub fn extract_mime_type(value: &str) -> Option<String> {
-    let mut mime_type: Option<MimeType> = None;
-    let mut essence: Option<String> = None;
-    let mut charset: Option<String> = None;
-    for item in net::split_header_value(value) {
-        let Some(mut parsed) = parse_mime_type(&item) else {
-            continue;
-        };
-        if parsed.essence == "*/*" {
-            continue;
-        }
-        if essence.as_deref() == Some(parsed.essence.as_str()) {
-            if !parsed.parameters.iter().any(|(name, _)| name == "charset")
-                && let Some(propagated) = charset.clone()
-            {
-                parsed.parameters.push(("charset".to_owned(), propagated));
-            }
-        } else {
-            charset = parsed
-                .parameters
-                .iter()
-                .find(|(name, _)| name == "charset")
-                .map(|(_, value)| value.clone());
-            essence = Some(parsed.essence.clone());
-        }
-        mime_type = Some(parsed);
-    }
-    mime_type.map(|mime| mime.serialize())
-}
-
-// https://mimesniff.spec.whatwg.org/#mime-type-representation
-struct MimeType {
-    essence: String,
-    // https://mimesniff.spec.whatwg.org/#parse-a-mime-type
-    parameters: Vec<(String, String)>,
-}
-
-impl MimeType {
-    fn html(&self) -> bool {
-        self.essence == "text/html"
-    }
-
-    fn xml(&self) -> bool {
-        let subtype = self
-            .essence
-            .split_once('/')
-            .map_or("", |(_, subtype)| subtype);
-        subtype == "xml" || subtype.ends_with("+xml")
-    }
-
-    fn image(&self) -> bool {
-        self.essence.starts_with("image/")
-    }
-
-    fn av(&self) -> bool {
-        self.essence.starts_with("audio/")
-            || self.essence.starts_with("video/")
-            || self.essence == "application/ogg"
-    }
-
-    // https://mimesniff.spec.whatwg.org/#serialize-a-mime-type
-    fn serialize(&self) -> String {
-        let mut serialization = self.essence.clone();
-        for (name, value) in &self.parameters {
-            serialization.push(';');
-            serialization.push_str(name);
-            serialization.push('=');
-            if value.is_empty() || !is_http_token(value) {
-                serialization.push('"');
-                for character in value.chars() {
-                    if character == '"' || character == '\\' {
-                        serialization.push('\\');
-                    }
-                    serialization.push(character);
-                }
-                serialization.push('"');
-            } else {
-                serialization.push_str(value);
-            }
-        }
-        serialization
-    }
-}
-
-// https://mimesniff.spec.whatwg.org/#parse-a-mime-type
-fn parse_mime_type(input: &str) -> Option<MimeType> {
-    let characters: Vec<char> = trim_http_ws(input).chars().collect();
-    let mut position = 0;
-
-    let mut kind = String::new();
-    while position < characters.len() && characters[position] != '/' {
-        kind.push(characters[position]);
-        position += 1;
-    }
-    if kind.is_empty() || !is_http_token(&kind) || position == characters.len() {
-        return None;
-    }
-    position += 1;
-
-    let mut subtype = String::new();
-    while position < characters.len() && characters[position] != ';' {
-        subtype.push(characters[position]);
-        position += 1;
-    }
-    while subtype.chars().last().is_some_and(is_http_whitespace) {
-        subtype.pop();
-    }
-    if subtype.is_empty() || !is_http_token(&subtype) {
-        return None;
-    }
-
-    let mut parameters: Vec<(String, String)> = Vec::new();
-    while position < characters.len() {
-        position += 1;
-        while position < characters.len() && is_http_whitespace(characters[position]) {
-            position += 1;
-        }
-        let mut name = String::new();
-        while position < characters.len()
-            && characters[position] != ';'
-            && characters[position] != '='
-        {
-            name.push(characters[position]);
-            position += 1;
-        }
-        let name = name.to_ascii_lowercase();
-        if position < characters.len() {
-            if characters[position] == ';' {
-                continue;
-            }
-            position += 1;
-        }
-        if position == characters.len() {
-            break;
-        }
-        let value = if characters[position] == '"' {
-            let value = collect_http_quoted_string(&characters, &mut position);
-            while position < characters.len() && characters[position] != ';' {
-                position += 1;
-            }
-            value
-        } else {
-            let mut value = String::new();
-            while position < characters.len() && characters[position] != ';' {
-                value.push(characters[position]);
-                position += 1;
-            }
-            while value.chars().last().is_some_and(is_http_whitespace) {
-                value.pop();
-            }
-            if value.is_empty() {
-                continue;
-            }
-            value
-        };
-        if !name.is_empty()
-            && is_http_token(&name)
-            && value.chars().all(is_http_quoted_string_token)
-            && !parameters.iter().any(|(existing, _)| *existing == name)
-        {
-            // https://mimesniff.spec.whatwg.org/#parse-a-mime-type
-            let value = if name == "charset" {
-                value.to_ascii_lowercase()
-            } else {
-                value
-            };
-            parameters.push((name, value));
-        }
-    }
-
-    Some(MimeType {
-        essence: format!(
-            "{}/{}",
-            kind.to_ascii_lowercase(),
-            subtype.to_ascii_lowercase()
-        ),
-        parameters,
-    })
-}
+pub use net::mime::{MimeType, extract_mime_type};
 
 // https://xhr.spec.whatwg.org/#the-overridemimetype(
 #[must_use]
 pub fn parse_serialized_mime_type(input: &str) -> String {
-    parse_mime_type(input).map_or_else(String::new, |mime| mime.serialize())
+    net::mime::parse_mime_type(input).map_or_else(String::new, |mime| mime.serialize())
 }
 
 #[must_use]
 pub fn mime_type_parts(input: &str) -> Option<(String, String)> {
-    let mime = parse_mime_type(input)?;
-    let boundary = mime
-        .parameters
-        .iter()
-        .find(|(name, _)| name == "boundary")
-        .map_or_else(String::new, |(_, value)| value.clone());
-    Some((mime.essence, boundary))
-}
-
-// https://fetch.spec.whatwg.org/#collect-an-http-quoted-string
-fn collect_http_quoted_string(characters: &[char], position: &mut usize) -> String {
-    *position += 1;
-    let mut value = String::new();
-    loop {
-        while *position < characters.len()
-            && characters[*position] != '"'
-            && characters[*position] != '\\'
-        {
-            value.push(characters[*position]);
-            *position += 1;
-        }
-        if *position == characters.len() {
-            return value;
-        }
-        let quote_or_backslash = characters[*position];
-        *position += 1;
-        if quote_or_backslash == '\\' {
-            if *position == characters.len() {
-                value.push('\\');
-                return value;
-            }
-            value.push(characters[*position]);
-            *position += 1;
-            continue;
-        }
-        return value;
-    }
+    let mime = net::mime::parse_mime_type(input)?;
+    Some((
+        mime.essence().to_owned(),
+        mime.parameter("boundary").unwrap_or_default().to_owned(),
+    ))
 }
 
 fn identify_unknown(header: &[u8], scriptable: bool) -> String {
@@ -765,48 +546,6 @@ fn is_whitespace_byte(byte: u8) -> bool {
 
 fn is_tag_terminating(byte: u8) -> bool {
     matches!(byte, 0x20 | 0x3E)
-}
-
-// https://fetch.spec.whatwg.org/#http-whitespace
-fn is_http_whitespace(character: char) -> bool {
-    matches!(character, '\t' | '\n' | '\r' | ' ')
-}
-
-fn trim_http_ws(value: &str) -> &str {
-    value.trim_matches(is_http_whitespace)
-}
-
-// https://mimesniff.spec.whatwg.org/#http-token-code-point
-fn is_http_token_char(character: char) -> bool {
-    character.is_ascii_alphanumeric()
-        || matches!(
-            character,
-            '!' | '#'
-                | '$'
-                | '%'
-                | '&'
-                | '\''
-                | '*'
-                | '+'
-                | '-'
-                | '.'
-                | '^'
-                | '_'
-                | '`'
-                | '|'
-                | '~'
-        )
-}
-
-fn is_http_token(value: &str) -> bool {
-    !value.is_empty() && value.chars().all(is_http_token_char)
-}
-
-// https://mimesniff.spec.whatwg.org/#http-quoted-string-token-code-point
-fn is_http_quoted_string_token(character: char) -> bool {
-    character == '\t'
-        || ('\u{20}'..='\u{7e}').contains(&character)
-        || ('\u{80}'..='\u{ff}').contains(&character)
 }
 
 const fn row(
@@ -1139,7 +878,7 @@ mod tests {
     }
 
     fn extracted(input: &str) -> Option<String> {
-        extract_mime_type(input)
+        extract_mime_type(input).map(|mime| mime.serialize())
     }
 
     #[test]

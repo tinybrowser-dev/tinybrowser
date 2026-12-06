@@ -116,28 +116,18 @@ fn never_sniffed(mime: &str) -> bool {
             .any(|suffix| mime.ends_with(suffix))
 }
 
-fn essence(mime_type: &str) -> String {
-    mime_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-}
-
 #[must_use]
-pub fn blocks(mime_type: Option<&str>, nosniff: bool, body: Option<&[u8]>) -> bool {
-    let Some(mime_type) = mime_type else {
+pub fn blocks(essence: Option<&str>, nosniff: bool, body: Option<&[u8]>) -> bool {
+    let Some(essence) = essence else {
         return false;
     };
-    let essence = essence(mime_type);
     if essence.is_empty() {
         return false;
     }
-    if opaque_safelisted(&essence) {
+    if opaque_safelisted(essence) {
         return false;
     }
-    match kind(&essence) {
+    match kind(essence) {
         Kind::NeverSniffed => return true,
         Kind::Html | Kind::Json | Kind::Xml | Kind::Plain => {
             if nosniff {

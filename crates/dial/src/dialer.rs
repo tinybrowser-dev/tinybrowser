@@ -337,7 +337,12 @@ pub fn orb_filter(request: &DialRequest, outcome: DialOutcome) -> DialOutcome {
         ResponseBody::Bytes(bytes) => Some(bytes.as_slice()),
         ResponseBody::Undecodable | ResponseBody::Streamed(_) => None,
     };
-    if net::orb::blocks(outcome.content_type.as_deref(), nosniff, body) {
+    let supplied = outcome
+        .content_type
+        .as_deref()
+        .and_then(net::mime::extract_mime_type);
+    let essence = supplied.as_ref().map(net::mime::MimeType::essence);
+    if net::orb::blocks(essence, nosniff, body) {
         return DialOutcome {
             content_type: None,
             headers: Vec::new(),

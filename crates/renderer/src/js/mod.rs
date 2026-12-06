@@ -1952,12 +1952,9 @@ impl JsRealm {
                 let parsed = url::Url::parse(&url).ok()?;
                 let body = if parsed.scheme() == "data" {
                     let (content_type, body) = crate::engine::decode_data_url_bounded(&url)?;
-                    let essence = content_type
-                        .split(';')
-                        .next()
-                        .unwrap_or(&content_type)
-                        .trim();
-                    if !javascript_mime_essence(essence) {
+                    if !crate::sniff::extract_mime_type(&content_type)
+                        .is_some_and(|mime| mime.is_javascript())
+                    {
                         return None;
                     }
                     body
@@ -1990,15 +1987,11 @@ impl JsRealm {
                     if !(200..300).contains(&outcome.status) {
                         return None;
                     }
-                    if let Some(content_type) = &outcome.content_type {
-                        let essence = content_type
-                            .split(';')
-                            .next()
-                            .unwrap_or(content_type)
-                            .trim();
-                        if !javascript_mime_essence(essence) {
-                            return None;
-                        }
+                    if let Some(content_type) = &outcome.content_type
+                        && !crate::sniff::extract_mime_type(content_type)
+                            .is_some_and(|mime| mime.is_javascript())
+                    {
+                        return None;
                     }
                     match outcome.body {
                         crate::protocol::ResponseBody::Bytes(body) => body,
@@ -3223,11 +3216,8 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
 
 pub(super) fn javascript_module_mime(typ: Option<&str>) -> bool {
     // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
-    let Some(mime) = typ.and_then(crate::sniff::extract_mime_type) else {
-        return false;
-    };
-    let essence = mime.split(';').next().unwrap_or(&mime);
-    javascript_mime_essence(essence)
+    typ.and_then(crate::sniff::extract_mime_type)
+        .is_some_and(|mime| mime.is_javascript())
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
@@ -3246,27 +3236,7 @@ pub(crate) fn classic_script_mime(typ: Option<&str>) -> bool {
 
 // https://html.spec.whatwg.org/multipage/scripting.html#javascript-mime-type-essence-match
 pub(crate) fn javascript_mime_essence(typ: &str) -> bool {
-    // https://mimesniff.spec.whatwg.org/#javascript-mime-type
-    [
-        "application/ecmascript",
-        "application/javascript",
-        "application/x-ecmascript",
-        "application/x-javascript",
-        "text/ecmascript",
-        "text/javascript",
-        "text/javascript1.0",
-        "text/javascript1.1",
-        "text/javascript1.2",
-        "text/javascript1.3",
-        "text/javascript1.4",
-        "text/javascript1.5",
-        "text/jscript",
-        "text/livescript",
-        "text/x-ecmascript",
-        "text/x-javascript",
-    ]
-    .iter()
-    .any(|essence| typ.eq_ignore_ascii_case(essence))
+    net::mime::is_javascript_essence(typ)
 }
 
 #[must_use]
@@ -3932,7 +3902,7 @@ fn mime_type_parts(value: String) -> Vec<String> {
 }
 
 fn extract_mime_type(value: String) -> String {
-    crate::sniff::extract_mime_type(&value).unwrap_or_default()
+    crate::sniff::extract_mime_type(&value).map_or_else(String::new, |mime| mime.serialize())
 }
 
 fn is_forbidden_request_header(name: String, value: String) -> bool {
@@ -3959,3 +3929,17 @@ crate::js::host_fn::host_fn!(wrap_extract_mime_type = extract_mime_type(value: S
 crate::js::host_fn::host_fn!(wrap_is_forbidden_request_header = is_forbidden_request_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_no_cors_safelisted_header = is_no_cors_safelisted_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_cors_safelisted_method = is_cors_safelisted_method(method: String) -> bool);
+
+#[cfg(test)]
+mod mime_tests {
+    use super::javascript_module_mime;
+
+    // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
+    #[test]
+    fn a_module_uses_the_extracted_mime_type_not_a_hand_split() {
+        assert!(javascript_module_mime(Some(
+            "text/plain, text/javascript; charset=utf-8"
+        )));
+        assert!(!javascript_module_mime(Some("text/javascript, text/plain")));
+    }
+}

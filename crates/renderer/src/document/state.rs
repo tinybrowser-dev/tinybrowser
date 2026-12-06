@@ -234,7 +234,7 @@ impl ResponseStage {
         let apache = self.mime_guard.http && raw.is_some_and(crate::sniff::apache_bug_content_type);
         self.content_type = Some(crate::sniff::sniff_mime(
             &self.sniff_header,
-            supplied.as_deref(),
+            supplied.as_ref(),
             self.mime_guard.no_sniff,
             apache,
         ));

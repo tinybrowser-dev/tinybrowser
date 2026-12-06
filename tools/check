@@ -180,6 +180,16 @@ run_protocol_core_guard() {
   return "$status"
 }
 
+run_mime_guard() {
+  local status=0
+  if grep -rnE "\b(content_type|mime|mime_type|supplied)\b[^;]*\.split\(';'\)" \
+    crates/renderer/src crates/net/src crates/dial/src crates/dom/src --include='*.rs'; then
+    echo "mime: parse a content type through net::mime instead of splitting it by hand" >&2
+    status=1
+  fi
+  return "$status"
+}
+
 case "${1:-clippy}" in
   clippy)
     tools/webidl/import --check
@@ -187,6 +197,7 @@ case "${1:-clippy}" in
     run_buffer_source_guard
     run_runtime_guard
     run_protocol_core_guard
+    run_mime_guard
     run_comments
     run_rust
     run_js
