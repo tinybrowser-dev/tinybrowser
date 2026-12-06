@@ -825,25 +825,31 @@ impl JsRealm {
     pub(crate) fn declare_module(
         &self,
         url: &str,
-    ) -> std::result::Result<Vec<Url>, modules::DynamicImportError> {
-        let kind = std::cell::Cell::new(modules::DynamicImportError::Parse);
+    ) -> std::result::Result<Vec<Url>, modules::ModuleError> {
+        let failure = std::cell::RefCell::new(None);
         let result = self.enter_script_url(url, || {
             self.with_budget(None, MicrotaskCheckpoint::Defer, || {
                 self.context
                     .with(|ctx| match modules::declare_cached(&ctx, url) {
                         Ok((_, requests)) => Ok(requests),
                         Err(error) => {
-                            if error.is_resolving() {
-                                kind.set(modules::DynamicImportError::Fetch);
+                            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+                            let caught = ctx.catch();
+                            if !caught.is_undefined() {
+                                *failure.borrow_mut() =
+                                    Some(rquickjs::Persistent::save(&ctx, caught));
                             }
-                            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-                            let _ = ctx.catch();
                             Err(error.into())
                         }
                     })
             })
         });
-        result.map_err(|_| kind.get())
+        match result {
+            Ok(requests) => Ok(requests),
+            Err(_) => Err(failure
+                .into_inner()
+                .map_or(modules::ModuleError::Fetch, modules::ModuleError::Script)),
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
@@ -905,20 +911,21 @@ impl JsRealm {
         &self,
         token: Persistent<Value<'static>>,
         specifier: &str,
-        error: modules::DynamicImportError,
+        error: modules::ModuleError,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let token = token.restore(&ctx)?;
                 match error {
-                    modules::DynamicImportError::Fetch => {
+                    modules::ModuleError::Fetch => {
                         let message =
                             format!("Failed to fetch dynamically imported module: {specifier}");
                         let _ = Exception::throw_type(&ctx, &message);
                     }
-                    modules::DynamicImportError::Parse => {
-                        let message = format!("Failed to parse module: {specifier}");
-                        let _ = Exception::throw_syntax(&ctx, &message);
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+                    modules::ModuleError::Script(value) => {
+                        let value = value.restore(&ctx)?;
+                        let _ = ctx.throw(value);
                     }
                 }
                 let exception = ctx.catch();

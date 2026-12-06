@@ -12,12 +12,12 @@ type SpecifierMap = Vec<(String, Option<Url>)>;
 type ScopesMap = Vec<(String, SpecifierMap)>;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DynamicImportError {
+#[derive(Clone)]
+pub(crate) enum ModuleError {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     Fetch,
-    // https://html.spec.whatwg.org/multipage/webappapis.html#parse-a-module
-    Parse,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    Script(rquickjs::Persistent<rquickjs::Value<'static>>),
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
@@ -43,6 +43,8 @@ pub(crate) struct FetchedModule {
     pub(crate) inline: bool,
     // https://tc39.es/ecma262/#sec-source-text-module-record
     pub(crate) requests: Option<Vec<Url>>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    pub(crate) error: Option<rquickjs::Persistent<rquickjs::Value<'static>>>,
 }
 
 impl ModuleMap {
@@ -56,6 +58,25 @@ impl ModuleMap {
 
     pub(crate) fn insert(&mut self, url: Url, module: FetchedModule) -> Option<FetchedModule> {
         self.entries.insert(url, module)
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    pub(crate) fn error(&self, url: &Url) -> Option<ModuleError> {
+        self.entries
+            .get(url)
+            .and_then(|module| module.error.clone())
+            .map(ModuleError::Script)
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    pub(crate) fn set_error(
+        &mut self,
+        url: Url,
+        error: rquickjs::Persistent<rquickjs::Value<'static>>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&url) {
+            entry.error = Some(error);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -568,6 +589,7 @@ fn declare_module<'js>(
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-imported-module-script
 fn resolve_module_requests(
+    ctx: &Ctx<'_>,
     world: &super::World,
     base_url: &Url,
     requests: Vec<String>,
@@ -575,8 +597,13 @@ fn resolve_module_requests(
     requests
         .into_iter()
         .map(|request| {
-            resolve_module_specifier(world, base_url, &request)
-                .map_err(|()| Error::new_resolving(base_url.as_str(), request.as_str()))
+            resolve_module_specifier(world, base_url, &request).map_err(|()| {
+                // https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-specifier
+                rquickjs::Exception::throw_type(
+                    ctx,
+                    &format!("Failed to resolve module specifier \"{request}\""),
+                )
+            })
         })
         .collect()
 }
@@ -603,7 +630,7 @@ pub(super) fn declare_cached<'js>(
             requests
         } else {
             let world = world.borrow();
-            resolve_module_requests(&world, &base_url, module.requests()?)?
+            resolve_module_requests(ctx, &world, &base_url, module.requests()?)?
         };
         if let Some(entry) = world
             .borrow()
@@ -634,7 +661,7 @@ pub(super) fn declare_cached<'js>(
         requests
     } else {
         let world = world.borrow();
-        resolve_module_requests(&world, &base_url, module.requests()?)?
+        resolve_module_requests(ctx, &world, &base_url, module.requests()?)?
     };
     {
         let world = world.borrow();
@@ -681,6 +708,7 @@ pub(crate) fn prefetch_inline_module(
                 base_line: line,
                 inline: true,
                 requests: None,
+                error: None,
             },
         );
     }
@@ -704,7 +732,10 @@ pub(super) enum ModuleEvalFailure {
 }
 
 pub(super) fn eval_cached(ctx: &Ctx<'_>, name: &str) -> std::result::Result<(), ModuleEvalFailure> {
-    let (module, _) = declare_cached(ctx, name).map_err(|_| ModuleEvalFailure::Link)?;
+    let (module, _) = declare_cached(ctx, name).map_err(|_| {
+        let _ = ctx.catch();
+        ModuleEvalFailure::Link
+    })?;
     let (_, promise) = module.eval().map_err(|_| ModuleEvalFailure::Link)?;
     match promise.finish::<()>() {
         Ok(()) => Ok(()),
