@@ -1646,7 +1646,7 @@ fn finish_dialed_script(
         return Err(());
     }
     if let Some(content_type) = &outcome.content_type
-        && !crate::js::javascript_mime_essence(content_type_essence(content_type))
+        && !crate::sniff::extract_mime_type(content_type).is_some_and(|mime| mime.is_javascript())
     {
         return Err(());
     }
@@ -1672,10 +1672,6 @@ fn response_csp(headers: &[(String, String)]) -> crate::csp::List {
         net::combined_header_in(headers, "content-security-policy").as_deref(),
         net::combined_header_in(headers, "content-security-policy-report-only").as_deref(),
     )
-}
-
-fn content_type_essence(value: &str) -> &str {
-    value.split(';').next().unwrap_or_default().trim()
 }
 
 #[cfg(test)]

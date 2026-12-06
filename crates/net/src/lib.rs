@@ -6,6 +6,7 @@ pub mod csp;
 mod error;
 pub mod fetch;
 mod identity;
+pub mod mime;
 pub mod orb;
 mod protocol;
 pub mod referrer;

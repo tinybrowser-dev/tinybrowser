@@ -11,9 +11,9 @@ pub(crate) struct ResponseDecoder {
 }
 
 impl ResponseDecoder {
-    pub(crate) fn new(content_type: Option<String>) -> Self {
+    pub(crate) fn new(content_type: Option<crate::sniff::MimeType>) -> Self {
         Self {
-            content_type,
+            content_type: content_type.map(|mime| mime.serialize()),
             pending: Vec::new(),
             decoder: None,
             encoding: None,
