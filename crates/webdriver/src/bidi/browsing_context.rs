@@ -9,13 +9,13 @@ use browser::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::bidi::BidiState;
 use crate::bidi::protocol::{
     BIDI_RUNTIME_JS, BidiError, BidiResult, optional_bool, optional_str, require_object,
     require_str,
 };
+use crate::bidi::{BidiState, NavigationEnd};
 use crate::navigation::{self, ReadinessError};
-use crate::session::{format_context_id, parse_context_id, random_id};
+use crate::session::{format_context_id, parse_context_id};
 
 pub(crate) async fn resolve_context(
     state: &Arc<BidiState>,
@@ -278,31 +278,40 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let resolved = url::Url::parse(url_spec)
         .or_else(|_| url::Url::parse(&base_str).and_then(|base| base.join(url_spec)))
         .map_err(|_| BidiError::invalid_argument(format!("invalid url: {url_spec}")))?;
-    let nav_id = random_id().unwrap_or_else(|_| "nav-1".to_owned());
-    state
-        .active_navigations
-        .lock()
-        .await
-        .insert((tab.id(), frame), nav_id.clone());
+    let (nav_id, ended) =
+        state
+            .navigations
+            .lock()
+            .await
+            .request(tab.id(), frame, resolved.as_str());
     let events = tab.subscribe().ok();
 
-    if frame == FrameId::MAIN {
-        tab.goto(resolved.as_str()).await.map_err(|err| match err {
-            TabError::InvalidUrl { spec } => BidiError::unknown_error(spec),
-            other => BidiError::unknown_error(other.to_string()),
-        })?;
-    } else {
-        let script = format!("window.location.href = {}", json!(resolved.as_str()));
-        tab.execute_script(browser::ExecuteScriptOptions {
-            frame,
-            source: browser::ScriptSource::Browser(&script),
-            timeout: Some(Duration::from_secs(30)),
-        })
-        .await
-        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
+    let begun = async {
+        if frame == FrameId::MAIN {
+            tab.goto(resolved.as_str()).await.map_err(|err| match err {
+                TabError::InvalidUrl { spec } => BidiError::unknown_error(spec),
+                other => BidiError::unknown_error(other.to_string()),
+            })
+        } else {
+            let script = format!("window.location.href = {}", json!(resolved.as_str()));
+            tab.execute_script(browser::ExecuteScriptOptions {
+                frame,
+                source: browser::ScriptSource::Browser(&script),
+                timeout: Some(Duration::from_secs(30)),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|err| BidiError::unknown_error(err.to_string()))
+        }
     }
-
-    wait_readiness(&tab, frame, wait, events).await?;
+    .await;
+    if let Err(err) = begun {
+        state.navigations.lock().await.forget_request(&nav_id);
+        return Err(err);
+    }
+    let outcome = wait_unless_aborted(&tab, frame, wait, events, ended).await;
+    state.navigations.lock().await.finish_command(&nav_id);
+    outcome?;
     let final_url = if wait == "none" {
         resolved.to_string()
     } else {
@@ -320,6 +329,34 @@ fn readiness_error(error: ReadinessError) -> BidiError {
     match error {
         ReadinessError::TimedOut => BidiError::unknown_error("navigation timed out"),
         ReadinessError::Failed => BidiError::unknown_error("navigation failed"),
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
+// A navigation replaced before it commits fails the command. One whose document
+// loading is aborted after the commit resumes it with "navigation aborted",
+// which the spec treats as the end of the wait.
+async fn wait_unless_aborted(
+    tab: &TabHandle,
+    frame: FrameId,
+    wait: &str,
+    events: Option<tokio::sync::mpsc::Receiver<TabEvent>>,
+    mut ended: tokio::sync::oneshot::Receiver<NavigationEnd>,
+) -> Result<(), BidiError> {
+    if wait == "none" {
+        return Ok(());
+    }
+    let end = if let Ok(end) = ended.try_recv() {
+        end
+    } else {
+        tokio::select! {
+            result = wait_readiness(tab, frame, wait, events) => return result,
+            Ok(end) = &mut ended => end,
+        }
+    };
+    match end {
+        NavigationEnd::Aborted => Ok(()),
+        NavigationEnd::Failed => Err(BidiError::unknown_error("navigation failed")),
     }
 }
 
@@ -372,27 +409,37 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
         )));
     }
     let (tab, frame) = resolve_context(state, ctx).await?;
-    let nav_id = random_id().unwrap_or_else(|_| "nav-1".to_owned());
-    state
-        .active_navigations
+    let url = tab.document_url_in(frame).await.unwrap_or_default();
+    let (nav_id, ended) = state
+        .navigations
         .lock()
         .await
-        .insert((tab.id(), frame), nav_id.clone());
+        .request(tab.id(), frame, &url);
     let events = tab.subscribe().ok();
-    if frame == FrameId::MAIN {
-        tab.reload()
+    let begun = async {
+        if frame == FrameId::MAIN {
+            tab.reload()
+                .await
+                .map_err(|err| BidiError::unknown_error(err.to_string()))
+        } else {
+            tab.execute_script(browser::ExecuteScriptOptions {
+                frame,
+                source: browser::ScriptSource::Browser("window.location.reload()"),
+                timeout: Some(Duration::from_secs(30)),
+            })
             .await
-            .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    } else {
-        tab.execute_script(browser::ExecuteScriptOptions {
-            frame,
-            source: browser::ScriptSource::Browser("window.location.reload()"),
-            timeout: Some(Duration::from_secs(30)),
-        })
-        .await
-        .map_err(|err| BidiError::unknown_error(err.to_string()))?;
+            .map(|_| ())
+            .map_err(|err| BidiError::unknown_error(err.to_string()))
+        }
     }
-    wait_readiness(&tab, frame, wait, events).await?;
+    .await;
+    if let Err(err) = begun {
+        state.navigations.lock().await.forget_request(&nav_id);
+        return Err(err);
+    }
+    let outcome = wait_unless_aborted(&tab, frame, wait, events, ended).await;
+    state.navigations.lock().await.finish_command(&nav_id);
+    outcome?;
     let final_url = tab.document_url_in(frame).await.unwrap_or_default();
     Ok(json!({
         "navigation": nav_id,
