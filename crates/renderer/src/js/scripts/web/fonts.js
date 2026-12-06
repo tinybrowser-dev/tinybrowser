@@ -618,7 +618,9 @@ function __tbFontCssFaces() {
   if (document === undefined || document.styleSheets === undefined) return [];
   // https://drafts.csswg.org/css-font-loading/#fontfaceset-iteration
   const generation = host.__tb_sheet_generation();
-  if (__tbFontFacesWalk.generation === generation) return __tbFontFacesWalk.faces;
+  if (generation !== null && __tbFontFacesWalk.generation === generation) {
+    return __tbFontFacesWalk.faces;
+  }
   const output = [];
   const sheets = document.styleSheets;
   for (let index = 0; index < sheets.length; index++) {
@@ -648,7 +650,7 @@ function __tbFontCssFaces() {
   return faces;
 }
 
-let __tbFontFacesWalk = { generation: -1, faces: [] };
+let __tbFontFacesWalk = { generation: null, faces: [] };
 let __tbFontWalkDepth = 0;
 
 function __tbFontFromRule(rule) {
