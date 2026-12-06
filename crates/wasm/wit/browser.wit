@@ -264,7 +264,9 @@ interface engine {
     variant event {
         navigated(string),
         navigation-started(navigation-start),
-        history-updated(tuple<string, string, history-handling>),
+        /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-pushstate
+        history-updated(tuple<string, option<string>, history-handling>),
+        /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
         history-traversal(s32),
         frame-added(string),
         frame-removed,

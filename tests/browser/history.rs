@@ -88,6 +88,52 @@ fn a_failed_child_navigation_does_not_add_a_joint_step() {
     assert_eq!(evaluate(&mut client, &session, "history.length"), 3);
 }
 
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
+#[test]
+fn a_fragment_step_keeps_the_main_history_mirror_in_sync() {
+    let (_server, mut client, session, _fixture) = joint_history_page();
+    let frame = "document.getElementById('f')";
+    wait_for_value(
+        &mut client,
+        &session,
+        &format!("{frame}.contentWindow.__marker"),
+        &serde_json::json!("one"),
+    );
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+
+    evaluate(&mut client, &session, "location.hash = 'fragment'");
+    wait_for_value(
+        &mut client,
+        &session,
+        "location.hash",
+        &serde_json::json!("#fragment"),
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "history.length",
+        &serde_json::json!(3),
+    );
+
+    evaluate(
+        &mut client,
+        &session,
+        &format!("{frame}.contentWindow.location.href = '/child2'"),
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        &format!("{frame}.contentWindow.__marker"),
+        &serde_json::json!("two"),
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "history.length",
+        &serde_json::json!(4),
+    );
+}
+
 #[test]
 fn a_child_reports_the_joint_step_count_and_the_parent_backs_into_it() {
     let (_server, mut client, session, _fixture) = joint_history_page();

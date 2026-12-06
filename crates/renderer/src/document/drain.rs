@@ -424,12 +424,12 @@ impl Document {
         self.apply_document_url_same_origin(&url);
         self.history_updates.push(crate::document::HistoryUpdate {
             url: url.clone(),
-            state: state.clone(),
+            state: Some(state.clone()),
             handling,
         });
         self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
             url,
-            state,
+            state: Some(state),
             handling,
         }));
     }
@@ -447,7 +447,7 @@ impl Document {
         let url = url.to_string();
         self.history_updates.push(crate::document::HistoryUpdate {
             url: url.clone(),
-            state: "null".to_owned(),
+            state: None,
             handling,
         });
         let length = self.world.borrow().doc().history.length;
@@ -457,7 +457,7 @@ impl Document {
         });
         self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
             url,
-            state: "null".to_owned(),
+            state: None,
             handling,
         }));
     }
