@@ -785,8 +785,18 @@ mod tests {
     }
 
     #[test]
-    fn case_is_normalized_and_charset_is_ascii_lowercased() {
-        assert_eq!(parsed("TEXT/HTML;CHARSET=GBK"), "text/html;charset=gbk");
+    fn type_and_parameter_names_are_lowercased_but_values_are_kept() {
+        assert_eq!(parsed("TEXT/HTML;CHARSET=GBK"), "text/html;charset=GBK");
+    }
+
+    // https://mimesniff.spec.whatwg.org/#xml-mime-type
+    #[test]
+    fn only_the_xml_essences_and_plus_xml_subtypes_are_xml() {
+        let xml = |input: &str| net::mime::parse_mime_type(input).is_some_and(|mime| mime.xml());
+        assert!(xml("text/xml"));
+        assert!(xml("application/xml"));
+        assert!(xml("image/svg+xml"));
+        assert!(!xml("image/xml"));
     }
 
     #[test]

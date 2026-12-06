@@ -38,7 +38,7 @@ impl MimeType {
             .essence
             .split_once('/')
             .map_or("", |(_, subtype)| subtype);
-        subtype == "xml" || subtype.ends_with("+xml")
+        subtype.ends_with("+xml") || self.essence == "text/xml" || self.essence == "application/xml"
     }
 
     // https://mimesniff.spec.whatwg.org/#image-mime-type
@@ -212,12 +212,6 @@ pub fn parse_mime_type(input: &str) -> Option<MimeType> {
             && value.chars().all(is_http_quoted_string_token)
             && !parameters.iter().any(|(existing, _)| *existing == name)
         {
-            // https://mimesniff.spec.whatwg.org/#parse-a-mime-type
-            let value = if name == "charset" {
-                value.to_ascii_lowercase()
-            } else {
-                value
-            };
             parameters.push((name, value));
         }
     }
