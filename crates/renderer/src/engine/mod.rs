@@ -4303,6 +4303,41 @@ mod messaging_tests {
         );
     }
 
+    // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
+    #[test]
+    fn font_face_settlement_survives_cssom_insertion_before_the_rule() {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(blitz_dom::BULLET_FONT);
+        let html = format!(
+            "<!doctype html><style>\
+             @font-face {{ font-family: ShiftedFace; src: url(\"data:font/ttf;base64,{encoded}\"); }}\
+             </style><script>\
+             document.styleSheets[0].insertRule('.inserted {{ color: red }}', 0);\
+             </script><p style=\"font-family: ShiftedFace\">hello</p>"
+        );
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/shifted-font", &html),
+            )
+            .expect("mount");
+        for _ in 0..10 {
+            let _ready = engine.drain_ready();
+        }
+        let probe = r"
+            (function () {
+              return JSON.stringify(Array.from(document.fonts, face => [face.family, face.status]));
+            })()
+        ";
+        let statuses = engine.eval_in(FrameId::MAIN, probe).expect("fonts probe");
+        assert_eq!(
+            statuses, r#"[["ShiftedFace","loaded"]]"#,
+            "the font face keeps its identity when an earlier rule shifts its path"
+        );
+    }
+
     // https://drafts.csswg.org/css-font-loading/#font-face-set-ready
     #[test]
     fn isolated_and_lazy_realms_observe_font_face_status_after_settlement() {

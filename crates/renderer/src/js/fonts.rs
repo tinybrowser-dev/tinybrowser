@@ -28,19 +28,41 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     )?;
     bridge.set(
         "__tbFontFaceStatus",
-        crate::js::host_fn::function(bridge.ctx(), 2, wrap_font_face_status)?,
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_font_face_status)?,
+    )?;
+    bridge.set(
+        "__tbFontFaceRuleId",
+        crate::js::host_fn::function(bridge.ctx(), 2, wrap_font_face_rule_id)?,
     )?;
     Ok(())
 }
 
+// https://drafts.csswg.org/css-font-loading/#font-face-css-connection
+fn font_face_rule_id(ctx: Ctx<'_>, sheet: u64, path: Vec<usize>) -> Result<u64> {
+    let world = world(&ctx)?;
+    let world = world.borrow_mut();
+    let Some(mut parsed) = world.main_document_mut() else {
+        return Ok(0);
+    };
+    Ok(parsed
+        .document
+        .base
+        .cssom_font_face_id(sheet, &path)
+        .map_or(0, |id| id.0))
+}
+
 // https://drafts.csswg.org/css-font-loading/#dom-fontface-status
-fn font_face_status(ctx: Ctx<'_>, sheet: u64, path: Vec<usize>) -> Result<&'static str> {
+fn font_face_status(ctx: Ctx<'_>, id: u64) -> Result<&'static str> {
     let world = world(&ctx)?;
     let world = world.borrow();
     let Some(parsed) = world.main_document() else {
         return Ok("unloaded");
     };
-    let status = match parsed.document.base.font_face_status(sheet, &path) {
+    let status = match parsed
+        .document
+        .base
+        .font_face_status(blitz_dom::font_face_events::FontFaceId(id))
+    {
         blitz_dom::font_face_events::FontFaceRuleStatus::Unloaded => "unloaded",
         blitz_dom::font_face_events::FontFaceRuleStatus::Loading => "loading",
         blitz_dom::font_face_events::FontFaceRuleStatus::Loaded => "loaded",
@@ -214,4 +236,5 @@ crate::js::host_fn::host_fn!(wrap_register_font = register_font(ctx, family: Str
 crate::js::host_fn::host_fn!(wrap_unregister_font = unregister_font(ctx, token: u32) -> try ());
 crate::js::host_fn::host_fn!(wrap_validate_font = validate_font(data: TypedArray<'_, u8>) -> bool);
 crate::js::host_fn::host_fn!(wrap_family_available = family_available(ctx, family: String) -> try bool);
-crate::js::host_fn::host_fn!(wrap_font_face_status = font_face_status(ctx, sheet: u64, path: Vec<usize>) -> try &'static str);
+crate::js::host_fn::host_fn!(wrap_font_face_status = font_face_status(ctx, id: u64) -> try &'static str);
+crate::js::host_fn::host_fn!(wrap_font_face_rule_id = font_face_rule_id(ctx, sheet: u64, path: Vec<usize>) -> try u64);
