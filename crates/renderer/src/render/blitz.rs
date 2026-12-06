@@ -8,7 +8,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 #[cfg(test)]
-use crate::render::providers::TinyNetProvider;
+use crate::render::providers::{BlitzFetch, BlitzHandler};
 use crate::render::{RenderError, RgbaImage};
 
 pub(crate) const MAX_VIEWPORT_SIDE: u32 = 4096;
@@ -422,9 +422,12 @@ pub(crate) fn render_html(html: &str, width: u32, height: u32) -> Result<RgbaIma
 }
 
 #[cfg(test)]
-pub(crate) fn resolve_frame(base: &mut blitz_dom::BaseDocument, net: &TinyNetProvider) -> bool {
+pub(crate) fn resolve_frame(
+    base: &mut blitz_dom::BaseDocument,
+    fetches: &tokio::sync::mpsc::UnboundedReceiver<(BlitzFetch, BlitzHandler)>,
+) -> bool {
     resolve_until_settled(base, 0.0);
-    !base.has_pending_critical_resources() && net.in_flight() == 0
+    !base.has_pending_critical_resources() && fetches.is_empty()
 }
 
 #[cfg(test)]
@@ -502,7 +505,6 @@ mod tests {
     };
     use crate::render::providers::{TinyNetProvider, TinyShell};
     use anyrender_tiny_skia::TinySkiaScenePainter;
-    use blitz_traits::net::NetHandler;
     use kurbo::RoundedRect;
     use std::io::{Read, Write};
     use std::sync::Arc;
@@ -545,7 +547,7 @@ mod tests {
             );
             let _ = stream.write_all(response.as_bytes());
         });
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (settle_tx, _settle_rx) = std::sync::mpsc::channel();
         let net = Arc::new(TinyNetProvider::new(tx, settle_tx));
         let viewport = blitz_traits::shell::Viewport::new(
@@ -556,7 +558,7 @@ mod tests {
         );
         let config = blitz_dom::DocumentConfig {
             viewport: Some(viewport),
-            net_provider: Some(net.clone()),
+            net_provider: Some(net),
             shell_provider: Some(Arc::new(TinyShell::new())),
             ..blitz_dom::DocumentConfig::default()
         };
@@ -583,13 +585,13 @@ mod tests {
                     .windows(4)
                     .position(|window| window == b"\r\n\r\n")
                     .map_or_default(|index| response[index + 4..].to_vec());
-                Box::new(handler).bytes(
+                handler.bytes(
                     fetch.request.url.as_str().to_owned(),
                     blitz_traits::net::Bytes::from(body),
                 );
             }
             base.handle_messages();
-            if resolve_frame(&mut base, &net) || Instant::now() >= deadline {
+            if resolve_frame(&mut base, &rx) || Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));

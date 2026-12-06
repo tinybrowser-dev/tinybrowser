@@ -7,7 +7,6 @@ use std::time::Instant as WallClock;
 
 use tokio::sync::Notify;
 
-use blitz_traits::net::NetHandler;
 use net::cors::CrossOrigin;
 use url::Url;
 
@@ -491,7 +490,7 @@ impl SubresourceBytes {
 
 // https://fetch.spec.whatwg.org/#concept-request-client
 struct BlitzRequest {
-    handler: crate::render::CountingHandler,
+    handler: crate::render::BlitzHandler,
     key: blitz_dom::ImageKey,
     referrer_policy: Option<blitz_traits::net::ReferrerPolicy>,
     node: Option<crate::dom::tree::NodeId>,
@@ -514,8 +513,10 @@ pub(crate) struct Document {
     #[cfg(test)]
     blitz_resolve_passes: u64,
     image_settle_rx: std::sync::mpsc::Receiver<blitz_dom::ImageSettlement>,
-    blitz_fetch_rx:
-        std::sync::mpsc::Receiver<(crate::render::BlitzFetch, crate::render::CountingHandler)>,
+    blitz_fetch_rx: tokio::sync::mpsc::UnboundedReceiver<(
+        crate::render::BlitzFetch,
+        crate::render::BlitzHandler,
+    )>,
     blitz_requests: HashMap<u64, BlitzRequest>,
     // https://drafts.csswg.org/css-fonts-4/#font-face-loading
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
@@ -776,7 +777,7 @@ impl Document {
             .set_task_sink(document_task_sink(tasks.clone(), toggles.clone()));
         let new_frames: Rc<RefCell<Vec<CreatedFrame>>> = Rc::new(RefCell::new(Vec::new()));
         world.borrow_mut().set_frame_host(frame_host(&new_frames));
-        let (blitz_tx, blitz_rx) = std::sync::mpsc::channel();
+        let (blitz_tx, blitz_rx) = tokio::sync::mpsc::unbounded_channel();
         let (settle_tx, settle_rx) = std::sync::mpsc::channel();
         let net_provider =
             std::sync::Arc::new(crate::render::TinyNetProvider::new(blitz_tx, settle_tx));
@@ -2479,7 +2480,8 @@ impl Document {
         }
         self.pending_frame_loads.clear();
         for (_, request) in self.blitz_requests.drain() {
-            Box::new(request.handler)
+            request
+                .handler
                 .bytes(String::new(), blitz_traits::net::Bytes::from(Vec::new()));
         }
         while self.blitz_fetch_rx.try_recv().is_ok() {}
@@ -3649,7 +3651,7 @@ impl Document {
             return;
         }
         self.blitz_response_pending = true;
-        Box::new(request.handler).response(
+        request.handler.response(
             outcome.final_url.to_string(),
             blitz_traits::net::Bytes::from(body.unwrap_or_default().to_vec()),
             blitz_traits::net::ResponseInfo { origin_clean },
@@ -4473,7 +4475,7 @@ impl Document {
                     .map(<[u8]>::to_vec)
             {
                 self.blitz_response_pending = true;
-                Box::new(handler).bytes(
+                handler.bytes(
                     incoming.url.to_string(),
                     blitz_traits::net::Bytes::from(cached),
                 );
@@ -4549,7 +4551,7 @@ impl Document {
             ..
         } = request;
         self.blitz_response_pending = true;
-        Box::new(handler).bytes(String::new(), blitz_traits::net::Bytes::new());
+        handler.bytes(String::new(), blitz_traits::net::Bytes::new());
         if !destination.is_some_and(crate::csp::Destination::is_image)
             && let Some(node) = node
         {

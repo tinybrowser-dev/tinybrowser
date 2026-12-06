@@ -6,7 +6,7 @@ pub(crate) use blitz::{
     INVALID_BASE_URL, MAX_VIEWPORT_SIDE, ScenePainter, blitz_base_url, resolve_until_settled,
 };
 pub(crate) use png::encode_screenshot;
-pub(crate) use providers::{BlitzFetch, CountingHandler, TinyNetProvider, TinyShell};
+pub(crate) use providers::{BlitzFetch, BlitzHandler, TinyNetProvider, TinyShell};
 
 // https://html.spec.whatwg.org/multipage/rendering.html#images
 const DEFAULT_OBJECT_WIDTH: u32 = 300;

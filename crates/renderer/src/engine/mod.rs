@@ -3781,6 +3781,39 @@ mod messaging_tests {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/semantics.html#fetching-and-processing-a-resource-from-a-link-element
+    #[test]
+    fn a_queued_stylesheet_fetch_is_ready_work_while_another_dial_hangs() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut engine = Engine::new(
+            Arc::new(NullServices::hanging_dial(started.clone(), cancelled)),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount_http(
+                    "https://example.test/",
+                    "<!doctype html><link rel=stylesheet href=/a.css><p>x",
+                    &[],
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert!(started.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!engine.has_ready_work());
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "const link = document.createElement('link'); link.rel = 'stylesheet'; link.href = '/b.css'; document.head.append(link);",
+            )
+            .expect("append");
+        assert!(engine.has_ready_work());
+    }
+
     #[test]
     fn message_posted_before_navigation_never_fires_in_the_replacement_document() {
         let mut engine = engine();
