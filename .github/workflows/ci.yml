@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       harness-chunks:
@@ -24,9 +27,10 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && format('-label-{0}', github.event.label.name) || '' }}
   cancel-in-progress: true
 
 env:
@@ -52,24 +56,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" != "push" || -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+          if [[ "$EVENT_NAME" != pull_request ]]; then
             echo "playwright=true" >> "$GITHUB_OUTPUT"
             echo "wpt=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! files="$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --paginate --jq '.files[].filename')"; then
-            echo "::warning::could not compare $BEFORE...$AFTER; running all suites"
-            echo "playwright=true" >> "$GITHUB_OUTPUT"
-            echo "wpt=true" >> "$GITHUB_OUTPUT"
+            echo "playwright=true wpt=true"
             exit 0
           fi
           pw=false
           wpt=false
+          if [[ " $LABELS " == *" full-wpt "* ]]; then
+            wpt=true
+          fi
+          if ! files="$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')"; then
+            echo "::warning::could not list the files of pull request $PR_NUMBER; running the Playwright gate"
+            pw=true
+            files=""
+          fi
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             case "$f" in
@@ -77,13 +84,6 @@ jobs:
                 pw=true
                 ;;
             esac
-            if [[ "$f" != *.md ]]; then
-              case "$f" in
-                crates/*|src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|.gitmodules|.cargo/*|rust-toolchain.toml|third_party/*|tools/wpt/*|tools/wpt-fast/*|tools/wpt-harness/*|tools/wpt-report/*|tools/binary-path|flake.nix|flake.lock|.github/workflows/ci.yml)
-                  wpt=true
-                  ;;
-              esac
-            fi
           done <<< "$files"
           echo "playwright=$pw" >> "$GITHUB_OUTPUT"
           echo "wpt=$wpt" >> "$GITHUB_OUTPUT"
@@ -91,6 +91,7 @@ jobs:
 
   packages:
     name: packages
+    if: ${{ github.event.action != 'labeled' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -138,6 +139,7 @@ jobs:
         run: bun test
 
   check:
+    if: ${{ github.event.action != 'labeled' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -198,6 +200,7 @@ jobs:
 
   wasm-core:
     name: wasm-core
+    if: ${{ github.event.action != 'labeled' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -214,6 +217,7 @@ jobs:
 
   blitz-fork-tests:
     name: blitz fork tests
+    if: ${{ github.event.action != 'labeled' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -237,6 +241,7 @@ jobs:
           -p blitz-tests -p blitz-test-harness
 
   sandbox:
+    if: ${{ github.event.action != 'labeled' }}
     strategy:
       fail-fast: false
       matrix:
@@ -251,16 +256,19 @@ jobs:
         with:
           components: rust-src clippy
           sccache: "false"
-      - name: Clippy and sandbox tests
+      - name: Clippy
         shell: bash
         run: |
           cargo clippy -p browser --all-targets -- -D warnings
-          cargo test -p browser -- child::sandbox --nocapture
+          cargo clippy -p tinybrowser --all-targets -- -D warnings
+      - name: Sandbox tests
+        shell: bash
+        run: cargo test -p browser -- child::sandbox --nocapture
 
   playwright:
     name: playwright
     needs: [changes]
-    if: ${{ needs.changes.outputs.playwright == 'true' }}
+    if: ${{ github.event.action != 'labeled' && needs.changes.outputs.playwright == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -284,7 +292,7 @@ jobs:
   wpt-plan:
     name: wpt plan
     needs: [changes, check, playwright]
-    if: ${{ !cancelled() && needs.changes.outputs.wpt == 'true' && needs.check.result == 'success' && (needs.playwright.result == 'success' || needs.playwright.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.changes.outputs.wpt == 'true' && (needs.check.result == 'success' || needs.check.result == 'skipped') && (needs.playwright.result == 'success' || needs.playwright.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -320,7 +328,7 @@ jobs:
   wpt-build:
     name: wpt build ${{ matrix.name }}
     needs: [changes, check, playwright]
-    if: ${{ !cancelled() && needs.changes.outputs.wpt == 'true' && needs.check.result == 'success' && (needs.playwright.result == 'success' || needs.playwright.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.changes.outputs.wpt == 'true' && (needs.check.result == 'success' || needs.check.result == 'skipped') && (needs.playwright.result == 'success' || needs.playwright.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -553,6 +561,9 @@ jobs:
     name: wpt score
     needs: [wpt-plan, wpt-harness, wpt-webdriver, wpt-test262]
     if: ${{ !cancelled() && needs.wpt-harness.result != 'skipped' }}
+    permissions:
+      contents: read
+      issues: write
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -645,6 +656,43 @@ jobs:
             summary.txt
           if-no-files-found: warn
           retention-days: 7
+      - name: Regression report against the published history (report only)
+        if: ${{ !cancelled() && (github.event_name != 'push' || github.ref != 'refs/heads/main') }}
+        run: |
+          set -uo pipefail
+          if [[ ! -f run.json ]]; then
+            echo "::warning::no run.json (the merge did not finish); skipping the regression report"
+            exit 0
+          fi
+          scratch="$RUNNER_TEMP/wpt-results"
+          rm -rf "$scratch"
+          if ! git clone --quiet --depth 1 \
+            https://github.com/tinybrowser-dev/tinybrowser-wpt-results.git "$scratch"; then
+            echo "::warning::could not clone the WPT results history; skipping the regression report"
+            exit 0
+          fi
+          set +e
+          publish="$(python3 tools/wpt/cli.py publish \
+            --record run.json --data "$scratch" --sha "$GITHUB_SHA" 2>&1)"
+          publish_status=$?
+          set -e
+          report=""
+          if [[ "$publish_status" -eq 0 ]]; then
+            report="$(python3 tools/wpt/cli.py summary --data "$scratch" 2>&1)"
+          fi
+          {
+            echo
+            echo "## WPT regressions (report only, not a check result)"
+            echo
+            echo '```'
+            if [[ -n "$publish" ]]; then
+              printf '%s\n' "$publish"
+            fi
+            if [[ -n "$report" ]]; then
+              printf '%s\n' "$report"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/create-github-app-token@v3
         id: app-token
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
@@ -655,6 +703,7 @@ jobs:
           owner: tinybrowser-dev
           repositories: tinybrowser-wpt-results
       - name: Publish run record
+        id: publish
         if: ${{ steps.app-token.outcome == 'success' }}
         env:
           TOKEN: ${{ steps.app-token.outputs.token }}
@@ -684,3 +733,81 @@ jobs:
           git add -A
           git commit --amend -m "wpt: ${GITHUB_SHA:0:8}"
           git push --force origin HEAD:main
+      - name: File the regression issue
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f results/regressions.json ]]; then
+            echo "::warning::no results/regressions.json; skipping the regression issue"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os
+          sha = os.environ["SHA"]
+          with open("results/regressions.json", encoding="utf-8") as handle:
+              diff = json.load(handle)
+          if diff.get("sha") != sha:
+              print(f"regressions.json is from {diff.get('sha')}, not {sha}; skipping")
+              raise SystemExit(0)
+          if not diff.get("comparable"):
+              print(f"{sha} ran WPT {diff.get('wpt_revision')}, not comparable with {diff.get('previous_sha')}; skipping")
+              raise SystemExit(0)
+          regressions = diff.get("regressions") or []
+          timeouts = diff.get("new_timeouts") or []
+          if not regressions and not timeouts:
+              print("no regressions")
+              raise SystemExit(0)
+          previous = diff.get("previous_sha")
+          lines = ["## WPT regressions on `main`", ""]
+          lines.append(f"- Commit: `{sha}`")
+          if previous:
+              lines.append(f"- Previous scored commit: `{previous}`")
+              lines.append(f"- Commit range: {os.environ['REPO_URL']}/compare/{previous}...{sha}")
+          lines.append(f"- Run: {os.environ['RUN_URL']}")
+          lines.append("")
+          lines.append(f"{len(regressions)} regression entries and {len(timeouts)} new timeouts.")
+          tests = []
+          seen = set()
+          for entry in regressions:
+              test = entry.get("test", "")
+              if test in seen:
+                  continue
+              seen.add(test)
+              tests.append(entry)
+          if tests:
+              lines.append("")
+              lines.append("### Regressed tests")
+              for entry in tests[:50]:
+                  lines.append(f"- `{entry.get('test', '')}` ({entry.get('status', 'FAIL')})")
+              if len(tests) > 50:
+                  lines.append(f"- and {len(tests) - 50} more; see the run.")
+          if timeouts:
+              lines.append("")
+              lines.append("### New timeouts")
+              for entry in timeouts[:20]:
+                  lines.append(f"- `{entry.get('test', '')}` ({entry.get('status', 'TIMEOUT')})")
+              if len(timeouts) > 20:
+                  lines.append(f"- and {len(timeouts) - 20} more; see the run.")
+          lines.append("")
+          lines.append("The job summary of the run has the full diff. CI opens or updates this issue and closes nothing.")
+          with open("issue.md", "w", encoding="utf-8") as handle:
+              handle.write("\n".join(lines) + "\n")
+          PY
+          if [[ ! -f issue.md ]]; then
+            exit 0
+          fi
+          label="wpt-regression"
+          gh label create "$label" --repo "$REPO" --force --color b60205 --description "WPT regressions found on main"
+          number="$(gh issue list --repo "$REPO" --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --repo "$REPO" --body-file issue.md
+          else
+            gh issue create --repo "$REPO" --title "WPT regressions at ${SHA:0:8}" --label "$label" --body-file issue.md
+          fi
