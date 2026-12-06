@@ -180,35 +180,35 @@ impl<'js> mutation_observer_generated::MutationObserver<'js> for JsMutationObser
                 "characterDataOldValue requires characterData",
             ));
         }
-        let runtime = world(&ctx)?.borrow().runtime.clone();
+        let documents = Rc::clone(&world(&ctx)?.borrow().runtime.documents);
         self.registry(&ctx)?.borrow_mut().observers.observe(
             self.id,
             target,
             parsed,
             Persistent::save(&ctx, observer_object),
-            &mut runtime.documents.borrow_mut(),
+            &mut documents.borrow_mut(),
         );
         schedule_mutation_delivery(&ctx)
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationobserver-disconnect
     fn disconnect(&self, ctx: Ctx<'js>) -> Result<()> {
-        let runtime = world(&ctx)?.borrow().runtime.clone();
+        let documents = Rc::clone(&world(&ctx)?.borrow().runtime.documents);
         self.registry(&ctx)?
             .borrow_mut()
             .observers
-            .disconnect(self.id, &mut runtime.documents.borrow_mut());
+            .disconnect(self.id, &mut documents.borrow_mut());
         schedule_mutation_delivery(&ctx)
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationobserver-takerecords
     fn take_records(&self, ctx: Ctx<'js>) -> Result<Vec<Value<'js>>> {
-        let runtime = world(&ctx)?.borrow().runtime.clone();
+        let documents = Rc::clone(&world(&ctx)?.borrow().runtime.documents);
         let queue = self
             .registry(&ctx)?
             .borrow_mut()
             .observers
-            .take_records(self.id, &mut runtime.documents.borrow_mut());
+            .take_records(self.id, &mut documents.borrow_mut());
         schedule_mutation_delivery(&ctx)?;
         queue
             .into_iter()
@@ -222,14 +222,20 @@ impl<'js> mutation_observer_generated::MutationObserver<'js> for JsMutationObser
 
 // https://dom.spec.whatwg.org/#notify-mutation-observers
 pub(crate) fn deliver_mutations(ctx: Ctx<'_>) -> Result<()> {
-    let runtime = world(&ctx)?.borrow().runtime.clone();
-    let pending = runtime
-        .registry
+    let (registry, documents) = {
+        let world = world(&ctx)?;
+        let world = world.borrow();
+        (
+            Rc::clone(&world.runtime.registry),
+            Rc::clone(&world.runtime.documents),
+        )
+    };
+    let pending = registry
         .borrow_mut()
         .observers
-        .begin_notification(&mut runtime.documents.borrow_mut());
+        .begin_notification(&mut documents.borrow_mut());
     for id in pending {
-        let ready = runtime.registry.borrow_mut().observers.delivery(id);
+        let ready = registry.borrow_mut().observers.delivery(id);
         if let Some(observer) = ready {
             deliver_observer(&ctx, observer);
         }
@@ -264,22 +270,29 @@ fn deliver_observer(delivery: &Ctx<'_>, observer: ReadyObserver) {
 
 // https://dom.spec.whatwg.org/#queue-a-mutation-record
 pub(crate) fn drain_mutation_journal(ctx: &Ctx<'_>) -> Result<()> {
-    let runtime = world(ctx)?.borrow().runtime.clone();
-    runtime
-        .registry
+    let (registry, documents) = {
+        let world = world(ctx)?;
+        let world = world.borrow();
+        (
+            Rc::clone(&world.runtime.registry),
+            Rc::clone(&world.runtime.documents),
+        )
+    };
+    registry
         .borrow_mut()
         .observers
-        .drain(&mut runtime.documents.borrow_mut());
+        .drain(&mut documents.borrow_mut());
     Ok(())
 }
 
 pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
     // https://dom.spec.whatwg.org/#queue-a-mutation-observer-microtask
-    let (runtime, pristine) = {
+    let (registry, documents, pristine) = {
         let world = world(ctx)?;
         let world = world.borrow();
         (
-            world.runtime.clone(),
+            Rc::clone(&world.runtime.registry),
+            Rc::clone(&world.runtime.documents),
             world
                 .deliver_mutations_fn
                 .clone()
@@ -287,10 +300,8 @@ pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
         )
     };
     {
-        let mut registry = runtime.registry.borrow_mut();
-        let (_, observed) = registry
-            .observers
-            .drain(&mut runtime.documents.borrow_mut());
+        let mut registry = registry.borrow_mut();
+        let (_, observed) = registry.observers.drain(&mut documents.borrow_mut());
         if !registry.observers.needs_notification() && !observed {
             return Ok(());
         }
@@ -311,7 +322,7 @@ pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
         queue.call::<_, ()>((deliver,))
     })();
     if result.is_err() {
-        runtime.registry.borrow_mut().observers.scheduled = false;
+        registry.borrow_mut().observers.scheduled = false;
     }
     result
 }

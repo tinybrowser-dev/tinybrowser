@@ -126,6 +126,13 @@ impl MutationObservers {
 
     // https://dom.spec.whatwg.org/#queue-a-mutation-record — notifies interested observers in ancestor/registration order per DOM rather than Chromium's creation-priority sort
     pub(crate) fn drain(&mut self, documents: &mut DocumentStore) -> (usize, bool) {
+        if !self
+            .observers
+            .values()
+            .any(|observer| !observer.observations.is_empty() || !observer.transient.is_empty())
+        {
+            return (0, false);
+        }
         let mut mutations = Vec::new();
         for parsed in documents.values_mut() {
             let id = parsed.id;

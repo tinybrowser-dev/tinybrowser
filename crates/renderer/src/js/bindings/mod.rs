@@ -2297,6 +2297,43 @@ mod realm_tests {
     }
 
     #[test]
+    fn mutation_observer_records_only_mutations_after_observe() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><body></body>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let outcome = realm
+            .eval(
+                r"
+                var body = document.body;
+                // https://dom.spec.whatwg.org/#dom-mutationobserver-observe — a mutation before observe() is never queued for the new observer.
+                body.setAttribute('data-before', '1');
+                var observer = new MutationObserver(function () {});
+                observer.observe(body, { attributes: true });
+                body.setAttribute('data-after', '2');
+                body.setAttribute('data-last', '3');
+                var names = observer.takeRecords().map(function (record) { return record.attributeName; });
+                observer.disconnect();
+                body.setAttribute('data-after-disconnect', '4');
+                var afterDisconnect = observer.takeRecords().length;
+                [names.join(','), afterDisconnect].join('|');
+                ",
+            )
+            .expect("mutation observer");
+        assert_eq!(outcome, "data-after,data-last|0");
+    }
+
+    #[test]
     fn canvas_measure_text_freezes_alignment_and_rejects_foreign_clusters() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();
