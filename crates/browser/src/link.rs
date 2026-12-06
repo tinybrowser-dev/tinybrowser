@@ -654,7 +654,7 @@ fn route_dial_call(
             None if request.initiator.is_opaque() => url::Origin::new_opaque(),
             None => return Err(RendererViolation),
         };
-    request.partition_key = assignment.site.as_partition_key().map(str::to_owned);
+    request.partition_key = assignment.site.as_partition_key();
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
     let worker_kill = context.kill.clone();
@@ -1512,7 +1512,7 @@ impl StorageRouter<'_> {
             .authority
             .partition
             .cookies
-            .cookies_for(&url, partition_key);
+            .cookies_for(&url, partition_key.as_deref());
         Ok(ServiceReply::Cookie(cookies))
     }
 
@@ -1522,7 +1522,7 @@ impl StorageRouter<'_> {
         self.authority
             .partition
             .cookies
-            .set_cookie(value, &url, partition_key);
+            .set_cookie(value, &url, partition_key.as_deref());
         Ok(ServiceReply::Unit)
     }
 
@@ -1533,7 +1533,7 @@ impl StorageRouter<'_> {
             .authority
             .partition
             .cookies
-            .cookie_store_records(&url, partition_key);
+            .cookie_store_records(&url, partition_key.as_deref());
         Ok(ServiceReply::CookieStore(records))
     }
 
@@ -1547,7 +1547,7 @@ impl StorageRouter<'_> {
         self.authority
             .partition
             .cookies
-            .cookie_store_store(write, &url, partition_key);
+            .cookie_store_store(write, &url, partition_key.as_deref());
         Ok(ServiceReply::Unit)
     }
 
@@ -1931,9 +1931,9 @@ fn broadcast_local_storage_event(
         .broadcast(&ContextEvent::Storage(StorageBroadcast {
             origin: origin.clone(),
             kind: StorageKind::Local,
-            key: change.key.clone(),
-            old_value: change.old_value.clone(),
-            new_value: change.new_value.clone(),
+            key: change.key().map(str::to_owned),
+            old_value: change.old_value().map(str::to_owned),
+            new_value: change.new_value().map(str::to_owned),
             url: url.to_owned(),
             source: Some((assignment, source)),
         }));

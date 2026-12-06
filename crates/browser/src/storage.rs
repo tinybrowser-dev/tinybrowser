@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use net::{
-    Clock, CookieFilter, CookieJar, CookieOp, CookieRecord, DirectCookie, InitiatorKind,
-    RetrievalKind, SameSiteCookiePolicy, ScriptCookieWrite,
+    Clock, Cookie, CookieFilter, CookieJar, CookieOp, DirectCookie, InitiatorKind, RetrievalKind,
+    SameSiteCookiePolicy, ScriptCookieWrite, Site,
 };
 use renderer::ScriptCookie;
 use url::Url;
@@ -30,7 +30,7 @@ pub struct OriginStorage {
 // https://w3c.github.io/IndexedDB/#database
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageState {
-    pub cookies: Vec<CookieRecord>,
+    pub cookies: Vec<Cookie>,
     pub local_storage: Vec<OriginStorage>,
     pub indexed_db: Vec<OriginStorage>,
 }
@@ -99,9 +99,9 @@ pub(crate) fn broadcast_storage_change(
         .broadcast(&ContextEvent::Storage(StorageBroadcast {
             origin: origin.clone(),
             kind,
-            key: change.key.clone(),
-            old_value: change.old_value.clone(),
-            new_value: change.new_value.clone(),
+            key: change.key().map(str::to_owned),
+            old_value: change.old_value().map(str::to_owned),
+            new_value: change.new_value().map(str::to_owned),
             url: storage_event_url(origin),
             source: None,
         }));
@@ -145,13 +145,13 @@ impl CookieStore {
             initiator: Some(origin),
             cross_site_redirect: false,
             same_site_policy: SameSiteCookiePolicy::All,
-            partition_key,
+            partition_key: partition_key.and_then(Site::parse),
         }
     }
 
     pub(crate) fn cookies_for(&self, url: &Url, partition_key: Option<&str>) -> String {
         let origin = url.origin();
-        self.lock().cookie_string(self.fetch_op(
+        self.lock().cookie_string(&self.fetch_op(
             url,
             &origin,
             RetrievalKind::NonHttp,
@@ -163,7 +163,7 @@ impl CookieStore {
         let origin = url.origin();
         let _stored = self.lock().store(
             value,
-            self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key),
+            &self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key),
         );
     }
 
@@ -174,7 +174,7 @@ impl CookieStore {
     ) -> Vec<ScriptCookie> {
         let origin = url.origin();
         self.lock()
-            .records_for(self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key))
+            .records_for(&self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key))
             .into_iter()
             .map(|record| ScriptCookie::from_record(&record))
             .collect()
@@ -189,30 +189,30 @@ impl CookieStore {
         let origin = url.origin();
         self.lock().store_script(
             write,
-            self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key),
+            &self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key),
         );
     }
 
-    pub(crate) fn cookie_records(&self, url: &Url) -> Vec<CookieRecord> {
+    pub(crate) fn cookie_records(&self, url: &Url) -> Vec<Cookie> {
         let origin = url.origin();
         self.lock()
-            .records_for(self.fetch_op(url, &origin, RetrievalKind::Http, None))
+            .records_for(&self.fetch_op(url, &origin, RetrievalKind::Http, None))
     }
 
     pub(crate) fn add_cookie(&self, cookie: &str, url: &Url) -> bool {
         let origin = url.origin();
         self.lock().store(
             cookie,
-            self.fetch_op(url, &origin, RetrievalKind::Http, None),
+            &self.fetch_op(url, &origin, RetrievalKind::Http, None),
         )
     }
 
-    pub(crate) fn all_records(&self) -> Vec<CookieRecord> {
+    pub(crate) fn all_records(&self) -> Vec<Cookie> {
         let now = self.clock.now();
         self.lock().all_records(now)
     }
 
-    pub(crate) fn matching_records(&self, filter: &CookieFilter) -> Vec<CookieRecord> {
+    pub(crate) fn matching_records(&self, filter: &CookieFilter) -> Vec<Cookie> {
         let now = self.clock.now();
         self.lock().matching_records(filter, now)
     }
@@ -229,24 +229,26 @@ impl CookieStore {
 
     pub(crate) fn delete_for_url(&self, url: &Url, name: Option<&str>) -> usize {
         let origin = url.origin();
-        self.lock()
-            .delete_for_url(self.fetch_op(url, &origin, RetrievalKind::Http, None), name)
+        self.lock().delete_for_url(
+            &self.fetch_op(url, &origin, RetrievalKind::Http, None),
+            name,
+        )
     }
 
     pub(crate) fn clear(&self) {
         self.lock().clear();
     }
 
-    pub(crate) fn import(&self, records: Vec<CookieRecord>) {
+    pub(crate) fn import(&self, records: Vec<Cookie>) {
         self.lock().restore(records, self.clock.now());
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn export(&self) -> Vec<CookieRecord> {
+    pub(crate) fn export(&self) -> Vec<Cookie> {
         self.lock().snapshot()
     }
 
-    pub(crate) fn can_restore(&self, records: &[CookieRecord]) -> bool {
+    pub(crate) fn can_restore(&self, records: &[Cookie]) -> bool {
         self.lock().validate_restore(records, self.clock.now())
     }
 }

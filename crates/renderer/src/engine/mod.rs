@@ -2321,7 +2321,7 @@ impl Engine {
                     .get(&initiator)
                     .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
                 let partition_key = if top_level_navigation {
-                    net::site_for_origin(&url.origin())
+                    net::site_for_origin(&url.origin()).map(|site| site.to_string())
                 } else {
                     self.frames
                         .get(&initiator)

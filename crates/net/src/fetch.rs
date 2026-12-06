@@ -384,25 +384,9 @@ pub struct DialRequest {
     // https://fetch.spec.whatwg.org/#concept-request-referrer-policy
     pub referrer_policy: crate::ReferrerPolicy,
     // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
-    pub cookie_policy: CookiePolicy,
+    pub cookie_policy: crate::SameSiteCookiePolicy,
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
     pub partition_key: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CookiePolicy {
-    #[default]
-    All,
-    NoneOnly,
-}
-
-impl From<crate::SameSiteCookiePolicy> for CookiePolicy {
-    fn from(policy: crate::SameSiteCookiePolicy) -> Self {
-        match policy {
-            crate::SameSiteCookiePolicy::All => Self::All,
-            crate::SameSiteCookiePolicy::NoneOnly => Self::NoneOnly,
-        }
-    }
 }
 
 impl DialRequest {
@@ -426,7 +410,7 @@ impl DialRequest {
             integrity: None,
             cache: RequestCache::Default,
             referrer_policy: crate::ReferrerPolicy::default(),
-            cookie_policy: CookiePolicy::All,
+            cookie_policy: crate::SameSiteCookiePolicy::All,
             partition_key: None,
         }
     }

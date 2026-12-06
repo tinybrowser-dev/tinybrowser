@@ -746,7 +746,7 @@ pub(crate) struct ModuleFetchInputs {
     pub(crate) destination: crate::csp::Destination,
     pub(crate) partition_key: Option<String>,
     pub(crate) credentials: net::cors::CredentialsMode,
-    cookie_policy: net::CookiePolicy,
+    cookie_policy: net::SameSiteCookiePolicy,
 }
 
 impl ModuleFetchInputs {
@@ -887,7 +887,7 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
         destination,
         partition_key,
         credentials,
-        cookie_policy: world.doc().same_site_cookie_policy.into(),
+        cookie_policy: world.doc().same_site_cookie_policy,
     }
 }
 

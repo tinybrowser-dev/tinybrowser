@@ -8,7 +8,7 @@ mod tab;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use net::CookieSameSite;
+use net::SameSite;
 use renderer::{ConsoleLevel, RemoteValue};
 
 #[expect(
@@ -79,21 +79,21 @@ impl Guest for Component {
     }
 }
 
-fn same_site_name(same_site: CookieSameSite) -> &'static str {
+fn same_site_name(same_site: SameSite) -> &'static str {
     match same_site {
-        CookieSameSite::Strict => "Strict",
-        CookieSameSite::Lax => "Lax",
-        CookieSameSite::None => "None",
-        CookieSameSite::Default => "Default",
+        SameSite::Strict => "Strict",
+        SameSite::Lax => "Lax",
+        SameSite::None => "None",
+        SameSite::Default => "Default",
     }
 }
 
-fn parse_same_site(spec: &str) -> Result<CookieSameSite, String> {
+fn parse_same_site(spec: &str) -> Result<SameSite, String> {
     match spec {
-        "Strict" => Ok(CookieSameSite::Strict),
-        "Lax" => Ok(CookieSameSite::Lax),
-        "None" => Ok(CookieSameSite::None),
-        "Default" => Ok(CookieSameSite::Default),
+        "Strict" => Ok(SameSite::Strict),
+        "Lax" => Ok(SameSite::Lax),
+        "None" => Ok(SameSite::None),
+        "Default" => Ok(SameSite::Default),
         other => Err(format!("invalid cookie same-site: {other}")),
     }
 }
@@ -122,18 +122,18 @@ fn system_time_from_unix_seconds(seconds: i64) -> Option<SystemTime> {
     }
 }
 
-fn cookie_from_record(record: net::CookieRecord) -> Cookie {
+fn cookie_from_record(record: net::Cookie) -> Cookie {
     Cookie {
         name: record.name,
         value: record.value,
-        domain: record.domain,
+        domain: record.domain.host().to_owned(),
         path: record.path,
-        host_only: record.host_only,
+        host_only: record.domain.is_host_only(),
         secure: record.secure,
         http_only: record.http_only,
         same_site: same_site_name(record.same_site).to_owned(),
         expires: record.expiry.and_then(unix_seconds),
-        partition_key: record.partition_key,
+        partition_key: record.partition_key.map(|site| site.to_string()),
     }
 }
 

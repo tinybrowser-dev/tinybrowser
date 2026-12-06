@@ -2178,7 +2178,7 @@ impl World {
 
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
     pub(crate) fn partition_key(&self) -> Option<String> {
-        net::site_for_origin(&self.top_level_origin())
+        net::site_for_origin(&self.top_level_origin()).map(|site| site.to_string())
     }
 
     pub(crate) fn is_secure_context(&self) -> bool {
@@ -2826,9 +2826,9 @@ impl World {
                 source: Some(self.frame()),
                 origin: origin.clone(),
                 kind,
-                key: change.key.clone(),
-                old_value: change.old_value.clone(),
-                new_value: change.new_value.clone(),
+                key: change.key().map(str::to_owned),
+                old_value: change.old_value().map(str::to_owned),
+                new_value: change.new_value().map(str::to_owned),
                 url,
             });
     }
