@@ -105,27 +105,15 @@ pub struct AgentOptions {
     pub max_redirects: u32,
     pub clock: Clock,
     pub cookie_jar: Option<Arc<Mutex<CookieJar>>>,
-    #[cfg(feature = "native")]
-    pub proxy: Option<Proxy>,
-    #[cfg(feature = "native")]
-    pub resolve: Vec<ResolveRule>,
-    #[cfg(feature = "native")]
-    pub tls_cas: Vec<TrustedCa>,
 }
 
 impl std::fmt::Debug for AgentOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut debug = f.debug_struct("AgentOptions");
-        debug
+        f.debug_struct("AgentOptions")
             .field("timeout_global", &self.timeout_global)
             .field("timeout_per_call", &self.timeout_per_call)
-            .field("max_redirects", &self.max_redirects);
-        #[cfg(feature = "native")]
-        debug
-            .field("has_proxy", &self.proxy.is_some())
-            .field("has_resolve", &!self.resolve.is_empty())
-            .field("extra_tls_cas", &self.tls_cas.len());
-        debug.finish_non_exhaustive()
+            .field("max_redirects", &self.max_redirects)
+            .finish_non_exhaustive()
     }
 }
 
@@ -138,13 +126,26 @@ impl Default for AgentOptions {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             clock: Clock::default(),
             cookie_jar: None,
-            #[cfg(feature = "native")]
-            proxy: None,
-            #[cfg(feature = "native")]
-            resolve: Vec::new(),
-            #[cfg(feature = "native")]
-            tls_cas: Vec::new(),
         }
+    }
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Default)]
+pub struct NativeOptions {
+    pub proxy: Option<Proxy>,
+    pub resolve: Vec<ResolveRule>,
+    pub tls_cas: Vec<TrustedCa>,
+}
+
+#[cfg(feature = "native")]
+impl std::fmt::Debug for NativeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeOptions")
+            .field("has_proxy", &self.proxy.is_some())
+            .field("has_resolve", &!self.resolve.is_empty())
+            .field("extra_tls_cas", &self.tls_cas.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -196,7 +197,7 @@ impl std::fmt::Debug for Agent {
 
 #[cfg(feature = "native")]
 #[must_use]
-pub fn native_transport(options: &AgentOptions) -> Arc<dyn Transport> {
+pub fn native_transport(options: &NativeOptions) -> Arc<dyn Transport> {
     Arc::new(HttpEngine::new(
         options.proxy.clone(),
         options.resolve.clone().into(),
@@ -207,8 +208,8 @@ pub fn native_transport(options: &AgentOptions) -> Arc<dyn Transport> {
 impl Agent {
     #[cfg(feature = "native")]
     #[must_use]
-    pub fn new(options: AgentOptions) -> Agent {
-        let transport = native_transport(&options);
+    pub fn new(options: AgentOptions, native: &NativeOptions) -> Agent {
+        let transport = native_transport(native);
         Agent::with_transport(options, transport)
     }
 

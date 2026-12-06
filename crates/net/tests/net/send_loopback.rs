@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use net::{
-    Agent, AgentOptions, Method, NetError, Proxy, Referrer, ReferrerPolicy, Request, ResolveRule,
-    TimeoutKind, TransportError,
+    Agent, AgentOptions, Method, NativeOptions, NetError, Proxy, Referrer, ReferrerPolicy, Request,
+    ResolveRule, TimeoutKind, TransportError,
 };
 
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROXY_PROBE_FLAG: &str = "NET_CRATE_PROXY_PROBE";
 
 fn default_agent() -> Agent {
-    Agent::new(AgentOptions::default())
+    Agent::new(AgentOptions::default(), &NativeOptions::default())
 }
 
 #[tokio::test]
@@ -90,10 +90,13 @@ async fn http_transcripts_cover_status_headers_framing_limits_and_failures() {
         std::thread::sleep(Duration::from_millis(300));
     });
     assert!(matches!(
-        Agent::new(AgentOptions {
-            timeout_global: Some(Duration::from_millis(60)),
-            ..AgentOptions::default()
-        })
+        Agent::new(
+            AgentOptions {
+                timeout_global: Some(Duration::from_millis(60)),
+                ..AgentOptions::default()
+            },
+            &NativeOptions::default()
+        )
         .send(Request::new(Method::GET, server.url("/stall")))
         .await,
         Err(NetError::Transport(TransportError::Timeout(
@@ -126,10 +129,13 @@ async fn timeout_global_covers_every_redirect_hop() {
     let global = Duration::from_millis(400);
     let (server, _hops) = redirect_server(hop_delay, 2);
     let started = Instant::now();
-    let result = Agent::new(AgentOptions {
-        timeout_global: Some(global),
-        ..AgentOptions::default()
-    })
+    let result = Agent::new(
+        AgentOptions {
+            timeout_global: Some(global),
+            ..AgentOptions::default()
+        },
+        &NativeOptions::default(),
+    )
     .send(Request::new(Method::GET, server.url("/start")))
     .await;
     let elapsed = started.elapsed();
@@ -154,10 +160,13 @@ async fn timeout_per_call_restarts_on_every_redirect_hop() {
     let hop_delay = Duration::from_millis(100);
     let per_call = Duration::from_millis(500);
     let (server, hops) = redirect_server(hop_delay, 6);
-    let result = Agent::new(AgentOptions {
-        timeout_per_call: Some(per_call),
-        ..AgentOptions::default()
-    })
+    let result = Agent::new(
+        AgentOptions {
+            timeout_per_call: Some(per_call),
+            ..AgentOptions::default()
+        },
+        &NativeOptions::default(),
+    )
     .send(Request::new(Method::GET, server.url("/start")))
     .await;
     assert!(
@@ -178,10 +187,13 @@ async fn timeout_per_call_bounds_a_single_slow_hop() {
     let per_call = Duration::from_millis(50);
     let (server, _hops) = redirect_server(hop_delay, 0);
     let started = Instant::now();
-    let result = Agent::new(AgentOptions {
-        timeout_per_call: Some(per_call),
-        ..AgentOptions::default()
-    })
+    let result = Agent::new(
+        AgentOptions {
+            timeout_per_call: Some(per_call),
+            ..AgentOptions::default()
+        },
+        &NativeOptions::default(),
+    )
     .send(Request::new(Method::GET, server.url("/start")))
     .await;
     let elapsed = started.elapsed();
@@ -293,14 +305,17 @@ async fn request_shaping_custom_method_fragments_and_rejections_are_wire_visible
     server.assert_clean();
 
     let server = scripted([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()]);
-    let agent = Agent::new(AgentOptions {
-        identity: net::ValidIdentity::try_from(net::Identity {
-            user_agent: net::UserAgent::from_static("builder/default"),
-            ..net::Identity::default()
-        })
-        .expect("identity"),
-        ..AgentOptions::default()
-    });
+    let agent = Agent::new(
+        AgentOptions {
+            identity: net::ValidIdentity::try_from(net::Identity {
+                user_agent: net::UserAgent::from_static("builder/default"),
+                ..net::Identity::default()
+            })
+            .expect("identity"),
+            ..AgentOptions::default()
+        },
+        &NativeOptions::default(),
+    );
     let mut request = Request::new(Method::POST, server.url("/shape#fragment"));
     request.headers.insert("X-Custom", "alpha").expect("header");
     request
@@ -333,10 +348,13 @@ async fn request_shaping_custom_method_fragments_and_rejections_are_wire_visible
 async fn max_redirects_cap_returns_a_redirect_limit() {
     let empty = scripted([canned_redirect(302, ""), canned_redirect(302, "")]);
     assert!(matches!(
-        Agent::new(AgentOptions {
-            max_redirects: 1,
-            ..AgentOptions::default()
-        })
+        Agent::new(
+            AgentOptions {
+                max_redirects: 1,
+                ..AgentOptions::default()
+            },
+            &NativeOptions::default()
+        )
         .send(Request::new(Method::GET, empty.url("/empty")))
         .await,
         Err(NetError::RedirectLimit)
@@ -346,10 +364,13 @@ async fn max_redirects_cap_returns_a_redirect_limit() {
 
     let server = scripted(std::iter::repeat_n(canned_redirect(302, "/loop"), 3));
     assert!(matches!(
-        Agent::new(AgentOptions {
-            max_redirects: 2,
-            ..AgentOptions::default()
-        })
+        Agent::new(
+            AgentOptions {
+                max_redirects: 2,
+                ..AgentOptions::default()
+            },
+            &NativeOptions::default()
+        )
         .send(Request::new(Method::GET, server.url("/loop")))
         .await,
         Err(NetError::RedirectLimit)
@@ -503,10 +524,13 @@ async fn connect_proxy_routes_https_and_reports_denials() {
     let proxy_config = proxy_uri
         .parse::<Proxy>()
         .expect("percent-encoded credentials");
-    let err = Agent::new(AgentOptions {
-        proxy: Some(proxy_config),
-        ..AgentOptions::default()
-    })
+    let err = Agent::new(
+        AgentOptions::default(),
+        &NativeOptions {
+            proxy: Some(proxy_config),
+            ..NativeOptions::default()
+        },
+    )
     .send(Request::new(
         Method::GET,
         url::Url::parse("https://origin.test/").expect("https"),
@@ -529,14 +553,17 @@ async fn connect_proxy_routes_https_and_reports_denials() {
             .expect("connect 403");
     });
     assert!(matches!(
-        Agent::new(AgentOptions {
-            proxy: Some(
-                format!("http://{}", denied.local_addr())
-                    .parse::<Proxy>()
-                    .expect("proxy authority")
-            ),
-            ..AgentOptions::default()
-        })
+        Agent::new(
+            AgentOptions::default(),
+            &NativeOptions {
+                proxy: Some(
+                    format!("http://{}", denied.local_addr())
+                        .parse::<Proxy>()
+                        .expect("proxy authority"),
+                ),
+                ..NativeOptions::default()
+            },
+        )
         .send(Request::new(
             Method::GET,
             url::Url::parse("https://origin.test/").expect("https"),
@@ -892,17 +919,20 @@ async fn resolve_maps_hit_miss_and_fail() {
     let server = scripted([canned_ok(&[], b"mapped")]);
     let port = server.local_addr().port();
     let mapped = url::Url::parse(&format!("http://web-platform.test:{port}/")).expect("mapped URL");
-    let agent = Agent::new(AgentOptions {
-        resolve: vec![
-            "nonexistent.*.test=fail"
-                .parse::<ResolveRule>()
-                .expect("fail rule"),
-            "*.test=127.0.0.1"
-                .parse::<ResolveRule>()
-                .expect("rewrite rule"),
-        ],
-        ..AgentOptions::default()
-    });
+    let agent = Agent::new(
+        AgentOptions::default(),
+        &NativeOptions {
+            resolve: vec![
+                "nonexistent.*.test=fail"
+                    .parse::<ResolveRule>()
+                    .expect("fail rule"),
+                "*.test=127.0.0.1"
+                    .parse::<ResolveRule>()
+                    .expect("rewrite rule"),
+            ],
+            ..NativeOptions::default()
+        },
+    );
     let response = agent
         .send(Request::new(Method::GET, mapped))
         .await
@@ -1151,10 +1181,13 @@ async fn a_trustworthy_hop_carries_the_identity_and_its_hints() {
         ..net::Identity::default()
     })
     .expect("identity");
-    let agent = Agent::new(AgentOptions {
-        identity: identity.clone(),
-        ..AgentOptions::default()
-    });
+    let agent = Agent::new(
+        AgentOptions {
+            identity: identity.clone(),
+            ..AgentOptions::default()
+        },
+        &NativeOptions::default(),
+    );
     agent
         .send(Request::new(Method::GET, server.url("/")))
         .await

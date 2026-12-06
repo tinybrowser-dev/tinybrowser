@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use browser::{
-    AgentOptions, Browser, BrowserHandle, BrowserOptions, ProcessCarrier, Profile, ProfileName,
-    ProfilePersistence, RendererSandbox, RendererState,
+    AgentOptions, Browser, BrowserHandle, BrowserOptions, NativeOptions, ProcessCarrier, Profile,
+    ProfileName, ProfilePersistence, RendererSandbox, RendererState, TransportConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -173,10 +173,20 @@ pub async fn serve(
     data_home: &Path,
     port: Option<u16>,
     network: AgentOptions,
+    native: NativeOptions,
     sandbox: RendererSandbox,
     mut handshake: Option<HandshakeChannel>,
 ) -> io::Result<()> {
-    let result = serve_inner(profile, data_home, port, network, sandbox, &mut handshake).await;
+    let result = serve_inner(
+        profile,
+        data_home,
+        port,
+        network,
+        native,
+        sandbox,
+        &mut handshake,
+    )
+    .await;
     if let Err(ref error) = result
         && let Some(channel) = handshake.take()
     {
@@ -190,6 +200,7 @@ async fn serve_inner(
     data_home: &Path,
     port: Option<u16>,
     network: AgentOptions,
+    native: NativeOptions,
     sandbox: RendererSandbox,
     handshake: &mut Option<HandshakeChannel>,
 ) -> io::Result<()> {
@@ -226,8 +237,8 @@ async fn serve_inner(
         },
         profile: profile.clone(),
         network,
+        transport: TransportConfig::Native(native),
         carrier: Arc::new(ProcessCarrier::new(sandbox)),
-        ..BrowserOptions::default()
     })
     .map_err(io::Error::from)?;
     if let Err(error) = browser.handle().ensure_renderer_ready().await {

@@ -80,6 +80,7 @@ fn run(cli: Cli, raw_args: &[OsString], handshake: Option<daemon::HandshakeChann
                     &home,
                     config.port,
                     config.network,
+                    config.native,
                     sandbox,
                     handshake,
                 )

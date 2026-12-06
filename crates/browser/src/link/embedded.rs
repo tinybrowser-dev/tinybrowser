@@ -321,7 +321,7 @@ mod tests {
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
     use crate::exchange::{Frame, RequestId};
-    use crate::network::TransportFactory;
+    use crate::network::TransportConfig;
     use crate::profile::{Profile, ProfilePersistence};
     use crate::prompt::{PromptHandler, PromptRequest};
     use crate::renderer_session::SyncServiceHost;
@@ -334,8 +334,10 @@ mod tests {
         "/../renderer/assets/fallback-sans.woff2"
     ));
 
-    fn transport() -> TransportFactory {
-        Arc::new(|_options: &net::AgentOptions| Arc::new(TestTransport) as Arc<dyn net::Transport>)
+    fn transport() -> TransportConfig {
+        TransportConfig::Custom(Arc::new(|| {
+            Arc::new(TestTransport) as Arc<dyn net::Transport>
+        }))
     }
 
     fn open(carrier: Arc<dyn RendererCarrier>) -> Browser {
@@ -412,9 +414,9 @@ mod tests {
         let completed = rt::timeout(
             Duration::from_secs(30),
             local.run_until(async {
-                    let transport: TransportFactory = Arc::new(
-                        |_options: &net::AgentOptions| Arc::new(TestTransport) as Arc<dyn net::Transport>,
-                    );
+                    let transport = TransportConfig::Custom(Arc::new(
+                        || Arc::new(TestTransport) as Arc<dyn net::Transport>,
+                    ));
                     let browser = Browser::new(BrowserOptions {
                         profile: Profile::default(),
                         persistence: ProfilePersistence::Memory,

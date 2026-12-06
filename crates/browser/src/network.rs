@@ -163,7 +163,24 @@ pub(crate) struct NavOutcome {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-pub type TransportFactory = Arc<dyn Fn(&AgentOptions) -> Arc<dyn Transport> + Send + Sync>;
+pub type TransportFactory = Arc<dyn Fn() -> Arc<dyn Transport> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum TransportConfig {
+    #[cfg(not(target_family = "wasm"))]
+    Native(net::NativeOptions),
+    Custom(TransportFactory),
+}
+
+impl TransportConfig {
+    pub(crate) fn build(&self) -> Arc<dyn Transport> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::Native(native) => net::native_transport(native),
+            Self::Custom(factory) => factory(),
+        }
+    }
+}
 
 pub(crate) struct NetworkContext {
     agent: Agent,
@@ -1201,7 +1218,7 @@ mod tests {
 
     fn context() -> NetworkContext {
         let options = AgentOptions::default();
-        let transport = net::native_transport(&options);
+        let transport = net::native_transport(&net::NativeOptions::default());
         NetworkContext::new(
             options,
             transport,

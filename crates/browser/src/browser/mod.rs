@@ -19,7 +19,7 @@ use crate::context::{
 };
 use crate::intercept::NetworkBroker;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
-use crate::network::TransportFactory;
+use crate::network::TransportConfig;
 #[cfg(not(target_family = "wasm"))]
 use crate::profile::default_data_home;
 #[cfg(not(target_family = "wasm"))]
@@ -55,7 +55,7 @@ pub struct BrowserOptions {
     pub profile: Profile,
     pub persistence: ProfilePersistence,
     pub network: net::AgentOptions,
-    pub transport: TransportFactory,
+    pub transport: TransportConfig,
     pub carrier: Arc<dyn RendererCarrier>,
 }
 
@@ -66,7 +66,7 @@ impl Default for BrowserOptions {
             profile: Profile::default(),
             persistence: ProfilePersistence::default(),
             network: net::AgentOptions::default(),
-            transport: Arc::new(net::native_transport),
+            transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(crate::link::process::ProcessCarrier::new(
                 RendererSandbox::Enabled,
             )),
@@ -175,7 +175,7 @@ impl Browser {
             return Err(BrowserOpenError::RuntimeUnavailable);
         }
         let store = open_profile_storage(&options)?;
-        let transport = Arc::clone(&options.transport);
+        let transport = options.transport.clone();
         let carrier = Arc::clone(&options.carrier);
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
@@ -827,6 +827,7 @@ mod tests {
     use crate::broadcast::ContextEvent;
     use crate::carrier::{RendererCarrier, RendererLink};
     use crate::intercept::NetworkBroker;
+    use crate::network::TransportConfig;
     use crate::profile::ProfilePersistence;
     use crate::profile::store::MemoryProfileStorage;
     use crate::prompt::PromptBroker;
@@ -837,7 +838,7 @@ mod tests {
             BrowserContext::open(
                 Arc::new(MemoryProfileStorage),
                 net::AgentOptions::default(),
-                Arc::new(net::native_transport),
+                TransportConfig::Native(net::NativeOptions::default()),
                 Arc::new(NetworkBroker::new()),
             )
             .expect("open storage context"),
@@ -1104,7 +1105,7 @@ mod tests {
     fn browser() -> Browser {
         Browser::new(BrowserOptions {
             persistence: ProfilePersistence::Memory,
-            transport: Arc::new(net::native_transport),
+            transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             ..BrowserOptions::default()
         })
