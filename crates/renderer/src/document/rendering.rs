@@ -1,0 +1,219 @@
+use std::time::{Duration, Instant};
+
+use super::Document;
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — UA-defined: the rounds the resize observer loop runs before it reports the observations it skipped.
+const RESIZE_OBSERVER_DEPTH_LIMIT: u32 = 5;
+
+// https://html.spec.whatwg.org/multipage/dom.html#render-blocked — UA-defined: how long a stuck render-blocking resource may keep a document from rendering before the UA gives up on it.
+const RENDER_BLOCKING_TIMEOUT: Duration = Duration::from_secs(4);
+
+impl Document {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — the page has no visible work, so the event loop must not wake it for a rendering opportunity.
+    pub(crate) fn rendering_needed(&self) -> bool {
+        self.resize_pending
+            || self.observations_pending.get()
+            || self.animation_frames_pending()
+            || self.scroll_animation_active()
+            || self.css_animation_active()
+            || self.animation_events_pending()
+            || self.scroll_events_pending()
+            || self.layout_changes_pending()
+    }
+
+    // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+    fn animation_frames_pending(&self) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(crate::js::JsRealm::has_pending_animation_frames)
+            || self
+                .isolated_js
+                .values()
+                .any(|(_, js)| js.has_pending_animation_frames())
+    }
+
+    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
+    fn scroll_events_pending(&self) -> bool {
+        let world = self.world.borrow();
+        world
+            .main_document()
+            .is_some_and(|parsed| parsed.document.base.has_pending_scroll_events())
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — a lifecycle change queued by a style resolve outside the rendering step still needs the next step to dispatch it.
+    fn animation_events_pending(&self) -> bool {
+        let world = self.world.borrow();
+        world
+            .main_document()
+            .is_some_and(|parsed| parsed.document.base.has_pending_animation_events())
+    }
+
+    #[must_use]
+    pub(crate) fn has_pending_images(&self) -> bool {
+        let world = self.world.borrow();
+        world
+            .main_document()
+            .is_some_and(|parsed| parsed.document.base.has_pending_images())
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+    fn layout_changes_pending(&self) -> bool {
+        let world = self.world.borrow();
+        world
+            .main_document()
+            .is_some_and(|parsed| parsed.document.base.has_changes())
+    }
+
+    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+    pub(crate) fn run_resize_steps(&mut self) {
+        if self.resize_pending {
+            self.resize_pending = false;
+            self.fire_js(crate::js::JsRealm::fire_resize);
+        }
+        self.fire_js(crate::js::JsRealm::report_visual_viewport_changes);
+    }
+
+    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
+    pub(crate) fn run_scroll_steps(&mut self) {
+        let events = {
+            let world = self.world.borrow();
+            match world.main_document_mut() {
+                Some(mut parsed) => parsed.document.base.take_pending_scroll_events(),
+                None => Vec::new(),
+            }
+        };
+        if events.is_empty() {
+            return;
+        }
+        self.fire_js(|js| js.fire_scroll_events(&events));
+    }
+
+    // https://html.spec.whatwg.org/multipage/dom.html#render-blocked
+    pub(crate) fn is_render_blocked(&mut self, now: Instant) -> bool {
+        if !self.has_render_blocking_work() {
+            self.render_blocking_started = None;
+            return false;
+        }
+        let started = *self.render_blocking_started.get_or_insert(now);
+        now.saturating_duration_since(started) < RENDER_BLOCKING_TIMEOUT
+    }
+
+    // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — the render-blocking element set is non-empty, or the document still allows adding elements to it.
+    fn has_render_blocking_work(&self) -> bool {
+        let world = self.world.borrow();
+        let Some(parsed) = world.main_document() else {
+            return false;
+        };
+        let base = &parsed.document.base;
+        // https://html.spec.whatwg.org/multipage/dom.html#allows-adding-render-blocking-elements
+        if parsed.content_type == "text/html" && base.find_body_node().is_none() {
+            return true;
+        }
+        let rendered = |id: blitz_dom::NodeId| {
+            crate::dom::tree::attr(base, id, "blocking").is_some_and(|tokens| {
+                tokens
+                    .split_ascii_whitespace()
+                    .any(|token| token == "render")
+            })
+        };
+        // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a style sheet that is still loading blocks rendering while its link is marked render-blocking.
+        if base.pending_critical_resource_nodes().any(rendered) {
+            return true;
+        }
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script marked render-blocking blocks until the document executes it.
+        world
+            .doc()
+            .state
+            .deferred_parser_scripts
+            .iter()
+            .any(|id| rendered(id.node))
+    }
+
+    // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
+    pub(crate) fn evaluate_media_queries(&mut self) {
+        self.fire_js(crate::js::JsRealm::report_media_changes);
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
+    pub(crate) fn update_animations_and_send_events(&mut self) {
+        let _passes = self.settle_layout();
+        self.send_animation_events();
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — the resolve that produced the events dispatches them in the same step, instead of a later task.
+    pub(crate) fn send_animation_events(&mut self) {
+        let events = {
+            let world = self.world.borrow();
+            match world.main_document_mut() {
+                Some(mut parsed) => parsed.document.base.take_pending_animation_events(),
+                None => Vec::new(),
+            }
+        };
+        if events.is_empty() {
+            return;
+        }
+        self.fire_js(|js| js.fire_animation_events(&events));
+        self.adopt_js_work();
+    }
+
+    // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+    pub(crate) fn run_animation_frame_callbacks(&mut self, now: Instant) {
+        let timestamp = self.performance_now_at(now);
+        self.fire_js(|js| js.run_animation_frame_callbacks(timestamp));
+        self.for_each_isolated_realm(|js| js.run_animation_frame_callbacks(timestamp));
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "Recalculate styles and update layout for doc" runs before each gather, so a callback's style change is laid out and gathered again before the update paints.
+    pub(crate) fn gather_and_broadcast_active_resize_observations(&mut self) {
+        self.observations_pending.set(false);
+        for _ in 0..RESIZE_OBSERVER_DEPTH_LIMIT {
+            let _passes = self.settle_layout();
+            let mut delivered =
+                self.fire_js_bool(crate::js::JsRealm::broadcast_resize_observations);
+            delivered |= self
+                .for_each_isolated_realm_bool(crate::js::JsRealm::broadcast_resize_observations);
+            if !delivered {
+                return;
+            }
+        }
+        // https://drafts.csswg.org/resize-observer-1/#deliver-resize-error — reaching the loop limit means the document still has observations the broadcast skipped.
+        self.fire_js(crate::js::JsRealm::fire_resize_loop_error);
+        self.for_each_isolated_realm(crate::js::JsRealm::fire_resize_loop_error);
+    }
+
+    // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+    pub(crate) fn run_update_intersection_observations(&mut self, now: Instant) {
+        let timestamp = self.performance_now_at(now);
+        self.fire_js(|js| js.update_intersection_observations(timestamp));
+        self.for_each_isolated_realm(|js| js.update_intersection_observations(timestamp));
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a rendering update runs the same steps for every realm of the document.
+    fn for_each_isolated_realm(
+        &mut self,
+        operation: impl Fn(&crate::js::JsRealm) -> Result<(), crate::js::JsError>,
+    ) {
+        let realms: Vec<crate::task_queue::RealmId> = self.isolated_js.keys().copied().collect();
+        for realm in realms {
+            self.fire_realm(realm, &operation);
+        }
+    }
+
+    // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h — the isolated realms report their own deliveries, which keep the document's loop running.
+    fn for_each_isolated_realm_bool(
+        &mut self,
+        operation: impl Fn(&crate::js::JsRealm) -> Result<bool, crate::js::JsError>,
+    ) -> bool {
+        let realms: Vec<crate::task_queue::RealmId> = self.isolated_js.keys().copied().collect();
+        let mut delivered = false;
+        for realm in realms {
+            let result = self.isolated_js.get(&realm).map(|(_, js)| operation(js));
+            match result {
+                Some(Ok(any)) => delivered |= any,
+                Some(Err(_)) => self.record_event(crate::protocol::RendererEvent::ScriptFailed),
+                None => {}
+            }
+        }
+        delivered
+    }
+}

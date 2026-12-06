@@ -1,5 +1,5 @@
 use enumerated::Enumerated;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use crate::protocol::{
 use self::dials::DialLedger;
 use self::load::{LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
-use self::state::{CspState, RefreshState, ResponseStage, UiEventQueue};
+use self::state::{CspState, RefreshState, ResponseStage};
 
 mod csp;
 pub(crate) mod dial;
@@ -37,6 +37,7 @@ mod intern;
 mod load;
 mod modules;
 pub(crate) mod parser;
+mod rendering;
 mod state;
 
 pub(crate) use crate::js::ScriptValue;
@@ -144,10 +145,6 @@ enum Task {
     ToggleEvent(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:close-event
     DialogClose(crate::dom::tree::NodeId),
-    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    ScrollEvents,
-    // https://drafts.csswg.org/css-animations-1/#events
-    AnimationEvents,
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(crate::task_queue::RealmId),
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
@@ -546,7 +543,11 @@ pub(crate) struct Document {
     url: Url,
     tasks: crate::task_queue::TaskQueue<Task>,
     toggles: crate::task_queue::ToggleCoalescer,
-    ui_events: UiEventQueue,
+    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+    resize_pending: bool,
+    // https://drafts.csswg.org/resize-observer/#html-event-loop
+    // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+    observations_pending: Rc<Cell<bool>>,
     timers: crate::timers::TimerQueue<Option<(crate::task_queue::RealmId, PageTimerId)>>,
     dials: DialLedger,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -608,6 +609,8 @@ pub(crate) struct Document {
     parser_end_waiting: bool,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing — a module that settles synchronously must not start a second drain of the list.
     running_deferred_scripts: bool,
+    // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — when the document became render-blocked, so the UA-defined timeout can expire.
+    render_blocking_started: Option<WallClock>,
     stop: Arc<crate::js::Stop>,
 }
 
@@ -808,6 +811,7 @@ impl Document {
         world.borrow_mut().set_frame_host(frame_host(&new_frames));
         let (blitz_tx, blitz_rx) = std::sync::mpsc::channel();
         let (settle_tx, settle_rx) = std::sync::mpsc::channel();
+        let observations_pending = Rc::clone(&world.borrow().observations_pending);
         let net_provider =
             std::sync::Arc::new(crate::render::TinyNetProvider::new(blitz_tx, settle_tx));
         Self {
@@ -836,7 +840,8 @@ impl Document {
             url: document_url,
             tasks,
             toggles,
-            ui_events: UiEventQueue::default(),
+            resize_pending: false,
+            observations_pending,
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
             deferred_image_events: VecDeque::new(),
@@ -880,6 +885,7 @@ impl Document {
             module_fetches: ModuleFetches::default(),
             parser_end_waiting: false,
             running_deferred_scripts: false,
+            render_blocking_started: None,
             stop: Arc::clone(&runtime.stop),
         }
     }
@@ -2336,6 +2342,21 @@ impl Document {
         }
     }
 
+    // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h — reports whether the operation delivered anything, so the caller can run another round.
+    fn fire_js_bool(
+        &mut self,
+        operation: impl FnOnce(&crate::js::JsRealm) -> Result<bool, crate::js::JsError>,
+    ) -> bool {
+        match self.js.as_ref().map(operation) {
+            Some(Ok(delivered)) => delivered,
+            Some(Err(_)) => {
+                self.record_event(RendererEvent::ScriptFailed);
+                false
+            }
+            None => false,
+        }
+    }
+
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     fn fire_realm(
         &mut self,
@@ -2784,16 +2805,16 @@ impl Document {
 
     pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
         let scale_changed = self.viewport.device_scale_factor != viewport.device_scale_factor;
+        if self.viewport != viewport {
+            // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+            self.resize_pending = true;
+        }
         self.viewport = viewport;
         self.apply_viewport();
         if scale_changed {
             self.restart_images();
         }
         self.settle_layout();
-        // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
-        // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
-        self.fire_js(super::js::JsRealm::report_media_changes);
-        self.fire_js(super::js::JsRealm::report_visual_viewport_changes);
     }
 
     pub(crate) fn set_viewport_without_relayout(&mut self, viewport: Viewport) {
@@ -3401,6 +3422,11 @@ impl Document {
         self.world.borrow().hr_now()
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a substep reads the rendering update's own frame time, not the clock again.
+    fn performance_now_at(&self, now: std::time::Instant) -> f64 {
+        self.world.borrow().hr_time_at(now)
+    }
+
     // https://w3c.github.io/hr-time/#dfn-time-origin
     pub(crate) fn begin_navigation(&mut self) {
         self.nav_start = Some(self.world.borrow().runtime.clock.monotonic());
@@ -3900,45 +3926,6 @@ impl Document {
             .is_some_and(|parsed| parsed.document.base.has_finishing_css_animations())
     }
 
-    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    fn adopt_scroll_events(&mut self) {
-        let events = {
-            let world = self.world.borrow();
-            match world.main_document_mut() {
-                Some(mut parsed) => parsed.document.base.take_pending_scroll_events(),
-                None => Vec::new(),
-            }
-        };
-        if self.ui_events.push_scroll(events) {
-            self.tasks.push(
-                crate::task_queue::TaskSource::UserInteraction,
-                Task::ScrollEvents,
-            );
-        }
-    }
-
-    // https://drafts.csswg.org/css-animations-1/#events
-    fn adopt_animation_events(&mut self) {
-        let events = {
-            let world = self.world.borrow();
-            match world.main_document_mut() {
-                Some(mut parsed) => parsed.document.base.take_pending_animation_events(),
-                None => Vec::new(),
-            }
-        };
-        if self.ui_events.push_animation(events) {
-            self.tasks.push(
-                crate::task_queue::TaskSource::DomManipulation,
-                Task::AnimationEvents,
-            );
-        }
-    }
-
-    // https://drafts.csswg.org/css-animations-1/#events
-    pub(crate) fn sample_animations(&mut self) {
-        let _passes = self.settle_layout();
-    }
-
     fn settle_layout(&mut self) -> Option<u32> {
         let passes = {
             let world = self.world.borrow();
@@ -3964,6 +3951,8 @@ impl Document {
         }
         #[cfg(not(test))]
         let _ = passes;
+        // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve advances the animations for the document load, so the events it queues are dispatched before the load steps continue instead of waiting for the next rendering update.
+        self.send_animation_events();
         self.note_linked_stylesheets();
         self.drain_image_settlements();
         let settled: Vec<(u64, Vec<usize>, bool)> = {

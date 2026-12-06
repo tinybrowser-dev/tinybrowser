@@ -258,6 +258,9 @@ fn timeout_failure(renderer: &mut EmbeddedRenderer) -> Failure {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — UA-defined: the virtual-time advances a crashtest makes before a continuous animation no longer keeps its budget alive.
+const CRASHTEST_ADVANCES: u32 = 3;
+
 fn run_crashtest(
     session: &mut Session,
     case: &TestCase,
@@ -268,6 +271,7 @@ fn run_crashtest(
     let deadline = started + limit;
     session.mount(case, deadline)?;
     let renderer = &mut session.renderer;
+    let mut advances_left = CRASHTEST_ADVANCES;
     loop {
         let _yielded = renderer.drain_until(deadline);
         if started.elapsed() > limit {
@@ -277,8 +281,14 @@ fn run_crashtest(
             std::thread::sleep(Duration::from_micros(200));
             continue;
         }
-        match renderer.time_until_deadline() {
+        let next = if advances_left > 0 {
+            renderer.time_until_deadline()
+        } else {
+            renderer.time_until_deadline_without_frames()
+        };
+        match next {
             Some(delay) if !delay.is_zero() => {
+                advances_left = advances_left.saturating_sub(1);
                 if virtual_time {
                     session.services.advance_clock(delay);
                 } else {
@@ -312,10 +322,7 @@ fn run_reftest(
     session.mount(case, deadline)?;
     settle_reftest(session, deadline, virtual_time, true)?;
     let request = screenshot_request();
-    let test = session
-        .renderer
-        .render(&request)
-        .map_err(|error| render_failure(&error))?;
+    let test = render_settled(session, &request, deadline, virtual_time)?;
     let mut differing = Vec::new();
     for reference in &case.refs {
         let path = session.root.join(&reference.source);
@@ -334,10 +341,7 @@ fn run_reftest(
             deadline,
         )?;
         settle_reftest(session, deadline, virtual_time, false)?;
-        let image = session
-            .renderer
-            .render(&request)
-            .map_err(|error| render_failure(&error))?;
+        let image = render_settled(session, &request, deadline, virtual_time)?;
         let diff = compare_reftest(&test, &image, case.fuzzy.as_ref(), reference.relation);
         if !diff.matches {
             differing.push(format!(
@@ -436,6 +440,26 @@ fn settle_reftest(
             advance(session, virtual_time, delay);
         }
     }
+}
+
+fn render_settled(
+    session: &mut Session,
+    request: &renderer::ScreenshotRequest,
+    deadline: Instant,
+    virtual_time: bool,
+) -> Result<renderer::RgbaImage, Failure> {
+    let mut image = session
+        .renderer
+        .render(request)
+        .map_err(|error| render_failure(&error))?;
+    while session.renderer.has_pending_images() {
+        settle_reftest(session, deadline, virtual_time, false)?;
+        image = session
+            .renderer
+            .render(request)
+            .map_err(|error| render_failure(&error))?;
+    }
+    Ok(image)
 }
 
 fn screenshot_request() -> renderer::ScreenshotRequest {
