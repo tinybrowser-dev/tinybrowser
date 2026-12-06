@@ -553,6 +553,14 @@ fn dynamic_import<'js>(
         }
         return;
     }
+    let module_type = match modules::module_type_from_options(&ctx, attributes.as_ref()) {
+        Ok(module_type) => module_type,
+        Err(_) => {
+            let exception = ctx.catch();
+            let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Err(exception));
+            return;
+        }
+    };
     let (resolved, script) = {
         let world = world.borrow();
         (
@@ -571,8 +579,12 @@ fn dynamic_import<'js>(
         let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Err(exception));
         return;
     };
-    if modules::module_graph_loaded(&world.borrow(), &url) {
-        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, None) {
+    let key = modules::ModuleKey::new(url, module_type);
+    if modules::module_graph_loaded(&world.borrow(), &key) {
+        let attributes = modules::dynamic_import_attributes(&ctx, module_type)
+            .ok()
+            .flatten();
+        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, attributes) {
             let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Ok(promise));
         } else {
             let exception = ctx.catch();
@@ -592,7 +604,8 @@ fn dynamic_import<'js>(
             basename: basename.to_owned(),
             specifier: specifier.to_owned(),
             base_url,
-            url,
+            key,
+            module_type,
             credentials: options.credentials,
             nonce: options.nonce,
             referrer_policy: options.referrer_policy,
@@ -824,13 +837,16 @@ impl JsRealm {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     pub(crate) fn declare_module(
         &self,
-        url: &str,
-    ) -> std::result::Result<Vec<Url>, modules::ModuleError> {
+        name: &str,
+    ) -> std::result::Result<Vec<modules::ModuleKey>, modules::ModuleError> {
         let failure = std::cell::RefCell::new(None);
-        let result = self.enter_script_url(url, || {
+        let Some(key) = modules::ModuleKey::from_name(name) else {
+            return Err(modules::ModuleError::Fetch);
+        };
+        let result = self.enter_script_url(name, || {
             self.with_budget(None, MicrotaskCheckpoint::Defer, || {
                 self.context
-                    .with(|ctx| match modules::declare_cached(&ctx, url) {
+                    .with(|ctx| match modules::declare_cached(&ctx, &key) {
                         Ok((_, requests)) => Ok(requests),
                         Err(error) => {
                             // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
@@ -892,13 +908,10 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
-    pub(crate) fn report_module_error(&self, name: &str) {
-        let error = match url::Url::parse(name) {
-            Ok(url) => self.world.borrow().doc().state.module_map.error(&url),
-            Err(_) => None,
-        };
+    pub(crate) fn report_module_error(&self, key: &modules::ModuleKey) {
+        let error = self.world.borrow().doc().state.module_map.error(key);
         if let Some(modules::ModuleError::Script(exception)) = error {
-            self.report_module_exception(name, &exception);
+            self.report_module_exception(&key.url.to_string(), &exception);
         }
     }
 
@@ -908,11 +921,14 @@ impl JsRealm {
         token: Persistent<Value<'static>>,
         basename: &str,
         specifier: &str,
+        module_type: modules::ModuleType,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let token = token.restore(&ctx)?;
-                if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, None)
+                let attributes = modules::dynamic_import_attributes(&ctx, module_type)?;
+                if let Ok(promise) =
+                    rquickjs::Module::load_dynamic(&ctx, basename, specifier, attributes)
                 {
                     self.runtime
                         .finish_dynamic_import(&ctx, token, Ok(promise))?;
@@ -3255,6 +3271,21 @@ pub(super) fn javascript_module_mime(typ: Option<&str>) -> bool {
     };
     let essence = mime.split(';').next().unwrap_or(&mime);
     javascript_mime_essence(essence)
+}
+
+// https://mimesniff.spec.whatwg.org/#json-mime-type
+pub(super) fn json_module_mime(typ: Option<&str>) -> bool {
+    // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
+    let Some(mime) = typ.and_then(crate::sniff::extract_mime_type) else {
+        return false;
+    };
+    let essence = mime.split(';').next().unwrap_or(&mime);
+    if essence == "application/json" || essence == "text/json" {
+        return true;
+    }
+    essence
+        .split_once('/')
+        .is_some_and(|(_, subtype)| subtype.ends_with("+json"))
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element

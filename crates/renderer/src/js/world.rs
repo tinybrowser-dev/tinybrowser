@@ -1295,7 +1295,8 @@ pub(crate) struct DynamicImportRequest {
     pub(crate) basename: String,
     pub(crate) specifier: String,
     pub(crate) base_url: url::Url,
-    pub(crate) url: url::Url,
+    pub(crate) key: crate::js::modules::ModuleKey,
+    pub(crate) module_type: crate::js::modules::ModuleType,
     pub(crate) credentials: net::cors::CredentialsMode,
     pub(crate) nonce: String,
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
@@ -2047,8 +2048,8 @@ impl World {
         if let Some(options) = doc.state.classic_script_options.get(name) {
             return options.clone();
         }
-        if let Ok(url) = Url::parse(name)
-            && let Some(module) = doc.state.module_map.get(&url)
+        if let Some(key) = crate::js::modules::ModuleKey::from_name(name)
+            && let Some(module) = doc.state.module_map.get(&key)
         {
             return ScriptFetchOptions {
                 credentials: module.credentials,
