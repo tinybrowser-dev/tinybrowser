@@ -37,6 +37,7 @@ import type {
   PromptRequest,
   RawContext,
   RawEngine,
+  RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
   RawOpenedTab,
@@ -886,15 +887,19 @@ export class BrowserTab {
   goto(url: string, options: NavigationOptions = {}): Promise<NavigationResult> {
     this.#assertLive();
     const startedAt = nowMs();
+    let outcome: RawGotoOutcome;
     try {
-      this.#run(() => {
+      outcome = this.#run(() => {
         this.#deliverEvents(this.raw.events());
-        this.raw.goto(url);
+        return this.raw.goto(url);
       });
     } catch (error) {
       return Promise.resolve(
         this.#failureResult(startedAt, "navigation-failed", formatError(error)),
       );
+    }
+    if (outcome === "fragment") {
+      return Promise.resolve(this.#fragmentResult(startedAt));
     }
     return this.#pump(true, options, "load", startedAt);
   }
@@ -1293,6 +1298,17 @@ export class BrowserTab {
       idleSteps: 0,
       elapsedMs: Math.round(nowMs() - startedAt),
       error,
+    };
+  }
+
+  #fragmentResult(startedAt: number): NavigationResult {
+    return {
+      ok: true,
+      reason: "fragment",
+      url: safeTabUrl(this.raw),
+      steps: 0,
+      idleSteps: 0,
+      elapsedMs: Math.round(nowMs() - startedAt),
     };
   }
 

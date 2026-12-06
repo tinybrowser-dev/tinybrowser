@@ -294,6 +294,12 @@ interface engine {
         replace,
     }
 
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    enum goto-outcome {
+        cross-document,
+        fragment,
+    }
+
     record frame-event {
         frame: u64,
         event: event,
@@ -363,7 +369,9 @@ interface engine {
     resource tab {
         constructor(url: string, html: string) -> result<tab, string>;
         mount: func(url: string, html: string) -> result<_, string>;
-        goto: func(url: string) -> result<_, string>;
+        /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+        goto: func(url: string) -> result<goto-outcome, string>;
+        /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
         back: func() -> result<bool, string>;
         forward: func() -> result<bool, string>;
         reload: func() -> result<_, string>;
