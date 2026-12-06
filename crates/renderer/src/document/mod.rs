@@ -163,13 +163,6 @@ pub(crate) struct WindowMessage {
     pub(crate) message: crate::messaging::SerializedMessage,
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-pub(crate) struct HistoryUpdate {
-    pub(crate) url: String,
-    pub(crate) state: String,
-    pub(crate) handling: crate::protocol::HistoryHandling,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum DialContext {
     JsFetch {
@@ -567,7 +560,6 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
     pending_frame_loads: HashMap<crate::dom::tree::NodeId, LoadDelayGuard>,
     frame_traversals: Vec<i32>,
-    history_updates: Vec<HistoryUpdate>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
@@ -849,7 +841,6 @@ impl Document {
             initial_blank: true,
             pending_frame_loads: HashMap::new(),
             frame_traversals: Vec::new(),
-            history_updates: Vec::new(),
             new_frames,
             load_fired: false,
             dom_content_loaded_fired: false,
@@ -1150,7 +1141,7 @@ impl Document {
     }
 
     pub(crate) fn take_removed_containers(&mut self) -> Vec<crate::dom::tree::NodeId> {
-        let (connected, disconnected_images) = {
+        let disconnected_images = {
             let world = self.world.borrow();
             let Some(mut parsed) = world.main_document_mut() else {
                 return Vec::new();
@@ -1164,7 +1155,6 @@ impl Document {
             for root in &removed {
                 let mut stack = vec![root.node];
                 while let Some(node) = stack.pop() {
-                    side.tracked_containers.remove(&node);
                     side.tracked_images.remove(&node);
                     if let Some(tree) = base.get_node(node) {
                         stack.extend(tree.children.iter().copied());
@@ -1174,9 +1164,6 @@ impl Document {
             for root in &added {
                 let mut stack = vec![root.node];
                 while let Some(node) = stack.pop() {
-                    if crate::dom::tree::is_child_navigable_container(base, node) {
-                        side.tracked_containers.insert(node);
-                    }
                     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
                     if crate::dom::tree::is_html_element(base, node, "img") {
                         side.tracked_images.insert(node);
@@ -1186,19 +1173,8 @@ impl Document {
                     }
                 }
             }
-            // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
-            side.tracked_containers
-                .retain(|node| crate::dom::tree::is_connected(base, *node));
             side.tracked_images
                 .retain(|node| crate::dom::tree::is_connected(base, *node));
-            let connected: std::collections::HashSet<crate::dom::tree::NodeId> = side
-                .tracked_containers
-                .iter()
-                .map(|node| crate::dom::tree::NodeId {
-                    document,
-                    node: *node,
-                })
-                .collect();
             let images: std::collections::HashSet<crate::dom::tree::NodeId> = side
                 .tracked_images
                 .iter()
@@ -1208,27 +1184,32 @@ impl Document {
                 })
                 .collect();
             let previous = std::mem::replace(&mut self.connected_images, images);
-            let disconnected: std::collections::HashSet<crate::dom::tree::NodeId> = previous
+            previous
                 .into_iter()
                 .filter(|element| !self.connected_images.contains(element))
-                .collect();
-            (connected, disconnected)
+                .collect::<std::collections::HashSet<_>>()
         };
         for element in disconnected_images {
             self.disconnect_image(element);
         }
-        let shared = self.shared.lock();
-        let known: std::collections::HashSet<crate::dom::tree::NodeId> = shared
-            .tree
-            .children(self.frame)
-            .iter()
-            .filter_map(|child| shared.tree.container(*child))
-            .collect();
-        drop(shared);
+        let known: Vec<crate::dom::tree::NodeId> = {
+            let shared = self.shared.lock();
+            shared
+                .tree
+                .children(self.frame)
+                .iter()
+                .filter_map(|child| shared.tree.container(*child))
+                .collect()
+        };
+        let world = self.world.borrow();
+        let Some(parsed) = world.main_document() else {
+            return Vec::new();
+        };
+        let base = &parsed.document.base;
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a frame stays while its container is connected.
         known
-            .iter()
-            .filter(|container| !connected.contains(container))
-            .copied()
+            .into_iter()
+            .filter(|container| !crate::dom::tree::is_connected(base, container.node))
             .collect()
     }
 
@@ -1238,10 +1219,6 @@ impl Document {
 
     pub(crate) fn take_frame_traversals(&mut self) -> Vec<i32> {
         std::mem::take(&mut self.frame_traversals)
-    }
-
-    pub(crate) fn take_history_updates(&mut self) -> Vec<HistoryUpdate> {
-        std::mem::take(&mut self.history_updates)
     }
 
     pub(crate) fn take_stream_publish(&mut self) -> Option<bool> {
@@ -1950,6 +1927,10 @@ impl Document {
             .map_err(TabError::from);
         self.adopt_js_work();
         out
+    }
+
+    pub(crate) fn has_pending_events(&self) -> bool {
+        !self.events.is_empty()
     }
 
     pub(crate) fn take_events(&mut self) -> Result<Vec<(u64, RendererEvent)>, ()> {
@@ -3934,11 +3915,6 @@ impl Document {
         }
     }
 
-    // https://drafts.csswg.org/css-animations-1/#events
-    pub(crate) fn sample_animations(&mut self) {
-        let _passes = self.settle_layout();
-    }
-
     fn settle_layout(&mut self) -> Option<u32> {
         let passes = {
             let world = self.world.borrow();
@@ -5097,8 +5073,8 @@ impl Document {
     }
 
     pub(in crate::document) fn record_event(&mut self, event: RendererEvent) {
-        if self.events.len() >= MAX_PENDING_EVENTS && !evict_oldest_console(&mut self.events) {
-            if !matches!(event, RendererEvent::Browser(BrowserEvent::Console { .. })) {
+        if self.events.len() >= MAX_PENDING_EVENTS && !evict_oldest_diagnostic(&mut self.events) {
+            if !event.is_diagnostic() {
                 self.events_overflowed = true;
             }
             return;
@@ -5109,10 +5085,8 @@ impl Document {
     }
 }
 
-fn evict_oldest_console(events: &mut Vec<(u64, RendererEvent)>) -> bool {
-    let Some(index) = events.iter().position(|(_, event)| {
-        matches!(event, RendererEvent::Browser(BrowserEvent::Console { .. }))
-    }) else {
+fn evict_oldest_diagnostic(events: &mut Vec<(u64, RendererEvent)>) -> bool {
+    let Some(index) = events.iter().position(|(_, event)| event.is_diagnostic()) else {
         return false;
     };
     events.remove(index);
@@ -5155,7 +5129,7 @@ impl From<crate::js::JsError> for TabError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BrowserEvent, MAX_PENDING_EVENTS};
+    use super::{BrowserEvent, MAX_PENDING_EVENTS, RendererEvent};
     use crate::engine::Engine;
     use crate::protocol::{FrameId, Mount, ResponseHead, TabState};
     use crate::test_services::NullServices;
@@ -5196,6 +5170,38 @@ mod tests {
             events.iter().any(|(_, event)| *event == BrowserEvent::Load),
             "the load event must survive a console flood that fills the retained event queue: {events:?}"
         );
+    }
+
+    #[test]
+    fn a_diagnostic_event_is_evicted_instead_of_tripping_overflow() {
+        let mut events = vec![
+            (0, RendererEvent::Browser(BrowserEvent::Load)),
+            (
+                1,
+                RendererEvent::Browser(BrowserEvent::ExceptionThrown {
+                    text: "boom".into(),
+                    filename: "page".into(),
+                    line: 1,
+                    column: 1,
+                }),
+            ),
+        ];
+        assert!(super::evict_oldest_diagnostic(&mut events));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1, RendererEvent::Browser(BrowserEvent::Load));
+    }
+
+    #[test]
+    fn a_state_event_is_never_evicted() {
+        let mut events = vec![(
+            0,
+            RendererEvent::Browser(BrowserEvent::Navigated {
+                url: "https://example.test/".into(),
+                outgoing_name: None,
+            }),
+        )];
+        assert!(!super::evict_oldest_diagnostic(&mut events));
+        assert_eq!(events.len(), 1);
     }
 
     fn eval(engine: &mut Engine, source: &str) -> String {

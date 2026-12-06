@@ -36,6 +36,11 @@ pub(crate) struct Pump {
 pub(crate) trait HostClient: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply>;
 
+    // https://w3c.github.io/hr-time/#dfn-monotonic-clock
+    fn clock(&self) -> net::Clock {
+        net::Clock::default()
+    }
+
     fn start_dial(
         &self,
         assignment: RendererAssignmentId,
@@ -68,6 +73,9 @@ pub(crate) trait HostClient: Send + Sync + 'static {
 
 pub(crate) trait SyncServiceHost: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply>;
+
+    // https://w3c.github.io/hr-time/#dfn-monotonic-clock
+    fn clock(&self) -> net::Clock;
 }
 
 pub(crate) struct HostServices {
@@ -86,6 +94,10 @@ impl HostServices {
 }
 
 impl NetworkHost for HostServices {
+    fn clock(&self) -> net::Clock {
+        self.client.clock()
+    }
+
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
         self.client.start_dial(self.assignment, request, completion)
     }
@@ -481,6 +493,8 @@ pub(crate) struct Session {
     stop: Arc<Stop>,
     wake: Arc<Notify>,
     client: Arc<dyn HostClient>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that drives the clock pins one script turn's wall-clock budget here.
+    turn_budget: Duration,
 }
 
 impl Session {
@@ -496,7 +510,13 @@ impl Session {
             stop,
             wake,
             client,
+            turn_budget: TURN_SCRIPT_BUDGET,
         }
+    }
+
+    pub(crate) fn with_turn_budget(mut self, turn_budget: Duration) -> Self {
+        self.turn_budget = turn_budget;
+        self
     }
 
     pub(crate) fn handle(
@@ -504,6 +524,8 @@ impl Session {
         input: Option<ToRenderer>,
         out: &mut impl FnMut(FromRenderer) -> bool,
     ) -> bool {
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context — a local popup's engine is queued from the opener's script, and the browser may address its first response before the next page turn.
+        self.drain_pending_windows();
         match input {
             Some(Frame::Notify(HostNotice::Hello { identity })) => {
                 self.identity = *identity;
@@ -605,22 +627,29 @@ impl Session {
         &mut self,
         now: Instant,
         out: &mut impl FnMut(FromRenderer) -> bool,
+        outbox_has_room: bool,
     ) -> Pump {
         self.drain_pending_windows();
         let yield_deadline = now + DRAIN_SLICE;
-        let script_deadline = now + TURN_SCRIPT_BUDGET;
+        let script_deadline = now + self.turn_budget;
         let mut ran = false;
         let mut failed = false;
+        let mut blocked = false;
         for (assignment, engine) in &mut self.engines {
             if Instant::now() >= yield_deadline {
                 ran = true;
                 break;
             }
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that has not drained the previous turn must not let the page run further turns into the same bounded buffer.
+            if !outbox_has_room && engine.has_pending_events() {
+                blocked = true;
+                continue;
+            }
             if engine.drain_ready_slice(yield_deadline, script_deadline) {
                 ran = true;
             }
             let generation = self.generations.get(assignment).copied().unwrap_or(0);
-            if !publish(*assignment, generation, engine, out) {
+            if !publish(*assignment, generation, engine, out, outbox_has_room) {
                 failed = true;
                 break;
             }
@@ -628,13 +657,17 @@ impl Session {
                 ran = true;
             }
         }
-        Pump {
-            ran,
-            next_deadline: self
-                .engines
+        let next_deadline = if blocked {
+            Some(now + EVENT_RETRY)
+        } else {
+            self.engines
                 .values()
                 .filter_map(Engine::next_deadline)
-                .min(),
+                .min()
+        };
+        Pump {
+            ran,
+            next_deadline,
             failed,
         }
     }
@@ -698,6 +731,9 @@ impl Session {
                 Command::Dom { .. } => Reply::Dom(Err(stream_error("unknown assignment"))),
                 Command::DocumentState { .. } => {
                     Reply::DocumentState(Err(stream_error("unknown assignment")))
+                }
+                Command::ScheduleState => {
+                    Reply::ScheduleState(Err(stream_error("unknown assignment")))
                 }
                 Command::AddInitScript { .. }
                 | Command::AddBinding { .. }
@@ -803,6 +839,9 @@ fn reply_result(
 }
 
 const DRAIN_SLICE: Duration = Duration::from_millis(50);
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a renderer whose host queue is full waits for the host to drain it instead of dropping or disconnecting.
+const EVENT_RETRY: Duration = Duration::from_millis(1);
 
 struct ActiveResponse {
     assignment: RendererAssignmentId,
@@ -1044,6 +1083,7 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         Command::DocumentState { frame } => {
             Handled::Reply(Reply::DocumentState(engine.document_state(frame)))
         }
+        Command::ScheduleState => Handled::Reply(Reply::ScheduleState(Ok(engine.schedule_state()))),
         Command::Dom { frame, request } => {
             Handled::Reply(Reply::Dom(engine.dom(frame, &request).map(Box::new)))
         }
@@ -1203,18 +1243,20 @@ fn publish(
     generation: u64,
     engine: &mut Engine,
     out: &mut impl FnMut(FromRenderer) -> bool,
+    outbox_has_room: bool,
 ) -> bool {
     let settled = engine.settle_js_waiters();
-    let Ok(events) = engine.take_renderer_events() else {
-        return false;
-    };
-    for (frame, event) in events {
-        if !out(Frame::Notify(RendererNotice::Event {
-            assignment,
-            generation,
-            frame,
-            event,
-        })) {
+    if outbox_has_room {
+        let Ok(events) = engine.take_renderer_events() else {
+            return false;
+        };
+        if !events.is_empty()
+            && !out(Frame::Notify(RendererNotice::Events {
+                assignment,
+                generation,
+                events,
+            }))
+        {
             return false;
         }
     }
@@ -1311,7 +1353,7 @@ mod tests {
 
     fn pump_until_idle(session: &mut Session, out: &mut impl FnMut(FromRenderer) -> bool) {
         loop {
-            let pumped = session.pump(Instant::now(), out);
+            let pumped = session.pump(Instant::now(), out, true);
             assert!(!pumped.failed, "the in-memory sink never fails");
             if !pumped.ran {
                 return;

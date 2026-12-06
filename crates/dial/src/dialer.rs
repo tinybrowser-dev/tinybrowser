@@ -148,7 +148,8 @@ impl Dialer {
         A: Admission,
         S: BodySink<A::Permit>,
     {
-        let deadline = Instant::now() + crate::budget(request);
+        // https://fetch.spec.whatwg.org/#concept-request — the deadline is read against the injected clock, so build it from that clock.
+        let deadline = self.agent.clock().monotonic() + crate::budget(request);
         let mut outbound = self.build_outbound(request, initiator, deadline)?;
         outbound.overrides = overrides;
         outbound.owner = self.owner;

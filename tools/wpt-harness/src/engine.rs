@@ -1,12 +1,19 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use renderer::{EmbeddedRenderer, Mount, RendererEvent, ResponseHead, TabError};
+use browser::{
+    Browser, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence, TabError, TabEvent,
+    TabHandle, TransportFactory,
+};
+use renderer::RemoteValue;
 use serde_json::Value;
 use url::Url;
 
-use crate::services::FsServices;
+use crate::services::{self, FrameTransport, Origin};
+use crate::sidecar::Sidecar;
 pub use wpt_report::Subtest;
 use wpt_report::SubtestStatus;
 
@@ -31,6 +38,13 @@ impl Budgets {
 const POLL: &str =
     "String(globalThis.__tinybrowser_result === undefined ? '' : globalThis.__tinybrowser_result)";
 
+// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+const SCREENSHOT_FRAMES: u32 = 3;
+
+const IDLE_POLL: Duration = Duration::from_micros(200);
+
+const MAX_SLEEP: Duration = Duration::from_millis(50);
+
 pub use wpt_report::Status;
 
 #[derive(Clone, Debug)]
@@ -44,52 +58,46 @@ pub struct Outcome {
 }
 
 pub struct Session {
-    root: std::path::PathBuf,
-    services: Arc<FsServices>,
-    renderer: EmbeddedRenderer,
-    budgets: Budgets,
+    root: PathBuf,
     content_types: HashMap<String, String>,
+    budgets: Budgets,
+    sidecar: Option<Sidecar>,
+    virtual_time: bool,
+    engine: Option<Engine>,
+}
+
+struct Engine {
+    runtime: tokio::runtime::Runtime,
+    local: tokio::task::LocalSet,
+    browser: Browser,
+    manual: Option<Arc<net::ManualClock>>,
 }
 
 impl Session {
     #[must_use]
     pub fn new(
-        root: &std::path::Path,
+        root: &Path,
         content_types: HashMap<String, String>,
         budgets: Budgets,
-        fonts: &renderer::Fonts,
-        sidecar: Option<crate::sidecar::Sidecar>,
+        sidecar: Option<Sidecar>,
         virtual_time: bool,
     ) -> Self {
-        let services = Arc::new(FsServices::new(
-            root.to_path_buf(),
-            content_types.clone(),
-            sidecar,
-            virtual_time,
-        ));
-        let renderer = EmbeddedRenderer::with_fonts(
-            Arc::clone(&services) as Arc<dyn renderer::BrowserServices>,
-            net::ValidIdentity::default(),
-            fonts,
-        );
         Self {
             root: root.to_path_buf(),
-            services,
-            renderer,
-            budgets,
             content_types,
+            budgets,
+            sidecar,
+            virtual_time,
+            engine: None,
         }
     }
 
-    pub fn run(&mut self, case: &TestCase, virtual_time: bool) -> Outcome {
+    pub fn run(&mut self, case: &TestCase) -> Outcome {
         let started = Instant::now();
-        let outcome = match case.kind {
-            Kind::Testharness => run_testharness(self, case, virtual_time),
-            Kind::Crashtest => run_crashtest(self, case, virtual_time),
-            Kind::Reftest => run_reftest(self, case, virtual_time),
-            Kind::Testdriver => Err(Failure::Skip(
-                "testdriver requires a WebDriver session".into(),
-            )),
+        let budgets = self.budgets;
+        let outcome = match self.engine() {
+            Ok(engine) => engine.run(case, budgets),
+            Err(failure) => Err(failure),
         };
         let (status, message, subtests) = match outcome {
             Ok(result) => (result.status, result.message, result.subtests),
@@ -119,70 +127,152 @@ impl Session {
         }
     }
 
-    fn mount(&mut self, case: &TestCase, deadline: Instant) -> Result<(), Failure> {
-        self.mount_source(
-            &case.relative,
-            &case.source,
-            case.bytes.clone(),
-            case.content_type.clone(),
-            deadline,
-        )
+    fn engine(&mut self) -> Result<&mut Engine, Failure> {
+        if self.engine.is_none() {
+            self.engine = Some(self.launch()?);
+        }
+        Ok(self.engine.as_mut().expect("the engine was just built"))
     }
 
-    fn mount_source(
-        &mut self,
-        relative: &str,
-        source: &str,
-        body: Vec<u8>,
-        fallback_content_type: String,
-        deadline: Instant,
-    ) -> Result<(), Failure> {
-        let _stale = self.renderer.take_events();
-        self.services.clear();
-        let url = Url::parse(&format!(
-            "{}{relative}",
-            crate::services::base_for(relative)
-        ))
-        .map_err(|error| Failure::Error(format!("bad url: {error}")))?;
-        let path = self.root.join(source);
-        let headers = crate::services::FsServices::headers_for(
-            &path,
-            &crate::services::RequestContext {
-                url: &url,
-                headers: &[],
-            },
-        );
-        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
-        self.services.store_set_cookies(&headers.list, &url);
-        let content_type = headers.content_type.unwrap_or(fallback_content_type);
-        let body = if url.path().contains(".sub.") {
-            let text = String::from_utf8_lossy(&body);
-            let context = crate::template::Context {
-                url: &url,
-                headers: &[],
-            };
-            crate::template::substitute_escaped(
-                &text,
-                &context,
-                crate::template::Escape::for_path(url.path()),
-            )
-            .map_err(|error| Failure::Error(format!("{relative}: {error}")))?
-            .into_bytes()
-        } else {
-            body
+    fn launch(&self) -> Result<Engine, Failure> {
+        // https://w3c.github.io/hr-time/#dfn-monotonic-clock
+        let manual = self.virtual_time.then(|| Arc::new(net::ManualClock::new()));
+        let clock = manual.as_ref().map_or_else(net::Clock::default, |manual| {
+            net::Clock::new(Arc::clone(manual))
+        });
+        let origin = Arc::new(Origin::new(self.root.clone(), self.content_types.clone()));
+        let transport: Arc<dyn net::Transport> =
+            Arc::new(FrameTransport::new(origin, self.sidecar));
+        let factory: TransportFactory = Arc::new(move |_options| Arc::clone(&transport));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| Failure::Error(format!("harness runtime: {error}")))?;
+        let local = tokio::task::LocalSet::new();
+        let turn_budget = self.budgets.long.max(self.budgets.normal);
+        let browser = {
+            let _entered = local.enter();
+            runtime.block_on(local.run_until(async {
+                Browser::new(BrowserOptions {
+                    profile: Profile::default(),
+                    persistence: ProfilePersistence::Memory,
+                    network: net::AgentOptions {
+                        clock,
+                        ..net::AgentOptions::default()
+                    },
+                    transport: factory,
+                    carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
+                })
+                .map_err(|error| Failure::Error(format!("browser: {error}")))
+            }))?
         };
-        let head = ResponseHead::http(200, url, Some(content_type), &headers.list);
-        self.renderer
-            .mount_bounded(
-                &Mount {
-                    head,
-                    tab: renderer::TabState::default(),
-                    body,
-                },
-                deadline.saturating_duration_since(Instant::now()),
-            )
-            .map_err(Failure::Mount)
+        Ok(Engine {
+            runtime,
+            local,
+            browser,
+            manual,
+        })
     }
+
+    pub fn close(self) {
+        let Some(engine) = self.engine else {
+            return;
+        };
+        let Engine {
+            runtime,
+            local,
+            browser,
+            manual: _,
+        } = engine;
+        let _entered = local.enter();
+        let _ = runtime.block_on(local.run_until(browser.close()));
+    }
+}
+
+impl Engine {
+    fn run(&mut self, case: &TestCase, budgets: Budgets) -> Result<Completed, Failure> {
+        let deadline = Instant::now() + budgets.for_case(case);
+        let target = target_url(&case.relative);
+        let Engine {
+            runtime,
+            local,
+            browser,
+            manual,
+        } = self;
+        let _entered = local.enter();
+        runtime.block_on(local.run_until(async move {
+            let handle = browser.handle().clone();
+            let context = handle
+                .create_user_context()
+                .await
+                .map_err(|error| Failure::Error(format!("browser context: {error}")))?;
+            let tab = handle
+                .create_tab_in(context.clone())
+                .await
+                .map_err(|error| Failure::Error(format!("browser tab: {error}")))?;
+            let run = Run {
+                target,
+                clock: manual.clone(),
+                deadline,
+            };
+            let mut result = match case.kind {
+                Kind::Testharness => run_testharness(&tab, &run).await,
+                Kind::Crashtest => run_crashtest(&tab, &run).await,
+                Kind::Reftest => run_reftest(&tab, &run, case).await,
+                Kind::Testdriver => Err(Failure::Skip(
+                    "testdriver requires the WebDriver lane".into(),
+                )),
+            };
+            let tab_id = tab.id();
+            drop(tab);
+            if let Err(error) = handle.close_tab(tab_id).await {
+                result = result.and(Err(Failure::Error(format!("close tab: {error}"))));
+            }
+            if let Err(error) = handle.remove_user_context(&context).await {
+                result = result.and(Err(Failure::Error(format!("remove user context: {error}"))));
+            }
+            result
+        }))
+    }
+}
+
+struct Run {
+    target: Url,
+    clock: Option<Arc<net::ManualClock>>,
+    deadline: Instant,
+}
+
+impl Run {
+    fn room(&self) -> Result<(), Failure> {
+        if Instant::now() >= self.deadline {
+            Err(Failure::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn within<T>(
+        &self,
+        call: impl Future<Output = Result<T, TabError>>,
+    ) -> Result<T, Failure> {
+        let deadline = tokio::time::Instant::from_std(self.deadline);
+        match tokio::time::timeout_at(deadline, call).await {
+            Ok(result) => result.map_err(Failure::Tab),
+            Err(_) => Err(Failure::Timeout),
+        }
+    }
+
+    fn with_target(&self, target: Url) -> Self {
+        Self {
+            target,
+            clock: self.clock.clone(),
+            deadline: self.deadline,
+        }
+    }
+}
+
+fn target_url(relative: &str) -> Url {
+    Url::parse(&format!("{}{relative}", services::base_for(relative))).expect("a WPT test URL")
 }
 
 struct Completed {
@@ -192,7 +282,7 @@ struct Completed {
 }
 
 enum Failure {
-    Mount(TabError),
+    Tab(TabError),
     Timeout,
     Error(String),
     Skip(String),
@@ -201,7 +291,7 @@ enum Failure {
 impl Failure {
     fn into_parts(self) -> (Status, Option<String>) {
         match self {
-            Self::Mount(error) => (Status::Error, Some(error.to_string())),
+            Self::Tab(error) => (Status::Error, Some(error.to_string())),
             Self::Timeout => (Status::Timeout, Some("harness budget elapsed".into())),
             Self::Error(message) => (Status::Error, Some(message)),
             Self::Skip(message) => (Status::Skip, Some(message)),
@@ -209,135 +299,102 @@ impl Failure {
     }
 }
 
-fn run_testharness(
-    session: &mut Session,
-    case: &TestCase,
-    virtual_time: bool,
-) -> Result<Completed, Failure> {
-    let started = Instant::now();
-    let limit = session.budgets.for_case(case);
-    let deadline = started + limit;
-    session.mount(case, deadline)?;
-    let renderer = &mut session.renderer;
+async fn advance(run: &Run, schedule: renderer::ScheduleState) -> Result<(), Failure> {
+    let Some(nanos) = schedule.next_task_nanos else {
+        tokio::time::sleep(IDLE_POLL).await;
+        return Ok(());
+    };
+    let delay = Duration::from_nanos(nanos);
+    if delay.is_zero() {
+        tokio::task::yield_now().await;
+        return Ok(());
+    }
+    // https://w3c.github.io/hr-time/#dfn-monotonic-clock — the clock is shared with host work the page started (tab and frame loads), so a jump is bounded; the caller re-reads the schedule after each step and only then skips further.
+    let delay = delay.min(MAX_SLEEP);
+    match &run.clock {
+        Some(clock) => clock.advance(delay),
+        None => tokio::time::sleep(delay).await,
+    }
+    Ok(())
+}
+
+async fn idle(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
+    let schedule = run.within(tab.schedule_state()).await?;
+    if schedule.pending_dials || schedule.active_workers {
+        run.room()?;
+        tokio::time::sleep(IDLE_POLL).await;
+        return Ok(());
+    }
+    advance(run, schedule).await
+}
+
+async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
+    let mut events = tab.subscribe().map_err(Failure::Tab)?;
+    run.within(tab.goto(run.target.as_str())).await?;
     loop {
-        let _yielded = renderer.drain_until(deadline);
-        let result = renderer.eval(POLL).unwrap_or_default();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                TabEvent::Load => return Ok(()),
+                TabEvent::NavigationFailed(failure) => {
+                    return Err(Failure::Error(format!("navigation failed: {failure:?}")));
+                }
+                _ => {}
+            }
+        }
+        run.room()?;
+        idle(tab, run).await?;
+    }
+}
+
+async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
+    open(tab, run).await?;
+    loop {
+        let result = run.within(tab.evaluate(POLL)).await?;
         if !result.is_empty() {
             return parse_result(&result);
         }
-        if started.elapsed() > limit {
-            return Err(timeout_failure(renderer));
-        }
-        if renderer.has_pending_dials() || renderer.has_active_workers() {
-            std::thread::sleep(Duration::from_micros(200));
-            continue;
-        }
-        let Some(delay) = renderer.time_until_deadline() else {
-            return Err(timeout_failure(renderer));
-        };
-        if !delay.is_zero() {
-            if virtual_time {
-                session.services.advance_clock(delay);
-            } else {
-                std::thread::sleep(delay.min(Duration::from_millis(50)));
-            }
-        }
+        run.room()?;
+        idle(tab, run).await?;
     }
 }
 
-fn timeout_failure(renderer: &mut EmbeddedRenderer) -> Failure {
-    let script_failed = renderer
-        .take_events()
-        .unwrap_or_default()
-        .iter()
-        .any(|(_, event)| matches!(event, RendererEvent::ScriptFailed));
-    if script_failed {
-        Failure::Error("script failed".into())
-    } else {
-        Failure::Timeout
-    }
-}
-
-fn run_crashtest(
-    session: &mut Session,
-    case: &TestCase,
-    virtual_time: bool,
-) -> Result<Completed, Failure> {
-    let started = Instant::now();
-    let limit = session.budgets.for_case(case);
-    let deadline = started + limit;
-    session.mount(case, deadline)?;
-    let renderer = &mut session.renderer;
+async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
+    open(tab, run).await?;
     loop {
-        let _yielded = renderer.drain_until(deadline);
-        if started.elapsed() > limit {
-            return Err(Failure::Timeout);
-        }
-        if renderer.has_pending_dials() || renderer.has_active_workers() {
-            std::thread::sleep(Duration::from_micros(200));
+        let schedule = run.within(tab.schedule_state()).await?;
+        if schedule.pending_dials || schedule.active_workers {
+            run.room()?;
+            tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
-        match renderer.time_until_deadline() {
-            Some(delay) if !delay.is_zero() => {
-                if virtual_time {
-                    session.services.advance_clock(delay);
-                } else {
-                    std::thread::sleep(delay.min(Duration::from_millis(50)));
-                }
-            }
-            Some(_) => {}
-            None => {
-                return Ok(Completed {
-                    status: Status::Pass,
+        if schedule.next_task_nanos.is_none() {
+            return Ok(Completed {
+                status: Status::Pass,
+                message: None,
+                subtests: vec![Subtest {
+                    name: "Crashtest".into(),
+                    status: SubtestStatus::Pass,
                     message: None,
-                    subtests: vec![Subtest {
-                        name: "Crashtest".into(),
-                        status: SubtestStatus::Pass,
-                        message: None,
-                    }],
-                });
-            }
+                }],
+            });
         }
+        run.room()?;
+        advance(run, schedule).await?;
     }
 }
 
-fn run_reftest(
-    session: &mut Session,
-    case: &TestCase,
-    virtual_time: bool,
-) -> Result<Completed, Failure> {
-    let started = Instant::now();
-    let limit = session.budgets.for_case(case);
-    let deadline = started + limit;
-    session.mount(case, deadline)?;
-    settle_reftest(session, deadline, virtual_time, true)?;
-    let request = screenshot_request();
-    let test = session
-        .renderer
-        .render(&request)
-        .map_err(|error| render_failure(&error))?;
+async fn run_reftest(tab: &TabHandle, run: &Run, case: &TestCase) -> Result<Completed, Failure> {
+    run.within(tab.set_viewport(renderer::DEFAULT_VIEWPORT))
+        .await?;
+    open(tab, run).await?;
+    settle(tab, run, true).await?;
+    let test = render_image(tab, run).await?;
     let mut differing = Vec::new();
     for reference in &case.refs {
-        let path = session.root.join(&reference.source);
-        let bytes = std::fs::read(&path).map_err(|error| {
-            Failure::Error(format!("cannot read {}: {error}", reference.source))
-        })?;
-        let content_type = crate::suite::content_type_for(
-            std::path::Path::new(&reference.source),
-            &session.content_types,
-        );
-        session.mount_source(
-            &reference.relative,
-            &reference.source,
-            bytes,
-            content_type,
-            deadline,
-        )?;
-        settle_reftest(session, deadline, virtual_time, false)?;
-        let image = session
-            .renderer
-            .render(&request)
-            .map_err(|error| render_failure(&error))?;
+        let reference_run = run.with_target(target_url(&reference.relative));
+        open(tab, &reference_run).await?;
+        settle(tab, &reference_run, false).await?;
+        let image = render_image(tab, &reference_run).await?;
         let diff = compare_reftest(&test, &image, case.fuzzy.as_ref(), reference.relation);
         if !diff.matches {
             differing.push(format!(
@@ -367,96 +424,63 @@ fn run_reftest(
     }
 }
 
-const SCREENSHOT_FRAMES: u32 = 3;
+async fn render_image(tab: &TabHandle, run: &Run) -> Result<renderer::RgbaImage, Failure> {
+    let frame = run.within(tab.render()).await?;
+    Ok(renderer::RgbaImage {
+        width: frame.width,
+        height: frame.height,
+        data: frame.pixels,
+    })
+}
 
-fn has_pending_frame_callbacks(session: &mut Session) -> bool {
+async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
     matches!(
-        session
-            .renderer
-            .execute_browser("String(host.__tbPendingFrameCallbacks())", None),
-        Ok(renderer::RemoteValue::String(count)) if count != "0"
+        run.within(tab.execute_browser_script("String(host.__tbPendingFrameCallbacks())"))
+            .await,
+        Ok(RemoteValue::String(count)) if count != "0"
     )
 }
 
-fn advance(session: &Session, virtual_time: bool, delay: Duration) {
-    if virtual_time {
-        session.services.advance_clock(delay);
-    } else {
-        std::thread::sleep(delay.min(Duration::from_millis(50)));
-    }
-}
-
 // https://web-platform-tests.org/writing-tests/reftests.html#reftest-wait
-fn settle_reftest(
-    session: &mut Session,
-    deadline: Instant,
-    virtual_time: bool,
-    fire_test_rendered: bool,
-) -> Result<(), Failure> {
+async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<(), Failure> {
     let mut rendered = false;
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
     let mut frames_left = SCREENSHOT_FRAMES;
     loop {
-        let _yielded = session.renderer.drain_until(deadline);
-        if session.renderer.has_pending_dials() || session.renderer.has_active_workers() {
-            if Instant::now() >= deadline {
-                return Err(Failure::Timeout);
-            }
-            std::thread::sleep(Duration::from_micros(200));
+        let schedule = run.within(tab.schedule_state()).await?;
+        if schedule.pending_dials || schedule.active_workers {
+            run.room()?;
+            tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
         if fire_test_rendered && !rendered {
-            let _ = session
-                .renderer
-                .eval("document.dispatchEvent(new Event('TestRendered'))");
+            let _ = run
+                .within(tab.evaluate("document.dispatchEvent(new Event('TestRendered'))"))
+                .await;
             rendered = true;
             continue;
         }
-        let waiting = session
-            .renderer
-            .eval("String(document.documentElement.classList.contains('reftest-wait'))")
-            .unwrap_or_default();
+        let waiting = run
+            .within(
+                tab.evaluate("String(document.documentElement.classList.contains('reftest-wait'))"),
+            )
+            .await?;
         if waiting != "true" {
-            if frames_left > 0 && has_pending_frame_callbacks(session) {
+            if frames_left > 0 && has_pending_frame_callbacks(tab, run).await {
                 frames_left -= 1;
-                if let Some(delay) = session.renderer.time_until_deadline() {
-                    advance(session, virtual_time, delay);
+                if schedule.next_task_nanos.is_some() {
+                    advance(run, schedule).await?;
                     continue;
                 }
             }
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        run.room()?;
+        if schedule.next_task_nanos.is_none() {
             return Err(Failure::Timeout);
         }
-        let Some(delay) = session.renderer.time_until_deadline() else {
-            return Err(Failure::Timeout);
-        };
-        if !delay.is_zero() {
-            advance(session, virtual_time, delay);
-        }
+        advance(run, schedule).await?;
     }
-}
-
-fn screenshot_request() -> renderer::ScreenshotRequest {
-    let viewport = renderer::DEFAULT_VIEWPORT;
-    renderer::ScreenshotRequest {
-        viewport_width: viewport.width,
-        viewport_height: viewport.height,
-        clip: None,
-        format: renderer::ScreenshotFormat::Png,
-        omit_background: false,
-    }
-}
-
-fn render_failure(error: &TabError) -> Failure {
-    Failure::Error(format!("render: {error}"))
-}
-
-struct Diff {
-    max_difference: u8,
-    differing: u64,
-    matches: bool,
 }
 
 fn compare_reftest(
@@ -501,6 +525,12 @@ fn compare_reftest(
             Relation::Mismatch => !matches,
         },
     }
+}
+
+struct Diff {
+    max_difference: u8,
+    differing: u64,
+    matches: bool,
 }
 
 fn parse_result(raw: &str) -> Result<Completed, Failure> {

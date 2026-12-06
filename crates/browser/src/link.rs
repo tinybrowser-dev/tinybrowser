@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
@@ -352,8 +352,11 @@ impl RendererHandle {
         self.request_shutdown();
         self.interrupt();
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a page turn that ignores its deadline only ends with the thread, so teardown as a whole is capped; after that, waiting on the remaining tasks buys nothing.
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         for mut task in tasks {
-            if timeout(SHUTDOWN_TIMEOUT, &mut task).await.is_err() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || timeout(remaining, &mut task).await.is_err() {
                 task.abort();
                 let _result = task.await;
             }
@@ -411,6 +414,7 @@ struct ServiceContext {
     responder: BrowserServiceResponder,
     renderer: RendererId,
     registry: Arc<AssignmentRegistry>,
+    clock: net::Clock,
     tabs: TabRegistry,
     sessions: Arc<SessionStorage>,
     kill: watch::Sender<bool>,
@@ -475,12 +479,11 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
                 id,
                 body: BrowserCall { assignment, call },
             } => route_service_call(&context, id, assignment, call).await,
-            ServerInput::Notify(RendererNotice::Event {
+            ServerInput::Notify(RendererNotice::Events {
                 assignment,
                 generation,
-                frame,
-                event,
-            }) => route_event(&context, assignment, generation, frame, &event),
+                events,
+            }) => route_events(&context, assignment, generation, events),
             ServerInput::Notify(RendererNotice::WaiterSettled { assignment, id }) => {
                 route_waiter_settled(&context, assignment, id)
             }
@@ -496,17 +499,16 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
     }
 }
 
-fn route_event(
+fn route_events(
     context: &ServiceContext,
     assignment: RendererAssignmentId,
     generation: u64,
-    frame: FrameId,
-    event: &RendererEvent,
+    events: Vec<(FrameId, RendererEvent)>,
 ) -> Result<(), RendererViolation> {
     let Some(assignment) = live_assignment(context, assignment)? else {
         return Ok(());
     };
-    if assignment.publish_event(generation, frame, event) {
+    if assignment.publish_events(generation, events) {
         Err(RendererViolation)
     } else {
         Ok(())
@@ -1024,13 +1026,22 @@ async fn open_browser_window(
 
 fn sync_window_open(
     context: &ServiceContext,
-    assignment: &Assignment,
+    assignment: &Arc<Assignment>,
     url: Option<Url>,
     target: renderer::TargetName,
     opener: renderer::OpenerPolicy,
     source: renderer::NavigationSource,
 ) -> Option<ServiceReply> {
-    let plan = plan_window_open(context, assignment, url, target, opener, source, None).ok()?;
+    let plan = plan_window_open(
+        context,
+        assignment,
+        url,
+        target,
+        opener,
+        source,
+        Some(Arc::clone(assignment)),
+    )
+    .ok()?;
     match plan {
         WindowOpenPlan::Refused => Some(ServiceReply::Window(None)),
         WindowOpenPlan::Open(options) => {
@@ -1042,30 +1053,47 @@ fn sync_window_open(
             }
             #[cfg(not(target_family = "wasm"))]
             {
-                let _ = options;
-                Some(ServiceReply::OpenedWindow(None))
+                // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — an embedded renderer runs on its own thread, so it can wait for the browser to create the popup's tab instead of dropping the window.
+                let window = pollster::block_on(without_task_budget(open_browser_window(
+                    context, assignment, options,
+                )));
+                Some(ServiceReply::OpenedWindow(window))
             }
         }
     }
 }
 
+#[cfg(target_family = "wasm")]
 fn sync_dial_read(
     authority: &Assignment,
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
 ) -> ServiceReply {
-    #[cfg(target_family = "wasm")]
-    {
-        let result = rt::local::block_on(authority.network.read_stream(assignment, id))
-            .unwrap_or(Err(renderer::DialFailure::Connect))
-            .map(|chunk| chunk.map(BodyChunk::new));
-        ServiceReply::StreamChunk(result)
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let _ = (authority, assignment, id);
-        ServiceReply::StreamChunk(Err(renderer::DialFailure::Connect))
-    }
+    let result = rt::local::block_on(authority.network.read_stream(assignment, id))
+        .unwrap_or(Err(renderer::DialFailure::Connect))
+        .map(|chunk| chunk.map(BodyChunk::new));
+    ServiceReply::StreamChunk(result)
+}
+
+// https://fetch.spec.whatwg.org/#concept-stream
+#[cfg(not(target_family = "wasm"))]
+fn sync_dial_read(
+    authority: &Assignment,
+    assignment: RendererAssignmentId,
+    id: renderer::StreamId,
+) -> ServiceReply {
+    // https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body on its own thread while the browser runtime keeps the stream producer running.
+    let result = pollster::block_on(without_task_budget(
+        authority.network.read_stream(assignment, id),
+    ))
+    .map(|chunk| chunk.map(BodyChunk::new));
+    ServiceReply::StreamChunk(result)
+}
+
+// https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html — a host read blocks the renderer task, whose cooperative budget is never replenished inside a nested block_on, so the read must opt out or it starves on a ready channel.
+#[cfg(not(target_family = "wasm"))]
+fn without_task_budget<F: Future>(future: F) -> tokio::task::coop::Unconstrained<F> {
+    tokio::task::coop::unconstrained(future)
 }
 
 impl WindowRouter<'_> {
@@ -1721,6 +1749,10 @@ impl SyncServiceHost for SyncRouter {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
         self.context.sync_call(assignment, call)
     }
+
+    fn clock(&self) -> net::Clock {
+        self.context.clock.clone()
+    }
 }
 
 impl ServiceContext {
@@ -1781,7 +1813,7 @@ impl ServiceContext {
 
     fn sync_window_call(
         &self,
-        assignment: &Assignment,
+        assignment: &Arc<Assignment>,
         call: BrowsingContextCall,
     ) -> Option<ServiceReply> {
         match call {
@@ -2007,6 +2039,7 @@ fn subscribe_renderer_events(
 
 pub(crate) struct RendererServices {
     pub(crate) identity: net::ValidIdentity,
+    pub(crate) clock: net::Clock,
     pub(crate) sessions: Arc<SessionStorage>,
     pub(crate) browser: crate::browser::BrowserHandle,
     pub(crate) registry: Arc<AssignmentRegistry>,
@@ -2022,6 +2055,7 @@ pub(crate) async fn spawn_process(
 ) -> io::Result<RendererHandle> {
     let RendererServices {
         identity,
+        clock,
         sessions,
         browser,
         registry,
@@ -2066,6 +2100,7 @@ pub(crate) async fn spawn_process(
         responder: server.responder(),
         renderer: id,
         registry,
+        clock,
         tabs,
         sessions,
         kill: kill.clone(),
@@ -2132,6 +2167,35 @@ async fn complete_handshake(
 #[cfg(test)]
 mod tests {
     use renderer::SandboxFlags;
+
+    // https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_sync_body_read_ignores_an_exhausted_task_budget() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            rt::spawn(async {
+                let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+                sender.send(7u8).await.expect("buffered chunk");
+                while tokio::task::coop::has_budget_remaining() {
+                    tokio::task::coop::consume_budget().await;
+                }
+                let mut read = std::pin::pin!(super::without_task_budget(receiver.recv()));
+                let waker = std::task::Waker::noop();
+                let mut context = std::task::Context::from_waker(waker);
+                assert_eq!(
+                    read.as_mut().poll(&mut context),
+                    std::task::Poll::Ready(Some(7)),
+                    "a buffered chunk is ready no matter how much budget the caller spent"
+                );
+            })
+            .await
+            .expect("read task");
+        });
+    }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing
     #[test]

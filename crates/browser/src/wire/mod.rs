@@ -112,6 +112,8 @@ pub enum Command {
     DocumentState {
         frame: FrameId,
     },
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loops
+    ScheduleState,
     Dom {
         frame: FrameId,
         request: renderer::DomRequest,
@@ -128,6 +130,7 @@ pub enum Reply {
     Generation(Result<u64, TabError>),
     ContentSize(Result<(f32, f32), TabError>),
     DocumentState(Result<renderer::DocumentLoadState, TabError>),
+    ScheduleState(Result<renderer::ScheduleState, TabError>),
     Dom(Result<Box<renderer::DomReply>, TabError>),
 }
 
@@ -226,11 +229,11 @@ pub enum RendererNotice {
     StartupFailed {
         message: String,
     },
-    Event {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — one page turn can queue many events; batching them keeps a flood from filling the bounded renderer queue.
+    Events {
         assignment: RendererAssignmentId,
         generation: u64,
-        frame: FrameId,
-        event: RendererEvent,
+        events: Vec<(FrameId, RendererEvent)>,
     },
     WaiterSettled {
         assignment: RendererAssignmentId,
