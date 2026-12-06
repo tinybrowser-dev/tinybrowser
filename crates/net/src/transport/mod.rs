@@ -60,7 +60,7 @@ pub struct WireRequest {
     pub headers: HeaderMap,
     pub body: Option<Bytes>,
     // https://wicg.github.io/private-network-access/#ip-address-space
-    pub initiator: Option<url::Origin>,
+    pub initiator_space: crate::AddressSpace,
     // https://fetch.spec.whatwg.org/#concept-request-destination
     pub destination: crate::Destination,
     pub owner: Option<u64>,
@@ -74,7 +74,7 @@ impl std::fmt::Debug for WireRequest {
             .field("url", &self.url)
             .field("headers", &self.headers)
             .field("has_body", &self.body.is_some())
-            .field("initiator", &self.initiator)
+            .field("initiator_space", &self.initiator_space)
             .field("destination", &self.destination)
             .field("owner", &self.owner)
             .finish()
@@ -96,6 +96,8 @@ pub struct WireResponse {
     pub body: WireBody,
     // https://www.rfc-editor.org/rfc/rfc9113#section-8.3.2
     pub http2: bool,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    pub address_space: crate::AddressSpace,
 }
 
 impl std::fmt::Debug for WireResponse {
@@ -105,6 +107,7 @@ impl std::fmt::Debug for WireResponse {
             .field("status", &self.status)
             .field("headers", &self.headers)
             .field("http2", &self.http2)
+            .field("address_space", &self.address_space)
             .finish_non_exhaustive()
     }
 }

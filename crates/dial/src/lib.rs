@@ -53,6 +53,7 @@ pub fn refused_redirect(blocked: &Mutex<Option<Url>>) -> Option<DialOutcome> {
         redirect_count: 0,
         cookies_stored: false,
         referrer: None,
+        address_space: net::AddressSpace::Public,
     })
 }
 
@@ -83,6 +84,8 @@ pub struct DialHead {
     redirect_count: u32,
     referrer: Option<Url>,
     cookies_stored: bool,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    address_space: net::AddressSpace,
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
     null_body: bool,
 }
@@ -102,6 +105,7 @@ impl DialHead {
             redirect_count: response.redirect_count(),
             referrer: response.referrer().cloned(),
             cookies_stored: response.cookies_stored(),
+            address_space: response.address_space(),
             null_body: false,
         }
     }
@@ -131,6 +135,7 @@ impl DialHead {
             },
             referrer: response.referrer().cloned(),
             cookies_stored: response.cookies_stored(),
+            address_space: response.address_space(),
             null_body: filtered.response_type().is_opaque(),
         }
     }
@@ -147,6 +152,12 @@ impl DialHead {
     #[must_use]
     pub fn null_body(&self) -> bool {
         self.null_body
+    }
+
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    #[must_use]
+    pub fn address_space(&self) -> net::AddressSpace {
+        self.address_space
     }
 
     #[must_use]
@@ -193,6 +204,7 @@ impl DialHead {
             redirect_count: self.redirect_count,
             cookies_stored: self.cookies_stored,
             referrer: self.referrer,
+            address_space: self.address_space,
         }
     }
 }
@@ -277,6 +289,7 @@ pub fn outbound_request<S: BuildHasher>(
         outbound.body = Some(request.body.clone());
     }
     outbound.destination = destination;
+    outbound.initiator_space = request.initiator_space;
     outbound.initiator = Some(initiator.clone());
     outbound.deadline = Some(deadline);
     // https://fetch.spec.whatwg.org/#concept-request-referrer

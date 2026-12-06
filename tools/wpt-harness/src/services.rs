@@ -538,6 +538,7 @@ impl net::Transport for FrameTransport {
                 headers: mapped,
                 body,
                 http2: false,
+                address_space: net::AddressSpace::Public,
             })
         })
     }

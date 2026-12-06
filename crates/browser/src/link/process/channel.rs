@@ -389,6 +389,7 @@ mod tests {
             url.clone(),
             Some("text/html".to_owned()),
             &[("Referrer-Policy".to_owned(), "origin".to_owned())],
+            net::AddressSpace::Public,
         );
         let local = ResponseHead::local(
             url.clone(),

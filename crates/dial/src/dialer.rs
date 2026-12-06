@@ -415,6 +415,7 @@ mod tests {
                     headers,
                     body: buffered_body(Bytes::from_static(b"body{}")),
                     http2: false,
+                    address_space: net::AddressSpace::Public,
                 })
             })
         }

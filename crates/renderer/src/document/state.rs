@@ -210,6 +210,7 @@ impl ResponseStage {
             cross_origin_opener_policy: policy.cross_origin_opener_policy,
             cross_origin_embedder_policy: policy.cross_origin_embedder_policy,
             cross_origin_isolated,
+            address_space: policy.address_space,
         });
         self.apply_mime_sniff = true;
         self.mime_guard = crate::sniff::MimeGuard {

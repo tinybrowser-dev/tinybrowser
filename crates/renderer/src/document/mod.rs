@@ -1243,6 +1243,8 @@ impl Document {
         // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
         let current = self.world.borrow().partition_key();
         default_partition_key(&mut dial.req, current);
+        // https://wicg.github.io/private-network-access/#ip-address-space
+        dial.req.initiator_space = self.world.borrow().doc().policy.address_space;
         if self
             .world
             .borrow()
@@ -3558,6 +3560,7 @@ impl Document {
             url.clone(),
             outcome.content_type.clone(),
             &outcome.headers,
+            outcome.address_space,
         );
         let policy = &head.source.policy().csp;
         self.set_reporting_endpoints(head.source.reporting_endpoints());

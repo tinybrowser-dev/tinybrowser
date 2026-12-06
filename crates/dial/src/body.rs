@@ -87,6 +87,7 @@ mod tests {
                     headers: net::HeaderMap::new(),
                     body: buffered_body(body),
                     http2: false,
+                    address_space: net::AddressSpace::Public,
                 })
             })
         }

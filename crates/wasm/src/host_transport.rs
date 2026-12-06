@@ -143,6 +143,7 @@ impl HostTransport {
                 headers: mapped,
                 body: buffered_body(Bytes::from(body)),
                 http2,
+                address_space: net::AddressSpace::Public,
             })
         })
     }

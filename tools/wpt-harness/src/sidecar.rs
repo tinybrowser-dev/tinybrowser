@@ -134,6 +134,7 @@ fn read_response(stream: TcpStream) -> Result<WireResponse, NetError> {
         headers,
         body,
         http2: false,
+        address_space: net::AddressSpace::Public,
     })
 }
 

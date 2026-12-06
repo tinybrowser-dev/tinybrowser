@@ -528,9 +528,15 @@ impl TabNetworkHandle {
         let final_url = net_head.final_url().clone();
         let mut status_text = net_head.status_text().to_owned();
         let mut headers = net_head.headers().to_vec();
+        let address_space = net_head.address_space();
         let (head_status, head_url, head_content_type, head_headers) = net_head.into_http_parts();
-        let mut head =
-            renderer::ResponseHead::http(head_status, head_url, head_content_type, &head_headers);
+        let mut head = renderer::ResponseHead::http(
+            head_status,
+            head_url,
+            head_content_type,
+            &head_headers,
+            address_space,
+        );
         let mime_type = mime_from_headers(&headers);
         if let Some(ref meta) = request_meta {
             let resp_meta = ResponseMeta {
@@ -558,7 +564,13 @@ impl TabNetworkHandle {
                         headers = hdrs;
                     }
                     let ct = net::combined_header_in(&headers, "content-type");
-                    head = renderer::ResponseHead::http(status, final_url.clone(), ct, &headers);
+                    head = renderer::ResponseHead::http(
+                        status,
+                        final_url.clone(),
+                        ct,
+                        &headers,
+                        address_space,
+                    );
                 }
                 ResponseAction::ProvideResponse {
                     status,
@@ -600,7 +612,13 @@ impl TabNetworkHandle {
     fn synthetic_nav_outcome(&self, meta: RequestMeta, resp: SyntheticResponse) -> NavOutcome {
         let ct = net::combined_header_in(&resp.headers, "content-type");
         let mime = mime_from_headers(&resp.headers);
-        let head = renderer::ResponseHead::http(resp.status, resp.url.clone(), ct, &resp.headers);
+        let head = renderer::ResponseHead::http(
+            resp.status,
+            resp.url.clone(),
+            ct,
+            &resp.headers,
+            net::AddressSpace::Public,
+        );
         let resp_meta = ResponseMeta {
             url: resp.url.clone(),
             status: resp.status,
@@ -899,6 +917,7 @@ impl TabNetworkHandle {
             redirect_count: 0,
             cookies_stored: false,
             referrer: None,
+            address_space: net::AddressSpace::Public,
         }
     }
 
@@ -1207,7 +1226,10 @@ mod tests {
     fn dial(policy: RequestPolicy, url: &str) -> DialRequest {
         let url = Url::parse(url).expect("dial URL");
         let initiator = Url::parse("http://a.test/page").expect("page URL");
-        DialRequest::new(policy, &url, &initiator.origin())
+        let mut request = DialRequest::new(policy, &url, &initiator.origin());
+        // https://wicg.github.io/private-network-access/#ip-address-space
+        request.initiator_space = net::AddressSpace::Local;
+        request
     }
 
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
@@ -1254,6 +1276,7 @@ mod tests {
                 redirect_count: 0,
                 cookies_stored: false,
                 referrer: None,
+                address_space: net::AddressSpace::Public,
             }
         }
 

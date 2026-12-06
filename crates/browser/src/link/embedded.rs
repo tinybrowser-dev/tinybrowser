@@ -373,6 +373,7 @@ mod tests {
                     headers,
                     body: net::buffered_body(bytes::Bytes::from_static(body.as_bytes())),
                     http2: false,
+                    address_space: net::AddressSpace::Public,
                 })
             })
         }

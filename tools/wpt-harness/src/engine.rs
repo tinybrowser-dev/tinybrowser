@@ -171,7 +171,13 @@ impl Session {
         } else {
             body
         };
-        let head = ResponseHead::http(200, url, Some(content_type), &headers.list);
+        let head = ResponseHead::http(
+            200,
+            url,
+            Some(content_type),
+            &headers.list,
+            net::AddressSpace::Public,
+        );
         self.renderer
             .mount_bounded(
                 &Mount {

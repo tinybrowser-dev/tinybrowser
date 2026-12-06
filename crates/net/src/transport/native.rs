@@ -25,19 +25,12 @@ use tower_service::Service;
 use url::Url;
 
 use super::{HopBudget, Transport, WireBody, WireRequest, WireResponse};
+use crate::AddressSpace;
 use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::protocol::{HeaderMap, basic_authorization};
 use crate::resolve::{HostMap, ResolveFailure, Target};
 
-// https://wicg.github.io/private-network-access/#ip-address-space
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum AddressSpace {
-    Local,
-    Private,
-    Public,
-}
-
-const MAX_HOST_SPACES: usize = 4096;
+const MAX_DIAL_GATES: usize = 4096;
 
 struct BoundedHostMap<V> {
     map: HashMap<String, V>,
@@ -72,14 +65,6 @@ impl<V> BoundedHostMap<V> {
         self.order.push_back(key.clone());
         self.map.insert(key, value);
     }
-
-    fn remove(&mut self, key: &str) -> Option<V> {
-        let removed = self.map.remove(key)?;
-        if let Some(pos) = self.order.iter().position(|candidate| candidate == key) {
-            self.order.remove(pos);
-        }
-        Some(removed)
-    }
 }
 
 fn unwrap_embedded_ipv4(ip: IpAddr) -> IpAddr {
@@ -104,6 +89,15 @@ fn unwrap_embedded_ipv4(ip: IpAddr) -> IpAddr {
         return IpAddr::V4(Ipv4Addr::from(inverted));
     }
     IpAddr::V6(v6)
+}
+
+// https://url.spec.whatwg.org/#host-parsing
+fn literal_host(url: &Url) -> Option<IpAddr> {
+    match url.host()? {
+        url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
+        url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
+        url::Host::Domain(_) => None,
+    }
 }
 
 // https://wicg.github.io/private-network-access/#ip-address-space
@@ -153,15 +147,12 @@ pub(crate) fn is_cloud_metadata(ip: IpAddr) -> bool {
     )
 }
 
-fn normalize_host(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
-
+// https://wicg.github.io/private-network-access/#integration-with-fetch
 #[derive(Clone)]
 pub(crate) struct HostResolver {
     host_map: HostMap,
     system: GaiResolver,
-    pinned: Arc<Mutex<BoundedHostMap<Vec<SocketAddr>>>>,
+    initiator: AddressSpace,
 }
 
 impl Service<Name> for HostResolver {
@@ -173,19 +164,20 @@ impl Service<Name> for HostResolver {
         Poll::Ready(Ok(()))
     }
 
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
     fn call(&mut self, name: Name) -> Self::Future {
-        let key = normalize_host(name.as_str());
-        if let Some(addrs) = self
-            .pinned
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key)
-        {
-            return Box::pin(async move { Ok(addrs.into_iter()) });
-        }
+        let initiator = self.initiator;
         match self.host_map.lookup(name.as_str()) {
             Some(Target::Addr(ip)) => {
-                Box::pin(async move { Ok(vec![SocketAddr::new(ip.into(), 0)].into_iter()) })
+                let allowed =
+                    initiator.permits(classify_ip(ip.into())) && !is_cloud_metadata(ip.into());
+                Box::pin(async move {
+                    if allowed {
+                        Ok(vec![SocketAddr::new(ip.into(), 0)].into_iter())
+                    } else {
+                        Err(ResolveFailure::Denied)
+                    }
+                })
             }
             Some(Target::Fail) => Box::pin(async move { Err(ResolveFailure::Denied) }),
             None => {
@@ -193,8 +185,19 @@ impl Service<Name> for HostResolver {
                 Box::pin(async move {
                     let addrs = Service::call(&mut system, name)
                         .await
-                        .map_err(ResolveFailure::System)?;
-                    Ok(addrs.collect::<Vec<_>>().into_iter())
+                        .map_err(ResolveFailure::System)?
+                        .collect::<Vec<_>>();
+                    let target = addrs
+                        .iter()
+                        .map(|addr| classify_ip(addr.ip()))
+                        .min()
+                        .unwrap_or(AddressSpace::Public);
+                    if !initiator.permits(target)
+                        || addrs.iter().any(|addr| is_cloud_metadata(addr.ip()))
+                    {
+                        return Err(ResolveFailure::Denied);
+                    }
+                    Ok(addrs.into_iter())
                 })
             }
         }
@@ -275,13 +278,29 @@ impl fmt::Debug for Proxy {
 
 #[derive(Clone)]
 pub(crate) struct HttpEngine {
-    client: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
+    clients: PnaClients,
     proxied: Option<ProxiedClient>,
-    host_map: HostMap,
-    system: GaiResolver,
-    pinned: Arc<Mutex<BoundedHostMap<Vec<SocketAddr>>>>,
-    host_spaces: Arc<Mutex<BoundedHostMap<AddressSpace>>>,
     dial_gates: Arc<Mutex<BoundedHostMap<Arc<DialGate>>>>,
+}
+
+#[derive(Clone)]
+struct PnaClients {
+    public: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
+    private: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
+    local: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
+}
+
+impl PnaClients {
+    fn for_space(
+        &self,
+        space: AddressSpace,
+    ) -> &Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody> {
+        match space {
+            AddressSpace::Local => &self.local,
+            AddressSpace::Private => &self.private,
+            AddressSpace::Public => &self.public,
+        }
+    }
 }
 
 type ProxiedClient = Client<HttpsConnector<Tunnel<HttpConnector<HostResolver>>>, RequestBody>;
@@ -437,38 +456,53 @@ where
     builder.build(connector)
 }
 
+fn pna_client(
+    initiator: AddressSpace,
+    host_map: &HostMap,
+    system: &GaiResolver,
+    tls: &tokio_native_tls::TlsConnector,
+) -> Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody> {
+    let resolver = HostResolver {
+        host_map: host_map.clone(),
+        system: system.clone(),
+        initiator,
+    };
+    let mut http = HttpConnector::new_with_resolver(resolver);
+    http.enforce_http(false);
+    // https://www.rfc-editor.org/rfc/rfc896 — Nagle delays the small h2 frames and handshake records a page load is made of
+    http.set_nodelay(true);
+    http_client(HttpsConnector::from((http, tls.clone())))
+}
+
 impl HttpEngine {
     pub(crate) fn new(proxy: Option<Proxy>, host_map: HostMap, tls_cas: &[TrustedCa]) -> Self {
         let system = GaiResolver::new();
-        let pinned = Arc::new(Mutex::new(BoundedHostMap::new(MAX_HOST_SPACES)));
-        let resolver = HostResolver {
-            host_map: host_map.clone(),
-            system: system.clone(),
-            pinned: Arc::clone(&pinned),
-        };
-        let mut http = HttpConnector::new_with_resolver(resolver);
-        http.enforce_http(false);
-        // https://www.rfc-editor.org/rfc/rfc896 — Nagle delays the small h2 frames and handshake records a page load is made of
-        http.set_nodelay(true);
         let tls = tls_connector(tls_cas);
+        let clients = PnaClients {
+            public: pna_client(AddressSpace::Public, &host_map, &system, &tls),
+            private: pna_client(AddressSpace::Private, &host_map, &system, &tls),
+            local: pna_client(AddressSpace::Local, &host_map, &system, &tls),
+        };
         let proxied = proxy.map(|proxy| {
-            let mut tunnel = Tunnel::new(proxy.destination.clone(), http.clone());
+            let resolver = HostResolver {
+                host_map,
+                system,
+                initiator: AddressSpace::Local,
+            };
+            let mut http = HttpConnector::new_with_resolver(resolver);
+            http.enforce_http(false);
+            http.set_nodelay(true);
+            let mut tunnel = Tunnel::new(proxy.destination.clone(), http);
             if let Some(auth) = &proxy.auth {
                 tunnel = tunnel.with_auth(auth.clone());
             }
-            let connector = HttpsConnector::from((tunnel, tls.clone()));
+            let connector = HttpsConnector::from((tunnel, tls));
             http_client(connector)
         });
-        let connector = HttpsConnector::from((http, tls));
-        let client = http_client(connector);
         Self {
-            client,
+            clients,
             proxied,
-            host_map,
-            system,
-            pinned,
-            host_spaces: Arc::new(Mutex::new(BoundedHostMap::new(MAX_HOST_SPACES))),
-            dial_gates: Arc::new(Mutex::new(BoundedHostMap::new(MAX_HOST_SPACES))),
+            dial_gates: Arc::new(Mutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
         }
     }
 
@@ -484,106 +518,6 @@ impl HttpEngine {
         gates.insert(key.to_owned(), Arc::clone(&gate));
         gate
     }
-
-    fn initiator_space(&self, initiator: Option<&url::Origin>) -> Option<AddressSpace> {
-        let origin = initiator?;
-        match origin {
-            url::Origin::Opaque(_) => Some(AddressSpace::Public),
-            url::Origin::Tuple(_, host, _) => Some(match host {
-                url::Host::Ipv4(v4) => classify_ip(IpAddr::V4(*v4)),
-                url::Host::Ipv6(v6) => classify_ip(IpAddr::V6(*v6)),
-                url::Host::Domain(domain) => {
-                    let lower = normalize_host(domain);
-                    if lower == "localhost" || lower.ends_with(".localhost") {
-                        AddressSpace::Local
-                    } else if let Some(Target::Addr(ip)) = self.host_map.lookup(&lower) {
-                        classify_ip(ip.into())
-                    } else {
-                        self.host_spaces
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get(&lower)
-                            .copied()
-                            .unwrap_or(AddressSpace::Public)
-                    }
-                }
-            }),
-        }
-    }
-
-    // https://wicg.github.io/private-network-access/#integration-with-fetch
-    async fn enforce_private_network_access(
-        &self,
-        host: &str,
-        initiator: Option<&url::Origin>,
-        destination: crate::Destination,
-        budget: &HopBudget,
-    ) -> Result<(), NetError> {
-        if self.proxied.is_some() || host.is_empty() || self.host_map.lookup(host).is_some() {
-            return Ok(());
-        }
-        let lower = normalize_host(host);
-        let literal = lower
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(&lower)
-            .parse::<IpAddr>()
-            .ok();
-        let resolved: Vec<SocketAddr> = if let Some(ip) = literal {
-            vec![SocketAddr::new(ip, 0)]
-        } else {
-            let Ok(name) = Name::from_str(&lower) else {
-                return Ok(());
-            };
-            let mut system = self.system.clone();
-            let addrs = within(
-                budget.clone(),
-                TimeoutKind::Global,
-                Service::call(&mut system, name),
-            )
-            .await?
-            .map_err(|_| NetError::Transport(TransportError::Dns(host.into())))?;
-            addrs.collect()
-        };
-        if resolved.is_empty() {
-            return Ok(());
-        }
-        if resolved.iter().any(|addr| is_cloud_metadata(addr.ip())) {
-            return Err(NetError::RejectedRequest);
-        }
-        let target_space = resolved
-            .iter()
-            .map(|addr| classify_ip(addr.ip()))
-            .min()
-            .unwrap_or(AddressSpace::Public);
-        let initiator_space = self.initiator_space(initiator);
-        if !destination.is_top_level_navigation()
-            && let Some(initiator_space) = initiator_space
-            && target_space < initiator_space
-        {
-            return Err(NetError::RejectedRequest);
-        }
-        if literal.is_none() {
-            let mut spaces = self
-                .host_spaces
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(&previous) = spaces.get(&lower) {
-                if target_space < previous {
-                    return Err(NetError::RejectedRequest);
-                }
-            } else {
-                spaces.insert(lower.clone(), target_space);
-            }
-        }
-        if literal.is_none() {
-            self.pinned
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(lower, resolved);
-        }
-        Ok(())
-    }
 }
 
 impl Transport for HttpEngine {
@@ -598,7 +532,7 @@ impl Transport for HttpEngine {
                 url: wire_url,
                 headers,
                 body,
-                initiator,
+                initiator_space,
                 destination,
                 owner: _,
             } = request;
@@ -606,8 +540,18 @@ impl Transport for HttpEngine {
                 return Err(timed_out(budget.timeout_kind(TimeoutKind::Global)));
             }
             let host = wire_url.host_str().unwrap_or_default().to_owned();
-            self.enforce_private_network_access(&host, initiator.as_ref(), destination, &budget)
-                .await?;
+            // https://wicg.github.io/private-network-access/#integration-with-fetch
+            let required = if self.proxied.is_some() || destination.is_top_level_navigation() {
+                AddressSpace::Local
+            } else {
+                initiator_space
+            };
+            // https://url.spec.whatwg.org/#host-parsing — an IP-literal host skips the DNS resolver, so the connector never sees it
+            if let Some(ip) = literal_host(&wire_url)
+                && (!required.permits(classify_ip(ip)) || is_cloud_metadata(ip))
+            {
+                return Err(NetError::RejectedRequest);
+            }
             let request_body = match body {
                 Some(bytes) => Full::new(bytes).boxed(),
                 None => Empty::<Bytes>::new().boxed(),
@@ -639,7 +583,7 @@ impl Transport for HttpEngine {
                 let _permit = gate.enter().await;
                 let result = match &self.proxied {
                     Some(proxied) => proxied.request(request).await,
-                    None => self.client.request(request).await,
+                    None => self.clients.for_space(required).request(request).await,
                 };
                 if result.is_ok() {
                     gate.mark_established();
@@ -651,6 +595,18 @@ impl Transport for HttpEngine {
                 Ok(Err(error)) => return Err(map_client_error(error, &host)),
                 Err(error) => return Err(error),
             };
+            // https://wicg.github.io/private-network-access/#integration-with-fetch
+            let remote = response
+                .extensions()
+                .get::<hyper_util::client::legacy::connect::HttpInfo>()
+                .map(hyper_util::client::legacy::connect::HttpInfo::remote_addr);
+            let address_space = remote.map_or(AddressSpace::Public, |addr| classify_ip(addr.ip()));
+            if self.proxied.is_none()
+                && (!required.permits(address_space)
+                    || remote.is_some_and(|addr| is_cloud_metadata(addr.ip())))
+            {
+                return Err(NetError::RejectedRequest);
+            }
             // https://www.rfc-editor.org/rfc/rfc9113#section-8.3.2
             let http2 = response.version() == hyper::Version::HTTP_2;
             let status = response.status().as_u16();
@@ -672,6 +628,7 @@ impl Transport for HttpEngine {
                 headers: mapped,
                 body,
                 http2,
+                address_space,
             })
         })
     }
@@ -768,8 +725,12 @@ fn map_client_error(error: hyper_util::client::legacy::Error, host: &str) -> Net
 
 #[cfg(test)]
 mod tests {
-    use super::{AddressSpace, classify_ip, is_cloud_metadata};
+    use super::{
+        AddressSpace, GaiResolver, HostResolver, Name, Service, classify_ip, is_cloud_metadata,
+    };
+    use crate::resolve::{HostMap, ResolveRule};
     use std::net::IpAddr;
+    use std::str::FromStr;
 
     #[test]
     fn the_default_tls_connector_is_built_once_per_process() {
@@ -819,6 +780,26 @@ mod tests {
             waiter.await.expect("join"),
             "a failed dial lets the next request dial"
         );
+    }
+
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    #[tokio::test]
+    async fn the_connector_denies_a_less_private_target_than_its_initiator() {
+        async fn resolves_ok(initiator: AddressSpace, host: &str, ip: &str) -> bool {
+            let rule = ResolveRule::from_str(&format!("{host}={ip}")).expect("rule");
+            let mut resolver = HostResolver {
+                host_map: HostMap::from(vec![rule]),
+                system: GaiResolver::new(),
+                initiator,
+            };
+            let name = Name::from_str(host).expect("name");
+            Service::call(&mut resolver, name).await.is_ok()
+        }
+        assert!(!resolves_ok(AddressSpace::Public, "intranet.test", "127.0.0.1").await);
+        assert!(!resolves_ok(AddressSpace::Public, "intranet.test", "10.0.0.1").await);
+        assert!(resolves_ok(AddressSpace::Local, "intranet.test", "127.0.0.1").await);
+        assert!(resolves_ok(AddressSpace::Local, "public.test", "93.184.216.34").await);
+        assert!(!resolves_ok(AddressSpace::Local, "metadata.test", "169.254.169.254").await);
     }
 
     #[test]
@@ -880,7 +861,5 @@ mod tests {
         assert_eq!(map.get("a.test"), None);
         assert_eq!(map.get("b.test"), Some(&AddressSpace::Private));
         assert_eq!(map.get("d.test"), Some(&AddressSpace::Public));
-        assert_eq!(map.remove("b.test"), Some(AddressSpace::Private));
-        assert_eq!(map.get("b.test"), None);
     }
 }

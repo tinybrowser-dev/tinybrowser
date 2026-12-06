@@ -325,6 +325,23 @@ pub enum DialKind {
     CspReport,
 }
 
+// https://wicg.github.io/private-network-access/#ip-address-space
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AddressSpace {
+    Local,
+    Private,
+    #[default]
+    Public,
+}
+
+impl AddressSpace {
+    // https://wicg.github.io/private-network-access/#integration-with-fetch
+    #[must_use]
+    pub fn permits(self, target: Self) -> bool {
+        target >= self
+    }
+}
+
 // https://fetch.spec.whatwg.org/#concept-request-destination
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -460,6 +477,8 @@ pub struct DialRequest {
     pub partition_key: Option<String>,
     // https://fetch.spec.whatwg.org/#concept-request-destination
     pub destination: Destination,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    pub initiator_space: AddressSpace,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,6 +535,7 @@ impl DialRequest {
             cookie_policy: CookiePolicy::All,
             partition_key: None,
             destination,
+            initiator_space: AddressSpace::Public,
         }
     }
 }
@@ -778,6 +798,8 @@ pub struct DialOutcome {
     pub cookies_stored: bool,
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
     pub referrer: Option<Url>,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    pub address_space: AddressSpace,
 }
 
 #[cfg(test)]
@@ -927,6 +949,7 @@ mod body_wire_speed_tests {
     use url::Url;
 
     use super::{DialOutcome, ResponseBody, StreamId};
+    use crate::AddressSpace;
     use crate::cors::ResponseType;
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -949,6 +972,7 @@ mod body_wire_speed_tests {
         redirect_count: u32,
         cookies_stored: bool,
         referrer: Option<Url>,
+        address_space: AddressSpace,
     }
 
     fn url() -> Url {
@@ -968,6 +992,7 @@ mod body_wire_speed_tests {
             redirect_count: 0,
             cookies_stored: false,
             referrer: None,
+            address_space: AddressSpace::Public,
         }
     }
 
@@ -984,6 +1009,7 @@ mod body_wire_speed_tests {
             redirect_count: 0,
             cookies_stored: false,
             referrer: None,
+            address_space: AddressSpace::Public,
         }
     }
 

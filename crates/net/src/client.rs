@@ -460,7 +460,7 @@ impl Agent {
                     url: wire.clone(),
                     headers: preflight,
                     body: None,
-                    initiator: wire_initiator(dial.initiator, dial.partition_key),
+                    initiator_space: dial.initiator_space,
                     destination: dial.destination,
                     owner: dial.owner,
                 },
@@ -549,6 +549,7 @@ impl Agent {
             cors: &request.cors,
             identity,
             destination: request.destination,
+            initiator_space: request.initiator_space,
             initiator: request.initiator.as_ref(),
             on_redirect: request.on_redirect.as_ref(),
             same_site_cookie_policy: request.same_site_cookie_policy,
@@ -724,7 +725,7 @@ impl Agent {
                     url: wire,
                     headers: hop_headers,
                     body: hop.body.clone(),
-                    initiator: wire_initiator(dial.initiator, dial.partition_key),
+                    initiator_space: dial.initiator_space,
                     destination: dial.destination,
                     owner: dial.owner,
                 },
@@ -736,6 +737,7 @@ impl Agent {
             headers: response_headers,
             body: reader,
             http2,
+            address_space,
         } = wire_response;
         let content_encoding = parse_content_encoding(&response_headers)?;
         let mut response = Response {
@@ -764,6 +766,7 @@ impl Agent {
             referrer: None,
             crossed_origin: hop.crossed_origin,
             cookies_stored: false,
+            address_space,
         };
         if send_credentials {
             response.cookies_stored = self.store_set_cookie_lines(
@@ -806,6 +809,8 @@ pub struct Request {
     pub headers: HeaderMap,
     // https://fetch.spec.whatwg.org/#concept-request-destination
     pub destination: Destination,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    pub initiator_space: crate::AddressSpace,
     // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
     pub initiator: Option<url::Origin>,
@@ -832,6 +837,7 @@ impl std::fmt::Debug for Request {
             .field("url", &self.url)
             .field("headers", &self.headers)
             .field("destination", &self.destination)
+            .field("initiator_space", &self.initiator_space)
             .field("initiator", &self.initiator)
             .field("body", &self.body)
             .field("deadline", &self.deadline)
@@ -861,6 +867,7 @@ impl Request {
             url,
             headers: HeaderMap::new(),
             destination: Destination::Subresource,
+            initiator_space: crate::AddressSpace::Public,
             initiator: None,
             body: None,
             deadline: None,
@@ -1030,19 +1037,6 @@ impl FetchMetadata {
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 // https://wicg.github.io/ua-client-hints/#http-ua-hints
 // https://wicg.github.io/private-network-access/#determine-the-ip-address-space
-fn wire_initiator(
-    initiator: Option<&url::Origin>,
-    partition_key: Option<&str>,
-) -> Option<url::Origin> {
-    match initiator {
-        Some(origin @ url::Origin::Tuple(..)) => Some(origin.clone()),
-        Some(url::Origin::Opaque(_)) => partition_key
-            .and_then(|site| Url::parse(site).ok())
-            .map(|url| url.origin()),
-        None => None,
-    }
-}
-
 fn prepare_credentials(
     dial: &Dial<'_>,
     url: &Url,
@@ -1062,6 +1056,7 @@ struct Dial<'a> {
     cors: &'a crate::cors::CorsSettings,
     identity: &'a crate::ValidIdentity,
     destination: Destination,
+    initiator_space: crate::AddressSpace,
     initiator: Option<&'a url::Origin>,
     on_redirect: Option<&'a RedirectGate>,
     same_site_cookie_policy: SameSiteCookiePolicy,
@@ -1502,6 +1497,8 @@ pub struct Response {
     referrer: Option<Url>,
     crossed_origin: bool,
     cookies_stored: bool,
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    address_space: crate::AddressSpace,
 }
 
 impl Response {
@@ -1564,6 +1561,12 @@ impl Response {
     #[must_use]
     pub fn cookies_stored(&self) -> bool {
         self.cookies_stored
+    }
+
+    // https://wicg.github.io/private-network-access/#ip-address-space
+    #[must_use]
+    pub fn address_space(&self) -> crate::AddressSpace {
+        self.address_space
     }
 
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
@@ -1853,6 +1856,7 @@ mod transport_port_tests {
                     headers,
                     body,
                     http2: false,
+                    address_space: crate::AddressSpace::Public,
                 })
             })
         }
@@ -1959,6 +1963,7 @@ mod transport_port_tests {
                     headers,
                     body,
                     http2: false,
+                    address_space: crate::AddressSpace::Public,
                 })
             })
         }
