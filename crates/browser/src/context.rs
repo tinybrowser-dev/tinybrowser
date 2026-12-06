@@ -10,7 +10,7 @@ use url::Url;
 use crate::actor::TabId;
 use crate::broadcast::RendererEventHub;
 use crate::intercept::NetworkBroker;
-use crate::network::{NetworkContext, TabNetworkHandle, TransportFactory};
+use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
 use crate::profile::store::ProfileStorage;
 use crate::storage::{CookieStore, SessionStorage, StorageAreas};
 
@@ -213,7 +213,7 @@ struct StoragePartition {
 pub(crate) struct BrowserContext {
     store: Arc<dyn ProfileStorage>,
     base_network: net::AgentOptions,
-    transport: TransportFactory,
+    transport: TransportConfig,
     broker: Arc<NetworkBroker>,
     default_partition: Arc<StoragePartition>,
     ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
@@ -225,14 +225,14 @@ impl BrowserContext {
     pub(crate) fn open(
         store: Arc<dyn ProfileStorage>,
         network_options: net::AgentOptions,
-        transport: TransportFactory,
+        transport: TransportConfig,
         broker: Arc<NetworkBroker>,
     ) -> io::Result<Self> {
         let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
         store.load_cookies(&cookies)?;
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
-        let default_transport = transport(&default_options);
+        let default_transport = transport.build();
         let emulation = Arc::new(ContextEmulation::default());
         let network = NetworkContext::new(
             default_options,
@@ -292,7 +292,7 @@ impl BrowserContext {
         let mut agent_options = self.base_network.clone();
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
-        let transport = (self.transport)(&agent_options);
+        let transport = self.transport.build();
         let emulation = Arc::new(ContextEmulation::new(options.time_zone));
         let network = NetworkContext::new(
             agent_options,
@@ -549,13 +549,14 @@ mod tests {
 
     use super::{BrowserContext, ContextInitScripts, ResolvedUserContextOptions, UserContextId};
     use crate::intercept::NetworkBroker;
+    use crate::network::TransportConfig;
     use crate::profile::store::MemoryProfileStorage;
 
     fn context() -> BrowserContext {
         BrowserContext::open(
             Arc::new(MemoryProfileStorage),
             net::AgentOptions::default(),
-            Arc::new(net::native_transport),
+            TransportConfig::Native(net::NativeOptions::default()),
             Arc::new(NetworkBroker::new()),
         )
         .expect("context")

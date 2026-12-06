@@ -5,8 +5,8 @@ use std::iter::Peekable;
 use std::path::PathBuf;
 
 use browser::{
-    AgentOptions, InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule, Profile,
-    ProfileError, Proxy, RendererSandbox, TrustedCa, ValidIdentity,
+    AgentOptions, InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule, NativeOptions,
+    Profile, ProfileError, Proxy, RendererSandbox, TrustedCa, ValidIdentity,
 };
 use logging::Level;
 
@@ -22,6 +22,7 @@ pub(crate) struct DaemonConfig {
     pub(crate) port: Option<u16>,
     pub(crate) profile: Profile,
     pub(crate) network: AgentOptions,
+    pub(crate) native: NativeOptions,
 }
 
 pub(crate) enum Mode {
@@ -453,6 +454,7 @@ struct Scanner<I: Iterator<Item = OsString>> {
     port: Option<u16>,
     user_agent: Option<ValidIdentity>,
     network: AgentOptions,
+    native: NativeOptions,
     tls_ca: Vec<PathBuf>,
     first_flag: Option<&'static str>,
     first_daemon_run_flag: Option<&'static str>,
@@ -505,6 +507,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             port: None,
             user_agent: None,
             network: AgentOptions::default(),
+            native: NativeOptions::default(),
             tls_ca: Vec::new(),
             first_flag: None,
             first_daemon_run_flag: None,
@@ -704,7 +707,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             "resolve" => {
                 let raw = self.value("resolve", "<PATTERN=ADDR>", inline)?;
                 let rule = raw.parse()?;
-                self.network.resolve.push(rule);
+                self.native.resolve.push(rule);
                 "resolve"
             }
             "tls-ca" => {
@@ -715,12 +718,12 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             "proxy" => {
                 let raw = self.value("proxy", "<URI>", inline)?;
                 let proxy = raw.parse::<Proxy>()?;
-                if self.network.proxy.is_some() {
+                if self.native.proxy.is_some() {
                     return Err(CliError::Repeated {
                         spelling: "--proxy <URI>",
                     });
                 }
-                self.network.proxy = Some(proxy);
+                self.native.proxy = Some(proxy);
                 "proxy"
             }
             "user-agent" => {
@@ -835,12 +838,13 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                         self.network.identity = identity;
                     }
                     for path in self.tls_ca {
-                        self.network.tls_cas.push(read_ca(&path)?);
+                        self.native.tls_cas.push(read_ca(&path)?);
                     }
                     let config = Box::new(DaemonConfig {
                         port: self.port,
                         profile: self.profile.unwrap_or_default(),
                         network: self.network,
+                        native: self.native,
                     });
                     if action == DaemonAction::Start {
                         Mode::Daemon(DaemonMode::Start {

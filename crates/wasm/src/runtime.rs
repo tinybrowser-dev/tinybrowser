@@ -9,7 +9,7 @@ use std::time::Instant;
 use browser::PromptRequest;
 use browser::{
     Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
-    TransportFactory,
+    TransportConfig,
 };
 use net::Transport;
 use renderer::{PromptKind, PromptOutcome};
@@ -40,8 +40,9 @@ pub(crate) fn shared_transport() -> Arc<HostTransport> {
 
 fn open_browser() -> Result<Browser, String> {
     let transport = shared_transport();
-    let factory: TransportFactory =
-        Arc::new(move |_options: &net::AgentOptions| Arc::clone(&transport) as Arc<dyn Transport>);
+    let factory: TransportConfig = TransportConfig::Custom(Arc::new(move || {
+        Arc::clone(&transport) as Arc<dyn Transport>
+    }));
     let prompt: Arc<browser::PromptHandler> = Arc::new(|request| host_prompt(&request));
     let browser = Browser::new(BrowserOptions {
         profile: Profile::default(),
