@@ -47,7 +47,7 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
     let Some(element) = tree.data.downcast_element() else {
         return false;
     };
-    if !is_connected(base, node) || is_actually_disabled(base, node) {
+    if !is_connected(base, node) || base.actually_disabled(node) {
         return false;
     }
     // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
@@ -90,43 +90,6 @@ fn is_rendered(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
         cursor = base.get_node(current).and_then(|tree| tree.parent);
     }
     true
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled
-fn is_actually_disabled(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
-    if attr(base, node, "disabled").is_some()
-        && matches!(
-            node_local_name(base, node).as_deref(),
-            Some("button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset")
-        )
-    {
-        return true;
-    }
-    let mut cursor = base.get_node(node).and_then(|tree| tree.parent);
-    while let Some(parent) = cursor {
-        if node_local_name(base, parent).as_deref() == Some("fieldset")
-            && attr(base, parent, "disabled").is_some()
-        {
-            let first_legend = base.get_node(parent).and_then(|tree| {
-                tree.children
-                    .iter()
-                    .copied()
-                    .find(|&child| node_local_name(base, child).as_deref() == Some("legend"))
-            });
-            if let Some(legend) = first_legend {
-                let mut inner = Some(node);
-                while let Some(current) = inner {
-                    if current == legend {
-                        return false;
-                    }
-                    inner = base.get_node(current).and_then(|tree| tree.parent);
-                }
-            }
-            return true;
-        }
-        cursor = base.get_node(parent).and_then(|tree| tree.parent);
-    }
-    false
 }
 
 fn is_hidden_input(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
@@ -352,7 +315,7 @@ pub(crate) fn element_click(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         let Some(parsed) = world.document(node) else {
             return Ok(());
         };
-        if is_actually_disabled(&parsed.document.base, node.node) || world.click_in_progress(node) {
+        if parsed.document.base.actually_disabled(node.node) || world.click_in_progress(node) {
             return Ok(());
         }
     }
@@ -818,7 +781,7 @@ fn run_activation(ctx: &Ctx<'_>, node: NodeId, event_target: NodeId) -> Result<(
             let disabled = world
                 .borrow()
                 .document(node)
-                .is_some_and(|parsed| is_actually_disabled(&parsed.document.base, node.node));
+                .is_some_and(|parsed| parsed.document.base.actually_disabled(node.node));
             if disabled {
                 return Ok(());
             }

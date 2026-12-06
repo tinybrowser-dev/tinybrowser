@@ -11,7 +11,7 @@ use super::super::{
     world_for_node, wrap_node,
 };
 use super::forms::fixup_controls_on_insert;
-use super::offset::{cssom_round, has_associated_box};
+use super::offset::cssom_round;
 use crate::dom::adoption::materialize_children;
 use std::collections::HashSet;
 
@@ -1710,7 +1710,7 @@ impl JsNode {
         let Some(node) = base.get_node(id.node) else {
             return false;
         };
-        if !has_associated_box(base, node) {
+        if !node.has_boxes() {
             return false;
         }
 
@@ -1842,7 +1842,7 @@ impl JsNode {
         let Some(node) = base.get_node(id.node) else {
             return Ok(0);
         };
-        if !has_associated_box(base, node) {
+        if !node.has_boxes() {
             return Ok(0);
         }
         let edge = if viewport_client {
@@ -3426,7 +3426,7 @@ pub(crate) fn element_client_rects(world: &World, id: NodeId) -> Vec<(f64, f64, 
     let Some(node) = base.get_node(id.node) else {
         return Vec::new();
     };
-    if !has_associated_box(base, node) {
+    if !node.has_boxes() {
         return Vec::new();
     }
     let mut rects: Vec<(f64, f64, f64, f64)> = base

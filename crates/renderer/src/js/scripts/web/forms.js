@@ -76,20 +76,8 @@
     element.tagName === 'TEXTAREA' || (isInput(element) && VALUE_MODE_TYPES.has(element.type));
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#barred-from-constraint-validation
-  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled
-  const fieldsetDisabled = element => {
-    for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      if (ancestor.tagName === 'FIELDSET' && ancestor.hasAttribute('disabled')) {
-        const legend = Array.from(ancestor.children).find(child => child.tagName === 'LEGEND');
-        if (legend === undefined || !legend.contains(element)) return true;
-        return false;
-      }
-    }
-    return false;
-  };
-
   const barredFromValidation = element => {
-    if (element.disabled || fieldsetDisabled(element)) return true;
+    if (host.__tbIsActuallyDisabled(element)) return true;
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#barred-from-constraint-validation
     for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
       if (ancestor.tagName === 'DATALIST') return true;
@@ -148,7 +136,7 @@
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
   const isMutable = element =>
-    !element.disabled && !fieldsetDisabled(element) && !element.readOnly;
+    !host.__tbIsActuallyDisabled(element) && !element.readOnly;
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-missing
   const valueMissing = element => {
@@ -1342,7 +1330,7 @@
     'week', 'time', 'datetime-local', 'number',
   ]);
   const controlIsMutable = element => {
-    if (element.disabled) return false;
+    if (host.__tbIsActuallyDisabled(element)) return false;
     if (element.localName === 'input' && readonlyApplies.has(element.type)) {
       return !element.readOnly;
     }

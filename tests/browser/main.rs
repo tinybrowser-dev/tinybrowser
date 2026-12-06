@@ -3,6 +3,7 @@ mod cdp;
 mod cookies;
 mod crossorigin;
 mod csp;
+mod cssom_style;
 mod daemon;
 mod fixture;
 mod fonts;
