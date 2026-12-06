@@ -113,6 +113,10 @@ fn install_control_state(globals: &Object<'_>) -> Result<()> {
         crate::js::host_fn::function(globals.ctx(), 1, wrap_user_edited)?,
     )?;
     globals.set(
+        "__tbIsActuallyDisabled",
+        crate::js::host_fn::function(globals.ctx(), 1, wrap_is_actually_disabled)?,
+    )?;
+    globals.set(
         "__tbMarkUserEdited",
         crate::js::host_fn::function(globals.ctx(), 1, wrap_mark_user_edited)?,
     )?;
@@ -171,6 +175,15 @@ fn control_of<'js>(ctx: &Ctx<'js>, element: &Value<'js>) -> Option<(NodeId, Rc<R
     let node = host_node_id(ctx, element)?;
     let world = owning_world(ctx, node)?;
     Some((node, world))
+}
+
+fn is_actually_disabled<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
+    control_of(&ctx, &element).is_some_and(|(node, world)| {
+        world
+            .borrow()
+            .document(node)
+            .is_some_and(|parsed| parsed.document.base.actually_disabled(node.node))
+    })
 }
 
 fn user_edited<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
@@ -685,6 +698,7 @@ crate::js::host_fn::host_fn!(wrap_decimal_scale_js = decimal_scale_js(ctx, value
 crate::js::host_fn::host_fn!(wrap_default_step_js = default_step_js(ctx, type_name: String) -> try Value<'_>);
 crate::js::host_fn::host_fn!(wrap_number_buffer_state_js = number_buffer_state_js(text: String) -> u8);
 crate::js::host_fn::host_fn!(wrap_user_edited = user_edited(ctx, element: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_is_actually_disabled = is_actually_disabled(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_mark_user_edited = mark_user_edited(ctx, element: Value<'js>) -> ());
 crate::js::host_fn::host_fn!(wrap_bad_input = bad_input(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_set_bad_input = set_bad_input(ctx, element: Value<'js>, value: bool) -> ());

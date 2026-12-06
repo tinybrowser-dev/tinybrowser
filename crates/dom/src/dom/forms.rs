@@ -158,33 +158,7 @@ pub fn collect_pending_entries(
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled
 pub fn is_disabled(base: &BaseDocument, node: BlitzId) -> bool {
-    if attr(base, node, "disabled").is_some() || base.disabled_by_fieldset(node) {
-        return true;
-    }
-    if !is_html_element(base, node, "option") {
-        return false;
-    }
-    let mut cursor = base.get_node(node).and_then(|target| target.parent);
-    while let Some(current) = cursor {
-        let Some(element) = base
-            .get_node(current)
-            .and_then(|target| target.data.downcast_element())
-        else {
-            cursor = base.get_node(current).and_then(|target| target.parent);
-            continue;
-        };
-        if element.name.ns != html_namespace() {
-            cursor = base.get_node(current).and_then(|target| target.parent);
-            continue;
-        }
-        match element.name.local.as_str() {
-            "optgroup" | "select" if attr(base, current, "disabled").is_some() => return true,
-            "select" => return false,
-            _ => {}
-        }
-        cursor = base.get_node(current).and_then(|target| target.parent);
-    }
-    false
+    base.actually_disabled(node)
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-form-data-set
@@ -491,24 +465,6 @@ pub fn labeled_control(base: &BaseDocument, document: u32, label: BlitzId) -> Op
     None
 }
 
-// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-disabled
-fn option_disabled(base: &BaseDocument, option: BlitzId) -> bool {
-    if attr(base, option, "disabled").is_some() {
-        return true;
-    }
-    let mut cursor = base.get_node(option).and_then(|node| node.parent);
-    while let Some(current) = cursor {
-        if is_html_element(base, current, "select") {
-            return false;
-        }
-        if is_html_element(base, current, "optgroup") && attr(base, current, "disabled").is_some() {
-            return true;
-        }
-        cursor = base.get_node(current).and_then(|node| node.parent);
-    }
-    false
-}
-
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-size
 fn select_display_size(base: &BaseDocument, select: BlitzId) -> u32 {
     if let Some(size) =
@@ -601,7 +557,7 @@ pub fn run_selectedness_setting(parsed: &mut Parsed, select: BlitzId) -> bool {
     let last_selected = current.iter().rposition(|selected| *selected);
     let first_enabled = options
         .iter()
-        .position(|option| !option_disabled(&parsed.document.base, option.node));
+        .position(|option| !parsed.document.base.option_disabled(option.node));
     let mut desired = vec![false; options.len()];
     if let Some(index) = last_selected {
         desired[index] = true;
