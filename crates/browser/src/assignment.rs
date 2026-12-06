@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use crate::actor::TabId;
 use crate::context::PartitionServices;
 use crate::link::{RendererHandle, ResponseWriter};
+use crate::manager::RendererId;
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
 use crate::wire::{Command as RendererCommand, RendererAssignmentId, Reply};
@@ -45,6 +46,16 @@ impl Assignment {
     #[must_use]
     pub(crate) fn hosted_by(&self, renderer: crate::manager::RendererId) -> bool {
         self.process.id == renderer
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub(crate) fn refresh_grants(&self, tabs: &crate::browser::TabRegistry) {
+        let sites = tabs.granted_sites(self.tab, &self.site);
+        self.registry
+            .grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .updated(self.process.id, self.tab, sites);
     }
 
     pub(crate) async fn request(&self, command: RendererCommand) -> Result<Reply, TabError> {
@@ -148,6 +159,11 @@ impl Drop for Assignment {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.id);
+        self.registry
+            .grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .released(self.process.id, self.tab);
         self.process.try_notify_release(self.id);
         self.process.assignments.fetch_sub(1, Ordering::Relaxed);
         let _ = self.registry.releases.send(Arc::clone(&self.process));
@@ -156,15 +172,73 @@ impl Drop for Assignment {
 
 pub(crate) struct AssignmentRegistry {
     live: Mutex<HashMap<RendererAssignmentId, Weak<Assignment>>>,
+    grants: Mutex<RendererGrants>,
     next: AtomicU64,
     max_released: AtomicU64,
     releases: mpsc::UnboundedSender<Arc<RendererHandle>>,
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+#[derive(Default)]
+struct RendererGrants {
+    renderers: HashMap<RendererId, HashMap<TabId, (usize, HashSet<Site>)>>,
+}
+
+impl RendererGrants {
+    fn inserted(&mut self, renderer: RendererId, tab: TabId, sites: HashSet<Site>) {
+        let tabs = self.renderers.entry(renderer).or_default();
+        match tabs.get_mut(&tab) {
+            Some((count, current)) => {
+                *count += 1;
+                *current = sites;
+            }
+            None => {
+                tabs.insert(tab, (1, sites));
+            }
+        }
+    }
+
+    fn updated(&mut self, renderer: RendererId, tab: TabId, sites: HashSet<Site>) {
+        let tabs = self.renderers.entry(renderer).or_default();
+        match tabs.get_mut(&tab) {
+            Some((_, current)) => *current = sites,
+            None => {
+                tabs.insert(tab, (1, sites));
+            }
+        }
+    }
+
+    fn released(&mut self, renderer: RendererId, tab: TabId) {
+        let Some(tabs) = self.renderers.get_mut(&renderer) else {
+            return;
+        };
+        if let Some((count, _)) = tabs.get_mut(&tab) {
+            *count -= 1;
+            if *count == 0 {
+                tabs.remove(&tab);
+            }
+        }
+        if tabs.is_empty() {
+            self.renderers.remove(&renderer);
+        }
+    }
+
+    fn hosts(&self, renderer: RendererId, origin: &url::Origin) -> bool {
+        let Some(site) = net::site_for_origin(origin) else {
+            return false;
+        };
+        let site = Site::Tuple(site);
+        self.renderers
+            .get(&renderer)
+            .is_some_and(|tabs| tabs.values().any(|(_, sites)| sites.contains(&site)))
+    }
 }
 
 impl AssignmentRegistry {
     pub(crate) fn new(releases: mpsc::UnboundedSender<Arc<RendererHandle>>) -> Self {
         Self {
             live: Mutex::new(HashMap::new()),
+            grants: Mutex::new(RendererGrants::default()),
             next: AtomicU64::new(1),
             max_released: AtomicU64::new(0),
             releases,
@@ -185,7 +259,7 @@ impl AssignmentRegistry {
             process,
             registry: Arc::clone(self),
             tab,
-            site,
+            site: site.clone(),
             network,
             partition,
             subscribers: Mutex::new(Vec::new()),
@@ -194,6 +268,14 @@ impl AssignmentRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, Arc::downgrade(&assignment));
+        let mut sites = HashSet::new();
+        if matches!(site, Site::Tuple(_)) {
+            sites.insert(site);
+        }
+        self.grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .inserted(assignment.process.id, tab, sites);
         assignment
             .process
             .assignments
@@ -213,23 +295,12 @@ impl AssignmentRegistry {
         None
     }
 
-    pub(crate) fn renderer_hosts_origin(
-        &self,
-        renderer: crate::manager::RendererId,
-        tabs: &crate::browser::TabRegistry,
-        origin: &url::Origin,
-    ) -> bool {
-        let assignments: Vec<Arc<Assignment>> = self
-            .live
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub(crate) fn renderer_hosts_origin(&self, renderer: RendererId, origin: &url::Origin) -> bool {
+        self.grants
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter_map(Weak::upgrade)
-            .filter(|assignment| assignment.hosted_by(renderer))
-            .collect();
-        assignments
-            .iter()
-            .any(|assignment| tabs.allows_origin(assignment.tab, &assignment.site, origin))
+            .hosts(renderer, origin)
     }
 
     pub(crate) fn close_renderer(&self, renderer: crate::manager::RendererId) {
@@ -252,5 +323,63 @@ impl AssignmentRegistry {
 
     fn note_released(&self, id: RendererAssignmentId) {
         self.max_released.fetch_max(id.get(), Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RendererGrants;
+    use crate::actor::TabId;
+    use crate::manager::RendererId;
+    use crate::site::Site;
+    use std::collections::HashSet;
+    use url::Url;
+
+    fn site(spec: &str) -> Site {
+        Site::for_url(&Url::parse(spec).expect("url")).expect("site")
+    }
+
+    fn origin(spec: &str) -> url::Origin {
+        Url::parse(spec).expect("url").origin()
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    #[test]
+    fn a_renderer_receives_events_only_for_the_sites_it_hosts() {
+        let renderer = RendererId(1);
+        let tab = TabId::new(1);
+        let mut grants = RendererGrants::default();
+        grants.inserted(
+            renderer,
+            tab,
+            HashSet::from([site("https://main.example/")]),
+        );
+        assert!(grants.hosts(renderer, &origin("https://cdn.main.example/x")));
+        assert!(!grants.hosts(renderer, &origin("https://bank.example/")));
+        assert!(!grants.hosts(RendererId(2), &origin("https://main.example/")));
+
+        grants.updated(
+            renderer,
+            tab,
+            HashSet::from([site("https://main.example/"), site("https://bank.example/")]),
+        );
+        assert!(grants.hosts(renderer, &origin("https://bank.example/")));
+    }
+
+    #[test]
+    fn a_tabs_grants_survive_until_every_assignment_is_released() {
+        let renderer = RendererId(1);
+        let tab = TabId::new(1);
+        let sites = HashSet::from([site("https://main.example/")]);
+        let mut grants = RendererGrants::default();
+        grants.inserted(renderer, tab, sites.clone());
+        grants.inserted(renderer, tab, sites);
+        grants.released(renderer, tab);
+        assert!(
+            grants.hosts(renderer, &origin("https://main.example/")),
+            "a replaced assignment still holds the tab"
+        );
+        grants.released(renderer, tab);
+        assert!(!grants.hosts(renderer, &origin("https://main.example/")));
     }
 }

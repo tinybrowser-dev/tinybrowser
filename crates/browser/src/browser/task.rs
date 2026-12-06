@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{broadcast, mpsc, watch};
@@ -352,23 +352,27 @@ impl TabRegistry {
         }
     }
 
-    pub(crate) fn allows_origin(
-        &self,
-        tab: TabId,
-        main: &crate::site::Site,
-        origin: &url::Origin,
-    ) -> bool {
-        match self.lock().get(&tab) {
-            Some(record) => record.frames.allows_origin(main, origin),
-            None => main.allows_origin(origin),
-        }
-    }
-
     pub(crate) fn allows_url(&self, tab: TabId, main: &crate::site::Site, url: &url::Url) -> bool {
         match self.lock().get(&tab) {
             Some(record) => record.frames.allows_url(main, url),
             None => main.allows_url(url),
         }
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub(crate) fn granted_sites(
+        &self,
+        tab: TabId,
+        main: &crate::site::Site,
+    ) -> HashSet<crate::site::Site> {
+        let mut sites = HashSet::new();
+        if matches!(main, crate::site::Site::Tuple(_)) {
+            sites.insert(main.clone());
+        }
+        if let Some(record) = self.lock().get(&tab) {
+            sites.extend(record.frames.hosted_sites().cloned());
+        }
+        sites
     }
 
     pub(crate) fn storage_key(
@@ -1002,6 +1006,9 @@ mod tests {
         let main_site =
             crate::site::Site::for_url(&url::Url::parse("https://main.example/").expect("url"))
                 .expect("site");
+        let child_site =
+            crate::site::Site::for_url(&url::Url::parse("https://child.example/").expect("url"))
+                .expect("site");
         let child_claim =
             renderer::SerializedOrigin::parse("https://child.example").expect("origin");
 
@@ -1039,11 +1046,21 @@ mod tests {
             tabs.authorize_origin(tab, &main_site, &child_claim)
                 .is_some()
         );
+        assert_eq!(
+            tabs.granted_sites(tab, &main_site),
+            std::collections::HashSet::from([main_site.clone(), child_site]),
+            "the event filter sees the committed child site"
+        );
         assert!(tabs.remove_frame(tab, child));
         assert!(tabs.frame_sandbox(tab, grandchild).is_none());
         assert!(
             tabs.authorize_origin(tab, &main_site, &child_claim)
                 .is_none()
+        );
+        assert_eq!(
+            tabs.granted_sites(tab, &main_site),
+            std::collections::HashSet::from([main_site.clone()]),
+            "removing the subtree revokes the child site"
         );
     }
 }

@@ -350,7 +350,7 @@ impl RendererProcessManager {
             }
         };
         let process = if let Some(spare) = spare {
-            spare.bind(&lock, &partition, &self.inner.registry, &self.inner.tabs)?;
+            spare.bind(&lock, &partition, &self.inner.registry)?;
             spare
         } else {
             match spawn_slot(&self.inner, Some((lock.clone(), partition.clone()))).await {

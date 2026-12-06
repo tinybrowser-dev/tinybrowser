@@ -135,7 +135,6 @@ impl RendererHandle {
         target: &RendererLock,
         partition: &PartitionServices,
         registry: &Arc<AssignmentRegistry>,
-        tabs: &TabRegistry,
     ) -> io::Result<()> {
         let bound_fresh = {
             let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -157,7 +156,6 @@ impl RendererHandle {
                 &self.kill,
                 self.id,
                 Arc::clone(registry),
-                tabs.clone(),
             );
         }
         Ok(())
@@ -724,6 +722,9 @@ fn route_dial_call(
             } else {
                 let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
                 tabs.commit_child_frame(tab_id, frame, &head.final_url, csp);
+                if let Some(assignment) = registry.resolve(assignment_id) {
+                    assignment.refresh_grants(&tabs);
+                }
             }
         }
         dials
@@ -1327,6 +1328,7 @@ async fn route_frame_destroyed(
     if !context.tabs.remove_frame(assignment.tab, frame) {
         return Err(RendererViolation);
     }
+    assignment.refresh_grants(&context.tabs);
     send_reply(&context.responder, id, ServiceReply::Unit).await
 }
 
@@ -1841,10 +1843,14 @@ impl ServiceContext {
                 .tabs
                 .register_frame(assignment.tab, frame, parent, kind, sandbox)
                 .then_some(ServiceReply::Unit),
-            BrowsingContextCall::FrameDestroyed { frame } => self
-                .tabs
-                .remove_frame(assignment.tab, frame)
-                .then_some(ServiceReply::Unit),
+            BrowsingContextCall::FrameDestroyed { frame } => {
+                if self.tabs.remove_frame(assignment.tab, frame) {
+                    assignment.refresh_grants(&self.tabs);
+                    Some(ServiceReply::Unit)
+                } else {
+                    None
+                }
+            }
             BrowsingContextCall::WindowClose { window } => {
                 let target = TabId::new(window.get());
                 spawn_window_close(
@@ -1970,13 +1976,12 @@ fn subscribe_renderer_events(
     kill: &watch::Sender<bool>,
     renderer: RendererId,
     registry: Arc<AssignmentRegistry>,
-    tabs: TabRegistry,
 ) {
     let client = client.clone();
     let kill = kill.clone();
     partition.events.subscribe(Box::new(move |event| {
         // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-        if !registry.renderer_hosts_origin(renderer, &tabs, event.origin().origin()) {
+        if !registry.renderer_hosts_origin(renderer, event.origin().origin()) {
             return true;
         }
         let notice = match event {
@@ -2040,14 +2045,7 @@ pub(crate) async fn spawn_process(
     let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
     let lock = match bound {
         Some((lock, partition)) => {
-            subscribe_renderer_events(
-                &partition,
-                &client,
-                &kill,
-                id,
-                Arc::clone(&registry),
-                tabs.clone(),
-            );
+            subscribe_renderer_events(&partition, &client, &kill, id, Arc::clone(&registry));
             Some(lock)
         }
         None => None,

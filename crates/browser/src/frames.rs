@@ -238,13 +238,11 @@ impl FrameTree {
         })
     }
 
-    pub(crate) fn allows_origin(&self, main: &Site, origin: &url::Origin) -> bool {
-        main.allows_origin(origin)
-            || self
-                .children
-                .values()
-                .filter_map(|entry| entry.site.as_ref())
-                .any(|site| site.allows_origin(origin))
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub(crate) fn hosted_sites(&self) -> impl Iterator<Item = &Site> {
+        self.children
+            .values()
+            .filter_map(|entry| entry.site.as_ref())
     }
 
     pub(crate) fn allows_url(&self, main: &Site, url: &Url) -> bool {
