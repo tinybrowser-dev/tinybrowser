@@ -989,9 +989,6 @@ fn url_matches_list(
     if list.is_empty() {
         return false;
     }
-    if list.len() == 1 && list[0].eq_ignore_ascii_case("'none'") {
-        return false;
-    }
     list.iter()
         .any(|expression| url_matches_expression(url, expression, origin, document_url, redirects))
 }
@@ -1130,7 +1127,7 @@ fn host_source_matches(
     true
 }
 
-// https://w3c.github.io/webappsec-csp/#match-hosts
+// https://w3c.github.io/webappsec-csp/#match-hosts — the spec's "host is not a domain" step rejects IPv4 literals, but its own note and Chromium (services/network/public/cpp/content_security_policy/csp_source.cc SourceAllowHost) compare the serialized host, so 127.0.0.1 matches
 fn host_part_matches(pattern: &str, url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -1158,11 +1155,7 @@ fn port_part_matches(port: Option<&PortPart>, url: &Url) -> bool {
     if input == url_port {
         return true;
     }
-    let default = default_port(url.scheme());
-    if url_port.is_none() {
-        return input == default;
-    }
-    input.is_none() && url_port == default
+    url_port.is_none() && input == default_port(url.scheme())
 }
 
 // https://w3c.github.io/webappsec-csp/#match-paths
@@ -1276,18 +1269,8 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-// https://w3c.github.io/webappsec-csp/#grammardef-host-part
+// https://w3c.github.io/webappsec-csp/#grammardef-host-part — host-part admits neither "[" nor ":", so split_host_port only sees a DNS name or IPv4 literal
 fn split_host_port(hostport: &str) -> Option<(&str, Option<PortPart>)> {
-    if hostport.starts_with('[') {
-        let end = hostport.find(']')?;
-        let host = &hostport[..=end];
-        let after = &hostport[end + 1..];
-        if after.is_empty() {
-            return Some((host, None));
-        }
-        let port = after.strip_prefix(':')?;
-        return Some((host, Some(parse_port_part(port)?)));
-    }
     let Some((host, port)) = hostport.rsplit_once(':') else {
         return Some((hostport, None));
     };
@@ -1392,7 +1375,20 @@ mod tests {
                 Destination::Script,
                 None,
             )
-            .is_empty()
+            .is_empty(),
+            "the lowercased first directive allows the same origin"
+        );
+        assert!(
+            !list
+                .check_request(
+                    &origin,
+                    &document_url,
+                    &url("https://other.test/a.js"),
+                    Destination::Script,
+                    None,
+                )
+                .is_empty(),
+            "the lowercased first directive blocks another origin"
         );
     }
 
@@ -1458,13 +1454,8 @@ mod tests {
             ("example.test:", None),
             ("example.test:abc", None),
             ("example.test:99999", None),
-            ("[::1]", Some(("[::1]", None))),
-            ("[::1]:443", Some(("[::1]", Some(443u16)))),
-            ("[2001:db8::1]:8443", Some(("[2001:db8::1]", Some(8443u16)))),
-            ("[::1]:", None),
-            ("[::1]:abc", None),
-            ("[::1]:99999", None),
-            ("[::1", None),
+            ("127.0.0.1", Some(("127.0.0.1", None))),
+            ("127.0.0.1:8080", Some(("127.0.0.1", Some(8080u16)))),
         ];
         for (input, expect) in cases {
             let parsed = split_host_port(input);
@@ -1488,9 +1479,9 @@ mod tests {
         let (host, port) = split_host_port("example.test:*").expect("star");
         assert_eq!(host, "example.test");
         assert!(matches!(port, Some(PortPart::Star)));
-        let (host, port) = split_host_port("[::1]:*").expect("ipv6 star");
-        assert_eq!(host, "[::1]");
-        assert!(matches!(port, Some(PortPart::Star)));
+        assert!(parse_source("[::1]").is_none());
+        assert!(parse_source("[::1]:443").is_none());
+        assert!(parse_source("https://[2001:db8::1]/").is_none());
     }
 
     #[test]
@@ -1664,5 +1655,413 @@ mod tests {
             &["'unsafe-hashes'".to_owned(), hash.to_owned()],
             &attribute
         ));
+    }
+
+    fn check(
+        list: &List,
+        target: &str,
+        destination: Destination,
+        script: Option<ScriptRequest<'_>>,
+    ) -> bool {
+        let origin = url("https://document.test/").origin();
+        let document_url = url("https://document.test/page");
+        blocks(&list.check_request(&origin, &document_url, &url(target), destination, script))
+    }
+
+    #[test]
+    fn nonce_integrity_and_strict_dynamic_decide_a_script_request() {
+        // https://w3c.github.io/webappsec-csp/#script-pre-request
+        let nonce = List::from_headers(Some("script-src 'nonce-abc123'"), None);
+        let matching = ScriptRequest {
+            nonce: "abc123",
+            parser_inserted: true,
+            integrity: "",
+        };
+        assert!(!check(
+            &nonce,
+            "https://cdn.test/app.js",
+            Destination::Script,
+            Some(matching)
+        ));
+        let wrong = ScriptRequest {
+            nonce: "wrong",
+            ..matching
+        };
+        assert!(check(
+            &nonce,
+            "https://cdn.test/app.js",
+            Destination::Script,
+            Some(wrong)
+        ));
+        assert!(check(
+            &nonce,
+            "https://cdn.test/app.js",
+            Destination::Script,
+            None
+        ));
+
+        let hash = "'sha256-wmuLCpoj8EMqfQlPnt5NIMgKkCK62CxAkAiewI0zZps='";
+        let list = List::from_headers(Some(&format!("script-src {hash}")), None);
+        let integrity = ScriptRequest {
+            nonce: "",
+            parser_inserted: true,
+            integrity: "sha256-wmuLCpoj8EMqfQlPnt5NIMgKkCK62CxAkAiewI0zZps=",
+        };
+        assert!(!check(
+            &list,
+            "https://cdn.test/app.js",
+            Destination::Script,
+            Some(integrity)
+        ));
+        assert!(check(
+            &list,
+            "https://cdn.test/app.js",
+            Destination::Script,
+            None
+        ));
+
+        let dynamic = List::from_headers(Some("script-src 'strict-dynamic'"), None);
+        let inserted = ScriptRequest {
+            nonce: "",
+            parser_inserted: false,
+            integrity: "",
+        };
+        assert!(!check(
+            &dynamic,
+            "https://cdn.test/app.js",
+            Destination::Script,
+            Some(inserted)
+        ));
+        let parser_inserted = ScriptRequest {
+            parser_inserted: true,
+            ..inserted
+        };
+        assert!(check(
+            &dynamic,
+            "https://cdn.test/app.js",
+            Destination::Script,
+            Some(parser_inserted)
+        ));
+
+        let inline_only = List::from_headers(Some("script-src 'unsafe-inline'"), None);
+        assert!(
+            check(
+                &inline_only,
+                "https://cdn.test/app.js",
+                Destination::Script,
+                None
+            ),
+            "'unsafe-inline' does not allow an external script"
+        );
+    }
+
+    #[test]
+    fn inline_decisions_use_nonce_hash_and_strict_dynamic() {
+        // https://w3c.github.io/webappsec-csp/#match-element-to-source-list
+        let document_url = url("https://document.test/page");
+        let unsafe_inline = List::from_headers(Some("script-src 'unsafe-inline'"), None);
+        assert!(
+            unsafe_inline
+                .check_inline(&document_url, &inline("run();", true))
+                .is_empty()
+        );
+
+        // https://w3c.github.io/webappsec-csp/#allow-all-inline
+        let nonced = List::from_headers(Some("script-src 'unsafe-inline' 'nonce-abc123'"), None);
+        let blocked = nonced.check_inline(&document_url, &inline("run();", true));
+        assert_eq!(blocked.len(), 1);
+        assert!(blocked[0].blocks());
+        let mut matching_nonce = inline("run();", true);
+        matching_nonce.nonce = "abc123";
+        matching_nonce.nonceable = true;
+        assert!(
+            nonced
+                .check_inline(&document_url, &matching_nonce)
+                .is_empty()
+        );
+
+        let hashed = List::from_headers(
+            Some("script-src 'sha256-wmuLCpoj8EMqfQlPnt5NIMgKkCK62CxAkAiewI0zZps='"),
+            None,
+        );
+        assert!(
+            hashed
+                .check_inline(&document_url, &inline("t1.done();", true))
+                .is_empty()
+        );
+        assert!(
+            !hashed
+                .check_inline(&document_url, &inline("t2.done();", true))
+                .is_empty()
+        );
+
+        let dynamic = List::from_headers(Some("script-src 'strict-dynamic'"), None);
+        assert!(
+            dynamic
+                .check_inline(&document_url, &inline("run();", false))
+                .is_empty()
+        );
+        assert!(
+            !dynamic
+                .check_inline(&document_url, &inline("run();", true))
+                .is_empty()
+        );
+
+        // https://w3c.github.io/webappsec-csp/#violation-sample
+        let sampled = List::from_headers(Some("script-src 'report-sample'"), None);
+        let violation = sampled.check_inline(&document_url, &inline("alert(1);", true));
+        assert_eq!(violation[0].sample.as_deref(), Some("alert(1);"));
+        let unsampled = List::from_headers(Some("script-src 'none'"), None);
+        let violation = unsampled.check_inline(&document_url, &inline("alert(1);", true));
+        assert_eq!(violation[0].sample, None);
+    }
+
+    #[test]
+    fn self_scheme_less_hosts_child_src_and_redirect_paths_match_the_spec() {
+        // https://w3c.github.io/webappsec-csp/#match-url-to-source-list
+        let origin = url("https://example.test:8443/").origin();
+        let document_url = url("https://example.test:8443/page");
+        assert!(self_matches(
+            &url("https://example.test:8443/a"),
+            &origin,
+            &document_url
+        ));
+        assert!(!self_matches(
+            &url("https://example.test/a"),
+            &origin,
+            &document_url
+        ));
+        assert!(!self_matches(
+            &url("blob:https://example.test:8443/uuid"),
+            &origin,
+            &document_url
+        ));
+
+        let plain_origin = url("http://example.test/").origin();
+        let plain_document = url("http://example.test/page");
+        assert!(url_matches_list(
+            &url("https://example.test/a"),
+            &["example.test".to_owned()],
+            &plain_origin,
+            &plain_document,
+            0
+        ));
+        let upgraded_origin = url("https://example.test/").origin();
+        let upgraded_document = url("https://example.test/page");
+        assert!(!url_matches_list(
+            &url("http://example.test/a"),
+            &["example.test".to_owned()],
+            &upgraded_origin,
+            &upgraded_document,
+            0
+        ));
+
+        // https://w3c.github.io/webappsec-csp/#directive-fallback-list
+        let frames = List::from_headers(Some("child-src https://frames.test"), None);
+        assert!(!check(
+            &frames,
+            "https://frames.test/child",
+            Destination::Frame,
+            None
+        ));
+        assert!(check(
+            &frames,
+            "https://other.test/child",
+            Destination::Frame,
+            None
+        ));
+        assert!(!check(
+            &frames,
+            "https://frames.test/worker.js",
+            Destination::Worker,
+            None
+        ));
+        let split = List::from_headers(
+            Some("child-src https://frames.test; script-src https://scripts.test"),
+            None,
+        );
+        assert!(
+            !check(
+                &split,
+                "https://frames.test/worker.js",
+                Destination::Worker,
+                None
+            ),
+            "child-src still answers when it is present"
+        );
+        assert!(
+            check(
+                &split,
+                "https://scripts.test/worker.js",
+                Destination::Worker,
+                None
+            ),
+            "script-src only answers when child-src is absent"
+        );
+
+        // https://w3c.github.io/webappsec-csp/#path-part-matching
+        let gate = RedirectGate::new(
+            List::from_headers(Some("img-src https://cdn.test/allowed/"), None),
+            &url("https://document.test/").origin(),
+            Destination::Img,
+        );
+        let document_url = url("https://document.test/page");
+        assert!(gate.allows(&document_url, &url("https://cdn.test/allowed/x.png"), 0));
+        assert!(!gate.allows(&document_url, &url("https://cdn.test/other/x.png"), 0));
+        assert!(gate.allows(&document_url, &url("https://cdn.test/other/x.png"), 1));
+        let violations = gate.redirected_violations(
+            &document_url,
+            &url("https://evil.test/x.png"),
+            &url("https://cdn.test/original.png#fragment"),
+        );
+        assert_eq!(violations[0].blocked_uri, "https://cdn.test/original.png");
+    }
+
+    #[test]
+    fn disposition_meta_and_frame_ancestors_are_enforced() {
+        // https://w3c.github.io/webappsec-csp/#disposition
+        let report = List::from_headers(None, Some("img-src 'none'"));
+        assert!(!check(
+            &report,
+            "https://cdn.test/x.png",
+            Destination::Img,
+            None
+        ));
+        let violations = report.check_request(
+            &url("https://document.test/").origin(),
+            &url("https://document.test/page"),
+            &url("https://cdn.test/x.png"),
+            Destination::Img,
+            None,
+        );
+        assert_eq!(violations.len(), 1);
+        assert!(!violations[0].blocks());
+        assert_eq!(violations[0].disposition, Disposition::Report);
+
+        // https://w3c.github.io/webappsec-csp/#meta-element
+        let mut meta = List::empty();
+        meta.push_meta(
+            "img-src 'none'; report-uri https://report.test; report-to group; frame-ancestors 'none'; sandbox allow-scripts",
+        );
+        let violations = meta.check_request(
+            &url("https://document.test/").origin(),
+            &url("https://document.test/page"),
+            &url("https://cdn.test/x.png"),
+            Destination::Img,
+            None,
+        );
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].report_uris, Vec::<String>::new());
+        assert_eq!(violations[0].report_to, Vec::<String>::new());
+        assert!(meta.sandbox_flags().is_empty());
+        assert!(
+            meta.check_frame_ancestors(&url("https://child.test/"), &[])
+                .is_empty()
+        );
+        let mut only_restricted = List::empty();
+        only_restricted.push_meta("report-uri https://report.test");
+        assert!(
+            only_restricted
+                .check_request(
+                    &url("https://document.test/").origin(),
+                    &url("https://document.test/page"),
+                    &url("https://cdn.test/x.png"),
+                    Destination::Img,
+                    None,
+                )
+                .is_empty()
+        );
+
+        // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
+        let ancestors = List::from_headers(Some("frame-ancestors https://parent.test"), None);
+        let child = url("https://child.test/");
+        assert!(
+            ancestors
+                .check_frame_ancestors(&child, &[url("https://parent.test/")])
+                .is_empty()
+        );
+        let blocked = ancestors.check_frame_ancestors(
+            &child,
+            &[url("https://parent.test/"), url("https://evil.test/")],
+        );
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].effective_directive, "frame-ancestors");
+        assert!(
+            ancestors.check_frame_ancestors(&child, &[]).is_empty(),
+            "a top-level document has no ancestors to check"
+        );
+    }
+
+    #[test]
+    fn reporting_endpoints_quote_commas_and_directives_split_by_disposition() {
+        // https://w3c.github.io/webappsec-csp/#directive-report-to
+        assert_eq!(
+            parse_reporting_endpoints_value(
+                r#"default="https://report.test/a,b", other="https://report.test/c""#
+            ),
+            vec![
+                ("default".to_owned(), "https://report.test/a,b".to_owned()),
+                ("other".to_owned(), "https://report.test/c".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parse_reporting_endpoints_value("default=https://report.test/a, malformed"),
+            vec![("default".to_owned(), "https://report.test/a".to_owned())]
+        );
+
+        // https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-requests
+        let enforced = List::from_headers(Some("upgrade-insecure-requests"), None);
+        assert!(enforced.upgrades_insecure_requests());
+        let reported = List::from_headers(None, Some("upgrade-insecure-requests"));
+        assert!(!reported.upgrades_insecure_requests());
+
+        // https://w3c.github.io/webappsec-csp/#sandbox
+        let enforced = List::from_headers(Some("sandbox allow-scripts"), None);
+        assert!(!enforced.sandbox_flags().is_empty());
+        let reported = List::from_headers(None, Some("sandbox allow-scripts"));
+        assert!(reported.sandbox_flags().is_empty());
+    }
+
+    #[test]
+    fn an_ip_literal_source_matches_its_serialized_host() {
+        let list = List::from_headers(Some("script-src http://127.0.0.1:8080"), None);
+        assert!(!check(
+            &list,
+            "http://127.0.0.1:8080/app.js",
+            Destination::Script,
+            None
+        ));
+        assert!(check(
+            &list,
+            "http://127.0.0.1:9090/app.js",
+            Destination::Script,
+            None
+        ));
+        assert!(check(
+            &list,
+            "http://127.0.0.2:8080/app.js",
+            Destination::Script,
+            None
+        ));
+        assert!(!host_part_matches(
+            "*.example.test",
+            &url("http://127.0.0.1/")
+        ));
+    }
+
+    #[test]
+    fn a_lone_none_expression_matches_nothing() {
+        let origin = url("https://example.test/").origin();
+        let document_url = url("https://example.test/page");
+        let target = url("https://example.test/a.js");
+        for expression in ["'none'", "'NONE'"] {
+            assert!(!url_matches_list(
+                &target,
+                &[expression.to_owned()],
+                &origin,
+                &document_url,
+                0
+            ));
+        }
     }
 }

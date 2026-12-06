@@ -91,4 +91,40 @@ mod tests {
         assert!(!trustworthy("blob:data:,x"));
         assert!(!trustworthy("blob:http://a.test/uuid"));
     }
+
+    #[test]
+    fn trustworthy_hosts_table() {
+        // https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy
+        let cases = [
+            ("https://a.test/", true),
+            ("wss://a.test/socket", true),
+            ("http://a.test/", false),
+            ("ws://a.test/socket", false),
+            ("http://localhost/", true),
+            ("http://localhost./", true),
+            ("http://app.localhost/", true),
+            ("http://app.localhost./", true),
+            ("http://notlocalhost/", false),
+            ("http://127.0.0.1/", true),
+            ("http://127.0.0.2/", true),
+            ("http://[::1]/", true),
+            ("http://[2001:db8::1]/", false),
+            ("about:blank", true),
+            ("about:srcdoc", true),
+            ("about:config", false),
+            ("blob:https://a.test/uuid", true),
+            ("blob:http://a.test/uuid", false),
+        ];
+        for (spec, expected) in cases {
+            assert_eq!(trustworthy(spec), expected, "{spec}");
+        }
+    }
+
+    #[test]
+    fn about_config_is_neither_trustworthy_nor_a_secure_environment() {
+        // https://w3c.github.io/webappsec-secure-contexts/#is-url-trustworthy
+        assert!(!trustworthy("about:config"));
+        assert!(!is_secure_environment(&url("about:config"), None));
+        assert!(is_secure_environment(&url("about:blank"), None));
+    }
 }
