@@ -99,7 +99,7 @@ pub(in crate::document) fn complete(
         ancestors,
         integrity,
     } = dial;
-    let outcome = outcome.map_err(|_| context)?;
+    let outcome = outcome.map_err(|_| context.clone())?;
     Ok(CompletedDial {
         context,
         outcome,

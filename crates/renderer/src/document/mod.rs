@@ -170,7 +170,7 @@ pub(crate) struct HistoryUpdate {
     pub(crate) handling: crate::protocol::HistoryHandling,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum DialContext {
     JsFetch {
         id: JsFetchId,
@@ -180,6 +180,7 @@ pub(crate) enum DialContext {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     ModuleScript {
         job: ModuleJobId,
+        key: crate::js::modules::ModuleKey,
         delays_load: bool,
     },
     ClassicScript {
@@ -603,7 +604,7 @@ pub(crate) struct Document {
 
 struct PendingModuleEval {
     element: crate::dom::tree::NodeId,
-    name: Url,
+    key: crate::js::modules::ModuleKey,
 }
 
 enum DeferredModule {
@@ -612,12 +613,12 @@ enum DeferredModule {
     },
     Ready {
         element: crate::dom::tree::NodeId,
-        name: Url,
+        key: crate::js::modules::ModuleKey,
     },
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
     ErrorToRethrow {
         element: crate::dom::tree::NodeId,
-        name: Url,
+        key: crate::js::modules::ModuleKey,
     },
     Blocked(crate::dom::tree::NodeId),
     Failed(crate::dom::tree::NodeId),
@@ -3453,8 +3454,8 @@ impl Document {
             DialContext::JsFetch { id, realm } => {
                 self.finish_js_fetch_dial(id, realm, redirected, &req.url, outcome);
             }
-            DialContext::ModuleScript { job, .. } => {
-                self.finish_module_fetch(job, &req.url, outcome, integrity.as_deref());
+            DialContext::ModuleScript { job, key, .. } => {
+                self.finish_module_fetch(job, &key, outcome, integrity.as_deref());
             }
             DialContext::ClassicScript { element } => {
                 self.record_event(RendererEvent::Fetch {
@@ -3922,7 +3923,10 @@ impl Document {
                 inputs,
                 crate::document::modules::ModuleContinuation::Preload { element },
                 Some(element),
-                crate::document::modules::ModuleRoot::External(url),
+                crate::document::modules::ModuleRoot::External(crate::js::modules::ModuleKey::new(
+                    url,
+                    crate::js::modules::ModuleType::JavaScript,
+                )),
                 false,
             );
         }
@@ -4209,7 +4213,10 @@ impl Document {
                         inputs,
                         ModuleContinuation::Deferred { element },
                         Some(element),
-                        ModuleRoot::External(url),
+                        ModuleRoot::External(crate::js::modules::ModuleKey::new(
+                            url,
+                            crate::js::modules::ModuleType::JavaScript,
+                        )),
                         true,
                     );
                 }
@@ -4238,12 +4245,12 @@ impl Document {
                     }
                     self.adopt_js_work();
                 }
-                DeferredModule::ErrorToRethrow { element, name } => {
+                DeferredModule::ErrorToRethrow { element, key } => {
                     if !self.element_in_document(element) {
                         continue;
                     }
                     self.record_event(RendererEvent::ScriptFailed);
-                    self.report_module_error(&name);
+                    self.report_module_error(&key);
                     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
                     if self.module_script_from_external_file(element) {
                         self.tasks.push(
@@ -4253,9 +4260,9 @@ impl Document {
                     }
                     self.adopt_js_work();
                 }
-                DeferredModule::Ready { element, name } => {
+                DeferredModule::Ready { element, key } => {
                     if self.element_in_document(element) {
-                        self.eval_deferred_module(element, &name);
+                        self.eval_deferred_module(element, &key);
                     }
                 }
             }
@@ -4264,17 +4271,21 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
-    fn report_module_error(&mut self, name: &Url) {
+    fn report_module_error(&mut self, key: &crate::js::modules::ModuleKey) {
         let realm = self.world.borrow().realm_id();
         if let Some(js) = self.realm_js(realm) {
-            js.report_module_error(name.as_str());
+            js.report_module_error(key);
         }
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
-    fn eval_deferred_module(&mut self, element: crate::dom::tree::NodeId, name: &Url) {
+    fn eval_deferred_module(
+        &mut self,
+        element: crate::dom::tree::NodeId,
+        key: &crate::js::modules::ModuleKey,
+    ) {
         let external = self.module_script_from_external_file(element);
-        match self.with_neutralized_document(element, |this| this.eval_module_script(element, name))
+        match self.with_neutralized_document(element, |this| this.eval_module_script(element, key))
         {
             // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
             Err(crate::js::ModuleEvalError::Link) => {
@@ -4304,7 +4315,7 @@ impl Document {
                 }
                 self.pending_module_evals.push(PendingModuleEval {
                     element,
-                    name: name.clone(),
+                    key: key.clone(),
                 });
             }
         }
@@ -4318,7 +4329,7 @@ impl Document {
         }
         let pending = std::mem::take(&mut self.pending_module_evals);
         for eval in pending {
-            match self.eval_module_script(eval.element, &eval.name) {
+            match self.eval_module_script(eval.element, &eval.key) {
                 // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block — the load event already fired when evaluation started.
                 Err(crate::js::ModuleEvalError::Link | crate::js::ModuleEvalError::Runtime) => {
                     self.record_event(RendererEvent::ScriptFailed);
@@ -5213,6 +5224,254 @@ mod tests {
         assert_eq!(
             result, "TypeError:undefined",
             "a data: module import must pass the same CSP check as an http module import"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-json-module-script
+    #[test]
+    fn json_module_import_exposes_the_parsed_default_export() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        import('data:application/json,%7B%22a%22%3A%5B1%2C2%5D%7D', { with: { type: 'json' } })\
+                            .then(module => { window.__result = module.default.a.join(','); },\
+                                  error => { window.__result = error.name; });\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "1,2",
+            "a JSON module's default export is the parsed JSON value"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#create-a-json-module-script
+    #[test]
+    fn json_modules_are_utf8_decoded_and_strip_a_utf8_bom() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        (async () => {\
+                            let bom = 'pending';\
+                            let utf16 = 'pending';\
+                            try {\
+                                bom = (await import('data:application/json;charset=utf-8,%EF%BB%BF%7B%22a%22%3A1%7D', { with: { type: 'json' } })).default.a;\
+                            } catch (error) { bom = error.name; }\
+                            try {\
+                                await import('data:application/json,%FF%FE%7B%7D', { with: { type: 'json' } });\
+                                utf16 = 'resolved';\
+                            } catch (error) { utf16 = error.name; }\
+                            window.__result = bom + ':' + utf16;\
+                        })();\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "1:SyntaxError",
+            "a JSON module decodes as UTF-8 regardless of the charset parameter and strips a UTF-8 BOM; UTF-16 is a parse error"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+    #[test]
+    fn a_module_script_element_rejects_a_non_javascript_mime_type() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <script>window.__events = [];</script>
+                        <script type="module" src="data:application/json,%7B%7D"
+                                onload="__events.push('load')" onerror="__events.push('error')"></script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__events.join(',')")
+                .expect("events"),
+            "error",
+            "a module script element whose response is not a JavaScript MIME type must fire error, not load"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-type-from-module-request
+    #[test]
+    fn static_json_module_import_uses_the_type_attribute() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <script type="module">
+                        import data from 'data:application/json,%7B%22a%22%3A3%7D' with { type: 'json' };
+                        window.__result = data.a;
+                        </script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "3",
+            "a static import with a type attribute must fetch the dependency as a JSON module"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+    #[test]
+    fn the_same_url_is_a_distinct_module_for_each_type() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        (async () => {\
+                            const json = await import('data:application/json,0', { with: { type: 'json' } });\
+                            try {\
+                                await import('data:application/json,0');\
+                                window.__result = json.default + ':resolved';\
+                            } catch (error) {\
+                                window.__result = json.default + ':' + error.name;\
+                            }\
+                        })();\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "0:TypeError",
+            "the module map is keyed by URL and type, so the same URL fetched as JSON must not stand in for the JavaScript module"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    #[test]
+    fn json_module_parse_errors_reject_every_import_with_the_stored_error() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: b"<!doctype html><script>\
+                        window.__result = 'pending';\
+                        const first = import('data:application/json,%7B', { with: { type: 'json' } }).catch(e => e);\
+                        const second = import('data:application/json,%7B', { with: { type: 'json' } }).catch(e => e);\
+                        Promise.all([first, second]).then(([a, b]) => {\
+                            window.__result = (a === b) + ':' + (a instanceof SyntaxError);\
+                        });\
+                    </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__result")
+                .expect("result"),
+            "true:true",
+            "a JSON parse failure is the module script's error to rethrow, stored once for repeated imports"
         );
     }
 }

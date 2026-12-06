@@ -58,7 +58,7 @@ impl DialLedger {
     }
 
     pub(crate) fn queue(&mut self, dial: QueuedDial, delay: &LoadDelay) {
-        let guard = delays_load(dial.context).then(|| delay.guard());
+        let guard = delays_load(&dial.context).then(|| delay.guard());
         self.queued.push_back(QueuedEntry { dial, delay: guard });
     }
 
@@ -71,7 +71,8 @@ impl DialLedger {
         let mut taken = Vec::new();
         let mut kept = VecDeque::with_capacity(self.queued.len());
         for entry in self.queued.drain(..) {
-            if entry.dial.req.keepalive && matches!(entry.dial.context, DialContext::JsFetch { .. })
+            if entry.dial.req.keepalive
+                && matches!(&entry.dial.context, DialContext::JsFetch { .. })
             {
                 taken.push(entry);
             } else {
@@ -103,7 +104,7 @@ impl DialLedger {
         let wake = Arc::clone(&self.wake);
         let stop = Arc::clone(&self.stop);
         let pending = Arc::clone(&self.pending);
-        let context = dial.context;
+        let context = dial.context.clone();
         let dial_keepalive = dial.req.keepalive;
         let request = dial.req.clone();
         let cancel = start(
@@ -210,7 +211,7 @@ impl DialLedger {
     }
 }
 
-fn delays_load(context: DialContext) -> bool {
+fn delays_load(context: &DialContext) -> bool {
     match context {
         DialContext::JsFetch { .. }
         | DialContext::CspReport
@@ -218,7 +219,7 @@ fn delays_load(context: DialContext) -> bool {
             destination: Some(crate::csp::Destination::Img),
             ..
         } => false,
-        DialContext::ModuleScript { delays_load, .. } => delays_load,
+        DialContext::ModuleScript { delays_load, .. } => *delays_load,
         DialContext::ClassicScript { .. }
         | DialContext::FrameLoad { .. }
         | DialContext::BlitzResource { .. } => true,

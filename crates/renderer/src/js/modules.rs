@@ -20,10 +20,50 @@ pub(crate) enum ModuleError {
     Script(rquickjs::Persistent<rquickjs::Value<'static>>),
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#module-type-allowed
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum ModuleType {
+    JavaScript,
+    Json,
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ModuleKey {
+    pub(crate) url: Url,
+    pub(crate) module_type: ModuleType,
+}
+
+impl ModuleKey {
+    pub(crate) fn new(url: Url, module_type: ModuleType) -> Self {
+        Self { url, module_type }
+    }
+
+    // The engine keys its module registry by name, so the module type has to be
+    // part of the name to keep two module scripts for the same URL apart.
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+    pub(crate) fn name(&self) -> String {
+        match self.module_type {
+            ModuleType::JavaScript => self.url.to_string(),
+            // The separator is a control character that a parsed URL cannot contain.
+            ModuleType::Json => format!("{}\u{1}json", self.url),
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name.strip_suffix("\u{1}json") {
+            Some(url) => Some(Self::new(Url::parse(url).ok()?, ModuleType::Json)),
+            None => Some(Self::new(Url::parse(name).ok()?, ModuleType::JavaScript)),
+        }
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
 #[derive(Default)]
 pub(crate) struct ModuleMap {
-    entries: HashMap<Url, FetchedModule>,
+    entries: HashMap<ModuleKey, FetchedModule>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-base-url
+    bases: HashMap<Url, Url>,
 }
 
 pub(crate) struct FetchedModule {
@@ -42,28 +82,38 @@ pub(crate) struct FetchedModule {
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-base-url
     pub(crate) inline: bool,
     // https://tc39.es/ecma262/#sec-source-text-module-record
-    pub(crate) requests: Option<Vec<Url>>,
+    pub(crate) requests: Option<Vec<ModuleKey>>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
     pub(crate) error: Option<rquickjs::Persistent<rquickjs::Value<'static>>>,
 }
 
 impl ModuleMap {
-    pub(crate) fn get(&self, url: &Url) -> Option<&FetchedModule> {
-        self.entries.get(url)
+    pub(crate) fn get(&self, key: &ModuleKey) -> Option<&FetchedModule> {
+        self.entries.get(key)
     }
 
-    pub(crate) fn get_mut(&mut self, url: &Url) -> Option<&mut FetchedModule> {
-        self.entries.get_mut(url)
+    pub(crate) fn get_mut(&mut self, key: &ModuleKey) -> Option<&mut FetchedModule> {
+        self.entries.get_mut(key)
     }
 
-    pub(crate) fn insert(&mut self, url: Url, module: FetchedModule) -> Option<FetchedModule> {
-        self.entries.insert(url, module)
+    pub(crate) fn insert(
+        &mut self,
+        key: ModuleKey,
+        module: FetchedModule,
+    ) -> Option<FetchedModule> {
+        self.bases.insert(key.url.clone(), module.base_url.clone());
+        self.entries.insert(key, module)
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-base-url
+    pub(crate) fn base_url(&self, url: &Url) -> Option<&Url> {
+        self.bases.get(url)
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
-    pub(crate) fn error(&self, url: &Url) -> Option<ModuleError> {
+    pub(crate) fn error(&self, key: &ModuleKey) -> Option<ModuleError> {
         self.entries
-            .get(url)
+            .get(key)
             .and_then(|module| module.error.clone())
             .map(ModuleError::Script)
     }
@@ -71,16 +121,17 @@ impl ModuleMap {
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
     pub(crate) fn set_error(
         &mut self,
-        url: Url,
+        key: &ModuleKey,
         error: rquickjs::Persistent<rquickjs::Value<'static>>,
     ) {
-        if let Some(entry) = self.entries.get_mut(&url) {
+        if let Some(entry) = self.entries.get_mut(key) {
             entry.error = Some(error);
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.bases.clear();
     }
 }
 
@@ -359,7 +410,7 @@ impl Resolver for WebModuleResolver {
         ctx: &Ctx<'js>,
         base: &str,
         name: &str,
-        _attributes: Option<ImportAttributes<'js>>,
+        attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
         // https://tc39.es/ecma262/#sec-hostresolveimportedmodule
         // https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-specifier
@@ -369,6 +420,8 @@ impl Resolver for WebModuleResolver {
                 &format!("Failed to resolve module specifier '{name}'"),
             )
         };
+        // https://html.spec.whatwg.org/multipage/webappapis.html#module-type-allowed
+        let module_type = module_type_from_attributes(ctx, attributes.as_ref())?;
         let world = super::bindings::world(ctx).ok();
         let base = match Url::parse(base) {
             Ok(base) => world.as_ref().map_or(base.clone(), |world| {
@@ -377,8 +430,9 @@ impl Resolver for WebModuleResolver {
                     .doc()
                     .state
                     .module_map
-                    .get(&base)
-                    .map_or(base, |module| module.base_url.clone())
+                    .base_url(&base)
+                    .cloned()
+                    .unwrap_or(base)
             }),
             Err(_) => world
                 .as_ref()
@@ -398,21 +452,21 @@ impl Resolver for WebModuleResolver {
                 }),
         }
         .map_err(|()| throw_resolve())?;
-        Ok(resolved.into())
+        Ok(ModuleKey::new(resolved, module_type).name())
     }
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
-pub(crate) fn module_graph_loaded(world: &super::World, url: &Url) -> bool {
-    let mut pending = vec![url.clone()];
+pub(crate) fn module_graph_loaded(world: &super::World, key: &ModuleKey) -> bool {
+    let mut pending = vec![key.clone()];
     let mut seen = HashSet::new();
-    while let Some(url) = pending.pop() {
-        if !seen.insert(url.clone()) {
+    while let Some(key) = pending.pop() {
+        if !seen.insert(key.clone()) {
             continue;
         }
         let requests = {
             let doc = world.doc();
-            match doc.state.module_map.get(&url) {
+            match doc.state.module_map.get(&key) {
                 Some(module) => match &module.requests {
                     Some(requests) => requests.clone(),
                     None => return false,
@@ -436,21 +490,15 @@ pub(crate) fn resolve_module_reference(
         .or_else(|| world.doc().state.current_script_url.clone())
         .or_else(|| world.doc().base_url.clone())
         .unwrap_or_else(|| world.doc().document_url.clone());
-    let base = {
-        let doc = world.doc();
-        if let Some(module) = doc.state.module_map.get(&base) {
-            module.base_url.clone()
-        } else {
-            // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
-            let mut base = base;
-            if base.fragment().is_some_and(|fragment| {
-                fragment.contains("inline-script-") || fragment.contains("timer-script")
-            }) {
-                base.set_fragment(None);
-            }
-            base
-        }
-    };
+    let mut base = base;
+    if let Some(response_url) = world.doc().state.module_map.base_url(&base) {
+        base = response_url.clone();
+    } else if base.fragment().is_some_and(|fragment| {
+        // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+        fragment.contains("inline-script-") || fragment.contains("timer-script")
+    }) {
+        base.set_fragment(None);
+    }
     resolve_module_specifier(world, &base, specifier)
         .ok()
         .map(|url| (base, url))
@@ -477,11 +525,8 @@ impl Loader for WebModuleLoader {
         &mut self,
         ctx: &Ctx<'js>,
         name: &str,
-        attributes: Option<ImportAttributes<'js>>,
+        _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
-        if attributes.is_some() {
-            return Err(Error::new_loading(name));
-        }
         load_module(ctx, name).map_err(|error| match error {
             // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
             Error::Loading { .. } => rquickjs::Exception::throw_type(
@@ -587,42 +632,171 @@ fn declare_module<'js>(
     Ok(module)
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#module-type-from-module-request
+pub(crate) fn module_type_from_attributes<'js>(
+    ctx: &Ctx<'js>,
+    attributes: Option<&ImportAttributes<'js>>,
+) -> Result<ModuleType> {
+    let Some(attributes) = attributes else {
+        return Ok(ModuleType::JavaScript);
+    };
+    for key in attributes.keys() {
+        let key = key?;
+        if key != "type" {
+            return Err(rquickjs::Exception::throw_syntax(
+                ctx,
+                &format!("Unsupported import attribute \"{key}\""),
+            ));
+        }
+    }
+    match attributes.get_type()? {
+        None => Ok(ModuleType::JavaScript),
+        Some(module_type) if module_type == "json" => Ok(ModuleType::Json),
+        Some(module_type) => Err(rquickjs::Exception::throw_type(
+            ctx,
+            &format!("Unsupported module type \"{module_type}\""),
+        )),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#module-type-from-module-request
+pub(crate) fn module_type_from_options<'js>(
+    ctx: &Ctx<'js>,
+    options: Option<&rquickjs::Value<'js>>,
+) -> Result<ModuleType> {
+    let Some(attributes) = options else {
+        return Ok(ModuleType::JavaScript);
+    };
+    if attributes.is_undefined() {
+        return Ok(ModuleType::JavaScript);
+    }
+    let attributes = attributes.as_object().ok_or_else(|| {
+        rquickjs::Exception::throw_type(ctx, "import attributes must be an object")
+    })?;
+    for key in attributes.keys::<String>() {
+        let key = key?;
+        if key != "type" {
+            return Err(rquickjs::Exception::throw_syntax(
+                ctx,
+                &format!("Unsupported import attribute \"{key}\""),
+            ));
+        }
+    }
+    match attributes.get::<_, Option<String>>("type")? {
+        None => Ok(ModuleType::JavaScript),
+        Some(module_type) if module_type == "json" => Ok(ModuleType::Json),
+        Some(module_type) => Err(rquickjs::Exception::throw_type(
+            ctx,
+            &format!("Unsupported module type \"{module_type}\""),
+        )),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
+pub(crate) fn dynamic_import_attributes<'js>(
+    ctx: &Ctx<'js>,
+    module_type: ModuleType,
+) -> Result<Option<rquickjs::Value<'js>>> {
+    match module_type {
+        ModuleType::JavaScript => Ok(None),
+        ModuleType::Json => {
+            let attributes = rquickjs::Object::new(ctx.clone())?;
+            attributes.set("type", "json")?;
+            Ok(Some(attributes.into_value()))
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#create-a-json-module-script
+struct JsonModule;
+
+impl rquickjs::module::ModuleDef for JsonModule {
+    fn declare(decl: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        decl.declare("default")?;
+        Ok(())
+    }
+
+    fn evaluate(_ctx: &Ctx<'_>, exports: &rquickjs::module::Exports<'_>) -> Result<()> {
+        exports.export("default", exports.module().private_value()?)?;
+        Ok(())
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#create-a-json-module-script
+fn json_module<'js>(ctx: &Ctx<'js>, name: &str, source: Vec<u8>) -> Result<Module<'js, Declared>> {
+    // https://encoding.spec.whatwg.org/#utf-8-decode
+    let source = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&source);
+    let text = std::str::from_utf8(source)
+        .map_err(|_| rquickjs::Exception::throw_syntax(ctx, "JSON module is not valid UTF-8"))?;
+    if text.as_bytes().contains(&0) {
+        return Err(rquickjs::Exception::throw_syntax(
+            ctx,
+            "JSON module contains a null byte",
+        ));
+    }
+    let value = ctx.json_parse(text)?;
+    let module = Module::declare_def::<JsonModule, _>(ctx.clone(), name)?;
+    module.set_private_value(value)?;
+    Ok(module)
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-imported-module-script
-fn resolve_module_requests(
-    ctx: &Ctx<'_>,
+fn resolve_module_requests<'js>(
+    ctx: &Ctx<'js>,
     world: &super::World,
     base_url: &Url,
-    requests: Vec<String>,
-) -> Result<Vec<Url>> {
-    requests
+    module: &Module<'js, Declared>,
+) -> Result<Vec<ModuleKey>> {
+    module
+        .requests()?
         .into_iter()
-        .map(|request| {
-            resolve_module_specifier(world, base_url, &request).map_err(|()| {
-                // https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-specifier
-                rquickjs::Exception::throw_type(
-                    ctx,
-                    &format!("Failed to resolve module specifier \"{request}\""),
-                )
-            })
+        .enumerate()
+        .map(|(index, request)| {
+            let attributes = module.request_attributes(index)?;
+            // https://html.spec.whatwg.org/multipage/webappapis.html#module-type-allowed
+            let module_type = module_type_from_attributes(ctx, attributes.as_ref())?;
+            resolve_module_specifier(world, base_url, &request)
+                .map(|url| ModuleKey::new(url, module_type))
+                .map_err(|()| {
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-specifier
+                    rquickjs::Exception::throw_type(
+                        ctx,
+                        &format!("Failed to resolve module specifier \"{request}\""),
+                    )
+                })
         })
         .collect()
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+fn declare_source<'js>(
+    ctx: &Ctx<'js>,
+    key: &ModuleKey,
+    name: &str,
+    base_url: &Url,
+    source: Vec<u8>,
+) -> Result<Module<'js, Declared>> {
+    match key.module_type {
+        ModuleType::JavaScript => declare_module(ctx, name, base_url, source),
+        ModuleType::Json => json_module(ctx, name, source),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
 pub(super) fn declare_cached<'js>(
     ctx: &Ctx<'js>,
-    name: &str,
-) -> Result<(Module<'js, Declared>, Vec<Url>)> {
+    key: &ModuleKey,
+) -> Result<(Module<'js, Declared>, Vec<ModuleKey>)> {
     let world = super::bindings::world(ctx)?;
-    let url = Url::parse(name).map_err(|_| Error::new_loading(name))?;
-    if let Some(module) = Module::get_loaded(ctx, name)? {
+    let name = key.name();
+    if let Some(module) = Module::get_loaded(ctx, name.as_str())? {
         let (base_url, cached) = {
             let world = world.borrow();
             let doc = world.doc();
             doc.state
                 .module_map
-                .get(&url)
-                .map_or((url.clone(), None), |entry| {
+                .get(key)
+                .map_or((key.url.clone(), None), |entry| {
                     (entry.base_url.clone(), entry.requests.clone())
                 })
         };
@@ -630,14 +804,14 @@ pub(super) fn declare_cached<'js>(
             requests
         } else {
             let world = world.borrow();
-            resolve_module_requests(ctx, &world, &base_url, module.requests()?)?
+            resolve_module_requests(ctx, &world, &base_url, &module)?
         };
         if let Some(entry) = world
             .borrow()
             .doc_mut()
             .state
             .module_map
-            .get_mut(&url)
+            .get_mut(key)
             .filter(|entry| entry.requests.is_none())
         {
             entry.requests = Some(requests.clone());
@@ -647,8 +821,8 @@ pub(super) fn declare_cached<'js>(
     let (source, base_url, requests) = {
         let world = world.borrow();
         let doc = world.doc();
-        let Some(module) = doc.state.module_map.get(&url) else {
-            return Err(Error::new_loading(name));
+        let Some(module) = doc.state.module_map.get(key) else {
+            return Err(Error::new_loading(name.as_str()));
         };
         (
             module.source.clone(),
@@ -656,17 +830,19 @@ pub(super) fn declare_cached<'js>(
             module.requests.clone(),
         )
     };
-    let module = declare_module(ctx, name, &base_url, source)?;
+    let module = declare_source(ctx, key, &name, &base_url, source)?;
     let requests = if let Some(requests) = requests {
         requests
-    } else {
+    } else if key.module_type == ModuleType::JavaScript {
         let world = world.borrow();
-        resolve_module_requests(ctx, &world, &base_url, module.requests()?)?
+        resolve_module_requests(ctx, &world, &base_url, &module)?
+    } else {
+        Vec::new()
     };
     {
         let world = world.borrow();
         let mut doc = world.doc_mut();
-        if let Some(entry) = doc.state.module_map.get_mut(&url) {
+        if let Some(entry) = doc.state.module_map.get_mut(key) {
             entry.requests.get_or_insert_with(|| requests.clone());
         }
     }
@@ -682,7 +858,8 @@ pub(crate) fn prefetch_inline_module(
     base_url: &Url,
     line: u32,
 ) {
-    if world.borrow().doc().state.module_map.get(name).is_some() {
+    let key = ModuleKey::new(name.clone(), ModuleType::JavaScript);
+    if world.borrow().doc().state.module_map.get(&key).is_some() {
         return;
     }
     let previous_root = {
@@ -698,7 +875,7 @@ pub(crate) fn prefetch_inline_module(
         let world = world.borrow();
         let mut doc = world.doc_mut();
         doc.state.module_map.insert(
-            name.clone(),
+            key.clone(),
             FetchedModule {
                 source: source.as_bytes().to_vec(),
                 base_url: base_url.clone(),
@@ -716,7 +893,7 @@ pub(crate) fn prefetch_inline_module(
         return;
     };
     let _ = context.with(|ctx| -> Result<()> {
-        if declare_cached(&ctx, name.as_str()).is_err() {
+        if declare_cached(&ctx, &key).is_err() {
             let _ = ctx.catch();
         }
         Ok(())
@@ -737,8 +914,9 @@ fn caught_exception(ctx: &Ctx<'_>) -> Option<rquickjs::Persistent<rquickjs::Valu
 }
 
 pub(super) fn eval_cached(ctx: &Ctx<'_>, name: &str) -> std::result::Result<(), ModuleEvalFailure> {
+    let key = ModuleKey::from_name(name).ok_or(ModuleEvalFailure::Link(None))?;
     let (module, _) =
-        declare_cached(ctx, name).map_err(|_| ModuleEvalFailure::Link(caught_exception(ctx)))?;
+        declare_cached(ctx, &key).map_err(|_| ModuleEvalFailure::Link(caught_exception(ctx)))?;
     let (_, promise) = module
         .eval()
         .map_err(|_| ModuleEvalFailure::Link(caught_exception(ctx)))?;
@@ -761,7 +939,8 @@ pub(super) fn module_error_location(world: &super::World, name: &str) -> (u32, S
     let Ok(url) = Url::parse(name) else {
         return (0, name.to_owned());
     };
-    let Some(module) = doc.state.module_map.get(&url) else {
+    let key = ModuleKey::new(url, ModuleType::JavaScript);
+    let Some(module) = doc.state.module_map.get(&key) else {
         return (0, name.to_owned());
     };
     if module.inline {
@@ -793,8 +972,15 @@ impl ModuleFetchInputs {
         url: &Url,
         referrer: &Url,
         referrer_policy: net::ReferrerPolicy,
+        module_type: ModuleType,
     ) -> DialRequest {
         let mut request = DialRequest::new(policy, url, &self.initiator);
+        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+        if module_type == ModuleType::Json {
+            request
+                .headers
+                .push(("Accept".to_owned(), "application/json,*/*;q=0.5".to_owned()));
+        }
         request.cookie_policy = self.cookie_policy;
         request.partition_key.clone_from(&self.partition_key);
         request.referrer = crate::protocol::ReferrerRequest::Client {
@@ -809,12 +995,13 @@ impl ModuleFetchInputs {
         request
     }
 
-    pub(crate) fn root_request(&self, url: &Url) -> DialRequest {
+    pub(crate) fn root_request(&self, url: &Url, module_type: ModuleType) -> DialRequest {
         self.request(
             self.request_policy,
             url,
             &self.referrer,
             self.referrer_policy,
+            module_type,
         )
     }
 
@@ -823,6 +1010,7 @@ impl ModuleFetchInputs {
         url: &Url,
         referrer: &Url,
         referrer_policy: net::ReferrerPolicy,
+        module_type: ModuleType,
     ) -> DialRequest {
         self.request(
             crate::protocol::RequestPolicy::ModuleScript {
@@ -831,6 +1019,7 @@ impl ModuleFetchInputs {
             url,
             referrer,
             referrer_policy,
+            module_type,
         )
     }
 }
@@ -961,6 +1150,7 @@ fn record_worker_script_response(
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
 pub(super) fn load_module<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Module<'js, Declared>> {
+    let key = ModuleKey::from_name(name).ok_or_else(|| Error::new_loading(name))?;
     let world_rc = super::bindings::world(ctx)?;
     let worker = {
         let world = world_rc.borrow();
@@ -971,60 +1161,58 @@ pub(super) fn load_module<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Module<'js,
         )
     };
     if !worker {
-        let (module, _) = declare_cached(ctx, name)?;
+        let (module, _) = declare_cached(ctx, &key)?;
         return Ok(module);
     }
     if let Some(module) = Module::get_loaded(ctx, name)? {
         return Ok(module);
     }
-    load_module_dialing(ctx, name)
+    load_module_dialing(ctx, &key)
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-fn load_module_dialing<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Module<'js, Declared>> {
+fn load_module_dialing<'js>(ctx: &Ctx<'js>, key: &ModuleKey) -> Result<Module<'js, Declared>> {
     let world_rc = super::bindings::world(ctx)?;
-    let Ok(url) = Url::parse(name) else {
-        return Err(Error::new_loading(name));
-    };
+    let url = key.url.clone();
+    let name = key.name();
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     if url.scheme() == "blob" || url.scheme() == "data" {
         let source = if url.scheme() == "blob" {
             world_rc
                 .borrow()
-                .object_url_contents(name)
-                .map(|contents| contents.to_string())
+                .object_url_contents(name.as_str())
+                .map(|contents| contents.to_string().into_bytes())
         } else {
-            crate::engine::decode_data_url_bounded(name)
-                .map(|(_, body)| String::from_utf8_lossy(&body).into_owned())
+            crate::engine::decode_data_url_bounded(name.as_str()).map(|(_, body)| body)
         };
         let Some(source) = source else {
-            return Err(Error::new_loading(name));
+            return Err(Error::new_loading(name.as_str()));
         };
-        return declare_module(ctx, name, &url, source);
+        return declare_source(ctx, key, &name, &url, source);
     }
     let inputs = {
         let world = world_rc.borrow();
-        module_fetch_inputs(&world, name)
+        module_fetch_inputs(&world, url.as_str())
     };
     // https://w3c.github.io/webappsec-csp/#should-block-request
     module_request_blocked(
         &world_rc,
         ctx,
-        name,
+        url.as_str(),
         &inputs.initiator,
         &inputs.csp,
         inputs.destination,
         &inputs.nonce,
     )?;
 
-    let request = inputs.root_request(&url);
+    let request = inputs.root_request(&url, key.module_type);
     let outcome = world_rc
         .borrow()
         .runtime
         .services
         .dial_blocking(request, Duration::from_secs(30))
-        .map_err(|_| Error::new_loading(name))?;
-    record_worker_script_response(&world_rc, name, &outcome.headers);
+        .map_err(|_| Error::new_loading(name.as_str()))?;
+    record_worker_script_response(&world_rc, name.as_str(), &outcome.headers);
     let final_url = &outcome.final_url;
     if final_url != &url {
         let violations = {
@@ -1045,25 +1233,28 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Module<'js, De
                 .borrow_mut()
                 .queue_csp_violations(target, violations);
             if blocked {
-                return Err(Error::new_loading(name));
+                return Err(Error::new_loading(name.as_str()));
             }
         }
     }
-    if !(200..300).contains(&outcome.status)
-        || !super::javascript_module_mime(outcome.content_type.as_deref())
-    {
-        return Err(Error::new_loading(name));
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+    let mime_ok = match key.module_type {
+        ModuleType::JavaScript => super::javascript_module_mime(outcome.content_type.as_deref()),
+        ModuleType::Json => super::json_module_mime(outcome.content_type.as_deref()),
+    };
+    if !(200..300).contains(&outcome.status) || !mime_ok {
+        return Err(Error::new_loading(name.as_str()));
     }
     let crate::protocol::ResponseBody::Bytes(body) = outcome.body else {
-        return Err(Error::new_loading(name));
+        return Err(Error::new_loading(name.as_str()));
     };
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-    declare_module(ctx, outcome.final_url.as_str(), &outcome.final_url, body)
+    declare_source(ctx, key, &name, final_url, body)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ImportMap;
+    use super::{ImportMap, ModuleKey, ModuleType};
     use url::Url;
 
     #[test]
@@ -1172,5 +1363,51 @@ mod tests {
         assert_eq!(map.integrity(&bare_url), None);
         let bare_looking = Url::parse("https://example.test/dir/resources/x.js").expect("x");
         assert_eq!(map.integrity(&bare_looking), None);
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+    #[test]
+    fn module_names_keep_the_type_apart_and_round_trip() {
+        let url = Url::parse("https://example.test/a.json").expect("url");
+        for module_type in [ModuleType::JavaScript, ModuleType::Json] {
+            let key = ModuleKey::new(url.clone(), module_type);
+            let name = key.name();
+            assert_eq!(ModuleKey::from_name(&name), Some(key));
+        }
+        assert_ne!(
+            ModuleKey::new(url.clone(), ModuleType::JavaScript).name(),
+            ModuleKey::new(url, ModuleType::Json).name(),
+            "the engine registry is keyed by name, so the two module types need different names"
+        );
+    }
+
+    // https://mimesniff.spec.whatwg.org/#json-mime-type
+    #[test]
+    fn json_module_mime_accepts_only_json_mime_types() {
+        for accepted in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "text/json",
+            "application/ld+json",
+        ] {
+            assert!(
+                super::super::json_module_mime(Some(accepted)),
+                "{accepted:?} must be a JSON MIME type"
+            );
+        }
+        for rejected in [
+            None,
+            Some("application/javascript"),
+            Some("text/javascript"),
+            Some("text/html"),
+            Some("application/json-seq"),
+            Some("application/json+protobuf"),
+            Some("text/x-json"),
+        ] {
+            assert!(
+                !super::super::json_module_mime(rejected),
+                "{rejected:?} must not be a JSON MIME type"
+            );
+        }
     }
 }
