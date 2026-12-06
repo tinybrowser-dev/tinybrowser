@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use dial::body::{BodyEvent, BodyReader};
 use dial::{Admission, BodySink, DialHead, Dialer, HttpCache, StreamInput, StreamStart};
-use net::{Agent, AgentOptions, InitiatorKind, Method, Request, Transport};
+use net::{Agent, AgentOptions, Method, Request, Transport};
 use renderer::{DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
@@ -483,10 +483,17 @@ impl TabNetworkHandle {
         source: Option<&NavigationInitiator>,
         deadline: Instant,
     ) -> Request {
-        let mut request = Request::new(prepared.method, prepared.url.clone());
+        let navigation =
+            net::Navigation::document(source.is_none_or(|source| source.user_activated));
+        let mut request = dial::navigation_request(
+            &prepared.url,
+            source.map(|source| &source.origin),
+            deadline,
+            navigation,
+        );
+        request.method = prepared.method;
         request.overrides = self.current_overrides();
         request.owner = self.tab_id().map(TabId::get);
-        dial::apply_navigation_headers(&mut request, &prepared.url);
         if let Some(headers) = prepared.headers {
             for (name, value) in headers {
                 let _ = request.headers.insert(&name, value);
@@ -495,16 +502,6 @@ impl TabNetworkHandle {
         if let Some(body) = prepared.body {
             request.body = Some(body);
         }
-        request.initiator_kind = InitiatorKind::Navigation;
-        // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
-        request.initiator = source.map(|source| source.origin.clone());
-        request.cors = net::cors::CorsSettings {
-            mode: net::cors::RequestMode::Navigate,
-            credentials: net::cors::CredentialsMode::Include,
-            redirect: net::cors::RedirectMode::Follow,
-            origin: source.map_or_else(opaque_origin, |source| source.origin.clone()),
-        };
-        request.deadline = Some(deadline);
         if let Some(source) = source {
             // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
             request.referrer = match &source.referrer {
@@ -1132,10 +1129,6 @@ fn trace_dial_result(
             started.elapsed()
         ),
     }
-}
-
-fn opaque_origin() -> url::Origin {
-    net::about_blank().origin()
 }
 
 struct PreparedNavRequest {
@@ -1861,8 +1854,12 @@ mod tests {
     #[test]
     fn chrome_navigation_headers_are_limited_to_trustworthy_urls() {
         let secure = Url::parse("https://example.com/").expect("https url");
-        let mut secure_request = net::Request::new(net::Method::GET, secure.clone());
-        dial::apply_navigation_headers(&mut secure_request, &secure);
+        let secure_request = dial::navigation_request(
+            &secure,
+            None,
+            Instant::now(),
+            net::Navigation::document(true),
+        );
         assert!(
             secure_request
                 .headers
@@ -1872,8 +1869,12 @@ mod tests {
         );
 
         let insecure = Url::parse("http://example.com/").expect("http url");
-        let mut insecure_request = net::Request::new(net::Method::GET, insecure.clone());
-        dial::apply_navigation_headers(&mut insecure_request, &insecure);
+        let insecure_request = dial::navigation_request(
+            &insecure,
+            None,
+            Instant::now(),
+            net::Navigation::document(true),
+        );
         assert!(
             insecure_request
                 .headers

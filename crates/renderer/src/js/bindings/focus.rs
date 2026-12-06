@@ -879,13 +879,15 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let Some(spec) = spec else {
         return Ok(());
     };
+    let user_activated = world.borrow().user_activation_active();
     let navigation = FrameNavigation::get(
         NavigationTarget::Target(crate::protocol::TargetName::parse(
             target.as_deref().unwrap_or_default(),
         )),
         spec,
     )
-    .with_referrer_policy(referrer_policy);
+    .with_referrer_policy(referrer_policy)
+    .with_user_activation(user_activated);
     world.borrow_mut().queue_frame_navigation(navigation);
     Ok(())
 }

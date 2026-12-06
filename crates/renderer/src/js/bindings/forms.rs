@@ -657,7 +657,8 @@ pub(super) fn form_navigate<'js>(
     let mut navigation = FrameNavigation::get(
         crate::js::NavigationTarget::Target(crate::protocol::TargetName::parse(&target)),
         url,
-    );
+    )
+    .with_user_activation(world_rc.borrow().user_activation_active());
     navigation.method = method;
     navigation.body = crate::js::bindings::buffer_source_copy(&body);
     navigation.content_type = content_type;

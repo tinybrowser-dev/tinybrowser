@@ -15,13 +15,6 @@ const MAX_LIFETIME: Duration = Duration::from_hours(9600);
 const MAX_COOKIES_PER_DOMAIN: usize = 50;
 const MAX_COOKIES: usize = 3000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum InitiatorKind {
-    #[default]
-    Navigation,
-    Fetch,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SameSite {
     Strict,
@@ -73,7 +66,9 @@ pub struct CookieOp<'a> {
     pub url: &'a Url,
     pub now: SystemTime,
     pub kind: RetrievalKind,
-    pub initiator_kind: InitiatorKind,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
+    pub top_level_navigation: bool,
     // https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1
     pub method_is_safe: bool,
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
@@ -853,10 +848,7 @@ fn receive_cookie(
     if same_site == SameSite::None && !secure {
         return None;
     }
-    if same_site != SameSite::None
-        && !op.is_same_site_request()
-        && op.initiator_kind != InitiatorKind::Navigation
-    {
+    if same_site != SameSite::None && !op.is_same_site_request() && !op.top_level_navigation {
         return None;
     }
     if !cookie_prefixes_ok(
@@ -1047,7 +1039,7 @@ impl StoredCookie {
         samesite_allows(
             self.same_site,
             op.is_same_site_request(),
-            op.initiator_kind,
+            op.top_level_navigation,
             op.method_is_safe,
         ) && (op.same_site_policy == SameSiteCookiePolicy::All || self.same_site == SameSite::None)
     }
@@ -1064,14 +1056,14 @@ fn same_cookie_identity(old: &StoredCookie, stored: &StoredCookie) -> bool {
 fn samesite_allows(
     same_site: SameSite,
     same_site_request: bool,
-    initiator_kind: InitiatorKind,
+    top_level_navigation: bool,
     method_is_safe: bool,
 ) -> bool {
     match same_site {
         SameSite::None => true,
         SameSite::Strict => same_site_request,
         SameSite::Lax | SameSite::Default => {
-            same_site_request || (initiator_kind == InitiatorKind::Navigation && method_is_safe)
+            same_site_request || (top_level_navigation && method_is_safe)
         }
     }
 }
@@ -1082,7 +1074,7 @@ impl CookieOp<'_> {
         if self.cross_site_redirect {
             return false;
         }
-        if self.initiator_kind == InitiatorKind::Fetch
+        if !self.top_level_navigation
             && let Some(top_site) = self.partition_key
             && site(self.url).as_deref() != Some(top_site)
         {
@@ -1461,7 +1453,7 @@ mod tests {
 
     use super::{
         CookieFilter, CookieJar, CookieOp, CookieRecord, CookieSameSite, DirectCookie,
-        InitiatorKind, MAX_LIFETIME, RetrievalKind, schemeful_same_site, site, site_for_origin,
+        MAX_LIFETIME, RetrievalKind, schemeful_same_site, site, site_for_origin,
     };
     const NOW: u64 = 1_791_763_200;
     const DAY: Duration = Duration::from_hours(24);
@@ -1490,7 +1482,7 @@ mod tests {
             url,
             now,
             kind,
-            initiator_kind: InitiatorKind::Navigation,
+            top_level_navigation: true,
             method_is_safe: true,
             initiator: None,
             cross_site_redirect: false,
@@ -2284,7 +2276,7 @@ mod tests {
             url: &bank,
             now: at(NOW + 1),
             kind: RetrievalKind::Http,
-            initiator_kind: InitiatorKind::Fetch,
+            top_level_navigation: false,
             method_is_safe: true,
             initiator: Some(&bank_origin),
             cross_site_redirect: false,
@@ -2298,6 +2290,47 @@ mod tests {
             ..embedded_fetch
         };
         assert_eq!(jar.cookie_string(first_party_fetch), "s=1; l=1; n=1");
+    }
+
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-and-cross-site
+    #[test]
+    fn a_cross_site_top_level_navigation_sets_and_sends_lax_cookies() {
+        let idp = url("https://idp.example/sso");
+        let top_site = site(&idp);
+        let rp_origin = url("https://rp.example/").origin();
+        let navigation = CookieOp {
+            url: &idp,
+            now: at(NOW),
+            kind: RetrievalKind::Http,
+            top_level_navigation: true,
+            method_is_safe: true,
+            initiator: Some(&rp_origin),
+            cross_site_redirect: false,
+            same_site_policy: crate::SameSiteCookiePolicy::All,
+            partition_key: top_site.as_deref(),
+        };
+
+        let mut jar = CookieJar::default();
+        assert!(jar.store("session=1; SameSite=Lax; Secure", navigation));
+        assert!(
+            !jar.store(
+                "strict=1; SameSite=Strict; Secure",
+                CookieOp {
+                    top_level_navigation: false,
+                    ..navigation
+                }
+            ),
+            "a subresource response cannot set a cross-site SameSite cookie"
+        );
+        assert_eq!(jar.cookie_string(navigation), "session=1");
+        assert_eq!(
+            jar.cookie_string(CookieOp {
+                top_level_navigation: false,
+                ..navigation
+            }),
+            "",
+            "the same request as a subresource sends nothing"
+        );
     }
 
     fn plain_direct(name: &str, value: &str) -> DirectCookie {

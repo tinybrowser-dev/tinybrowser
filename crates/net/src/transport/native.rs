@@ -516,7 +516,7 @@ impl HttpEngine {
         &self,
         host: &str,
         initiator: Option<&url::Origin>,
-        initiator_kind: cookies::InitiatorKind,
+        destination: crate::Destination,
         budget: &HopBudget,
     ) -> Result<(), NetError> {
         if self.proxied.is_some() || host.is_empty() || self.host_map.lookup(host).is_some() {
@@ -557,7 +557,7 @@ impl HttpEngine {
             .min()
             .unwrap_or(AddressSpace::Public);
         let initiator_space = self.initiator_space(initiator);
-        if initiator_kind != cookies::InitiatorKind::Navigation
+        if !destination.is_top_level_navigation()
             && let Some(initiator_space) = initiator_space
             && target_space < initiator_space
         {
@@ -599,14 +599,14 @@ impl Transport for HttpEngine {
                 headers,
                 body,
                 initiator,
-                initiator_kind,
+                destination,
                 owner: _,
             } = request;
             if budget.is_expired() {
                 return Err(timed_out(budget.timeout_kind(TimeoutKind::Global)));
             }
             let host = wire_url.host_str().unwrap_or_default().to_owned();
-            self.enforce_private_network_access(&host, initiator.as_ref(), initiator_kind, &budget)
+            self.enforce_private_network_access(&host, initiator.as_ref(), destination, &budget)
                 .await?;
             let request_body = match body {
                 Some(bytes) => Full::new(bytes).boxed(),

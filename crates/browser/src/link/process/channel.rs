@@ -747,6 +747,7 @@ mod tests {
             referrer_policy: net::ReferrerPolicy::UnsafeUrl,
             frame: renderer::FrameId::new(7),
             secure_context: false,
+            user_activated: false,
         };
         let cases = [
             (

@@ -325,6 +325,77 @@ pub enum DialKind {
     CspReport,
 }
 
+// https://fetch.spec.whatwg.org/#concept-request-destination
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Destination {
+    // https://fetch.spec.whatwg.org/#request-destination-document
+    Document {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#determine-navigation-params
+        // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+        user_activated: bool,
+    },
+    // https://fetch.spec.whatwg.org/#request-destination-iframe
+    Iframe,
+    #[default]
+    Subresource,
+}
+
+impl Destination {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    #[must_use]
+    pub fn is_top_level_navigation(self) -> bool {
+        matches!(self, Self::Document { .. })
+    }
+
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    #[must_use]
+    pub fn user_activated(self) -> bool {
+        matches!(
+            self,
+            Self::Document {
+                user_activated: true
+            }
+        )
+    }
+}
+
+// https://fetch.spec.whatwg.org/#concept-main-fetch
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Navigation(Destination);
+
+impl Navigation {
+    #[must_use]
+    pub fn document(user_activated: bool) -> Self {
+        Self(Destination::Document { user_activated })
+    }
+
+    #[must_use]
+    pub fn iframe() -> Self {
+        Self(Destination::Iframe)
+    }
+
+    #[must_use]
+    pub fn destination(self) -> Destination {
+        self.0
+    }
+
+    #[must_use]
+    pub fn user_activated(self) -> bool {
+        self.0.user_activated()
+    }
+
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
+    #[must_use]
+    pub fn sec_fetch_dest(self) -> &'static str {
+        match self.0 {
+            Destination::Document { .. } => "document",
+            Destination::Iframe => "iframe",
+            Destination::Subresource => "empty",
+        }
+    }
+}
+
 // https://fetch.spec.whatwg.org/#concept-request-referrer
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -387,6 +458,8 @@ pub struct DialRequest {
     pub cookie_policy: CookiePolicy,
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
     pub partition_key: Option<String>,
+    // https://fetch.spec.whatwg.org/#concept-request-destination
+    pub destination: Destination,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +481,20 @@ impl From<crate::SameSiteCookiePolicy> for CookiePolicy {
 impl DialRequest {
     #[must_use]
     pub fn new(policy: RequestPolicy, url: &Url, initiator: &url::Origin) -> Self {
+        // https://fetch.spec.whatwg.org/#request-destination-iframe
+        let destination = match policy {
+            RequestPolicy::FrameLoad => Destination::Iframe,
+            RequestPolicy::Fetch(_)
+            | RequestPolicy::ClassicScript { .. }
+            | RequestPolicy::WorkerScript
+            | RequestPolicy::ModuleWorkerScript { .. }
+            | RequestPolicy::ModuleScript { .. }
+            | RequestPolicy::Stylesheet { .. }
+            | RequestPolicy::Image { .. }
+            | RequestPolicy::Font
+            | RequestPolicy::CspReportTo
+            | RequestPolicy::CspReportUri => Destination::Subresource,
+        };
         Self {
             policy,
             url: url.clone(),
@@ -428,6 +515,7 @@ impl DialRequest {
             referrer_policy: crate::ReferrerPolicy::default(),
             cookie_policy: CookiePolicy::All,
             partition_key: None,
+            destination,
         }
     }
 }

@@ -64,7 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use net::{
-    CookiePolicy, DialFailure, DialKind, DialOutcome, DialRequest, FrameId, InitiatorKind,
+    CookiePolicy, Destination, DialFailure, DialKind, DialOutcome, DialRequest, Navigation,
     ReferrerRequest, Request, RequestCache, ResponseBody, integrity_verifies, isomorphic_decode,
     isomorphic_encode,
 };
@@ -248,32 +248,35 @@ pub fn outbound_request<S: BuildHasher>(
     }
     // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
     cache_mode_headers(request, &mut outbound);
-    let top_level_document = kind == DialKind::FrameLoad && request.frame == Some(FrameId::MAIN);
+    let destination = request.destination;
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
-    let destination = match kind {
-        DialKind::JsFetch => "empty",
-        DialKind::ClassicScript | DialKind::ModuleScript => "script",
-        DialKind::Stylesheet => "style",
-        DialKind::Image => "image",
-        DialKind::Font => "font",
-        DialKind::FrameLoad if top_level_document => "document",
-        DialKind::FrameLoad => "iframe",
-        DialKind::CspReport => "report",
+    let sec_fetch_dest = match destination {
+        Destination::Document { .. } => "document",
+        Destination::Iframe => "iframe",
+        Destination::Subresource => match kind {
+            DialKind::JsFetch => "empty",
+            DialKind::ClassicScript | DialKind::ModuleScript => "script",
+            DialKind::Stylesheet => "style",
+            DialKind::Image => "image",
+            DialKind::Font => "font",
+            DialKind::FrameLoad => "iframe",
+            DialKind::CspReport => "report",
+        },
     };
     if kind == DialKind::FrameLoad {
         // https://fetch.spec.whatwg.org/#concept-main-fetch
         static_header(&mut outbound, "Accept", NAVIGATION_ACCEPT);
     }
-    if top_level_document {
+    if destination.user_activated() {
         // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
         static_header(&mut outbound, "Sec-Fetch-User", "?1");
     }
-    static_header(&mut outbound, "Sec-Fetch-Dest", destination);
+    static_header(&mut outbound, "Sec-Fetch-Dest", sec_fetch_dest);
     static_header(&mut outbound, "Sec-Fetch-Mode", cors.mode.as_str());
     if !request.body.is_empty() {
         outbound.body = Some(request.body.clone());
     }
-    outbound.initiator_kind = InitiatorKind::Fetch;
+    outbound.destination = destination;
     outbound.initiator = Some(initiator.clone());
     outbound.deadline = Some(deadline);
     // https://fetch.spec.whatwg.org/#concept-request-referrer
@@ -375,19 +378,39 @@ const NAVIGATION_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml
 // https://w3c.github.io/webappsec-fetch-metadata/
 // https://wicg.github.io/ua-client-hints/#sec-ch-ua
 // https://w3c.github.io/webappsec-secure-contexts/#is-url-trustworthy
-pub fn apply_navigation_headers(request: &mut Request, url: &Url) {
-    static_header(request, "Upgrade-Insecure-Requests", "1");
-    static_header(request, "Accept", NAVIGATION_ACCEPT);
-    static_header(request, "Sec-Fetch-Mode", "navigate");
-    static_header(request, "Sec-Fetch-User", "?1");
-    static_header(request, "Sec-Fetch-Dest", "document");
+#[must_use]
+pub fn navigation_request(
+    url: &Url,
+    initiator: Option<&url::Origin>,
+    deadline: Instant,
+    navigation: Navigation,
+) -> Request {
+    let mut request = Request::new(net::Method::GET, url.clone());
+    request.destination = navigation.destination();
+    request.initiator = initiator.cloned();
+    request.cors = net::cors::CorsSettings {
+        mode: net::cors::RequestMode::Navigate,
+        credentials: net::cors::CredentialsMode::Include,
+        redirect: net::cors::RedirectMode::Follow,
+        origin: initiator.cloned().unwrap_or_else(url::Origin::new_opaque),
+    };
+    request.deadline = Some(deadline);
+    static_header(&mut request, "Upgrade-Insecure-Requests", "1");
+    static_header(&mut request, "Accept", NAVIGATION_ACCEPT);
+    static_header(&mut request, "Sec-Fetch-Mode", "navigate");
+    static_header(&mut request, "Sec-Fetch-Dest", navigation.sec_fetch_dest());
+    if navigation.user_activated() {
+        // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+        static_header(&mut request, "Sec-Fetch-User", "?1");
+    }
     if secure_context::is_potentially_trustworthy(url) {
         static_header(
-            request,
+            &mut request,
             "Sec-CH-Prefers-Color-Scheme",
             SEC_CH_PREFERS_COLOR_SCHEME,
         );
     }
+    request
 }
 
 // https://fetch.spec.whatwg.org/#concept-main-fetch

@@ -637,6 +637,40 @@ async fn route_service_call(
     Ok(())
 }
 
+// https://fetch.spec.whatwg.org/#concept-request-destination
+fn destination_matches_policy(request: &renderer::DialRequest) -> bool {
+    match request.policy {
+        renderer::RequestPolicy::FrameLoad if request.frame == Some(renderer::FrameId::MAIN) => {
+            request.destination.is_top_level_navigation()
+        }
+        renderer::RequestPolicy::FrameLoad => {
+            matches!(request.destination, net::Destination::Iframe)
+        }
+        renderer::RequestPolicy::Fetch(_)
+        | renderer::RequestPolicy::ClassicScript { .. }
+        | renderer::RequestPolicy::WorkerScript
+        | renderer::RequestPolicy::ModuleWorkerScript { .. }
+        | renderer::RequestPolicy::ModuleScript { .. }
+        | renderer::RequestPolicy::Stylesheet { .. }
+        | renderer::RequestPolicy::Image { .. }
+        | renderer::RequestPolicy::Font
+        | renderer::RequestPolicy::CspReportTo
+        | renderer::RequestPolicy::CspReportUri => {
+            matches!(request.destination, net::Destination::Subresource)
+        }
+    }
+}
+
+// https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+fn partition_key_for(request: &renderer::DialRequest, site: &crate::site::Site) -> Option<String> {
+    match request.destination {
+        net::Destination::Document { .. } => net::site(&request.url),
+        net::Destination::Iframe | net::Destination::Subresource => {
+            site.as_partition_key().map(str::to_owned)
+        }
+    }
+}
+
 fn route_dial_call(
     context: &ServiceContext,
     id: RequestId,
@@ -654,7 +688,10 @@ fn route_dial_call(
             None if request.initiator.is_opaque() => url::Origin::new_opaque(),
             None => return Err(RendererViolation),
         };
-    request.partition_key = assignment.site.as_partition_key().map(str::to_owned);
+    if !destination_matches_policy(&request) {
+        return Err(RendererViolation);
+    }
+    request.partition_key = partition_key_for(&request, &assignment.site);
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
     let worker_kill = context.kill.clone();
@@ -908,6 +945,7 @@ fn window_initiator(
         referrer_policy,
         frame: _,
         secure_context,
+        user_activated,
     } = source;
     // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
     let origin = match tabs.authorize_origin(assignment.tab, &assignment.site, &claim) {
@@ -930,6 +968,7 @@ fn window_initiator(
         referrer,
         referrer_policy,
         secure_context,
+        user_activated,
     })
 }
 
@@ -2303,5 +2342,44 @@ mod tests {
             &target,
             std::slice::from_ref(&same_origin),
         ));
+    }
+
+    // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+    #[test]
+    fn the_partition_key_follows_the_typed_destination() {
+        let site =
+            crate::site::Site::for_url(&url::Url::parse("https://old.example/").expect("url"))
+                .expect("site");
+        let idp = url::Url::parse("https://idp.example/sso").expect("url");
+        let origin = url::Url::parse("https://old.example/")
+            .expect("url")
+            .origin();
+        let mut request =
+            renderer::DialRequest::new(renderer::RequestPolicy::FrameLoad, &idp, &origin);
+        request.frame = Some(renderer::FrameId::MAIN);
+        request.destination = net::Destination::Document {
+            user_activated: false,
+        };
+        assert!(super::destination_matches_policy(&request));
+        assert_eq!(
+            super::partition_key_for(&request, &site).as_deref(),
+            Some("https://idp.example"),
+            "a top-level navigation is partitioned under its target site"
+        );
+
+        request.frame = Some(renderer::FrameId::new(2));
+        request.destination = net::Destination::Iframe;
+        assert!(super::destination_matches_policy(&request));
+        assert_eq!(
+            super::partition_key_for(&request, &site).as_deref(),
+            Some("https://old.example"),
+            "a subframe stays in the tab's partition"
+        );
+
+        request.destination = net::Destination::Subresource;
+        assert!(
+            !super::destination_matches_policy(&request),
+            "a subresource cannot claim a frame navigation"
+        );
     }
 }

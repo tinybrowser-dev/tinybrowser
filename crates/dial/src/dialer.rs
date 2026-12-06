@@ -521,4 +521,54 @@ mod tests {
             Some("https://cdn.test/style.css")
         );
     }
+
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    #[test]
+    fn a_top_level_document_is_typed_once_and_keeps_its_lax_session() {
+        let idp = Url::parse("https://idp.example/sso").unwrap();
+        let rp = Url::parse("https://rp.example/callback").unwrap();
+        let rp_origin = rp.origin();
+        let agent = Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(RecordingTransport::new()) as Arc<dyn Transport>,
+        );
+        assert!(agent.store_cookie_http("session=1; SameSite=Lax; Secure", &idp));
+
+        let mut navigation = DialRequest::new(RequestPolicy::FrameLoad, &idp, &rp_origin);
+        navigation.frame = Some(net::FrameId::MAIN);
+        navigation.destination = net::Destination::Document {
+            user_activated: true,
+        };
+        navigation.partition_key = net::site(&idp);
+        let outbound =
+            crate::outbound_request(&navigation, &rp_origin, Instant::now(), &HashMap::new())
+                .expect("navigation request");
+        assert!(outbound.destination.is_top_level_navigation());
+        assert!(
+            outbound.headers.get("sec-fetch-user").is_some(),
+            "a user-activated navigation carries Sec-Fetch-User"
+        );
+        assert_eq!(
+            agent.outbound_cookie_header(&outbound).as_deref(),
+            Some("session=1"),
+            "the idp session cookie survives a cross-site top-level navigation"
+        );
+
+        let mut nested = DialRequest::new(RequestPolicy::FrameLoad, &idp, &rp_origin);
+        nested.frame = Some(net::FrameId::new(2));
+        nested.partition_key = net::site(&rp);
+        let outbound =
+            crate::outbound_request(&nested, &rp_origin, Instant::now(), &HashMap::new())
+                .expect("iframe request");
+        assert!(!outbound.destination.is_top_level_navigation());
+        assert!(
+            outbound.headers.get("sec-fetch-user").is_none(),
+            "an iframe navigation is not a user-activated top-level document"
+        );
+        assert_eq!(
+            agent.outbound_cookie_header(&outbound),
+            None,
+            "the same cookie stays out of a cross-site subframe"
+        );
+    }
 }

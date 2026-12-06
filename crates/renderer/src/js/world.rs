@@ -737,6 +737,8 @@ pub(crate) struct FrameNavigation {
     pub(crate) sandbox: SandboxFlags,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
     pub(crate) source: Option<FrameId>,
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    pub(crate) user_activated: bool,
 }
 
 impl FrameNavigation {
@@ -751,6 +753,7 @@ impl FrameNavigation {
             referrer: NavigationReferrer::default(),
             sandbox: SandboxFlags::default(),
             source: None,
+            user_activated: false,
         }
     }
 
@@ -780,6 +783,12 @@ impl FrameNavigation {
 
     pub(crate) fn with_source(mut self, source: FrameId) -> Self {
         self.source = Some(source);
+        self
+    }
+
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    pub(crate) fn with_user_activation(mut self, user_activated: bool) -> Self {
+        self.user_activated = user_activated;
         self
     }
 }
@@ -2459,6 +2468,7 @@ impl World {
             .and_then(|url| self.object_url_origin(url.as_str()));
         let opener = crate::window_features::WindowFeatures::parse(features)
             .opener_policy(blob_origin.as_ref(), &self.top_level_origin());
+        let user_activated = self.user_activation_active();
         let doc = self.doc.borrow();
         Some(WindowOpenPlan {
             url,
@@ -2470,6 +2480,7 @@ impl World {
                 referrer_policy: doc.policy.referrer_policy.unwrap_or_default(),
                 frame: self.frame(),
                 secure_context: doc.policy.secure_context,
+                user_activated,
             },
         })
     }
@@ -2484,7 +2495,9 @@ impl World {
         let Some(url) = url else {
             return;
         };
-        let mut navigation = FrameNavigation::get(NavigationTarget::Frame(frame), url.to_string());
+        let user_activated = world_rc.borrow().user_activation_active();
+        let mut navigation = FrameNavigation::get(NavigationTarget::Frame(frame), url.to_string())
+            .with_user_activation(user_activated);
         if opener == crate::protocol::OpenerPolicy::NoReferrer {
             navigation = navigation.without_referrer();
         }

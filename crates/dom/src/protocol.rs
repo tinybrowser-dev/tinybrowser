@@ -1263,6 +1263,8 @@ pub struct NavigationSource {
     pub frame: FrameId,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     pub secure_context: bool,
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    pub user_activated: bool,
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs

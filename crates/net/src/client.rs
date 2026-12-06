@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::InitiatorKind;
+use crate::Destination;
 use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::protocol::{HeaderMap, Method, basic_authorization};
 use crate::referrer::{Referrer, ReferrerPolicy, determine_referrer};
@@ -258,7 +258,7 @@ impl Agent {
             url,
             now: self.clock.now(),
             kind,
-            initiator_kind: InitiatorKind::Fetch,
+            top_level_navigation: false,
             method_is_safe: true,
             initiator: Some(origin),
             cross_site_redirect: false,
@@ -374,7 +374,7 @@ impl Agent {
             url: &request.url,
             now: self.clock.now(),
             kind: RetrievalKind::Http,
-            initiator_kind: request.initiator_kind,
+            top_level_navigation: request.destination.is_top_level_navigation(),
             method_is_safe: request.method.is_safe(),
             initiator: request.initiator.as_ref(),
             cross_site_redirect: false,
@@ -461,7 +461,7 @@ impl Agent {
                     headers: preflight,
                     body: None,
                     initiator: wire_initiator(dial.initiator, dial.partition_key),
-                    initiator_kind: dial.initiator_kind,
+                    destination: dial.destination,
                     owner: dial.owner,
                 },
                 budget,
@@ -548,7 +548,7 @@ impl Agent {
         let dial = Dial {
             cors: &request.cors,
             identity,
-            initiator_kind: request.initiator_kind,
+            destination: request.destination,
             initiator: request.initiator.as_ref(),
             on_redirect: request.on_redirect.as_ref(),
             same_site_cookie_policy: request.same_site_cookie_policy,
@@ -702,7 +702,7 @@ impl Agent {
             url,
             now: self.clock.now(),
             kind: RetrievalKind::Http,
-            initiator_kind: dial.initiator_kind,
+            top_level_navigation: dial.destination.is_top_level_navigation(),
             method_is_safe: hop.method.is_safe(),
             initiator: dial.initiator,
             cross_site_redirect,
@@ -725,7 +725,7 @@ impl Agent {
                     headers: hop_headers,
                     body: hop.body.clone(),
                     initiator: wire_initiator(dial.initiator, dial.partition_key),
-                    initiator_kind: dial.initiator_kind,
+                    destination: dial.destination,
                     owner: dial.owner,
                 },
                 budget.clone(),
@@ -804,7 +804,8 @@ pub struct Request {
     pub method: Method,
     pub url: Url,
     pub headers: HeaderMap,
-    pub initiator_kind: InitiatorKind,
+    // https://fetch.spec.whatwg.org/#concept-request-destination
+    pub destination: Destination,
     // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
     pub initiator: Option<url::Origin>,
@@ -830,7 +831,7 @@ impl std::fmt::Debug for Request {
             .field("method", &self.method)
             .field("url", &self.url)
             .field("headers", &self.headers)
-            .field("initiator_kind", &self.initiator_kind)
+            .field("destination", &self.destination)
             .field("initiator", &self.initiator)
             .field("body", &self.body)
             .field("deadline", &self.deadline)
@@ -859,7 +860,7 @@ impl Request {
             method,
             url,
             headers: HeaderMap::new(),
-            initiator_kind: InitiatorKind::default(),
+            destination: Destination::Subresource,
             initiator: None,
             body: None,
             deadline: None,
@@ -1060,7 +1061,7 @@ fn prepare_credentials(
 struct Dial<'a> {
     cors: &'a crate::cors::CorsSettings,
     identity: &'a crate::ValidIdentity,
-    initiator_kind: InitiatorKind,
+    destination: Destination,
     initiator: Option<&'a url::Origin>,
     on_redirect: Option<&'a RedirectGate>,
     same_site_cookie_policy: SameSiteCookiePolicy,

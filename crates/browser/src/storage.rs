@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use net::{
-    Clock, CookieFilter, CookieJar, CookieOp, CookieRecord, DirectCookie, InitiatorKind,
-    RetrievalKind, SameSiteCookiePolicy, ScriptCookieWrite,
+    Clock, CookieFilter, CookieJar, CookieOp, CookieRecord, DirectCookie, RetrievalKind,
+    SameSiteCookiePolicy, ScriptCookieWrite,
 };
 use renderer::ScriptCookie;
 use url::Url;
@@ -140,7 +140,7 @@ impl CookieStore {
             url,
             now: self.clock.now(),
             kind,
-            initiator_kind: InitiatorKind::Fetch,
+            top_level_navigation: false,
             method_is_safe: true,
             initiator: Some(origin),
             cross_site_redirect: false,

@@ -61,7 +61,8 @@ pub struct WireRequest {
     pub body: Option<Bytes>,
     // https://wicg.github.io/private-network-access/#ip-address-space
     pub initiator: Option<url::Origin>,
-    pub initiator_kind: cookies::InitiatorKind,
+    // https://fetch.spec.whatwg.org/#concept-request-destination
+    pub destination: crate::Destination,
     pub owner: Option<u64>,
 }
 
@@ -74,7 +75,7 @@ impl std::fmt::Debug for WireRequest {
             .field("headers", &self.headers)
             .field("has_body", &self.body.is_some())
             .field("initiator", &self.initiator)
-            .field("initiator_kind", &self.initiator_kind)
+            .field("destination", &self.destination)
             .field("owner", &self.owner)
             .finish()
     }

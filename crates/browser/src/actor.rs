@@ -438,6 +438,7 @@ impl TabHandle {
                 referrer: Some(referrer_url),
                 referrer_policy: net::ReferrerPolicy::UnsafeUrl,
                 secure_context: true,
+                user_activated: true,
             });
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
@@ -886,6 +887,8 @@ pub(crate) struct NavigationInitiator {
     pub(crate) referrer_policy: net::ReferrerPolicy,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     pub(crate) secure_context: bool,
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    pub(crate) user_activated: bool,
 }
 
 struct ActiveNavigation {

@@ -21,16 +21,17 @@ pub use client::{
     Agent, AgentOptions, Body, Clock, ClockSource, Request, RequestOverrides, Response,
 };
 pub use cookies::{
-    CookieFilter, CookieJar, CookieOp, CookieRecord, CookieSameSite, DirectCookie, InitiatorKind,
-    RetrievalKind, SameSiteCookiePolicy, ScriptCookieWrite, is_public_suffix, origins_same_site,
-    site, site_for_origin,
+    CookieFilter, CookieJar, CookieOp, CookieRecord, CookieSameSite, DirectCookie, RetrievalKind,
+    SameSiteCookiePolicy, ScriptCookieWrite, is_public_suffix, origins_same_site, site,
+    site_for_origin,
 };
 pub use csp::{RedirectGate, integrity_verifies};
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
-    BodyDelivery, CookiePolicy, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome,
-    DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy,
-    ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
+    BodyDelivery, CookiePolicy, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
+    DialOutcome, DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest,
+    RequestCache, RequestPolicy, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
+    StreamId, cross_origin_credentials,
 };
 pub use identity::{Brand, ClientHints, Identity, InvalidIdentity, UserAgent, ValidIdentity};
 pub use protocol::{

@@ -225,6 +225,13 @@ impl QueuedDial {
     }
 }
 
+// https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+fn default_partition_key(request: &mut DialRequest, current: Option<String>) {
+    if request.partition_key.is_none() {
+        request.partition_key = current;
+    }
+}
+
 pub(crate) struct CompletedDial {
     pub(crate) context: DialContext,
     pub(crate) outcome: DialOutcome,
@@ -1234,7 +1241,8 @@ impl Document {
     // https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-request
     fn queue_dial(&mut self, mut dial: QueuedDial) {
         // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
-        dial.req.partition_key = self.world.borrow().partition_key();
+        let current = self.world.borrow().partition_key();
+        default_partition_key(&mut dial.req, current);
         if self
             .world
             .borrow()
@@ -4815,6 +4823,40 @@ mod tests {
     use crate::protocol::{FrameId, Mount, ResponseHead, TabState};
     use crate::test_services::NullServices;
     use std::sync::Arc;
+    use url::Url;
+
+    // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+    #[test]
+    fn a_precomputed_partition_key_survives_the_dial_queue() {
+        let url = Url::parse("https://target.example/").expect("url");
+        let origin = Url::parse("https://outgoing.example/")
+            .expect("url")
+            .origin();
+        let mut request = crate::protocol::DialRequest::new(
+            crate::protocol::RequestPolicy::FrameLoad,
+            &url,
+            &origin,
+        );
+        request.partition_key = Some("https://target.example".to_owned());
+        super::default_partition_key(&mut request, Some("https://outgoing.example".to_owned()));
+        assert_eq!(
+            request.partition_key.as_deref(),
+            Some("https://target.example"),
+            "the engine's top-level key is not overwritten by the outgoing document"
+        );
+
+        let mut nested = crate::protocol::DialRequest::new(
+            crate::protocol::RequestPolicy::FrameLoad,
+            &url,
+            &origin,
+        );
+        super::default_partition_key(&mut nested, Some("https://outgoing.example".to_owned()));
+        assert_eq!(
+            nested.partition_key.as_deref(),
+            Some("https://outgoing.example"),
+            "a request without a key inherits the document's partition"
+        );
+    }
 
     #[test]
     fn a_console_flood_past_the_event_cap_keeps_the_load_event() {
