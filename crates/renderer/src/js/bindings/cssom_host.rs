@@ -253,6 +253,11 @@ fn sheet_owner_nodes<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Array<'
     Ok(array)
 }
 
+// https://tc39.es/ecma262/#sec-numeric-types-number-tostring — ids cross to JS as exact numbers
+pub(super) fn exact_f64(value: u64) -> Option<f64> {
+    u32::try_from(value).ok().map(f64::from)
+}
+
 fn node_sheet_id<'js>(ctx: Ctx<'js>, element: Value<'js>) -> f64 {
     let Ok(world) = world(&ctx) else {
         return -1.0;
@@ -268,33 +273,15 @@ fn node_sheet_id<'js>(ctx: Ctx<'js>, element: Value<'js>) -> f64 {
         .document
         .base
         .node_cssom_sheet_id(id.node)
-        .map_or(-1.0, |sheet| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "sheet ids stay inside the exact integer range of f64"
-            )]
-            {
-                sheet as f64
-            }
-        })
+        .and_then(exact_f64)
+        .unwrap_or(-1.0)
 }
 
-fn sheet_generation(ctx: Ctx<'_>) -> f64 {
-    let Ok(world) = world(&ctx) else {
-        return -1.0;
-    };
+fn sheet_generation(ctx: Ctx<'_>) -> Option<f64> {
+    let world = world(&ctx).ok()?;
     let world = world.borrow();
-    let Some(parsed) = world.main_document() else {
-        return -1.0;
-    };
-    let generation = parsed.document.base.stylesheet_generation();
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "the generation counter stays inside the exact integer range of f64"
-    )]
-    {
-        generation as f64
-    }
+    let parsed = world.main_document()?;
+    exact_f64(parsed.document.base.stylesheet_generation())
 }
 
 fn sheet_origin_state<'js>(ctx: Ctx<'js>, element: Value<'js>, id: f64) -> f64 {
@@ -830,13 +817,7 @@ fn create_sheet<'js>(
     if disabled {
         parsed.document.base.set_cssom_sheet_disabled(id, true);
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "sheet ids stay inside the exact integer range of f64"
-    )]
-    {
-        id as f64
-    }
+    exact_f64(id).unwrap_or(-1.0)
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync
@@ -986,15 +967,7 @@ fn sheet_import_sheet<'js>(ctx: Ctx<'js>, element: Value<'js>, id: f64, path: St
         .document
         .base
         .cssom_import_sheet(sheet, &path)
-        .map_or(-1.0, |id| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "sheet ids stay inside the exact integer range of f64"
-            )]
-            {
-                id as f64
-            }
-        })
+        .map_or(-1.0, |id| exact_f64(id).unwrap_or(-1.0))
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext
@@ -1207,7 +1180,7 @@ crate::js::host_fn::host_fn!(wrap_inline_style_set_property = inline_style_set_p
 crate::js::host_fn::host_fn!(wrap_inline_style_remove_property = inline_style_remove_property(ctx, element: Value<'js>, name: String) -> try bool);
 crate::js::host_fn::host_fn!(wrap_sheet_owner_nodes = sheet_owner_nodes(ctx, document: Value<'js>) -> try Array<'js>);
 crate::js::host_fn::host_fn!(wrap_node_sheet_id = node_sheet_id(ctx, element: Value<'js>) -> f64);
-crate::js::host_fn::host_fn!(wrap_sheet_generation = sheet_generation(ctx, ) -> f64);
+crate::js::host_fn::host_fn!(wrap_sheet_generation = sheet_generation(ctx, ) -> Option<f64>);
 crate::js::host_fn::host_fn!(wrap_sheet_origin_state = sheet_origin_state(ctx, element: Value<'js>, id: f64) -> f64);
 crate::js::host_fn::host_fn!(wrap_sheet_disabled = sheet_disabled(ctx, element: Value<'js>, id: f64) -> bool);
 crate::js::host_fn::host_fn!(wrap_set_sheet_disabled = set_sheet_disabled(ctx, element: Value<'js>, id: f64, disabled: bool) -> bool);
@@ -1233,3 +1206,15 @@ crate::js::host_fn::host_fn!(wrap_set_sheet_media_text = set_sheet_media_text(ct
 crate::js::host_fn::host_fn!(wrap_cssom_sheet_disabled = cssom_sheet_disabled(ctx, address: Value<'js>, id: f64) -> bool);
 crate::js::host_fn::host_fn!(wrap_set_cssom_sheet_disabled = set_cssom_sheet_disabled(ctx, address: Value<'js>, id: f64, disabled: bool) -> bool);
 crate::js::host_fn::host_fn!(wrap_set_adopted_sheets = set_adopted_sheets(ctx, address: Value<'js>, ids: Array<'js>) -> bool);
+
+#[cfg(test)]
+mod tests {
+    use super::exact_f64;
+
+    #[test]
+    fn an_id_crosses_to_js_only_when_a_u32_represents_it() {
+        assert_eq!(exact_f64(0), Some(0.0));
+        assert_eq!(exact_f64(u64::from(u32::MAX)), Some(f64::from(u32::MAX)));
+        assert_eq!(exact_f64(u64::from(u32::MAX) + 1), None);
+    }
+}

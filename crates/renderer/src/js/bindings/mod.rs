@@ -2613,6 +2613,56 @@ mod realm_tests {
     }
 
     #[test]
+    fn a_font_set_returns_to_idle_after_each_loading_cycle() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p>fonts</p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let first = realm
+            .eval(
+                r"
+                globalThis.__events = [];
+                var set = document.fonts;
+                set.addEventListener('loading', () => __events.push('loading'));
+                set.addEventListener('loadingerror',
+                  event => __events.push('error:' + event.fontfaces.length));
+                globalThis.__first = new FontFace('missing-a', 'local(NoSuchFamilyA)');
+                set.add(__first);
+                globalThis.__status = set.status;
+                globalThis.__ready1 = set.ready;
+                __ready1.then(() => __events.push('ready1'));
+                'ok'
+                ",
+            )
+            .expect("first cycle");
+        assert_eq!(first, "ok");
+        let second = realm
+            .eval(
+                r"
+                globalThis.__second = new FontFace('missing-b', 'local(NoSuchFamilyB)');
+                set.add(__second);
+                globalThis.__ready2 = set.ready;
+                __ready2.then(() => __events.push('ready2'));
+                [__events.join(','), set.status, __ready1 !== __ready2].join('|')
+                ",
+            )
+            .expect("second cycle");
+        assert_eq!(second, "loading,error:1,ready1,loading|loading|true");
+        let settled = realm.eval("__events.join(',')").expect("settled cycles");
+        assert_eq!(settled, "loading,error:1,ready1,loading,error:1,ready2");
+    }
+
+    #[test]
     fn replacing_with_a_foreign_fragment_adopts_each_child() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();

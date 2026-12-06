@@ -589,14 +589,21 @@ pub(crate) fn font_face_settled(
     let Some(hook) = hook else {
         return Ok(());
     };
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "sheet ids and rule indices stay inside the exact integer range of f64"
-    )]
-    {
-        let path: Vec<_> = path.into_iter().map(|index| index as f64).collect();
-        hook.call((sheet as f64, path, loaded))
-    }
+    let Some(sheet) = super::cssom_host::exact_f64(sheet) else {
+        return Ok(());
+    };
+    let path: Option<Vec<f64>> = path
+        .into_iter()
+        .map(|index| {
+            u64::try_from(index)
+                .ok()
+                .and_then(super::cssom_host::exact_f64)
+        })
+        .collect();
+    let Some(path) = path else {
+        return Ok(());
+    };
+    hook.call((sheet, path, loaded))
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range

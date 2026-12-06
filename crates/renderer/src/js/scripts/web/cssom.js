@@ -159,8 +159,6 @@
   }, receiver => globalThis.Element.prototype.isPrototypeOf(receiver));
 
 // https://drafts.csswg.org/cssom/#the-cssstylesheet-interface
-let __tbCssomRuleAddress;
-let __tbCssomRuleAt;
 {
   const __tbReflectGet = Reflect.get;
   const __tbReflectHas = Reflect.has;
@@ -685,19 +683,19 @@ let __tbCssomRuleAt;
   }
   // https://webidl.spec.whatwg.org/#interface-prototype-object
   const __tbRuleEntry = Symbol('CSSRule entry');
-  __tbCssomRuleAddress = rule => {
+  function __tbCssomRuleAddress(rule) {
     const entry = rule[__tbRuleEntry];
     if (entry === undefined || entry.detached) return null;
     return { sheetId: entry.sheet.__tbId, path: entry.path.slice() };
-  };
-  __tbCssomRuleAt = (sheetId, path) => {
+  }
+  function __tbCssomRuleAt(sheetId, path) {
     const sheet = __tbSheetsById.get(sheetId);
     if (sheet === undefined) return null;
     for (const entry of sheet.__tbRules) {
       if (!entry.detached && __tbSamePath(entry.path, path)) return entry.rule;
     }
     return null;
-  };
+  }
   host.__tbCssomRuleAddress = __tbCssomRuleAddress;
   host.__tbCssomRuleAt = __tbCssomRuleAt;
   function __tbRuleState(receiver) {
