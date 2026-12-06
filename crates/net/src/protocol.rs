@@ -314,6 +314,17 @@ mod tests {
     use super::HeaderMap;
 
     #[test]
+    fn non_ascii_header_bytes_survive_isomorphic_round_trip() {
+        // https://infra.spec.whatwg.org/#isomorphic-encode
+        let raw = b"caf\xE9";
+        let decoded = super::isomorphic_decode(raw);
+        assert_eq!(
+            super::isomorphic_encode(&decoded).as_deref(),
+            Some(raw.as_slice())
+        );
+    }
+
+    #[test]
     fn insert_appends_and_set_replaces_in_place() {
         let mut map = HeaderMap::new();
         map.insert("x-one", "a").expect("valid field");

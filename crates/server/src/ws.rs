@@ -19,6 +19,14 @@ pub type WebSocket = WebSocketStream<TokioIo<Upgraded>>;
 pub use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES))
+}
 
 #[derive(Clone, Copy)]
 enum HandshakeRejection {
@@ -57,9 +65,7 @@ where
     let upgraded = hyper::upgrade::on(request);
     tokio::spawn(async move {
         let Ok(io) = upgraded.await else { return };
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(8 * 1024 * 1024))
-            .max_frame_size(Some(1024 * 1024));
+        let config = websocket_config();
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
         handler(socket).await;
@@ -163,4 +169,17 @@ fn accept_key(key: &str) -> HeaderValue {
     hasher.update(WS_GUID.as_bytes());
     let encoded = BASE64_STANDARD.encode(hasher.finalize());
     HeaderValue::from_str(&encoded).expect("base64 output is visible ASCII")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_FRAME_BYTES, MAX_MESSAGE_BYTES, websocket_config};
+
+    #[test]
+    fn websocket_frame_and_message_caps_are_applied() {
+        // https://www.rfc-editor.org/rfc/rfc6455#section-5.2
+        let config = websocket_config();
+        assert_eq!(config.max_message_size, Some(MAX_MESSAGE_BYTES));
+        assert_eq!(config.max_frame_size, Some(MAX_FRAME_BYTES));
+    }
 }

@@ -8,6 +8,7 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 64;
 
 use bytes::Bytes;
 use http::{HeaderValue, Request as HttpRequest, Response as HttpResponse, header};
@@ -84,7 +85,7 @@ where
     if shutdown.requested() {
         return Ok(());
     }
-    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let mut tasks = JoinSet::new();
     loop {
         while tasks.try_join_next().is_some() {}
@@ -429,6 +430,56 @@ mod tests {
         let response = String::from_utf8(response).expect("utf8");
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert!(response.ends_with("/probe:7"), "{response}");
+
+        shutdown.request();
+        let result = timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("server drains")
+            .expect("server task");
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_connection_cap_drops_the_next_connection() {
+        assert_eq!(super::MAX_CONNECTIONS, 64);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let shutdown = Shutdown::new();
+        let handle = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                serve(&listener, shutdown, (), |_request, ()| async {
+                    text(StatusCode::OK, "ok")
+                })
+                .await
+            }
+        });
+
+        let mut held = Vec::new();
+        for _ in 0..super::MAX_CONNECTIONS {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(b"GET /held HTTP/1.1\r\nHost: test\r\n")
+                .await
+                .expect("write partial request");
+            held.push(stream);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut extra = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        extra
+            .write_all(b"GET /extra HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut response = Vec::new();
+        let _ = timeout(Duration::from_secs(2), extra.read_to_end(&mut response))
+            .await
+            .expect("the capped connection is closed, not served");
+        assert!(
+            response.is_empty(),
+            "the 65th connection must not be answered: {response:?}"
+        );
+        drop(held);
 
         shutdown.request();
         let result = timeout(Duration::from_secs(5), handle)

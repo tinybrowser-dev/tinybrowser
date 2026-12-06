@@ -1356,6 +1356,69 @@ mod tests {
     }
 
     #[test]
+    fn history_url_caps_stop_add_commit_and_replace() {
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+        let child = FrameId::new(1);
+        let mut history = SessionHistory::new(url("https://example.com/0"), None);
+        let oversized = url(&format!(
+            "https://example.com/{}",
+            "u".repeat(super::MAX_HISTORY_URL_BYTES)
+        ));
+        history.add_frame(child, oversized.clone(), child_id(1), None);
+        assert_eq!(
+            history.active_entry(child),
+            None,
+            "an oversized child URL is not added"
+        );
+
+        history.add_frame(child, url("https://example.com/c"), child_id(2), None);
+        let entry = history.active_entry(child).expect("child entry");
+        history.commit_url(child, oversized.clone());
+        assert_eq!(
+            history.entry_url(entry).map(Url::as_str),
+            Some("https://example.com/c"),
+            "an oversized commit keeps the old URL"
+        );
+
+        history.begin(
+            child,
+            url("https://example.com/r1"),
+            true,
+            child_id(3),
+            None,
+            false,
+        );
+        let replaced = history.active_entry(child).expect("replaced entry");
+        history.begin(child, oversized, true, child_id(4), None, false);
+        assert_eq!(
+            history.entry_url(replaced).map(Url::as_str),
+            Some("https://example.com/r1"),
+            "an oversized replacement keeps the old URL"
+        );
+        assert_eq!(history.active_entry(child), Some(replaced));
+    }
+
+    #[test]
+    fn a_multibyte_title_truncates_on_a_char_boundary() {
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+        let mut history = SessionHistory::new(url("https://example.com/0"), None);
+        let mut title = String::from("a");
+        title.push_str(&"é".repeat(super::MAX_HISTORY_TITLE_BYTES));
+        history.set_current_title(title);
+
+        let snapshot = history.snapshot();
+        let stored = snapshot.entries().last().expect("entry").title();
+        assert!(stored.len() <= super::MAX_HISTORY_TITLE_BYTES);
+        assert_eq!(stored.len(), super::MAX_HISTORY_TITLE_BYTES - 1);
+        assert!(
+            stored
+                .chars()
+                .all(|character| character == 'a' || character == 'é')
+        );
+        assert!(stored.ends_with('é'));
+    }
+
+    #[test]
     fn push_state_caps_entry_count_and_state_size() {
         let mut history = SessionHistory::new(url("https://example.com/0"), None);
         let oversized = "x".repeat(super::MAX_HISTORY_STATE_BYTES + 1);

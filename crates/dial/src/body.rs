@@ -130,6 +130,12 @@ mod tests {
         let oversized = Bytes::from(vec![0u8; MAX_RESPONSE_BODY_BYTES + 1]);
         let capped = read_all(oversized, None).await;
         assert!(matches!(capped, BodyEvent::Failed(DialFailure::Limit)));
+
+        let exact = Bytes::from(vec![0u8; MAX_RESPONSE_BODY_BYTES]);
+        let accepted = read_all(exact, None).await;
+        assert!(
+            matches!(accepted, BodyEvent::Done(ref data) if data.len() == MAX_RESPONSE_BODY_BYTES)
+        );
     }
 
     #[test]

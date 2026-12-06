@@ -253,13 +253,6 @@ mod tests {
     }
 
     #[test]
-    fn non_ascii_header_bytes_survive_isomorphic_round_trip() {
-        let raw = b"caf\xE9";
-        let decoded = isomorphic_decode(raw);
-        assert_eq!(isomorphic_encode(&decoded).as_deref(), Some(raw.as_slice()));
-    }
-
-    #[test]
     fn complete_wakes_registered_waker_and_abandon_prevents_delivery() {
         let transport = HostTransport::new(1024);
         let exchange = Arc::new(Exchange::new());
