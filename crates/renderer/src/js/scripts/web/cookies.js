@@ -98,30 +98,14 @@
 
   // https://datatracker.ietf.org/doc/html/rfc6265#section-4.1.1
   function decode(records) {
-    const list = [];
-    if (records === '') {
-      return list;
-    }
-    for (const line of records.split('\n')) {
-      if (line === '') {
-        continue;
-      }
-      const fields = line.split('\0');
-      list.push({
-        slot: fields[0],
-        name: fields[1],
-        value: fields[2],
-        state: fields[3],
-      });
-    }
-    return list;
+    return records === '' ? [] : JSON.parse(records);
   }
 
   // https://cookiestore.spec.whatwg.org/#observable-changes
   function snapshotCookies() {
     const snapshot = new Map();
     for (const cookie of decode(host.__tbCookieStoreGetAll())) {
-      snapshot.set(cookie.slot + '\0' + cookie.name, cookie);
+      snapshot.set(JSON.stringify(cookie.key), cookie);
     }
     return snapshot;
   }
@@ -130,9 +114,9 @@
     const cookies = decode(host.__tbCookieStoreGetAll());
     const list = name === null
         ? cookies
-        : cookies.filter(cookie => cookie.name === name);
+        : cookies.filter(cookie => cookie.key.name === name);
     // https://cookiestore.spec.whatwg.org/#cookie-list-item
-    return list.map(cookie => ({name: cookie.name, value: cookie.value}));
+    return list.map(cookie => ({name: cookie.key.name, value: cookie.state.value}));
   }
 
   // https://cookiestore.spec.whatwg.org/#set-a-cookie
@@ -300,14 +284,15 @@
     const deleted = [];
     for (const [key, cookie] of after) {
       const old = before.get(key);
-      if (old === undefined || old.state !== cookie.state) {
-        changed.push({name: cookie.name, value: cookie.value});
+      if (old === undefined ||
+          JSON.stringify(old.state) !== JSON.stringify(cookie.state)) {
+        changed.push({name: cookie.key.name, value: cookie.state.value});
       }
     }
     for (const [key, cookie] of before) {
       if (!after.has(key)) {
         // https://cookiestore.spec.whatwg.org/#prepare-lists
-        deleted.push({name: cookie.name, value: undefined});
+        deleted.push({name: cookie.key.name, value: undefined});
       }
     }
     return {changed, deleted};

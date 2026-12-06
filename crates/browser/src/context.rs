@@ -452,17 +452,13 @@ impl BrowserContext {
     }
 
     #[must_use]
-    pub(crate) fn cookie_records(
-        &self,
-        context: &UserContextId,
-        url: &Url,
-    ) -> Vec<net::CookieRecord> {
+    pub(crate) fn cookie_records(&self, context: &UserContextId, url: &Url) -> Vec<net::Cookie> {
         self.partition(context)
             .map_or_default(|partition| partition.services.cookies.cookie_records(url))
     }
 
     #[must_use]
-    pub(crate) fn all_cookie_records(&self, context: &UserContextId) -> Vec<net::CookieRecord> {
+    pub(crate) fn all_cookie_records(&self, context: &UserContextId) -> Vec<net::Cookie> {
         self.partition(context)
             .map_or_default(|partition| partition.services.cookies.all_records())
     }
@@ -472,7 +468,7 @@ impl BrowserContext {
         &self,
         context: &UserContextId,
         filter: &net::CookieFilter,
-    ) -> Vec<net::CookieRecord> {
+    ) -> Vec<net::Cookie> {
         self.partition(context)
             .map_or_default(|partition| partition.services.cookies.matching_records(filter))
     }

@@ -2471,18 +2471,8 @@ impl JsRealm {
                     )
                 };
                 // https://datatracker.ietf.org/doc/html/rfc6265#section-4.1.1
-                let mut encoded = String::new();
-                for record in services.cookie_store_records(&url, partition_key.as_deref()) {
-                    encoded.push_str(&record.slot);
-                    encoded.push('\0');
-                    encoded.push_str(&record.name);
-                    encoded.push('\0');
-                    encoded.push_str(&record.value);
-                    encoded.push('\0');
-                    encoded.push_str(&record.state);
-                    encoded.push('\n');
-                }
-                encoded
+                let records = services.cookie_store_records(&url, partition_key.as_deref());
+                serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_owned())
             }),
         )?;
 
@@ -3839,9 +3829,9 @@ fn render_eval_result<'js>(ctx: &rquickjs::Ctx<'js>, value: Value<'js>) -> Resul
 // https://cookiestore.spec.whatwg.org/#set-a-cookie
 fn cookie_store_write(options: &Object<'_>) -> rquickjs::Result<net::ScriptCookieWrite> {
     let same_site = match options.get::<_, String>("sameSite")?.as_str() {
-        "strict" => net::CookieSameSite::Strict,
-        "lax" => net::CookieSameSite::Lax,
-        "none" => net::CookieSameSite::None,
+        "strict" => net::SameSite::Strict,
+        "lax" => net::SameSite::Lax,
+        "none" => net::SameSite::None,
         other => {
             return Err(Exception::throw_type(
                 options.ctx(),
@@ -3849,16 +3839,33 @@ fn cookie_store_write(options: &Object<'_>) -> rquickjs::Result<net::ScriptCooki
             ));
         }
     };
-    Ok(net::ScriptCookieWrite {
-        name: options.get("name")?,
-        value: options.get("value")?,
-        expires_millis: options.get("expires")?,
-        max_age: options.get("maxAge")?,
-        domain: options.get("domain")?,
-        path: options.get("path")?,
+    let lifetime = match (
+        options.get::<_, Option<i64>>("expires")?,
+        options.get::<_, Option<i64>>("maxAge")?,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(Exception::throw_type(
+                options.ctx(),
+                "expires and maxAge cannot both be present",
+            ));
+        }
+        (Some(millis), None) => Some(net::ScriptLifetime::Expiry(
+            net::unix_millis(millis)
+                .ok_or_else(|| Exception::throw_type(options.ctx(), "expires is out of range"))?,
+        )),
+        (None, Some(seconds)) => Some(net::ScriptLifetime::MaxAge(seconds)),
+        (None, None) => None,
+    };
+    net::ScriptCookieWrite::new(
+        options.get("name")?,
+        options.get("value")?,
+        lifetime,
+        options.get("domain")?,
+        options.get("path")?,
         same_site,
-        partitioned: options.get("partitioned")?,
-    })
+        options.get("partitioned")?,
+    )
+    .ok_or_else(|| Exception::throw_type(options.ctx(), "cookie rejected"))
 }
 
 // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get

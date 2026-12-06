@@ -3,9 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use browser::{CookieFilter, CookieRecord, CookieSameSite, DirectCookie, UserContextId};
+use browser::{Cookie, CookieDomain, CookieFilter, DirectCookie, SameSite, Site, UserContextId};
 use serde_json::{Map, Value, json};
 
 use crate::bidi::BidiState;
@@ -94,12 +92,12 @@ async fn resolve_partition(
     }
 }
 
-fn parse_same_site(raw: &str) -> Result<CookieSameSite, BidiError> {
+fn parse_same_site(raw: &str) -> Result<SameSite, BidiError> {
     match raw {
-        "strict" => Ok(CookieSameSite::Strict),
-        "lax" => Ok(CookieSameSite::Lax),
-        "none" => Ok(CookieSameSite::None),
-        "default" => Ok(CookieSameSite::Default),
+        "strict" => Ok(SameSite::Strict),
+        "lax" => Ok(SameSite::Lax),
+        "none" => Ok(SameSite::None),
+        "default" => Ok(SameSite::Default),
         other => Err(BidiError::invalid_argument(format!(
             "invalid sameSite: {other}"
         ))),
@@ -161,7 +159,7 @@ fn parse_cookie_filter(val: Option<&Value>) -> Result<CookieFilter, BidiError> {
     })
 }
 
-fn bidi_cookie_json(record: &CookieRecord) -> Value {
+fn bidi_cookie_json(record: &Cookie) -> Value {
     let mut map = Map::new();
     map.insert("name".into(), json!(record.name));
     map.insert(
@@ -171,16 +169,16 @@ fn bidi_cookie_json(record: &CookieRecord) -> Value {
             "value": record.value,
         }),
     );
-    map.insert("domain".into(), json!(record.domain));
+    map.insert("domain".into(), json!(record.domain.host()));
     map.insert("path".into(), json!(record.path));
     map.insert("size".into(), json!(record.name.len() + record.value.len()));
     map.insert("httpOnly".into(), json!(record.http_only));
     map.insert("secure".into(), json!(record.secure));
     let same_site = match record.same_site {
-        CookieSameSite::Strict => "strict",
-        CookieSameSite::Lax => "lax",
-        CookieSameSite::None => "none",
-        CookieSameSite::Default => "default",
+        SameSite::Strict => "strict",
+        SameSite::Lax => "lax",
+        SameSite::None => "none",
+        SameSite::Default => "default",
     };
     map.insert("sameSite".into(), json!(same_site));
     if let Some(expiry) = record.expiry
@@ -220,7 +218,10 @@ pub(crate) async fn get_cookies(state: &Arc<BidiState>, params: &Value) -> BidiR
     let map = require_object(params, "params")?;
     let partition = resolve_partition(state, map.get("partition")).await?;
     let mut filter = parse_cookie_filter(map.get("filter"))?;
-    if let Some(key) = partition.cookie_partition_key() {
+    if let Some(key) = partition
+        .cookie_partition_key()
+        .and_then(|key| Site::parse(&key))
+    {
         filter.partition_key = Some(Some(key));
     }
     let records = state
@@ -247,14 +248,14 @@ pub(crate) async fn set_cookie(state: &Arc<BidiState>, params: &Value) -> BidiRe
         .get("value")
         .ok_or_else(|| BidiError::invalid_argument("cookie.value is required"))?;
     let value_bytes = decode_bytes_value(val_obj)?;
-    let value =
-        String::from_utf8(value_bytes).unwrap_or_else(|err| BASE64.encode(err.into_bytes()));
+    let value = String::from_utf8(value_bytes)
+        .map_err(|_| BidiError::invalid_argument("cookie value must be UTF-8"))?;
     let domain = require_str(obj, "domain")?;
     let path = optional_str(obj, "path")?.unwrap_or("/");
     let http_only = optional_bool(obj, "httpOnly")?.unwrap_or(false);
     let secure = optional_bool(obj, "secure")?.unwrap_or(false);
     let same_site = match optional_str(obj, "sameSite")? {
-        None => CookieSameSite::Default,
+        None => SameSite::Default,
         Some(raw) => parse_same_site(raw)?,
     };
     let expiry = match obj.get("expiry") {
@@ -274,14 +275,16 @@ pub(crate) async fn set_cookie(state: &Arc<BidiState>, params: &Value) -> BidiRe
             &DirectCookie {
                 name: name.to_owned(),
                 value,
-                domain: domain.to_owned(),
-                host_only: !domain.starts_with('.'),
+                domain: CookieDomain::from_attribute(domain)
+                    .ok_or_else(|| BidiError::invalid_argument("invalid domain"))?,
                 path: path.to_owned(),
                 secure,
                 http_only,
                 same_site,
                 expiry,
-                partition_key: partition.cookie_partition_key(),
+                partition_key: partition
+                    .cookie_partition_key()
+                    .and_then(|key| Site::parse(&key)),
             },
         )
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
@@ -296,7 +299,10 @@ pub(crate) async fn delete_cookies(state: &Arc<BidiState>, params: &Value) -> Bi
     let map = require_object(params, "params")?;
     let partition = resolve_partition(state, map.get("partition")).await?;
     let mut filter = parse_cookie_filter(map.get("filter"))?;
-    if let Some(key) = partition.cookie_partition_key() {
+    if let Some(key) = partition
+        .cookie_partition_key()
+        .and_then(|key| Site::parse(&key))
+    {
         filter.partition_key = Some(Some(key));
     }
     let _ = state

@@ -97,10 +97,10 @@ impl StorageHost for NullServices {
         if old_value.as_deref() == Some(value) {
             return Ok(None);
         }
-        Ok(Some(StorageChange {
-            key: Some(key.to_owned()),
+        Ok(Some(StorageChange::Set {
+            key: key.to_owned(),
             old_value,
-            new_value: Some(value.to_owned()),
+            new_value: value.to_owned(),
         }))
     }
 
@@ -114,10 +114,9 @@ impl StorageHost for NullServices {
     ) -> Option<StorageChange> {
         let mut storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
         let old_value = storage.remove(&(kind, origin.clone(), key.to_owned()))?;
-        Some(StorageChange {
-            key: Some(key.to_owned()),
-            old_value: Some(old_value),
-            new_value: None,
+        Some(StorageChange::Remove {
+            key: key.to_owned(),
+            old_value,
         })
     }
 
@@ -140,11 +139,7 @@ impl StorageHost for NullServices {
         for key in &keys {
             storage.remove(key);
         }
-        Some(StorageChange {
-            key: None,
-            old_value: None,
-            new_value: None,
-        })
+        Some(StorageChange::Clear)
     }
 
     fn remote_session_get(

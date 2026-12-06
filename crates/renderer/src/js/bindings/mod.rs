@@ -630,7 +630,7 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                 let requested = match same_site_cookies.as_deref() {
                     None => None,
                     Some(value) => Some(
-                        crate::worker::SharedWorkerSameSiteCookies::from_idl(value)
+                        net::SameSiteCookiePolicy::parse_shared_worker(value)
                             .ok_or_else(|| {
                                 Exception::throw_type(&ctx, "Invalid sameSiteCookies value")
                             })?,
@@ -640,7 +640,7 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                 let first_party = current.doc().first_party;
                 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
                 let same_site_cookies = match requested {
-                    Some(crate::worker::SharedWorkerSameSiteCookies::All) if !first_party => {
+                    Some(net::SameSiteCookiePolicy::All) if !first_party => {
                         return Err(throw_dom(
                             &ctx,
                             "InvalidStateError",
@@ -648,8 +648,8 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                         ));
                     }
                     Some(value) => value,
-                    None if first_party => crate::worker::SharedWorkerSameSiteCookies::All,
-                    None => crate::worker::SharedWorkerSameSiteCookies::None,
+                    None if first_party => net::SameSiteCookiePolicy::All,
+                    None => net::SameSiteCookiePolicy::NoneOnly,
                 };
                 let id = current.runtime.next_worker_id();
                 let (frame, shared) = (current.frame(), current.shared());

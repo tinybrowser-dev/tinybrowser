@@ -5,7 +5,7 @@ use crate::actor::TabId;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Site {
-    Tuple(String),
+    Tuple(net::Site),
     Opaque(TabId),
 }
 
@@ -30,9 +30,9 @@ impl Site {
     }
 
     #[must_use]
-    pub(crate) fn as_partition_key(&self) -> Option<&str> {
+    pub(crate) fn as_partition_key(&self) -> Option<String> {
         match self {
-            Self::Tuple(site) => Some(site.as_str()),
+            Self::Tuple(site) => Some(site.to_string()),
             Self::Opaque(_) => None,
         }
     }
@@ -88,7 +88,9 @@ mod tests {
         assert!(!locked.allows_url(&Url::parse("https://other.test/").expect("url")));
         assert_eq!(
             Site::for_url(&Url::parse("http://a.example.test/").expect("url")),
-            Some(Site::Tuple("http://example.test".to_owned())),
+            Some(Site::Tuple(
+                net::Site::parse("http://example.test").expect("site")
+            )),
         );
 
         let opaque = Site::opaque(TabId::new(7));

@@ -64,9 +64,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use net::{
-    CookiePolicy, DialFailure, DialKind, DialOutcome, DialRequest, FrameId, InitiatorKind,
-    ReferrerRequest, Request, RequestCache, ResponseBody, integrity_verifies, isomorphic_decode,
-    isomorphic_encode,
+    DialFailure, DialKind, DialOutcome, DialRequest, FrameId, InitiatorKind, ReferrerRequest,
+    Request, RequestCache, ResponseBody, integrity_verifies, isomorphic_decode, isomorphic_encode,
 };
 use url::Url;
 
@@ -293,10 +292,7 @@ pub fn outbound_request<S: BuildHasher>(
         }
     };
     outbound.referrer_policy = request.referrer_policy;
-    outbound.same_site_cookie_policy = match request.cookie_policy {
-        CookiePolicy::All => net::SameSiteCookiePolicy::All,
-        CookiePolicy::NoneOnly => net::SameSiteCookiePolicy::NoneOnly,
-    };
+    outbound.same_site_cookie_policy = request.cookie_policy;
     outbound.partition_key.clone_from(&request.partition_key);
     Ok(outbound)
 }

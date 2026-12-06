@@ -92,11 +92,46 @@ impl<'de> Deserialize<'de> for StorageKey {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/webstorage.html#concept-storage-broadcast
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StorageChange {
-    pub key: Option<String>,
-    pub old_value: Option<String>,
-    pub new_value: Option<String>,
+pub enum StorageChange {
+    Set {
+        key: String,
+        old_value: Option<String>,
+        new_value: String,
+    },
+    Remove {
+        key: String,
+        old_value: String,
+    },
+    Clear,
+}
+
+impl StorageChange {
+    #[must_use]
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Self::Set { key, .. } | Self::Remove { key, .. } => Some(key),
+            Self::Clear => None,
+        }
+    }
+
+    #[must_use]
+    pub fn old_value(&self) -> Option<&str> {
+        match self {
+            Self::Set { old_value, .. } => old_value.as_deref(),
+            Self::Remove { old_value, .. } => Some(old_value),
+            Self::Clear => None,
+        }
+    }
+
+    #[must_use]
+    pub fn new_value(&self) -> Option<&str> {
+        match self {
+            Self::Set { new_value, .. } => Some(new_value),
+            Self::Remove { .. } | Self::Clear => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,12 +175,7 @@ impl StorageArea {
     }
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-setitem
-    pub fn set(&mut self, key: &str, value: &str) -> Result<Option<StorageChange>, StorageError> {
-        self.set_with_limit(key, value, STORAGE_QUOTA_BYTES)
-    }
-
-    // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-setitem
-    pub fn set_with_limit(
+    pub fn set(
         &mut self,
         key: &str,
         value: &str,
@@ -166,10 +196,10 @@ impl StorageArea {
         } else {
             self.entries.push((key.to_owned(), value.to_owned()));
         }
-        Ok(Some(StorageChange {
-            key: Some(key.to_owned()),
+        Ok(Some(StorageChange::Set {
+            key: key.to_owned(),
             old_value: old,
-            new_value: Some(value.to_owned()),
+            new_value: value.to_owned(),
         }))
     }
 
@@ -177,10 +207,9 @@ impl StorageArea {
     pub fn remove(&mut self, key: &str) -> Option<StorageChange> {
         let index = self.entries.iter().position(|(stored, _)| stored == key)?;
         let (_, old) = self.entries.remove(index);
-        Some(StorageChange {
-            key: Some(key.to_owned()),
-            old_value: Some(old),
-            new_value: None,
+        Some(StorageChange::Remove {
+            key: key.to_owned(),
+            old_value: old,
         })
     }
 
@@ -190,11 +219,7 @@ impl StorageArea {
             return None;
         }
         self.entries.clear();
-        Some(StorageChange {
-            key: None,
-            old_value: None,
-            new_value: None,
-        })
+        Some(StorageChange::Clear)
     }
 }
 
@@ -214,7 +239,7 @@ fn set_bounded_area(
     areas
         .entry(origin.clone())
         .or_default()
-        .set_with_limit(key, value, limit)
+        .set(key, value, limit)
 }
 
 #[derive(Default)]
@@ -659,10 +684,10 @@ mod tests {
 
         assert_eq!(
             service.set(StorageKind::Local, 1, &origin, "k", "v1"),
-            Ok(Some(StorageChange {
-                key: Some("k".to_owned()),
+            Ok(Some(StorageChange::Set {
+                key: "k".to_owned(),
                 old_value: None,
-                new_value: Some("v1".to_owned()),
+                new_value: "v1".to_owned(),
             }))
         );
         assert_eq!(
@@ -672,10 +697,10 @@ mod tests {
         );
         assert_eq!(
             service.set(StorageKind::Session, 1, &origin, "k", "s1"),
-            Ok(Some(StorageChange {
-                key: Some("k".to_owned()),
+            Ok(Some(StorageChange::Set {
+                key: "k".to_owned(),
                 old_value: None,
-                new_value: Some("s1".to_owned()),
+                new_value: "s1".to_owned(),
             }))
         );
         service.copy_session(1, 2);
@@ -851,12 +876,126 @@ mod tests {
         );
         assert_eq!(
             storage.set(1, &origin, "small", "v"),
-            Ok(Some(StorageChange {
-                key: Some("small".to_owned()),
+            Ok(Some(StorageChange::Set {
+                key: "small".to_owned(),
                 old_value: None,
-                new_value: Some("v".to_owned()),
+                new_value: "v".to_owned(),
             })),
             "a rejected oversized row must not consume the namespace quota"
+        );
+    }
+
+    #[test]
+    fn overwriting_near_the_origin_quota_counts_the_replaced_bytes() {
+        let storage = StorageAreas::default();
+        let origin = StorageKey::parse("https://app.test").expect("a tuple origin");
+        let value = "x".repeat(STORAGE_QUOTA_BYTES - 1);
+        assert!(matches!(
+            storage.set(&origin, "k", &value),
+            Ok(Some(StorageChange::Set { .. }))
+        ));
+        let replacement = "y".repeat(STORAGE_QUOTA_BYTES - 1);
+        assert_eq!(
+            storage.set(&origin, "k", &replacement),
+            Ok(Some(StorageChange::Set {
+                key: "k".to_owned(),
+                old_value: Some(value),
+                new_value: replacement,
+            }))
+        );
+        let overflow = "z".repeat(STORAGE_QUOTA_BYTES);
+        assert_eq!(
+            storage.set(&origin, "k", &overflow),
+            Err(StorageError::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn the_thirteenth_origin_is_bounded_by_the_aggregate_quota() {
+        let storage = StorageAreas::default();
+        let value = "x".repeat(STORAGE_QUOTA_BYTES - 1);
+        let origin = |index: usize| {
+            StorageKey::parse(&format!("https://o{index}.test")).expect("a tuple origin")
+        };
+        for index in 0..12 {
+            assert!(storage.set(&origin(index), "k", &value).is_ok());
+        }
+        let thirteenth = origin(12);
+        assert_eq!(
+            storage.set(&thirteenth, "k", &value),
+            Err(StorageError::QuotaExceeded),
+            "12 origins at the 5 MiB origin quota leave 4 MiB of the 64 MiB total"
+        );
+        let fits = "x".repeat(4 * 1024 * 1024 - 1);
+        assert!(storage.set(&thirteenth, "k", &fits).is_ok());
+        assert_eq!(storage.export().len(), 13);
+        assert_eq!(
+            storage.set(&origin(13), "k", "v"),
+            Err(StorageError::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn session_storage_shares_one_aggregate_quota_across_origins() {
+        let storage: SessionStorage<u64> = SessionStorage::default();
+        storage.create(1);
+        let value = "x".repeat(STORAGE_QUOTA_BYTES - 1);
+        let origin = |index: usize| {
+            StorageKey::parse(&format!("https://o{index}.test")).expect("a tuple origin")
+        };
+        for index in 0..3 {
+            assert!(storage.set(1, &origin(index), "k", &value).is_ok());
+        }
+        assert_eq!(
+            storage.set(1, &origin(3), "k", &value),
+            Err(StorageError::QuotaExceeded),
+            "three 5 MiB origins leave 1 MiB of the 16 MiB session total"
+        );
+        let fits = "x".repeat(1024 * 1024 - 1);
+        assert!(storage.set(1, &origin(3), "k", &fits).is_ok());
+        assert_eq!(
+            storage.set(1, &origin(4), "k", "v"),
+            Err(StorageError::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn import_drops_rows_past_the_aggregate_quota_without_partial_writes() {
+        let storage = StorageAreas::default();
+        let value = "x".repeat(STORAGE_QUOTA_BYTES - 1);
+        let rows: Vec<(String, String, String)> = (0..14)
+            .map(|index| {
+                (
+                    format!("https://o{index}.test"),
+                    "k".to_owned(),
+                    value.clone(),
+                )
+            })
+            .collect();
+        storage.import(rows);
+        let exported = storage.export();
+        assert_eq!(
+            exported.len(),
+            12,
+            "the 13th 5 MiB origin exceeds the 4 MiB left in the 64 MiB total"
+        );
+        assert!(
+            exported
+                .iter()
+                .all(|(origin, _, _)| origin != "https://o12.test" && origin != "https://o13.test")
+        );
+        assert_eq!(
+            storage.set(
+                &StorageKey::parse("https://o12.test").expect("a tuple origin"),
+                "k",
+                "v"
+            ),
+            Ok(Some(StorageChange::Set {
+                key: "k".to_owned(),
+                old_value: None,
+                new_value: "v".to_owned(),
+            })),
+            "a rejected import row must not reserve quota"
         );
     }
 }

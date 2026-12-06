@@ -6,9 +6,9 @@ use url::Url;
 pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
-    BodyDelivery, CookiePolicy, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome,
-    DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy,
-    ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
+    BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest, FrameId,
+    MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy, ResponseBody,
+    SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
 };
 pub use webstorage::{
     BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,
@@ -362,19 +362,15 @@ impl ConsoleLevel {
 // https://cookiestore.spec.whatwg.org/#cookie-list-item
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptCookie {
-    pub name: String,
-    pub value: String,
-    pub slot: String,
-    pub state: String,
+    pub key: net::CookieKey,
+    pub state: net::CookieState,
 }
 
 impl ScriptCookie {
     #[must_use]
-    pub fn from_record(record: &net::CookieRecord) -> Self {
+    pub fn from_record(record: &net::Cookie) -> Self {
         Self {
-            name: record.name.clone(),
-            value: record.value.clone(),
-            slot: record.slot(),
+            key: record.key(),
             state: record.state(),
         }
     }

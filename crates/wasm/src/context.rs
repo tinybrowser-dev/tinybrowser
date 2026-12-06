@@ -148,19 +148,29 @@ impl GuestContext for Context {
                 ),
                 None => None,
             };
-            cookies.push(net::CookieRecord {
+            let domain = if cookie.host_only {
+                net::CookieDomain::HostOnly(cookie.domain)
+            } else {
+                net::CookieDomain::Domain(cookie.domain)
+            };
+            let partition_key = cookie
+                .partition_key
+                .map(|key| {
+                    net::Site::parse(&key).ok_or_else(|| format!("invalid partition key: {key}"))
+                })
+                .transpose()?;
+            cookies.push(net::Cookie {
                 name: cookie.name,
                 value: cookie.value,
                 expiry,
-                domain: cookie.domain,
+                domain,
                 path: cookie.path,
                 created: now,
                 last_access: now,
-                host_only: cookie.host_only,
                 secure: cookie.secure,
                 http_only: cookie.http_only,
                 same_site,
-                partition_key: cookie.partition_key,
+                partition_key,
             });
         }
         let local_storage = crate::storage_rows_from(state.local_storage);

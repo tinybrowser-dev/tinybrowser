@@ -4,10 +4,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
-    AxNode, AxPropertyValue, AxTreeOptions, BrowserHandle, CookieFilter, CookieRecord,
-    CookieSameSite, DEFAULT_VIEWPORT, DeviceScaleFactor, DirectCookie, DomNode, DomReply,
-    DomRequest, FrameId, FrameInfo, RemoteValue, ScreenshotFormat, ScreenshotRequest, TabError,
-    TabEvent, TabHandle, TabId, UserContextId, Viewport,
+    AxNode, AxPropertyValue, AxTreeOptions, BrowserHandle, Cookie, CookieDomain, CookieFilter,
+    DEFAULT_VIEWPORT, DeviceScaleFactor, DirectCookie, DomNode, DomReply, DomRequest, FrameId,
+    FrameInfo, RemoteValue, SameSite, ScreenshotFormat, ScreenshotRequest, TabError, TabEvent,
+    TabHandle, TabId, UserContextId, Viewport,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -2020,20 +2020,20 @@ async fn dom_set_file_input_files(
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Cookie
-pub(crate) fn cdp_cookie_json(record: &CookieRecord) -> Value {
+pub(crate) fn cdp_cookie_json(record: &Cookie) -> Value {
     let expires = record.expiry.map_or(-1.0, |exp| {
         exp.duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64())
     });
     let same_site = match record.same_site {
-        CookieSameSite::Strict => "Strict",
-        CookieSameSite::Lax => "Lax",
-        CookieSameSite::None | CookieSameSite::Default => "None",
+        SameSite::Strict => "Strict",
+        SameSite::Lax => "Lax",
+        SameSite::None | SameSite::Default => "None",
     };
     json!({
         "name": record.name,
         "value": record.value,
-        "domain": record.domain,
+        "domain": record.domain.host(),
         "path": record.path,
         "expires": expires,
         "size": record.name.len() + record.value.len(),
@@ -2057,11 +2057,11 @@ pub(crate) fn cookie_param_to_direct(
         .as_deref()
         .or(fallback_url)
         .and_then(|u| url::Url::parse(u).ok());
-    let (domain, host_only) = if let Some(ref d) = param.domain {
-        let stripped = d.strip_prefix('.').unwrap_or(d);
-        (stripped.to_ascii_lowercase(), !d.starts_with('.'))
+    let domain = if let Some(ref domain) = param.domain {
+        CookieDomain::from_attribute(domain)
+            .ok_or_else(|| DispatchError::InvalidParams("cookie domain".to_owned()))?
     } else if let Some(host) = parsed_url.as_ref().and_then(url::Url::host_str) {
-        (host.to_ascii_lowercase(), true)
+        CookieDomain::HostOnly(host.to_ascii_lowercase())
     } else {
         return Err(DispatchError::InvalidParams(
             "cookie requires domain or url".to_owned(),
@@ -2077,10 +2077,10 @@ pub(crate) fn cookie_param_to_direct(
         .unwrap_or_else(|| parsed_url.as_ref().is_some_and(|u| u.scheme() == "https"));
     let http_only = param.http_only.unwrap_or(false);
     let same_site = match param.same_site.as_deref() {
-        None => CookieSameSite::Default,
-        Some("Strict") => CookieSameSite::Strict,
-        Some("Lax") => CookieSameSite::Lax,
-        Some("None") => CookieSameSite::None,
+        None => SameSite::Default,
+        Some("Strict") => SameSite::Strict,
+        Some("Lax") => SameSite::Lax,
+        Some("None") => SameSite::None,
         Some(_) => return Err(DispatchError::InvalidParams("sameSite".to_owned())),
     };
     let expiry = param.expires.and_then(|ts| {
@@ -2096,7 +2096,6 @@ pub(crate) fn cookie_param_to_direct(
         name: param.name.clone(),
         value: param.value.clone(),
         domain,
-        host_only,
         path,
         secure,
         http_only,

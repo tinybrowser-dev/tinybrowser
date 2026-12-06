@@ -1,12 +1,12 @@
 // https://w3c.github.io/webdriver/
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use browser::{
-    CookieRecord, CookieSameSite, FrameId, PromptBehavior, PromptEvent, PromptKind, RemoteValue,
-    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure, TabError, TabEvent,
-    TabHandle, TabId,
+    Cookie, CookieDomain, DirectCookie, FrameId, PromptBehavior, PromptEvent, PromptKind,
+    RemoteValue, SameSite, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
+    TabError, TabEvent, TabHandle, TabId,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -2569,7 +2569,7 @@ async fn context_url(snapshot: &WindowSnapshot) -> Result<url::Url, (u16, Value)
 }
 
 // https://w3c.github.io/webdriver/#cookie
-fn cookie_json(record: &CookieRecord) -> Value {
+fn cookie_json(record: &Cookie) -> Value {
     let mut map = Map::new();
     map.insert("name".into(), json!(record.name));
     map.insert("value".into(), json!(record.value));
@@ -2578,10 +2578,10 @@ fn cookie_json(record: &CookieRecord) -> Value {
     map.insert("secure".into(), json!(record.secure));
     map.insert("httpOnly".into(), json!(record.http_only));
     let same_site = match record.same_site {
-        CookieSameSite::Strict => "Strict",
-        CookieSameSite::Lax => "Lax",
+        SameSite::Strict => "Strict",
+        SameSite::Lax => "Lax",
         // https://w3c.github.io/webdriver/#cookies
-        CookieSameSite::None | CookieSameSite::Default => "None",
+        SameSite::None | SameSite::Default => "None",
     };
     map.insert("sameSite".into(), json!(same_site));
     if let Some(expiry) = record.expiry
@@ -2633,33 +2633,9 @@ async fn get_named_cookie(sessions: &Mutex<Sessions>, session: &str, name: &str)
     }
 }
 
-fn has_cookie_ctl_or_semicolon(value: &str) -> bool {
-    value.bytes().any(|b| b == b';' || b <= 0x1f || b == 0x7f)
-}
-
-fn validate_cookie_chars(cookie: &Value) -> Result<(), (u16, Value)> {
-    let unable = |message| error(500, "unable to set cookie", message);
-    if let Some(name) = cookie.get("name").and_then(Value::as_str)
-        && (has_cookie_ctl_or_semicolon(name) || name.contains('='))
-    {
-        return Err(unable("cookie name contains invalid characters"));
-    }
-    for (field, label) in [
-        ("value", "cookie value contains invalid characters"),
-        ("path", "cookie path contains invalid characters"),
-        ("domain", "cookie domain contains invalid characters"),
-    ] {
-        if let Some(val) = cookie.get(field).and_then(Value::as_str)
-            && has_cookie_ctl_or_semicolon(val)
-        {
-            return Err(unable(label));
-        }
-    }
-    Ok(())
-}
-
 // https://w3c.github.io/webdriver/#dfn-adding-a-cookie
-fn set_cookie_line(cookie: &Value) -> Result<String, (u16, Value)> {
+// https://w3c.github.io/webdriver/#dfn-table-for-cookie-conversion
+fn direct_cookie(cookie: &Value, url: &url::Url) -> Result<DirectCookie, (u16, Value)> {
     let invalid = |message| error(400, "invalid argument", message);
     let Some(name) = cookie.get("name").and_then(Value::as_str) else {
         return Err(invalid("cookie name must be a string"));
@@ -2667,58 +2643,78 @@ fn set_cookie_line(cookie: &Value) -> Result<String, (u16, Value)> {
     let Some(value) = cookie.get("value").and_then(Value::as_str) else {
         return Err(invalid("cookie value must be a string"));
     };
-    let mut line = format!("{name}={value}");
-    match cookie.get("path") {
-        Some(path) => {
-            let path = path
-                .as_str()
-                .ok_or_else(|| invalid("cookie path must be a string"))?;
-            line.push_str("; Path=");
-            line.push_str(path);
-        }
-        // https://w3c.github.io/webdriver/#dfn-table-for-cookie-conversion
-        None => line.push_str("; Path=/"),
-    }
-    if let Some(domain) = cookie.get("domain") {
-        let domain = domain
+    let domain = match cookie.get("domain") {
+        Some(domain) => domain
             .as_str()
-            .ok_or_else(|| invalid("cookie domain must be a string"))?;
-        line.push_str("; Domain=");
-        line.push_str(domain);
-    }
-    for (key, attribute) in [("secure", "; Secure"), ("httpOnly", "; HttpOnly")] {
-        if let Some(flag) = cookie.get(key)
-            && flag
+            .ok_or_else(|| invalid("cookie domain must be a string"))?,
+        None => url
+            .host_str()
+            .ok_or_else(|| invalid("cookie domain is required"))?,
+    };
+    let domain = CookieDomain::from_attribute(domain).ok_or_else(|| {
+        error(
+            400,
+            "invalid cookie domain",
+            "cookie domain is not a valid domain",
+        )
+    })?;
+    let path = match cookie.get("path") {
+        Some(path) => path
+            .as_str()
+            .ok_or_else(|| invalid("cookie path must be a string"))?,
+        None => "/",
+    };
+    let flag = |key: &str| -> Result<bool, (u16, Value)> {
+        match cookie.get(key) {
+            Some(flag) => flag
                 .as_bool()
-                .ok_or_else(|| invalid("cookie flags must be booleans"))?
-        {
-            line.push_str(attribute);
+                .ok_or_else(|| invalid("cookie flags must be booleans")),
+            None => Ok(false),
         }
-    }
-    if let Some(same_site) = cookie.get("sameSite") {
-        let same_site = same_site
-            .as_str()
-            .ok_or_else(|| invalid("cookie sameSite must be a string"))?;
-        if !matches!(same_site, "None" | "Lax" | "Strict") {
-            return Err(invalid("cookie sameSite must be None, Lax, or Strict"));
+    };
+    let secure = flag("secure")?;
+    let http_only = flag("httpOnly")?;
+    let same_site = match cookie.get("sameSite") {
+        Some(same_site) => {
+            match same_site
+                .as_str()
+                .ok_or_else(|| invalid("cookie sameSite must be a string"))?
+            {
+                "None" => SameSite::None,
+                "Lax" => SameSite::Lax,
+                "Strict" => SameSite::Strict,
+                _ => return Err(invalid("cookie sameSite must be None, Lax, or Strict")),
+            }
         }
-        line.push_str("; SameSite=");
-        line.push_str(same_site);
-    }
-    if let Some(expiry) = cookie.get("expiry") {
-        let expiry = expiry
-            .as_u64()
-            .ok_or_else(|| invalid("cookie expiry must be a non-negative integer"))?;
-        if expiry > crate::session::MAX_SAFE_INT {
-            return Err(invalid("cookie expiry is out of range"));
+        None => SameSite::Default,
+    };
+    let expiry = match cookie.get("expiry") {
+        Some(expiry) => {
+            let expiry = expiry
+                .as_u64()
+                .ok_or_else(|| invalid("cookie expiry must be a non-negative integer"))?;
+            if expiry > crate::session::MAX_SAFE_INT {
+                return Err(invalid("cookie expiry is out of range"));
+            }
+            Some(
+                UNIX_EPOCH
+                    .checked_add(Duration::from_secs(expiry))
+                    .ok_or_else(|| invalid("cookie expiry is out of range"))?,
+            )
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        line.push_str("; Max-Age=");
-        line.push_str(&expiry.saturating_sub(now).to_string());
-    }
-    Ok(line)
+        None => None,
+    };
+    Ok(DirectCookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        domain,
+        path: path.to_owned(),
+        secure,
+        http_only,
+        same_site,
+        expiry,
+        partition_key: None,
+    })
 }
 
 // https://w3c.github.io/webdriver/#add-cookie
@@ -2733,10 +2729,6 @@ async fn add_cookie(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u
     };
     let Some(cookie) = parsed.get("cookie") else {
         return error(400, "invalid argument", "cookie is required");
-    };
-    let line = match set_cookie_line(cookie) {
-        Ok(line) => line,
-        Err(reply) => return reply,
     };
     let url = match context_url(&snapshot).await {
         Ok(url) => url,
@@ -2764,12 +2756,13 @@ async fn add_cookie(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u
             );
         }
     }
-    if let Err(reply) = validate_cookie_chars(cookie) {
-        return reply;
-    }
+    let direct = match direct_cookie(cookie, &url) {
+        Ok(direct) => direct,
+        Err(reply) => return reply,
+    };
     match snapshot
         .browser
-        .add_cookie_in(snapshot.tab.user_context(), &line, &url)
+        .set_direct_cookie_in(snapshot.tab.user_context(), &direct)
     {
         Ok(true) => ok(Value::Null),
         Ok(false) => error(500, "unable to set cookie", "the cookie was rejected"),

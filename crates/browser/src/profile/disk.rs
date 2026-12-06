@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use net::{CookieRecord, CookieSameSite};
+use net::{Cookie, CookieDomain, SameSite, Site};
 
 use super::Profile;
 use super::store::ProfileStorage;
@@ -220,7 +220,7 @@ fn restrict(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn encode_cookies(records: &[CookieRecord]) -> String {
+fn encode_cookies(records: &[Cookie]) -> String {
     let mut out = String::from(COOKIES_VERSION);
     out.push('\n');
     for record in records {
@@ -230,7 +230,7 @@ fn encode_cookies(records: &[CookieRecord]) -> String {
         out.push('\t');
         out.push_str(&optional_millis(record.expiry));
         out.push('\t');
-        push_escaped(&mut out, &record.domain);
+        push_escaped(&mut out, record.domain.host());
         out.push('\t');
         push_escaped(&mut out, &record.path);
         out.push('\t');
@@ -238,7 +238,11 @@ fn encode_cookies(records: &[CookieRecord]) -> String {
         out.push('\t');
         out.push_str(&unix_millis(record.last_access).to_string());
         out.push('\t');
-        out.push(if record.host_only { '1' } else { '0' });
+        out.push(if record.domain.is_host_only() {
+            '1'
+        } else {
+            '0'
+        });
         out.push('\t');
         out.push(if record.secure { '1' } else { '0' });
         out.push('\t');
@@ -247,14 +251,14 @@ fn encode_cookies(records: &[CookieRecord]) -> String {
         out.push_str(same_site_token(record.same_site));
         out.push('\t');
         if let Some(key) = &record.partition_key {
-            push_escaped(&mut out, key);
+            push_escaped(&mut out, &key.to_string());
         }
         out.push('\n');
     }
     out
 }
 
-fn parse_cookies(text: &str) -> io::Result<Vec<CookieRecord>> {
+fn parse_cookies(text: &str) -> io::Result<Vec<Cookie>> {
     let mut lines = text.lines();
     let Some(version) = lines.next() else {
         return Err(io::Error::new(
@@ -278,7 +282,7 @@ fn parse_cookies(text: &str) -> io::Result<Vec<CookieRecord>> {
     Ok(records)
 }
 
-fn parse_cookie_line(line: &str) -> io::Result<CookieRecord> {
+fn parse_cookie_line(line: &str) -> io::Result<Cookie> {
     let mut parts = line.split('\t');
     let name = unescape(next_field(&mut parts, "name")?);
     let value = unescape(next_field(&mut parts, "value")?);
@@ -291,8 +295,21 @@ fn parse_cookie_line(line: &str) -> io::Result<CookieRecord> {
     let secure = parse_flag(next_field(&mut parts, "secure")?)?;
     let http_only = parse_flag(next_field(&mut parts, "http_only")?)?;
     let same_site = parse_same_site(next_field(&mut parts, "same_site")?)?;
-    let partition_key = parts.next().map(unescape).filter(|key| !key.is_empty());
-    Ok(CookieRecord {
+    let partition_key = parts
+        .next()
+        .map(unescape)
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            Site::parse(&key)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cookie partition key"))
+        })
+        .transpose()?;
+    let domain = if host_only {
+        CookieDomain::HostOnly(domain)
+    } else {
+        CookieDomain::Domain(domain)
+    };
+    Ok(Cookie {
         name,
         value,
         expiry,
@@ -300,7 +317,6 @@ fn parse_cookie_line(line: &str) -> io::Result<CookieRecord> {
         path,
         created,
         last_access,
-        host_only,
         secure,
         http_only,
         same_site,
@@ -391,21 +407,21 @@ fn parse_flag(raw: &str) -> io::Result<bool> {
     }
 }
 
-fn same_site_token(value: CookieSameSite) -> &'static str {
+fn same_site_token(value: SameSite) -> &'static str {
     match value {
-        CookieSameSite::Strict => "Strict",
-        CookieSameSite::Lax => "Lax",
-        CookieSameSite::None => "None",
-        CookieSameSite::Default => "Default",
+        SameSite::Strict => "Strict",
+        SameSite::Lax => "Lax",
+        SameSite::None => "None",
+        SameSite::Default => "Default",
     }
 }
 
-fn parse_same_site(raw: &str) -> io::Result<CookieSameSite> {
+fn parse_same_site(raw: &str) -> io::Result<SameSite> {
     match raw {
-        "Strict" => Ok(CookieSameSite::Strict),
-        "Lax" => Ok(CookieSameSite::Lax),
-        "None" => Ok(CookieSameSite::None),
-        "Default" => Ok(CookieSameSite::Default),
+        "Strict" => Ok(SameSite::Strict),
+        "Lax" => Ok(SameSite::Lax),
+        "None" => Ok(SameSite::None),
+        "Default" => Ok(SameSite::Default),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "cookie same-site",

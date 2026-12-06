@@ -16,7 +16,7 @@ use crate::transport::native::{HttpEngine, Proxy, TrustedCa};
 use crate::transport::{CallBudget, HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 use bytes::Bytes;
-use cookies::{CookieJar, CookieOp, RetrievalKind, SameSiteCookiePolicy};
+use cookies::{CookieJar, CookieOp, RetrievalKind, SameSiteCookiePolicy, Site};
 use http::header::{self, HeaderName, HeaderValue};
 use http_body::Body as _;
 use percent_encoding::percent_decode_str;
@@ -263,15 +263,19 @@ impl Agent {
             initiator: Some(origin),
             cross_site_redirect: false,
             same_site_policy: SameSiteCookiePolicy::All,
-            partition_key,
+            partition_key: partition_key.and_then(Site::parse),
         }
     }
 
     #[must_use]
     pub fn cookies_for_partition(&self, uri: &Url, partition_key: Option<&str>) -> String {
         let origin = uri.origin();
-        self.jar()
-            .cookie_string(self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key))
+        self.jar().cookie_string(&self.fetch_op(
+            uri,
+            &origin,
+            RetrievalKind::NonHttp,
+            partition_key,
+        ))
     }
 
     #[must_use]
@@ -288,7 +292,7 @@ impl Agent {
         let origin = uri.origin();
         self.jar().store(
             value,
-            self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
+            &self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
         )
     }
 
@@ -302,7 +306,7 @@ impl Agent {
         let origin = uri.origin();
         self.jar().store_script(
             write,
-            self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
+            &self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
         );
     }
 
@@ -315,13 +319,13 @@ impl Agent {
         let origin = uri.origin();
         self.jar().store(
             value,
-            self.fetch_op(uri, &origin, RetrievalKind::Http, None),
+            &self.fetch_op(uri, &origin, RetrievalKind::Http, None),
         )
     }
 
     // https://w3c.github.io/webdriver/#get-all-cookies
     #[must_use]
-    pub fn cookie_records(&self, uri: &Url) -> Vec<crate::CookieRecord> {
+    pub fn cookie_records(&self, uri: &Url) -> Vec<crate::Cookie> {
         self.cookie_records_partition(uri, None)
     }
 
@@ -330,10 +334,10 @@ impl Agent {
         &self,
         uri: &Url,
         partition_key: Option<&str>,
-    ) -> Vec<crate::CookieRecord> {
+    ) -> Vec<crate::Cookie> {
         let origin = uri.origin();
         self.jar()
-            .records_for(self.fetch_op(uri, &origin, RetrievalKind::Http, partition_key))
+            .records_for(&self.fetch_op(uri, &origin, RetrievalKind::Http, partition_key))
     }
 
     // https://cookiestore.spec.whatwg.org/#query-cookies
@@ -342,25 +346,21 @@ impl Agent {
         &self,
         uri: &Url,
         partition_key: Option<&str>,
-    ) -> Vec<crate::CookieRecord> {
+    ) -> Vec<crate::Cookie> {
         let origin = uri.origin();
         self.jar()
-            .records_for(self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key))
+            .records_for(&self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key))
     }
 
     // https://w3c.github.io/webdriver/#get-all-cookies
     #[must_use]
-    pub fn all_cookie_records(&self) -> Vec<crate::CookieRecord> {
+    pub fn all_cookie_records(&self) -> Vec<crate::Cookie> {
         self.jar().all_records(self.clock.now())
     }
 
     // https://w3c.github.io/webdriver/#delete-all-cookies
     pub fn clear_cookies(&self) {
         self.jar().clear();
-    }
-
-    pub fn import_cookies(&self, records: Vec<crate::CookieRecord>) {
-        self.jar().restore(records, self.clock.now());
     }
 
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
@@ -379,9 +379,9 @@ impl Agent {
             initiator: request.initiator.as_ref(),
             cross_site_redirect: false,
             same_site_policy: request.same_site_cookie_policy,
-            partition_key: request.partition_key.as_deref(),
+            partition_key: request.partition_key.as_deref().and_then(Site::parse),
         };
-        let cookie = self.jar().cookie_string(operation);
+        let cookie = self.jar().cookie_string(&operation);
         (!cookie.is_empty()).then_some(cookie)
     }
 
@@ -389,7 +389,7 @@ impl Agent {
         &self,
         identity: &crate::ValidIdentity,
         headers: &mut HeaderMap,
-        operation: CookieOp<'_>,
+        operation: &CookieOp<'_>,
     ) -> Result<(), NetError> {
         headers.remove("cookie");
         let cookie = self.jar().cookie_string(operation);
@@ -523,14 +523,20 @@ impl Agent {
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#section-5.6
     fn store_set_cookie_lines(
         &self,
-        operation: CookieOp<'_>,
+        operation: &CookieOp<'_>,
         lines: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> bool {
         let mut jar = self.jar();
         let now = self.clock.now();
         let mut stored = false;
         for line in lines {
-            stored |= jar.store(line.as_ref(), CookieOp { now, ..operation });
+            stored |= jar.store(
+                line.as_ref(),
+                &CookieOp {
+                    now,
+                    ..operation.clone()
+                },
+            );
         }
         stored
     }
@@ -707,12 +713,12 @@ impl Agent {
             initiator: dial.initiator,
             cross_site_redirect,
             same_site_policy: dial.same_site_cookie_policy,
-            partition_key: dial.partition_key,
+            partition_key: dial.partition_key.and_then(Site::parse),
         };
         let mut hop_headers = hop.headers.clone();
         self.apply_cors_request(dial, hop, &wire, &mut hop_headers, budget.clone())
             .await?;
-        self.prepare_outbound(dial.identity, &mut hop_headers, operation)?;
+        self.prepare_outbound(dial.identity, &mut hop_headers, &operation)?;
         prepare_credentials(dial, url, cross_origin, &mut hop_headers)?;
         let send_credentials =
             crate::cors::credentials_admitted(dial.cors.credentials, cross_origin);
@@ -767,7 +773,7 @@ impl Agent {
         };
         if send_credentials {
             response.cookies_stored = self.store_set_cookie_lines(
-                operation,
+                &operation,
                 response
                     .internal_headers()
                     .get_all("set-cookie")
@@ -859,7 +865,7 @@ impl Request {
             method,
             url,
             headers: HeaderMap::new(),
-            initiator_kind: InitiatorKind::default(),
+            initiator_kind: InitiatorKind::Navigation,
             initiator: None,
             body: None,
             deadline: None,

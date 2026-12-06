@@ -56,29 +56,6 @@ impl WorkerId {
 }
 
 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SharedWorkerSameSiteCookies {
-    All,
-    None,
-}
-
-impl SharedWorkerSameSiteCookies {
-    pub(crate) fn from_idl(value: &str) -> Option<Self> {
-        match value {
-            "all" => Some(Self::All),
-            "none" => Some(Self::None),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn cookie_policy(self) -> net::SameSiteCookiePolicy {
-        match self {
-            Self::All => net::SameSiteCookiePolicy::All,
-            Self::None => net::SameSiteCookiePolicy::NoneOnly,
-        }
-    }
-}
-
 pub(crate) struct CreatedWorker {
     pub(crate) id: WorkerId,
     pub(crate) parent: FrameId,
@@ -91,7 +68,7 @@ pub(crate) struct CreatedWorker {
     pub(crate) credentials: net::cors::CredentialsMode,
     pub(crate) extended_lifetime: bool,
     // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
-    pub(crate) same_site_cookies: SharedWorkerSameSiteCookies,
+    pub(crate) same_site_cookies: net::SameSiteCookiePolicy,
     pub(crate) origin: url::Origin,
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
     pub(crate) worker_origin: url::Origin,
@@ -111,7 +88,7 @@ pub(crate) struct CreatedWorkerOptions {
     pub(crate) shared: bool,
     pub(crate) credentials: net::cors::CredentialsMode,
     pub(crate) extended_lifetime: bool,
-    pub(crate) same_site_cookies: SharedWorkerSameSiteCookies,
+    pub(crate) same_site_cookies: net::SameSiteCookiePolicy,
 }
 
 impl CreatedWorkerOptions {
@@ -121,7 +98,7 @@ impl CreatedWorkerOptions {
             shared: false,
             credentials,
             extended_lifetime: false,
-            same_site_cookies: SharedWorkerSameSiteCookies::All,
+            same_site_cookies: net::SameSiteCookiePolicy::All,
         }
     }
 }
@@ -145,7 +122,7 @@ impl CreatedWorker {
             .flatten()
             .map(|contents| contents.to_string());
         let top_level = doc.top_level.clone().unwrap_or_else(|| doc.origin.clone());
-        let partition_key = net::site_for_origin(&top_level);
+        let partition_key = net::site_for_origin(&top_level).map(|site| site.to_string());
         Self {
             id,
             parent: world.frame(),
@@ -177,7 +154,7 @@ pub(crate) struct SharedWorkerKey {
     pub(crate) url: Url,
     pub(crate) name: String,
     // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
-    pub(crate) same_site_cookies: SharedWorkerSameSiteCookies,
+    pub(crate) same_site_cookies: net::SameSiteCookiePolicy,
 }
 
 impl SharedWorkerKey {
@@ -186,7 +163,7 @@ impl SharedWorkerKey {
         top_level_site: Option<String>,
         url: Url,
         name: String,
-        same_site_cookies: SharedWorkerSameSiteCookies,
+        same_site_cookies: net::SameSiteCookiePolicy,
     ) -> Self {
         Self {
             origin,
@@ -203,7 +180,7 @@ pub(crate) struct SharedWorkerOptions {
     pub(crate) module: bool,
     pub(crate) credentials: net::cors::CredentialsMode,
     pub(crate) extended_lifetime: bool,
-    pub(crate) same_site_cookies: SharedWorkerSameSiteCookies,
+    pub(crate) same_site_cookies: net::SameSiteCookiePolicy,
 }
 
 pub(crate) enum WorkerRequest {
@@ -994,7 +971,7 @@ impl Worker {
             doc.sandbox = created.sandbox;
             doc.referrer_url = created.referrer_url.clone();
             doc.document_referrer = Some(created.referrer_url.clone());
-            doc.same_site_cookie_policy = created.same_site_cookies.cookie_policy();
+            doc.same_site_cookie_policy = created.same_site_cookies;
             // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
             if created.module {
                 doc.state.module_client_origin = Some(created.origin.clone());
@@ -1487,7 +1464,7 @@ impl Worker {
             )
         };
         let mut dial = DialRequest::new(RequestPolicy::Fetch(fetch.options.cors), &url, &origin);
-        dial.cookie_policy = cookie_policy.into();
+        dial.cookie_policy = cookie_policy;
         dial.partition_key = partition_key;
         dial.method = fetch.method;
         dial.body = fetch.body;
@@ -1616,7 +1593,7 @@ fn script_dial_request(created: &CreatedWorker, policy: RequestPolicy) -> DialRe
         url: created.referrer_url.clone(),
     };
     dial.referrer_policy = created.policy.referrer_policy.unwrap_or_default();
-    dial.cookie_policy = created.same_site_cookies.cookie_policy().into();
+    dial.cookie_policy = created.same_site_cookies;
     dial.partition_key.clone_from(&created.partition_key);
     dial.timeout_ms = 30_000;
     dial
@@ -1688,8 +1665,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        BusyGuard, CreatedWorker, NO_DEADLINE, SharedWorkerSameSiteCookies, WorkerDirectory,
-        WorkerId, decode_deadline, encode_deadline,
+        BusyGuard, CreatedWorker, NO_DEADLINE, WorkerDirectory, WorkerId, decode_deadline,
+        encode_deadline,
     };
     use crate::js::{SharedJsRuntime, SharedRuntime, Stop};
     use crate::protocol::{BrowserServices, FrameId, PolicyContainer, SandboxFlags};
@@ -1755,7 +1732,7 @@ mod tests {
             shared: false,
             credentials: net::cors::CredentialsMode::SameOrigin,
             extended_lifetime: false,
-            same_site_cookies: SharedWorkerSameSiteCookies::All,
+            same_site_cookies: net::SameSiteCookiePolicy::All,
             origin: origin.clone(),
             worker_origin: origin.clone(),
             top_level: origin,
