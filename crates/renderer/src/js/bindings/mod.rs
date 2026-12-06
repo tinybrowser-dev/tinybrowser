@@ -3667,6 +3667,57 @@ mod realm_tests {
     }
 
     #[test]
+    fn a_time_value_as_number_does_not_carry_a_rounded_second() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><input id=t type=time><input id=s type=time>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let outcome = realm
+            .eval(
+                r"
+                var time = document.getElementById('t');
+                time.valueAsNumber = 59999.6;
+                var stepped = document.getElementById('s');
+                stepped.value = '00:00:59.999';
+                stepped.step = '0.0006';
+                stepped.stepUp();
+                var date = document.createElement('input');
+                date.type = 'date';
+                date.valueAsNumber = 86400000 + 3600000;
+                var month = document.createElement('input');
+                month.type = 'month';
+                month.valueAsNumber = 1;
+                var week = document.createElement('input');
+                week.type = 'week';
+                week.value = '1970-W02';
+                [
+                  time.value,
+                  stepped.value,
+                  date.value,
+                  month.value,
+                  String(week.valueAsDate.getTime()),
+                  String(month.valueAsDate.getTime()),
+                ].join('|')
+                ",
+            )
+            .expect("value formatting");
+        assert_eq!(
+            outcome,
+            "00:00:59.999|00:00:59.999|1970-01-02|1970-02|345600000|2678400000"
+        );
+    }
+
+    #[test]
     fn replace_document_keeps_cancellations() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();

@@ -5,7 +5,8 @@
 use super::{focus, host_node_id, owning_world, world, world_for_node};
 use crate::dom::forms::{self, PendingEntry, encode_form_bytes, urlencode_form};
 use crate::dom::input::{
-    InputType, NumberBufferState, number_buffer_state, step_mismatch, value_as_number,
+    InputType, NumberBufferState, format_value_as_date, format_value_as_number,
+    format_value_in_units, number_buffer_state, step_mismatch, value_as_date, value_as_number,
     value_in_units,
 };
 use crate::dom::tree::{NodeId, is_html_element};
@@ -86,6 +87,22 @@ pub(super) fn install(_ctx: &Ctx<'_>, globals: &Object<'_>) -> Result<()> {
     globals.set(
         "__tbValueAsNumber",
         crate::js::host_fn::function(globals.ctx(), 2, wrap_value_as_number_js)?,
+    )?;
+    globals.set(
+        "__tbValueAsDate",
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_value_as_date_js)?,
+    )?;
+    globals.set(
+        "__tbFormatValueInUnits",
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_format_value_in_units_js)?,
+    )?;
+    globals.set(
+        "__tbFormatValueAsNumber",
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_format_value_as_number_js)?,
+    )?;
+    globals.set(
+        "__tbFormatValueAsDate",
+        crate::js::host_fn::function(globals.ctx(), 2, wrap_format_value_as_date_js)?,
     )?;
     globals.set(
         "__tbStepMismatch",
@@ -356,6 +373,22 @@ fn value_in_units_js(ctx: Ctx<'_>, type_name: String, text: String) -> Result<Va
 
 fn value_as_number_js(ctx: Ctx<'_>, type_name: String, text: String) -> Result<Value<'_>> {
     optional(value_as_number(input_kind(&type_name), &text), &ctx)
+}
+
+fn value_as_date_js(ctx: Ctx<'_>, type_name: String, text: String) -> Result<Value<'_>> {
+    optional(value_as_date(input_kind(&type_name), &text), &ctx)
+}
+
+fn format_value_in_units_js(_ctx: Ctx<'_>, type_name: String, value: f64) -> String {
+    format_value_in_units(input_kind(&type_name), value)
+}
+
+fn format_value_as_number_js(_ctx: Ctx<'_>, type_name: String, number: f64) -> String {
+    format_value_as_number(input_kind(&type_name), number)
+}
+
+fn format_value_as_date_js(_ctx: Ctx<'_>, type_name: String, milliseconds: f64) -> String {
+    format_value_as_date(input_kind(&type_name), milliseconds)
 }
 
 fn step_mismatch_js<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
@@ -680,6 +713,10 @@ crate::js::host_fn::host_fn!(wrap_parse_float = parse_float(ctx, value: String) 
 crate::js::host_fn::host_fn!(wrap_parse_non_negative_integer_js = parse_non_negative_integer_js(ctx, value: String) -> try Value<'_>);
 crate::js::host_fn::host_fn!(wrap_value_in_units_js = value_in_units_js(ctx, type_name: String, text: String) -> try Value<'_>);
 crate::js::host_fn::host_fn!(wrap_value_as_number_js = value_as_number_js(ctx, type_name: String, text: String) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_value_as_date_js = value_as_date_js(ctx, type_name: String, text: String) -> try Value<'_>);
+crate::js::host_fn::host_fn!(wrap_format_value_in_units_js = format_value_in_units_js(ctx, type_name: String, value: f64) -> String);
+crate::js::host_fn::host_fn!(wrap_format_value_as_number_js = format_value_as_number_js(ctx, type_name: String, number: f64) -> String);
+crate::js::host_fn::host_fn!(wrap_format_value_as_date_js = format_value_as_date_js(ctx, type_name: String, milliseconds: f64) -> String);
 crate::js::host_fn::host_fn!(wrap_step_mismatch_js = step_mismatch_js(ctx, element: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_decimal_scale_js = decimal_scale_js(ctx, value: String) -> try Value<'_>);
 crate::js::host_fn::host_fn!(wrap_default_step_js = default_step_js(ctx, type_name: String) -> try Value<'_>);

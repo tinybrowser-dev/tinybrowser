@@ -1059,93 +1059,10 @@
 
   const DATE_LIKE = new Set(['date', 'month', 'week', 'time', 'datetime-local']);
 
-  const civilFromDays = days => {
-    const z = days + 719468;
-    const era = Math.floor((z >= 0 ? z : z - 146096) / 146097);
-    const dayOfEra = z - era * 146097;
-    const yearOfEra = Math.floor(
-      (dayOfEra - Math.floor(dayOfEra / 1460) + Math.floor(dayOfEra / 36524)
-        - Math.floor(dayOfEra / 146096)) / 365,
-    );
-    const year = yearOfEra + era * 400;
-    const dayOfYear = dayOfEra - (365 * yearOfEra + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100));
-    const mp = Math.floor((5 * dayOfYear + 2) / 153);
-    const day = dayOfYear - Math.floor((153 * mp + 2) / 5) + 1;
-    const month = mp + (mp < 10 ? 3 : -9);
-    return { year: year + (month <= 2 ? 1 : 0), month, day };
-  };
-  const pad = (number, width) => String(number).padStart(width, '0');
-  // https://howardhinnant.github.io/date_algorithms.html#days_from_civil
-  const daysFromCivil = (year, month, day) => {
-    const y = year - (month <= 2 ? 1 : 0);
-    const era = Math.floor((y >= 0 ? y : y - 399) / 400);
-    const yearOfEra = y - era * 400;
-    const dayOfYear = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
-    const dayOfEra = yearOfEra * 365
-      + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
-    return era * 146097 + dayOfEra - 719468;
-  };
-  const weekdayFromDays = days => (((days % 7) + 10) % 7);
-  // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#week-number-of-the-last-day
-  const epochMonday = -3;
-  // https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
-  const representableYear = year => year >= 1 && year <= 275760;
-  const formatDate = days => {
-    const { year, month, day } = civilFromDays(days);
-    return representableYear(year)
-      ? `${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}`
-      : '';
-  };
-  const formatMonth = index => {
-    const months = index + 1970 * 12;
-    const year = Math.floor(months / 12);
-    return representableYear(year)
-      ? `${pad(year, 4)}-${pad((months % 12) + 1, 2)}`
-      : '';
-  };
-  const formatWeek = weeks => {
-    const days = epochMonday + weeks * 7;
-    const { year } = civilFromDays(days + 3);
-    if (!representableYear(year)) return '';
-    const januaryFourth = daysFromCivil(year, 1, 4);
-    const mondayOfWeekOne = januaryFourth - weekdayFromDays(januaryFourth);
-    return `${pad(year, 4)}-W${pad(Math.round((days - mondayOfWeekOne) / 7) + 1, 2)}`;
-  };
-  const formatTime = seconds => {
-    const whole = Math.floor(seconds);
-    const millis = Math.round((seconds - whole) * 1000);
-    const base = `${pad(Math.floor(whole / 3600), 2)}:${pad(Math.floor((whole % 3600) / 60), 2)}`;
-    if (millis === 0 && whole % 60 === 0) return base;
-    const withSeconds = `${base}:${pad(whole % 60, 2)}`;
-    return millis === 0 ? withSeconds : `${withSeconds}.${pad(millis, 3).replace(/0+$/, '')}`;
-  };
-
   // https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
   const valueAsNumberOf = element => {
     const value = host.__tbValueAsNumber(inputType(element), element.value);
     return value === null ? NaN : value;
-  };
-
-  const whole = value => Math.abs(value - Math.round(value)) < 1e-9;
-  const formatValueAsNumber = (type, number) => {
-    switch (type) {
-      case 'number': case 'range': return String(number);
-      case 'date': return whole(number / 86400000) ? formatDate(Math.round(number / 86400000)) : '';
-      case 'month': return whole(number) ? formatMonth(number) : '';
-      case 'week': {
-        if (!whole(number / 86400000)) return '';
-        return formatWeek((Math.round(number / 86400000) - epochMonday) / 7);
-      }
-      case 'time': {
-        const normalized = ((number % 86400000) + 86400000) % 86400000;
-        return formatTime(normalized / 1000);
-      }
-      case 'datetime-local': {
-        const days = Math.floor(number / 86400000);
-        return `${formatDate(days)}T${formatTime((number - days * 86400000) / 1000)}`;
-      }
-      default: return '';
-    }
   };
 
   const setValueAsNumber = (element, value) => {
@@ -1158,7 +1075,7 @@
     if (type !== 'number' && type !== 'range' && !DATE_LIKE.has(type)) {
       throw new DOMException('valueAsNumber is not applicable', 'InvalidStateError');
     }
-    element.value = Number.isNaN(number) ? '' : formatValueAsNumber(type, number);
+    element.value = Number.isNaN(number) ? '' : host.__tbFormatValueAsNumber(type, number);
   };
 
   // https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
@@ -1166,20 +1083,8 @@
   const valueAsDateOf = element => {
     const type = inputType(element);
     if (!DATE_VALUE_TYPES.has(type) || element.value === '') return null;
-    const units = host.__tbValueInUnits(type, element.value);
-    if (units === null) return null;
-    let milliseconds = NaN;
-    if (type === 'date') {
-      milliseconds = units * 86400000;
-    } else if (type === 'month') {
-      const months = units + 1970 * 12;
-      milliseconds = daysFromCivil(Math.floor(months / 12), (months % 12) + 1, 1) * 86400000;
-    } else if (type === 'week') {
-      milliseconds = (epochMonday + units * 7) * 86400000;
-    } else {
-      milliseconds = units * 1000;
-    }
-    return Number.isNaN(milliseconds) ? null : new Date(milliseconds);
+    const milliseconds = host.__tbValueAsDate(type, element.value);
+    return milliseconds === null ? null : new Date(milliseconds);
   };
   const setValueAsDate = (element, value) => {
     const type = inputType(element);
@@ -1191,33 +1096,7 @@
       throw new TypeError('valueAsDate requires a Date');
     }
     const time = value.getTime();
-    if (Number.isNaN(time)) { element.value = ''; return; }
-    if (type === 'date') {
-      element.value = whole(time / 86400000) ? formatDate(Math.round(time / 86400000)) : '';
-    } else if (type === 'month') {
-      const { year, month } = civilFromDays(Math.floor(time / 86400000));
-      element.value = formatMonth((year - 1970) * 12 + month - 1);
-    } else if (type === 'week') {
-      element.value = formatWeek((Math.floor(time / 86400000) - epochMonday) / 7);
-    } else {
-      const normalized = ((time % 86400000) + 86400000) % 86400000;
-      element.value = formatTime(normalized / 1000);
-    }
-  };
-
-  const formatValueInUnit = (type, value) => {
-    switch (type) {
-      case 'number': case 'range': return String(value);
-      case 'date': return formatDate(value);
-      case 'month': return formatMonth(value);
-      case 'week': return formatWeek(value);
-      case 'time': return formatTime(value);
-      case 'datetime-local': {
-        const days = Math.floor(value / 86400);
-        return `${formatDate(days)}T${formatTime(value - days * 86400)}`;
-      }
-      default: return '';
-    }
+    element.value = Number.isNaN(time) ? '' : host.__tbFormatValueAsDate(type, time);
   };
 
   // https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
@@ -1265,7 +1144,7 @@
       const scale = host.__tbDecimalScale(text);
       if (scale === null || scale <= 20) value = Number(value.toFixed(scale ?? 0));
     }
-    element.value = formatValueInUnit(type, value);
+    element.value = host.__tbFormatValueInUnits(type, value);
   };
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#autofill-field

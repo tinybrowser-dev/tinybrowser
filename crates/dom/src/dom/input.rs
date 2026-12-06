@@ -6,8 +6,10 @@ use style::device::Device;
 
 use crate::Parsed;
 use crate::dom::microsyntaxes::{
-    date_value, format_number, local_datetime_value, month_value, time_value, valid_date,
-    valid_float, valid_local_datetime, valid_month, valid_time, valid_week, week_value,
+    date_value, days_from_civil, format_date, format_local_datetime_millis, format_month,
+    format_number, format_time_millis, format_week, format_week_of_days, local_datetime_value,
+    month_from_days, month_value, time_value, valid_date, valid_float, valid_local_datetime,
+    valid_month, valid_time, valid_week, week_start_days, week_value,
 };
 use crate::dom::parse::parse_double;
 use crate::dom::tree::{BlitzId, attr};
@@ -73,6 +75,205 @@ pub fn value_as_number(kind: InputType, text: &str) -> Option<f64> {
         | InputType::Image
         | InputType::Reset
         | InputType::Button => None,
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a Date time value is an f64, so the day count must cross to f64"
+)]
+#[must_use]
+pub fn value_as_date(kind: InputType, text: &str) -> Option<f64> {
+    match kind {
+        InputType::Date => date_value(text).map(|days| days as f64 * 86_400_000.0),
+        InputType::Month => month_value(text).map(|index| {
+            let months = index + 1970 * 12;
+            let year = months.div_euclid(12);
+            let month = months.rem_euclid(12) + 1;
+            days_from_civil(year, month, 1) as f64 * 86_400_000.0
+        }),
+        InputType::Week => {
+            week_value(text).map(|weeks| week_start_days(weeks) as f64 * 86_400_000.0)
+        }
+        InputType::Time => time_value(text).map(|seconds| seconds * 1000.0),
+        InputType::Hidden
+        | InputType::Text
+        | InputType::Search
+        | InputType::Tel
+        | InputType::Url
+        | InputType::Email
+        | InputType::Password
+        | InputType::Color
+        | InputType::Checkbox
+        | InputType::Radio
+        | InputType::File
+        | InputType::Submit
+        | InputType::Image
+        | InputType::Reset
+        | InputType::Button
+        | InputType::DatetimeLocal
+        | InputType::Number
+        | InputType::Range => None,
+    }
+}
+
+fn whole(value: f64) -> bool {
+    (value - value.round()).abs() < 1e-9
+}
+
+// https://tc39.es/ecma262/#sec-numeric-types-number-tostring
+const EXACT_F64_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is truncated, finite, and inside the exact f64 integer range"
+)]
+fn truncate(value: f64) -> Option<i128> {
+    let value = value.trunc();
+    if !value.is_finite() || value.abs() > EXACT_F64_INTEGER {
+        return None;
+    }
+    Some(value as i128)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is floored, finite, and inside the exact f64 integer range"
+)]
+fn floor(value: f64) -> Option<i128> {
+    let value = value.floor();
+    if !value.is_finite() || value.abs() > EXACT_F64_INTEGER {
+        return None;
+    }
+    Some(value as i128)
+}
+
+fn seconds_to_millis(seconds: f64) -> Option<i128> {
+    truncate(seconds * 1000.0)
+}
+
+fn time_of_day_millis(milliseconds: f64) -> String {
+    let Some(milliseconds) = truncate(milliseconds) else {
+        return String::new();
+    };
+    let Ok(milliseconds) = u64::try_from(milliseconds.rem_euclid(86_400_000)) else {
+        return String::new();
+    };
+    format_time_millis(milliseconds)
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
+#[must_use]
+pub fn format_value_as_number(kind: InputType, number: f64) -> String {
+    match kind {
+        InputType::Number | InputType::Range => format_number(number),
+        InputType::Date => floor(number / 86_400_000.0).map_or_else(String::new, format_date),
+        InputType::Month => {
+            if whole(number) {
+                truncate(number).map_or_else(String::new, format_month)
+            } else {
+                String::new()
+            }
+        }
+        InputType::Week => {
+            floor(number / 86_400_000.0).map_or_else(String::new, format_week_of_days)
+        }
+        InputType::Time => time_of_day_millis(number),
+        InputType::DatetimeLocal => {
+            truncate(number).map_or_else(String::new, format_local_datetime_millis)
+        }
+        InputType::Hidden
+        | InputType::Text
+        | InputType::Search
+        | InputType::Tel
+        | InputType::Url
+        | InputType::Email
+        | InputType::Password
+        | InputType::Color
+        | InputType::Checkbox
+        | InputType::Radio
+        | InputType::File
+        | InputType::Submit
+        | InputType::Image
+        | InputType::Reset
+        | InputType::Button => String::new(),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
+#[must_use]
+pub fn format_value_in_units(kind: InputType, value: f64) -> String {
+    match kind {
+        InputType::Number | InputType::Range => format_number(value),
+        InputType::Date => floor(value).map_or_else(String::new, format_date),
+        InputType::Month => {
+            if whole(value) {
+                truncate(value).map_or_else(String::new, format_month)
+            } else {
+                String::new()
+            }
+        }
+        InputType::Week => {
+            if whole(value) {
+                truncate(value).map_or_else(String::new, format_week)
+            } else {
+                String::new()
+            }
+        }
+        InputType::Time => seconds_to_millis(value)
+            .and_then(|millis| u64::try_from(millis).ok())
+            .map_or_else(String::new, format_time_millis),
+        InputType::DatetimeLocal => {
+            seconds_to_millis(value).map_or_else(String::new, format_local_datetime_millis)
+        }
+        InputType::Hidden
+        | InputType::Text
+        | InputType::Search
+        | InputType::Tel
+        | InputType::Url
+        | InputType::Email
+        | InputType::Password
+        | InputType::Color
+        | InputType::Checkbox
+        | InputType::Radio
+        | InputType::File
+        | InputType::Submit
+        | InputType::Image
+        | InputType::Reset
+        | InputType::Button => String::new(),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
+#[must_use]
+pub fn format_value_as_date(kind: InputType, milliseconds: f64) -> String {
+    match kind {
+        InputType::Date => floor(milliseconds / 86_400_000.0).map_or_else(String::new, format_date),
+        InputType::Month => floor(milliseconds / 86_400_000.0)
+            .map_or_else(String::new, |days| format_month(month_from_days(days))),
+        InputType::Week => {
+            floor(milliseconds / 86_400_000.0).map_or_else(String::new, format_week_of_days)
+        }
+        InputType::Time => time_of_day_millis(milliseconds),
+        InputType::Hidden
+        | InputType::Text
+        | InputType::Search
+        | InputType::Tel
+        | InputType::Url
+        | InputType::Email
+        | InputType::Password
+        | InputType::Color
+        | InputType::Checkbox
+        | InputType::Radio
+        | InputType::File
+        | InputType::Submit
+        | InputType::Image
+        | InputType::Reset
+        | InputType::Button
+        | InputType::DatetimeLocal
+        | InputType::Number
+        | InputType::Range => String::new(),
     }
 }
 
@@ -702,7 +903,8 @@ pub fn sync_sanitized_value(document: &mut crate::documents::BlitzDocument, node
 #[cfg(test)]
 mod tests {
     use super::{
-        InputType, NumberBufferState, number_buffer_state, value_as_number, value_in_units,
+        InputType, NumberBufferState, format_value_as_date, format_value_as_number,
+        format_value_in_units, number_buffer_state, value_as_date, value_as_number, value_in_units,
     };
 
     #[test]
@@ -785,5 +987,90 @@ mod tests {
         assert_eq!(value_as_number(InputType::Time, "01:00"), Some(3_600_000.0));
         assert_eq!(value_as_number(InputType::Number, "1.5"), Some(1.5));
         assert_eq!(value_as_number(InputType::Date, "2019-02-29"), None);
+    }
+
+    #[test]
+    fn a_value_as_date_is_midnight_of_the_states_date() {
+        assert_eq!(
+            value_as_date(InputType::Date, "1970-01-02"),
+            Some(86_400_000.0)
+        );
+        assert_eq!(
+            value_as_date(InputType::Month, "1970-02"),
+            Some(31.0 * 86_400_000.0)
+        );
+        assert_eq!(
+            value_as_date(InputType::Week, "1970-W02"),
+            Some(345_600_000.0)
+        );
+        assert_eq!(value_as_date(InputType::Time, "01:00"), Some(3_600_000.0));
+        assert_eq!(
+            value_as_date(InputType::DatetimeLocal, "1970-01-02T00:00"),
+            None
+        );
+        assert_eq!(value_as_date(InputType::Date, "2019-02-29"), None);
+    }
+
+    #[test]
+    fn a_formatted_value_as_number_matches_the_states_unit() {
+        assert_eq!(
+            format_value_as_number(InputType::Date, 86_400_000.0),
+            "1970-01-02"
+        );
+        assert_eq!(
+            format_value_as_number(InputType::Date, 86_400_000.0 + 3_600_000.0),
+            "1970-01-02"
+        );
+        assert_eq!(format_value_as_number(InputType::Month, 1.0), "1970-02");
+        assert_eq!(
+            format_value_as_number(InputType::Week, 345_600_000.0),
+            "1970-W02"
+        );
+        assert_eq!(
+            format_value_as_number(InputType::Time, 59_999.6),
+            "00:00:59.999"
+        );
+        assert_eq!(
+            format_value_as_number(InputType::DatetimeLocal, 90_000_000.0),
+            "1970-01-02T01:00"
+        );
+        assert_eq!(format_value_as_number(InputType::Text, 1.0), "");
+    }
+
+    #[test]
+    fn a_formatted_value_in_units_matches_the_states_unit() {
+        assert_eq!(format_value_in_units(InputType::Date, 1.0), "1970-01-02");
+        assert_eq!(format_value_in_units(InputType::Month, 1.0), "1970-02");
+        assert_eq!(format_value_in_units(InputType::Week, 1.0), "1970-W02");
+        assert_eq!(
+            format_value_in_units(InputType::Time, 59.9996),
+            "00:00:59.999"
+        );
+        assert_eq!(
+            format_value_in_units(InputType::DatetimeLocal, 90_000.0),
+            "1970-01-02T01:00"
+        );
+        assert_eq!(format_value_in_units(InputType::Text, 1.0), "");
+    }
+
+    #[test]
+    fn a_formatted_value_as_date_floors_to_the_states_date() {
+        assert_eq!(
+            format_value_as_date(InputType::Date, 86_400_000.0 + 3_600_000.0),
+            "1970-01-02"
+        );
+        assert_eq!(
+            format_value_as_date(InputType::Month, 31.0 * 86_400_000.0),
+            "1970-02"
+        );
+        assert_eq!(
+            format_value_as_date(InputType::Week, 4.0 * 86_400_000.0),
+            "1970-W02"
+        );
+        assert_eq!(
+            format_value_as_date(InputType::Time, 59_999.6),
+            "00:00:59.999"
+        );
+        assert_eq!(format_value_as_date(InputType::Number, 1.0), "");
     }
 }

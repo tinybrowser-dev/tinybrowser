@@ -203,10 +203,8 @@ pub struct Time {
     pub millis: u64,
 }
 
-fn days_from_civil(year: u64, month: u64, day: u64) -> i128 {
-    let year = i128::from(year);
-    let month = i128::from(month);
-    let day = i128::from(day);
+// https://howardhinnant.github.io/date_algorithms.html#days_from_civil
+pub(crate) fn days_from_civil(year: i128, month: i128, day: i128) -> i128 {
     let year = year - i128::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
@@ -228,7 +226,11 @@ pub fn date_value(value: &str) -> Option<i128> {
     if !(1..=days_in_month(year, month)).contains(&day) {
         return None;
     }
-    Some(days_from_civil(year, month, day))
+    Some(days_from_civil(
+        i128::from(year),
+        i128::from(month),
+        i128::from(day),
+    ))
 }
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-month-string
@@ -263,7 +265,7 @@ pub fn week_value(value: &str) -> Option<i128> {
     if !(1..=weeks).contains(&week) {
         return None;
     }
-    let january_fourth = days_from_civil(year, 1, 4);
+    let january_fourth = days_from_civil(i128::from(year), 1, 4);
     let monday_of_week_one = january_fourth - weekday_from_days(january_fourth);
     Some((monday_of_week_one - EPOCH_MONDAY) / 7 + i128::from(week) - 1)
 }
@@ -371,6 +373,110 @@ pub fn normalized_time(time: Time) -> String {
         String::new()
     };
     format!("{:02}:{:02}{seconds}{fraction}", time.hour, time.minute)
+}
+
+// https://howardhinnant.github.io/date_algorithms.html#civil_from_days
+fn civil_from_days(days: i128) -> (i128, i128, i128) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (year + i128::from(month <= 2), month, day)
+}
+
+fn representable_year(year: i128) -> bool {
+    (1..=275_760).contains(&year)
+}
+
+// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-date-string
+#[must_use]
+pub fn format_date(days: i128) -> String {
+    let (year, month, day) = civil_from_days(days);
+    if !representable_year(year) {
+        return String::new();
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-month-string
+#[must_use]
+pub fn format_month(index: i128) -> String {
+    let months = index + 1970 * 12;
+    let year = months.div_euclid(12);
+    let month = months.rem_euclid(12) + 1;
+    if !representable_year(year) {
+        return String::new();
+    }
+    format!("{year:04}-{month:02}")
+}
+
+// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-month-string
+#[must_use]
+pub(crate) fn month_from_days(days: i128) -> i128 {
+    let (year, month, _) = civil_from_days(days);
+    (year - 1970) * 12 + month - 1
+}
+
+// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-week-string
+#[must_use]
+pub fn format_week_of_days(days: i128) -> String {
+    let (year, _, _) = civil_from_days(days + 3);
+    if !representable_year(year) {
+        return String::new();
+    }
+    let january_fourth = days_from_civil(year, 1, 4);
+    let monday_of_week_one = january_fourth - weekday_from_days(january_fourth);
+    format!(
+        "{year:04}-W{:02}",
+        (days - monday_of_week_one).div_euclid(7) + 1
+    )
+}
+
+// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#week-number-of-the-last-day
+#[must_use]
+pub(crate) fn week_start_days(weeks: i128) -> i128 {
+    EPOCH_MONDAY + weeks * 7
+}
+
+// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-week-string
+#[must_use]
+pub fn format_week(weeks: i128) -> String {
+    format_week_of_days(week_start_days(weeks))
+}
+
+// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-time-string
+#[must_use]
+pub fn format_time_millis(millis: u64) -> String {
+    let hour = millis / 3_600_000;
+    let minute = millis / 60_000 % 60;
+    let second = millis / 1000 % 60;
+    let fraction_digits = millis % 1000;
+    let seconds = if second != 0 || fraction_digits != 0 {
+        format!(":{second:02}")
+    } else {
+        String::new()
+    };
+    let fraction = if fraction_digits != 0 {
+        let fraction = format!("{fraction_digits:03}");
+        format!(".{}", fraction.trim_end_matches('0'))
+    } else {
+        String::new()
+    };
+    format!("{hour:02}:{minute:02}{seconds}{fraction}")
+}
+
+// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-normalized-local-date-and-time-string
+#[must_use]
+pub fn format_local_datetime_millis(millis: i128) -> String {
+    let days = millis.div_euclid(86_400_000);
+    let time = u64::try_from(millis.rem_euclid(86_400_000)).unwrap_or(0);
+    format!("{}T{}", format_date(days), format_time_millis(time))
 }
 
 pub fn authored_decimal_scale(text: &str) -> Option<u32> {
@@ -716,8 +822,9 @@ pub fn range_default(minimum: &Decimal, maximum: &Decimal) -> Decimal {
 #[cfg(test)]
 mod tests {
     use super::{
-        authored_decimal_scale, date_value, local_datetime_value, month_value, time_value,
-        week_value,
+        authored_decimal_scale, date_value, format_date, format_local_datetime_millis,
+        format_month, format_time_millis, format_week, local_datetime_value, month_value,
+        time_value, week_value,
     };
 
     #[test]
@@ -764,6 +871,44 @@ mod tests {
         assert_eq!(local_datetime_value("1970-01-01T00:00"), Some(0.0));
         assert_eq!(local_datetime_value("1970-01-02 01:00"), Some(90_000.0));
         assert_eq!(local_datetime_value("1970-01-01T24:00"), None);
+    }
+
+    #[test]
+    fn a_date_formats_days_since_the_epoch() {
+        assert_eq!(format_date(0), "1970-01-01");
+        assert_eq!(format_date(-1), "1969-12-31");
+        assert_eq!(format_date(16_860), "2016-02-29");
+        assert_eq!(format_date(100_000_000), "275760-09-13");
+        assert_eq!(format_date(200_000_000), "");
+    }
+
+    #[test]
+    fn a_month_formats_months_since_1970_01() {
+        assert_eq!(format_month(0), "1970-01");
+        assert_eq!(format_month(1), "1970-02");
+        assert_eq!(format_month(-1), "1969-12");
+        assert_eq!(format_month(-23_640), "");
+    }
+
+    #[test]
+    fn a_week_formats_weeks_since_the_epoch_monday() {
+        assert_eq!(format_week(0), "1970-W01");
+        assert_eq!(format_week(1), "1970-W02");
+        assert_eq!(format_week(2_400), "2015-W53");
+        assert_eq!(format_week(2_661), "2020-W53");
+    }
+
+    #[test]
+    fn a_time_formats_milliseconds_without_carrying_a_rounded_second() {
+        assert_eq!(format_time_millis(0), "00:00");
+        assert_eq!(format_time_millis(59_999), "00:00:59.999");
+        assert_eq!(format_time_millis(3_723_500), "01:02:03.5");
+    }
+
+    #[test]
+    fn a_local_datetime_formats_days_and_milliseconds() {
+        assert_eq!(format_local_datetime_millis(0), "1970-01-01T00:00");
+        assert_eq!(format_local_datetime_millis(90_000_000), "1970-01-02T01:00");
     }
 
     #[test]
