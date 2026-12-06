@@ -32,6 +32,10 @@ pub(crate) async fn wait_interactive(
                 TabEvent::FrameDomContentLoaded { frame: ready, .. }
                 | TabEvent::FrameLoad { frame: ready, .. },
             )) if ready == frame => return Ok(()),
+            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
+            Ok(Some(TabEvent::SameDocumentNavigation { frame: ready, .. })) if ready == frame => {
+                return Ok(());
+            }
             Ok(Some(TabEvent::NavigationFailed(_))) if frame == FrameId::MAIN => {
                 return Err(ReadinessError::Failed);
             }
@@ -75,5 +79,52 @@ pub(crate) async fn wait_frame_load(
             Ok(None) => return Ok(()),
             Err(_) => return Err(ReadinessError::TimedOut),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fragment(frame: FrameId) -> TabEvent {
+        TabEvent::SameDocumentNavigation {
+            frame,
+            url: "https://example.test/page#fragment".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_completes_on_a_main_frame_fragment_navigation() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(fragment(FrameId::MAIN)).await.expect("send");
+        let result = wait_interactive(FrameId::MAIN, &mut rx, Duration::from_secs(5)).await;
+        assert_eq!(result, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn interactive_completes_on_a_child_frame_fragment_navigation() {
+        let frame = FrameId::new(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(fragment(frame)).await.expect("send");
+        let result = wait_interactive(frame, &mut rx, Duration::from_secs(5)).await;
+        assert_eq!(result, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn interactive_ignores_a_fragment_navigation_in_another_frame() {
+        let frame = FrameId::new(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(fragment(FrameId::new(2))).await.expect("send");
+        let result = wait_interactive(frame, &mut rx, Duration::from_millis(20)).await;
+        assert_eq!(result, Err(ReadinessError::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn complete_for_a_child_frame_completes_on_a_fragment_navigation() {
+        let frame = FrameId::new(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(fragment(frame)).await.expect("send");
+        let result = wait_frame_load(frame, &mut rx, Duration::from_secs(5)).await;
+        assert_eq!(result, Ok(()));
     }
 }

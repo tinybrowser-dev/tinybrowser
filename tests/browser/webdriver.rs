@@ -1115,6 +1115,62 @@ fn bidi_session_roundtrip() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
+#[test]
+fn bidi_navigate_to_a_fragment_completes_for_every_wait_and_frame() {
+    let page = b"<!doctype html><iframe id=f src=/child></iframe>";
+    let child = b"<!doctype html><p>child</p>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/child", ok("text/html", child)),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let tree = bidi.ok("browsingContext.getTree", json!({})).await;
+        let main = tree["contexts"][0]["context"]
+            .as_str()
+            .expect("main context")
+            .to_owned();
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        let frame = bidi.child_context(&main).await;
+        for wait in ["none", "interactive", "complete"] {
+            let target = format!("{origin}/#{wait}");
+            let reply = tokio::time::timeout(
+                Duration::from_secs(10),
+                bidi.ok(
+                    "browsingContext.navigate",
+                    json!({"context": main.as_str(), "url": target, "wait": wait}),
+                ),
+            )
+            .await
+            .expect("a main-frame fragment navigation must not time out");
+            assert_eq!(reply["url"], json!(target), "{wait}: {reply}");
+            bidi.wait_for_value(&main, "location.hash", &format!("#{wait}"))
+                .await;
+
+            let target = format!("{origin}/child#{wait}");
+            let reply = tokio::time::timeout(
+                Duration::from_secs(10),
+                bidi.ok(
+                    "browsingContext.navigate",
+                    json!({"context": frame.as_str(), "url": target, "wait": wait}),
+                ),
+            )
+            .await
+            .expect("an iframe fragment navigation must not time out");
+            assert_eq!(reply["url"], json!(target), "{wait}: {reply}");
+            bidi.wait_for_value(&frame, "location.hash", &format!("#{wait}"))
+                .await;
+        }
+    });
+}
+
 struct Bidi {
     socket: BidiSocket,
     next_id: u64,
@@ -1156,6 +1212,56 @@ impl Bidi {
             json!({"context": context, "url": url, "wait": "complete"}),
         )
         .await;
+    }
+
+    async fn child_context(&mut self, root: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let tree = self
+                .ok(
+                    "browsingContext.getTree",
+                    json!({"root": root, "maxDepth": 1}),
+                )
+                .await;
+            if let Some(context) = tree["contexts"][0]["children"]
+                .as_array()
+                .and_then(|children| children.first())
+                .and_then(|child| child["context"].as_str())
+            {
+                return context.to_owned();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the iframe never appeared: {tree}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_for_value(&mut self, context: &str, expression: &str, expected: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let value = self
+                .ok(
+                    "script.evaluate",
+                    json!({
+                        "expression": expression,
+                        "target": {"context": context},
+                        "awaitPromise": false,
+                        "resultOwnership": "none",
+                    }),
+                )
+                .await["result"]["value"]
+                .clone();
+            if value == json!(expected) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{context}: {expression} never became {expected}: last {value}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn open_tab(&mut self, user_context: &str, url: &str) -> String {
