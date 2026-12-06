@@ -8,9 +8,7 @@ use url::Url;
 
 use super::{DialContext, Document, QueuedDial, Task};
 use crate::dom::tree::NodeId;
-use crate::js::modules::{
-    DynamicImportError, FetchedModule, ModuleFetchInputs, module_fetch_inputs,
-};
+use crate::js::modules::{FetchedModule, ModuleError, ModuleFetchInputs, module_fetch_inputs};
 use crate::protocol::{DialOutcome, ResponseBody};
 use crate::task_queue::{RealmId, TaskSource};
 
@@ -77,6 +75,7 @@ pub(super) enum ModuleRoot {
 enum ModuleStep {
     Declare(Url),
     Immediate(Url),
+    Failed(Url),
     Fetch {
         url: Url,
         referrer: Url,
@@ -134,6 +133,7 @@ impl Document {
                     base_line: line,
                     inline: true,
                     requests,
+                    error: None,
                 },
             );
         }
@@ -170,19 +170,26 @@ impl Document {
             match step {
                 ModuleStep::Declare(url) => {
                     if let Err(error) = self.expand_module_job(id, &url) {
-                        self.fail_module_job(id, error);
+                        self.store_module_error(&url, &error);
+                        self.fail_module_job(id, &error);
                         return;
                     }
                 }
                 ModuleStep::Immediate(url) => {
                     if self.load_immediate_module(id, &url).is_err() {
-                        self.fail_module_job(id, DynamicImportError::Fetch);
+                        self.fail_module_job(id, &ModuleError::Fetch);
                         return;
                     }
                     if let Err(error) = self.expand_module_job(id, &url) {
-                        self.fail_module_job(id, error);
+                        self.store_module_error(&url, &error);
+                        self.fail_module_job(id, &error);
                         return;
                     }
+                }
+                ModuleStep::Failed(url) => {
+                    let error = self.stored_module_error(&url).unwrap_or(ModuleError::Fetch);
+                    self.fail_module_job(id, &error);
+                    return;
                 }
                 ModuleStep::Fetch {
                     url,
@@ -201,7 +208,7 @@ impl Document {
                         )
                         .is_err()
                     {
-                        self.fail_module_job(id, DynamicImportError::Fetch);
+                        self.fail_module_job(id, &ModuleError::Fetch);
                         return;
                     }
                 }
@@ -232,6 +239,18 @@ impl Document {
             // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
             if job.waiting.contains(&request.url) {
                 continue;
+            }
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+            if self
+                .world
+                .borrow()
+                .doc()
+                .state
+                .module_map
+                .error(&request.url)
+                .is_some()
+            {
+                return ModuleStep::Failed(request.url);
             }
             let entry = {
                 let world = self.world.borrow();
@@ -269,11 +288,7 @@ impl Document {
         }
     }
 
-    fn expand_module_job(
-        &mut self,
-        id: ModuleJobId,
-        url: &Url,
-    ) -> Result<(), crate::js::modules::DynamicImportError> {
+    fn expand_module_job(&mut self, id: ModuleJobId, url: &Url) -> Result<(), ModuleError> {
         let realm = self
             .module_fetches
             .jobs
@@ -429,16 +444,13 @@ impl Document {
                 base_line: 0,
                 inline: false,
                 requests: None,
+                error: None,
             },
         );
         Ok(())
     }
 
-    fn declare_module_requests(
-        &mut self,
-        realm: RealmId,
-        url: &Url,
-    ) -> Result<(), crate::js::modules::DynamicImportError> {
+    fn declare_module_requests(&mut self, realm: RealmId, url: &Url) -> Result<(), ModuleError> {
         self.realm_js(realm)
             .ok_or_else(engine_declaration_error)?
             .declare_module(url.as_str())
@@ -482,7 +494,7 @@ impl Document {
         let blocked = outcome.final_url != *request_url
             && self.response_url_blocked(&outcome.final_url, request_url, destination, element);
         let ResponseBody::Bytes(source) = outcome.body else {
-            self.fail_module_jobs(&jobs, DynamicImportError::Fetch);
+            self.fail_module_jobs(&jobs, &ModuleError::Fetch);
             return;
         };
         // https://www.w3.org/TR/SRI/#verify-integrity
@@ -493,7 +505,7 @@ impl Document {
             || !crate::js::javascript_module_mime(outcome.content_type.as_deref())
             || !integrity_ok
         {
-            self.fail_module_jobs(&jobs, DynamicImportError::Fetch);
+            self.fail_module_jobs(&jobs, &ModuleError::Fetch);
             return;
         }
         let referrer_policy = net::ReferrerPolicy::from_header(
@@ -518,6 +530,7 @@ impl Document {
                     base_line: 0,
                     inline: false,
                     requests: None,
+                    error: None,
                 },
             );
         }
@@ -539,7 +552,7 @@ impl Document {
         }
     }
 
-    pub(super) fn fail_module_job(&mut self, id: ModuleJobId, error: DynamicImportError) {
+    pub(super) fn fail_module_job(&mut self, id: ModuleJobId, error: &ModuleError) {
         let Some(job) = self.module_fetches.jobs.get(&id) else {
             return;
         };
@@ -554,13 +567,13 @@ impl Document {
         self.fail_module_jobs(&jobs.into_iter().collect::<Vec<_>>(), error);
     }
 
-    fn fail_module_jobs(&mut self, jobs: &[ModuleJobId], error: DynamicImportError) {
+    fn fail_module_jobs(&mut self, jobs: &[ModuleJobId], error: &ModuleError) {
         for id in jobs {
-            self.finish_module_job_by_id(*id, Some(error));
+            self.finish_module_job_by_id(*id, Some(error.clone()));
         }
     }
 
-    fn finish_module_job_by_id(&mut self, id: ModuleJobId, error: Option<DynamicImportError>) {
+    fn finish_module_job_by_id(&mut self, id: ModuleJobId, error: Option<ModuleError>) {
         let Some(job) = self.module_fetches.jobs.remove(&id) else {
             return;
         };
@@ -568,13 +581,17 @@ impl Document {
             jobs.retain(|job| *job != id);
             !jobs.is_empty()
         });
+        if let Some(error) = &error {
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+            self.store_module_error(&job.name, error);
+        }
         self.finish_module_job(job, error);
         // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
         self.retry_pending_module_evals();
         self.maybe_finish_document_end();
     }
 
-    fn finish_module_job(&mut self, job: ModuleJob, error: Option<DynamicImportError>) {
+    fn finish_module_job(&mut self, job: ModuleJob, error: Option<ModuleError>) {
         match job.continuation {
             ModuleContinuation::Deferred { element } => {
                 self.settle_deferred_module(element, job.name, error.is_some());
@@ -634,7 +651,7 @@ impl Document {
                 if !self.element_in_document(element) {
                     return;
                 }
-                if error.is_some_and(|error| error == DynamicImportError::Fetch) {
+                if matches!(error, Some(ModuleError::Fetch)) {
                     self.tasks
                         .push(TaskSource::DomManipulation, Task::NodeError(element));
                 } else {
@@ -653,6 +670,23 @@ impl Document {
                     None => js.finish_dynamic_import(token, &basename, &specifier),
                 });
             }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    fn stored_module_error(&self, url: &Url) -> Option<ModuleError> {
+        self.world.borrow().doc().state.module_map.error(url)
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    fn store_module_error(&self, url: &Url, error: &ModuleError) {
+        if let ModuleError::Script(value) = error {
+            self.world
+                .borrow()
+                .doc_mut()
+                .state
+                .module_map
+                .set_error(url.clone(), value.clone());
         }
     }
 
@@ -746,8 +780,8 @@ impl Document {
     }
 }
 
-fn engine_declaration_error() -> crate::js::modules::DynamicImportError {
-    DynamicImportError::Parse
+fn engine_declaration_error() -> ModuleError {
+    ModuleError::Fetch
 }
 
 fn push_module_requests(
