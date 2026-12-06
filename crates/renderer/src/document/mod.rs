@@ -604,8 +604,6 @@ pub(crate) struct Document {
 struct PendingModuleEval {
     element: crate::dom::tree::NodeId,
     name: Url,
-    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-    load_fired: bool,
 }
 
 enum DeferredModule {
@@ -613,6 +611,11 @@ enum DeferredModule {
         element: crate::dom::tree::NodeId,
     },
     Ready {
+        element: crate::dom::tree::NodeId,
+        name: Url,
+    },
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    ErrorToRethrow {
         element: crate::dom::tree::NodeId,
         name: Url,
     },
@@ -4235,6 +4238,21 @@ impl Document {
                     }
                     self.adopt_js_work();
                 }
+                DeferredModule::ErrorToRethrow { element, name } => {
+                    if !self.element_in_document(element) {
+                        continue;
+                    }
+                    self.record_event(RendererEvent::ScriptFailed);
+                    self.report_module_error(&name);
+                    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                    if self.module_script_from_external_file(element) {
+                        self.tasks.push(
+                            crate::task_queue::TaskSource::DomManipulation,
+                            crate::document::Task::NodeLoad(element),
+                        );
+                    }
+                    self.adopt_js_work();
+                }
                 DeferredModule::Ready { element, name } => {
                     if self.element_in_document(element) {
                         self.eval_deferred_module(element, &name);
@@ -4245,6 +4263,14 @@ impl Document {
         self.deferred_modules = waiting;
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+    fn report_module_error(&mut self, name: &Url) {
+        let realm = self.world.borrow().realm_id();
+        if let Some(js) = self.realm_js(realm) {
+            js.report_module_error(name.as_str());
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
     fn eval_deferred_module(&mut self, element: crate::dom::tree::NodeId, name: &Url) {
         let external = self.module_script_from_external_file(element);
@@ -4253,10 +4279,10 @@ impl Document {
             // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
             Err(crate::js::ModuleEvalError::Link) => {
                 self.record_event(RendererEvent::ScriptFailed);
-                self.tasks.push(
-                    crate::task_queue::TaskSource::DomManipulation,
-                    crate::document::Task::NodeError(element),
-                );
+                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                if external {
+                    self.fire_js(|js| js.fire_node_load(element));
+                }
             }
             Err(crate::js::ModuleEvalError::Runtime) => {
                 self.record_event(RendererEvent::ScriptFailed);
@@ -4279,7 +4305,6 @@ impl Document {
                 self.pending_module_evals.push(PendingModuleEval {
                     element,
                     name: name.clone(),
-                    load_fired: external,
                 });
             }
         }
@@ -4294,17 +4319,8 @@ impl Document {
         let pending = std::mem::take(&mut self.pending_module_evals);
         for eval in pending {
             match self.eval_module_script(eval.element, &eval.name) {
-                Err(crate::js::ModuleEvalError::Link) => {
-                    self.record_event(RendererEvent::ScriptFailed);
-                    if !eval.load_fired {
-                        self.tasks.push(
-                            crate::task_queue::TaskSource::DomManipulation,
-                            crate::document::Task::NodeError(eval.element),
-                        );
-                    }
-                }
                 // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block — the load event already fired when evaluation started.
-                Err(crate::js::ModuleEvalError::Runtime) => {
+                Err(crate::js::ModuleEvalError::Link | crate::js::ModuleEvalError::Runtime) => {
                     self.record_event(RendererEvent::ScriptFailed);
                 }
                 Ok(()) => {}
@@ -5016,5 +5032,187 @@ mod tests {
             .eval_in(FrameId::MAIN, "window.__ok")
             .expect("eval later module");
         assert_eq!(ok, "1");
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    #[test]
+    fn module_script_parse_errors_report_to_window_and_fire_load() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <script>
+                        window.__errors = [];
+                        window.__elementErrors = 0;
+                        window.__loads = 0;
+                        window.addEventListener('error', event => __errors.push(event.error));
+                        </script>
+                        <script type="module" src="data:text/javascript,(" onerror="__elementErrors++" onload="__loads++"></script>
+                        <script type="module" src="data:text/javascript,(" onerror="__elementErrors++" onload="__loads++"></script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "[__errors.length, __errors[0] === __errors[1], __errors[0] instanceof SyntaxError, __elementErrors, __loads].join(':')",
+            )
+            .expect("module parse error report");
+        assert_eq!(
+            result, "2:true:true:0:2",
+            "a parse error must reject with the stored error and report it to the global, not fire the element error"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    #[test]
+    fn dynamic_module_script_parse_error_reports_to_window_and_fires_load() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br"<!doctype html>
+                        <script>
+                        window.__errors = [];
+                        window.__elementErrors = 0;
+                        window.__loads = 0;
+                        window.addEventListener('error', event => __errors.push(event.error));
+                        const script = document.createElement('script');
+                        script.type = 'module';
+                        script.src = 'data:text/javascript,(';
+                        script.onerror = () => __elementErrors++;
+                        script.onload = () => __loads++;
+                        document.head.appendChild(script);
+                        </script>"
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "[__errors.length, __errors[0] instanceof SyntaxError, __elementErrors, __loads].join(':')",
+            )
+            .expect("async module parse error report");
+        assert_eq!(
+            result, "1:true:0:1",
+            "an async module script parse error must report to the global and fire load, not fire the element error"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+    #[test]
+    fn module_link_errors_report_to_window_and_fire_load() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/modules".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <script>
+                        window.__errors = [];
+                        window.__elementErrors = 0;
+                        window.__loads = 0;
+                        window.addEventListener('error', event => __errors.push(event.error));
+                        </script>
+                        <script type="module" src="data:text/javascript,import%20%7Bmissing%7D%20from%20%22data:text/javascript,export%20const%20x%3D1%22" onerror="__elementErrors++" onload="__loads++"></script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "[__errors.length, __errors[0] instanceof SyntaxError, __elementErrors, __loads].join(':')",
+            )
+            .expect("module link error report");
+        assert_eq!(
+            result, "1:true:0:1",
+            "a link error must report to the global and fire load, not fire the element error"
+        );
+    }
+
+    // https://w3c.github.io/webappsec-csp/#should-block-request
+    #[test]
+    fn csp_blocks_a_data_module_import() {
+        let mut engine = Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        "https://example.test/csp".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: TabState::default(),
+                    body: br#"<!doctype html>
+                        <meta http-equiv="content-security-policy" content="script-src 'unsafe-inline'">
+                        <script>
+                        window.__outcome = 'pending';
+                        import('data:text/javascript,window.__loaded = 1').then(
+                            () => { __outcome = 'loaded'; },
+                            error => { __outcome = error.name; });
+                        </script>"#
+                        .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                "[__outcome, typeof window.__loaded].join(':')",
+            )
+            .expect("csp module import");
+        assert_eq!(
+            result, "TypeError:undefined",
+            "a data: module import must pass the same CSP check as an http module import"
+        );
     }
 }

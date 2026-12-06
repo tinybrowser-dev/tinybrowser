@@ -726,17 +726,22 @@ pub(crate) fn prefetch_inline_module(
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
 pub(super) enum ModuleEvalFailure {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-    Link,
+    Link(Option<rquickjs::Persistent<rquickjs::Value<'static>>>),
     Runtime(rquickjs::Persistent<rquickjs::Value<'static>>),
     Pending,
 }
 
+fn caught_exception(ctx: &Ctx<'_>) -> Option<rquickjs::Persistent<rquickjs::Value<'static>>> {
+    let caught = ctx.catch();
+    (!caught.is_undefined()).then(|| rquickjs::Persistent::save(ctx, caught))
+}
+
 pub(super) fn eval_cached(ctx: &Ctx<'_>, name: &str) -> std::result::Result<(), ModuleEvalFailure> {
-    let (module, _) = declare_cached(ctx, name).map_err(|_| {
-        let _ = ctx.catch();
-        ModuleEvalFailure::Link
-    })?;
-    let (_, promise) = module.eval().map_err(|_| ModuleEvalFailure::Link)?;
+    let (module, _) =
+        declare_cached(ctx, name).map_err(|_| ModuleEvalFailure::Link(caught_exception(ctx)))?;
+    let (_, promise) = module
+        .eval()
+        .map_err(|_| ModuleEvalFailure::Link(caught_exception(ctx)))?;
     match promise.finish::<()>() {
         Ok(()) => Ok(()),
         // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script

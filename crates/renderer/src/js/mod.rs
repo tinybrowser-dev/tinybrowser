@@ -866,19 +866,39 @@ impl JsRealm {
         .map_err(|_| ModuleEvalError::Runtime)?;
         match std::mem::replace(&mut outcome, Ok(())) {
             Ok(()) => Ok(()),
-            Err(modules::ModuleEvalFailure::Link) => Err(ModuleEvalError::Link),
+            Err(modules::ModuleEvalFailure::Link(exception)) => {
+                if let Some(exception) = exception {
+                    self.report_module_exception(name, &exception);
+                }
+                Err(ModuleEvalError::Link)
+            }
             Err(modules::ModuleEvalFailure::Pending) => Err(ModuleEvalError::Pending),
             Err(modules::ModuleEvalFailure::Runtime(exception)) => {
-                self.context.with(|ctx| {
-                    if let Ok(caught) = exception.restore(&ctx) {
-                        // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
-                        let (base_line, filename) =
-                            modules::module_error_location(&self.world.borrow(), name);
-                        bindings::report_exception_value(&ctx, caught, base_line, &filename);
-                    }
-                });
+                self.report_module_exception(name, &exception);
                 Err(ModuleEvalError::Runtime)
             }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+    fn report_module_exception(&self, name: &str, exception: &Persistent<Value<'static>>) {
+        self.context.with(|ctx| {
+            if let Ok(caught) = exception.clone().restore(&ctx) {
+                let (base_line, filename) =
+                    modules::module_error_location(&self.world.borrow(), name);
+                bindings::report_exception_value(&ctx, caught, base_line, &filename);
+            }
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+    pub(crate) fn report_module_error(&self, name: &str) {
+        let error = match url::Url::parse(name) {
+            Ok(url) => self.world.borrow().doc().state.module_map.error(&url),
+            Err(_) => None,
+        };
+        if let Some(modules::ModuleError::Script(exception)) = error {
+            self.report_module_exception(name, &exception);
         }
     }
 

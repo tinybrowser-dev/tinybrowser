@@ -74,7 +74,10 @@ pub(super) enum ModuleRoot {
 
 enum ModuleStep {
     Declare(Url),
-    Immediate(Url),
+    Immediate {
+        url: Url,
+        root: bool,
+    },
     Failed(Url),
     Fetch {
         url: Url,
@@ -175,7 +178,12 @@ impl Document {
                         return;
                     }
                 }
-                ModuleStep::Immediate(url) => {
+                ModuleStep::Immediate { url, root } => {
+                    let allowed = root && root_checked || self.module_request_allowed(id, &url);
+                    if !allowed {
+                        self.fail_module_job(id, &ModuleError::Fetch);
+                        return;
+                    }
                     if self.load_immediate_module(id, &url).is_err() {
                         self.fail_module_job(id, &ModuleError::Fetch);
                         return;
@@ -274,7 +282,10 @@ impl Document {
                 }
                 None if request.url.scheme() == "data" || request.url.scheme() == "blob" => {
                     job.visited.insert(request.url.clone());
-                    return ModuleStep::Immediate(request.url);
+                    return ModuleStep::Immediate {
+                        url: request.url,
+                        root: request.root,
+                    };
                 }
                 None => {
                     return ModuleStep::Fetch {
@@ -332,11 +343,11 @@ impl Document {
         if url.scheme() != "http" && url.scheme() != "https" {
             return Err(());
         }
-        let (element, inputs, delays_load) = {
+        let (inputs, delays_load) = {
             let Some(job) = self.module_fetches.jobs.get(&id) else {
                 return Err(());
             };
-            (job.element, job.inputs.clone(), job.delays_load)
+            (job.inputs.clone(), job.delays_load)
         };
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
         if let Some(waiters) = self.module_fetches.flights.get_mut(url) {
@@ -346,31 +357,9 @@ impl Document {
             }
             return Ok(());
         }
-        if !(root && root_checked) {
-            let target = element.or_else(|| self.document_node());
-            let violations = {
-                let world = self.world.borrow();
-                let doc = world.doc();
-                inputs.csp.check_request(
-                    &inputs.initiator,
-                    &doc.document_url,
-                    url,
-                    inputs.destination,
-                    Some(crate::csp::ScriptRequest {
-                        nonce: &inputs.nonce,
-                        parser_inserted: false,
-                        integrity: "",
-                    }),
-                )
-            };
-            if !violations.is_empty()
-                && let Some(target) = target
-            {
-                self.fire_csp_violations(target, &violations);
-            }
-            if crate::csp::blocks(&violations) {
-                return Err(());
-            }
+        let allowed = root && root_checked || self.module_request_allowed(id, url);
+        if !allowed {
+            return Err(());
         }
         let request = if root {
             inputs.root_request(url)
@@ -401,6 +390,39 @@ impl Document {
             job.waiting.insert(url.clone());
         }
         Ok(())
+    }
+
+    // https://w3c.github.io/webappsec-csp/#should-block-request
+    fn module_request_allowed(&mut self, id: ModuleJobId, url: &Url) -> bool {
+        let Some((element, inputs)) = self
+            .module_fetches
+            .jobs
+            .get(&id)
+            .map(|job| (job.element, job.inputs.clone()))
+        else {
+            return false;
+        };
+        let violations = {
+            let world = self.world.borrow();
+            let doc = world.doc();
+            inputs.csp.check_request(
+                &inputs.initiator,
+                &doc.document_url,
+                url,
+                inputs.destination,
+                Some(crate::csp::ScriptRequest {
+                    nonce: &inputs.nonce,
+                    parser_inserted: false,
+                    integrity: "",
+                }),
+            )
+        };
+        if !violations.is_empty()
+            && let Some(target) = element.or_else(|| self.document_node())
+        {
+            self.fire_csp_violations(target, &violations);
+        }
+        !crate::csp::blocks(&violations)
     }
 
     fn load_immediate_module(&mut self, id: ModuleJobId, url: &Url) -> Result<(), ()> {
@@ -457,7 +479,7 @@ impl Document {
             .map(|_| ())
     }
 
-    fn realm_js(&self, realm: RealmId) -> Option<&crate::js::JsRealm> {
+    pub(super) fn realm_js(&self, realm: RealmId) -> Option<&crate::js::JsRealm> {
         if self.world.borrow().realm_id() == realm {
             self.js.as_ref()
         } else {
@@ -594,31 +616,41 @@ impl Document {
     fn finish_module_job(&mut self, job: ModuleJob, error: Option<ModuleError>) {
         match job.continuation {
             ModuleContinuation::Deferred { element } => {
-                self.settle_deferred_module(element, job.name, error.is_some());
+                self.settle_deferred_module(element, job.name, error.as_ref());
             }
             ModuleContinuation::DynamicScript { element } => {
                 if !self.element_in_document(element) {
                     return;
                 }
-                if error.is_some() {
-                    self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                    self.tasks
-                        .push(TaskSource::DomManipulation, Task::NodeError(element));
-                    return;
+                match error {
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+                    Some(ModuleError::Script(_)) => {
+                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
+                        self.report_module_error(&job.name);
+                        // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                        if self.module_script_from_external_file(element) {
+                            self.tasks
+                                .push(TaskSource::DomManipulation, Task::NodeLoad(element));
+                        }
+                        self.adopt_js_work();
+                        return;
+                    }
+                    Some(ModuleError::Fetch) => {
+                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
+                        self.tasks
+                            .push(TaskSource::DomManipulation, Task::NodeError(element));
+                        return;
+                    }
+                    None => {}
                 }
                 let external = self.module_script_from_external_file(element);
                 match self.with_neutralized_document(element, |this| {
                     this.eval_module_script(element, &job.name)
                 }) {
                     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-                    Err(crate::js::ModuleEvalError::Link) => {
+                    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                    Err(crate::js::ModuleEvalError::Link | crate::js::ModuleEvalError::Runtime) => {
                         self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                        self.tasks
-                            .push(TaskSource::DomManipulation, Task::NodeError(element));
-                    }
-                    Err(crate::js::ModuleEvalError::Runtime) => {
-                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                        // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
                         if external {
                             self.tasks
                                 .push(TaskSource::DomManipulation, Task::NodeLoad(element));
@@ -640,7 +672,6 @@ impl Document {
                         self.pending_module_evals.push(super::PendingModuleEval {
                             element,
                             name: job.name.clone(),
-                            load_fired: external,
                         });
                     }
                 }
@@ -690,7 +721,7 @@ impl Document {
         }
     }
 
-    fn settle_deferred_module(&mut self, element: NodeId, name: Url, failed: bool) {
+    fn settle_deferred_module(&mut self, element: NodeId, name: Url, error: Option<&ModuleError>) {
         if let Some(module) = self.deferred_modules.iter_mut().find(|module| {
             matches!(
                 module,
@@ -698,10 +729,13 @@ impl Document {
                     if *waiting == element
             )
         }) {
-            *module = if failed {
-                super::DeferredModule::Failed(element)
-            } else {
-                super::DeferredModule::Ready { element, name }
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-module-script-error-to-rethrow
+            *module = match error {
+                None => super::DeferredModule::Ready { element, name },
+                Some(ModuleError::Script(_)) => {
+                    super::DeferredModule::ErrorToRethrow { element, name }
+                }
+                Some(ModuleError::Fetch) => super::DeferredModule::Failed(element),
             };
         }
     }
