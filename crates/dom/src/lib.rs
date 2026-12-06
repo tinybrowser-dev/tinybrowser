@@ -47,7 +47,7 @@ pub struct Parsed {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring
     pub url: Option<String>,
     // https://encoding.spec.whatwg.org/#dom-document-characterset
-    pub character_set: &'static str,
+    pub character_set: &'static encoding_rs::Encoding,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     pub script_lines: std::collections::HashMap<blitz_traits::node_id::NodeId, u32>,
 }
@@ -69,7 +69,7 @@ impl Parsed {
             xml_document: content_type != "text/html",
             ready_state: ReadyState::Complete,
             url: None,
-            character_set: "UTF-8",
+            character_set: encoding_rs::UTF_8,
             script_lines: std::collections::HashMap::new(),
         }
     }
@@ -85,7 +85,7 @@ impl Parsed {
             xml_document: false,
             ready_state: ReadyState::Loading,
             url: None,
-            character_set: "UTF-8",
+            character_set: encoding_rs::UTF_8,
             script_lines: std::collections::HashMap::new(),
         }
     }
@@ -106,7 +106,7 @@ pub fn parse_html(input: &str, mut config: blitz_dom::DocumentConfig) -> Parsed 
         xml_document: false,
         ready_state: ReadyState::Loading,
         url: None,
-        character_set: "UTF-8",
+        character_set: encoding_rs::UTF_8,
         script_lines: std::collections::HashMap::new(),
     };
     crate::dom::forms::initialize_controls(&mut parsed);

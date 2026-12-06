@@ -183,9 +183,9 @@
       const value = this.getAttribute('href');
       return value === null ? null : host.__tbUSVString(value);
     };
-    const base = function() { return host.__tbUSVString(document.baseURI); };
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url
-    const charset = function() { return host.__tbUSVString(document.charset); };
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#resolving-urls
+    // https://url.spec.whatwg.org/#concept-url-parser
     for (const proto of [table.HTMLAnchorElement, table.HTMLAreaElement]) {
       for (const name of Object.keys(parts)) {
         const index = parts[name];
@@ -193,7 +193,7 @@
           get: function() {
             const href = hrefValue.call(this);
             if (href === null) return name === 'protocol' ? ':' : '';
-            const values = host.__tbUrlParts(href, base.call(this), charset.call(this));
+            const values = host.__tbElementUrlParts(this, href);
             if (values === null || values === undefined) {
               return name === 'protocol' ? ':' : '';
             }
@@ -206,8 +206,8 @@
           descriptor.set = function(value) {
             const href = hrefValue.call(this);
             if (href === null) return;
-            const result = host.__tbUrlSetPart(
-              href, base.call(this), index, host.__tbUSVString(value), charset.call(this));
+            const result = host.__tbElementUrlSetPart(
+              this, href, index, host.__tbUSVString(value));
             if (result !== null && result !== undefined) this.setAttribute('href', result);
           };
         }

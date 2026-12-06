@@ -2123,9 +2123,9 @@ pub(super) fn document_character_set(ctx: &Ctx<'_>, id: NodeId) -> &'static str 
             world
                 .borrow()
                 .document(id)
-                .map(|parsed| parsed.character_set)
+                .map(|parsed| parsed.character_set.name())
         })
-        .unwrap_or("UTF-8")
+        .unwrap_or(encoding_rs::UTF_8.name())
 }
 
 pub(super) fn element_by_id<'js>(ctx: &Ctx<'js>, root: NodeId, id: &str) -> Result<Value<'js>> {

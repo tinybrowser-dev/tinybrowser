@@ -134,7 +134,7 @@ impl CspState {
 }
 
 pub(super) struct ResponseStage {
-    pub(super) character_set: &'static str,
+    pub(super) character_set: &'static encoding_rs::Encoding,
     pub(super) content_type: Option<String>,
     pub(super) policy: Option<PolicyContainer>,
     pub(super) creator_secure_context: Option<bool>,
@@ -148,7 +148,7 @@ pub(super) struct ResponseStage {
 impl Default for ResponseStage {
     fn default() -> Self {
         Self {
-            character_set: "UTF-8",
+            character_set: encoding_rs::UTF_8,
             content_type: None,
             policy: None,
             creator_secure_context: None,
@@ -168,7 +168,7 @@ impl ResponseStage {
         self.sniff_header.clear();
         self.apply_mime_sniff = false;
         self.mime_guard = crate::sniff::MimeGuard::default();
-        self.character_set = "UTF-8";
+        self.character_set = encoding_rs::UTF_8;
     }
 
     pub(super) fn stage_head(&mut self, head: &ResponseHead, top_level: bool) {

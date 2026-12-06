@@ -2034,7 +2034,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn start_streaming_parser(&mut self) {
         let mut parsed = Parsed::empty_html(self.blitz_config());
-        parsed.character_set = "UTF-8";
+        parsed.character_set = encoding_rs::UTF_8;
         if let Some(header) = self.response.content_type.as_deref() {
             parsed.content_type = crate::xml::document_content_type(header);
         }
@@ -2135,7 +2135,7 @@ impl Document {
         self.csp.set_reporting_endpoints(endpoints);
     }
 
-    fn set_character_set(&mut self, encoding: &'static str) {
+    fn set_character_set(&mut self, encoding: &'static encoding_rs::Encoding) {
         self.response.character_set = encoding;
         let world = self.world.borrow();
         if let Some(mut parsed) = world.main_document_mut() {
@@ -2149,7 +2149,7 @@ impl Document {
             return;
         };
         let text = decoder.push(bytes);
-        if let Some(encoding) = decoder.encoding_name() {
+        if let Some(encoding) = decoder.encoding() {
             self.set_character_set(encoding);
         }
         self.write_text(&text);

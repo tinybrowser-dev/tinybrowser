@@ -1,11 +1,11 @@
 // https://html.spec.whatwg.org/multipage/links.html#url-decomposition-idl-attributes
 
-use rquickjs::{Ctx, Result};
+use rquickjs::{Ctx, Result, Value};
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use encoding_rs::EncoderResult;
+use encoding_rs::{EncoderResult, Encoding};
 use url::quirks;
 
 const PROTOCOL: u32 = 0;
@@ -22,11 +22,19 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = super::bridge::object(ctx)?;
     bridge.set(
         "__tbUrlParts",
-        crate::js::host_fn::function(ctx, 3, wrap_url_parts)?,
+        crate::js::host_fn::function(ctx, 2, wrap_url_parts)?,
     )?;
     bridge.set(
         "__tbUrlSetPart",
-        crate::js::host_fn::function(ctx, 5, wrap_url_set_part)?,
+        crate::js::host_fn::function(ctx, 4, wrap_url_set_part)?,
+    )?;
+    bridge.set(
+        "__tbElementUrlParts",
+        crate::js::host_fn::function(ctx, 2, wrap_element_url_parts)?,
+    )?;
+    bridge.set(
+        "__tbElementUrlSetPart",
+        crate::js::host_fn::function(ctx, 4, wrap_element_url_set_part)?,
     )?;
     bridge.set(
         "__tbParseParams",
@@ -39,18 +47,44 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn url_parts(spec: String, base: String, label: String) -> Option<Vec<String>> {
-    parts(&spec, &base, &label)
+// https://url.spec.whatwg.org/#concept-url-parser
+fn url_parts(spec: String, base: String) -> Option<Vec<String>> {
+    parts(&spec, &base, encoding_rs::UTF_8)
 }
 
-fn url_set_part(
+// https://url.spec.whatwg.org/#concept-url-parser
+fn url_set_part(spec: String, base: String, part: u32, value: String) -> Option<String> {
+    set_part(&spec, &base, part, &value, encoding_rs::UTF_8)
+}
+
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#resolving-urls
+fn element_url_parts<'js>(ctx: Ctx<'js>, element: Value<'js>, spec: String) -> Option<Vec<String>> {
+    let (base, encoding) = element_document_url(&ctx, &element)?;
+    parts(&spec, &base, encoding)
+}
+
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#resolving-urls
+fn element_url_set_part<'js>(
+    ctx: Ctx<'js>,
+    element: Value<'js>,
     spec: String,
-    base: String,
     part: u32,
     value: String,
-    label: String,
 ) -> Option<String> {
-    set_part(&spec, &base, part, &value, &label)
+    let (base, encoding) = element_document_url(&ctx, &element)?;
+    set_part(&spec, &base, part, &value, encoding)
+}
+
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#resolving-urls
+fn element_document_url<'js>(
+    ctx: &Ctx<'js>,
+    element: &Value<'js>,
+) -> Option<(String, &'static Encoding)> {
+    let id = crate::js::bindings::host_node_id(ctx, element)?;
+    let world = crate::js::bindings::world(ctx).ok()?;
+    let world = world.borrow();
+    let encoding = world.document(id)?.character_set;
+    Some((world.document_base_url_of(id), encoding))
 }
 
 fn url_parse_params(input: String) -> Vec<Vec<String>> {
@@ -61,8 +95,10 @@ fn url_serialize_params(pairs: Vec<Vec<String>>) -> String {
     serialize_params(&pairs)
 }
 
-crate::js::host_fn::host_fn!(wrap_url_parts = url_parts(spec: String, base: String, label: String) -> Option<Vec<String>>);
-crate::js::host_fn::host_fn!(wrap_url_set_part = url_set_part(spec: String, base: String, part: u32, value: String, label: String) -> Option<String>);
+crate::js::host_fn::host_fn!(wrap_url_parts = url_parts(spec: String, base: String) -> Option<Vec<String>>);
+crate::js::host_fn::host_fn!(wrap_url_set_part = url_set_part(spec: String, base: String, part: u32, value: String) -> Option<String>);
+crate::js::host_fn::host_fn!(wrap_element_url_parts = element_url_parts(ctx, element: Value<'js>, spec: String) -> Option<Vec<String>>);
+crate::js::host_fn::host_fn!(wrap_element_url_set_part = element_url_set_part(ctx, element: Value<'js>, spec: String, part: u32, value: String) -> Option<String>);
 crate::js::host_fn::host_fn!(wrap_url_parse_params = url_parse_params(input: String) -> Vec<Vec<String>>);
 crate::js::host_fn::host_fn!(wrap_url_serialize_params = url_serialize_params(pairs: Vec<Vec<String>>) -> String);
 
@@ -84,8 +120,8 @@ fn serialize_params(pairs: &[Vec<String>]) -> String {
     serializer.finish()
 }
 
-fn parts(spec: &str, base: &str, label: &str) -> Option<Vec<String>> {
-    let url = resolve(spec, base, label)?;
+fn parts(spec: &str, base: &str, encoding: &'static encoding_rs::Encoding) -> Option<Vec<String>> {
+    let url = resolve(spec, base, encoding)?;
     Some(vec![
         format!("{}:", url.scheme()),
         url.username().to_owned(),
@@ -106,8 +142,14 @@ fn parts(spec: &str, base: &str, label: &str) -> Option<Vec<String>> {
 }
 
 // https://url.spec.whatwg.org/#concept-basic-url-parser
-fn set_part(spec: &str, base: &str, part: u32, value: &str, label: &str) -> Option<String> {
-    let mut url = resolve(spec, base, label)?;
+fn set_part(
+    spec: &str,
+    base: &str,
+    part: u32,
+    value: &str,
+    encoding: &'static encoding_rs::Encoding,
+) -> Option<String> {
+    let mut url = resolve(spec, base, encoding)?;
     // https://url.spec.whatwg.org/#concept-basic-url-parser
     let stripped = strip_ascii_tab_newline(value);
     let changed = match part {
@@ -174,8 +216,7 @@ fn strip_ascii_tab_newline(value: &str) -> Cow<'_, str> {
 }
 
 // https://url.spec.whatwg.org/#concept-basic-url-parser
-fn resolve(spec: &str, base: &str, label: &str) -> Option<url::Url> {
-    let encoding = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+fn resolve(spec: &str, base: &str, encoding: &'static encoding_rs::Encoding) -> Option<url::Url> {
     url::Url::parse(base)
         .ok()
         .and_then(|base| encoding_parse_url(spec, &base, encoding))

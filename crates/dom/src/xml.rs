@@ -67,7 +67,7 @@ fn parse_with_config(
         xml_document,
         ready_state,
         url: None,
-        character_set: "UTF-8",
+        character_set: encoding_rs::UTF_8,
         script_lines: std::collections::HashMap::new(),
     };
     // https://html.spec.whatwg.org/multipage/input.html#the-input-element
@@ -105,7 +105,7 @@ fn parser_error_document(
         xml_document,
         ready_state,
         url: None,
-        character_set: "UTF-8",
+        character_set: encoding_rs::UTF_8,
         script_lines: std::collections::HashMap::new(),
     }
 }

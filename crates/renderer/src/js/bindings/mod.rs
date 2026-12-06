@@ -698,10 +698,9 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
 // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
 fn worker_script_url(world: &World, href: &str, base: &str) -> Option<String> {
     let base = url::Url::parse(base).ok()?;
-    let encoding = world.main_document().map_or(encoding_rs::UTF_8, |parsed| {
-        encoding_rs::Encoding::for_label(parsed.character_set.as_bytes())
-            .unwrap_or(encoding_rs::UTF_8)
-    });
+    let encoding = world
+        .main_document()
+        .map_or(encoding_rs::UTF_8, |parsed| parsed.character_set);
     crate::js::url_parts::encoding_parse_url(href, &base, encoding)
         .map(|url| url.as_str().to_owned())
 }

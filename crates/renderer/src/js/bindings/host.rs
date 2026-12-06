@@ -1020,8 +1020,7 @@ pub(crate) fn reflect_url_string(
         };
         let raw =
             crate::dom::tree::attr(&parsed.document.base, id.node, content).map(str::to_owned);
-        let encoding = encoding_rs::Encoding::for_label(parsed.character_set.as_bytes())
-            .unwrap_or(encoding_rs::UTF_8);
+        let encoding = parsed.character_set;
         (raw, encoding)
     };
     let Some(raw) = raw else {

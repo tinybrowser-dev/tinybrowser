@@ -8,7 +8,7 @@ host.__tbUSVString = __tbIDLUSVString;
 // https://html.spec.whatwg.org/multipage/links.html#url-decomposition-idl-attributes
 // https://url.spec.whatwg.org/#dom-url-url
 const __tbUrlPart = (href, index) => {
-  const values = host.__tbUrlParts(href, href, 'utf-8');
+  const values = host.__tbUrlParts(href, href);
   return values === null || values === undefined ? null : values[index];
 };
 const __tbRefreshUrlParams = url => {
@@ -22,7 +22,7 @@ const __tbRefreshUrlParams = url => {
 };
 const __tbSetUrlPart = (url, index, value) => {
   const result = host.__tbUrlSetPart(
-    __tbUrlState(url).href, __tbUrlState(url).href, index, value, 'utf-8');
+    __tbUrlState(url).href, __tbUrlState(url).href, index, value);
   if (result !== null && result !== undefined) {
     __tbUrlState(url).href = result;
     __tbRefreshUrlParams(url);
@@ -73,7 +73,7 @@ globalThis.URL = class URL {
       const url = this;
       __tbParamsState(params).sync = value => {
         const result = host.__tbUrlSetPart(
-          __tbUrlState(url).href, __tbUrlState(url).href, 7, String(value), 'utf-8');
+          __tbUrlState(url).href, __tbUrlState(url).href, 7, String(value));
         if (result !== null && result !== undefined) __tbUrlState(url).href = result;
       };
       __tbUrlState(this).searchParams = params;

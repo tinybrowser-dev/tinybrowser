@@ -4660,6 +4660,50 @@ mod messaging_tests {
         assert_eq!((clipped.width, clipped.height), (40, 30));
     }
 
+    // https://html.spec.whatwg.org/multipage/links.html#url-decomposition-idl-attributes
+    #[test]
+    fn anchor_decomposition_uses_the_owner_document_base_and_encoding() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        Url::parse("https://example.test/anchors").expect("mount URL"),
+                        Some("text/html; charset=Shift_JIS".to_owned()),
+                        None,
+                    ),
+                    tab: crate::protocol::TabState::default(),
+                    body: br"
+                        <!doctype html><script>
+                        var other = document.implementation.createHTMLDocument('');
+                        var base = other.createElement('base');
+                        base.setAttribute('href', 'https://other.test/dir/page');
+                        other.head.appendChild(base);
+                        var anchor = other.createElement('a');
+                        anchor.setAttribute('href', 'x?q=\u65E5');
+                        window.__anchor = [
+                          document.characterSet,
+                          anchor.hostname,
+                          anchor.pathname,
+                          anchor.search,
+                        ].join('|');
+                        </script>
+                    "
+                    .to_vec(),
+                },
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let outcome = engine
+            .eval_in(FrameId::MAIN, "window.__anchor")
+            .expect("anchor probe");
+        assert_eq!(
+            outcome, "Shift_JIS|other.test|/dir/x|?q=%E6%97%A5",
+            "the anchor must resolve against its owner document, not the realm's document"
+        );
+    }
+
     #[test]
     fn web_assembly_memory_validates_its_descriptor() {
         let mut engine = engine();

@@ -38,28 +38,23 @@ impl ResponseDecoder {
         output
     }
 
-    pub(crate) fn encoding_name(&self) -> Option<&'static str> {
-        self.encoding.map(character_set_name)
+    pub(crate) fn encoding(&self) -> Option<&'static encoding_rs::Encoding> {
+        self.encoding
     }
 
-    pub(crate) fn finish(mut self) -> (String, &'static str) {
+    pub(crate) fn finish(mut self) -> (String, &'static encoding_rs::Encoding) {
         if let Some(decoder) = &mut self.decoder {
-            let name = character_set_name(self.encoding.unwrap_or(encoding_rs::UTF_8));
-            return (decode_chunk(decoder, &[], true), name);
+            let encoding = self.encoding.unwrap_or(encoding_rs::UTF_8);
+            return (decode_chunk(decoder, &[], true), encoding);
         }
         let (encoding, bom_len) = sniff_encoding(&self.pending, self.content_type.as_deref(), true)
             .unwrap_or((encoding_rs::WINDOWS_1252, 0));
-        let name = character_set_name(encoding);
         let mut decoder = encoding.new_decoder_without_bom_handling();
         (
             decode_chunk(&mut decoder, &self.pending[bom_len..], true),
-            name,
+            encoding,
         )
     }
-}
-
-fn character_set_name(encoding: &'static encoding_rs::Encoding) -> &'static str {
-    encoding.name()
 }
 
 fn decode_chunk(decoder: &mut encoding_rs::Decoder, bytes: &[u8], last: bool) -> String {
