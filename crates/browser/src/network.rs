@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use dial::body::{BodyEvent, BodyReader};
+use dial::body::{BodyEvent, BodyMode, BodyReader};
 use dial::{Admission, BodySink, DialHead, Dialer, HttpCache, StreamInput, StreamStart};
 use net::{Agent, AgentOptions, InitiatorKind, Method, Request, Transport};
 use renderer::{DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId};
@@ -1070,7 +1070,12 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
     rt::spawn(async move {
         let _permits = permits;
         let collect = store.is_some() || integrity.is_some();
-        let mut reader = BodyReader::new(response, integrity, collect).await;
+        let mode = if collect {
+            BodyMode::Buffer { integrity }
+        } else {
+            BodyMode::Stream
+        };
+        let mut reader = BodyReader::new(response, mode).await;
         loop {
             match reader.next().await {
                 BodyEvent::Chunk(chunk) => {

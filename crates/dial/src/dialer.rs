@@ -11,7 +11,7 @@ use net::{
 };
 use url::Url;
 
-use crate::body::{BodyEvent, BodyReader};
+use crate::body::{BodyEvent, BodyMode, BodyReader};
 use crate::cache::{CacheDecision, HttpCache, Validators};
 use crate::{
     DialHead, dial_failure, outbound_request, refused_redirect, sent_headers, watch_redirects,
@@ -263,7 +263,13 @@ impl Dialer {
         let body = if head.null_body() {
             ResponseBody::Bytes(Vec::new())
         } else {
-            let mut reader = BodyReader::new(response, request.integrity.clone(), true).await;
+            let mut reader = BodyReader::new(
+                response,
+                BodyMode::Buffer {
+                    integrity: request.integrity.clone(),
+                },
+            )
+            .await;
             loop {
                 match reader.next().await {
                     BodyEvent::Chunk(_) => {}

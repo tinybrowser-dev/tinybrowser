@@ -10,21 +10,25 @@ pub enum BodyEvent {
     Failed(DialFailure),
 }
 
+// https://fetch.spec.whatwg.org/#concept-response-body
+pub enum BodyMode {
+    Stream,
+    Buffer { integrity: Option<String> },
+}
+
 pub struct BodyReader {
     body: net::Body,
-    integrity: Option<String>,
-    collect: bool,
+    mode: BodyMode,
     collected: Vec<u8>,
     total: usize,
 }
 
 impl BodyReader {
     #[must_use]
-    pub async fn new(response: net::Response, integrity: Option<String>, collect: bool) -> Self {
+    pub async fn new(response: net::Response, mode: BodyMode) -> Self {
         Self {
             body: response.into_body().await,
-            integrity,
-            collect,
+            mode,
             collected: Vec::new(),
             total: 0,
         }
@@ -37,13 +41,15 @@ impl BodyReader {
                 if self.total > MAX_RESPONSE_BODY_BYTES {
                     return BodyEvent::Failed(DialFailure::Limit);
                 }
-                if self.collect {
+                if let BodyMode::Buffer { .. } = self.mode {
                     self.collected.extend_from_slice(&chunk);
                 }
                 BodyEvent::Chunk(chunk)
             }
             Ok(None) => {
-                if let Some(integrity) = self.integrity.as_deref()
+                if let BodyMode::Buffer {
+                    integrity: Some(integrity),
+                } = &self.mode
                     && !integrity_verifies(integrity, &self.collected)
                 {
                     return BodyEvent::Failed(DialFailure::Connect);
@@ -93,6 +99,10 @@ mod tests {
     }
 
     async fn read_all(body: Bytes, integrity: Option<String>) -> BodyEvent {
+        read_all_with_mode(body, BodyMode::Buffer { integrity }).await
+    }
+
+    async fn read_all_with_mode(body: Bytes, mode: BodyMode) -> BodyEvent {
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(FixedTransport(body)) as Arc<dyn Transport>,
@@ -102,7 +112,7 @@ mod tests {
             url::Url::parse("https://example.test/res").unwrap(),
         );
         let response = agent.send(request).await.expect("send");
-        let mut reader = BodyReader::new(response, integrity, true).await;
+        let mut reader = BodyReader::new(response, mode).await;
         loop {
             match reader.next().await {
                 BodyEvent::Chunk(_) => {}
@@ -130,6 +140,12 @@ mod tests {
         let oversized = Bytes::from(vec![0u8; MAX_RESPONSE_BODY_BYTES + 1]);
         let capped = read_all(oversized, None).await;
         assert!(matches!(capped, BodyEvent::Failed(DialFailure::Limit)));
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_keeps_no_bytes() {
+        let streamed = read_all_with_mode(Bytes::from_static(b"hi"), BodyMode::Stream).await;
+        assert!(matches!(streamed, BodyEvent::Done(ref data) if data.is_empty()));
     }
 
     #[test]
