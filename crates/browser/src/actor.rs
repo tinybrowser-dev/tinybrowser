@@ -1386,20 +1386,18 @@ impl Tab {
         Ok(())
     }
 
+    // https://html.spec.whatwg.org/multipage/dom.html#dom-document-title
     async fn document_title(&mut self, frame: FrameId) -> String {
         if self.renderer.is_none() {
             return String::new();
         }
-        match execute_script(
-            self,
-            frame,
-            renderer::ScriptSource::Browser("String(document.title)".to_owned()),
-            None,
-        )
-        .await
+        match self
+            .renderer_request(RendererCommand::DocumentState { frame })
+            .await
+            .and_then(reply_document_state)
         {
-            Ok(RemoteValue::String(title)) => title,
-            _ => String::new(),
+            Ok(state) => state.title,
+            Err(_) => String::new(),
         }
     }
 

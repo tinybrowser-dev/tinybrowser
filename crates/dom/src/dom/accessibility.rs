@@ -141,7 +141,8 @@ impl AxBuilder<'_> {
         };
         match kind {
             Kind::Document => {
-                let name = document_title(self.base(), node);
+                let title = self.parsed.title().to_string_lossy().into_owned();
+                let name = (!title.is_empty()).then_some(title);
                 if !self.reserve() {
                     return;
                 }
@@ -1572,50 +1573,6 @@ fn index_for_labels(base: &BaseDocument, root: BlitzId) -> HashMap<String, Vec<B
         }
     }
     map
-}
-
-fn document_title(base: &BaseDocument, root: BlitzId) -> Option<String> {
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        let Some(tree) = base.get_node(current) else {
-            continue;
-        };
-        if let Some(element) = tree.data.downcast_element()
-            && element.name.ns == html_namespace()
-        {
-            match element.name.local.as_str() {
-                "template" => continue,
-                "title" => {
-                    let text = collapse_ws(&raw_text(base, current));
-                    return (!text.is_empty()).then_some(text);
-                }
-                _ => {}
-            }
-        }
-        stack.extend(tree.children.iter().rev());
-    }
-    None
-}
-
-fn raw_text(base: &BaseDocument, root: BlitzId) -> String {
-    let mut text = String::new();
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        let Some(tree) = base.get_node(current) else {
-            continue;
-        };
-        match &tree.data {
-            NodeData::Text(data) => text.push_str(&data.content),
-            NodeData::Element(_) => {
-                if current != root && is_pruned(base, current) {
-                    continue;
-                }
-                stack.extend(tree.flat_children().iter().rev().copied());
-            }
-            _ => {}
-        }
-    }
-    text
 }
 
 fn collapse_ws(input: &str) -> String {

@@ -1485,6 +1485,8 @@ pub(crate) struct DocumentState {
     pub(crate) html_parsers: HashMap<u32, crate::html_parse::HtmlParser>,
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script the tokenizer finished before the realm existed.
     pub(crate) pending_inline_script: Option<(u32, BlitzNodeId)>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#realms-settings-objects-global-objects — the parser met a script or an event handler content attribute before the realm existed.
+    pub(crate) realm_needed: bool,
     // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
     pub(crate) script_nesting_level: usize,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
@@ -1582,6 +1584,7 @@ impl DocumentState {
         self.form_past_names.borrow_mut().clear();
         self.html_parsers.clear();
         self.pending_inline_script = None;
+        self.realm_needed = false;
         self.script_nesting_level = 0;
         self.throw_on_dynamic_markup_insertion = 0;
         self.ignore_opens_during_unload = 0;

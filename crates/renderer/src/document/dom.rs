@@ -322,10 +322,13 @@ impl Document {
                 Some(realm) => realm,
                 None => return Ok(DomReply::Resolved { object: None }),
             },
-            None => match self.js.as_ref() {
-                Some(realm) => realm,
-                None => return Ok(DomReply::Resolved { object: None }),
-            },
+            None => {
+                self.ensure_js()?;
+                match self.js.as_ref() {
+                    Some(realm) => realm,
+                    None => return Ok(DomReply::Resolved { object: None }),
+                }
+            }
         };
         let object = realm.intern_node(node).map_err(|error| TabError::Dom {
             message: error.to_string(),

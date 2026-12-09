@@ -410,6 +410,9 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
     let Some(script) = kind else {
         return true;
     };
+    if world.borrow().realm_context.is_none() {
+        world.borrow().doc_mut().state.realm_needed = true;
+    }
     match script {
         Script::Classic(ScriptElementSource::Inline { .. }) => {
             let Some(realm_context) = world.borrow().realm_context.clone() else {
@@ -660,12 +663,22 @@ fn process_inserted(
     }
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     let context = world.borrow().realm_context.clone();
-    if let Some(context) = context {
-        for node in inserted.iter().filter(|node| node.handler) {
-            context.with(|ctx| {
-                let _ = crate::js::install_parsed_handlers(&ctx, node.id);
-            });
+    match context {
+        Some(context) => {
+            for node in inserted.iter().filter(|node| node.handler) {
+                context.with(|ctx| {
+                    let _ = crate::js::install_parsed_handlers(&ctx, node.id);
+                });
+            }
         }
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#child-navigable — a child document can script its parent's WindowProxy.
+        None if inserted
+            .iter()
+            .any(|node| node.handler || matches!(node.kind, InsertedKind::Iframe)) =>
+        {
+            world.borrow().doc_mut().state.realm_needed = true;
+        }
+        None => {}
     }
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
     let options: Vec<blitz_traits::node_id::NodeId> = inserted

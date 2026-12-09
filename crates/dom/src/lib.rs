@@ -35,6 +35,8 @@ pub struct DocumentLoadState {
     pub url: String,
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
     pub origin: protocol::SerializedOrigin,
+    // https://html.spec.whatwg.org/multipage/dom.html#dom-document-title
+    pub title: String,
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loops

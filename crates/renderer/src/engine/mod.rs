@@ -1174,6 +1174,9 @@ impl Engine {
             ready_state: world.main_ready_state(),
             url: world.doc().document_url.as_str().to_owned(),
             origin: crate::protocol::SerializedOrigin::from(&world.doc().origin),
+            title: world.main_document().map_or_else(String::new, |parsed| {
+                parsed.title().to_string_lossy().into_owned()
+            }),
         })
     }
 
@@ -3342,6 +3345,93 @@ mod messaging_tests {
             tab: crate::protocol::TabState::default(),
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    fn realm_after_load(body: &str) -> bool {
+        let mut engine = engine();
+        engine
+            .mount_frame(FrameId::MAIN, &mount("https://example.test/", body))
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine.frames[&FrameId::MAIN].has_realm()
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#realms-settings-objects-global-objects
+    #[test]
+    fn a_page_without_script_never_creates_a_realm() {
+        assert!(!realm_after_load(
+            "<!doctype html><title>card</title><style>h1{color:red}</style><h1>Hello</h1>"
+        ));
+        assert!(!realm_after_load(
+            "<!doctype html><script type=text/template>not script</script><p>x</p>"
+        ));
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
+    #[test]
+    fn a_script_or_a_handler_attribute_creates_the_realm_while_parsing() {
+        assert!(realm_after_load(
+            "<!doctype html><p>x</p><script>1</script>"
+        ));
+        assert!(realm_after_load(
+            "<!doctype html><p>x</p><script src=data:,1></script>"
+        ));
+        assert!(realm_after_load(
+            "<!doctype html><button onclick=1>x</button>"
+        ));
+        assert!(realm_after_load(
+            "<!doctype html><iframe srcdoc=x></iframe>"
+        ));
+    }
+
+    // https://w3c.github.io/navigation-timing/#marking-navigation-timing
+    #[test]
+    fn a_realm_created_after_load_still_sees_the_navigation_entry() {
+        let (mut engine, clock) = clocked_engine();
+        let page = mount("https://example.test/", "<!doctype html><p>x</p>");
+        engine
+            .open_body(FrameId::MAIN, &page.head, &page.tab)
+            .expect("open body");
+        engine.write_body(FrameId::MAIN, &page.body).expect("body");
+        clock.advance_ms(7);
+        engine.end_body(FrameId::MAIN).expect("end body");
+        let _ready = engine.drain_ready();
+        assert!(!engine.frames[&FrameId::MAIN].has_realm());
+        clock.advance_ms(5000);
+        let load_end: f64 = engine
+            .eval_in(
+                FrameId::MAIN,
+                "performance.getEntriesByType('navigation')[0].loadEventEnd",
+            )
+            .expect("eval")
+            .parse()
+            .expect("number");
+        assert_eq!(
+            load_end, 7.0,
+            "the entry keeps the load time, not the realm creation time"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
+    #[test]
+    fn a_handler_parsed_before_the_realm_still_runs() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><body onload=\"window.__loaded = 'yes'\"><p>x</p></body>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__loaded")
+                .expect("eval"),
+            "yes"
+        );
     }
 
     // https://drafts.csswg.org/web-animations-1/#timeline-current-time

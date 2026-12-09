@@ -830,11 +830,11 @@
     __tbNavigationId = navigationData.id;
     __tbArray.push(__tbBuffers.navigation.buffer, __tbNavigationEntry);
   }
-  host.__tbQueueNavigationTiming = () => {
+  host.__tbQueueNavigationTiming = (loadEventEnd) => {
     if (__tbNavigationEntry === null) return;
     const navigationData = __tbEntryData.get(__tbNavigationEntry);
     // https://w3c.github.io/navigation-timing/#performancenavigationtiming
-    navigationData.loadEventEnd = __tbNow();
+    navigationData.loadEventEnd = loadEventEnd;
     navigationData.loadEventStart = navigationData.loadEventEnd;
     navigationData.domComplete = navigationData.loadEventEnd;
     navigationData.duration = navigationData.loadEventEnd;

@@ -1380,10 +1380,10 @@ impl JsRealm {
     }
 
     // https://w3c.github.io/navigation-timing/#marking-navigation-timing
-    pub(crate) fn fire_navigation_timing_entry(&self) -> Result<(), JsError> {
+    pub(crate) fn fire_navigation_timing_entry(&self, load_event_end: f64) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
-                bindings::queue_navigation_timing_entry(&ctx)?;
+                bindings::queue_navigation_timing_entry(&ctx, load_event_end)?;
                 Ok(())
             })
         })
@@ -1483,7 +1483,7 @@ impl JsRealm {
     // https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
     pub(crate) fn queue_resource_timing(
         &self,
-        entry: bindings::ResourceTiming<'_>,
+        entry: &bindings::ResourceTiming,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {

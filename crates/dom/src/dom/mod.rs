@@ -12,6 +12,7 @@ pub mod parse;
 pub mod range;
 pub mod serialization;
 pub mod text;
+pub mod title;
 pub mod tree;
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task

@@ -2,9 +2,9 @@
 
 use rquickjs::{Ctx, Function, Result};
 
-pub(crate) struct ResourceTiming<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) initiator_type: &'a str,
+pub(crate) struct ResourceTiming {
+    pub(crate) name: String,
+    pub(crate) initiator_type: &'static str,
     pub(crate) start_time: f64,
     pub(crate) end_time: f64,
     pub(crate) response_status: u16,
@@ -13,14 +13,14 @@ pub(crate) struct ResourceTiming<'a> {
     pub(crate) tao_passed: bool,
 }
 
-pub(crate) fn queue_resource_timing(ctx: &Ctx<'_>, entry: ResourceTiming<'_>) -> Result<()> {
+pub(crate) fn queue_resource_timing(ctx: &Ctx<'_>, entry: &ResourceTiming) -> Result<()> {
     let Some(function) =
         crate::js::bridge::object(ctx)?.get::<_, Option<Function>>("__tbQueueResourceTiming")?
     else {
         return Ok(());
     };
     let mut args = rquickjs::function::Args::new(ctx.clone(), 8);
-    args.push_arg(entry.name)?;
+    args.push_arg(entry.name.as_str())?;
     args.push_arg(entry.initiator_type)?;
     args.push_arg(entry.start_time)?;
     args.push_arg(entry.end_time)?;
@@ -32,11 +32,11 @@ pub(crate) fn queue_resource_timing(ctx: &Ctx<'_>, entry: ResourceTiming<'_>) ->
 }
 
 // https://w3c.github.io/navigation-timing/#marking-navigation-timing
-pub(crate) fn queue_navigation_timing_entry(ctx: &Ctx<'_>) -> Result<()> {
+pub(crate) fn queue_navigation_timing_entry(ctx: &Ctx<'_>, load_event_end: f64) -> Result<()> {
     let Some(function) =
         crate::js::bridge::object(ctx)?.get::<_, Option<Function>>("__tbQueueNavigationTiming")?
     else {
         return Ok(());
     };
-    function.call::<_, ()>(())
+    function.call::<_, ()>((load_event_end,))
 }

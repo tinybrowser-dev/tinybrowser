@@ -620,6 +620,8 @@ pub(crate) struct Document {
     events: Vec<(u64, RendererEvent)>,
     events_dropped: usize,
     js: Option<crate::js::JsRealm>,
+    // https://w3c.github.io/performance-timeline/#queue-a-performanceentry — entries the document produced before its realm existed.
+    unrealmed_timing: Vec<TimingEntry>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     isolated_js: HashMap<crate::task_queue::RealmId, (Rc<RefCell<World>>, crate::js::JsRealm)>,
     isolated_names: HashMap<String, crate::task_queue::RealmId>,
@@ -910,6 +912,7 @@ impl Document {
             events: Vec::new(),
             events_dropped: 0,
             js: None,
+            unrealmed_timing: Vec::new(),
             isolated_js: HashMap::new(),
             isolated_names: HashMap::new(),
             js_timers: HashMap::new(),
@@ -2128,8 +2131,9 @@ impl Document {
         self::parser::start(&self.world, document);
         self.world.borrow().doc_mut().parser_active = true;
         self.stream_guard = Some(self.load_delay.guard());
-        // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — parser-inserted scripts need the realm before the first token.
-        self.ensure_js_ok();
+        if self.has_init_scripts() {
+            self.ensure_js_ok();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
@@ -2228,7 +2232,10 @@ impl Document {
     ) {
         self.install_response(head, body, origin);
         // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
-        if self.js.is_none() && self.shared.lock().tree.parent(self.frame).is_none() {
+        if self.js.is_none()
+            && self.has_init_scripts()
+            && self.shared.lock().tree.parent(self.frame).is_none()
+        {
             self.ensure_js_ok();
         }
     }
@@ -2280,6 +2287,21 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    fn drive_parser(&mut self, document: u32, drive: ParserDrive) -> self::parser::Drive {
+        let outcome = self.drive_parser_in_turn(document, drive);
+        let needed = std::mem::take(&mut self.world.borrow().doc_mut().state.realm_needed);
+        if !needed || !self.ensure_js_ok() {
+            return outcome;
+        }
+        match outcome {
+            self::parser::Drive::Finished => outcome,
+            self::parser::Drive::Blocked | self::parser::Drive::Idle => {
+                self.drive_parser_in_turn(document, ParserDrive::Continue)
+            }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_parser_in_turn(&self, document: u32, drive: ParserDrive) -> self::parser::Drive {
         let world = &self.world;
         let run = || match drive {
@@ -2294,10 +2316,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_streaming_parser(&mut self, document: u32) {
-        if self.js.is_none() && !self.ensure_js_ok() {
-            return;
-        }
-        let outcome = self.drive_parser_in_turn(document, ParserDrive::Continue);
+        let outcome = self.drive_parser(document, ParserDrive::Continue);
         self.adopt_js_work();
         self.deliver_mutations();
         if outcome == self::parser::Drive::Finished {
@@ -2314,7 +2333,7 @@ impl Document {
         self.parser_eof = true;
         if let Some(document) = self.streaming_document() {
             if self::parser::network_open(&self.world, document) {
-                let outcome = self.drive_parser_in_turn(document, ParserDrive::FinishInput);
+                let outcome = self.drive_parser(document, ParserDrive::FinishInput);
                 self.adopt_js_work();
                 self.deliver_mutations();
                 if outcome == self::parser::Drive::Finished {
@@ -2331,7 +2350,7 @@ impl Document {
         self.parser_eof = true;
         if let Some(document) = self.streaming_document() {
             if self::parser::network_open(&self.world, document) {
-                let outcome = self.drive_parser_in_turn(document, ParserDrive::FinishInput);
+                let outcome = self.drive_parser(document, ParserDrive::FinishInput);
                 self.adopt_js_work();
                 if outcome == self::parser::Drive::Finished {
                     self.finish_streaming_document(document);
@@ -2474,6 +2493,9 @@ impl Document {
                 )
                 .map_err(TabError::from)?,
             );
+            for entry in std::mem::take(&mut self.unrealmed_timing) {
+                self.fire_js(|js| entry.queue(js));
+            }
             if self.decoder.is_some() && self.active_parse.is_some() {
                 self.init_scripts_deferred = true;
             } else {
@@ -2640,6 +2662,7 @@ impl Document {
         self.js_timers.clear();
         self.toggles.clear();
         self.close_js_realms();
+        self.unrealmed_timing.clear();
         // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
         self.world.borrow_mut().await_proxy_sets_replay();
         self.init_scripts_deferred = false;
@@ -2769,19 +2792,17 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
-    fn skip_nested_html_realm(&self, parsed: &crate::Parsed) -> bool {
-        if parsed.xml_document || html_needs_realm(parsed) {
-            return false;
-        }
-        if !self.world.borrow().win().init_scripts.borrow().is_empty() {
-            return false;
-        }
-        self.shared.lock().tree.parent(self.frame).is_some()
+    fn skip_html_realm(&self, parsed: &crate::Parsed) -> bool {
+        !parsed.xml_document && !html_needs_realm(parsed) && !self.has_init_scripts()
+    }
+
+    fn has_init_scripts(&self) -> bool {
+        !self.world.borrow().win().init_scripts.borrow().is_empty()
     }
 
     fn install_parsed(&mut self, parsed: Parsed) -> bool {
         if self.js.is_none() {
-            let skip_js = self.defer_js || self.skip_nested_html_realm(&parsed);
+            let skip_js = self.defer_js || self.skip_html_realm(&parsed);
             let document = self.world.borrow_mut().replace_document(parsed);
             self.register_document(document);
             self.apply_viewport();
@@ -3539,25 +3560,30 @@ impl Document {
     fn queue_resource_timing(
         &mut self,
         outcome: &crate::protocol::DialOutcome,
-        initiator_type: &str,
+        initiator_type: &'static str,
         timing: DialTiming,
         encoded_body_size: u64,
     ) {
-        let name = outcome.final_url.to_string();
-        let response_status = outcome.status;
-        let tao_passed = self.timing_allow_origin_passed(outcome);
-        self.fire_js(|js| {
-            js.queue_resource_timing(crate::js::ResourceTiming {
-                name: &name,
-                initiator_type,
-                start_time: timing.start,
-                end_time: timing.end,
-                response_status,
-                encoded_body_size,
-                decoded_body_size: encoded_body_size,
-                tao_passed,
-            })
-        });
+        let entry = crate::js::ResourceTiming {
+            name: outcome.final_url.to_string(),
+            initiator_type,
+            start_time: timing.start,
+            end_time: timing.end,
+            response_status: outcome.status,
+            encoded_body_size,
+            decoded_body_size: encoded_body_size,
+            tao_passed: self.timing_allow_origin_passed(outcome),
+        };
+        self.queue_timing(TimingEntry::Resource(entry));
+    }
+
+    // https://w3c.github.io/performance-timeline/#queue-a-performanceentry
+    fn queue_timing(&mut self, entry: TimingEntry) {
+        if self.js.is_none() {
+            self.unrealmed_timing.push(entry);
+            return;
+        }
+        self.fire_js(|js| entry.queue(js));
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
@@ -4177,6 +4203,10 @@ impl Document {
                 continue;
             };
             self.modulepreload_links.insert(element, href);
+            // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload — the module map belongs to the realm's settings object.
+            if !self.ensure_js_ok() {
+                return;
+            }
             let realm = self.world.borrow().realm_id();
             let inputs = self.with_module_root(Some(element), |this| {
                 crate::js::modules::module_fetch_inputs(&this.world.borrow(), url.as_str())
@@ -4889,7 +4919,9 @@ impl Document {
         self.record_event(RendererEvent::Browser(BrowserEvent::Load));
         self.fire_js(crate::js::JsRealm::fire_load);
         // https://w3c.github.io/navigation-timing/#marking-navigation-timing
-        self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
+        self.queue_timing(TimingEntry::Navigation {
+            load_event_end: self.performance_now(),
+        });
         self.adopt_js_work();
         true
     }
@@ -5228,6 +5260,21 @@ fn evict_oldest_diagnostic(events: &mut Vec<(u64, RendererEvent)>) -> bool {
     true
 }
 
+// https://w3c.github.io/performance-timeline/#queue-a-performanceentry
+enum TimingEntry {
+    Navigation { load_event_end: f64 },
+    Resource(crate::js::ResourceTiming),
+}
+
+impl TimingEntry {
+    fn queue(&self, js: &crate::js::JsRealm) -> Result<(), crate::js::JsError> {
+        match self {
+            Self::Navigation { load_event_end } => js.fire_navigation_timing_entry(*load_event_end),
+            Self::Resource(entry) => js.queue_resource_timing(entry),
+        }
+    }
+}
+
 fn html_needs_realm(parsed: &crate::Parsed) -> bool {
     let base = &parsed.document.base;
     let mut stack = vec![base.root_node().id];
@@ -5235,7 +5282,10 @@ fn html_needs_realm(parsed: &crate::Parsed) -> bool {
         let Some(node) = base.get_node(id) else {
             continue;
         };
-        if crate::dom::tree::is_html_element(base, id, "script") {
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#child-navigable — a child document can script its parent's WindowProxy.
+        if crate::dom::tree::is_html_element(base, id, "script")
+            || crate::dom::tree::is_child_navigable_container(base, id)
+        {
             return true;
         }
         if let Some(element) = node.data.downcast_element()

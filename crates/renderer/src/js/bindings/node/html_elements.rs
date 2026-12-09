@@ -438,17 +438,7 @@ impl JsNode {
         let Some(parsed) = parsed.document(self.handle.get().0) else {
             return rquickjs::String::from_str(ctx.clone(), "");
         };
-        match document_title_element(&parsed) {
-            // https://html.spec.whatwg.org/multipage/dom.html#dom-document-title
-            Some(title) => dom_string(
-                ctx,
-                &parsed
-                    .document
-                    .descendant_dom_text(title.node)
-                    .strip_and_collapse_ascii_whitespace(),
-            ),
-            None => rquickjs::String::from_str(ctx.clone(), ""),
-        }
+        dom_string(ctx, &parsed.title())
     }
 
     pub(super) fn set_title(&self, ctx: &Ctx<'_>, value: WebIdlCodeUnits) -> Result<()> {
@@ -471,8 +461,8 @@ impl JsNode {
         if !html_document && !svg_root {
             return Ok(());
         }
-        let title = match document_title_element(&parsed) {
-            Some(title) => title,
+        let title = match parsed.title_element() {
+            Some(node) => NodeId { document, node },
             None if svg_root => {
                 let name = QualName::new(None, markup5ever::ns!(svg), LocalName::from("title"));
                 let title = parsed
@@ -527,59 +517,6 @@ impl JsNode {
         drop(world);
         schedule_mutation_delivery(ctx)
     }
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#the-title-element
-fn document_title_element(parsed: &crate::Parsed) -> Option<NodeId> {
-    let base = &parsed.document.base;
-    let root = base.root_node().id;
-    let document_element = base.get_node(root).and_then(|node| {
-        node.children
-            .iter()
-            .copied()
-            .find(|child| base.get_node(*child).is_some_and(is_element_node))
-    });
-    if document_element.is_some_and(|id| element_is_svg_svg(&parsed.document, id)) {
-        return base
-            .get_node(document_element?)
-            .and_then(|node| {
-                node.children.iter().copied().find(|child| {
-                    base.get_node(*child)
-                        .and_then(|node| node.data.downcast_element())
-                        .is_some_and(|data| {
-                            data.name.ns == markup5ever::ns!(svg)
-                                && data.name.local.as_str() == "title"
-                        })
-                })
-            })
-            .map(|node| NodeId {
-                document: parsed.id,
-                node,
-            });
-    }
-    let mut stack: Vec<_> = base
-        .get_node(root)
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
-    while let Some(id) = stack.pop() {
-        let Some(node) = base.get_node(id) else {
-            continue;
-        };
-        if let Some(data) = node.data.downcast_element()
-            && data.name.ns == markup5ever::ns!(html)
-            && data.name.local.as_str() == "title"
-        {
-            return Some(NodeId {
-                document: parsed.id,
-                node: id,
-            });
-        }
-        stack.extend(node.children.iter().rev().copied());
-    }
-    None
-}
-
-fn is_element_node(node: &blitz_dom::Node) -> bool {
-    node.data.downcast_element().is_some()
 }
 
 fn element_is_svg_svg(
