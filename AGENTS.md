@@ -68,6 +68,13 @@ Maximize web spec conformance per byte.
 
 ## Types and boundaries
 
+- APIs are explicit, public and private alike. No magic and no implicit
+  behavior: a function does what its name and signature say, and every
+  trigger, decision, or side effect is visible at the call site as a named
+  type, enum variant, parameter, or return value. Never signal through a
+  flag in shared state that another layer reads later. Verbose and long is
+  fine; hidden is not.
+
 - The browser is the trust boundary. It decides from state it owns. A
   renderer message is a claim to check, never an answer.
 - Parse once into a type. Never stringify a typed value to parse it again, and
