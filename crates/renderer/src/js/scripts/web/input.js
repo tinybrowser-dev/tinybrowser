@@ -111,8 +111,8 @@
       tiltX: tilt[0], tiltY: tilt[1], altitudeAngle: altitude, azimuthAngle: azimuth,
     };
   };
-  // https://w3c.github.io/pointerevents/#the-pointerdown-event
-  const hovers = state => state.pointerType === 'mouse';
+  // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
+  const hovers = state => state.pointerType !== 'touch';
   const enter = (state, node, x, y, props) => {
     fire(node, new PointerEvent('pointerover', pointerInit(state, x, y, props)));
     fire(node, new PointerEvent('pointerenter', pointerInit(state, x, y, props)));
@@ -223,7 +223,7 @@
         }
       }
       if (!hovers(state) && !state.buttons) {
-        if (state.pointerType === 'touch') leave(state, node, state.x, state.y, extra);
+        leave(state, node, state.x, state.y, extra);
         state.target = null;
       }
     } else if (item.type === 'pointerCancel') {

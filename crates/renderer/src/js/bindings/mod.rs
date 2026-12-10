@@ -4632,6 +4632,101 @@ mod realm_tests {
         assert_eq!(log, "pd:true,ck:true");
     }
 
+    fn input_test_engine() -> crate::engine::Engine {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        )
+    }
+
+    fn render_page(engine: &mut crate::engine::Engine) {
+        engine
+            .render_frame(
+                FrameId::MAIN,
+                &crate::ScreenshotRequest {
+                    viewport_width: 300,
+                    viewport_height: 300,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
+            .expect("render");
+    }
+
+    fn pointer_tick(engine: &mut crate::engine::Engine, id: &str, pointer_type: &str, items: &str) {
+        let script = format!(
+            "(function(){{const source = {{\"type\":\"pointer\",\"id\":\"{id}\",\
+             \"parameters\":{{\"pointerType\":\"{pointer_type}\"}}}};\
+             return host.__tbWebDriverActionTick([{items}], null);}})()"
+        );
+        engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::BrowserStrict(&script),
+                None,
+            )
+            .expect("pointer");
+    }
+
+    // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
+    #[test]
+    fn pen_hovers_and_touch_does_not() {
+        let mut engine = input_test_engine();
+        mount_html(
+            &mut engine,
+            r#"<!doctype html><body style="margin:0">
+            <div id="a" style="width:100px;height:100px"></div>
+            <div id="b" style="width:100px;height:100px"></div>
+            <script>
+            window.__log = [];
+            for (const id of ['a', 'b']) {
+              const node = document.getElementById(id);
+              for (const type of ['pointerover', 'pointerenter', 'pointerout', 'pointerleave', 'pointerdown', 'pointerup', 'pointermove']) {
+                node.addEventListener(type, () => window.__log.push(id + ':' + type));
+              }
+            }
+            </script></body>"#,
+        );
+        render_page(&mut engine);
+        pointer_tick(
+            &mut engine,
+            "pen",
+            "pen",
+            r#"{"source":source,"item":{"type":"pointerMove","origin":"viewport","x":50,"y":50}},
+            {"source":source,"item":{"type":"pointerMove","origin":"viewport","x":50,"y":150}},
+            {"source":source,"item":{"type":"pointerMove","origin":"viewport","x":50,"y":250}}"#,
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__log.join(',')")
+                .expect("log"),
+            "a:pointermove,a:pointerout,a:pointerleave,b:pointerover,b:pointerenter,b:pointermove,b:pointerout,b:pointerleave"
+        );
+
+        engine
+            .eval_in(FrameId::MAIN, "window.__log = []")
+            .expect("reset");
+        pointer_tick(
+            &mut engine,
+            "touch",
+            "touch",
+            r#"{"source":source,"item":{"type":"pointerMove","origin":"viewport","x":50,"y":50}},
+            {"source":source,"item":{"type":"pointerDown","button":0}},
+            {"source":source,"item":{"type":"pointerUp","button":0}}"#,
+        );
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.__log.join(',')")
+                .expect("log"),
+            "a:pointerover,a:pointerenter,a:pointerdown,a:pointerup,a:pointerout,a:pointerleave"
+        );
+    }
+
     // https://w3c.github.io/pointerevents/#compatibility-mapping-with-mouse-events
     #[test]
     fn a_canceled_pointerdown_suppresses_compatibility_mouse_events_but_not_click() {
