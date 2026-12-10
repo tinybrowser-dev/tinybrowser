@@ -2,8 +2,11 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use crate::fixture::{Fixture, TestServer, evaluate, load_page, ok, open_page, renderer_children};
-use serde_json::json;
+use crate::fixture::{
+    Fixture, TestServer, attach, attach_target, evaluate, load_page, ok, open_page,
+    renderer_children,
+};
+use serde_json::{Value, json};
 
 fn start() -> (Fixture, cdp::Client) {
     let mut fixture = Fixture::new("tinybrowser-cdp");
@@ -1479,17 +1482,14 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
         .call("Target.createTarget", &json!({"url": "about:blank"}), None)
         .expect("create");
     let target_id = created["targetId"].as_str().expect("target id").to_owned();
-    let attached = client
+    client
         .call(
-            "Target.attachToTarget",
-            &json!({"targetId": target_id, "flatten": true}),
+            "Target.setDiscoverTargets",
+            &json!({"discover": true}),
             None,
         )
-        .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
-    client
-        .call("Page.enable", &json!({}), Some(&session))
-        .expect("page enable");
+        .expect("discover targets");
+    let session = attach(&mut client, &target_id);
 
     navigate_and_wait_load(&mut client, &session, &url);
     assert_eq!(
@@ -1497,6 +1497,76 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
         json!("alive")
     );
 
+    let mut observer = fixture.connect();
+    let observing = attach_target(&mut observer, &target_id);
+    let disabled = attach_target(&mut observer, &target_id);
+    assert_eq!(
+        observer
+            .call("Inspector.enable", &json!({}), Some(&observing))
+            .expect("enable"),
+        json!({})
+    );
+    assert_eq!(
+        observer
+            .call("Inspector.disable", &json!({}), Some(&disabled))
+            .expect("disable"),
+        json!({})
+    );
+
+    kill_renderers(daemon);
+    wait_for_crash_notices(&mut client, &session, &target_id);
+
+    let mut late_observer = fixture.connect();
+    let late = attach_target(&mut late_observer, &target_id);
+    for attempt in ["first", "second"] {
+        assert_eq!(
+            late_observer
+                .call("Inspector.enable", &json!({}), Some(&late))
+                .unwrap_or_else(|error| panic!("enable {attempt}: {error}")),
+            json!({})
+        );
+    }
+    let late_events = collect_inspector_events(&mut late_observer);
+    assert_inspector_events(&late_events, &[late.as_str()], &["Inspector.targetCrashed"]);
+
+    let after_crash = client.call(
+        "Runtime.evaluate",
+        &json!({"expression": "1 + 1", "returnByValue": true}),
+        Some(&session),
+    );
+    let crashed_text = match after_crash {
+        Err(err) => err.to_string(),
+        Ok(value) => value["exceptionDetails"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    assert!(
+        crashed_text.contains("crashed"),
+        "eval on crashed tab must report crash instead of silent about:blank: {crashed_text}"
+    );
+
+    navigate_and_wait_load(&mut client, &session, &url);
+    assert_eq!(
+        evaluate(&mut client, &session, "document.title"),
+        json!("alive")
+    );
+
+    let recovery = [
+        "Inspector.targetCrashed",
+        "Inspector.targetReloadedAfterCrash",
+    ];
+    let events = collect_inspector_events(&mut observer);
+    assert_inspector_events(&events, &[observing.as_str(), disabled.as_str()], &recovery);
+    let events = collect_inspector_events(&mut late_observer);
+    assert_inspector_events(
+        &events,
+        &[late.as_str()],
+        &["Inspector.targetReloadedAfterCrash"],
+    );
+}
+
+fn kill_renderers(daemon: u32) {
     let renderers = renderer_children(daemon);
     assert!(!renderers.is_empty(), "expected live renderer process");
     for pid in renderers {
@@ -1506,7 +1576,9 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
             .expect("kill renderer");
         assert!(status.success(), "SIGKILL renderer {pid}");
     }
+}
 
+fn wait_for_crash_notices(client: &mut cdp::Client, session: &str, target_id: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut saw_inspector = false;
     let mut saw_target = false;
@@ -1530,28 +1602,46 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
     }
     assert!(saw_inspector, "missing Inspector.targetCrashed");
     assert!(saw_target, "missing Target.targetCrashed");
+}
 
-    let after_crash = client.call(
-        "Runtime.evaluate",
-        &json!({"expression": "1 + 1", "returnByValue": true}),
-        Some(&session),
-    );
-    let crashed_text = match after_crash {
-        Err(err) => err.to_string(),
-        Ok(value) => value["exceptionDetails"]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-    };
-    assert!(
-        crashed_text.contains("crashed"),
-        "eval on crashed tab must report crash instead of silent about:blank: {crashed_text}"
-    );
+fn collect_inspector_events(observer: &mut cdp::Client) -> Vec<Value> {
+    let mut events = Vec::new();
+    loop {
+        match observer
+            .read_event(Duration::from_millis(200))
+            .expect("read observer")
+        {
+            cdp::ClientEvent::Event(event) => {
+                if event["method"]
+                    .as_str()
+                    .is_some_and(|method| method.starts_with("Inspector."))
+                {
+                    events.push(event);
+                }
+            }
+            cdp::ClientEvent::Idle => return events,
+            cdp::ClientEvent::Closed => panic!("cdp connection closed before the Inspector events"),
+        }
+    }
+}
 
-    navigate_and_wait_load(&mut client, &session, &url);
+fn assert_inspector_events(events: &[Value], sessions: &[&str], expected: &[&str]) {
+    for id in sessions {
+        let actual: Vec<Value> = events
+            .iter()
+            .filter(|event| event["sessionId"] == json!(id))
+            .cloned()
+            .collect();
+        let expected: Vec<Value> = expected
+            .iter()
+            .map(|method| json!({"sessionId": id, "method": method, "params": {}}))
+            .collect();
+        assert_eq!(actual, expected, "unexpected Inspector events for {id}");
+    }
     assert_eq!(
-        evaluate(&mut client, &session, "document.title"),
-        json!("alive")
+        events.len(),
+        sessions.len() * expected.len(),
+        "unexpected number of Inspector events"
     );
 }
 

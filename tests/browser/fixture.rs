@@ -401,7 +401,7 @@ pub(crate) fn load_page(client: &mut cdp::Client, url: &str, timeout: Duration) 
     session
 }
 
-pub(crate) fn attach(client: &mut cdp::Client, target_id: &str) -> String {
+pub(crate) fn attach_target(client: &mut cdp::Client, target_id: &str) -> String {
     let attached = client
         .call(
             "Target.attachToTarget",
@@ -409,7 +409,11 @@ pub(crate) fn attach(client: &mut cdp::Client, target_id: &str) -> String {
             None,
         )
         .expect("attach");
-    let session = attached["sessionId"].as_str().expect("session").to_owned();
+    attached["sessionId"].as_str().expect("session").to_owned()
+}
+
+pub(crate) fn attach(client: &mut cdp::Client, target_id: &str) -> String {
+    let session = attach_target(client, target_id);
     client
         .call("Page.enable", &json!({}), Some(&session))
         .expect("enable Page events");

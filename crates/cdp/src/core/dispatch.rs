@@ -70,6 +70,8 @@ pub(crate) enum Handler {
 pub(crate) enum PageHandler {
     Enable,
     Disable,
+    InspectorEnable,
+    InspectorDisable,
     Navigate,
     NavigateToHistoryEntry,
     SetDocumentContent,
@@ -278,6 +280,16 @@ const ROUTES: &[Route] = &[
         method: "Page.enable",
         target: TargetClass::Page,
         handler: Handler::Page(PageHandler::Enable),
+    },
+    Route {
+        method: "Inspector.enable",
+        target: TargetClass::Page,
+        handler: Handler::Page(PageHandler::InspectorEnable),
+    },
+    Route {
+        method: "Inspector.disable",
+        target: TargetClass::Page,
+        handler: Handler::Page(PageHandler::InspectorDisable),
     },
     Route {
         method: "Page.disable",

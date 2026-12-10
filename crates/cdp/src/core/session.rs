@@ -56,6 +56,8 @@ pub struct Session {
     tab: Option<TabHandle>,
     files: Arc<dyn FileReader>,
     subscriptions: Vec<TabSubscription>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
+    crashed_sessions: HashSet<(TabId, Option<String>)>,
     lifecycle: broadcast::Receiver<BrowserLifecycleEvent>,
     jobs: VecDeque<EventJob>,
     pending: Option<Box<PendingEvent>>,
@@ -390,6 +392,7 @@ impl Session {
             tab,
             files,
             subscriptions: Vec::new(),
+            crashed_sessions: HashSet::new(),
             lifecycle,
             jobs: VecDeque::new(),
             pending: None,
@@ -754,6 +757,43 @@ impl Session {
                 };
                 self.pending = Some(Box::new(PendingEvent::LifecycleCreated { tab, infos }));
             }
+            BrowserLifecycleEvent::RendererCrashed { tab } => {
+                // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed — every session attached to the page target hears about the crash.
+                for session in self.sessions_for_tab(tab) {
+                    if self.crashed_sessions.insert((tab, session.clone())) {
+                        self.push_session_event(
+                            session.as_deref(),
+                            "Inspector.targetCrashed",
+                            &json!({}),
+                        );
+                    }
+                }
+                // https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-targetCrashed — only discovery listeners hear it, like Target.targetDestroyed.
+                if self.discover_targets {
+                    push_target_crashed(
+                        &mut self.events,
+                        tab,
+                        self.discover_targets_reply_to.as_deref(),
+                    );
+                }
+            }
+            BrowserLifecycleEvent::RendererReloadedAfterCrash { tab } => {
+                // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetReloadedAfterCrash — only sessions that saw the crash hear about the recovery.
+                let reported: Vec<Option<String>> = self
+                    .crashed_sessions
+                    .iter()
+                    .filter(|(crashed, _)| *crashed == tab)
+                    .map(|(_, session)| session.clone())
+                    .collect();
+                for session in reported {
+                    self.crashed_sessions.remove(&(tab, session.clone()));
+                    self.push_session_event(
+                        session.as_deref(),
+                        "Inspector.targetReloadedAfterCrash",
+                        &json!({}),
+                    );
+                }
+            }
             BrowserLifecycleEvent::TabClosed { tab, .. } => {
                 let messages = self.lifecycle_closed_messages(tab);
                 self.events.extend(messages);
@@ -969,7 +1009,8 @@ impl Session {
             | TabEvent::FetchFailed
             | TabEvent::ScriptFailed
             | TabEvent::FileDialogOpened { .. }
-            | TabEvent::WindowOpened(_) => {}
+            | TabEvent::WindowOpened(_)
+            | TabEvent::Crashed => {}
             TabEvent::Load => {
                 self.push_lifecycle_pair(
                     &mut messages,
@@ -1031,7 +1072,6 @@ impl Session {
             event @ TabEvent::ExceptionThrown { .. } => {
                 self.push_exception_event(&mut messages, tab_id, &event, timestamp, sess);
             }
-            TabEvent::Crashed => push_target_crashed(&mut messages, tab_id, sess),
         }
         messages
     }
@@ -1881,6 +1921,11 @@ impl Session {
             | PageHandler::Navigate => Err(DispatchError::MethodNotFound),
             PageHandler::Enable => self.page_enable(tab, session),
             PageHandler::Disable => Ok(self.page_disable(tab, session)),
+            PageHandler::InspectorEnable => self.inspector_enable(tab, session).await,
+            // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-disable — Chromium keeps reporting crashes after Inspector.disable.
+            PageHandler::InspectorDisable
+            | PageHandler::RuntimeDisable
+            | PageHandler::CssDisable => Ok(json!({})),
             PageHandler::NavigateToHistoryEntry => {
                 self.navigate_to_history_entry(params, tab).await
             }
@@ -1948,7 +1993,6 @@ impl Session {
                 Ok(json!({}))
             }
             PageHandler::RuntimeEnable => self.runtime_enable(tab, session).await,
-            PageHandler::RuntimeDisable | PageHandler::CssDisable => Ok(json!({})),
             PageHandler::RuntimeAddBinding => add_binding(params, tab).await,
             PageHandler::RuntimeReleaseObject => runtime_release_object(tab, params).await,
             PageHandler::RuntimeReleaseObjectGroup => {
@@ -1997,6 +2041,25 @@ impl Session {
             self.prompt_rx = None;
         }
         json!({})
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-enable — a session attached after the crash learns about it here, once.
+    async fn inspector_enable(
+        &mut self,
+        tab: &TabHandle,
+        session: Option<&str>,
+    ) -> Result<Value, DispatchError> {
+        let key = (tab.id(), session.map(str::to_owned));
+        if !self.crashed_sessions.contains(&key)
+            && tab
+                .is_crashed()
+                .await
+                .map_err(|error| DispatchError::Failed(error.to_string()))?
+        {
+            self.crashed_sessions.insert(key);
+            self.push_session_event(session, "Inspector.targetCrashed", &json!({}));
+        }
+        Ok(json!({}))
     }
 
     fn network_set_blocked_urls(
@@ -2266,7 +2329,10 @@ impl Session {
             BrowserHandler::DetachFromTarget => {
                 let params: params::DetachFromTarget = params.parse()?;
                 if let Some(session) = params.session_id {
-                    self.sessions.remove(&session);
+                    if let Some(Target::Page(tab)) = self.sessions.remove(&session) {
+                        self.crashed_sessions
+                            .remove(&(tab.id(), Some(session.clone())));
+                    }
                     self.unsubscribe_session(&session);
                 }
                 Ok(json!({}))
@@ -2383,6 +2449,7 @@ impl Session {
     }
 
     fn cleanup_tab_state(&mut self, id: TabId) {
+        self.crashed_sessions.retain(|(tab, _)| *tab != id);
         self.sessions.retain(|_, session| match session {
             Target::Page(tab) => tab.id() != id,
             Target::Browser => true,
@@ -3597,8 +3664,6 @@ enum StorageCookieOp {
 }
 
 fn push_target_crashed(messages: &mut Vec<Value>, tab_id: TabId, session: Option<&str>) {
-    // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
-    push_event(messages, "Inspector.targetCrashed", &json!({}), session);
     // https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-targetCrashed
     push_event(
         messages,
@@ -3608,7 +3673,7 @@ fn push_target_crashed(messages: &mut Vec<Value>, tab_id: TabId, session: Option
             "status": "crashed",
             "errorCode": 1,
         }),
-        None,
+        session,
     );
 }
 
