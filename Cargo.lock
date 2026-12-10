@@ -292,6 +292,7 @@ dependencies = [
  "libc",
  "logging",
  "net",
+ "percent-encoding",
  "postcard",
  "renderer",
  "rt",

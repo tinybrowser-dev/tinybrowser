@@ -439,6 +439,8 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
                 | TabEvent::FetchFailed
                 | TabEvent::ScriptFailed
                 | TabEvent::FileDialogOpened { .. }
+                | TabEvent::DownloadWillBegin(_)
+                | TabEvent::DownloadEnd(_)
                 | TabEvent::WorkerStarted { .. }
                 | TabEvent::WorkerOwnerAdded { .. }
                 | TabEvent::WorkerStopped { .. }

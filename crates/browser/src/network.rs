@@ -435,7 +435,7 @@ impl TabNetworkHandle {
         Some(meta)
     }
 
-    async fn navigate(
+    pub(crate) async fn navigate(
         &self,
         url: &Url,
         source: Option<&NavigationInitiator>,

@@ -280,6 +280,22 @@ impl RendererEvent {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadRequest {
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+    Hyperlink {
+        url: String,
+        filename: Option<String>,
+    },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
+    Response {
+        url: String,
+        filename: Option<String>,
+        body: Vec<u8>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BrowserEvent {
     Load,
@@ -356,6 +372,8 @@ pub enum BrowserEvent {
         picker: u64,
         multiple: bool,
     },
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+    Download(DownloadRequest),
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     WorkerStarted(WorkerStart),

@@ -1603,7 +1603,7 @@ impl Worker {
             | RealmRequest::Binding { .. }
             | RealmRequest::Console { .. }
             | RealmRequest::ExceptionThrown { .. }
-            | RealmRequest::FileDialogOpened { .. }
+            | RealmRequest::Browser(_)
             | RealmRequest::DocumentOpened(_) => {}
         }
     }

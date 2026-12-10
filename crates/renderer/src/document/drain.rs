@@ -405,12 +405,10 @@ impl Document {
                     stack,
                 }));
             }
-            RealmRequest::FileDialogOpened { picker, multiple } => {
+            RealmRequest::Browser(event) => {
                 // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
-                self.record_event(RendererEvent::Browser(BrowserEvent::FileDialogOpened {
-                    picker,
-                    multiple,
-                }));
+                // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+                self.record_event(RendererEvent::Browser(event));
             }
         }
     }

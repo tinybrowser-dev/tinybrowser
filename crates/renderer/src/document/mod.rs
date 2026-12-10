@@ -3839,6 +3839,21 @@ impl Document {
         embedder: Option<FrameId>,
         ancestors: &[Url],
     ) {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry — a 2xx attachment response is handed to the browser as a download and the current document stays.
+        if (200..300).contains(&outcome.status)
+            && let Some(disposition) = net::ContentDisposition::from_headers(&outcome.headers)
+            && disposition.attachment
+            && let crate::protocol::ResponseBody::Bytes(body) = &outcome.body
+        {
+            self.record_event(RendererEvent::Browser(BrowserEvent::Download(
+                crate::protocol::DownloadRequest::Response {
+                    url: url.to_string(),
+                    filename: disposition.filename,
+                    body: body.clone(),
+                },
+            )));
+            return;
+        }
         let mut head = ResponseHead::http(
             outcome.status,
             url.clone(),

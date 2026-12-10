@@ -342,7 +342,7 @@ async fn wait_unless_aborted(
 
 fn navigation_end(end: NavigationEnd) -> Result<Option<String>, BidiError> {
     match end {
-        NavigationEnd::Aborted { url } => Ok(Some(url)),
+        NavigationEnd::Aborted { url } | NavigationEnd::DownloadStarted { url } => Ok(Some(url)),
         NavigationEnd::Failed => Err(BidiError::unknown_error("navigation failed")),
     }
 }

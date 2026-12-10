@@ -7,6 +7,7 @@ mod carrier;
 #[cfg(not(target_family = "wasm"))]
 pub mod child;
 mod context;
+mod download;
 mod emulation;
 mod exchange;
 mod frames;
@@ -40,7 +41,8 @@ pub use browser::{
 };
 pub use carrier::{RendererCarrier, RendererLink};
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
-pub use emulation::{EmulationUpdate, MediaFeatures, Target};
+pub use download::{DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted};
+pub use emulation::{DownloadBehavior, EmulationUpdate, MediaFeatures, Target};
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};
 pub use intercept::{

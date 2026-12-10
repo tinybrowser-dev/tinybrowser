@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 use crate::actor::TabId;
 use crate::context::UserContextId;
@@ -86,6 +87,15 @@ pub enum EmulationUpdate {
     MediaFeatures(Option<MediaFeatures>),
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
     MaxTouchPoints(Option<u32>),
+    // https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
+    DownloadBehavior(Option<DownloadBehavior>),
+}
+
+// https://w3c.github.io/webdriver-bidi/#download-behavior-struct
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadBehavior {
+    Allowed { destination_folder: PathBuf },
+    Denied,
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
@@ -107,6 +117,8 @@ pub struct EmulationConfig {
     media_features: Scoped<MediaFeatures>,
     // https://w3c.github.io/webdriver-bidi/#session-emulated-maxtouchpoints
     max_touch_points: Scoped<u32>,
+    // https://w3c.github.io/webdriver-bidi/#download-behavior-configuration
+    download_behavior: Scoped<DownloadBehavior>,
 }
 
 impl EmulationConfig {
@@ -129,6 +141,9 @@ impl EmulationConfig {
             }
             EmulationUpdate::MaxTouchPoints(points) => {
                 self.max_touch_points.store(target, points);
+            }
+            EmulationUpdate::DownloadBehavior(behavior) => {
+                self.download_behavior.store(target, behavior);
             }
         }
     }
@@ -180,7 +195,18 @@ impl EmulationConfig {
         self.locale.resolve(tab, user_context).cloned()
     }
 
+    // https://w3c.github.io/webdriver-bidi/#get-download-behavior
+    #[must_use]
+    pub(crate) fn download_behavior(
+        &self,
+        tab: Option<TabId>,
+        user_context: &UserContextId,
+    ) -> Option<DownloadBehavior> {
+        self.download_behavior.resolve(tab, user_context).cloned()
+    }
+
     pub(crate) fn forget_tab(&mut self, tab: TabId) {
+        self.download_behavior.forget_tab(tab);
         self.scripting_disabled.forget_tab(tab);
         self.geolocation.forget_tab(tab);
         self.screen_orientation.forget_tab(tab);
@@ -192,6 +218,7 @@ impl EmulationConfig {
     }
 
     pub(crate) fn forget_user_context(&mut self, user_context: &UserContextId) {
+        self.download_behavior.forget_user_context(user_context);
         self.scripting_disabled.forget_user_context(user_context);
         self.geolocation.forget_user_context(user_context);
         self.screen_orientation.forget_user_context(user_context);

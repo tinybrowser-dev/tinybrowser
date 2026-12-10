@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::actor::TabId;
 use crate::broadcast::RendererEventHub;
-use crate::emulation::{EmulationConfig, EmulationUpdate, Target};
+use crate::emulation::{DownloadBehavior, EmulationConfig, EmulationUpdate, Target};
 use crate::intercept::NetworkBroker;
 use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
 use crate::profile::store::ProfileStorage;
@@ -257,6 +257,15 @@ impl ContextEmulation {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .locale(tab, &self.user_context)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-download-behavior
+    #[must_use]
+    pub(crate) fn download_behavior(&self, tab: Option<TabId>) -> Option<DownloadBehavior> {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .download_behavior(tab, &self.user_context)
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride

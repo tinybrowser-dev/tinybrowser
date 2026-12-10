@@ -846,7 +846,9 @@ fn show_file_picker(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let outbox = std::rc::Rc::clone(&world.borrow().outbox);
     outbox
         .borrow_mut()
-        .push_back(crate::js::world::RealmRequest::FileDialogOpened { picker, multiple });
+        .push_back(crate::js::world::RealmRequest::Browser(
+            crate::protocol::BrowserEvent::FileDialogOpened { picker, multiple },
+        ));
     Ok(())
 }
 
@@ -874,7 +876,7 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     if cannot_navigate(&world.borrow(), node) {
         return Ok(());
     }
-    let (spec, target, referrer_policy) = {
+    let (spec, target, referrer_policy, download) = {
         let world = world.borrow();
         let Some(parsed) = world.document(node) else {
             return Ok(());
@@ -884,11 +886,17 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
             crate::dom::tree::attr(base, node.node, "href").map(str::to_owned),
             crate::dom::tree::attr(base, node.node, "target").map(str::to_owned),
             hyperlink_referrer_policy(base, node.node),
+            crate::dom::tree::attr(base, node.node, "download").map(str::to_owned),
         )
     };
     let Some(spec) = spec else {
         return Ok(());
     };
+    if let Some(filename) = download
+        && download_hyperlink(&world.borrow(), &spec, filename)
+    {
+        return Ok(());
+    }
     let user_activated = world.borrow().user_activation_active();
     let navigation = FrameNavigation::get(
         NavigationTarget::Target(crate::protocol::TargetName::parse(
@@ -900,6 +908,36 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     .with_user_activation(user_activated);
     world.borrow_mut().queue_frame_navigation(navigation);
     Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+fn download_hyperlink(world: &World, spec: &str, filename: String) -> bool {
+    let doc = world.doc();
+    if doc
+        .sandbox
+        .contains(crate::protocol::SandboxFlag::Downloads)
+    {
+        return true;
+    }
+    let Ok(url) = world.main_base_url().join(spec) else {
+        return true;
+    };
+    // https://html.spec.whatwg.org/multipage/links.html#as-a-download — the UA may ignore the attribute; Chromium follows cross-origin links instead, and so does tinybrowser.
+    let eligible = url.scheme() == "data" || (doc.origin.is_tuple() && url.origin() == doc.origin);
+    if !eligible {
+        return false;
+    }
+    let filename = Some(filename).filter(|name| !name.trim().is_empty());
+    world
+        .outbox
+        .borrow_mut()
+        .push_back(crate::js::world::RealmRequest::Browser(
+            crate::protocol::BrowserEvent::Download(crate::protocol::DownloadRequest::Hyperlink {
+                url: url.to_string(),
+                filename,
+            }),
+        ));
+    true
 }
 
 pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {

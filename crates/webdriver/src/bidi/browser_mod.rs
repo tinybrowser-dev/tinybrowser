@@ -308,15 +308,18 @@ pub(crate) fn set_download_behavior(state: &Arc<BidiState>, params: &Value) -> B
     let Some(behavior) = map.get("downloadBehavior") else {
         return Err(BidiError::invalid_argument("downloadBehavior is required"));
     };
-    match behavior {
-        Value::Null => {}
+    let behavior = match behavior {
+        Value::Null => None,
         Value::Object(obj) => {
             let kind = require_str(obj, "type")?;
             match kind {
                 "allowed" => {
-                    let _folder = require_str(obj, "destinationFolder")?;
+                    let folder = require_str(obj, "destinationFolder")?;
+                    Some(browser::DownloadBehavior::Allowed {
+                        destination_folder: std::path::PathBuf::from(folder),
+                    })
                 }
-                "denied" => {}
+                "denied" => Some(browser::DownloadBehavior::Denied),
                 other => {
                     return Err(BidiError::invalid_argument(format!(
                         "invalid downloadBehavior type: {other}"
@@ -329,32 +332,48 @@ pub(crate) fn set_download_behavior(state: &Arc<BidiState>, params: &Value) -> B
                 "downloadBehavior must be an object or null",
             ));
         }
-    }
-    if let Some(ucs) = map.get("userContexts") {
-        let Some(arr) = ucs.as_array() else {
-            return Err(BidiError::invalid_argument("userContexts must be an array"));
-        };
-        if arr.is_empty() {
-            return Err(BidiError::invalid_argument(
-                "userContexts must not be empty",
-            ));
-        }
-        let known = state.browser.user_contexts().unwrap_or_default();
-        for item in arr {
-            let Some(raw) = item.as_str() else {
-                return Err(BidiError::invalid_argument("userContext must be a string"));
+    };
+    let targets = match map.get("userContexts") {
+        None => vec![browser::Target::Global],
+        Some(ucs) => {
+            let Some(arr) = ucs.as_array() else {
+                return Err(BidiError::invalid_argument("userContexts must be an array"));
             };
-            let Some(uc) = UserContextId::parse(raw) else {
-                return Err(BidiError::no_such_user_context(format!(
-                    "unknown user context: {raw}"
-                )));
-            };
-            if !known.contains(&uc) {
-                return Err(BidiError::no_such_user_context(format!(
-                    "unknown user context: {raw}"
-                )));
+            if arr.is_empty() {
+                return Err(BidiError::invalid_argument(
+                    "userContexts must not be empty",
+                ));
             }
+            let known = state.browser.user_contexts().unwrap_or_default();
+            let mut targets = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(raw) = item.as_str() else {
+                    return Err(BidiError::invalid_argument("userContext must be a string"));
+                };
+                let Some(uc) = UserContextId::parse(raw) else {
+                    return Err(BidiError::no_such_user_context(format!(
+                        "unknown user context: {raw}"
+                    )));
+                };
+                if !known.contains(&uc) {
+                    return Err(BidiError::no_such_user_context(format!(
+                        "unknown user context: {raw}"
+                    )));
+                }
+                targets.push(browser::Target::UserContext(uc));
+            }
+            targets
         }
+    };
+    // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
+    for target in targets {
+        state
+            .browser
+            .store_emulation(
+                target,
+                browser::EmulationUpdate::DownloadBehavior(behavior.clone()),
+            )
+            .map_err(|error| BidiError::unknown_error(error.to_string()))?;
     }
     Ok(json!({}))
 }

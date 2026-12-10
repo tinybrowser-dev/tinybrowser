@@ -1400,10 +1400,8 @@ pub(crate) enum RealmRequest {
         stack: Vec<crate::protocol::StackFrame>,
     },
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
-    FileDialogOpened {
-        picker: u64,
-        multiple: bool,
-    },
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+    Browser(crate::protocol::BrowserEvent),
 }
 
 pub(crate) type Outbox = Rc<RefCell<VecDeque<RealmRequest>>>;

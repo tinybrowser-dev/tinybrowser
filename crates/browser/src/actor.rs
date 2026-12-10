@@ -19,6 +19,9 @@ use url::Url;
 use crate::assignment::{Assignment, RendererWake};
 use crate::browser::{BrowserLifecycleEvent, LifecycleNotifier, TabRegistry};
 use crate::context::{PartitionServices, UserContextId};
+use crate::download::{
+    self, DownloadFile, DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted,
+};
 use crate::exchange::{self, Queue, RequestId, ServerInput};
 use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
@@ -194,6 +197,10 @@ pub enum TabEvent {
         picker: u64,
         multiple: bool,
     },
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
+    DownloadWillBegin(DownloadStarted),
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
+    DownloadEnd(DownloadFinished),
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     WorkerStarted {
@@ -2249,6 +2256,15 @@ impl Tab {
         self.dial_cancel = None;
         self.dial_guard = None;
         self.nav = None;
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry — a response with an attachment disposition is handed to the download path.
+        let result = match result {
+            Ok(outcome) if download::is_attachment(&outcome.headers) => {
+                self.traversal = None;
+                self.download_navigation(outcome).await;
+                return;
+            }
+            other => other,
+        };
         self.document_loaded = false;
         match result {
             Ok(outcome) => self.handle_navigation_ok(outcome).await,
@@ -2582,6 +2598,7 @@ impl Tab {
             BrowserEvent::FileDialogOpened { picker, multiple } => {
                 self.record_file_dialog(frame, *picker, *multiple).await;
             }
+            BrowserEvent::Download(request) => self.handle_download_request(frame, request).await,
             BrowserEvent::WorkerStarted(start) => {
                 let start = start.clone();
                 self.record_event(TabEvent::WorkerStarted { frame, start })
@@ -2633,6 +2650,184 @@ impl Tab {
         };
         self.apply_history_update(frame, url, state, handling, kind)
             .await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+    async fn handle_download_request(
+        &mut self,
+        frame: FrameId,
+        request: &renderer::DownloadRequest,
+    ) {
+        match request {
+            renderer::DownloadRequest::Hyperlink { url, filename } => {
+                self.download_hyperlink(frame, url, filename.as_deref())
+                    .await;
+            }
+            renderer::DownloadRequest::Response {
+                url,
+                filename,
+                body,
+            } => {
+                self.download_frame_response(frame, url, filename.as_deref(), body)
+                    .await;
+            }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+    async fn download_hyperlink(&mut self, frame: FrameId, spec: &str, filename: Option<&str>) {
+        let Ok(url) = Url::parse(spec) else {
+            return;
+        };
+        let origin = if frame == FrameId::MAIN {
+            Some(self.document_origin.clone())
+        } else {
+            self.frame_url(frame).map(Url::origin)
+        };
+        let Some(origin) = origin else {
+            return;
+        };
+        // https://html.spec.whatwg.org/multipage/links.html#as-a-download — the renderer only asks for data:, blob: and same-origin URLs; the browser checks again.
+        let eligible = url.scheme() == "data" || (origin.is_tuple() && url.origin() == origin);
+        if !eligible {
+            return;
+        }
+        let download = DownloadId::next();
+        let suggested_filename = download::suggested_filename(filename, &url);
+        self.record_event(TabEvent::DownloadWillBegin(DownloadStarted {
+            frame,
+            download,
+            url: url.to_string(),
+            suggested_filename: suggested_filename.clone(),
+            navigation: false,
+        }))
+        .await;
+        let job = DownloadJob {
+            frame,
+            download,
+            url: url.to_string(),
+            events: self.events.clone(),
+        };
+        let Some(folder) =
+            download::destination(self.partition.emulation.download_behavior(Some(self.id)))
+        else {
+            job.end(DownloadOutcome::Canceled).await;
+            return;
+        };
+        if let Ok(navigable) = NavigableUrl::from_url(url.clone())
+            && matches!(navigable.scheme(), "data" | "blob")
+        {
+            let outcome = match self.decode_local_navigation(&navigable) {
+                Some((_, body, _)) => save_bytes(&folder, &suggested_filename, &body),
+                None => DownloadOutcome::Canceled,
+            };
+            job.end(outcome).await;
+            return;
+        }
+        let referrer = self.frame_url(frame).cloned();
+        let initiator = NavigationInitiator {
+            origin,
+            secure_context: referrer
+                .as_ref()
+                .is_some_and(|referrer| referrer.scheme() == "https"),
+            referrer,
+            referrer_policy: net::ReferrerPolicy::default(),
+            user_activated: true,
+        };
+        let network = self.network.clone();
+        drop(rt::spawn(async move {
+            let outcome = match network.navigate(&url, Some(&initiator)).await {
+                Ok(response) => {
+                    save_response(&network, response, &folder, &suggested_filename).await
+                }
+                Err(_) => DownloadOutcome::Canceled,
+            };
+            job.end(outcome).await;
+        }));
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
+    async fn download_frame_response(
+        &mut self,
+        frame: FrameId,
+        spec: &str,
+        filename: Option<&str>,
+        body: &[u8],
+    ) {
+        let Ok(url) = Url::parse(spec) else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let download = DownloadId::next();
+        let suggested_filename = download::suggested_filename(filename, &url);
+        self.record_event(TabEvent::DownloadWillBegin(DownloadStarted {
+            frame,
+            download,
+            url: url.to_string(),
+            suggested_filename: suggested_filename.clone(),
+            navigation: true,
+        }))
+        .await;
+        let outcome = match download::destination(
+            self.partition.emulation.download_behavior(Some(self.id)),
+        ) {
+            Some(folder) => save_bytes(&folder, &suggested_filename, body),
+            None => DownloadOutcome::Canceled,
+        };
+        self.record_event(TabEvent::DownloadEnd(DownloadFinished {
+            frame,
+            download,
+            url: url.to_string(),
+            outcome,
+        }))
+        .await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
+    async fn download_navigation(&mut self, outcome: NavOutcome) {
+        let download = DownloadId::next();
+        let url = outcome.final_url.clone();
+        let disposition = net::ContentDisposition::from_headers(&outcome.headers);
+        let suggested_filename = download::suggested_filename(
+            disposition
+                .as_ref()
+                .and_then(|parsed| parsed.filename.as_deref()),
+            &url,
+        );
+        self.record_event(TabEvent::DownloadWillBegin(DownloadStarted {
+            frame: FrameId::MAIN,
+            download,
+            url: url.to_string(),
+            suggested_filename: suggested_filename.clone(),
+            navigation: true,
+        }))
+        .await;
+        let job = DownloadJob {
+            frame: FrameId::MAIN,
+            download,
+            url: url.to_string(),
+            events: self.events.clone(),
+        };
+        let Some(folder) =
+            download::destination(self.partition.emulation.download_behavior(Some(self.id)))
+        else {
+            if let Some(ref meta) = outcome.request_meta
+                && matches!(outcome.body, NavBody::Stream(_))
+            {
+                self.network
+                    .broker()
+                    .fetch_error(meta, &url, "net::ERR_ABORTED");
+            }
+            job.end(DownloadOutcome::Canceled).await;
+            return;
+        };
+        let network = self.network.clone();
+        drop(rt::spawn(async move {
+            let outcome = save_response(&network, outcome, &folder, &suggested_filename).await;
+            job.end(outcome).await;
+        }));
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
@@ -3134,6 +3329,125 @@ impl Tab {
     fn stop_renderer(&mut self) {
         self.cancel_dial();
         self.drop_renderer();
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
+struct DownloadJob {
+    frame: FrameId,
+    download: DownloadId,
+    url: String,
+    events: TabNotifier,
+}
+
+impl DownloadJob {
+    async fn end(self, outcome: DownloadOutcome) {
+        let _result = self
+            .events
+            .notify(
+                TabEvent::DownloadEnd(DownloadFinished {
+                    frame: self.frame,
+                    download: self.download,
+                    url: self.url,
+                    outcome,
+                }),
+                Queue::Data,
+            )
+            .await;
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#as-a-download
+fn save_bytes(folder: &std::path::Path, name: &str, body: &[u8]) -> DownloadOutcome {
+    let saved = DownloadFile::create(folder, name).and_then(|mut file| {
+        file.write(body)?;
+        file.finish()
+    });
+    match saved {
+        Ok(filepath) => DownloadOutcome::Complete {
+            filepath: Some(filepath),
+        },
+        Err(error) => {
+            logging::debug!(target: "browser::tab", "download save failed: {error}");
+            DownloadOutcome::Canceled
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#as-a-download — an HTTP error status cancels the download, as in Chromium.
+async fn save_response(
+    network: &TabNetworkHandle,
+    outcome: NavOutcome,
+    folder: &std::path::Path,
+    name: &str,
+) -> DownloadOutcome {
+    let resp_meta = crate::intercept::ResponseMeta {
+        url: outcome.final_url.clone(),
+        status: outcome.status,
+        status_text: outcome.status_text.clone(),
+        headers: outcome.headers.clone(),
+        mime_type: crate::network::mime_from_headers(&outcome.headers),
+        from_cache: false,
+    };
+    let request_meta = outcome.request_meta.clone();
+    let streamed = matches!(outcome.body, NavBody::Stream(_));
+    let finish = |received: Option<usize>| {
+        if let Some(ref req_meta) = request_meta
+            && streamed
+        {
+            match received {
+                Some(size) => network
+                    .broker()
+                    .response_completed(req_meta, &resp_meta, size),
+                None => network
+                    .broker()
+                    .fetch_error(req_meta, &resp_meta.url, "net::ERR_ABORTED"),
+            }
+        }
+    };
+    if !(200..300).contains(&outcome.status) {
+        finish(None);
+        return DownloadOutcome::Canceled;
+    }
+    let mut file = match DownloadFile::create(folder, name) {
+        Ok(file) => file,
+        Err(error) => {
+            logging::debug!(target: "browser::tab", "download save failed: {error}");
+            finish(None);
+            return DownloadOutcome::Canceled;
+        }
+    };
+    let mut received = 0usize;
+    match outcome.body {
+        NavBody::Bytes(bytes) => {
+            received = bytes.len();
+            if file.write(&bytes).is_err() {
+                return DownloadOutcome::Canceled;
+            }
+        }
+        NavBody::Stream(mut body) => loop {
+            match body.read_chunk().await {
+                Ok(Some(chunk)) => {
+                    received = received.saturating_add(chunk.len());
+                    if file.write(&chunk).is_err() {
+                        finish(None);
+                        return DownloadOutcome::Canceled;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    finish(None);
+                    return DownloadOutcome::Canceled;
+                }
+            }
+        },
+    }
+    finish(Some(received));
+    match file.finish() {
+        Ok(filepath) => DownloadOutcome::Complete {
+            filepath: Some(filepath),
+        },
+        Err(_) => DownloadOutcome::Canceled,
     }
 }
 
