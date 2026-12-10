@@ -4673,6 +4673,24 @@ mod realm_tests {
             .expect("pointer");
     }
 
+    fn press_ctrl(engine: &mut crate::engine::Engine, key: &str) {
+        let script = format!(
+            "(function(){{const source = {{\"type\":\"key\",\"id\":\"keyboard\"}};\
+             return host.__tbWebDriverActionTick([\
+             {{\"source\":source,\"item\":{{\"type\":\"keyDown\",\"value\":\"\\uE009\"}}}},\
+             {{\"source\":source,\"item\":{{\"type\":\"keyDown\",\"value\":\"{key}\"}}}},\
+             {{\"source\":source,\"item\":{{\"type\":\"keyUp\",\"value\":\"{key}\"}}}},\
+             {{\"source\":source,\"item\":{{\"type\":\"keyUp\",\"value\":\"\\uE009\"}}}}], null);}})()"
+        );
+        engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::BrowserStrict(&script),
+                None,
+            )
+            .expect("shortcut");
+    }
+
     // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
     #[test]
     fn pen_hovers_and_touch_does_not() {
@@ -4724,6 +4742,201 @@ mod realm_tests {
                 .eval_in(FrameId::MAIN, "window.__log.join(',')")
                 .expect("log"),
             "a:pointerover,a:pointerenter,a:pointerdown,a:pointerup,a:pointerout,a:pointerleave"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-setdata
+    #[test]
+    fn data_transfer_string_data_normalizes_formats() {
+        let mut engine = input_test_engine();
+        mount_html(&mut engine, "<p>x</p>");
+        let result = engine
+            .eval_in(
+                FrameId::MAIN,
+                r"(function() {
+                  const dt = new DataTransfer();
+                  dt.setData('Text', 'a');
+                  dt.setData('URL', 'https://a.example/1');
+                  const stable = dt.types === dt.types;
+                  const initial = dt.types.join(',');
+                  const text = dt.getData('text');
+                  const url = dt.getData('url');
+                  dt.setData('text/plain', 'b');
+                  const replaced = dt.getData('text') + '|' + dt.types.join(',');
+                  const kept = dt.types;
+                  dt.clearData('text/html');
+                  const untouched = kept === dt.types;
+                  const oldTypes = dt.types;
+                  dt.clearData('text');
+                  const cleared = dt.getData('text/plain') + '|' + dt.types.join(',')
+                    + '|' + (oldTypes === dt.types);
+                  dt.clearData();
+                  const empty = dt.types.length + '|' + Object.isFrozen(dt.types);
+                  dt.setData('text/uri-list', '# one\r\nhttps://a.example/1\r\nhttps://b.example/2');
+                  const first = dt.getData('url') + '|' + dt.getData('text/uri-list');
+                  return [stable, initial, text, url, replaced, untouched, cleared, empty, first].join(';');
+                })()",
+            )
+            .expect("data transfer");
+        assert_eq!(
+            result,
+            "true;text/plain,text/uri-list;a;https://a.example/1;b|text/plain,text/uri-list;true;\
+             |text/uri-list|false;0|true;https://a.example/1|# one\r\nhttps://a.example/1\r\nhttps://b.example/2"
+        );
+    }
+
+    fn select_contents(engine: &mut crate::engine::Engine, id: &str) {
+        let script = format!(
+            "(function(){{const node = document.getElementById('{id}');\
+             node.focus();\
+             const selection = getSelection();\
+             const range = document.createRange();\
+             range.selectNodeContents(node);\
+             selection.removeAllRanges();\
+             selection.addRange(range);\
+             window.__log = [];}})()"
+        );
+        engine
+            .eval_in(FrameId::MAIN, &script)
+            .expect("select contents");
+    }
+
+    fn collapse_to_end(engine: &mut crate::engine::Engine, id: &str) {
+        let script = format!(
+            "(function(){{const node = document.getElementById('{id}');\
+             const selection = getSelection();\
+             const range = document.createRange();\
+             range.selectNodeContents(node);\
+             range.collapse(false);\
+             selection.removeAllRanges();\
+             selection.addRange(range);\
+             window.__log = [];}})()"
+        );
+        engine.eval_in(FrameId::MAIN, &script).expect("collapse");
+    }
+
+    fn focus_text_control(engine: &mut crate::engine::Engine, id: &str) {
+        let script = format!(
+            "(function(){{const control = document.getElementById('{id}');\
+             control.focus();\
+             control.setSelectionRange(0, 0);\
+             window.__log = [];}})()"
+        );
+        engine
+            .eval_in(FrameId::MAIN, &script)
+            .expect("focus text control");
+    }
+
+    fn page_text(engine: &mut crate::engine::Engine, expression: &str) -> String {
+        engine.eval_in(FrameId::MAIN, expression).expect("eval")
+    }
+
+    fn track_input_events(engine: &mut crate::engine::Engine, ids: &[&str]) {
+        let list = ids
+            .iter()
+            .map(|id| format!("'{id}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = format!(
+            "(function(){{\
+             window.__log = [];\
+             for (const id of [{list}]) {{\
+               const node = document.getElementById(id);\
+               const record = name => event => window.__log.push(\
+                 id + ':' + name + ':' + event.inputType + ':'\
+                   + (event.data === null ? 'null' : event.data) + ':'\
+                   + (event.dataTransfer === null ? 'null' : event.dataTransfer.getData('text')));\
+               node.addEventListener('beforeinput', record('before'));\
+               node.addEventListener('input', record('input'));\
+             }}}})()"
+        );
+        engine.eval_in(FrameId::MAIN, &script).expect("listeners");
+    }
+
+    // https://w3c.github.io/input-events/#interface-InputEvent-Attributes
+    #[test]
+    fn contenteditable_clipboard_shortcuts() {
+        let mut engine = input_test_engine();
+        mount_html(
+            &mut engine,
+            "<!doctype html><body><div id=\"e\" contenteditable=\"true\">copyMe</div>",
+        );
+        track_input_events(&mut engine, &["e"]);
+        select_contents(&mut engine, "e");
+        press_ctrl(&mut engine, "a");
+        assert_eq!(
+            page_text(&mut engine, "getSelection().toString()"),
+            "copyMe"
+        );
+        press_ctrl(&mut engine, "c");
+        select_contents(&mut engine, "e");
+        press_ctrl(&mut engine, "x");
+        assert_eq!(
+            page_text(&mut engine, "document.getElementById('e').textContent"),
+            ""
+        );
+        assert_eq!(
+            page_text(&mut engine, "window.__log.join(',')"),
+            "e:before:deleteByCut:null:null,e:input:deleteByCut:null:null"
+        );
+        press_ctrl(&mut engine, "v");
+        assert_eq!(
+            page_text(&mut engine, "document.getElementById('e').textContent"),
+            "copyMe"
+        );
+        assert_eq!(
+            page_text(&mut engine, "window.__log.join(',')"),
+            "e:before:deleteByCut:null:null,e:input:deleteByCut:null:null,\
+             e:before:insertFromPaste:null:copyMe,e:input:insertFromPaste:null:copyMe"
+        );
+        collapse_to_end(&mut engine, "e");
+        press_ctrl(&mut engine, "v");
+        assert_eq!(
+            page_text(&mut engine, "document.getElementById('e').textContent"),
+            "copyMecopyMe"
+        );
+        assert_eq!(
+            page_text(&mut engine, "window.__log.join(',')"),
+            "e:before:insertFromPaste:null:copyMe,e:input:insertFromPaste:null:copyMe"
+        );
+    }
+
+    // https://w3c.github.io/clipboard-apis/#clipboard-actions
+    #[test]
+    fn text_control_clipboard_shortcuts() {
+        let mut engine = input_test_engine();
+        mount_html(
+            &mut engine,
+            "<!doctype html><body><div id=\"e\" contenteditable=\"true\">copyMe</div>\
+             <textarea id=\"t\"></textarea><p id=\"p\">selectMe</p>",
+        );
+        track_input_events(&mut engine, &["e", "t"]);
+        select_contents(&mut engine, "e");
+        press_ctrl(&mut engine, "c");
+        focus_text_control(&mut engine, "t");
+        press_ctrl(&mut engine, "v");
+        assert_eq!(
+            page_text(&mut engine, "document.getElementById('t').value"),
+            "copyMe"
+        );
+        assert_eq!(
+            page_text(&mut engine, "window.__log.join(',')"),
+            "t:before:insertFromPaste:copyMe:null,t:input:insertFromPaste:copyMe:null"
+        );
+        engine
+            .eval_in(FrameId::MAIN, "document.getElementById('t').blur()")
+            .expect("blur");
+        select_contents(&mut engine, "p");
+        press_ctrl(&mut engine, "c");
+        focus_text_control(&mut engine, "t");
+        press_ctrl(&mut engine, "v");
+        assert_eq!(
+            page_text(&mut engine, "document.getElementById('t').value"),
+            "selectMecopyMe"
+        );
+        assert_eq!(
+            page_text(&mut engine, "window.__log.join(',')"),
+            "t:before:insertFromPaste:selectMe:null,t:input:insertFromPaste:selectMe:null"
         );
     }
 

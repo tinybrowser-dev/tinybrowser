@@ -1,6 +1,6 @@
 // https://w3c.github.io/webdriver/#perform-actions
 (function() {
-  const { Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, WheelEvent } = globalThis;
+  const { Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, WheelEvent, DataTransfer } = globalThis;
   const addEventListener = Node.prototype.addEventListener;
   const { atan, cos, sin, tan, round, abs, PI } = Math;
   const changeState = host.slots('input change state');
@@ -391,9 +391,11 @@
   const NUMBER_EMPTY = 1;
   const NUMBER_COMPLETE = 3;
   const NUMBER_TRAILING_DOT = 4;
-  const fireInput = (element, inputType, data) => {
+  // https://w3c.github.io/input-events/#interface-InputEvent-Attributes
+  const fireInput = (element, inputType, data, dataTransfer = null) => {
     fire(element, new InputEvent('input', {
       bubbles: true, composed: true, inputType: inputType, data: data,
+      dataTransfer: dataTransfer,
     }));
   };
   // https://w3c.github.io/uievents/#events-inputevents
@@ -449,10 +451,11 @@
     selection.removeAllRanges();
     selection.addRange(range);
   };
-  const replaceContentEditable = (element, text, inputType, data) => {
+  const replaceContentEditable = (element, text, inputType, data, dataTransfer = null) => {
     const owner = element.ownerDocument || document;
     const before = new InputEvent('beforeinput', {
       bubbles: true, cancelable: true, composed: true, inputType: inputType, data: data,
+      dataTransfer: dataTransfer,
     });
     if (!fire(element, before)) return;
     const insertFragment = (range, value) => {
@@ -491,7 +494,7 @@
         }
         range.deleteContents();
         if (text) insertFragment(range, text);
-        fireInput(element, inputType, data);
+        fireInput(element, inputType, data, dataTransfer);
         return;
       }
     }
@@ -501,7 +504,7 @@
       range.collapse(false);
       insertFragment(range, text);
     }
-    fireInput(element, inputType, data);
+    fireInput(element, inputType, data, dataTransfer);
   };
   const insertText = (text, doc = document) => {
     const element = textControl(doc);
@@ -540,23 +543,56 @@
   let clipboardText = '';
   const editingShortcut = (key, doc) => {
     const element = textControl(doc);
-    if (!element) return false;
-    const text = editText(element);
-    const start = caretStart(element);
-    const end = Math.max(start, caretEnd(element));
+    if (element) {
+      const text = editText(element);
+      const start = caretStart(element);
+      const end = Math.max(start, caretEnd(element));
+      if (key === 'a') {
+        if (supportsSelection(element)) element.setSelectionRange(0, text.length);
+        else host.__tbSetCaret(element, text.length);
+        return true;
+      }
+      if (key === 'c' || key === 'x') {
+        if (start === end) return true;
+        clipboardText = text.slice(start, end);
+        if (key === 'x') replaceRange(element, '', start, end, 'deleteByCut', null);
+        return true;
+      }
+      if (key === 'v') {
+        replaceRange(element, clipboardText, start, end, 'insertFromPaste', clipboardText);
+        return true;
+      }
+      return false;
+    }
+    // https://w3c.github.io/selection-api/#dom-selection-tostring
+    const view = doc.defaultView;
+    const selection = view && typeof view.getSelection === 'function' ? view.getSelection() : null;
+    const editable = contentEditableHost(doc);
+    const selected = selection === null ? '' : selection.toString();
     if (key === 'a') {
-      if (supportsSelection(element)) element.setSelectionRange(0, text.length);
-      else host.__tbSetCaret(element, text.length);
+      if (selection === null) return false;
+      const range = doc.createRange();
+      range.selectNodeContents(editable || doc.body || doc.documentElement);
+      selection.removeAllRanges();
+      selection.addRange(range);
       return true;
     }
-    if (key === 'c' || key === 'x') {
-      if (start === end) return true;
-      clipboardText = text.slice(start, end);
-      if (key === 'x') replaceRange(element, '', start, end, 'deleteByCut', null);
+    if (key === 'c') {
+      if (selected !== '') clipboardText = selected;
+      return selected !== '' || editable !== null;
+    }
+    // https://w3c.github.io/input-events/#interface-InputEvent-Attributes
+    if (key === 'x') {
+      if (editable === null) return false;
+      if (selected !== '') clipboardText = selected;
+      replaceContentEditable(editable, '', 'deleteByCut', null);
       return true;
     }
     if (key === 'v') {
-      replaceRange(element, clipboardText, start, end, 'insertFromPaste', clipboardText);
+      if (editable === null) return false;
+      const dataTransfer = new DataTransfer();
+      dataTransfer.setData('text/plain', clipboardText);
+      replaceContentEditable(editable, clipboardText, 'insertFromPaste', null, dataTransfer);
       return true;
     }
     return false;

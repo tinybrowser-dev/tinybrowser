@@ -355,16 +355,39 @@ Object.defineProperty(globalThis.FileReader.prototype, Symbol.toStringTag, { val
 const __tbDataTransferFiles = host.slots('tb-data-transfer-files');
 const __tbDataTransferItems = host.slots('tb-data-transfer-items');
 const __tbDataTransferFileList = host.slots('tb-data-transfer-file-list');
+const __tbDataTransferData = host.slots('tb-data-transfer-data');
+const __tbDataTransferTypes = host.slots('tb-data-transfer-types');
+// https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-setdata
+const __tbDataTransferFormat = format => {
+  const type = __tbAsciiLower(__tbToDOMString(format));
+  if (type === 'text') return 'text/plain';
+  if (type === 'url') return 'text/uri-list';
+  return type;
+};
+// https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-getdata — RFC 2483: "#" starts a comment line
+const __tbFirstUri = value => {
+  const lines = __tbStringCtor(value).split(/\r\n|\r|\n/);
+  for (const line of lines) {
+    if (line !== '' && line.charAt(0) !== '#') return line;
+  }
+  return '';
+};
 globalThis.DataTransfer = class DataTransfer {
   constructor() {
     __tbDataTransferFiles.set(this, []);
+    __tbDataTransferData.set(this, new __tbPrivateMap());
   }
   get items() {
     let items = __tbDataTransferItems.get(this);
     if (items === undefined) {
       const files = __tbDataTransferFiles.get(this);
+      const transfer = this;
       items = {
-        add(file) { __tbArray.push(files, file); return null; },
+        add(file) {
+          __tbArray.push(files, file);
+          __tbDataTransferTypes.delete(transfer);
+          return null;
+        },
       };
       Object.defineProperty(items, 'length', {
         get() { return files.length; }, enumerable: true, configurable: true,
@@ -380,6 +403,53 @@ globalThis.DataTransfer = class DataTransfer {
     }
     __tbBrand(__tbDataTransferFileList.get(this), __tbFileListData).files = __tbDataTransferFiles.get(this);
     return __tbDataTransferFileList.get(this);
+  }
+  get types() {
+    let types = __tbDataTransferTypes.get(this);
+    if (types === undefined) {
+      const list = [];
+      const data = __tbBrand(this, __tbDataTransferData);
+      for (const type of data.keys()) __tbArray.push(list, type);
+      if (__tbDataTransferFiles.get(this).length > 0) __tbArray.push(list, 'Files');
+      types = __tbFreeze(list);
+      __tbDataTransferTypes.set(this, types);
+    }
+    return types;
+  }
+  // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-getdata
+  getData(format) {
+    const data = __tbBrand(this, __tbDataTransferData);
+    let type = __tbAsciiLower(__tbToDOMString(format));
+    let convertToURL = false;
+    if (type === 'text') {
+      type = 'text/plain';
+    } else if (type === 'url') {
+      type = 'text/uri-list';
+      convertToURL = true;
+    }
+    if (!data.has(type)) return '';
+    const result = data.get(type);
+    return convertToURL ? __tbFirstUri(result) : result;
+  }
+  // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-setdata
+  setData(format, data) {
+    const store = __tbBrand(this, __tbDataTransferData);
+    const type = __tbDataTransferFormat(format);
+    store.set(type, __tbToDOMString(data));
+    __tbDataTransferTypes.delete(this);
+  }
+  // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-cleardata
+  clearData(format) {
+    const store = __tbBrand(this, __tbDataTransferData);
+    if (format === undefined) {
+      if (store.size > 0) {
+        store.clear();
+        __tbDataTransferTypes.delete(this);
+      }
+      return;
+    }
+    const type = __tbDataTransferFormat(format);
+    if (store.delete(type)) __tbDataTransferTypes.delete(this);
   }
 };
 Object.defineProperty(globalThis.DataTransfer.prototype, Symbol.toStringTag, {
