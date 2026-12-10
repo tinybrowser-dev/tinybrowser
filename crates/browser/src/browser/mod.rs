@@ -45,6 +45,14 @@ pub enum BrowserLifecycleEvent {
         // https://w3c.github.io/webdriver-bidi/#original-opener
         original_opener: Option<(TabId, renderer::FrameId)>,
     },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
+    RendererCrashed {
+        tab: TabId,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetReloadedAfterCrash
+    RendererReloadedAfterCrash {
+        tab: TabId,
+    },
     TabClosed {
         tab: TabId,
         user_context: UserContextId,
@@ -53,6 +61,27 @@ pub enum BrowserLifecycleEvent {
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed — the frame tree as it was just before the tab closed.
         frames: Vec<crate::FrameInfo>,
     },
+}
+
+#[derive(Clone)]
+pub(crate) struct LifecycleNotifier {
+    events: broadcast::Sender<BrowserLifecycleEvent>,
+}
+
+impl LifecycleNotifier {
+    fn new() -> Self {
+        Self {
+            events: broadcast::Sender::new(LIFECYCLE_EVENT_CAPACITY),
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<BrowserLifecycleEvent> {
+        self.events.subscribe()
+    }
+
+    pub(crate) fn notify(&self, event: BrowserLifecycleEvent) {
+        let _ = self.events.send(event);
+    }
 }
 
 #[derive(Clone)]
@@ -108,7 +137,7 @@ pub struct BrowserHandle {
     renderers: Arc<OnceLock<Weak<RendererProcessManager>>>,
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     identity: Arc<net::ValidIdentity>,
-    lifecycle: broadcast::Sender<BrowserLifecycleEvent>,
+    lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
     prompt_broker: Arc<PromptBroker>,
     next_automation_session: Arc<AtomicU64>,
@@ -184,7 +213,7 @@ impl Browser {
         let identity = Arc::new(context.identity());
         let (commands, commands_rx) = mpsc::channel(BROWSER_COMMAND_CAPACITY);
         let (closed_tx, closed) = watch::channel(false);
-        let (lifecycle, _) = broadcast::channel(LIFECYCLE_EVENT_CAPACITY);
+        let lifecycle = LifecycleNotifier::new();
         let tabs = TabRegistry::new();
         let renderers_slot = Arc::new(OnceLock::new());
         let handle = BrowserHandle {
@@ -844,12 +873,12 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use net::{Cookie, SameSite};
-    use tokio::sync::{broadcast, mpsc, watch};
+    use tokio::sync::{mpsc, watch};
     use webstorage::{StorageKey, StorageKind};
 
     use super::{
-        Browser, BrowserContext, BrowserError, BrowserHandle, BrowserOptions, Command, TabRegistry,
-        UserContextId, UserContextOptions,
+        Browser, BrowserContext, BrowserError, BrowserHandle, BrowserOptions, Command,
+        LifecycleNotifier, TabRegistry, UserContextId, UserContextOptions,
     };
     use crate::actor::TabId;
     use crate::broadcast::ContextEvent;
@@ -875,7 +904,7 @@ mod tests {
         let identity = Arc::new(context.identity());
         let (commands, commands_rx) = mpsc::channel(4);
         let (_closed_tx, closed) = watch::channel(false);
-        let (lifecycle, _) = broadcast::channel(4);
+        let lifecycle = LifecycleNotifier::new();
         let handle = BrowserHandle {
             commands,
             closed,

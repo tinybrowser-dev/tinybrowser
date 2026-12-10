@@ -55,7 +55,11 @@ impl Context {
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-                Err(TryRecvError::Lagged(_)) => {}
+                Ok(
+                    BrowserLifecycleEvent::RendererCrashed { .. }
+                    | BrowserLifecycleEvent::RendererReloadedAfterCrash { .. },
+                )
+                | Err(TryRecvError::Lagged(_)) => {}
             }
         }
     }

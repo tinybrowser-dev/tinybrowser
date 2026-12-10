@@ -3,17 +3,19 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use url::Url;
 
-use crate::actor::{NewTab, RemoteWindowMessage, RendererAdoption, TabHandle, TabId, TabTask};
+use crate::actor::{
+    NewTab, RemoteWindowMessage, RendererAdoption, TabHandle, TabId, TabRuntime, TabTask,
+};
 use crate::context::{BrowserContext, UserContextId};
 use crate::frames::FrameInfo;
 use crate::intercept::NetworkBroker;
 use crate::manager::RendererProcessManager;
 use crate::prompt::PromptBroker;
 
-use super::{BrowserError, BrowserLifecycleEvent, Command, OpenWindowOptions};
+use super::{BrowserError, BrowserLifecycleEvent, Command, LifecycleNotifier, OpenWindowOptions};
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -731,7 +733,7 @@ pub(crate) struct BrowserTask {
     context: Arc<BrowserContext>,
     renderers: Arc<RendererProcessManager>,
     tabs: TabRegistry,
-    lifecycle: broadcast::Sender<BrowserLifecycleEvent>,
+    lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
     prompt_broker: Arc<PromptBroker>,
     next_tab: Option<u64>,
@@ -748,7 +750,7 @@ impl BrowserTask {
         context: Arc<BrowserContext>,
         tabs: TabRegistry,
         renderers: Arc<RendererProcessManager>,
-        lifecycle: broadcast::Sender<BrowserLifecycleEvent>,
+        lifecycle: LifecycleNotifier,
         network_broker: Arc<NetworkBroker>,
         prompt_broker: Arc<PromptBroker>,
     ) -> Self {
@@ -842,8 +844,11 @@ impl BrowserTask {
             id,
             network,
             partition,
-            Arc::clone(&self.renderers),
-            self.tabs.clone(),
+            TabRuntime {
+                renderers: Arc::clone(&self.renderers),
+                tabs: self.tabs.clone(),
+                lifecycle: self.lifecycle.clone(),
+            },
             Arc::clone(&self.prompt_broker),
             tab,
         );
@@ -851,7 +856,7 @@ impl BrowserTask {
         self.tabs
             .attach(id, task)
             .expect("the tab was registered before its task spawned");
-        let _ = self.lifecycle.send(BrowserLifecycleEvent::TabCreated {
+        self.lifecycle.notify(BrowserLifecycleEvent::TabCreated {
             tab: id,
             user_context,
             opener,
@@ -871,7 +876,7 @@ impl BrowserTask {
         self.network_broker.clear_tab(id);
         rt::spawn(async move { task.shutdown().await });
         self.context.close_tab(id);
-        let _ = self.lifecycle.send(BrowserLifecycleEvent::TabClosed {
+        self.lifecycle.notify(BrowserLifecycleEvent::TabClosed {
             tab: id,
             user_context,
             original_opener,

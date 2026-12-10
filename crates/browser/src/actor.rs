@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
 use crate::assignment::{Assignment, RendererWake};
-use crate::browser::TabRegistry;
+use crate::browser::{BrowserLifecycleEvent, LifecycleNotifier, TabRegistry};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Queue, RequestId, ServerInput};
 use crate::frames::{FrameInfo, MainSpace};
@@ -379,6 +379,9 @@ enum InspectionCommand {
     Frames {
         reply: ReplySender<Vec<FrameInfo>>,
     },
+    IsCrashed {
+        reply: ReplySender<bool>,
+    },
     Reload {
         reply: ReplySender<()>,
     },
@@ -413,7 +416,7 @@ impl InspectionCommand {
             Self::Frames { reply } => reply.is_closed(),
             Self::Opener { reply } => reply.is_closed(),
             Self::History { reply } => reply.is_closed(),
-            Self::LastNavigationFailed { reply } => reply.is_closed(),
+            Self::IsCrashed { reply } | Self::LastNavigationFailed { reply } => reply.is_closed(),
         }
     }
 }
@@ -822,6 +825,11 @@ impl TabHandle {
             .await
     }
 
+    pub async fn is_crashed(&self) -> Result<bool, TabError> {
+        self.ask(|reply| Command::Inspect(InspectionCommand::IsCrashed { reply }))
+            .await
+    }
+
     pub async fn reload(&self) -> Result<(), TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::Reload { reply }))
             .await
@@ -892,6 +900,12 @@ pub(crate) struct RemoteWindowMessage {
     pub(crate) message: renderer::PostedMessage,
 }
 
+pub(crate) struct TabRuntime {
+    pub(crate) renderers: Arc<RendererProcessManager>,
+    pub(crate) tabs: TabRegistry,
+    pub(crate) lifecycle: LifecycleNotifier,
+}
+
 pub(crate) struct TabTask {
     pub handle: TabHandle,
     deliveries: mpsc::Sender<RemoteWindowMessage>,
@@ -904,8 +918,7 @@ impl TabTask {
         id: TabId,
         network: TabNetworkHandle,
         partition: PartitionServices,
-        renderers: Arc<RendererProcessManager>,
-        tabs: TabRegistry,
+        runtime: TabRuntime,
         prompts: Arc<PromptBroker>,
         tab: NewTab,
     ) -> Self {
@@ -924,13 +937,12 @@ impl TabTask {
             id,
             network,
             partition,
-            renderers,
             TabEvents {
                 notifier: notifier.clone(),
                 subscribers,
                 prompts,
             },
-            tabs,
+            runtime,
             tab,
         );
         let (deliveries, delivery_rx) = mpsc::channel(DELIVERY_CAPACITY);
@@ -1112,6 +1124,7 @@ struct Tab {
     pending_mount: Option<PendingMount>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
     tabs: TabRegistry,
+    lifecycle: LifecycleNotifier,
     // https://w3c.github.io/webdriver-bidi/#get-navigables-user-prompt-handler
     prompts: Arc<PromptBroker>,
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -1151,12 +1164,16 @@ impl Tab {
         id: TabId,
         network: TabNetworkHandle,
         partition: PartitionServices,
-        renderers: Arc<RendererProcessManager>,
         events: TabEvents,
-        tabs: TabRegistry,
+        runtime: TabRuntime,
         tab: NewTab,
     ) -> Self {
         let (dial_tx, dial_rx) = mpsc::unbounded_channel();
+        let TabRuntime {
+            renderers,
+            tabs,
+            lifecycle,
+        } = runtime;
         let initial_name = tabs.name(id);
         let pending_mount = PendingMount {
             mount: blank_mount(renderer::TabState {
@@ -1183,6 +1200,7 @@ impl Tab {
             crashed: false,
             pending_mount: Some(pending_mount),
             tabs,
+            lifecycle,
             prompts: events.prompts,
             document_origin: tab.document_origin,
             popup_sandbox: tab.popup_sandbox,
@@ -1499,7 +1517,6 @@ impl Tab {
                 .and_then(reply_unit)?;
         }
         self.drop_renderer();
-        self.crashed = false;
         self.events_rx = Some(handle.subscribe());
         self.site = Some(site.clone());
         self.renderer = Some(handle);
@@ -1519,7 +1536,7 @@ impl Tab {
         self.site = Some(assignment.site.clone());
         self.events_rx = Some(assignment.subscribe());
         self.renderer = Some(assignment);
-        self.crashed = false;
+        self.renderer_mounted();
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#creating-a-new-browsing-context
         if adoption == RendererAdoption::Navigating {
             self.document_loaded = false;
@@ -1559,7 +1576,9 @@ impl Tab {
             .mount(FrameId::MAIN, generation, mount)
             .await
             .and_then(reply_unit);
-        if result.is_err() {
+        if result.is_ok() {
+            self.renderer_mounted();
+        } else {
             self.drop_renderer();
         }
         result
@@ -1647,7 +1666,9 @@ impl Tab {
                     }
                 }
                 let result = stream.finish().await.and_then(reply_unit);
-                if result.is_err() {
+                if result.is_ok() {
+                    self.renderer_mounted();
+                } else {
                     self.drop_renderer();
                 }
                 result.map(|()| captured)
@@ -1665,10 +1686,19 @@ impl Tab {
         self.renderer = None;
     }
 
+    fn renderer_mounted(&mut self) {
+        if std::mem::take(&mut self.crashed) {
+            self.lifecycle
+                .notify(BrowserLifecycleEvent::RendererReloadedAfterCrash { tab: self.id });
+        }
+    }
+
     async fn mark_crashed(&mut self) {
         self.drop_renderer();
         if !self.crashed {
             self.crashed = true;
+            self.lifecycle
+                .notify(BrowserLifecycleEvent::RendererCrashed { tab: self.id });
             self.record_event(TabEvent::Crashed).await;
         }
     }
@@ -3357,6 +3387,9 @@ impl InspectionCommand {
             }
             Self::Frames { reply } => {
                 let _result = reply.send(Ok(tab.tabs.frame_snapshot(tab.id)));
+            }
+            Self::IsCrashed { reply } => {
+                let _result = reply.send(Ok(tab.crashed));
             }
             Self::Reload { reply } => {
                 let result = tab.reload_frame(FrameId::MAIN).await;

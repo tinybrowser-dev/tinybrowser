@@ -816,6 +816,8 @@ fn lifecycle_task(
                         let _ = cancel.send(());
                     }
                 }
+                BrowserLifecycleEvent::RendererCrashed { .. }
+                | BrowserLifecycleEvent::RendererReloadedAfterCrash { .. } => {}
             }
         }
     })
