@@ -40,7 +40,7 @@ pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
 };
 pub use carrier::{RendererCarrier, RendererLink};
-pub use config::BrowserConfig;
+pub use config::{BrowserConfig, TransportOnlyOption};
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};
 pub use frames::FrameInfo;
@@ -53,7 +53,7 @@ pub use intercept::{
 pub use link::embedded::EmbeddedCarrier;
 #[cfg(not(target_family = "wasm"))]
 pub use link::process::{ProcessCarrier, ProcessCarrierOptions};
-pub use link::{DEFAULT_RENDERER_REQUEST_TIMEOUT, RendererCallPolicy};
+pub use link::{DEFAULT_RENDERER_REQUEST_TIMEOUT, RendererCallPolicy, ZeroRendererRequestTimeout};
 pub use manager::{RendererState, SpawnError};
 pub use navigable::NavigableUrl;
 #[cfg(not(target_family = "wasm"))]
