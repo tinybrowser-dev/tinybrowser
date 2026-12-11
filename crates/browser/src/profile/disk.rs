@@ -20,7 +20,6 @@ const COOKIES_VERSION: &str = "tinybrowser-cookies-v1";
 const LOCAL_STORAGE_VERSION: &str = "tinybrowser-localstorage-v1";
 const INDEXED_DB_VERSION: &str = "tinybrowser-indexeddb-v1";
 const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v2";
-const EXTENSIONS_VERSION_V1: &str = "tinybrowser-extensions-v1";
 const EXTENSION_STORAGE_VERSION: &str = "tinybrowser-extension-storage-v1";
 static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -340,17 +339,13 @@ struct ExtensionMeta {
 fn parse_extension_meta(text: &str) -> io::Result<ExtensionMeta> {
     let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_owned());
     let mut lines = text.lines();
-    let source = match lines.next() {
-        Some(EXTENSIONS_VERSION) => {
-            let source = lines
-                .next()
-                .and_then(ExtensionSourceKind::parse)
-                .ok_or_else(|| invalid("extension source"))?;
-            Some(source)
-        }
-        Some(EXTENSIONS_VERSION_V1) => None,
-        _ => return Err(invalid("unsupported extension metadata")),
-    };
+    if lines.next() != Some(EXTENSIONS_VERSION) {
+        return Err(invalid("unsupported extension metadata"));
+    }
+    let source = lines
+        .next()
+        .and_then(ExtensionSourceKind::parse)
+        .ok_or_else(|| invalid("extension source"))?;
     let id = lines
         .next()
         .and_then(|line| ::extensions::ExtensionId::parse(line).ok())
@@ -381,7 +376,7 @@ fn parse_extension_meta(text: &str) -> io::Result<ExtensionMeta> {
     Ok(ExtensionMeta {
         id,
         granted: GrantedPermissions::new(api, hosts),
-        source: source.unwrap_or(ExtensionSourceKind::Unpacked),
+        source,
     })
 }
 
@@ -860,16 +855,6 @@ mod tests {
             !reloaded.is_dirty(),
             "a reload does not rewrite the profile"
         );
-    }
-
-    #[test]
-    fn v1_extension_metadata_loads_as_an_unpacked_install() {
-        let id = test_support::test_id();
-        let meta =
-            format!("tinybrowser-extensions-v1\n{id}\nscripting,storage\nhttps://a.test/*\n");
-        let meta = parse_extension_meta(&meta).expect("v1 meta");
-        assert_eq!(meta.id, id);
-        assert_eq!(meta.source, ExtensionSourceKind::Unpacked);
     }
 
     #[test]
