@@ -469,6 +469,33 @@ pub(crate) fn wait_for_load(client: &mut cdp::Client, session: &str, timeout: Du
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-load — a context's URL changes when its navigation commits, so a caller that needs the document reads the frame only after the load that carries that URL.
+pub(crate) fn wait_for_page_url(
+    client: &mut cdp::Client,
+    session: &str,
+    url: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let tree = client
+            .call("Page.getFrameTree", &json!({}), Some(session))
+            .expect("frame tree");
+        if tree["frameTree"]["frame"]["url"] == json!(url) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no document at {url} in {session}: {tree}"
+        );
+        wait_for_load(
+            client,
+            session,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
+}
+
 pub(crate) fn evaluate(
     client: &mut cdp::Client,
     session: &str,
