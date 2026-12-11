@@ -1607,8 +1607,82 @@ describe("live Wasm extensions", () => {
     });
   });
 
-  test("refuses a manifest that asks for more than the explicit grant", async () => {
+  // https://developer.chrome.com/docs/extensions/reference/api/tabs — tabs.query and the action badge run inside an extension page in the same Wasm browser.
+  test("runs chrome.tabs.query and the action badge in an extension page", async () => {
     await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-tabs",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live Tabs",
+                version: "1.0",
+                permissions: ["tabs"],
+                action: { default_title: "Live Action" },
+              }),
+            ),
+            "page.html": encoder.encode(
+              '<!doctype html><title>Live Tabs</title><script src="page.js"></script>',
+            ),
+            "page.js": encoder.encode(`
+globalThis.probe = (async () => {
+  const tabs = await chrome.tabs.query({});
+  await chrome.action.setBadgeText({ text: '7' });
+  await chrome.action.setBadgeBackgroundColor({ color: '#00ff00' });
+  return {
+    ids: tabs.map((tab) => tab.id),
+    urls: tabs.map((tab) => (tab.url === undefined ? null : tab.url)),
+    badge: await chrome.action.getBadgeText({}),
+  };
+})();
+`),
+          },
+        },
+        { grant: "declared" },
+      );
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      try {
+        const navigation = await tab.navigate(
+          `chrome-extension://${extension.id}/page.html`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+
+        const raw = await stepUntil(
+          tab,
+          "globalThis.probe === undefined ? '' : JSON.stringify(globalThis.probe)",
+          (value) => value !== "",
+        );
+        const probe = JSON.parse(raw) as {
+          ids: number[];
+          urls: Array<string | null>;
+          badge: string;
+        };
+        expect(probe.ids.length).toBeGreaterThan(0);
+        expect(probe.urls[0]).toBe(
+          `chrome-extension://${extension.id}/page.html`,
+        );
+        expect(probe.badge).toBe("7");
+
+        const view = extension.actionView(tab);
+        expect(view.badgeText).toBe("7");
+        expect(view.badgeBackgroundColor).toEqual(
+          new Uint8Array([0, 255, 0, 255]),
+        );
+        expect(view.title).toBe("Live Action");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("refuses a manifest that asks for more than the explicit grant", async () => {    await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
       let error: unknown;
       try {

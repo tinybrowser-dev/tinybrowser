@@ -30,6 +30,7 @@ import type {
   RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
+  RawExtensionAction,
   RawInstalledExtension,
   RawOpenedTab,
   RawScreenshotRequest,
@@ -917,6 +918,25 @@ export class MockBrowser implements RawBrowser {
       `chrome-extension://${id}/popup.html`,
       "<title>Mock Popup</title>",
     );
+  }
+
+  actionViews: Array<{ id: string; tab: bigint | undefined }> = [];
+
+  extensionActionView(
+    id: string,
+    tab: bigint | undefined,
+  ): RawExtensionAction {
+    this.actionViews.push({ id, tab });
+    return {
+      extension: id,
+      tab,
+      badgeText: "9",
+      badgeBackgroundColor: new Uint8Array([255, 0, 0, 255]),
+      badgeTextColor: undefined,
+      title: "Mock Action",
+      popup: `chrome-extension://${id}/popup.html`,
+      enabled: true,
+    };
   }
 
   registerFont(data: Uint8Array): number {

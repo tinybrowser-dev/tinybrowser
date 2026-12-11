@@ -544,6 +544,17 @@ export interface RawInstalledExtension {
   source: string;
 }
 
+export interface RawExtensionAction {
+  extension: string;
+  tab?: bigint;
+  badgeText: string;
+  badgeBackgroundColor?: Uint8Array;
+  badgeTextColor?: Uint8Array;
+  title?: string;
+  popup?: string;
+  enabled: boolean;
+}
+
 export interface RawBrowser extends Partial<Disposable> {
   createUserContext(options: RawUserContextOptions): RawUserContext;
   createCdpSession(targetTab?: bigint): RawCdpSession;
@@ -552,6 +563,7 @@ export interface RawBrowser extends Partial<Disposable> {
   uninstallExtension(id: string): void;
   extensions(): RawInstalledExtension[];
   triggerExtensionAction(id: string, tab: bigint): RawTab | undefined;
+  extensionActionView(id: string, tab?: bigint): RawExtensionAction;
   registerFont(data: Uint8Array): number;
   completeFetch(id: bigint, outcome: FetchOutcome): boolean;
   completeWebsocket(id: bigint, outcome: WebsocketOutcome): boolean;

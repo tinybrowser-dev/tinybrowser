@@ -43,6 +43,7 @@ export type {
   RawBrowserOptions,
   RawCdpSession,
   RawEngine,
+  RawExtensionAction,
   RawExtensionGrant,
   RawExtensionInstallError,
   RawExtensionMissingPermissions,
