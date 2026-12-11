@@ -420,7 +420,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use renderer::{FrameId, RemoteValue, ScriptSource};
+    use renderer::{FrameId, RemoteValue, ScriptSource, TabError};
     use tokio::sync::watch;
     use tokio::task::LocalSet;
 
@@ -1287,7 +1287,7 @@ mod tests {
         );
     }
 
-    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a navigation waits for a renderer process. A full budget must queue the page, because one page's slow teardown must not turn every following page in the session into a "renderer unavailable" error.
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a navigation waits for a renderer process that is being torn down, because that teardown is bounded and the process is already gone.
     #[tokio::test(flavor = "current_thread")]
     async fn a_page_waits_for_a_renderer_slot_instead_of_failing_its_navigation() {
         let local = LocalSet::new();
@@ -1302,6 +1302,15 @@ mod tests {
                     let context = handle.create_user_context().await.expect("a user context");
                     let tab = handle.create_tab(&context).await.expect("a tab");
                     tab.goto("https://example.test/a").await.expect("a page");
+                    let loaded = tab
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
+                            timeout: Some(Duration::from_secs(10)),
+                        })
+                        .await
+                        .expect("the first page loads");
+                    assert!(loaded, "the first page loads");
                     tabs.push((context, tab));
                 }
                 let (busy_context, busy) = tabs.remove(0);
@@ -1359,6 +1368,74 @@ mod tests {
         assert!(
             completed.is_ok(),
             "a page failed its navigation while another renderer was being torn down"
+        );
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a live renderer never gives its slot back, so a page that finds every slot held by one must fail its navigation at once instead of waiting for a release that never comes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_fails_at_once_when_live_renderers_hold_every_slot() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(20),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let handle = browser.handle();
+                let mut tabs = Vec::new();
+                for _ in 0..EMBEDDED_RENDERER_LIMIT {
+                    let context = handle.create_user_context().await.expect("a user context");
+                    let tab = handle.create_tab(&context).await.expect("a tab");
+                    tab.goto("https://example.test/a").await.expect("a page");
+                    let loaded = tab
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
+                            timeout: Some(Duration::from_secs(10)),
+                        })
+                        .await
+                        .expect("the page loads");
+                    assert!(loaded, "the page loads");
+                    tabs.push((context, tab));
+                }
+                let context = handle.create_user_context().await.expect("a user context");
+                let waiting = handle.create_tab(&context).await.expect("a waiting tab");
+                let outcome = rt::timeout(Duration::from_secs(2), async {
+                    let _ = waiting.goto("https://example.test/b").await;
+                    waiting
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
+                            timeout: Some(Duration::from_secs(2)),
+                        })
+                        .await
+                })
+                .await;
+                assert!(
+                    matches!(outcome, Ok(Err(TabError::RendererUnavailable { .. }))),
+                    "a full budget of live renderers fails the page at once: {outcome:?}"
+                );
+                handle
+                    .close_tab(waiting.id())
+                    .await
+                    .expect("the waiting tab closes");
+                handle
+                    .remove_user_context(&context)
+                    .await
+                    .expect("the context closes");
+                for (context, tab) in tabs {
+                    handle.close_tab(tab.id()).await.expect("the tab closes");
+                    handle
+                        .remove_user_context(&context)
+                        .await
+                        .expect("the context closes");
+                }
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "a full budget of live renderers hung the page"
         );
     }
 

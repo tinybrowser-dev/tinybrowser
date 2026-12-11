@@ -960,6 +960,8 @@ impl BrowserTask {
         let Some(mut task) = self.tabs.remove(id) else {
             return Err(BrowserError::UnknownTab);
         };
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the tab's renderer starts leaving the process budget here, so a page that needs that slot waits for this teardown instead of failing.
+        self.renderers.registry().begin_tab_teardown(id);
         self.prompt_broker.dismiss_tab(id);
         self.network_broker.clear_tab(id);
         rt::spawn(async move { task.shutdown().await });

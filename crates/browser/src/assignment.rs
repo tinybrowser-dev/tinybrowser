@@ -315,6 +315,10 @@ impl Drop for Assignment {
             .released(self.process.id, key);
         self.process.try_notify_release(self.id);
         self.process.assignments.fetch_sub(1, Ordering::Relaxed);
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the last tab lets go of the process now; its slot starts leaving the budget before the teardown finishes, and a waiting page may take it as soon as it is freed.
+        if self.process.assignments.load(Ordering::Relaxed) == 0 {
+            self.process.slot.begin_teardown();
+        }
         let _ = self.registry.releases.send(Arc::clone(&self.process));
     }
 }
@@ -397,6 +401,23 @@ impl AssignmentRegistry {
             next: AtomicU64::new(1),
             max_released: AtomicU64::new(0),
             releases,
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a closed tab's renderer is already on its way out, even though its task keeps the assignment until shutdown finishes. A page that needs the budget must wait for that teardown rather than fail, and only the tab's last assignment releases the process.
+    pub(crate) fn begin_tab_teardown(&self, tab: TabId) {
+        let closing: Vec<Arc<Assignment>> = self
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|assignment| assignment.client.tab() == Some(tab))
+            .collect();
+        for assignment in closing {
+            if assignment.process.assignments.load(Ordering::Relaxed) == 1 {
+                assignment.process.slot.begin_teardown();
+            }
         }
     }
 
