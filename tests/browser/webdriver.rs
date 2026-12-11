@@ -1745,6 +1745,90 @@ fn bidi_runtime() -> tokio::runtime::Runtime {
         .expect("runtime")
 }
 
+// https://w3c.github.io/webdriver-bidi/#type-script-RealmType — an extension service worker is a service-worker realm, and script.evaluate reaches the worker global
+#[test]
+fn bidi_lists_and_evaluates_in_an_extension_service_worker_realm() {
+    let fixture = Fixture::new("tinybrowser-bidi-service-worker");
+    let root = fixture.data().join("worker-extension");
+    std::fs::create_dir_all(&root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Worker Extension", "version": "1.0",
+            "permissions": ["storage"],
+            "background": {"service_worker": "worker.js"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("worker.js"),
+        br"chrome.runtime.onInstalled.addListener(() => {
+  chrome.storage.local.set({installed: 1});
+});",
+    )
+    .expect("worker");
+    let (addr, _fixture) = start_in(
+        fixture,
+        vec![
+            "--extension".to_owned(),
+            root.to_str().expect("utf8 path").to_owned(),
+            "--extension-grant-declared".to_owned(),
+        ],
+    );
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let realm = loop {
+            let realms = bidi
+                .ok("script.getRealms", json!({"type": "service-worker"}))
+                .await;
+            if let Some(realm) = realms["realms"]
+                .as_array()
+                .and_then(|realms| realms.first())
+                .and_then(|info| info["realm"].as_str())
+            {
+                assert_eq!(
+                    realms["realms"][0]["type"],
+                    json!("service-worker"),
+                    "{realms}"
+                );
+                break realm.to_owned();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the extension service worker never appeared: {realms}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let evaluated = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "[typeof chrome.runtime.getURL, chrome.runtime.id !== undefined, typeof importScripts].join(':')",
+                    "target": {"realm": realm},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        assert_eq!(
+            evaluated["result"]["value"],
+            json!("function:true:function"),
+            "{evaluated}"
+        );
+        let awaited = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "new Promise(resolve => setTimeout(() => chrome.storage.local.set({awaited: 42}).then(() => chrome.storage.local.get('awaited')).then(value => resolve(value.awaited)), 1000))",
+                    "target": {"realm": realm},
+                    "awaitPromise": true,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        assert_eq!(awaited["result"], json!({"type": "number", "value": 42}), "{awaited}");
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
 #[test]

@@ -28,10 +28,16 @@ impl DocumentRealms {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RealmTarget {
-    pub(crate) tab: TabId,
-    pub(crate) frame: FrameId,
-    pub(crate) sandbox: Option<String>,
+pub(crate) enum RealmTarget {
+    Document {
+        tab: TabId,
+        frame: FrameId,
+        sandbox: Option<String>,
+    },
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an extension worker has no browsing context, so its realm names only the worker
+    ServiceWorker {
+        worker: u64,
+    },
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-script-RealmType
@@ -57,6 +63,11 @@ struct WorkerRealm {
     owner: Option<String>,
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
     documents: BTreeSet<FrameId>,
+}
+
+struct ServiceWorkerRealm {
+    id: String,
+    url: String,
 }
 
 impl WorkerRealm {
@@ -85,6 +96,7 @@ pub(crate) struct RealmRegistry {
     next: u64,
     documents: HashMap<(TabId, FrameId), DocumentRealms>,
     workers: HashMap<(TabId, u64), WorkerRealm>,
+    service_workers: HashMap<u64, ServiceWorkerRealm>,
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
     awaiting: HashMap<String, Vec<(u64, oneshot::Sender<()>)>>,
@@ -146,11 +158,19 @@ impl RealmRegistry {
     }
 
     pub(crate) fn resolve(&self, realm: &str) -> Option<RealmTarget> {
+        if let Some((worker, _)) = self
+            .service_workers
+            .iter()
+            .find(|(_, service)| service.id == realm)
+        {
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a service worker realm resolves to the worker, not a browsing context
+            return Some(RealmTarget::ServiceWorker { worker: *worker });
+        }
         let worker = self
             .workers
             .iter()
             .find(|(_, w)| w.id == realm)
-            .map(|(&(tab, worker), _)| RealmTarget {
+            .map(|(&(tab, worker), _)| RealmTarget::Document {
                 tab,
                 frame: FrameId::worker(worker),
                 sandbox: None,
@@ -160,7 +180,7 @@ impl RealmRegistry {
         }
         self.documents.iter().find_map(|(&(tab, frame), doc)| {
             if doc.window == realm {
-                return Some(RealmTarget {
+                return Some(RealmTarget::Document {
                     tab,
                     frame,
                     sandbox: None,
@@ -169,7 +189,7 @@ impl RealmRegistry {
             doc.sandboxes
                 .iter()
                 .find(|(_, id)| id == realm)
-                .map(|(name, _)| RealmTarget {
+                .map(|(name, _)| RealmTarget::Document {
                     tab,
                     frame,
                     sandbox: Some(name.clone()),
@@ -316,6 +336,32 @@ impl RealmRegistry {
             .collect();
         found.sort_by_key(|(worker, _)| **worker);
         found.into_iter().map(|(_, realm)| realm.info()).collect()
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-script-RealmType — an extension service worker is a realm of type service-worker with no browsing context
+    pub(crate) fn service_worker_infos(&mut self, workers: &[(u64, String)]) -> Vec<Value> {
+        let mut out = Vec::with_capacity(workers.len());
+        for (worker, url) in workers {
+            if !self.service_workers.contains_key(worker) {
+                let id = self.fresh_id();
+                self.service_workers.insert(
+                    *worker,
+                    ServiceWorkerRealm {
+                        id,
+                        url: url.clone(),
+                    },
+                );
+            }
+            let Some(realm) = self.service_workers.get(worker) else {
+                continue;
+            };
+            out.push(json!({
+                "realm": realm.id,
+                "origin": realm.url,
+                "type": "service-worker",
+            }));
+        }
+        out
     }
 
     pub(crate) fn remove_frame(&mut self, tab: TabId, frame: FrameId) -> Vec<String> {
@@ -624,7 +670,7 @@ mod tests {
         let (sandbox, _) = reg.sandbox(tab, frame, "box");
         assert_eq!(
             reg.resolve(&window),
-            Some(RealmTarget {
+            Some(RealmTarget::Document {
                 tab,
                 frame,
                 sandbox: None
@@ -632,7 +678,7 @@ mod tests {
         );
         assert_eq!(
             reg.resolve(&sandbox),
-            Some(RealmTarget {
+            Some(RealmTarget::Document {
                 tab,
                 frame,
                 sandbox: Some("box".to_owned())
@@ -782,7 +828,7 @@ mod tests {
         let realm = outer["realm"].as_str().expect("realm id");
         assert_eq!(
             reg.resolve(realm),
-            Some(RealmTarget {
+            Some(RealmTarget::Document {
                 tab,
                 frame: FrameId::worker(1),
                 sandbox: None,

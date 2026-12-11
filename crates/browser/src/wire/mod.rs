@@ -40,6 +40,12 @@ pub enum Command {
         source: renderer::ScriptSource,
         timeout_ms: Option<u64>,
     },
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector reaches an extension worker by the browser's worker id, which has no frame
+    ExecuteServiceWorkerScript {
+        worker: u64,
+        source: renderer::ScriptSource,
+        timeout_ms: Option<u64>,
+    },
     // https://tc39.es/ecma262/#sec-tostring
     Evaluate {
         frame: FrameId,

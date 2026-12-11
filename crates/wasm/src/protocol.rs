@@ -53,7 +53,7 @@ pub(crate) fn cdp_json_list(browser: &BrowserHandle, ws_host: &str) -> String {
         .into_iter()
         .map(|entry| {
             json!({
-                "id": entry.id.to_string(),
+                "id": entry.id,
                 "type": entry.target_type,
                 "url": entry.url,
                 // https://chromedevtools.github.io/devtools-protocol/#how-do-i-access-the-browser-target

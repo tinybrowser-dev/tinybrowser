@@ -5,7 +5,8 @@ use browser::PromptHandler;
 use browser::{
     Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, ExtensionId, ExtensionInstallSource,
     ExtensionSourceKind, GrantedPermissions, InstallLifetime, MatchPattern, Permission, Profile,
-    ProfilePersistence, RendererCallPolicy, TabId, TransportConfig, TransportOnlyOption,
+    ProfilePersistence, RendererCallPolicy, ServiceWorkerIdleTimeout, TabId, TransportConfig,
+    TransportOnlyOption,
 };
 use logging::Level;
 use net::{IdentitySpec, UserAgent, ValidIdentity};
@@ -155,6 +156,7 @@ impl GuestBrowser for BrowserResource {
             tls_ca,
             log_level: level,
             renderer_request_timeout_ms,
+            service_worker_idle_timeout_ms,
             extension_test_api,
         } = options;
         let profile = Profile::parse(&profile).map_err(|error| format!("profile: {error}"))?;
@@ -183,6 +185,11 @@ impl GuestBrowser for BrowserResource {
             .transpose()
             .map_err(|error| format!("rendererRequestTimeoutMs: {error}"))?
             .unwrap_or_default();
+        let service_worker_idle_timeout = service_worker_idle_timeout_ms
+            .map(ServiceWorkerIdleTimeout::with_millis)
+            .transpose()
+            .map_err(|error| format!("serviceWorkerIdleTimeoutMs: {error}"))?
+            .unwrap_or_default();
         let config = browser::BrowserConfig {
             profile,
             network: net::AgentOptions {
@@ -194,6 +201,7 @@ impl GuestBrowser for BrowserResource {
             tls_ca,
             log_level: level,
             renderer_call_policy,
+            service_worker_idle_timeout,
         };
         let transport = Arc::new(HostTransport::new(
             u64::try_from(renderer::MAX_RESPONSE_BODY_BYTES).unwrap_or(u64::MAX),

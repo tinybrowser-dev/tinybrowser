@@ -331,6 +331,7 @@ impl BrowserContext {
         broker: Arc<NetworkBroker>,
         permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
         extension_test: bool,
+        service_worker_idle_timeout: std::time::Duration,
     ) -> io::Result<Self> {
         let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
         store.load_cookies(&cookies)?;
@@ -375,6 +376,13 @@ impl BrowserContext {
         store.load_local_storage(&local_storage)?;
         let indexed_db = Arc::new(StorageAreas::default());
         store.load_indexed_db(&indexed_db)?;
+        let service_workers = Arc::new(
+            crate::service_worker::ServiceWorkerBroker::with_idle_timeout(
+                service_worker_idle_timeout,
+            ),
+        );
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the extension API hands an event to the profile's single worker broker
+        extension_api.attach_worker_broker(Arc::downgrade(&service_workers));
         Ok(Self {
             store,
             base_network: network_options,
@@ -394,7 +402,7 @@ impl BrowserContext {
                     init_scripts: Arc::new(ContextInitScripts::default()),
                     emulation,
                     extensions: extension_api,
-                    service_workers: Arc::new(crate::service_worker::ServiceWorkerBroker::new()),
+                    service_workers,
                 },
             }),
             ephemeral: RwLock::new(HashMap::new()),
@@ -668,6 +676,88 @@ impl BrowserContext {
         ));
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — ActivateExtension starts the manifest's background script as the extension's service worker
+    pub(crate) async fn register_extension_worker(
+        self: &Arc<Self>,
+        extension: ::extensions::ExtensionId,
+    ) {
+        let Some(package) = self.extensions.package(extension) else {
+            return;
+        };
+        let Some(background) = package.manifest().background.clone() else {
+            return;
+        };
+        let Some(partition) = self.partition(&UserContextId::default_context()) else {
+            return;
+        };
+        let Some(script_url) = Url::parse(&crate::extension::extension_url(
+            extension,
+            &background.service_worker,
+        ))
+        .ok() else {
+            logging::warn!(
+                target: "browser::extension",
+                "extension {extension} has an invalid background script"
+            );
+            return;
+        };
+        let Some(scope) = Url::parse(&crate::extension::extension_url(extension, "/")).ok() else {
+            return;
+        };
+        let worker_type = if background.module {
+            service_workers::WorkerType::Module
+        } else {
+            service_workers::WorkerType::Classic
+        };
+        if let Err(error) = partition
+            .services
+            .service_workers
+            .register_extension_worker(extension, script_url, scope, worker_type)
+            .await
+        {
+            logging::warn!(
+                target: "browser::extension",
+                "extension {extension} background worker failed to install: {error:?}"
+            );
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a profile load verifies the stored registration instead of reinstalling it
+    pub(crate) fn restore_extension_workers(&self) {
+        let Some(partition) = self.partition(&UserContextId::default_context()) else {
+            return;
+        };
+        for installed in self.extensions.installed() {
+            let extension = installed.id;
+            let Some(stored) = self.extensions.stored(extension) else {
+                continue;
+            };
+            let Some(background) = stored.package.manifest().background.clone() else {
+                continue;
+            };
+            let Ok(script_url) = Url::parse(&crate::extension::extension_url(
+                extension,
+                &background.service_worker,
+            )) else {
+                continue;
+            };
+            let Ok(scope) = Url::parse(&crate::extension::extension_url(extension, "/")) else {
+                continue;
+            };
+            let worker_type = if background.module {
+                service_workers::WorkerType::Module
+            } else {
+                service_workers::WorkerType::Classic
+            };
+            partition.services.service_workers.restore_extension_worker(
+                extension,
+                script_url,
+                scope,
+                worker_type,
+            );
+        }
+    }
+
     #[must_use]
     pub(crate) fn session_storage(&self) -> Arc<SessionStorage> {
         Arc::clone(&self.sessions)
@@ -828,6 +918,7 @@ mod tests {
             Arc::new(NetworkBroker::new()),
             None,
             false,
+            std::time::Duration::from_secs(30),
         )
         .expect("context")
     }

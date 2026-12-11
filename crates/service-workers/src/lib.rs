@@ -441,6 +441,30 @@ impl Registry {
         }))
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a profile load verifies an extension worker registration instead of reinstalling it, so install and activate never run again
+    pub fn restore_active(
+        &mut self,
+        storage_key: &StorageKey,
+        script_url: Url,
+        scope: Url,
+        worker_type: WorkerType,
+    ) -> RegistrationSnapshot {
+        let worker = self.allocate_worker(script_url.clone(), worker_type, WorkerState::Activated);
+        let key = (storage_key.clone(), scope_key(&scope));
+        self.registrations.insert(
+            key.clone(),
+            Registration {
+                scope,
+                script_url,
+                update_via_cache: UpdateViaCache::Imports,
+                installing: None,
+                waiting: None,
+                active: Some(worker),
+            },
+        );
+        self.registration_snapshot(&self.registrations[&key])
+    }
+
     // https://w3c.github.io/ServiceWorker/#unregister-algorithm
     pub fn unregister(&mut self, storage_key: &StorageKey, scope: &Url) -> JobId {
         self.enqueue(Job {
@@ -665,6 +689,15 @@ impl Registry {
                 worker_type: worker.kind,
                 state: worker.state,
             })
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the task queue knows which extension a worker belongs to from its registration scope
+    #[must_use]
+    pub fn worker_storage_key(&self, worker: u64) -> Option<&StorageKey> {
+        self.registrations
+            .iter()
+            .find(|(_, registration)| registration.workers().any(|id| id == worker))
+            .map(|(key, _)| &key.0)
     }
 
     // https://w3c.github.io/ServiceWorker/#serviceworker-interface

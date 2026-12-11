@@ -169,6 +169,7 @@ export interface TinyBrowserOptions {
   tlsCa?: readonly string[];
   logLevel?: string;
   rendererRequestTimeoutMs?: number;
+  serviceWorkerIdleTimeoutMs?: number;
   extensionTestApi?: boolean;
 }
 
@@ -186,6 +187,16 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
       "rendererRequestTimeoutMs must be a positive safe integer",
     );
   }
+  const serviceWorkerIdleTimeoutMs = options.serviceWorkerIdleTimeoutMs;
+  if (
+    serviceWorkerIdleTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(serviceWorkerIdleTimeoutMs) ||
+      serviceWorkerIdleTimeoutMs <= 0)
+  ) {
+    throw new RangeError(
+      "serviceWorkerIdleTimeoutMs must be a positive safe integer",
+    );
+  }
   return {
     profile: options.profile ?? "default",
     ...(options.identity === undefined
@@ -201,6 +212,9 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
     ...(rendererRequestTimeoutMs === undefined
       ? {}
       : { rendererRequestTimeoutMs: BigInt(rendererRequestTimeoutMs) }),
+    ...(serviceWorkerIdleTimeoutMs === undefined
+      ? {}
+      : { serviceWorkerIdleTimeoutMs: BigInt(serviceWorkerIdleTimeoutMs) }),
     extensionTestApi: options.extensionTestApi ?? false,
   };
 }

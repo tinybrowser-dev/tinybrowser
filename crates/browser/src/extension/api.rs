@@ -20,6 +20,7 @@ use url::Url;
 
 use super::events::ExtensionEventHub;
 use super::grant::GrantedPermissions;
+use super::prefs::{ExtensionPrefs, event_listener_name};
 use super::registry::ExtensionRegistry;
 use super::test::{ExtensionTestConfig, ExtensionTestEvent, TestState};
 use crate::profile::store::ProfileStorage;
@@ -102,6 +103,8 @@ pub(crate) struct ExtensionApi {
     languages: Vec<String>,
     permission_request: Option<Arc<PermissionRequestHandler>>,
     hub: Arc<ExtensionEventHub>,
+    worker_broker: Mutex<Option<std::sync::Weak<crate::service_worker::ServiceWorkerBroker>>>,
+    prefs: Mutex<ExtensionPrefs>,
     storage: Mutex<StorageData>,
     alarms: Mutex<BTreeMap<(ExtensionId, String), Alarm>>,
     uninstall_urls: Mutex<BTreeMap<ExtensionId, String>>,
@@ -127,6 +130,8 @@ impl ExtensionApi {
     ) -> io::Result<Arc<Self>> {
         let mut storage = StorageData::default();
         profile.load_extension_storage(&mut storage)?;
+        let mut prefs = ExtensionPrefs::default();
+        profile.load_extension_prefs(&mut prefs)?;
         let (test_events, _) = broadcast::channel(64);
         let api = Arc::new(Self {
             registry,
@@ -135,6 +140,8 @@ impl ExtensionApi {
             languages,
             permission_request,
             hub: Arc::new(ExtensionEventHub::default()),
+            worker_broker: Mutex::new(None),
+            prefs: Mutex::new(prefs),
             storage: Mutex::new(storage),
             alarms: Mutex::new(BTreeMap::new()),
             uninstall_urls: Mutex::new(BTreeMap::new()),
@@ -155,6 +162,118 @@ impl ExtensionApi {
     #[must_use]
     pub(crate) fn hub(&self) -> &Arc<ExtensionEventHub> {
         &self.hub
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the browser registers the task queue once its partition exists, after the API opened
+    pub(crate) fn attach_worker_broker(
+        &self,
+        broker: std::sync::Weak<crate::service_worker::ServiceWorkerBroker>,
+    ) {
+        *self
+            .worker_broker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(broker);
+    }
+
+    fn worker_broker(&self) -> Option<Arc<crate::service_worker::ServiceWorkerBroker>> {
+        self.worker_broker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — an extension service worker is a receiver even while stopped when its last run listened for the event.
+    fn broadcast(
+        &self,
+        extension: ExtensionId,
+        source: Option<RendererAssignmentId>,
+        event: &ExtensionApiEvent,
+    ) -> usize {
+        let delivered = self.hub.broadcast(extension, source, event);
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — install and update start the worker to deliver onInstalled even though it has registered no listener yet
+        let install_bootstrap = matches!(
+            event,
+            ExtensionApiEvent::Runtime(RuntimeApiEvent::Installed { .. })
+        );
+        let listens = install_bootstrap || self.worker_listens(extension, event);
+        match self.worker_broker() {
+            Some(broker) => {
+                delivered
+                    + usize::from(
+                        broker.dispatch_extension_event(extension, source, event, listens),
+                    )
+            }
+            None => delivered,
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — a listener added in the worker's top-level run is saved so the next event can wake it
+    pub(crate) fn set_service_worker_listener(
+        &self,
+        extension: ExtensionId,
+        event: &str,
+        added: bool,
+    ) {
+        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        if !prefs.set_listener(extension, event, added) {
+            return;
+        }
+        if let Err(error) = self.profile.save_extension_prefs(&prefs) {
+            logging::warn!(
+                target: "browser::extension",
+                "could not persist the service worker listeners: {error}"
+            );
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn worker_listens(&self, extension: ExtensionId, event: &ExtensionApiEvent) -> bool {
+        self.prefs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .listens(extension, event_listener_name(event))
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DeactivateExtension forgets the worker's registration and listeners
+    pub(crate) fn forget_extension(&self, extension: ExtensionId) {
+        let changed = self
+            .prefs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear(extension);
+        if changed {
+            let prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(error) = self.profile.save_extension_prefs(&prefs) {
+                logging::warn!(
+                    target: "browser::extension",
+                    "could not persist the service worker listeners: {error}"
+                );
+            }
+        }
+        let dispatcher = self.worker_broker();
+        if let Some(broker) = dispatcher {
+            broker.unregister_extension_worker(extension);
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — at profile start Chrome starts a worker whose last run registered onStartup
+    pub(crate) fn wake_workers_for_startup(&self) {
+        let Some(broker) = self.worker_broker() else {
+            return;
+        };
+        let extensions: Vec<ExtensionId> = self
+            .prefs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .service_worker_listeners
+            .iter()
+            .filter(|(_, listeners)| listeners.contains("runtime.onStartup"))
+            .map(|(extension, _)| *extension)
+            .collect();
+        for extension in extensions {
+            broker.wake_extension_worker(extension);
+        }
     }
 
     #[must_use]
@@ -186,7 +305,7 @@ impl ExtensionApi {
             response: response.map(StructuredValue::String),
             error,
         });
-        let _delivered = self.hub.broadcast(pending.extension, None, &event);
+        let _delivered = self.broadcast(pending.extension, None, &event);
         true
     }
 
@@ -197,7 +316,7 @@ impl ExtensionApi {
         last_message: bool,
     ) -> bool {
         let event = ExtensionApiEvent::Test(TestApiEvent::Message { data, last_message });
-        self.hub.broadcast(extension, None, &event) != 0
+        self.broadcast(extension, None, &event) != 0
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-openOptionsPage
@@ -555,9 +674,7 @@ impl ExtensionApi {
                     test_name: test_name.clone(),
                 });
                 let event = ExtensionApiEvent::Test(TestApiEvent::TestStarted { test_name });
-                let _delivered =
-                    self.hub
-                        .broadcast(caller.extension, Some(caller.assignment), &event);
+                let _delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
                 ExtensionApiReply::Value(StructuredValue::Null)
             }
             TestApiCall::NotifyTestFinished {
@@ -581,9 +698,7 @@ impl ExtensionApi {
                     assertion_description,
                     message,
                 });
-                let _delivered =
-                    self.hub
-                        .broadcast(caller.extension, Some(caller.assignment), &event);
+                let _delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
                 ExtensionApiReply::Value(StructuredValue::Null)
             }
         }
@@ -628,6 +743,11 @@ impl ExtensionApi {
                         .map(|event| StructuredValue::from_json(&event.to_json()))
                         .collect(),
                 ))
+            }
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — the binding reports a top-level listener so the profile can wake the worker for it later
+            RuntimeApiCall::ListenerRegistered { event, added } => {
+                self.set_service_worker_listener(caller.extension, &event, added);
+                ExtensionApiReply::Value(StructuredValue::Null)
             }
             RuntimeApiCall::OpenOptionsPage => ExtensionApiReply::Error {
                 message: "openOptionsPage is handled by the browser tab surface.".to_owned(),
@@ -677,9 +797,7 @@ impl ExtensionApi {
             message,
             sender: Self::sender(caller, &package),
         });
-        let delivered = self
-            .hub
-            .broadcast(caller.extension, Some(caller.assignment), &event);
+        let delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
         if delivered == 0 {
             return ExtensionApiReply::Error {
                 message: "Could not establish connection. Receiving end does not exist.".to_owned(),
@@ -724,9 +842,7 @@ impl ExtensionApi {
                 response,
                 error: None,
             });
-            let _delivered = self
-                .hub
-                .broadcast(caller.extension, Some(caller.assignment), &event);
+            let _delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
         } else {
             pending.remaining = pending.remaining.saturating_sub(1);
             if pending.remaining == 0 {
@@ -739,9 +855,7 @@ impl ExtensionApi {
                         "The message port closed before a response was received.".to_owned(),
                     ),
                 });
-                let _delivered =
-                    self.hub
-                        .broadcast(caller.extension, Some(caller.assignment), &event);
+                let _delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
             }
         }
         ExtensionApiReply::Value(StructuredValue::Null)
@@ -789,9 +903,7 @@ impl ExtensionApi {
             name,
             sender: Self::sender(caller, &package),
         });
-        let delivered = self
-            .hub
-            .broadcast(caller.extension, Some(caller.assignment), &event);
+        let delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
         if delivered == 0 {
             self.disconnect_port(source);
         }
@@ -828,9 +940,7 @@ impl ExtensionApi {
             endpoint: peer,
             message,
         });
-        let _delivered = self
-            .hub
-            .broadcast(extension, Some(caller.assignment), &event);
+        let _delivered = self.broadcast(extension, Some(caller.assignment), &event);
         ExtensionApiReply::Value(StructuredValue::Null)
     }
 
@@ -856,7 +966,7 @@ impl ExtensionApi {
             endpoint: peer,
             error: None,
         });
-        let _delivered = self.hub.broadcast(extension, None, &event);
+        let _delivered = self.broadcast(extension, None, &event);
     }
 
     fn sender(caller: &ExtensionCaller, _package: &ExtensionPackage) -> MessageSender {
@@ -1059,7 +1169,7 @@ impl ExtensionApi {
             return;
         }
         let event = ExtensionApiEvent::Storage(StorageApiEvent::Changed { area, changes });
-        let _delivered = self.hub.broadcast(extension, None, &event);
+        let _delivered = self.broadcast(extension, None, &event);
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/i18n#method-getMessage — a message that does not exist answers with the empty string, never an error.
@@ -1207,7 +1317,7 @@ impl ExtensionApi {
         }
         for ((extension, _), alarm) in due {
             let event = ExtensionApiEvent::Alarms(AlarmsApiEvent::Alarm { alarm });
-            let _delivered = self.hub.broadcast(extension, None, &event);
+            let _delivered = self.broadcast(extension, None, &event);
         }
     }
 
@@ -1326,7 +1436,7 @@ impl ExtensionApi {
             let event = ExtensionApiEvent::Permissions(PermissionsApiEvent::Added {
                 permissions: granted_value_set(&granted),
             });
-            let _delivered = self.hub.broadcast(extension, None, &event);
+            let _delivered = self.broadcast(extension, None, &event);
         }
         ExtensionApiReply::Value(StructuredValue::Bool(true))
     }
@@ -1388,7 +1498,7 @@ impl ExtensionApi {
             let event = ExtensionApiEvent::Permissions(PermissionsApiEvent::Removed {
                 permissions: granted_value_set(&granted),
             });
-            let _delivered = self.hub.broadcast(extension, None, &event);
+            let _delivered = self.broadcast(extension, None, &event);
         }
         ExtensionApiReply::Value(StructuredValue::Bool(true))
     }
@@ -1444,7 +1554,7 @@ impl ExtensionApi {
                 previous_version,
             },
         });
-        let _delivered = self.hub.broadcast(extension, None, &event);
+        let _delivered = self.broadcast(extension, None, &event);
     }
 
     pub(crate) fn release_assignment(&self, assignment: RendererAssignmentId) {
@@ -1486,7 +1596,7 @@ impl ExtensionApi {
                 endpoint: peer,
                 error: None,
             });
-            let _delivered = self.hub.broadcast(extension, None, &event);
+            let _delivered = self.broadcast(extension, None, &event);
         }
     }
 }

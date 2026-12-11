@@ -48,6 +48,11 @@ pub enum RuntimeApiCall {
     DisconnectPort {
         endpoint: u64,
     },
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — internal to the context shim, which reports a top-level listener so the profile can wake the worker for it later.
+    ListenerRegistered {
+        event: String,
+        added: bool,
+    },
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup — internal to the context shim, which asks for the startup events it missed before it installed listeners.
     TakeStartupEvents,
 }

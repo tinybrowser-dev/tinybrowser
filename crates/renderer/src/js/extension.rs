@@ -82,6 +82,12 @@ fn parse_runtime(
         })),
         "openOptionsPage" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage)),
         "takeStartupEvents" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::TakeStartupEvents)),
+        "listenerRegistered" => Ok(ExtensionApiCall::Runtime(
+            RuntimeApiCall::ListenerRegistered {
+                event: string_arg(args, 0).ok_or_else(invalid)?,
+                added: args.get(1).and_then(Value::as_bool).unwrap_or(true),
+            },
+        )),
         "reload" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::Reload)),
         "sendMessage" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::SendMessage {
             message: structured(args.first().ok_or_else(invalid)?),

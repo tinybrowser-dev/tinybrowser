@@ -12,9 +12,9 @@ files. The C++ body may use the setup shapes the harness honours:
 `StartEmbeddedTestServer()`, `host_resolver()->AddRule(host, address)`
 (translated to daemon `--resolve`), `ResultCatcher` declarations, and
 `SetCustomArg`. A case runs when the body is otherwise a plain
-`RunExtensionTest` call, the extension is manifest version 3, no
-background service worker is needed, the `extension_url` exists, and the
-page calls `chrome.test.runTests` or notifies a result.
+`RunExtensionTest` call, the extension is manifest version 3, any
+`extension_url` exists (a manifest background worker may report instead),
+and a script calls `chrome.test.runTests` or notifies a result.
 
 Everything else is classified without running. The classifier prints
 the top 30 C++ statements that caused `HARNESS_UNSUPPORTED`, so the next
@@ -26,7 +26,7 @@ not from a static scan of its scripts.
 Each case gets a Node worker, a fresh profile and daemon, and a local
 static server for `testServer.port`. Per-case `--timeout` (default
 15000ms) and `--jobs` are supported. Results: PASS, FAIL, TIMEOUT, CRASH,
-MANIFEST_V2, NO_BACKGROUND, HARNESS_UNSUPPORTED, MISSING_API,
+MANIFEST_V2, HARNESS_UNSUPPORTED, MISSING_API,
 HARNESS_FAILURE. Written to target/extension-test-results.json.
 
 The runner requires `--extension-test-api`, which the daemon exposes as

@@ -139,6 +139,15 @@ pub struct BrowserHandle {
     next_automation_session: Arc<AtomicU64>,
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector names a running extension worker by its script and scope
+#[derive(Clone, Debug)]
+pub struct ExtensionServiceWorker {
+    pub worker: u64,
+    pub extension: ::extensions::ExtensionId,
+    pub script_url: String,
+    pub scope: String,
+}
+
 pub(crate) struct OpenWindowOptions {
     pub(crate) url: Option<Url>,
     pub(crate) target: renderer::TargetName,
@@ -205,6 +214,7 @@ impl Browser {
                 Arc::clone(&network_broker),
                 options.permission_request.clone(),
                 options.extension_test,
+                options.config.service_worker_idle_timeout.duration(),
             )
             .map_err(BrowserOpenError::Profile)?,
         );
@@ -352,6 +362,8 @@ impl BrowserHandle {
             .extensions()
             .install(source, granted, lifetime)
             .await?;
+        self.context.extension_api().forget_extension(id);
+        self.context.register_extension_worker(id).await;
         let reason = if previous_version.is_some() {
             ::extensions::InstallReason::Update
         } else {
@@ -374,6 +386,8 @@ impl BrowserHandle {
             .extensions()
             .install_declared(source, lifetime)
             .await?;
+        self.context.extension_api().forget_extension(id);
+        self.context.register_extension_worker(id).await;
         let reason = if previous_version.is_some() {
             ::extensions::InstallReason::Update
         } else {
@@ -390,12 +404,38 @@ impl BrowserHandle {
         &self,
         id: ::extensions::ExtensionId,
     ) -> Result<(), crate::extension::ExtensionUninstallError> {
-        self.context.extensions().uninstall(id)
+        let result = self.context.extensions().uninstall(id);
+        if result.is_ok() {
+            self.context.extension_api().forget_extension(id);
+        }
+        result
     }
 
     #[must_use]
     pub fn extensions(&self) -> Vec<crate::extension::InstalledExtension> {
         self.context.extensions().installed()
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the inspector lists each running extension worker as its own target
+    #[must_use]
+    pub fn extension_service_workers(&self) -> Vec<ExtensionServiceWorker> {
+        let Some(partition) = self
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Vec::new();
+        };
+        partition
+            .service_workers
+            .running_extension_workers()
+            .into_iter()
+            .map(|target| ExtensionServiceWorker {
+                worker: target.worker,
+                extension: target.extension,
+                script_url: target.script_url,
+                scope: target.scope,
+            })
+            .collect()
     }
 
     // https://w3c.github.io/ServiceWorker/#start-register-algorithm — a browser-owned registration has no client document, so the caller waits for the job instead of a page promise.
@@ -417,6 +457,43 @@ impl BrowserHandle {
             .register_clientless(&key, input)
             .await
             .map_err(BrowserError::ServiceWorker)
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an automation session evaluates in a running extension worker's global
+    pub async fn execute_extension_worker_script(
+        &self,
+        worker: u64,
+        source: renderer::ScriptSource,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<renderer::RemoteValue, renderer::TabError> {
+        let Some(partition) = self
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Err(renderer::TabError::UnknownFrame { frame: worker });
+        };
+        partition
+            .service_workers
+            .execute_extension_worker_script(worker, source, timeout)
+            .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — an awaited promise in an extension worker settles in that worker's own event loop
+    pub async fn wait_for_extension_worker_js(
+        &self,
+        worker: u64,
+        source: renderer::ScriptSource,
+    ) -> Result<bool, renderer::TabError> {
+        let Some(partition) = self
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Err(renderer::TabError::UnknownFrame { frame: worker });
+        };
+        partition
+            .service_workers
+            .wait_for_extension_worker_js(worker, source)
+            .await
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getDynamicRules
@@ -1161,6 +1238,7 @@ mod tests {
                 Arc::new(NetworkBroker::new()),
                 None,
                 false,
+                std::time::Duration::from_secs(30),
             )
             .expect("open storage context"),
         );

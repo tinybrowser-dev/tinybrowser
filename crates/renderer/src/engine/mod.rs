@@ -1272,6 +1272,20 @@ impl Engine {
         result
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the browser knows the extension worker id, and the engine maps it to the local worker it spawned
+    pub fn start_service_worker_execute(
+        &mut self,
+        id: u64,
+        worker: u64,
+        source: crate::ScriptSource<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<(), TabError> {
+        let Some(local) = self.service_workers.get(&worker).copied() else {
+            return Err(TabError::UnknownFrame { frame: worker });
+        };
+        self.start_worker_execute(id, FrameId::worker(local.get()), source, timeout)
+    }
+
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     pub fn start_worker_execute(
         &mut self,
@@ -1630,8 +1644,13 @@ impl Engine {
             ) {
                 return Err(TabError::UnknownFrame { frame: frame.get() });
             }
+            let worker = self
+                .service_workers
+                .get(&raw)
+                .copied()
+                .unwrap_or_else(|| WorkerId::new(raw));
             if !self.runtime.worker_dir.send(
-                WorkerId::new(raw),
+                worker,
                 WorkerCommand::AddJsWaiter {
                     id,
                     source: source.clone(),
@@ -1651,9 +1670,14 @@ impl Engine {
             .find(|waiter| waiter.id == id)
             .map(|waiter| waiter.frame);
         if let Some(raw) = frame.and_then(FrameId::as_worker) {
+            let worker = self
+                .service_workers
+                .get(&raw)
+                .copied()
+                .unwrap_or_else(|| WorkerId::new(raw));
             self.runtime
                 .worker_dir
-                .send(WorkerId::new(raw), WorkerCommand::CancelJsWaiter { id });
+                .send(worker, WorkerCommand::CancelJsWaiter { id });
         }
         self.js_waiters.retain(|waiter| waiter.id != id);
     }
@@ -2064,6 +2088,15 @@ impl Engine {
     pub fn receive_extension_event(&mut self, event: &crate::ExtensionApiEvent) {
         for document in self.frames.values_mut() {
             document.push_extension_event(event.clone());
+        }
+        // https://developer.chrome.com/docs/extensions/reference/api — a service worker assignment hosts only its own worker, so the typed event reaches that global alone.
+        let workers: Vec<crate::worker::WorkerId> =
+            self.service_workers.values().copied().collect();
+        for worker in workers {
+            self.runtime.worker_dir.send(
+                worker,
+                crate::worker::WorkerCommand::ExtensionEvent(Box::new(event.clone())),
+            );
         }
     }
 

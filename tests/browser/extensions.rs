@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use browser::{
     Browser, BrowserConfig, BrowserOptions, ExtensionInstallSource, FontConfig, GrantedPermissions,
@@ -1858,4 +1858,211 @@ fn concurrent_bidi_sessions_keep_preloads_and_shared_ids_per_session() {
         )
         .await;
     });
+}
+
+fn write_worker_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Worker Extension", "version": "1.0",
+            "permissions": ["storage", "alarms"],
+            "background": {"service_worker": "worker.js"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("worker.js"),
+        br"chrome.runtime.onInstalled.addListener(() => {
+  chrome.storage.local.set({installed: 1});
+  chrome.test.log('the background worker installed');
+  chrome.alarms.create('wake', {when: Date.now() + 800});
+});
+chrome.alarms.onAlarm.addListener((alarm) => {
+  chrome.storage.local.get({alarms: 0}).then(value =>
+    chrome.storage.local.set({alarms: value.alarms + 1, lastAlarm: alarm.name}));
+});
+chrome.runtime.onStartup.addListener(() => {
+  chrome.storage.local.get({startups: 0}).then(value =>
+    chrome.storage.local.set({startups: value.startups + 1}));
+});
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  chrome.storage.local.get({pings: 0}).then(value => {
+    const pings = (value.pings || 0) + 1;
+    return chrome.storage.local.set({pings}).then(() => pings);
+  }).then(pings => {
+    sendResponse({pong: pings});
+  }, error => {
+    sendResponse({error: String(error)});
+  });
+  return true;
+});",
+    )
+    .expect("worker");
+    std::fs::write(
+        root.join("page.html"),
+        b"<!doctype html><title>worker page</title><script src=\"page.js\"></script>",
+    )
+    .expect("page");
+    std::fs::write(
+        root.join("probe.html"),
+        b"<!doctype html><title>worker probe</title>",
+    )
+    .expect("probe");
+    std::fs::write(
+        root.join("page.js"),
+        br"(async () => {
+  try {
+    const reply = await chrome.runtime.sendMessage({ping: 1});
+    const state = await chrome.storage.local.get(['installed', 'pings']);
+    document.title = 'reply:' + JSON.stringify({reply, state});
+  } catch (error) {
+    document.title = 'error:' + String(error && error.message ? error.message : error);
+  }
+})();",
+    )
+    .expect("page script");
+}
+
+fn service_worker_targets(client: &mut cdp::Client) -> Vec<String> {
+    client
+        .call("Target.getTargets", &json!({}), None)
+        .expect("targets")["targetInfos"]
+        .as_array()
+        .expect("target infos")
+        .iter()
+        .filter(|info| info["type"] == json!("service_worker"))
+        .map(|info| info["url"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn wait_for_service_worker(client: &mut cdp::Client, url: Option<&str>, message: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let targets = service_worker_targets(client);
+        let matched = url.map_or(targets.is_empty(), |url| {
+            targets.iter().any(|target| target == url)
+        });
+        if matched {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{message}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_title(client: &mut cdp::Client, session: &str, prefix: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let title = evaluate(client, session, "document.title");
+        if let Some(raw) = title.as_str()
+            && let Some(rest) = raw.strip_prefix(prefix)
+        {
+            return serde_json::from_str(rest).expect("title JSON");
+        }
+        if let Some(raw) = title.as_str()
+            && let Some(error) = raw.strip_prefix("error:")
+        {
+            panic!("page reported {error}");
+        }
+        assert!(Instant::now() < deadline, "page never reported {prefix}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — install registers the manifest worker, an event wakes it after the idle stop, and its listener set survives the restart
+#[test]
+fn the_background_service_worker_runs_answers_messages_and_restarts() {
+    let mut fixture = Fixture::new("tinybrowser-extension-worker");
+    let root = fixture.data().join("worker-extension");
+    write_worker_extension(&root);
+    fixture.spawn_daemon_args(
+        &["--extension-test-api"],
+        &[("TINYBROWSER_SERVICE_WORKER_IDLE_MS", "300")],
+    );
+    let _ = fixture.wait_json();
+    let id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            root.to_str().expect("utf8 path"),
+            "--grant-declared",
+        ],
+    ));
+    let mut client = fixture.connect();
+
+    let worker_url = format!("chrome-extension://{id}/worker.js");
+    let session = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let first = wait_for_title(&mut client, &session, "reply:");
+    assert_eq!(first["reply"], json!({"pong": 1}), "the worker answers");
+    assert_eq!(first["state"]["installed"], json!(1), "onInstalled ran");
+
+    wait_for_service_worker(&mut client, None, "the worker never stopped");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let alarms = evaluate(
+            &mut client,
+            &session,
+            "chrome.storage.local.get({alarms: 0, lastAlarm: null})",
+        );
+        if alarms["alarms"] == json!(1) {
+            assert_eq!(alarms["lastAlarm"], json!("wake"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the alarm never woke the worker: {alarms}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    wait_for_service_worker(&mut client, None, "the worker never stopped again");
+
+    let second = evaluate(
+        &mut client,
+        &session,
+        "(async () => { const reply = await chrome.runtime.sendMessage({ping: 2}); return reply; })()",
+    );
+    assert_eq!(
+        second,
+        json!({"pong": 2}),
+        "a stopped worker wakes for a listener its last run registered"
+    );
+    wait_for_service_worker(&mut client, Some(&worker_url), "the worker never restarted");
+
+    drop(client);
+    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    fixture.spawn_daemon_args(
+        &["--extension-test-api"],
+        &[("TINYBROWSER_SERVICE_WORKER_IDLE_MS", "300")],
+    );
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let probe = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/probe.html"),
+        Duration::from_secs(10),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let startups = evaluate(
+            &mut client,
+            &probe,
+            "chrome.storage.local.get({startups: 0})",
+        );
+        if startups["startups"] == json!(1) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the profile start never woke the worker for onStartup: {startups}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

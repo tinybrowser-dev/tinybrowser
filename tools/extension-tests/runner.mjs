@@ -17,7 +17,6 @@ const STATUSES = [
   "TIMEOUT",
   "CRASH",
   "MANIFEST_V2",
-  "NO_BACKGROUND",
   "HARNESS_UNSUPPORTED",
   "MISSING_API",
   "HARNESS_FAILURE",
@@ -159,39 +158,31 @@ function classify(test) {
   if (pageUrl !== null) {
     return {
       ...withApi,
-      status: manifest.background ? "NO_BACKGROUND" : "HARNESS_UNSUPPORTED",
-      message: manifest.background
-        ? "page_url cases expect the background service worker to report results"
-        : "page_url cases have no extension context to report results",
+      status: "HARNESS_UNSUPPORTED",
+      message: "the harness does not open a page_url page",
     };
   }
-  if (manifest.background) {
-    return {
-      ...withApi,
-      status: "NO_BACKGROUND",
-      message: "the test needs background service-worker script execution",
-    };
-  }
-  if (extensionUrl === null) {
+  if (extensionUrl !== null) {
+    const target = join(extensionRoot, extensionUrl.split(/[?#]/, 1)[0]);
+    if (!existsSync(target)) {
+      return {
+        ...withApi,
+        status: "HARNESS_UNSUPPORTED",
+        message: `extension_url does not exist: ${extensionUrl}`,
+      };
+    }
+  } else if (!manifest.background) {
     return {
       ...withApi,
       status: "HARNESS_UNSUPPORTED",
       message: "RunExtensionTest has no extension_url to drive",
     };
   }
-  const target = join(extensionRoot, extensionUrl.split(/[?#]/, 1)[0]);
-  if (!existsSync(target)) {
-    return {
-      ...withApi,
-      status: "HARNESS_UNSUPPORTED",
-      message: `extension_url does not exist: ${extensionUrl}`,
-    };
-  }
   if (usesServiceWorker(extensionRoot)) {
     return {
       ...withApi,
-      status: "NO_BACKGROUND",
-      message: "the test registers a service worker to run its assertions",
+      status: "HARNESS_UNSUPPORTED",
+      message: "the test runs its assertions inside a page-registered service worker",
     };
   }
   if (!hasTestEntryPoint(extensionRoot)) {

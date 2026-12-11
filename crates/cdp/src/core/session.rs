@@ -1580,6 +1580,23 @@ impl Session {
         let params: params::GetTargetInfo = params.parse()?;
         match params.target_id {
             Some(raw) => {
+                if let Some(worker) = raw.strip_prefix("service-worker-")
+                    && let Ok(worker) = worker.parse::<u64>()
+                    && let Some(target) = self
+                        .browser
+                        .extension_service_workers()
+                        .into_iter()
+                        .find(|target| target.worker == worker)
+                {
+                    return Ok(json!({"targetInfo": {
+                        "targetId": raw,
+                        "type": "service_worker",
+                        "title": target.scope,
+                        "url": target.script_url,
+                        "attached": false,
+                        "canAccessOpener": false,
+                    }}));
+                }
                 let id = raw
                     .parse::<u64>()
                     .map(TabId::new)
@@ -2498,6 +2515,16 @@ impl Session {
         {
             let context_id = self.context_of(id);
             target_infos.push(target_info(&self.browser, id, &context_id).await);
+        }
+        for worker in self.browser.extension_service_workers() {
+            target_infos.push(json!({
+                "targetId": format!("service-worker-{}", worker.worker),
+                "type": "service_worker",
+                "title": worker.scope,
+                "url": worker.script_url,
+                "attached": false,
+                "canAccessOpener": false,
+            }));
         }
         Ok(json!({ "targetInfos": target_infos }))
     }

@@ -148,7 +148,7 @@ impl CreatedWorker {
         let origin = if matches!(url.scheme(), "data" | "blob") {
             url::Origin::new_opaque()
         } else {
-            url.origin()
+            web_origin::from_url(url)
         };
         let policy = PolicyContainer {
             secure_context: secure_context::is_secure_environment(
@@ -464,6 +464,8 @@ pub(crate) enum WorkerCommand {
     },
     // https://w3c.github.io/ServiceWorker/#extendableevent-interface
     ServiceWorkerEvent(Box<service_workers::ServiceWorkerEvent>),
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser hands a chrome.* event to the extension's worker global
+    ExtensionEvent(Box<crate::ExtensionApiEvent>),
     Wake,
     Terminate,
 }
@@ -1116,6 +1118,8 @@ enum WorkerTask {
     },
     // https://w3c.github.io/ServiceWorker/#extendableevent-interface
     ServiceWorker(Box<service_workers::ServiceWorkerEvent>),
+    // https://developer.chrome.com/docs/extensions/reference/api — a chrome.* event runs as its own task in the worker's event loop
+    Extension(Box<crate::ExtensionApiEvent>),
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
@@ -1464,6 +1468,14 @@ impl Worker {
                     );
                 }
             }
+            WorkerCommand::ExtensionEvent(event) => {
+                if !self.closed {
+                    self.tasks.push(
+                        crate::task_queue::TaskSource::DomManipulation,
+                        WorkerTask::Extension(event),
+                    );
+                }
+            }
             WorkerCommand::ScriptLoaded { .. } | WorkerCommand::Wake | WorkerCommand::Terminate => {
             }
         }
@@ -1589,6 +1601,11 @@ impl Worker {
                     self.report_error(&error);
                 }
             }
+            WorkerTask::Extension(event) => {
+                if let Err(error) = self.js.deliver_extension_event(&event) {
+                    self.report_error(&error);
+                }
+            }
         }
         !self.closed
     }
@@ -1644,6 +1661,7 @@ impl Worker {
                 WorkerTask::PortClosed { .. }
                 | WorkerTask::Broadcast { .. }
                 | WorkerTask::ServiceWorker(_)
+                | WorkerTask::Extension(_)
                 | WorkerTask::Timer(_)
                 | WorkerTask::RejectionTasks
                 | WorkerTask::WebSocketEvent { .. } => {}

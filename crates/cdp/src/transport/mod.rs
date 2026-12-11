@@ -158,7 +158,7 @@ async fn list_json(state: &AppState) -> Value {
     let mut targets = Vec::new();
     for entry in page_targets(&state.browser).await {
         targets.push(json!({
-            "id": entry.id.to_string(),
+            "id": entry.id,
             "type": entry.target_type,
             "url": entry.url,
             "webSocketDebuggerUrl": format!("ws://{}/devtools/page/{}", state.bound, entry.id),

@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use browser::{
     AgentOptions, BrowserConfig, FontConfig, IdentitySpec, InvalidCa, InvalidIdentity,
     InvalidProxy, InvalidResolveRule, NativeOptions, Profile, ProfileError, Proxy, ProxyConfig,
-    RendererCallPolicy, RendererSandbox, TrustedCa, UserAgent, ValidIdentity,
+    RendererCallPolicy, RendererSandbox, ServiceWorkerIdleTimeout, TrustedCa, UserAgent,
+    ValidIdentity,
 };
 use logging::Level;
 
@@ -169,6 +170,10 @@ pub(crate) enum CliError {
         "invalid value '{0}' for 'TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS'; expected a positive integer"
     )]
     InvalidRendererRequestTimeout(String),
+    #[error(
+        "invalid value '{0}' for 'TINYBROWSER_SERVICE_WORKER_IDLE_MS'; expected a positive integer"
+    )]
+    InvalidServiceWorkerIdleTimeout(String),
     #[error(
         "invalid value '{0}' for 'TINYBROWSER_RENDERER_PROCESS_LIMIT'; expected a positive integer"
     )]
@@ -1523,6 +1528,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 tls_ca: self.native.tls_cas,
                 log_level: log.level,
                 renderer_call_policy,
+                service_worker_idle_timeout: service_worker_idle_timeout_from_env()?,
             },
             data_home: default_data_home()?,
             port: self.port,
@@ -1592,6 +1598,26 @@ fn renderer_call_policy_from_env() -> Result<RendererCallPolicy, CliError> {
     parse_renderer_call_policy(
         std::env::var_os("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS").as_deref(),
     )
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — a test daemon injects a shorter idle limit through the same option production uses
+fn service_worker_idle_timeout_from_env() -> Result<ServiceWorkerIdleTimeout, CliError> {
+    parse_service_worker_idle_timeout(
+        std::env::var_os("TINYBROWSER_SERVICE_WORKER_IDLE_MS").as_deref(),
+    )
+}
+
+fn parse_service_worker_idle_timeout(
+    value: Option<&OsStr>,
+) -> Result<ServiceWorkerIdleTimeout, CliError> {
+    let Some(value) = value else {
+        return Ok(ServiceWorkerIdleTimeout::default());
+    };
+    let text = value.to_string_lossy();
+    text.parse::<u64>()
+        .ok()
+        .and_then(|millis| ServiceWorkerIdleTimeout::with_millis(millis).ok())
+        .ok_or_else(|| CliError::InvalidServiceWorkerIdleTimeout(text.into_owned()))
 }
 
 fn parse_renderer_call_policy(value: Option<&OsStr>) -> Result<RendererCallPolicy, CliError> {
@@ -1962,6 +1988,37 @@ mod tests {
                 matches!(
                     parse_renderer_call_policy(Some(OsStr::new(value))),
                     Err(CliError::InvalidRendererRequestTimeout(ref text)) if text == value
+                ),
+                "{value:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unset_service_worker_idle_timeout_uses_the_default() {
+        assert_eq!(
+            parse_service_worker_idle_timeout(None).unwrap(),
+            browser::ServiceWorkerIdleTimeout::default()
+        );
+    }
+
+    #[test]
+    fn a_positive_service_worker_idle_timeout_is_milliseconds() {
+        assert_eq!(
+            parse_service_worker_idle_timeout(Some(OsStr::new("2500")))
+                .unwrap()
+                .duration(),
+            Duration::from_millis(2_500)
+        );
+    }
+
+    #[test]
+    fn an_invalid_service_worker_idle_timeout_is_an_error() {
+        for value in ["0", "-1", "abc", ""] {
+            assert!(
+                matches!(
+                    parse_service_worker_idle_timeout(Some(OsStr::new(value))),
+                    Err(CliError::InvalidServiceWorkerIdleTimeout(ref text)) if text == value
                 ),
                 "{value:?} must be rejected"
             );

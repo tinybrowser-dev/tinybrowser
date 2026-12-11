@@ -9,8 +9,9 @@
   const kNoSignature = (namespace, method) =>
     new TypeError(`Error in invocation of chrome.${namespace}.${method}(...): No matching signature.`);
 
-  function ChromeEvent() {
+  function ChromeEvent(name) {
     this._listeners = [];
+    this._name = name || null;
   }
   ChromeEvent.prototype.addListener = function (listener) {
     if (typeof listener !== 'function') {
@@ -18,12 +19,18 @@
     }
     if (this._listeners.indexOf(listener) === -1) {
       this._listeners.push(listener);
+      if (this._name !== null && host.__tbIsServiceWorker === true) {
+        call('runtime', 'listenerRegistered', [this._name, true]);
+      }
     }
   };
   ChromeEvent.prototype.removeListener = function (listener) {
     const index = this._listeners.indexOf(listener);
     if (index !== -1) {
       this._listeners.splice(index, 1);
+      if (this._name !== null && host.__tbIsServiceWorker === true) {
+        call('runtime', 'listenerRegistered', [this._name, false]);
+      }
     }
   };
   ChromeEvent.prototype.hasListener = function (listener) {
@@ -132,10 +139,10 @@
     get lastError() {
       return lastError === null ? undefined : lastError;
     },
-    onInstalled: new ChromeEvent(),
-    onStartup: new ChromeEvent(),
-    onConnect: new ChromeEvent(),
-    onMessage: new ChromeEvent(),
+    onInstalled: new ChromeEvent('runtime.onInstalled'),
+    onStartup: new ChromeEvent('runtime.onStartup'),
+    onConnect: new ChromeEvent('runtime.onConnect'),
+    onMessage: new ChromeEvent('runtime.onMessage'),
     getManifest() {
       return call('runtime', 'getManifest', []).value;
     },
@@ -333,7 +340,7 @@
     session,
     sync,
     managed,
-    onChanged: new ChromeEvent(),
+    onChanged: new ChromeEvent('storage.onChanged'),
   };
 
   // https://developer.chrome.com/docs/extensions/reference/api/i18n
@@ -360,7 +367,7 @@
 
   // https://developer.chrome.com/docs/extensions/reference/api/alarms
   const alarms = {
-    onAlarm: new ChromeEvent(),
+    onAlarm: new ChromeEvent('alarms.onAlarm'),
     create(...args) {
       let name = '';
       let info;
@@ -405,8 +412,8 @@
 
   // https://developer.chrome.com/docs/extensions/reference/api/permissions
   const permissions = {
-    onAdded: new ChromeEvent(),
-    onRemoved: new ChromeEvent(),
+    onAdded: new ChromeEvent('permissions.onAdded'),
+    onRemoved: new ChromeEvent('permissions.onRemoved'),
     contains(requested, callback) {
       if (typeof requested !== 'object' || requested === null) {
         throw kNoSignature('permissions', 'contains');
@@ -546,7 +553,7 @@
   function createTestApi() {
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/renderer/resources/test_custom_bindings.js
     const kFailureException = {};
-    const onMessage = new ChromeEvent();
+    const onMessage = new ChromeEvent('test.onMessage');
     const onTestStarted = new ChromeEvent();
     const onTestFinished = new ChromeEvent();
     let tests = [];
