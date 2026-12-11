@@ -5,13 +5,11 @@ use std::iter::Peekable;
 use std::path::PathBuf;
 
 use browser::{
-    AgentOptions, BrowserConfig, DEFAULT_RENDERER_REQUEST_TIMEOUT, FontConfig, IdentitySpec,
-    InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule, NativeOptions, Profile,
-    ProfileError, Proxy, ProxyConfig, RendererCallPolicy, RendererSandbox, TrustedCa, UserAgent,
-    ValidIdentity,
+    AgentOptions, BrowserConfig, FontConfig, IdentitySpec, InvalidCa, InvalidIdentity,
+    InvalidProxy, InvalidResolveRule, NativeOptions, Profile, ProfileError, Proxy, ProxyConfig,
+    RendererCallPolicy, RendererSandbox, TrustedCa, UserAgent, ValidIdentity,
 };
 use logging::Level;
-use std::time::Duration;
 
 pub(crate) struct ServeConfig {
     pub(crate) config: BrowserConfig,
@@ -1014,9 +1012,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             self.native.tls_cas.push(read_ca(path)?);
         }
         let log = self.log_config();
-        let renderer_call_policy = RendererCallPolicy {
-            request_timeout: request_timeout_from_env()?,
-        };
+        let renderer_call_policy = renderer_call_policy_from_env()?;
         Ok(ServeConfig {
             config: BrowserConfig {
                 profile: self.profile.unwrap_or_default(),
@@ -1088,19 +1084,21 @@ pub(crate) fn default_data_home() -> io::Result<PathBuf> {
     ))
 }
 
-fn request_timeout_from_env() -> Result<Duration, CliError> {
-    parse_request_timeout(std::env::var_os("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS").as_deref())
+fn renderer_call_policy_from_env() -> Result<RendererCallPolicy, CliError> {
+    parse_renderer_call_policy(
+        std::env::var_os("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS").as_deref(),
+    )
 }
 
-fn parse_request_timeout(value: Option<&OsStr>) -> Result<Duration, CliError> {
+fn parse_renderer_call_policy(value: Option<&OsStr>) -> Result<RendererCallPolicy, CliError> {
     let Some(value) = value else {
-        return Ok(DEFAULT_RENDERER_REQUEST_TIMEOUT);
+        return Ok(RendererCallPolicy::default());
     };
     let text = value.to_string_lossy();
-    match text.parse::<u64>() {
-        Ok(millis) if millis > 0 => Ok(Duration::from_millis(millis)),
-        Ok(_) | Err(_) => Err(CliError::InvalidRendererRequestTimeout(text.into_owned())),
-    }
+    text.parse::<u64>()
+        .ok()
+        .and_then(|millis| RendererCallPolicy::with_request_timeout_millis(millis).ok())
+        .ok_or_else(|| CliError::InvalidRendererRequestTimeout(text.into_owned()))
 }
 
 fn process_limit_from_env() -> Result<usize, CliError> {
@@ -1231,6 +1229,8 @@ fn read_ca(path: &std::path::Path) -> Result<TrustedCa, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use browser::DEFAULT_RENDERER_REQUEST_TIMEOUT;
+    use std::time::Duration;
 
     fn mode_from(args: impl Iterator<Item = OsString>) -> Mode {
         match parse(args) {
@@ -1409,7 +1409,7 @@ mod tests {
     #[test]
     fn an_unset_renderer_request_timeout_uses_the_default() {
         assert_eq!(
-            parse_request_timeout(None).unwrap(),
+            parse_renderer_call_policy(None).unwrap().request_timeout(),
             DEFAULT_RENDERER_REQUEST_TIMEOUT
         );
     }
@@ -1417,7 +1417,9 @@ mod tests {
     #[test]
     fn a_positive_renderer_request_timeout_is_milliseconds() {
         assert_eq!(
-            parse_request_timeout(Some(OsStr::new("2500"))).unwrap(),
+            parse_renderer_call_policy(Some(OsStr::new("2500")))
+                .unwrap()
+                .request_timeout(),
             Duration::from_millis(2_500)
         );
     }
@@ -1427,7 +1429,7 @@ mod tests {
         for value in ["0", "-1", "abc", ""] {
             assert!(
                 matches!(
-                    parse_request_timeout(Some(OsStr::new(value))),
+                    parse_renderer_call_policy(Some(OsStr::new(value))),
                     Err(CliError::InvalidRendererRequestTimeout(ref text)) if text == value
                 ),
                 "{value:?} must be rejected"

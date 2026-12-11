@@ -27,19 +27,26 @@ impl Default for BrowserConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportOnlyOption {
+    Proxy,
+    Resolve,
+    TlsCa,
+}
+
 impl BrowserConfig {
     #[must_use]
-    pub fn unsupported_option(&self, transport: &TransportConfig) -> Option<&'static str> {
+    pub fn unsupported_option(&self, transport: &TransportConfig) -> Option<TransportOnlyOption> {
         match transport {
             #[cfg(not(target_family = "wasm"))]
             TransportConfig::Native(_) => None,
             TransportConfig::Custom(_) => {
                 if !matches!(self.proxy, net::ProxyConfig::None) {
-                    Some("proxy")
+                    Some(TransportOnlyOption::Proxy)
                 } else if !self.resolve.is_empty() {
-                    Some("resolve")
+                    Some(TransportOnlyOption::Resolve)
                 } else if !self.tls_ca.is_empty() {
-                    Some("tls-ca")
+                    Some(TransportOnlyOption::TlsCa)
                 } else {
                     None
                 }
@@ -63,7 +70,7 @@ impl BrowserConfig {
 mod tests {
     use std::sync::Arc;
 
-    use super::{BrowserConfig, TransportConfig};
+    use super::{BrowserConfig, TransportConfig, TransportOnlyOption};
 
     fn custom() -> TransportConfig {
         TransportConfig::Custom(Arc::new(|| unreachable!("no network in the test")))
@@ -75,11 +82,17 @@ mod tests {
         assert_eq!(config.unsupported_option(&custom()), None);
 
         config.proxy = net::ProxyConfig::All("http://proxy.test:8080".parse().unwrap());
-        assert_eq!(config.unsupported_option(&custom()), Some("proxy"));
+        assert_eq!(
+            config.unsupported_option(&custom()),
+            Some(TransportOnlyOption::Proxy)
+        );
 
         config.proxy = net::ProxyConfig::None;
         config.resolve = vec!["example.test=127.0.0.1".parse().unwrap()];
-        assert_eq!(config.unsupported_option(&custom()), Some("resolve"));
+        assert_eq!(
+            config.unsupported_option(&custom()),
+            Some(TransportOnlyOption::Resolve)
+        );
 
         config.resolve.clear();
         config.tls_ca = vec![
@@ -88,6 +101,9 @@ mod tests {
             ))
             .expect("test certificate"),
         ];
-        assert_eq!(config.unsupported_option(&custom()), Some("tls-ca"));
+        assert_eq!(
+            config.unsupported_option(&custom()),
+            Some(TransportOnlyOption::TlsCa)
+        );
     }
 }

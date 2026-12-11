@@ -1,10 +1,10 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use browser::PromptHandler;
 use browser::{
     Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
-    RendererCallPolicy, TransportConfig,
+    RendererCallPolicy, TransportConfig, TransportOnlyOption,
 };
 use logging::Level;
 use net::{IdentitySpec, UserAgent, ValidIdentity};
@@ -98,12 +98,11 @@ impl GuestBrowser for BrowserResource {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("tlsCa: {error}"))?;
         let level = log_level(&level)?;
-        let renderer_call_policy = RendererCallPolicy {
-            request_timeout: renderer_request_timeout_ms.map_or(
-                browser::DEFAULT_RENDERER_REQUEST_TIMEOUT,
-                Duration::from_millis,
-            ),
-        };
+        let renderer_call_policy = renderer_request_timeout_ms
+            .map(RendererCallPolicy::with_request_timeout_millis)
+            .transpose()
+            .map_err(|error| format!("rendererRequestTimeoutMs: {error}"))?
+            .unwrap_or_default();
         let config = browser::BrowserConfig {
             profile,
             network: net::AgentOptions {
@@ -126,6 +125,11 @@ impl GuestBrowser for BrowserResource {
             }))
         };
         if let Some(option) = config.unsupported_option(&transport_config) {
+            let option = match option {
+                TransportOnlyOption::Proxy => "proxy",
+                TransportOnlyOption::Resolve => "resolve",
+                TransportOnlyOption::TlsCa => "tlsCa",
+            };
             return Err(format!(
                 "{option} is not supported by the {SURFACE} surface"
             ));

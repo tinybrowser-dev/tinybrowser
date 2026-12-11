@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -36,7 +37,34 @@ pub const DEFAULT_RENDERER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RendererCallPolicy {
-    pub request_timeout: Duration,
+    request_timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroRendererRequestTimeout;
+
+impl fmt::Display for ZeroRendererRequestTimeout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("expected a positive number of milliseconds")
+    }
+}
+
+impl std::error::Error for ZeroRendererRequestTimeout {}
+
+impl RendererCallPolicy {
+    pub fn with_request_timeout_millis(millis: u64) -> Result<Self, ZeroRendererRequestTimeout> {
+        if millis == 0 {
+            return Err(ZeroRendererRequestTimeout);
+        }
+        Ok(Self {
+            request_timeout: Duration::from_millis(millis),
+        })
+    }
+
+    #[must_use]
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
 }
 
 impl Default for RendererCallPolicy {
@@ -133,7 +161,7 @@ impl RendererHandle {
         future: impl Future<Output = Result<T, exchange::Error>>,
     ) -> Result<T, TabError> {
         let started = Instant::now();
-        match timeout(self.policy.request_timeout, future).await {
+        match timeout(self.policy.request_timeout(), future).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(_)) => Err(TabError::ActorStopped),
             Err(_) => {
