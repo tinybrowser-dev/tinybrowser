@@ -332,7 +332,8 @@ const __tbBodyStream = extracted => {
   return new ReadableStream({
     type: 'bytes',
     start(controller) {
-      controller.enqueue(extracted.bytes);
+      // https://streams.spec.whatwg.org/#readable-byte-stream-controller-enqueue — an empty body has no chunks to enqueue.
+      if (extracted.bytes.byteLength > 0) controller.enqueue(extracted.bytes);
       controller.close();
     },
   });
@@ -352,7 +353,7 @@ const __tbConsumeBody = data => {
   if (data.stream.locked || __tbBodyUsed(data)) return Promise.reject(new TypeError('Body already used'));
   data.bodyUsed = true;
   const stream = data.stream;
-  const markDisturbed = () => { __tbStreamBrand(stream).disturbed = true; };
+  const markDisturbed = () => { __tbReadableBrand(stream).disturbed = true; };
   // https://streams.spec.whatwg.org/#is-readable-stream-disturbed
   return __tbReadAllBytes(stream).then(
     result => { markDisturbed(); return result; },

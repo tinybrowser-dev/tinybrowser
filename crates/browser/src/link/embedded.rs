@@ -420,11 +420,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use renderer::{FrameId, RemoteValue, ScriptSource};
+    use renderer::{FrameId, RemoteValue, ScriptSource, TabError};
     use tokio::sync::watch;
     use tokio::task::LocalSet;
 
-    use super::EmbeddedCarrier;
+    use super::{EMBEDDED_RENDERER_LIMIT, EmbeddedCarrier};
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
@@ -1109,6 +1109,14 @@ mod tests {
     }
 
     fn open_service_workers() -> (Browser, Arc<std::sync::atomic::AtomicUsize>) {
+        open_service_workers_with(
+            ServiceWorkerIdleTimeout::with_millis(100).expect("100 milliseconds is positive"),
+        )
+    }
+
+    fn open_service_workers_with(
+        idle_timeout: ServiceWorkerIdleTimeout,
+    ) -> (Browser, Arc<std::sync::atomic::AtomicUsize>) {
         let script_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&script_fetches);
         let browser = Browser::new(BrowserOptions {
@@ -1116,8 +1124,7 @@ mod tests {
                 profile: Profile::default(),
                 network: net::AgentOptions::default(),
                 renderer_call_policy: RendererCallPolicy::default(),
-                service_worker_idle_timeout: ServiceWorkerIdleTimeout::with_millis(100)
-                    .expect("100 milliseconds is positive"),
+                service_worker_idle_timeout: idle_timeout,
                 ..BrowserConfig::default()
             },
             persistence: ProfilePersistence::Memory,
@@ -1223,6 +1230,213 @@ mod tests {
         )
         .await;
         assert!(completed.is_ok(), "the service worker message hung");
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/service_worker/service_worker_context_wrapper.cc — destroying a user context stops its service workers, so each worker's renderer assignment dies with the partition instead of spending the browser's renderer budget for the rest of the session. A worker kept alive by its idle timer would otherwise hold its renderer until that timer fires.
+    #[tokio::test(flavor = "current_thread")]
+    async fn removing_a_user_context_releases_the_renderers_of_its_service_workers() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(20),
+            local.run_until(async {
+                let (browser, _) = open_service_workers_with(
+                    ServiceWorkerIdleTimeout::with_millis(60_000)
+                        .expect("60 seconds is positive"),
+                );
+                let handle = browser.handle();
+                for round in 0..=EMBEDDED_RENDERER_LIMIT {
+                    let context = handle.create_user_context().await.expect("a user context");
+                    let tab = handle
+                        .create_tab(&context)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("round {round} still has a renderer to open a tab: {error}")
+                        });
+                    tab.goto("https://example.test/page")
+                        .await
+                        .expect("the page loads");
+                    tab.execute_script(page(
+                        "window.ready = false; navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => { window.ready = true; });",
+                    ))
+                    .await
+                    .expect("registration starts");
+                    assert!(
+                        tab.run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.ready === true"),
+                            timeout: Some(Duration::from_secs(30)),
+                        })
+                        .await
+                        .expect("the worker activates"),
+                        "round {round} reaches an active worker"
+                    );
+                    handle.close_tab(tab.id()).await.expect("the tab closes");
+                    handle
+                        .remove_user_context(&context)
+                        .await
+                        .expect("the context closes");
+                }
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "removing a user context kept its service workers' renderers busy"
+        );
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a navigation waits for a renderer process that is being torn down, because that teardown is bounded and the process is already gone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_waits_for_a_renderer_slot_instead_of_failing_its_navigation() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(30),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let handle = browser.handle();
+                let mut tabs = Vec::new();
+                for _ in 0..EMBEDDED_RENDERER_LIMIT {
+                    let context = handle.create_user_context().await.expect("a user context");
+                    let tab = handle.create_tab(&context).await.expect("a tab");
+                    tab.goto("https://example.test/a").await.expect("a page");
+                    let loaded = tab
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
+                            timeout: Some(Duration::from_secs(10)),
+                        })
+                        .await
+                        .expect("the first page loads");
+                    assert!(loaded, "the first page loads");
+                    tabs.push((context, tab));
+                }
+                let (busy_context, busy) = tabs.remove(0);
+                let script = rt::spawn({
+                    let busy = busy.clone();
+                    async move {
+                        busy.execute_script(ExecuteScriptOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("while (true) {}"),
+                            timeout: Some(Duration::from_millis(300)),
+                        })
+                        .await
+                    }
+                });
+                rt::sleep(Duration::from_millis(20)).await;
+                handle
+                    .close_tab(busy.id())
+                    .await
+                    .expect("the busy tab closes");
+                let context = handle.create_user_context().await.expect("a user context");
+                let waiting = handle.create_tab(&context).await.expect("a waiting tab");
+                let outcome = waiting.goto("https://example.test/b").await;
+                let loaded = waiting
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
+                        timeout: Some(Duration::from_secs(5)),
+                    })
+                    .await;
+                assert!(
+                    matches!(outcome, Ok(GotoOutcome::CrossDocument)) && matches!(loaded, Ok(true)),
+                    "a page waits for the slot the busy tab releases: {outcome:?} {loaded:?}"
+                );
+                let interrupted = script.await.expect("the busy script task ran");
+                assert!(
+                    interrupted.is_err(),
+                    "the busy script is cut by its timeout"
+                );
+                handle
+                    .close_tab(waiting.id())
+                    .await
+                    .expect("the waiting tab closes");
+                handle
+                    .remove_user_context(&context)
+                    .await
+                    .expect("the context closes");
+                handle
+                    .remove_user_context(&busy_context)
+                    .await
+                    .expect("the busy context closes");
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "a page failed its navigation while another renderer was being torn down"
+        );
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a live renderer never gives its slot back, so a page that finds every slot held by one must fail its navigation at once instead of waiting for a release that never comes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_fails_at_once_when_live_renderers_hold_every_slot() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(20),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let handle = browser.handle();
+                let mut tabs = Vec::new();
+                for _ in 0..EMBEDDED_RENDERER_LIMIT {
+                    let context = handle.create_user_context().await.expect("a user context");
+                    let tab = handle.create_tab(&context).await.expect("a tab");
+                    tab.goto("https://example.test/a").await.expect("a page");
+                    let loaded = tab
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
+                            timeout: Some(Duration::from_secs(10)),
+                        })
+                        .await
+                        .expect("the page loads");
+                    assert!(loaded, "the page loads");
+                    tabs.push((context, tab));
+                }
+                let context = handle.create_user_context().await.expect("a user context");
+                let waiting = handle.create_tab(&context).await.expect("a waiting tab");
+                let outcome = rt::timeout(Duration::from_secs(2), async {
+                    let _ = waiting.goto("https://example.test/b").await;
+                    waiting
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
+                            timeout: Some(Duration::from_secs(2)),
+                        })
+                        .await
+                })
+                .await;
+                assert!(
+                    matches!(outcome, Ok(Err(TabError::RendererUnavailable { .. }))),
+                    "a full budget of live renderers fails the page at once: {outcome:?}"
+                );
+                handle
+                    .close_tab(waiting.id())
+                    .await
+                    .expect("the waiting tab closes");
+                handle
+                    .remove_user_context(&context)
+                    .await
+                    .expect("the context closes");
+                for (context, tab) in tabs {
+                    handle.close_tab(tab.id()).await.expect("the tab closes");
+                    handle
+                        .remove_user_context(&context)
+                        .await
+                        .expect("the context closes");
+                }
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "a full budget of live renderers hung the page"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

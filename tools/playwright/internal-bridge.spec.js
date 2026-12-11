@@ -196,18 +196,62 @@ test("stream callbacks receive no backing-state receiver", async ({ daemon }) =>
   try {
     const page = browser.contexts()[0].pages()[0];
     const receivers = await page.evaluate(async () => {
-      const source = {
+      const pullSource = {
         pull(controller) { this.received = true; controller.close(); },
+      };
+      await new ReadableStream(pullSource).getReader().read();
+
+      const cancelSource = {
         cancel() { this.received = true; },
       };
-      const stream = new ReadableStream(source);
-      await stream.getReader().read();
-      const pulled = source.received === true;
-      source.received = false;
-      await stream.cancel();
-      return { pulled, canceled: source.received === true };
+      await new ReadableStream(cancelSource).cancel();
+
+      const sink = {
+        write() { this.wrote = true; },
+        close() { this.closed = true; },
+      };
+      const writable = new WritableStream(sink);
+      const writer = writable.getWriter();
+      await writer.write("chunk");
+      await writer.close();
+
+      const abortSink = {
+        abort() { this.aborted = true; },
+      };
+      const abortable = new WritableStream(abortSink);
+      await abortable.getWriter().abort();
+
+      const transformer = {
+        transform(chunk, controller) { this.transformed = true; controller.enqueue(chunk); },
+        flush() { this.flushed = true; },
+      };
+      const transform = new TransformStream(transformer);
+      const reader = transform.readable.getReader();
+      const transformWriter = transform.writable.getWriter();
+      const draining = (async () => { while (!(await reader.read()).done) {} })();
+      await transformWriter.write("chunk");
+      await transformWriter.close();
+      await draining;
+
+      return {
+        pulled: pullSource.received === true,
+        canceled: cancelSource.received === true,
+        wrote: sink.wrote === true,
+        closed: sink.closed === true,
+        aborted: abortSink.aborted === true,
+        transformed: transformer.transformed === true,
+        flushed: transformer.flushed === true,
+      };
     });
-    expect(receivers).toEqual({ pulled: true, canceled: true });
+    expect(receivers).toEqual({
+      pulled: true,
+      canceled: true,
+      wrote: true,
+      closed: true,
+      aborted: true,
+      transformed: true,
+      flushed: true,
+    });
   } finally {
     await browser.close();
   }

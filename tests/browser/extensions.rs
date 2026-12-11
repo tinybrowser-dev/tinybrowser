@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::fixture::{
     BidiSocket, Fixture, PIXEL, TestServer, attach, bidi_call, evaluate, load_page, ok, poll_until,
-    request_header,
+    request_header, wait_for_page_url,
 };
 
 const ROOT: &str = "/tmp/tinybrowser-e2e-extension";
@@ -463,6 +463,12 @@ fn daemon_startup_extension_opens_its_popup_for_the_triggering_tab() {
     assert_ne!(popup, tab);
 
     let session = attach(&mut client, &popup);
+    wait_for_page_url(
+        &mut client,
+        &session,
+        &format!("chrome-extension://{extension}/popup.html"),
+        Duration::from_secs(10),
+    );
     assert_eq!(
         evaluate(&mut client, &session, "document.title"),
         json!("Popup page")
@@ -698,6 +704,12 @@ fn the_cli_installs_and_triggers_through_a_running_daemon() {
         &["extension", "trigger-action", &id, "--tab", &tab],
     ));
     let session = attach(&mut client, &popup);
+    wait_for_page_url(
+        &mut client,
+        &session,
+        &format!("chrome-extension://{id}/popup.html"),
+        Duration::from_secs(10),
+    );
     assert_eq!(
         evaluate(&mut client, &session, "document.title"),
         json!("Popup page")
@@ -1195,18 +1207,8 @@ fn the_bidi_vendor_commands_install_list_trigger_and_uninstall() {
             .as_str()
             .expect("context")
             .to_owned();
-        let triggered = bidi_call(
-            &mut socket,
-            &mut next_id,
-            "tinybrowser:webExtension.triggerAction",
-            json!({"extension": extension, "context": context}),
-        )
-        .await;
-        let popup = triggered["result"]["context"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no popup: {triggered}"))
-            .to_owned();
-        assert_ne!(popup, context);
+        let popup = bidi_trigger_action(&mut socket, &mut next_id, &extension, &context).await;
+        let popup_url = format!("chrome-extension://{extension}/popup.html");
         assert_trigger_rejects_a_frame_context(&mut socket, &mut next_id, &extension, &context)
             .await;
 
@@ -1223,11 +1225,7 @@ fn the_bidi_vendor_commands_install_list_trigger_and_uninstall() {
             .find(|entry| entry["context"] == json!(popup))
             .expect("the popup is a browsing context");
         let url = opened["url"].as_str().expect("popup url");
-        assert_eq!(
-            url,
-            format!("chrome-extension://{extension}/popup.html"),
-            "{tree}"
-        );
+        assert_eq!(url, popup_url, "{tree}");
 
         let uninstalled = bidi_call(
             &mut socket,
@@ -1345,6 +1343,40 @@ fn a_cli_session_leaves_a_concurrent_bidi_session_and_its_tab_open() {
     );
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-load — triggerAction opens the popup as a new context before its document commits, so the popup URL is read only after the load that carries it.
+async fn bidi_trigger_action(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    extension: &str,
+    context: &str,
+) -> String {
+    let subscribed = bidi_call(
+        socket,
+        next_id,
+        "session.subscribe",
+        json!({"events": ["browsingContext.load"]}),
+    )
+    .await;
+    assert_eq!(subscribed["type"], json!("success"), "{subscribed}");
+    let (triggered, events) = bidi_call_collecting(
+        socket,
+        next_id,
+        "tinybrowser:webExtension.triggerAction",
+        json!({"extension": extension, "context": context}),
+    )
+    .await;
+    let popup = triggered["result"]["context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no popup: {triggered}"))
+        .to_owned();
+    assert_ne!(popup, context);
+    let url = format!("chrome-extension://{extension}/popup.html");
+    if !bidi_load_for(&events, &popup, &url) {
+        bidi_wait_for_load(socket, &popup, &url, Duration::from_secs(10)).await;
+    }
+    popup
+}
+
 async fn assert_trigger_rejects_a_frame_context(
     socket: &mut BidiSocket,
     next_id: &mut u64,
@@ -1426,6 +1458,31 @@ fn bidi_load_in(events: &[serde_json::Value], context: &str) -> bool {
         event["method"] == json!("browsingContext.load")
             && event["params"]["context"] == json!(context)
     })
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-load — the event names the document that committed, so a test looking for one URL does not accept an earlier one for the same context.
+fn bidi_load_for(events: &[serde_json::Value], context: &str, url: &str) -> bool {
+    events.iter().any(|event| {
+        event["method"] == json!("browsingContext.load")
+            && event["params"]["context"] == json!(context)
+            && event["params"]["url"] == json!(url)
+    })
+}
+
+async fn bidi_wait_for_load(socket: &mut BidiSocket, context: &str, url: &str, window: Duration) {
+    let deadline = Instant::now() + window;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(event) = bidi_event_within(socket, remaining).await else {
+            panic!("no browsingContext.load for {context} at {url}");
+        };
+        if event["method"] == json!("browsingContext.load")
+            && event["params"]["context"] == json!(context)
+            && event["params"]["url"] == json!(url)
+        {
+            return;
+        }
+    }
 }
 
 async fn bidi_value(
@@ -2207,11 +2264,11 @@ fn content_script_page_server() -> TestServer {
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
 fn assert_isolated_worlds(client: &mut cdp::Client, web: &str) {
-    assert_eq!(
-        evaluate(client, web, "window.__mainWorld"),
-        json!("page"),
-        "a MAIN world script shares the page globals"
-    );
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_idle runs once the page has loaded, so its markers arrive after the load event that brought the test here.
+    poll_until("the MAIN world content script", || {
+        let main = evaluate(client, web, "window.__mainWorld");
+        (main == json!("page")).then_some(main)
+    });
     assert_eq!(
         evaluate(
             client,
@@ -2230,12 +2287,16 @@ fn assert_isolated_worlds(client: &mut cdp::Client, web: &str) {
         json!("native"),
         "the page sees the unpatched prototype"
     );
-    assert_eq!(
-        evaluate(
+    let frame_script = poll_until("the frame content script", || {
+        let frame = evaluate(
             client,
             web,
-            "document.querySelector('iframe').contentDocument.documentElement.dataset.frameScript"
-        ),
+            "document.querySelector('iframe').contentDocument.documentElement.dataset.frameScript",
+        );
+        (frame == json!("yes")).then_some(frame)
+    });
+    assert_eq!(
+        frame_script,
         json!("yes"),
         "all_frames reaches a child frame"
     );

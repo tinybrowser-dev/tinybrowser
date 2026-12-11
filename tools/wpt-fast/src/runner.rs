@@ -99,7 +99,7 @@ pub fn run(runtime: &Runtime, harness: &Harness, case: &TestCase) -> Outcome {
                 Status::Pass => SubtestStatus::Pass,
                 Status::Fail => SubtestStatus::Fail,
                 Status::Timeout => SubtestStatus::Timeout,
-                Status::Error => SubtestStatus::NotRun,
+                Status::Error | Status::Infra => SubtestStatus::NotRun,
                 Status::Skip => SubtestStatus::Skip,
             },
             message: message.clone(),

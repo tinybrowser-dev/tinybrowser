@@ -59,6 +59,7 @@ env:
   WPT_SHARDS_PER_CHUNK: "12"
   WPT_TEST_TYPES: ${{ inputs.test-types || 'testharness crashtest reftest wdspec' }}
   WPT_EXCLUDE: ${{ inputs.exclude || 'worker' }}
+  WPT_MAX_INFRA: "25"
 
 jobs:
   wpt-plan:
@@ -247,6 +248,20 @@ jobs:
             --shards "$(( WPT_HARNESS_CHUNKS * WPT_SHARDS_PER_CHUNK ))" \
             --shard "$first-$last" \
             --report "$REPORT" 2>&1 | tee "$RAW"
+      - name: Classify infrastructure failures
+        if: ${{ always() }}
+        env:
+          REPORT: ${{ github.workspace }}/wpt-report-harness-${{ matrix.chunk }}.json
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$REPORT" ]]; then
+            echo "::error::$REPORT missing; the chunk produced no report"
+            exit 1
+          fi
+          python3 tools/wpt/cli.py report-health --report "$REPORT" \
+            --chunk "harness-${{ matrix.chunk }}" --max-infra "$WPT_MAX_INFRA" \
+            --summary-out health.md
+          cat health.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -327,6 +342,20 @@ jobs:
             --processes 4 \
             "${excludes[@]}" \
             --test-types "${types[@]}"
+      - name: Classify infrastructure failures
+        if: ${{ always() }}
+        env:
+          REPORT: ${{ github.workspace }}/wpt-report-webdriver-${{ matrix.chunk }}.json
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$REPORT" ]]; then
+            echo "::error::$REPORT missing; the chunk produced no report"
+            exit 1
+          fi
+          python3 tools/wpt/cli.py report-health --report "$REPORT" \
+            --chunk "webdriver-${{ matrix.chunk }}" --max-infra "$WPT_MAX_INFRA" \
+            --summary-out health.md
+          cat health.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
