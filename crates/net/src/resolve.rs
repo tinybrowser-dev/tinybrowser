@@ -1,7 +1,7 @@
 use std::fmt;
-use std::net::Ipv4Addr;
-use std::str::FromStr;
 use std::sync::Arc;
+
+use crate::config::{ResolveRule, Target};
 
 #[derive(Debug)]
 pub(crate) enum ResolveFailure {
@@ -25,45 +25,6 @@ impl std::error::Error for ResolveFailure {
             Self::Denied => None,
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("resolve spec {0:?} must be PATTERN=IPv4 or PATTERN=fail")]
-pub struct InvalidResolveRule(Box<str>);
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResolveRule {
-    pattern: Box<str>,
-    target: Target,
-}
-
-impl FromStr for ResolveRule {
-    type Err = InvalidResolveRule;
-
-    fn from_str(spec: &str) -> Result<Self, Self::Err> {
-        let Some((pattern, addr)) = spec.split_once('=') else {
-            return Err(InvalidResolveRule(spec.into()));
-        };
-        if pattern.is_empty() || addr.is_empty() {
-            return Err(InvalidResolveRule(spec.into()));
-        }
-        let pattern = pattern.to_ascii_lowercase().into_boxed_str();
-        let target = if addr.eq_ignore_ascii_case("fail") {
-            Target::Fail
-        } else {
-            let ip = addr
-                .parse::<Ipv4Addr>()
-                .map_err(|_| InvalidResolveRule(spec.into()))?;
-            Target::Addr(ip)
-        };
-        Ok(Self { pattern, target })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Target {
-    Addr(Ipv4Addr),
-    Fail,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

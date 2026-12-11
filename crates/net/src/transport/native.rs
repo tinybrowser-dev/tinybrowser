@@ -4,7 +4,6 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -12,7 +11,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::header::HeaderValue;
 use hyper_tls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::Connect;
@@ -20,15 +18,15 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5, Tunnel};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use percent_encoding::percent_decode_str;
 use tower_service::Service;
 use url::Url;
 
 use super::{HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use crate::AddressSpace;
+use crate::config::{Proxy, ProxyRules, SocksProxy, SocksVersion, Target, TrustedCa};
 use crate::error::{NetError, TimeoutKind, TransportError};
-use crate::protocol::{HeaderMap, basic_authorization};
-use crate::resolve::{HostMap, ResolveFailure, Target};
+use crate::protocol::HeaderMap;
+use crate::resolve::{HostMap, ResolveFailure};
 
 const MAX_DIAL_GATES: usize = 4096;
 
@@ -205,163 +203,6 @@ impl Service<Name> for HostResolver {
 }
 
 type RequestBody = BoxBody<Bytes, Infallible>;
-
-#[derive(Clone)]
-pub struct Proxy {
-    destination: hyper::Uri,
-    auth: Option<HeaderValue>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("proxy URI must be an http:// HTTP CONNECT authority")]
-pub struct InvalidProxy;
-
-#[derive(Debug, thiserror::Error)]
-#[error("invalid certificate authority: {0}")]
-pub struct InvalidCa(#[source] native_tls::Error);
-
-impl FromStr for Proxy {
-    type Err = InvalidProxy;
-
-    fn from_str(proxy: &str) -> Result<Self, Self::Err> {
-        let url = Url::parse(proxy).map_err(|_| InvalidProxy)?;
-        if url.scheme() != "http" {
-            return Err(InvalidProxy);
-        }
-        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-            return Err(InvalidProxy);
-        }
-        let host = url.host_str().ok_or(InvalidProxy)?;
-        if url.password().is_some() && url.username().is_empty() {
-            return Err(InvalidProxy);
-        }
-        let port = url.port().unwrap_or(80);
-        let destination = hyper::Uri::builder()
-            .scheme("http")
-            .authority(format!("{host}:{port}"))
-            .path_and_query("/")
-            .build()
-            .map_err(|_| InvalidProxy)?;
-        let auth = if url.username().is_empty() {
-            None
-        } else {
-            let username = percent_decode_str(url.username())
-                .decode_utf8()
-                .map_err(|_| InvalidProxy)?;
-            let password = url
-                .password()
-                .map(|password| {
-                    percent_decode_str(password)
-                        .decode_utf8()
-                        .map_err(|_| InvalidProxy)
-                })
-                .transpose()?
-                .unwrap_or_default();
-            let mut value = HeaderValue::from_str(&basic_authorization(&username, &password))
-                .map_err(|_| InvalidProxy)?;
-            value.set_sensitive(true);
-            Some(value)
-        };
-        Ok(Self { destination, auth })
-    }
-}
-
-impl fmt::Debug for Proxy {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Proxy")
-            .field("destination", &self.destination)
-            .field("has_auth", &self.auth.is_some())
-            .finish()
-    }
-}
-
-// https://www.rfc-editor.org/rfc/rfc1928
-// https://www.openssh.com/txt/socks4.protocol
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SocksVersion {
-    V4,
-    V5,
-}
-
-#[derive(Clone, Debug)]
-pub struct SocksProxy {
-    destination: hyper::Uri,
-    version: SocksVersion,
-}
-
-impl SocksProxy {
-    // https://w3c.github.io/webdriver/#dfn-socksproxy
-    pub fn new(authority: &str, version: SocksVersion) -> Result<Self, InvalidProxy> {
-        let url = Url::parse(&format!("http://{authority}")).map_err(|_| InvalidProxy)?;
-        if url.path() != "/" || url.query().is_some() || !url.username().is_empty() {
-            return Err(InvalidProxy);
-        }
-        let host = url.host_str().ok_or(InvalidProxy)?;
-        let port = url.port().unwrap_or(SOCKS_DEFAULT_PORT);
-        let destination = hyper::Uri::builder()
-            .scheme("http")
-            .authority(format!("{host}:{port}"))
-            .path_and_query("/")
-            .build()
-            .map_err(|_| InvalidProxy)?;
-        Ok(Self {
-            destination,
-            version,
-        })
-    }
-}
-
-const SOCKS_DEFAULT_PORT: u16 = 1080;
-
-// https://w3c.github.io/webdriver/#proxy
-#[derive(Clone, Debug, Default)]
-pub struct ProxyRules {
-    pub http: Option<Proxy>,
-    pub https: Option<Proxy>,
-    pub socks: Option<SocksProxy>,
-    pub bypass: Vec<String>,
-}
-
-impl ProxyRules {
-    #[must_use]
-    pub fn all(proxy: Proxy) -> Self {
-        Self {
-            http: Some(proxy.clone()),
-            https: Some(proxy),
-            socks: None,
-            bypass: Vec::new(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.http.is_none() && self.https.is_none() && self.socks.is_none()
-    }
-
-    // https://w3c.github.io/webdriver/#dfn-noproxy
-    fn bypasses(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let host = host
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(&host);
-        self.bypass.iter().any(|entry| {
-            let entry = entry.trim().to_ascii_lowercase();
-            let entry = entry
-                .strip_prefix('[')
-                .and_then(|rest| rest.strip_suffix(']'))
-                .unwrap_or(&entry);
-            if entry == "*" {
-                return true;
-            }
-            let suffix = entry.strip_prefix('*').unwrap_or(entry);
-            match suffix.strip_prefix('.') {
-                Some(domain) => host == domain || host.ends_with(suffix),
-                None => host == suffix,
-            }
-        })
-    }
-}
 
 #[derive(Clone)]
 struct DefaultPort<C>(C);
@@ -572,17 +413,6 @@ impl fmt::Debug for HttpEngine {
     }
 }
 
-#[derive(Clone)]
-pub struct TrustedCa(native_tls::Certificate);
-
-impl TrustedCa {
-    pub fn from_pem(pem: &[u8]) -> Result<Self, InvalidCa> {
-        native_tls::Certificate::from_pem(pem)
-            .map(Self)
-            .map_err(InvalidCa)
-    }
-}
-
 fn tls_connector(cas: &[TrustedCa], accept_invalid_certs: bool) -> tokio_native_tls::TlsConnector {
     static DEFAULT_TLS: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
     if cas.is_empty() && !accept_invalid_certs {
@@ -604,7 +434,7 @@ fn build_tls_connector(
     TLS_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tls = native_tls::TlsConnector::builder();
     for ca in cas {
-        tls.add_root_certificate(ca.0.clone());
+        tls.add_root_certificate(ca.native());
     }
     // https://w3c.github.io/webdriver/#dfn-insecure-tls-certificates
     if accept_invalid_certs {
@@ -681,22 +511,22 @@ impl HttpEngine {
         http.enforce_http(false);
         http.set_nodelay(true);
         let tunnel = |proxy: &Proxy| {
-            let mut tunnel = Tunnel::new(proxy.destination.clone(), http.clone());
-            if let Some(auth) = &proxy.auth {
+            let mut tunnel = Tunnel::new(proxy.destination().clone(), http.clone());
+            if let Some(auth) = proxy.authorization() {
                 tunnel = tunnel.with_auth(auth.clone());
             }
             ProxiedClient::Tunnel(http_client(HttpsConnector::from((tunnel, tls.clone()))))
         };
-        let socks = |proxy: &SocksProxy| match proxy.version {
+        let socks = |proxy: &SocksProxy| match proxy.version() {
             SocksVersion::V4 => {
-                let socks = SocksV4::new(proxy.destination.clone(), http.clone());
+                let socks = SocksV4::new(proxy.destination().clone(), http.clone());
                 ProxiedClient::Socks4(http_client(HttpsConnector::from((
                     DefaultPort(socks),
                     tls.clone(),
                 ))))
             }
             SocksVersion::V5 => {
-                let socks = SocksV5::new(proxy.destination.clone(), http.clone());
+                let socks = SocksV5::new(proxy.destination().clone(), http.clone());
                 ProxiedClient::Socks5(http_client(HttpsConnector::from((
                     DefaultPort(socks),
                     tls.clone(),
@@ -943,7 +773,8 @@ mod tests {
     use super::{
         AddressSpace, GaiResolver, HostResolver, Name, Service, classify_ip, is_cloud_metadata,
     };
-    use crate::resolve::{HostMap, ResolveRule};
+    use crate::config::ResolveRule;
+    use crate::resolve::HostMap;
     #[test]
     fn no_proxy_entries_match_hosts_and_domains() {
         let rules = super::ProxyRules {
@@ -967,7 +798,7 @@ mod tests {
     #[test]
     fn socks_destinations_default_to_port_1080() {
         let proxy = super::SocksProxy::new("127.0.0.1", super::SocksVersion::V5).expect("socks");
-        assert_eq!(proxy.destination.port_u16(), Some(1080));
+        assert_eq!(proxy.destination().port_u16(), Some(1080));
         assert!(super::SocksProxy::new("user@host:1", super::SocksVersion::V5).is_err());
     }
 
