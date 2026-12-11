@@ -4,6 +4,7 @@
   if (host.__tbExtensionOrigin !== true) {
     return;
   }
+  const userActivationActive = host.__tbUserActivationActive;
 
   const kNoSignature = (namespace, method) =>
     new TypeError(`Error in invocation of chrome.${namespace}.${method}(...): No matching signature.`);
@@ -419,10 +420,7 @@
       if (typeof requested !== 'object' || requested === null) {
         throw kNoSignature('permissions', 'request');
       }
-      const activation = typeof navigator === 'object' && navigator !== null
-        ? navigator.userActivation
-        : undefined;
-      const active = activation === undefined ? true : Boolean(activation.isActive);
+      const active = typeof userActivationActive === 'function' && userActivationActive() === true;
       return invoke('permissions', 'request', [requested, active], callback);
     },
     remove(requested, callback) {

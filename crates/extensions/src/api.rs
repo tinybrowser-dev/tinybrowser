@@ -487,20 +487,12 @@ impl ExtensionApiEvent {
                     .iter()
                     .map(|(key, change)| {
                         let mut entry = serde_json::Map::new();
-                        entry.insert(
-                            "oldValue".to_owned(),
-                            change
-                                .old_value
-                                .as_ref()
-                                .map_or(Value::Null, StructuredValue::to_json),
-                        );
-                        entry.insert(
-                            "newValue".to_owned(),
-                            change
-                                .new_value
-                                .as_ref()
-                                .map_or(Value::Null, StructuredValue::to_json),
-                        );
+                        if let Some(old_value) = &change.old_value {
+                            entry.insert("oldValue".to_owned(), old_value.to_json());
+                        }
+                        if let Some(new_value) = &change.new_value {
+                            entry.insert("newValue".to_owned(), new_value.to_json());
+                        }
                         (key.clone(), Value::Object(entry))
                     })
                     .collect();
