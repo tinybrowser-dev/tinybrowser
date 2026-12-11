@@ -2197,11 +2197,7 @@ impl Tab {
         url: NavigableUrl,
         outgoing_name: Option<&renderer::ContextName>,
     ) {
-        if self
-            .site
-            .as_ref()
-            .is_some_and(|site| !site.allows_url(url.as_url()))
-        {
+        if !site_allows_main_url(self.site.as_ref(), url.as_url()) {
             return;
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -2568,7 +2564,7 @@ impl Tab {
                     .await;
             }
             BrowserEvent::MainNavigationStarted { url } => {
-                self.handle_main_navigation_started(url).await;
+                self.handle_main_navigation_started(frame, url).await;
             }
             BrowserEvent::FrameAdded { url, entry } => {
                 self.handle_frame_added(frame, url, *entry).await;
@@ -2656,8 +2652,8 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    async fn handle_main_navigation_started(&mut self, url: &str) {
-        let Ok(url) = Url::parse(url) else {
+    async fn handle_main_navigation_started(&mut self, frame: FrameId, url: &str) {
+        let Some(url) = main_navigation_claim(self.site.as_ref(), frame, url) else {
             return;
         };
         let url = url.to_string();
@@ -3317,6 +3313,21 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
         Some(deadline) => sleep_until(deadline).await,
         None => pending().await,
     }
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+fn site_allows_main_url(site: Option<&Site>, url: &Url) -> bool {
+    site.is_none_or(|site| site.allows_url(url))
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+fn main_navigation_claim(site: Option<&Site>, frame: FrameId, url: &str) -> Option<NavigableUrl> {
+    if frame != FrameId::MAIN {
+        return None;
+    }
+    let url = NavigableUrl::parse(url)?;
+    site_allows_main_url(site, url.as_url()).then_some(url)
 }
 
 fn next_waiter_deadline(waiters: &[Waiter]) -> Option<Instant> {
@@ -4254,11 +4265,13 @@ mod tests {
 
     use super::{
         MainNavigationReports, TabError, TabId, TabTask, frame_document_origin,
-        history_url_matches_origin, same_document, unmounted_document_origin,
+        history_url_matches_origin, main_navigation_claim, same_document,
+        unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
     use crate::navigable::NavigableUrl;
+    use crate::site::Site;
     use renderer::{EntryId, FrameId, FrameKind, SandboxFlags};
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -4468,6 +4481,53 @@ mod tests {
             origin(&tabs),
             Some("null".to_owned()),
             "the popup sandbox makes the main document origin opaque"
+        );
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    #[test]
+    fn a_main_navigation_claim_is_checked_against_the_renderer_site() {
+        let site = Site::for_url(&Url::parse("https://a.test/").expect("url")).expect("site");
+        let claim = |site: Option<&Site>, frame: FrameId, url: &str| {
+            main_navigation_claim(site, frame, url).map(|url| url.to_string())
+        };
+        assert_eq!(
+            claim(Some(&site), FrameId::MAIN, "https://sub.a.test/next"),
+            Some("https://sub.a.test/next".to_owned()),
+            "a same-site claim is reported"
+        );
+        assert_eq!(
+            claim(Some(&site), FrameId::MAIN, "https://b.test/"),
+            None,
+            "a cross-site claim is dropped"
+        );
+        assert_eq!(
+            claim(Some(&site), FrameId::MAIN, "data:text/html,x"),
+            None,
+            "an opaque url is outside a tuple site"
+        );
+        assert_eq!(
+            claim(Some(&site), FrameId::new(2), "https://a.test/next"),
+            None,
+            "a child frame cannot claim a main frame navigation"
+        );
+        assert_eq!(
+            claim(Some(&site), FrameId::MAIN, "javascript:void(0)"),
+            None,
+            "a url the browser cannot navigate to is dropped"
+        );
+        assert_eq!(claim(Some(&site), FrameId::MAIN, "not a url"), None);
+        let opaque = Site::opaque(TabId::new(1));
+        assert_eq!(
+            claim(Some(&opaque), FrameId::MAIN, "about:blank"),
+            Some("about:blank".to_owned()),
+            "an opaque site may navigate to about:blank"
+        );
+        assert_eq!(claim(Some(&opaque), FrameId::MAIN, "https://a.test/"), None);
+        assert_eq!(
+            claim(None, FrameId::MAIN, "https://b.test/"),
+            Some("https://b.test/".to_owned()),
+            "an unmounted tab has no site to check against, as at commit"
         );
     }
 
