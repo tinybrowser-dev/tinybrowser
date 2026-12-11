@@ -42,9 +42,12 @@ pub use actor::{
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
+    ExtensionServiceWorker,
 };
 pub use carrier::{RendererCarrier, RendererLink};
-pub use config::{BrowserConfig, TransportOnlyOption};
+pub use config::{
+    BrowserConfig, ServiceWorkerIdleTimeout, TransportOnlyOption, ZeroServiceWorkerIdleTimeout,
+};
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use dnr;
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};

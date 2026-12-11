@@ -383,7 +383,10 @@ impl AssignmentRegistry {
     ) -> Arc<Assignment> {
         let id = RendererAssignmentId::new(self.next.fetch_add(1, Ordering::Relaxed));
         let extension_events = match site {
-            Site::Extension(extension) => {
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker is a task queue, not a context hub subscriber, so the browser hands its events to the broker.
+            Site::Extension(extension)
+                if !matches!(&client, AssignmentClient::ServiceWorker { .. }) =>
+            {
                 // https://developer.chrome.com/docs/extensions/reference/api — each extension context listens for itself, so a broadcast counts contexts, not renderers.
                 let process = Arc::clone(&process);
                 Some(partition.extensions.hub().subscribe(
@@ -398,7 +401,7 @@ impl AssignmentRegistry {
                     }),
                 ))
             }
-            Site::Tuple(_) | Site::Opaque(_) => None,
+            Site::Extension(_) | Site::Tuple(_) | Site::Opaque(_) => None,
         };
         let assignment = Arc::new(Assignment {
             id,

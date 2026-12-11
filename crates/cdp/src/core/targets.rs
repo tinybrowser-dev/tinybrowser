@@ -1,7 +1,7 @@
-use browser::{BrowserHandle, FrameId, TabId};
+use browser::{BrowserHandle, FrameId};
 
 pub struct TargetEntry {
-    pub id: TabId,
+    pub id: String,
     pub target_type: &'static str,
     pub url: String,
     pub title: String,
@@ -20,10 +20,19 @@ pub async fn page_targets(browser: &BrowserHandle) -> Vec<TargetEntry> {
             Err(_) => ("about:blank".into(), String::new()),
         };
         targets.push(TargetEntry {
-            id,
+            id: id.to_string(),
             target_type: "page",
             url,
             title,
+        });
+    }
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an extension worker is an inspector target of its own, named by its script URL
+    for worker in browser.extension_service_workers() {
+        targets.push(TargetEntry {
+            id: format!("service-worker-{}", worker.worker),
+            target_type: "service_worker",
+            url: worker.script_url,
+            title: worker.scope,
         });
     }
     targets

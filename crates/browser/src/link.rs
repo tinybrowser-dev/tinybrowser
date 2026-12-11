@@ -2448,18 +2448,17 @@ impl ServiceContext {
                 message: "Extension context invalidated.".to_owned(),
             };
         };
-        let Some(tab) = assignment.tab() else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
-        };
+        let tab = assignment.tab();
         let caller = ExtensionCaller {
             extension,
             assignment: assignment.id(),
-            tab: Some(tab.get()),
-            url: self.tabs.frame_url(tab, FrameId::MAIN),
+            tab: tab.map(TabId::get),
+            url: tab.map_or_else(
+                || Some(extension_url(extension, "/")),
+                |tab| self.tabs.frame_url(tab, FrameId::MAIN),
+            ),
         };
-        match call {
+        let reply = match call {
             ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage) => {
                 self.open_options_page(extension, assignment)
             }
@@ -2468,7 +2467,12 @@ impl ServiceContext {
                 ExtensionApiReply::Value(::extensions::StructuredValue::Null)
             }
             call => self.extension_api.dispatch(&caller, call),
-        }
+        };
+        assignment
+            .partition
+            .service_workers
+            .touch_assignment(assignment.id());
+        reply
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-openOptionsPage
@@ -2483,12 +2487,11 @@ impl ServiceContext {
             };
         };
         let url = extension_url(extension, &page);
-        let Some(tab) = assignment.tab() else {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
-        };
-        let user_context = self.tabs.user_context(tab);
+        let user_context = assignment
+            .tab()
+            .map_or_else(crate::context::UserContextId::default_context, |tab| {
+                self.tabs.user_context(tab)
+            });
         let browser = self.browser.clone();
         rt::spawn(async move {
             if let Ok(tab) = browser.create_tab(&user_context).await {
@@ -2900,6 +2903,25 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
             .is_ok()
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api — an extension event reaches the worker global exactly as it reaches an extension page.
+    fn extension_event(
+        &self,
+        assignment: RendererAssignmentId,
+        extension: ::extensions::ExtensionId,
+        event: ::extensions::ExtensionApiEvent,
+    ) -> bool {
+        self.client
+            .try_notify_lossy(
+                HostNotice::ExtensionEvent {
+                    extension,
+                    target: assignment,
+                    event,
+                },
+                Queue::Data,
+            )
+            .is_ok()
+    }
+
     // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm
     fn registration_event(&self, event: service_workers::ServiceWorkerEvent) -> bool {
         self.client
@@ -2911,6 +2933,68 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
                 Queue::Data,
             )
             .is_ok()
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the worker's renderer evaluates a devtools expression in the global it hosts
+    fn execute_script(
+        &self,
+        assignment: RendererAssignmentId,
+        worker: u64,
+        source: renderer::ScriptSource,
+        timeout: Option<std::time::Duration>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<renderer::RemoteValue, TabError>> + Send>,
+    > {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let reply = client
+                .call(
+                    RendererCall::Command {
+                        assignment,
+                        command: RendererCommand::ExecuteServiceWorkerScript {
+                            worker,
+                            source,
+                            timeout_ms: timeout.map(|timeout| {
+                                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+                            }),
+                        },
+                    },
+                    Queue::Data,
+                )
+                .await
+                .map_err(|_| TabError::RendererCrashed)?;
+            match reply.reply {
+                Reply::Value(result) => result,
+                _ => Err(TabError::ActorStopped),
+            }
+        })
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the worker's renderer owns the wait and reports it settled
+    fn wait_for_js(
+        &self,
+        assignment: RendererAssignmentId,
+        frame: renderer::FrameId,
+        id: u64,
+        source: renderer::ScriptSource,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TabError>> + Send>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let reply = client
+                .call(
+                    RendererCall::Command {
+                        assignment,
+                        command: RendererCommand::WaitForJs { id, frame, source },
+                    },
+                    Queue::Data,
+                )
+                .await
+                .map_err(|_| TabError::RendererCrashed)?;
+            match reply.reply {
+                Reply::Unit(result) => result,
+                _ => Err(TabError::ActorStopped),
+            }
+        })
     }
 }
 

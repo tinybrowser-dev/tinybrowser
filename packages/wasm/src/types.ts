@@ -501,6 +501,7 @@ export interface RawBrowserOptions {
   tlsCa: string[];
   logLevel: string;
   rendererRequestTimeoutMs?: bigint;
+  serviceWorkerIdleTimeoutMs?: bigint;
   extensionTestApi: boolean;
 }
 

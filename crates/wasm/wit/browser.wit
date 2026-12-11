@@ -171,6 +171,7 @@ interface engine {
         tls-ca: list<string>,
         log-level: string,
         renderer-request-timeout-ms: option<u64>,
+        service-worker-idle-timeout-ms: option<u64>,
         extension-test-api: bool,
     }
 

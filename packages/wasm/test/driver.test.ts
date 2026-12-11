@@ -158,6 +158,27 @@ describe("browser options", () => {
     browser.dispose();
   });
 
+  test("passes a service worker idle timeout to the browser resource", async () => {
+    const module = createMockModule();
+    const browser = await createTinyBrowser({
+      instantiate: module.instantiate,
+      module: unusedModuleLoader,
+      transport: immediateTransport(),
+      serviceWorkerIdleTimeoutMs: 1_200,
+    });
+    expect(module.state.browserOptions).toEqual([
+      {
+        profile: "default",
+        resolve: [],
+        tlsCa: [],
+        logLevel: "info",
+        serviceWorkerIdleTimeoutMs: 1_200n,
+        extensionTestApi: false,
+      },
+    ]);
+    browser.dispose();
+  });
+
   test("rejects an identity together with a user agent before instantiation", async () => {
     let instantiated = false;
     await expect(
@@ -186,6 +207,21 @@ describe("browser options", () => {
         rendererRequestTimeoutMs: 0,
       }),
     ).rejects.toThrow("rendererRequestTimeoutMs must be a positive safe integer");
+  });
+
+  test("rejects a non-positive service worker idle timeout before instantiation", async () => {
+    await expect(
+      createTinyBrowser({
+        instantiate: async () => {
+          throw new Error("must not instantiate");
+        },
+        module: unusedModuleLoader,
+        transport: immediateTransport(),
+        serviceWorkerIdleTimeoutMs: 0,
+      }),
+    ).rejects.toThrow(
+      "serviceWorkerIdleTimeoutMs must be a positive safe integer",
+    );
   });
 });
 

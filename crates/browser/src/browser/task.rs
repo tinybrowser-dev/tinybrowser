@@ -777,6 +777,9 @@ impl BrowserTask {
     }
 
     pub(super) async fn run(mut self) {
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the profile load restores each extension worker before it considers an event
+        self.context.restore_extension_workers();
+        self.context.extension_api().wake_workers_for_startup();
         while let Some(command) = self.commands.recv().await {
             match command {
                 Command::CreateTab {

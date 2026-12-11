@@ -1028,7 +1028,7 @@ impl Session {
     ) -> bool {
         let Some(engine) = self.engines.get_mut(&assignment) else {
             let reply = match command {
-                Command::ExecuteScript { .. } => {
+                Command::ExecuteScript { .. } | Command::ExecuteServiceWorkerScript { .. } => {
                     Reply::Value(Err(stream_error("unknown assignment")))
                 }
                 Command::Evaluate { .. } => Reply::Text(Err(stream_error("unknown assignment"))),
@@ -1373,6 +1373,17 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
             source,
             timeout_ms,
         } => execute_script(engine, id, frame, &source, timeout_ms),
+        Command::ExecuteServiceWorkerScript {
+            worker,
+            source,
+            timeout_ms,
+        } => {
+            let timeout = timeout_ms.map(Duration::from_millis);
+            match engine.start_service_worker_execute(id, worker, source.as_ref(), timeout) {
+                Ok(()) => Handled::Deferred,
+                Err(error) => Handled::Reply(Reply::Value(Err(error))),
+            }
+        }
         Command::Evaluate { frame, source } => {
             Handled::Reply(Reply::Text(engine.eval_in(frame, &source)))
         }

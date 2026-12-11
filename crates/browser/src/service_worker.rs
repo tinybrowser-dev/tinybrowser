@@ -8,24 +8,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use ::extensions::{ExtensionApiEvent, ExtensionId};
+use renderer::{RemoteValue, ScriptSource, TabError};
 use service_workers::{
     ClientId, JobError, JobId, RegisterError, RegisterInput, RegisterOutcome, RegistrationSnapshot,
-    Registry, ServiceWorkerClient, ServiceWorkerEvent, StorageKey, WorkerType,
+    Registry, ServiceWorkerClient, ServiceWorkerEvent, StorageKey, UpdateViaCache, WorkerType,
 };
 use url::Url;
 
 use tokio::sync::oneshot;
 
-use crate::assignment::Assignment;
+use crate::assignment::{Assignment, RendererWake};
 use crate::manager::RendererId;
 use crate::site::Site;
 use crate::wire::{RendererAssignmentId, ServiceWorkerReply};
 
-// https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a user agent terminates a worker with no event to handle; a functional event starts it again.
-#[cfg(not(test))]
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const IDLE_TIMEOUT: Duration = Duration::from_millis(100);
+// https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — Chrome terminates an extension worker after 30 seconds without an event or extension API call
+pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser picks the process a worker runs in, exactly as a navigation picks one for its site.
 pub(crate) trait RendererHosts: Send + Sync {
@@ -101,8 +100,34 @@ pub(crate) trait ServiceWorkerPort: Send + Sync {
         event: ServiceWorkerEvent,
     ) -> bool;
 
+    // https://developer.chrome.com/docs/extensions/reference/api — an extension event reaches the worker global exactly as it reaches an extension page.
+    fn extension_event(
+        &self,
+        assignment: RendererAssignmentId,
+        extension: ExtensionId,
+        event: ExtensionApiEvent,
+    ) -> bool;
+
     // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm — a registration change reaches every document of its storage key.
     fn registration_event(&self, event: ServiceWorkerEvent) -> bool;
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector evaluates in the running worker through the renderer that hosts it
+    fn execute_script(
+        &self,
+        assignment: RendererAssignmentId,
+        worker: u64,
+        source: ScriptSource,
+        timeout: Option<Duration>,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteValue, TabError>> + Send>>;
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — an awaited promise in a worker settles in that worker's own event loop
+    fn wait_for_js(
+        &self,
+        assignment: RendererAssignmentId,
+        frame: renderer::FrameId,
+        id: u64,
+        source: ScriptSource,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TabError>> + Send>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +137,14 @@ pub(crate) struct ClientRef {
     pub(crate) frame: renderer::FrameId,
     // https://wicg.github.io/private-network-access/#integration-with-service-workers — a worker script fetched for a same-origin client inherits that client's address space.
     pub(crate) space: net::AddressSpace,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExtensionWorkerTarget {
+    pub(crate) worker: u64,
+    pub(crate) extension: ExtensionId,
+    pub(crate) script_url: String,
+    pub(crate) scope: String,
 }
 
 struct ClientEntry {
@@ -154,11 +187,15 @@ struct State {
     starting_ids: HashSet<u64>,
     held: HashMap<u64, VecDeque<ServiceWorkerEvent>>,
     pending: HashMap<u64, Vec<PendingMessage>>,
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a queued extension event waits for the assignment, then reaches the worker through the same typed notice an extension page uses.
+    pending_extension: HashMap<u64, VecDeque<ExtensionApiEvent>>,
     clients: HashMap<ClientId, ClientEntry>,
     idle: HashMap<u64, Arc<AtomicU64>>,
     spaces: HashMap<u64, net::AddressSpace>,
     ports: HashMap<RendererId, Arc<dyn ServiceWorkerPort>>,
     waiters: HashMap<u64, oneshot::Sender<SnapshotResult>>,
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — a pending worker wait ends when the worker stops
+    js_waiters: HashMap<u64, Vec<(u64, oneshot::Sender<()>)>>,
     job_storage: HashMap<u64, StorageKey>,
     activation: HashMap<(StorageKey, String), Vec<oneshot::Sender<SnapshotResult>>>,
     next_client: u64,
@@ -235,6 +272,44 @@ impl State {
         while let Some(event) = held.pop_front() {
             self.deliver_worker(worker, event);
         }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — OnWorkerStart dispatches the queued tasks once the worker is ready
+    fn flush_extension(&mut self, worker: u64) {
+        let Some(mut pending) = self.pending_extension.remove(&worker) else {
+            return;
+        };
+        let Some(host) = self.hosts.get(&worker) else {
+            self.pending_extension.insert(worker, pending);
+            return;
+        };
+        let renderer = host.assignment.renderer();
+        let assignment = host.assignment.id();
+        let Some(port) = self.ports.get(&renderer).cloned() else {
+            self.pending_extension.insert(worker, pending);
+            return;
+        };
+        let Some(extension) = self
+            .registry
+            .worker_storage_key(worker)
+            .and_then(extension_of_key)
+        else {
+            return;
+        };
+        while let Some(event) = pending.pop_front() {
+            if !port.extension_event(assignment, extension, event) {
+                self.ports.remove(&renderer);
+                self.pending_extension.insert(worker, pending);
+                return;
+            }
+        }
+    }
+
+    fn active_worker(&self, storage_key: &StorageKey) -> Option<u64> {
+        self.registry
+            .registrations(storage_key)
+            .into_iter()
+            .find_map(|registration| registration.active.map(|worker| worker.id))
     }
 
     fn client_object(&self, id: &ClientId) -> ServiceWorkerClient {
@@ -472,9 +547,15 @@ impl State {
                 ServiceWorkerEvent::Terminate { worker },
             );
         }
+        if let Some(waiters) = self.js_waiters.remove(&worker) {
+            for (_, waiter) in waiters {
+                let _ = waiter.send(());
+            }
+        }
         self.registry.worker_stopped(worker);
         self.held.remove(&worker);
         self.pending.remove(&worker);
+        self.pending_extension.remove(&worker);
         self.idle.remove(&worker);
         self.starting_ids.remove(&worker);
         self.job_workers.retain(|_, local| *local != worker);
@@ -489,6 +570,8 @@ pub(crate) struct ServiceWorkerBroker {
     state: Mutex<State>,
     hosts: std::sync::OnceLock<Arc<dyn RendererHosts>>,
     spawner: Option<rt::Spawner>,
+    idle_timeout: Duration,
+    next_waiter: AtomicU64,
 }
 
 impl Default for ServiceWorkerBroker {
@@ -500,10 +583,17 @@ impl Default for ServiceWorkerBroker {
 impl ServiceWorkerBroker {
     #[must_use]
     pub(crate) fn new() -> Self {
+        Self::with_idle_timeout(DEFAULT_IDLE_TIMEOUT)
+    }
+
+    #[must_use]
+    pub(crate) fn with_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
             state: Mutex::new(State::default()),
             hosts: std::sync::OnceLock::new(),
             spawner: rt::Spawner::capture(),
+            idle_timeout,
+            next_waiter: AtomicU64::new(1),
         }
     }
 
@@ -538,6 +628,325 @@ impl ServiceWorkerBroker {
             state.terminate(worker);
         }
         state.waiters.retain(|_, waiter| !waiter.is_closed());
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — ActivateExtension registers the manifest's script at the extension scope
+    pub(crate) async fn register_extension_worker(
+        self: &Arc<Self>,
+        extension: ExtensionId,
+        script_url: Url,
+        scope: Url,
+        worker_type: WorkerType,
+    ) -> Result<RegistrationSnapshot, JobError> {
+        let key = extension_storage_key(extension);
+        self.register_clientless(
+            &key,
+            RegisterInput {
+                script_url,
+                scope: Some(scope),
+                worker_type,
+                update_via_cache: UpdateViaCache::Imports,
+            },
+        )
+        .await
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a stored registration is verified on profile load, so the next event starts the worker without running install again
+    pub(crate) fn restore_extension_worker(
+        &self,
+        extension: ExtensionId,
+        script_url: Url,
+        scope: Url,
+        worker_type: WorkerType,
+    ) {
+        let key = extension_storage_key(extension);
+        let mut state = self.lock();
+        let _snapshot = state
+            .registry
+            .restore_active(&key, script_url, scope, worker_type);
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DeactivateExtension unregisters the worker when its extension goes away
+    pub(crate) fn unregister_extension_worker(self: &Arc<Self>, extension: ExtensionId) {
+        let key = extension_storage_key(extension);
+        self.enter(|state| {
+            let scopes: Vec<String> = state
+                .registry
+                .registrations(&key)
+                .into_iter()
+                .map(|registration| registration.scope)
+                .collect();
+            for scope in scopes {
+                if let Ok(scope) = Url::parse(&scope) {
+                    let _job = state.registry.unregister(&key, &scope);
+                }
+            }
+            let workers: Vec<u64> = state
+                .hosts
+                .keys()
+                .copied()
+                .filter(|worker| state.registry.worker_storage_key(*worker) == Some(&key))
+                .collect();
+            for worker in workers {
+                state.terminate(worker);
+            }
+        });
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — OnWorkerStart dispatches queued tasks; a worker with no assignment queues until one exists
+    pub(crate) fn dispatch_extension_event(
+        self: &Arc<Self>,
+        extension: ExtensionId,
+        source: Option<RendererAssignmentId>,
+        event: &ExtensionApiEvent,
+        listens: bool,
+    ) -> bool {
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — only an event whose listener the last run registered may start a stopped worker
+        if !listens {
+            return false;
+        }
+        let key = extension_storage_key(extension);
+        let mut accepted = false;
+        self.enter(|state| {
+            let Some(worker) = state.active_worker(&key) else {
+                return;
+            };
+            if state.hosts.contains_key(&worker) {
+                let entry = state.hosts.get(&worker);
+                if entry.is_some_and(|host| Some(host.assignment.id()) == source) {
+                    accepted = true;
+                    return;
+                }
+                let renderer = entry.map(|host| host.assignment.renderer());
+                let assignment = entry.map(|host| host.assignment.id());
+                if let (Some(renderer), Some(assignment)) = (renderer, assignment)
+                    && let Some(port) = state.ports.get(&renderer).cloned()
+                {
+                    if port.extension_event(assignment, extension, event.clone()) {
+                        accepted = true;
+                        // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — an event extends the worker's life like an API call
+                        Self::touch(self, state, worker);
+                    } else {
+                        state.ports.remove(&renderer);
+                        state.terminate(worker);
+                    }
+                }
+                return;
+            }
+            if !state.wanted(worker) {
+                return;
+            }
+            state
+                .pending_extension
+                .entry(worker)
+                .or_default()
+                .push_back(event.clone());
+            if !state.registry.is_running(worker)
+                && let Ok(script_url) = Url::parse(
+                    &state
+                        .registry
+                        .worker(worker)
+                        .map_or_else(String::new, |worker| worker.script_url),
+                )
+            {
+                let (scope, worker_type) = state
+                    .registry
+                    .registrations(&key)
+                    .into_iter()
+                    .find(|registration| {
+                        registration
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.id == worker)
+                    })
+                    .map_or((String::new(), WorkerType::Classic), |registration| {
+                        (
+                            registration.scope,
+                            registration
+                                .active
+                                .map_or(WorkerType::Classic, |active| active.worker_type),
+                        )
+                    });
+                state.request_start(worker, script_url, scope, worker_type, None);
+            }
+            accepted = true;
+        });
+        accepted
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — at profile start only an extension whose last run registered onStartup starts its worker
+    pub(crate) fn wake_extension_worker(self: &Arc<Self>, extension: ExtensionId) -> bool {
+        let key = extension_storage_key(extension);
+        let mut woke = false;
+        self.enter(|state| {
+            let Some(worker) = state.active_worker(&key) else {
+                return;
+            };
+            if state.registry.is_running(worker) || state.hosts.contains_key(&worker) {
+                woke = true;
+                return;
+            }
+            let Some(registration) =
+                state
+                    .registry
+                    .registrations(&key)
+                    .into_iter()
+                    .find(|registration| {
+                        registration
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.id == worker)
+                    })
+            else {
+                return;
+            };
+            let Ok(script_url) = Url::parse(&registration.script_url) else {
+                return;
+            };
+            let worker_type = registration
+                .active
+                .map_or(WorkerType::Classic, |active| active.worker_type);
+            state.request_start(worker, script_url, registration.scope, worker_type, None);
+            woke = true;
+        });
+        woke
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — an extension API call resets the worker's idle timer
+    pub(crate) fn touch_assignment(self: &Arc<Self>, assignment: RendererAssignmentId) {
+        let worker = {
+            let state = self.lock();
+            state
+                .hosts
+                .iter()
+                .find_map(|(worker, host)| (host.assignment.id() == assignment).then_some(*worker))
+        };
+        if let Some(worker) = worker {
+            self.enter(|state| Self::touch(self, state, worker));
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a devtools session reaches the worker that is running now, never a stopped one
+    pub(crate) async fn execute_extension_worker_script(
+        self: &Arc<Self>,
+        worker: u64,
+        source: ScriptSource,
+        timeout: Option<Duration>,
+    ) -> Result<RemoteValue, TabError> {
+        let found = {
+            let state = self.lock();
+            let Some(host) = state.hosts.get(&worker) else {
+                return Err(TabError::UnknownFrame { frame: worker });
+            };
+            let renderer = host.assignment.renderer();
+            let assignment = host.assignment.id();
+            state
+                .ports
+                .get(&renderer)
+                .cloned()
+                .map(|port| (port, assignment))
+        };
+        match found {
+            Some((port, assignment)) => {
+                port.execute_script(assignment, worker, source, timeout)
+                    .await
+            }
+            None => Err(TabError::ActorStopped),
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the worker's event loop resolves the wait; the browser only relays the notice
+    pub(crate) async fn wait_for_extension_worker_js(
+        self: &Arc<Self>,
+        worker: u64,
+        source: ScriptSource,
+    ) -> Result<bool, TabError> {
+        let (port, assignment, frame, mut wakes, mut stopped, id) = {
+            let mut state = self.lock();
+            let (renderer, assignment, frame, wakes) = {
+                let Some(host) = state.hosts.get(&worker) else {
+                    return Err(TabError::UnknownFrame { frame: worker });
+                };
+                (
+                    host.assignment.renderer(),
+                    host.assignment.id(),
+                    renderer::FrameId::worker(worker),
+                    host.assignment.subscribe(),
+                )
+            };
+            let Some(port) = state.ports.get(&renderer).cloned() else {
+                return Err(TabError::ActorStopped);
+            };
+            let id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
+            let (stop, stopped) = oneshot::channel();
+            state.js_waiters.entry(worker).or_default().push((id, stop));
+            (port, assignment, frame, wakes, stopped, id)
+        };
+        if let Err(error) = port.wait_for_js(assignment, frame, id, source).await {
+            self.forget_js_waiter(worker, id);
+            return Err(error);
+        }
+        let settled = loop {
+            tokio::select! {
+                wake = wakes.recv() => match wake {
+                    Some(RendererWake::WaiterSettled(settled)) if settled == id => break true,
+                    Some(_) => {}
+                    None => break false,
+                },
+                _ = &mut stopped => break false,
+            }
+        };
+        self.forget_js_waiter(worker, id);
+        Ok(settled)
+    }
+
+    fn forget_js_waiter(&self, worker: u64, id: u64) {
+        let mut state = self.lock();
+        let empty = if let Some(waiters) = state.js_waiters.get_mut(&worker) {
+            waiters.retain(|(waiter, _)| *waiter != id);
+            waiters.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            state.js_waiters.remove(&worker);
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the devtools target list names the running extension worker by its script URL
+    pub(crate) fn running_extension_workers(&self) -> Vec<ExtensionWorkerTarget> {
+        let state = self.lock();
+        let mut targets = Vec::new();
+        for worker in state.hosts.keys() {
+            let Some(extension) = state
+                .registry
+                .worker_storage_key(*worker)
+                .and_then(extension_of_key)
+            else {
+                continue;
+            };
+            let Some(snapshot) = state.registry.worker(*worker) else {
+                continue;
+            };
+            let scope = state
+                .registry
+                .registrations(&StorageKey::new(extension_url(&extension)))
+                .into_iter()
+                .find(|registration| {
+                    registration
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.id == *worker)
+                })
+                .map_or_else(String::new, |registration| registration.scope);
+            targets.push(ExtensionWorkerTarget {
+                worker: *worker,
+                extension,
+                script_url: snapshot.script_url,
+                scope,
+            });
+        }
+        targets
     }
 
     fn enter(self: &Arc<Self>, change: impl FnOnce(&mut State)) {
@@ -819,6 +1228,10 @@ impl ServiceWorkerBroker {
             }
             if loaded {
                 state.registry.worker_started(worker);
+                // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a job's queued tasks wait for install and onInstalled, so only an already registered worker flushes on start.
+                if !state.job_workers.values().any(|local| *local == worker) {
+                    state.flush_extension(worker);
+                }
                 state.flush_pending(worker);
                 Self::touch(self, state, worker);
             }
@@ -841,6 +1254,10 @@ impl ServiceWorkerBroker {
                 return;
             }
             state.registry.install_finished(worker, success);
+            // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — install then runtime.onInstalled then activate
+            if success {
+                state.flush_extension(worker);
+            }
         });
     }
 
@@ -917,8 +1334,9 @@ impl ServiceWorkerBroker {
         let generation = Arc::clone(state.idle.entry(worker).or_default());
         let next = generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let broker = Arc::downgrade(self);
+        let idle_timeout = self.idle_timeout;
         let task = async move {
-            rt::sleep(IDLE_TIMEOUT).await;
+            rt::sleep(idle_timeout).await;
             if generation.load(Ordering::Acquire) == next
                 && let Some(broker) = broker.upgrade()
             {
@@ -944,4 +1362,21 @@ fn register_error(error: RegisterError) -> JobError {
         RegisterError::InvalidUrl => JobError::Type,
         RegisterError::Security => JobError::Security,
     }
+}
+
+// https://storage.spec.whatwg.org/#storage-key — an extension origin is a secure context with its own scheme
+fn extension_url(extension: &ExtensionId) -> String {
+    format!("{}://{extension}", crate::extension::EXTENSION_SCHEME)
+}
+
+fn extension_storage_key(extension: ExtensionId) -> StorageKey {
+    StorageKey::new(extension_url(&extension))
+}
+
+fn extension_of_key(key: &StorageKey) -> Option<ExtensionId> {
+    let url = Url::parse(key.as_str()).ok()?;
+    if url.scheme() != crate::extension::EXTENSION_SCHEME {
+        return None;
+    }
+    ExtensionId::parse(url.host_str()?).ok()
 }

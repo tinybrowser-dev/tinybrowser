@@ -3,6 +3,7 @@ mod api;
 mod dnr;
 mod events;
 mod grant;
+mod prefs;
 #[cfg(not(target_family = "wasm"))]
 mod profile;
 mod protocol;
@@ -37,6 +38,7 @@ pub(crate) use api::{ExtensionApi, ExtensionCaller, StorageData, extension_url};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use dnr::ExtensionDnr;
 pub(crate) use events::ExtensionEventSubscription;
+pub(crate) use prefs::ExtensionPrefs;
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
 pub(crate) use registry::{ExtensionRegistry, ExtensionRequester};
 #[cfg(not(target_family = "wasm"))]
