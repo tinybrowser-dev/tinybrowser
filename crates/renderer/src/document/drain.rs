@@ -213,6 +213,10 @@ impl Document {
             Task::WindowMessage(message) => self.deliver_window_message(&message),
             Task::StorageEvent(event) => self.deliver_storage_event(&event),
             Task::RemoteMessage(message) => self.deliver_remote_message(&message),
+            Task::ServiceWorkerNotice(notice) => {
+                self.fire_js(|js| js.deliver_service_worker_notice(&notice));
+                self.adopt_js_work();
+            }
             Task::BroadcastMessage {
                 origin,
                 name,

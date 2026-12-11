@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 use renderer::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
     EntryId, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionHost, FrameId,
-    MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, Stop, StorageChange, StorageError,
-    StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
+    MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerClient, ServiceWorkerHost,
+    ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost, StorageKind,
+    TURN_SCRIPT_BUDGET, TabError,
 };
+use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 use tokio::sync::Notify;
 use url::Url;
 
@@ -16,8 +18,8 @@ use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall,
     NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply,
-    ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer, WebSocketCall,
-    WebSocketOpen,
+    ResponseStart, ServiceCall, ServiceReply, ServiceWorkerCall, ServiceWorkerReply, StorageCall,
+    ToRenderer, WebSocketCall, WebSocketOpen,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -559,6 +561,170 @@ impl ExtensionHost for HostServices {
     }
 }
 
+impl ServiceWorkerHost for HostServices {
+    fn register_service_worker(
+        &self,
+        frame: FrameId,
+        script_url: &str,
+        scope: Option<&str>,
+        worker_type: WorkerType,
+        update_via_cache: UpdateViaCache,
+        client: &ServiceWorkerClient,
+    ) -> Result<ServiceWorkerOutcome, JobError> {
+        match self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Register {
+            frame,
+            script_url: script_url.to_owned(),
+            scope: scope.map(str::to_owned),
+            worker_type,
+            update_via_cache,
+            client: ServiceWorkerClient {
+                id: client.id.clone(),
+                url: client.url.clone(),
+            },
+        })) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Resolved(registration))) => {
+                Ok(ServiceWorkerOutcome::Registration(registration))
+            }
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Queued { job })) => {
+                Ok(ServiceWorkerOutcome::Job(job))
+            }
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Error(error))) => Err(error),
+            _ => Err(JobError::NotFound),
+        }
+    }
+
+    fn service_worker_registration(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Option<RegistrationSnapshot> {
+        match self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::GetRegistration {
+                frame,
+                client_url: client_url.to_owned(),
+            },
+        )) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Registration(registration))) => {
+                registration
+            }
+            _ => None,
+        }
+    }
+
+    fn service_worker_registrations(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Vec<RegistrationSnapshot> {
+        match self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::GetRegistrations {
+                frame,
+                client_url: client_url.to_owned(),
+            },
+        )) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Registrations(registrations))) => {
+                registrations
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn update_service_worker(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        client_url: &str,
+    ) -> Result<u64, JobError> {
+        match self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Update {
+            frame,
+            scope: scope.to_owned(),
+            client_url: client_url.to_owned(),
+        })) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Queued { job })) => Ok(job),
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Error(error))) => Err(error),
+            _ => Err(JobError::NotFound),
+        }
+    }
+
+    fn unregister_service_worker(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        client_url: &str,
+    ) -> Result<u64, JobError> {
+        match self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Unregister {
+            frame,
+            scope: scope.to_owned(),
+            client_url: client_url.to_owned(),
+        })) {
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Queued { job })) => Ok(job),
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Error(error))) => Err(error),
+            _ => Err(JobError::NotFound),
+        }
+    }
+
+    fn post_service_worker_message(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        data: &str,
+        client: &ServiceWorkerClient,
+    ) -> bool {
+        matches!(
+            self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::PostMessage {
+                frame,
+                scope: scope.to_owned(),
+                data: data.to_owned(),
+                client: ServiceWorkerClient {
+                    id: client.id.clone(),
+                    url: client.url.clone(),
+                },
+            })),
+            Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Posted))
+        )
+    }
+
+    fn skip_service_worker_waiting(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::SkipWaiting {
+            worker,
+        }));
+    }
+
+    fn post_client_message(&self, worker: u64, client: &str, data: &str) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ClientMessage {
+                worker,
+                client: client.to_owned(),
+                data: data.to_owned(),
+            },
+        ));
+    }
+
+    fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ScriptLoaded { worker, loaded },
+        ));
+    }
+
+    fn service_worker_install_finished(&self, worker: u64, success: bool) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::InstallFinished { worker, success },
+        ));
+    }
+
+    fn service_worker_activate_finished(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ActivateFinished { worker },
+        ));
+    }
+
+    fn service_worker_worker_stopped(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::WorkerStopped { worker },
+        ));
+    }
+}
+
 pub(crate) struct Session {
     group: EngineGroup,
     fonts: renderer::Fonts,
@@ -686,6 +852,12 @@ impl Session {
             })) => {
                 if let Some(engine) = self.engines.get_mut(&assignment) {
                     engine.receive_websocket_event(target, id, event);
+                }
+                true
+            }
+            Some(Frame::Notify(HostNotice::ServiceWorker(notice))) => {
+                if let Some(engine) = self.engines.get_mut(&notice.assignment) {
+                    engine.receive_service_worker(notice.event);
                 }
                 true
             }

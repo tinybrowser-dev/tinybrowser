@@ -103,6 +103,7 @@
       value: 'SharedWorkerGlobalScope', writable: false, enumerable: false, configurable: true,
     });
 
+    // https://html.spec.whatwg.org/multipage/workers.html#workerglobalscope — the interface object is exposed to every worker global.
     Object.defineProperty(globalThis, 'WorkerGlobalScope', {
       value: WorkerGlobalScope, writable: true, configurable: true,
     });

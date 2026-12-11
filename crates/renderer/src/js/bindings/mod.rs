@@ -31,6 +31,7 @@ pub(crate) use node::document::prepare_classic_script;
 mod parsing;
 mod range;
 mod selection;
+mod service_worker;
 mod webidl;
 mod window;
 mod xpath;
@@ -711,6 +712,10 @@ fn install_worker_global_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Res
     let url = world.borrow().doc().document_url.to_string();
     host.set("__tbIsWorker", true)?;
     host.set("__tbIsSharedWorker", world.borrow().is_shared_worker())?;
+    host.set("__tbIsServiceWorker", world.borrow().is_service_worker())?;
+    if world.borrow().is_service_worker() {
+        service_worker::install_worker(ctx, world)?;
+    }
     host.set("__tbWorkerName", name)?;
     host.set("__tbWorkerURL", url)?;
     host.set("__tbWorkerModule", world.borrow().worker_is_module())?;
@@ -834,6 +839,7 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
 fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let globals = ctx.globals();
     install_webdriver_bridge(ctx)?;
+    service_worker::install(ctx, world)?;
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
     Class::<JsNode>::define(&globals)?;
     Class::<JsNodeList>::define(&globals)?;

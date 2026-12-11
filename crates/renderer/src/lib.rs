@@ -764,10 +764,11 @@ pub use protocol::{
     PromptOutcome, ReferrerRequest, RendererEvent, RequestCache, RequestPolicy, ResourceLimit,
     ResponseBody, ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags,
     ScreenOrientation, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCookie,
-    ScriptFailure, ScriptSource, SerializedOrigin, StackFrame, StorageChange, StorageError,
-    StorageHost, StorageKey, StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin,
-    TimeZone, TimerId, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest,
-    WebSocketPayload, WebSocketTarget, WindowId, WorkerStart,
+    ScriptFailure, ScriptSource, SerializedOrigin, ServiceWorkerClient, ServiceWorkerHost,
+    ServiceWorkerOutcome, StackFrame, StorageChange, StorageError, StorageHost, StorageKey,
+    StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone, TimerId,
+    Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
+    WindowId, WorkerStart,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

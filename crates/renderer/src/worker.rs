@@ -68,6 +68,13 @@ impl WorkerCreator {
     }
 }
 
+// https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+#[derive(Clone)]
+pub(crate) struct ServiceWorkerContext {
+    pub(crate) worker: u64,
+    pub(crate) scope: String,
+}
+
 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
 pub(crate) struct CreatedWorker {
     pub(crate) id: WorkerId,
@@ -94,6 +101,8 @@ pub(crate) struct CreatedWorker {
     pub(crate) local_script: Option<String>,
     pub(crate) creator: WorkerCreator,
     pub(crate) csp: CspEnforcement,
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    pub(crate) service_worker: Option<ServiceWorkerContext>,
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
@@ -174,6 +183,7 @@ impl CreatedWorker {
             } else {
                 CspEnforcement::Enforced
             },
+            service_worker: None,
         }
     }
 }
@@ -269,6 +279,10 @@ pub(crate) enum WorkerRequest {
     Stopped {
         worker: WorkerId,
     },
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    ServiceWorkerStopped {
+        worker: u64,
+    },
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
@@ -302,6 +316,20 @@ impl Drop for RunningRealm<'_> {
                 worker: self.worker,
             });
     }
+}
+
+fn report_service_worker_script_loaded(
+    created: &CreatedWorker,
+    runtime: &FrameRuntime,
+    loaded: bool,
+) -> bool {
+    let Some(service_worker) = &created.service_worker else {
+        return false;
+    };
+    runtime
+        .services
+        .service_worker_script_loaded(service_worker.worker, loaded);
+    true
 }
 
 pub(crate) struct WorkerError {
@@ -387,6 +415,8 @@ pub(crate) enum WorkerCommand {
     ScriptLoaded {
         outcome: Option<Box<DialOutcome>>,
     },
+    // https://w3c.github.io/ServiceWorker/#extendableevent-interface
+    ServiceWorkerEvent(Box<service_workers::ServiceWorkerEvent>),
     Wake,
     Terminate,
 }
@@ -722,11 +752,20 @@ impl Drop for WorkerHandle {
     }
 }
 
-fn finish_worker_thread(directory: &WorkerDirectory, state: &WorkerThreadState) {
+fn finish_worker_thread(
+    directory: &WorkerDirectory,
+    state: &WorkerThreadState,
+    service_worker: Option<u64>,
+) {
     state
         .next_deadline_nanos
         .store(NO_DEADLINE, Ordering::Release);
     state.closed.store(true, Ordering::Release);
+    if let Some(worker) = service_worker {
+        directory
+            .runtime
+            .push_worker_request_waking(WorkerRequest::ServiceWorkerStopped { worker });
+    }
     directory.runtime.wake.notify_one();
 }
 
@@ -849,6 +888,15 @@ fn run_worker(
 ) {
     let js_runtime = SharedJsRuntime::new(directory.time_zone());
     let runtime = directory.thread_runtime(js_runtime.handle());
+    let service_worker = created
+        .service_worker
+        .as_ref()
+        .map(|service_worker| service_worker.worker);
+    eprintln!(
+        "worker run {} service_worker={:?}",
+        created.id.get(),
+        service_worker
+    );
     let (loaded, deferred, startup_guard) = match prepare_worker_script(created) {
         InitialScript::Ready(loaded) => (loaded, Vec::new(), startup_guard),
         InitialScript::Dial(dial) => {
@@ -861,32 +909,44 @@ fn run_worker(
                 state,
                 startup_guard,
             ) else {
-                finish_worker_thread(directory, state);
+                finish_worker_thread(directory, state, service_worker);
                 return;
             };
             result
         }
     };
     if state.terminate.load(Ordering::Acquire) {
-        finish_worker_thread(directory, state);
+        finish_worker_thread(directory, state, service_worker);
         return;
     }
     let Ok(loaded) = loaded else {
-        report_worker_load_failure(created, &runtime);
-        finish_worker_thread(directory, state);
+        if !report_service_worker_script_loaded(created, &runtime, false) {
+            report_worker_load_failure(created, &runtime);
+        }
+        finish_worker_thread(directory, state, service_worker);
         return;
     };
     let Ok(mut worker) =
         Worker::from_loaded(created, loaded, &runtime, &js_runtime, commands_tx, state)
     else {
-        report_worker_load_failure(created, &runtime);
-        finish_worker_thread(directory, state);
+        if !report_service_worker_script_loaded(created, &runtime, false) {
+            report_worker_load_failure(created, &runtime);
+        }
+        finish_worker_thread(directory, state, service_worker);
         return;
     };
-    let realm = RunningRealm::start(directory, created);
+    let realm = created
+        .service_worker
+        .is_none()
+        .then(|| RunningRealm::start(directory, created));
     let epoch = runtime.common.animation_epoch;
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
     worker.drain_until_idle(&state.terminate);
+    if created.service_worker.is_some() {
+        // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 — a script that fails to evaluate never reaches the install event.
+        let loaded = !worker.is_closed() && !state.terminate.load(Ordering::Acquire);
+        report_service_worker_script_loaded(created, &runtime, loaded);
+    }
     worker.settle_waiters();
     for command in deferred {
         if worker.is_closed() || state.terminate.load(Ordering::Acquire) {
@@ -898,7 +958,7 @@ fn run_worker(
     }
     if worker.is_closed() || state.terminate.load(Ordering::Acquire) {
         drop(realm);
-        finish_worker_thread(directory, state);
+        finish_worker_thread(directory, state, service_worker);
         return;
     }
     let next_deadline = worker.timers.next_deadline();
@@ -908,7 +968,14 @@ fn run_worker(
     drop(startup_guard);
     run_worker_loop(&mut worker, &runtime, commands, state, next_deadline, epoch);
     drop(realm);
-    finish_worker_thread(directory, state);
+    finish_worker_thread(
+        directory,
+        state,
+        created
+            .service_worker
+            .as_ref()
+            .map(|service_worker| service_worker.worker),
+    );
 }
 
 fn run_worker_loop(
@@ -997,6 +1064,8 @@ enum WorkerTask {
         id: crate::protocol::WebSocketId,
         event: crate::protocol::WebSocketEvent,
     },
+    // https://w3c.github.io/ServiceWorker/#extendableevent-interface
+    ServiceWorker(Box<service_workers::ServiceWorkerEvent>),
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
@@ -1060,7 +1129,16 @@ impl Worker {
             embedder_policy: own_embedder_policy,
             csp: response_csp,
         } = loaded;
-        let world = if created.shared {
+        let world = if let Some(service_worker) = &created.service_worker {
+            World::new_service_worker(
+                worker_url.clone(),
+                FrameId::worker(id.get()),
+                runtime,
+                id,
+                service_worker.clone(),
+                created.module,
+            )
+        } else if created.shared {
             World::new_shared_worker(
                 worker_url.clone(),
                 FrameId::worker(id.get()),
@@ -1328,6 +1406,14 @@ impl Worker {
             WorkerCommand::CancelJsWaiter { id } => {
                 self.waiters.retain(|(waiter, _)| *waiter != id);
             }
+            WorkerCommand::ServiceWorkerEvent(event) => {
+                if !self.closed {
+                    self.tasks.push(
+                        crate::task_queue::TaskSource::DomManipulation,
+                        WorkerTask::ServiceWorker(event),
+                    );
+                }
+            }
             WorkerCommand::ScriptLoaded { .. } | WorkerCommand::Wake | WorkerCommand::Terminate => {
             }
         }
@@ -1448,6 +1534,11 @@ impl Worker {
                     self.report_error(&error);
                 }
             }
+            WorkerTask::ServiceWorker(event) => {
+                if let Err(error) = self.js.deliver_service_worker_event(&event) {
+                    self.report_error(&error);
+                }
+            }
         }
         !self.closed
     }
@@ -1502,6 +1593,7 @@ impl Worker {
                 WorkerTask::Connect { endpoint } => self.forget_endpoints(&[endpoint]),
                 WorkerTask::PortClosed { .. }
                 | WorkerTask::Broadcast { .. }
+                | WorkerTask::ServiceWorker(_)
                 | WorkerTask::Timer(_)
                 | WorkerTask::RejectionTasks
                 | WorkerTask::WebSocketEvent { .. } => {}
@@ -2040,6 +2132,7 @@ mod tests {
             local_script: None,
             creator: crate::worker::WorkerCreator::Document,
             csp: super::CspEnforcement::Enforced,
+            service_worker: None,
         });
 
         let wait_started = Instant::now();

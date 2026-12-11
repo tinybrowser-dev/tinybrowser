@@ -6,8 +6,10 @@ use url::Url;
 
 use crate::protocol::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialFailure, DialRequest, FrameId,
-    MessagingHost, NetworkHost, StorageChange, StorageError, StorageHost, StorageKind,
+    MessagingHost, NetworkHost, ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome,
+    StorageChange, StorageError, StorageHost, StorageKind,
 };
+use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 
 pub(crate) struct ManualClock {
     epoch: std::time::SystemTime,
@@ -516,4 +518,74 @@ impl crate::protocol::ExtensionHost for NullServices {
             message: "extension APIs are unavailable".to_owned(),
         }
     }
+}
+
+impl ServiceWorkerHost for NullServices {
+    fn register_service_worker(
+        &self,
+        _frame: FrameId,
+        _script_url: &str,
+        _scope: Option<&str>,
+        _worker_type: WorkerType,
+        _update_via_cache: UpdateViaCache,
+        _client: &ServiceWorkerClient,
+    ) -> Result<ServiceWorkerOutcome, JobError> {
+        Err(JobError::NotFound)
+    }
+
+    fn service_worker_registration(
+        &self,
+        _frame: FrameId,
+        _client_url: &str,
+    ) -> Option<RegistrationSnapshot> {
+        None
+    }
+
+    fn service_worker_registrations(
+        &self,
+        _frame: FrameId,
+        _client_url: &str,
+    ) -> Vec<RegistrationSnapshot> {
+        Vec::new()
+    }
+
+    fn update_service_worker(
+        &self,
+        _frame: FrameId,
+        _scope: &str,
+        _client_url: &str,
+    ) -> Result<u64, JobError> {
+        Err(JobError::NotFound)
+    }
+
+    fn unregister_service_worker(
+        &self,
+        _frame: FrameId,
+        _scope: &str,
+        _client_url: &str,
+    ) -> Result<u64, JobError> {
+        Err(JobError::NotFound)
+    }
+
+    fn post_service_worker_message(
+        &self,
+        _frame: FrameId,
+        _scope: &str,
+        _data: &str,
+        _client: &ServiceWorkerClient,
+    ) -> bool {
+        false
+    }
+
+    fn skip_service_worker_waiting(&self, _worker: u64) {}
+
+    fn post_client_message(&self, _worker: u64, _client: &str, _data: &str) {}
+
+    fn service_worker_script_loaded(&self, _worker: u64, _loaded: bool) {}
+
+    fn service_worker_install_finished(&self, _worker: u64, _success: bool) {}
+
+    fn service_worker_activate_finished(&self, _worker: u64) {}
+
+    fn service_worker_worker_stopped(&self, _worker: u64) {}
 }
