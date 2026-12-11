@@ -2934,6 +2934,11 @@ impl World {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
+    pub(crate) fn history_url_allowed(&self, url: &Url) -> bool {
+        crate::history_url::can_have_url_rewritten(&self.doc.borrow().document_url, url)
+    }
+
     // https://html.spec.whatwg.org/multipage/webstorage.html#the-localstorage-attribute
     pub(crate) fn storage_origin(&self) -> Option<StorageKey> {
         StorageKey::from_origin(&self.doc.borrow().origin)

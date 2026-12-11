@@ -1657,7 +1657,7 @@ impl Document {
         let url = Url::parse(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
         })?;
-        if !self.world.borrow().url_matches_origin(&url) {
+        if !self.world.borrow().history_url_allowed(&url) {
             return Err(TabError::InvalidUrl { spec: url.into() });
         }
         let previous_url = self.url.clone();

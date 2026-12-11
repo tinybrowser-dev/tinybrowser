@@ -4152,13 +4152,10 @@ fn frame_document_origin(
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — document.open gives a document the entry document's same-origin URL, which a URL rewrite may not allow.
 fn history_url_matches_origin(origin: &url::Origin, current: Option<&Url>, url: &Url) -> bool {
-    match origin {
-        url::Origin::Tuple(..) => url.origin() == *origin,
-        url::Origin::Opaque(_) => {
-            current.is_some_and(|current| same_document(current, url.as_str()))
-        }
-    }
+    current.is_some_and(|current| renderer::can_have_url_rewritten(current, url))
+        || matches!(origin, url::Origin::Tuple(..)) && url.origin() == *origin
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
@@ -4269,10 +4266,15 @@ mod tests {
             &current
         ));
         assert!(history_url_matches_origin(&opaque, Some(&current), &same));
-        assert!(!history_url_matches_origin(
+        assert!(history_url_matches_origin(
             &opaque,
             Some(&current),
             &other_path
+        ));
+        assert!(!history_url_matches_origin(
+            &opaque,
+            Some(&current),
+            &Url::parse("https://b.test/page").expect("url"),
         ));
         assert!(!history_url_matches_origin(&opaque, None, &same));
         let tuple = current.origin();
@@ -4281,6 +4283,33 @@ mod tests {
             &tuple,
             None,
             &Url::parse("https://b.test/page").expect("url"),
+        ));
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    #[test]
+    fn a_blank_document_with_an_inherited_origin_records_a_fragment() {
+        let creator = Url::parse("https://a.test/page").expect("url").origin();
+        for spec in ["about:blank", "about:srcdoc"] {
+            let current = Url::parse(spec).expect("url");
+            let fragment = Url::parse(&format!("{spec}#frag")).expect("url");
+            assert!(history_url_matches_origin(
+                &creator,
+                Some(&current),
+                &fragment
+            ));
+            assert!(!history_url_matches_origin(
+                &creator,
+                Some(&current),
+                &Url::parse(&format!("{spec}?q")).expect("url"),
+            ));
+        }
+        let data = Url::parse("data:text/html,<p>a</p>").expect("url");
+        let fragment = Url::parse("data:text/html,<p>a</p>#frag").expect("url");
+        assert!(history_url_matches_origin(
+            &data.origin(),
+            Some(&data),
+            &fragment
         ));
     }
 

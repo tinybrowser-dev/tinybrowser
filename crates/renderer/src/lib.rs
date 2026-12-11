@@ -8,6 +8,7 @@ pub use ::dom::{
 };
 mod document;
 mod engine;
+mod history_url;
 mod js;
 mod locale;
 mod messaging;
@@ -27,6 +28,7 @@ pub use engine::{
     DEFAULT_VIEWPORT, Engine, EngineGroup, Override, ScriptInstallTiming, decode_data_url,
     decode_data_url_bounded,
 };
+pub use history_url::can_have_url_rewritten;
 pub use locale::is_structurally_valid_language_tag;
 pub use render::RgbaImage;
 

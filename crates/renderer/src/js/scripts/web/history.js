@@ -27,13 +27,13 @@
   function update(data, url, replace) {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
     const serialized = __tbEncode(data, undefined, null).payload;
-    const next = url === undefined || url === null || String(url) === ''
-      ? String(globalThis.location.href)
-      : new URL(String(url), globalThis.document.baseURI).href;
-    const current = new URL(globalThis.location.href);
-    const target = new URL(next);
-    if (target.origin !== current.origin) {
-      throw new DOMException('History URL must be same-origin', 'SecurityError');
+    let next = String(globalThis.location.href);
+    if (url !== undefined && url !== null && String(url) !== '') {
+      try {
+        next = new URL(String(url), globalThis.document.baseURI).href;
+      } catch {
+        throw new DOMException('Invalid history URL', 'SecurityError');
+      }
     }
     length = replace
       ? host.__tbHistoryReplace(next, serialized)

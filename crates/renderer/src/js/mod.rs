@@ -2842,11 +2842,15 @@ fn install_history_host_functions(
                     "History URL exceeds size limit",
                 ));
             }
-            let next =
-                Url::parse(&url).map_err(|_| Exception::throw_type(&ctx, "Invalid history URL"))?;
+            let next = Url::parse(&url)
+                .map_err(|_| bindings::throw_dom(&ctx, "SecurityError", "Invalid history URL"))?;
             let world = update_world.borrow();
-            if !world.url_matches_origin(&next) {
-                return Err(Exception::throw_type(&ctx, "Cross-origin history URL"));
+            if !world.history_url_allowed(&next) {
+                return Err(bindings::throw_dom(
+                    &ctx,
+                    "SecurityError",
+                    "Document URL cannot be rewritten to the history URL",
+                ));
             }
             let length = {
                 let mut doc = world.doc_mut();
