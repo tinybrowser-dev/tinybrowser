@@ -911,7 +911,7 @@ impl ExtensionApi {
                 ))
             }
             ActionApiCall::SetPopup { tab_id, popup } => {
-                self.set_action_popup(extension, tab_of(tab_id), popup)
+                self.set_action_popup(extension, tab_of(tab_id), &popup)
             }
             ActionApiCall::GetPopup { tab_id } => {
                 ExtensionApiReply::Value(StructuredValue::String(
@@ -988,12 +988,12 @@ impl ExtensionApi {
         &self,
         extension: ExtensionId,
         tab: Option<TabId>,
-        popup: String,
+        popup: &str,
     ) -> ExtensionApiReply {
         let popup = if popup.is_empty() {
             String::new()
         } else {
-            let resolved = extension_url(extension, &popup);
+            let resolved = extension_url(extension, popup);
             let Ok(url) = Url::parse(&resolved) else {
                 return invalid_popup();
             };
