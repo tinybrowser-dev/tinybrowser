@@ -22,6 +22,7 @@ pub(crate) struct ServeConfig {
     pub(crate) log: LogConfig,
     pub(crate) extensions: Vec<PathBuf>,
     pub(crate) extension_grant: Option<ExtensionGrantArg>,
+    pub(crate) extension_test: bool,
 }
 
 pub(crate) struct RendererConfig {
@@ -346,6 +347,11 @@ const DAEMON_RUN_OPTIONS: &[OptionGroup] = &[OptionGroup {
             short: None,
             long: "--tls-ca <PATH>",
             description: &["Trust an additional PEM CA certificate file (repeatable)"],
+        },
+        OptionSpec {
+            short: None,
+            long: "--extension-test-api",
+            description: &["Expose the chrome.test API for the extension API test corpus"],
         },
         OptionSpec {
             short: None,
@@ -742,6 +748,7 @@ struct DaemonExtensionScan {
     paths: Vec<PathBuf>,
     grants: Vec<String>,
     grant_declared: bool,
+    test_api: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1193,6 +1200,20 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         inline: Option<&str>,
     ) -> Result<Option<Outcome>, CliError> {
         let flag_name = match name {
+            "extension-test-api" => {
+                if inline.is_some() {
+                    return Err(CliError::UnexpectedValue {
+                        flag: "extension-test-api",
+                    });
+                }
+                if self.daemon_extensions.test_api {
+                    return Err(CliError::Repeated {
+                        spelling: "--extension-test-api",
+                    });
+                }
+                self.daemon_extensions.test_api = true;
+                "extension-test-api"
+            }
             "port" => {
                 let raw = self.value("port", "<PORT>", inline)?;
                 let port: u16 = raw
@@ -1512,6 +1533,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             log,
             extensions: std::mem::take(&mut self.daemon_extensions.paths),
             extension_grant,
+            extension_test: self.daemon_extensions.test_api,
         })
     }
 

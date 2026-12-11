@@ -747,7 +747,7 @@ pub use extensions::{
     ExtensionApiReply, I18nApiCall, InstallReason, InstalledDetails, MessageSender,
     PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RuntimeApiCall, RuntimeApiEvent,
     StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange,
-    StructuredValue,
+    StructuredValue, TestApiCall, TestApiEvent,
 };
 pub use js::{Stop, TURN_SCRIPT_BUDGET};
 pub use protocol::{

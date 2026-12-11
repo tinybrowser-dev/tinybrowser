@@ -75,6 +75,7 @@ fn install_with(fixture: &Fixture, files: FileMap, granted: GrantedPermissions) 
                 log_level: Level::Info,
             })),
             permission_request: None,
+            extension_test: false,
         })
         .expect("browser");
         let source = ExtensionInstallSource::UnpackedFiles {

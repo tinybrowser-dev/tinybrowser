@@ -330,6 +330,7 @@ impl BrowserContext {
         transport: TransportConfig,
         broker: Arc<NetworkBroker>,
         permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
+        extension_test: bool,
     ) -> io::Result<Self> {
         let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
         store.load_cookies(&cookies)?;
@@ -353,6 +354,7 @@ impl BrowserContext {
             network_options.clock.clone(),
             network_options.identity.as_identity().languages.clone(),
             permission_request,
+            extension_test,
         )?;
         let config = Arc::new(RwLock::new(EmulationConfig::default()));
         let emulation = Arc::new(ContextEmulation::new(
@@ -825,6 +827,7 @@ mod tests {
             TransportConfig::Native(net::NativeOptions::default()),
             Arc::new(NetworkBroker::new()),
             None,
+            false,
         )
         .expect("context")
     }

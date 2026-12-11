@@ -219,6 +219,7 @@ impl Session {
                     transport: browser::TransportConfig::Custom(factory),
                     carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
                     permission_request: None,
+                    extension_test: false,
                 })
                 .map_err(|error| Failure::Error(format!("browser: {error}")))
             }))?

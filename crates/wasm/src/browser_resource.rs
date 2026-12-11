@@ -118,8 +118,12 @@ impl GuestBrowser for BrowserResource {
             tls_ca,
             log_level: level,
             renderer_request_timeout_ms,
+            extension_test_api,
         } = options;
         let profile = Profile::parse(&profile).map_err(|error| format!("profile: {error}"))?;
+        if extension_test_api {
+            return Err("extensionTestApi is not supported by the wasm surface".to_owned());
+        }
         let identity = identity(identity_spec, user_agent)?;
         let proxy = proxy
             .map(|spec| spec.parse::<net::Proxy>().map(net::ProxyConfig::All))
@@ -182,6 +186,7 @@ impl GuestBrowser for BrowserResource {
             transport: transport_config,
             carrier: Arc::new(EmbeddedCarrier::new().with_prompt_handler(prompt)),
             permission_request: None,
+            extension_test: false,
         })
         .map_err(|error| error.to_string())?;
         runtime::drive_sync(browser.handle().ensure_renderer_ready())

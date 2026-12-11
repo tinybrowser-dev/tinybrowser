@@ -145,6 +145,7 @@ interface engine {
         tls-ca: list<string>,
         log-level: string,
         renderer-request-timeout-ms: option<u64>,
+        extension-test-api: bool,
     }
 
     record user-context-options {

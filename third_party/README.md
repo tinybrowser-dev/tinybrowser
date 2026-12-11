@@ -68,3 +68,7 @@ which clones each submodule's object store again.
 - Blink inspector-protocol snapshot at third_party/blink-cdp.
   Revision in REVISION file. Update: set REVISION, run
   tools/cdp-tests/update. Runner: tools/cdp-tests/run.
+- Chromium extension API test snapshot at
+  third_party/chromium-extension-tests. Revision in REVISION file.
+  Update: set REVISION, run tools/extension-tests/update. Runner:
+  tools/extension-tests/run.

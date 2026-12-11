@@ -9,15 +9,16 @@ use ::extensions::{
     ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails,
     MatchPattern, MessageSender, Permission, PermissionsApiCall, PermissionsApiEvent,
     PermissionsSet, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
-    StorageAreaName, StorageQuery, StorageValueChange, StructuredValue,
+    StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, TestApiCall, TestApiEvent,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use url::Url;
 
 use super::events::ExtensionEventHub;
 use super::grant::GrantedPermissions;
 use super::registry::ExtensionRegistry;
+use super::test::{ExtensionTestConfig, ExtensionTestEvent, TestState};
 use crate::profile::store::ProfileStorage;
 use crate::wire::RendererAssignmentId;
 
@@ -107,6 +108,9 @@ pub(crate) struct ExtensionApi {
     next_id: AtomicU64,
     dirty: AtomicBool,
     alarm_wake: Arc<Notify>,
+    test_enabled: bool,
+    test: TestState,
+    test_events: broadcast::Sender<ExtensionTestEvent>,
 }
 
 impl ExtensionApi {
@@ -116,9 +120,11 @@ impl ExtensionApi {
         clock: rt::Clock,
         languages: Vec<String>,
         permission_request: Option<Arc<PermissionRequestHandler>>,
+        test_enabled: bool,
     ) -> io::Result<Arc<Self>> {
         let mut storage = StorageData::default();
         profile.load_extension_storage(&mut storage)?;
+        let (test_events, _) = broadcast::channel(64);
         let api = Arc::new(Self {
             registry,
             profile,
@@ -135,6 +141,9 @@ impl ExtensionApi {
             next_id: AtomicU64::new(1),
             dirty: AtomicBool::new(false),
             alarm_wake: Arc::new(Notify::new()),
+            test_enabled,
+            test: TestState::default(),
+            test_events,
         });
         api.spawn_alarm_loop();
         Ok(api)
@@ -143,6 +152,49 @@ impl ExtensionApi {
     #[must_use]
     pub(crate) fn hub(&self) -> &Arc<ExtensionEventHub> {
         &self.hub
+    }
+
+    #[must_use]
+    pub(crate) fn test_enabled(&self) -> bool {
+        self.test_enabled
+    }
+
+    #[must_use]
+    pub(crate) fn subscribe_test_events(&self) -> broadcast::Receiver<ExtensionTestEvent> {
+        self.test_events.subscribe()
+    }
+
+    pub(crate) fn configure_test(&self, config: ExtensionTestConfig) {
+        self.test.set_config(config);
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/test/test_api.cc — a test message waits for the browser-side listener to answer; an absent listener answers with the empty string.
+    pub(crate) fn reply_test_message(
+        &self,
+        id: u64,
+        response: Option<String>,
+        error: Option<String>,
+    ) -> bool {
+        let Some(pending) = self.test.remove_pending(id) else {
+            return false;
+        };
+        let event = ExtensionApiEvent::Test(TestApiEvent::MessageResponse {
+            request_id: id,
+            response: response.map(StructuredValue::String),
+            error,
+        });
+        let _delivered = self.hub.broadcast(pending.extension, None, &event);
+        true
+    }
+
+    pub(crate) fn send_test_message(
+        &self,
+        extension: ExtensionId,
+        data: String,
+        last_message: bool,
+    ) -> bool {
+        let event = ExtensionApiEvent::Test(TestApiEvent::Message { data, last_message });
+        self.hub.broadcast(extension, None, &event) != 0
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-openOptionsPage
@@ -174,6 +226,89 @@ impl ExtensionApi {
             ExtensionApiCall::I18n(call) => self.i18n(caller, call),
             ExtensionApiCall::Alarms(call) => self.alarms(caller, call),
             ExtensionApiCall::Permissions(call) => self.permissions(caller, call),
+            ExtensionApiCall::Test(call) => self.test(caller, call),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/test
+    fn test(&self, caller: &ExtensionCaller, call: TestApiCall) -> ExtensionApiReply {
+        if !self.test_enabled {
+            return ExtensionApiReply::Error {
+                message: "The chrome.test namespace is only available in tests.".to_owned(),
+            };
+        }
+        match call {
+            TestApiCall::IsEnabled => ExtensionApiReply::Value(StructuredValue::Bool(true)),
+            TestApiCall::GetConfig => ExtensionApiReply::Value(self.test.config().to_structured()),
+            TestApiCall::NotifyPass { message } => {
+                let _ = self.test_events.send(ExtensionTestEvent::Result {
+                    passed: true,
+                    message,
+                });
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            TestApiCall::NotifyFail { message } => {
+                let _ = self.test_events.send(ExtensionTestEvent::Result {
+                    passed: false,
+                    message: Some(message),
+                });
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            TestApiCall::SendMessage { message } => {
+                let request_id = self.next_id();
+                self.test.insert_pending(request_id, caller.extension);
+                let _ = self.test_events.send(ExtensionTestEvent::Message {
+                    id: request_id,
+                    message,
+                });
+                ExtensionApiReply::Pending(request_id)
+            }
+            TestApiCall::Log { message } => {
+                let _ = self.test_events.send(ExtensionTestEvent::Log { message });
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            TestApiCall::SendScriptResult { result } => {
+                let _ = self
+                    .test_events
+                    .send(ExtensionTestEvent::ScriptResult { result });
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            TestApiCall::NotifyTestStarted { test_name } => {
+                let _ = self.test_events.send(ExtensionTestEvent::TestStarted {
+                    test_name: test_name.clone(),
+                });
+                let event = ExtensionApiEvent::Test(TestApiEvent::TestStarted { test_name });
+                let _delivered =
+                    self.hub
+                        .broadcast(caller.extension, Some(caller.assignment), &event);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            TestApiCall::NotifyTestFinished {
+                test_name,
+                passed,
+                remaining_tests,
+                assertion_description,
+                message,
+            } => {
+                let _ = self.test_events.send(ExtensionTestEvent::TestFinished {
+                    test_name: test_name.clone(),
+                    passed,
+                    remaining_tests,
+                    assertion_description: assertion_description.clone(),
+                    message: message.clone(),
+                });
+                let event = ExtensionApiEvent::Test(TestApiEvent::TestFinished {
+                    test_name,
+                    passed,
+                    remaining_tests,
+                    assertion_description,
+                    message,
+                });
+                let _delivered =
+                    self.hub
+                        .broadcast(caller.extension, Some(caller.assignment), &event);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
         }
     }
 
@@ -1482,6 +1617,7 @@ mod tests {
             clock,
             vec!["en-US".to_owned(), "en".to_owned()],
             permission_request,
+            false,
         )
         .expect("api");
         (api, id)

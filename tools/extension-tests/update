@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Refresh the vendored Chromium extension API test corpus at the pinned revision.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+VENDOR="$ROOT/third_party/chromium-extension-tests"
+REVISION="$(tr -d '[:space:]' < "$VENDOR/REVISION")"
+BASE="https://chromium.googlesource.com/chromium/src/+archive/$REVISION"
+
+STAGE="$VENDOR/.update-stage"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/api_test" "$STAGE/apitest/api" "$STAGE/apitest/top"
+
+restore() {
+  for name in api_test apitest; do
+    if [ -e "$VENDOR/.old-$name" ] && [ ! -e "$VENDOR/$name" ]; then
+      mv "$VENDOR/.old-$name" "$VENDOR/$name"
+    fi
+  done
+  rm -rf "$STAGE"
+}
+trap restore EXIT
+
+curl -fsSL "$BASE/chrome/test/data/extensions/api_test.tar.gz" -o "$STAGE/api_test.tar.gz"
+curl -fsSL "$BASE/chrome/browser/extensions/api.tar.gz" -o "$STAGE/api.tar.gz"
+curl -fsSL "$BASE/chrome/browser/extensions.tar.gz" -o "$STAGE/top.tar.gz"
+curl -fsSL "https://raw.githubusercontent.com/chromium/chromium/$REVISION/LICENSE" -o "$STAGE/LICENSE"
+
+tar -xzf "$STAGE/api_test.tar.gz" -C "$STAGE/api_test"
+tar -xzf "$STAGE/api.tar.gz" -C "$STAGE/apitest/api"
+mkdir -p "$STAGE/top-extract"
+tar -xzf "$STAGE/top.tar.gz" -C "$STAGE/top-extract"
+find "$STAGE/top-extract" -mindepth 1 -maxdepth 1 -type f -iname '*apitest*.cc' \
+  -exec mv {} "$STAGE/apitest/top/" \;
+rm -rf "$STAGE/top-extract"
+rm "$STAGE/api_test.tar.gz" "$STAGE/api.tar.gz" "$STAGE/top.tar.gz"
+
+for tree in api_test apitest; do
+  if find "$STAGE/$tree" \! -type f \! -type d | grep -q .; then
+    echo "refusing update: $tree contains entries other than regular files and directories" >&2
+    exit 1
+  fi
+  if [ -z "$(ls -A "$STAGE/$tree")" ]; then
+    echo "refusing update: $tree is empty" >&2
+    exit 1
+  fi
+done
+
+find "$STAGE/apitest/api" -type f \! -iname '*apitest*.cc' -delete
+find "$STAGE/apitest/api" -type d -empty -delete
+if [ -z "$(find "$STAGE/apitest" -type f -iname '*apitest*.cc' -print -quit)" ]; then
+  echo "refusing update: no apitest C++ sources were extracted" >&2
+  exit 1
+fi
+
+rm -rf "$VENDOR/.old-api_test" "$VENDOR/.old-apitest"
+if [ -e "$VENDOR/api_test" ]; then mv "$VENDOR/api_test" "$VENDOR/.old-api_test"; fi
+if [ -e "$VENDOR/apitest" ]; then mv "$VENDOR/apitest" "$VENDOR/.old-apitest"; fi
+mv "$STAGE/api_test" "$VENDOR/api_test"
+mv "$STAGE/apitest" "$VENDOR/apitest"
+mv "$STAGE/LICENSE" "$VENDOR/LICENSE"
+rm -rf "$VENDOR/.old-api_test" "$VENDOR/.old-apitest"
+
+echo "updated Chromium extension test corpus at $REVISION"

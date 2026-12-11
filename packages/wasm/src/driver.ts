@@ -126,6 +126,7 @@ export interface TinyBrowserOptions {
   tlsCa?: readonly string[];
   logLevel?: string;
   rendererRequestTimeoutMs?: number;
+  extensionTestApi?: boolean;
 }
 
 function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
@@ -157,6 +158,7 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
     ...(rendererRequestTimeoutMs === undefined
       ? {}
       : { rendererRequestTimeoutMs: BigInt(rendererRequestTimeoutMs) }),
+    extensionTestApi: options.extensionTestApi ?? false,
   };
 }
 

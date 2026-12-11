@@ -463,6 +463,7 @@ mod tests {
             transport: transport(),
             carrier,
             permission_request: None,
+            extension_test: false,
         })
         .expect("browser opens")
     }
@@ -562,6 +563,7 @@ mod tests {
                         transport,
                         carrier: Arc::new(EmbeddedCarrier::new()),
                         permission_request: None,
+                        extension_test: false,
                     })
                     .expect("browser opens");
                     let handle = browser.handle();

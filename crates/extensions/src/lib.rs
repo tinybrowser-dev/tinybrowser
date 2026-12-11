@@ -19,7 +19,7 @@ pub use api::{
     ExtensionApiReply, I18nApiCall, InstallReason, InstalledDetails, MessageSender,
     PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RuntimeApiCall, RuntimeApiEvent,
     StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange,
-    StructuredValue,
+    StructuredValue, TestApiCall, TestApiEvent,
 };
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};
 pub use error::{

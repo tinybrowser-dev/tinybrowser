@@ -91,6 +91,8 @@ pub struct BrowserOptions {
     pub carrier: Arc<dyn RendererCarrier>,
     // https://developer.chrome.com/docs/extensions/reference/api/permissions#method-request — the embedder decides whether an optional permission is granted; without a handler the browser denies.
     pub permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
+    // https://developer.chrome.com/docs/extensions/reference/api/test — chrome.test exists only when the embedder runs a test corpus.
+    pub extension_test: bool,
 }
 
 impl fmt::Debug for BrowserOptions {
@@ -202,6 +204,7 @@ impl Browser {
                 transport,
                 Arc::clone(&network_broker),
                 options.permission_request.clone(),
+                options.extension_test,
             )
             .map_err(BrowserOpenError::Profile)?,
         );
@@ -275,6 +278,46 @@ impl BrowserHandle {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<BrowserLifecycleEvent> {
         self.lifecycle.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_extension_test_events(
+        &self,
+    ) -> broadcast::Receiver<crate::extension::ExtensionTestEvent> {
+        self.context.extension_api().subscribe_test_events()
+    }
+
+    #[must_use]
+    pub fn extension_test_enabled(&self) -> bool {
+        self.context.extension_api().test_enabled()
+    }
+
+    pub fn configure_extension_test(&self, config: crate::extension::ExtensionTestConfig) {
+        self.context.extension_api().configure_test(config);
+    }
+
+    #[must_use]
+    pub fn reply_extension_test_message(
+        &self,
+        id: u64,
+        response: Option<String>,
+        error: Option<String>,
+    ) -> bool {
+        self.context
+            .extension_api()
+            .reply_test_message(id, response, error)
+    }
+
+    #[must_use]
+    pub fn send_extension_test_message(
+        &self,
+        extension: ::extensions::ExtensionId,
+        data: String,
+        last_message: bool,
+    ) -> bool {
+        self.context
+            .extension_api()
+            .send_test_message(extension, data, last_message)
     }
 
     #[must_use]
@@ -1117,6 +1160,7 @@ mod tests {
                 TransportConfig::Native(net::NativeOptions::default()),
                 Arc::new(NetworkBroker::new()),
                 None,
+                false,
             )
             .expect("open storage context"),
         );
@@ -1392,6 +1436,7 @@ mod tests {
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
+            extension_test: false,
         })
         .expect("test browser")
     }
@@ -1446,6 +1491,7 @@ mod tests {
             })),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
+            extension_test: false,
         })
         .expect("test browser");
         let handle = browser.handle();

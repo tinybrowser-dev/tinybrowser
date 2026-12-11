@@ -132,6 +132,7 @@ describe("browser options", () => {
         tlsCa: [],
         logLevel: "info",
         rendererRequestTimeoutMs: 2_500n,
+        extensionTestApi: false,
       },
     ]);
     browser.dispose();
@@ -150,6 +151,7 @@ describe("browser options", () => {
         resolve: [],
         tlsCa: [],
         logLevel: "info",
+        extensionTestApi: false,
       },
     ]);
     browser.dispose();
