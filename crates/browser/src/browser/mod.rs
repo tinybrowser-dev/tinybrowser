@@ -1,6 +1,6 @@
 mod task;
 
-pub(crate) use self::task::{RegistryError, TabRegistry};
+pub(crate) use self::task::{RegistryError, TabChange, TabRegistry, TabSnapshot};
 
 use std::fmt;
 use std::io;
@@ -135,7 +135,6 @@ pub struct BrowserHandle {
     lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
     prompt_broker: Arc<PromptBroker>,
-    extension_actions: Arc<crate::extension::ExtensionActionState>,
     next_automation_session: Arc<AtomicU64>,
 }
 
@@ -171,6 +170,8 @@ pub(crate) struct OpenedTab {
 pub(super) enum Command {
     CreateTab {
         user_context: UserContextId,
+        active: bool,
+        index: Option<i64>,
         reply: oneshot::Sender<Result<TabHandle, BrowserError>>,
     },
     CloseTab {
@@ -235,7 +236,6 @@ impl Browser {
             lifecycle: lifecycle.clone(),
             network_broker: Arc::clone(&network_broker),
             prompt_broker: Arc::clone(&prompt_broker),
-            extension_actions: Arc::new(crate::extension::ExtensionActionState::default()),
             next_automation_session: Arc::new(AtomicU64::new(1)),
         };
         let renderers = Arc::new(RendererProcessManager::new(
@@ -248,6 +248,7 @@ impl Browser {
             renderer_call_policy,
         ));
         let _ = renderers_slot.set(Arc::downgrade(&renderers));
+        context.extension_api().attach_tabs(&tabs);
         let task = BrowserTask::new(
             commands_rx,
             closed_tx,
@@ -578,19 +579,46 @@ impl BrowserHandle {
             .tabs
             .tab(tab)
             .ok_or(crate::extension::ExtensionTriggerError::UnknownTab(tab))?;
-        let popup = self.context.extensions().action_popup(id)?;
+        // https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — invoking the action grants this tab's origin until it navigates elsewhere.
+        if let Some(snapshot) = self.tabs.snapshot(tab) {
+            self.context
+                .extension_api()
+                .grant_active_tab(id, tab, &snapshot.url);
+        }
+        let popup = self
+            .context
+            .extension_api()
+            .action_view(id, Some(tab))
+            .popup;
+        if popup.is_none() {
+            // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — an unknown extension still reports itself.
+            self.context.extensions().action_popup(id)?;
+        }
         let Some(popup_path) = popup else {
             let click = crate::extension::ExtensionActionClick { extension: id, tab };
-            self.extension_actions
+            self.context
+                .extension_api()
+                .actions()
                 .push_click(click.extension, click.tab);
+            if let Some(snapshot) = self.tabs.snapshot(tab) {
+                self.context.extension_api().action_clicked(id, &snapshot);
+            }
             return Ok(crate::extension::ExtensionActionResult::Clicked(click));
         };
         let popup = self.create_tab(source.user_context()).await?;
-        self.extension_actions.tie(popup.id(), tab);
-        let url = format!("{}/{}", id.host(), popup_path.trim_start_matches('/'));
+        self.context.extension_api().actions().tie(popup.id(), tab);
+        // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — a popup set from the API is already an absolute extension URL; a manifest one is a relative path.
+        let url = if popup_path.starts_with("chrome-extension://") {
+            popup_path
+        } else {
+            format!("{}/{}", id.host(), popup_path.trim_start_matches('/'))
+        };
         let navigation = popup.goto(&url).await;
         if let Err(error) = navigation {
-            self.extension_actions.tab_closed(popup.id());
+            self.context
+                .extension_api()
+                .actions()
+                .tab_closed(popup.id());
             let _ = self.close_tab(popup.id()).await;
             return Err(error.into());
         }
@@ -600,12 +628,29 @@ impl BrowserHandle {
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query — the popup answers the tab its action was triggered from
     #[must_use]
     pub fn extension_popup_tied_tab(&self, popup: TabId) -> Option<TabId> {
-        self.extension_actions.tied_tab(popup)
+        self.context.extension_api().actions().tied_tab(popup)
     }
 
     #[must_use]
     pub fn take_extension_action_clicks(&self) -> Vec<crate::extension::ExtensionActionClick> {
-        self.extension_actions.take_clicks()
+        self.context.extension_api().actions().take_clicks()
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action — an embedder reads the effective state (per-tab layered over global) and draws the toolbar entry.
+    #[must_use]
+    pub fn extension_action_view(
+        &self,
+        id: ::extensions::ExtensionId,
+        tab: Option<TabId>,
+    ) -> crate::extension::ExtensionActionView {
+        self.context.extension_api().action_view(id, tab)
+    }
+
+    #[must_use]
+    pub fn subscribe_extension_action_changes(
+        &self,
+    ) -> broadcast::Receiver<crate::extension::ExtensionActionChange> {
+        self.context.extension_api().actions().subscribe()
     }
 
     #[must_use]
@@ -638,8 +683,27 @@ impl BrowserHandle {
         &self,
         user_context: &UserContextId,
     ) -> Result<TabHandle, BrowserError> {
+        self.create_tab_active(user_context, true).await
+    }
+
+    pub async fn create_tab_active(
+        &self,
+        user_context: &UserContextId,
+        active: bool,
+    ) -> Result<TabHandle, BrowserError> {
+        self.create_tab_at(user_context, active, None).await
+    }
+
+    pub async fn create_tab_at(
+        &self,
+        user_context: &UserContextId,
+        active: bool,
+        index: Option<i64>,
+    ) -> Result<TabHandle, BrowserError> {
         self.call(|reply| Command::CreateTab {
             user_context: user_context.clone(),
+            active,
+            index,
             reply,
         })
         .await?
@@ -668,7 +732,7 @@ impl BrowserHandle {
 
     pub async fn close_tab(&self, id: TabId) -> Result<(), BrowserError> {
         self.call(|reply| Command::CloseTab { id, reply }).await??;
-        self.extension_actions.tab_closed(id);
+        self.context.extension_api().actions().tab_closed(id);
         Ok(())
     }
 
@@ -1256,7 +1320,6 @@ mod tests {
             lifecycle,
             network_broker: Arc::new(NetworkBroker::new()),
             prompt_broker: Arc::new(PromptBroker::new()),
-            extension_actions: Arc::new(crate::extension::ExtensionActionState::default()),
             next_automation_session: Arc::new(AtomicU64::new(1)),
         };
         (handle, commands_rx)

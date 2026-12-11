@@ -222,6 +222,8 @@ pub enum HostNotice {
     ExtensionEvent {
         extension: ::extensions::ExtensionId,
         target: RendererAssignmentId,
+        // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a message addressed to one frame reaches only that frame's document.
+        frame: Option<FrameId>,
         event: ::extensions::ExtensionApiEvent,
     },
     BroadcastMessage {

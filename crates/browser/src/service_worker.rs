@@ -819,6 +819,38 @@ impl ServiceWorkerBroker {
         accepted
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api — an API reply settles the worker context that awaited it, even though that context sent the call.
+    pub(crate) fn dispatch_extension_reply(
+        self: &Arc<Self>,
+        extension: ExtensionId,
+        assignment: RendererAssignmentId,
+        event: &ExtensionApiEvent,
+    ) -> bool {
+        let key = extension_storage_key(extension);
+        let mut accepted = false;
+        self.enter(|state| {
+            let Some(worker) = state.active_worker(&key) else {
+                return;
+            };
+            let Some(host) = state.hosts.get(&worker) else {
+                return;
+            };
+            if host.assignment.id() != assignment || !state.registry.is_running(worker) {
+                return;
+            }
+            let renderer = host.assignment.renderer();
+            let Some(port) = state.ports.get(&renderer).cloned() else {
+                return;
+            };
+            if port.extension_event(assignment, extension, event.clone()) {
+                *state.inflight_extension.entry(worker).or_default() += 1;
+                accepted = true;
+                Self::touch(self, state, worker);
+            }
+        });
+        accepted
+    }
+
     // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — at profile start only an extension whose last run registered onStartup starts its worker
     pub(crate) fn wake_extension_worker(self: &Arc<Self>, extension: ExtensionId) -> bool {
         let key = extension_storage_key(extension);

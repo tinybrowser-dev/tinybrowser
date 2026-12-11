@@ -2095,9 +2095,14 @@ impl Engine {
     pub fn receive_extension_event(
         &mut self,
         extension: &::extensions::ExtensionId,
+        frame: Option<FrameId>,
         event: &crate::ExtensionApiEvent,
     ) -> Vec<u64> {
-        for document in self.frames.values_mut() {
+        // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a message addressed to one frame reaches only that frame's document.
+        for (id, document) in &mut self.frames {
+            if frame.is_some_and(|frame| frame != *id) {
+                continue;
+            }
             document.push_extension_event(*extension, event.clone());
         }
         // https://developer.chrome.com/docs/extensions/reference/api — a service worker assignment hosts only its own worker, so the typed event reaches that global alone.

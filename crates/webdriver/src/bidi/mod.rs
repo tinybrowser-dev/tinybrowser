@@ -1160,6 +1160,7 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         "tinybrowser:webExtension.triggerAction" => {
             web_extension::vendor_trigger_action(state, params).await
         }
+        "tinybrowser:webExtension.actionState" => web_extension::vendor_action_state(state, params),
 
         // https://w3c.github.io/webdriver-bidi/#protocol-modules
         "tinybrowser:extensionTest.configure" => extension_test::configure(state, params),

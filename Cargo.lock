@@ -299,6 +299,7 @@ dependencies = [
 name = "browser"
 version = "0.0.20"
 dependencies = [
+ "base64",
  "bytes",
  "dial",
  "dnr",

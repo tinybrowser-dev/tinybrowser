@@ -107,6 +107,11 @@ impl FrameTree {
         self.main_url = url;
     }
 
+    #[must_use]
+    pub(crate) fn main_url(&self) -> String {
+        self.main_url.clone()
+    }
+
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://wicg.github.io/private-network-access/#integration-with-html
     pub(crate) fn commit_main_document(

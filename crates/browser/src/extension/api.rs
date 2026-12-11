@@ -5,24 +5,28 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use ::extensions::{
-    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ContentScriptInjection,
-    ContentScriptRequest, DeclarativeNetRequestApiCall, ExtensionApiCall, ExtensionApiEvent,
-    ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails,
-    MatchPattern, MessageSender, Method, Permission, PermissionsApiCall, PermissionsApiEvent,
-    PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
-    StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, TestApiCall, TestApiEvent,
-    TestMatchRequest, UpdateRuleOptions, WakeableEvent,
+    ActionApiCall, ActionApiEvent, ActionColor, Alarm, AlarmCreateInfo, AlarmsApiCall,
+    AlarmsApiEvent, ContentScriptInjection, ContentScriptRequest, DeclarativeNetRequestApiCall,
+    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionId, ExtensionPackage,
+    I18nApiCall, InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
+    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
+    StorageValueChange, StructuredValue, Tab, TabMessageOptions, TabsApiCall, TabsApiEvent,
+    TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, WakeableEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Notify, broadcast};
 use url::Url;
 
+use super::action::{ExtensionActionState, ExtensionActionView};
 use super::events::ExtensionEventHub;
 use super::grant::GrantedPermissions;
 use super::prefs::{ExtensionPrefs, event_listener_name};
 use super::registry::ExtensionRegistry;
 use super::test::{ExtensionTestConfig, ExtensionTestEvent, TestState};
+use crate::actor::TabId;
+use crate::browser::{TabChange, TabRegistry, TabSnapshot};
 use crate::profile::store::ProfileStorage;
 use crate::wire::RendererAssignmentId;
 
@@ -86,6 +90,14 @@ struct PendingMessage {
     extension: ExtensionId,
     source: RendererAssignmentId,
     remaining: usize,
+    reply: PendingReply,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a tab message settles the awaiting API promise, not a runtime message listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingReply {
+    Runtime,
+    Api,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +147,9 @@ pub(crate) struct ExtensionApi {
     test_enabled: bool,
     test: TestState,
     test_events: broadcast::Sender<ExtensionTestEvent>,
+    actions: ExtensionActionState,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — invoking the action grants one tab's origin until that tab navigates elsewhere.
+    active_tabs: Mutex<BTreeMap<(ExtensionId, TabId), String>>,
 }
 
 impl ExtensionApi {
@@ -172,6 +187,8 @@ impl ExtensionApi {
             test_enabled,
             test: TestState::default(),
             test_events,
+            actions: ExtensionActionState::default(),
+            active_tabs: Mutex::new(BTreeMap::new()),
         });
         api.spawn_alarm_loop();
         Ok(api)
@@ -199,6 +216,280 @@ impl ExtensionApi {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
+    }
+
+    #[must_use]
+    pub(crate) fn actions(&self) -> &ExtensionActionState {
+        &self.actions
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action — the embedder reads the effective per-tab state and draws the toolbar entry itself.
+    #[must_use]
+    pub(crate) fn action_view(
+        &self,
+        extension: ExtensionId,
+        tab: Option<TabId>,
+    ) -> ExtensionActionView {
+        let mut view = self.actions.view(extension, tab);
+        if let Some(package) = self.registry.package(extension)
+            && let Some(action) = package.manifest().action.as_ref()
+        {
+            if view.title.is_none() {
+                view.title = Some(
+                    action
+                        .default_title
+                        .as_ref()
+                        .map_or_else(|| package.display_name(), |title| package.localize(title)),
+                );
+            }
+            if view.popup.is_none() {
+                view.popup.clone_from(&action.default_popup);
+            }
+        }
+        view
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#events — every installed extension receives the change it is allowed to read.
+    pub(crate) fn attach_tabs(self: &Arc<Self>, tabs: &TabRegistry) {
+        let api = Arc::clone(self);
+        let mut changes = tabs.changes();
+        rt::spawn(async move {
+            while let Ok(change) = changes.recv().await {
+                api.publish_tab_change(&change);
+            }
+        });
+    }
+
+    fn publish_tab_change(&self, change: &TabChange) {
+        for installed in self.registry.installed() {
+            let event = match change {
+                TabChange::Created { tab } => {
+                    let tab = self.tab_view(installed.id, tab);
+                    ExtensionApiEvent::Tabs(TabsApiEvent::Created { tab })
+                }
+                TabChange::Updated { tab, change } => {
+                    let view = self.tab_view(installed.id, tab);
+                    let mut change = change.clone();
+                    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/tabs/tabs_api.cc — changeInfo carries the same privileged url and title, so it is redacted with them.
+                    if view.url.is_none() {
+                        change.url = None;
+                        change.title = None;
+                        change.favicon_url = None;
+                    }
+                    ExtensionApiEvent::Tabs(TabsApiEvent::Updated {
+                        tab_id: view.id,
+                        change,
+                        tab: view,
+                    })
+                }
+                TabChange::Removed {
+                    tab_id,
+                    window_id,
+                    is_window_closing,
+                } => ExtensionApiEvent::Tabs(TabsApiEvent::Removed {
+                    tab_id: i64::try_from(tab_id.get()).unwrap_or(i64::MAX),
+                    window_id: *window_id,
+                    is_window_closing: *is_window_closing,
+                }),
+                TabChange::Activated { tab } => {
+                    let tab = self.tab_view(installed.id, tab);
+                    ExtensionApiEvent::Tabs(TabsApiEvent::Activated {
+                        tab_id: tab.id,
+                        window_id: tab.window_id,
+                    })
+                }
+            };
+            let _ = self.broadcast(installed.id, None, &event);
+        }
+        match change {
+            TabChange::Updated { tab, .. } => self.revoke_stale_active_tab(tab.id, &tab.url),
+            TabChange::Removed { tab_id, .. } => {
+                self.active_tabs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|(_, tab), _| tab != tab_id);
+            }
+            TabChange::Created { .. } | TabChange::Activated { .. } => {}
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/permissions/permissions_data.cc — an installed extension reads its granted API and host permissions.
+    fn granted(&self, extension: ExtensionId) -> GrantedPermissions {
+        self.registry
+            .installed()
+            .into_iter()
+            .find(|installed| installed.id == extension)
+            .map_or_default(|installed| installed.granted)
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — the grant dies when the tab leaves the origin the user invoked the action on.
+    fn revoke_stale_active_tab(&self, tab: TabId, url: &str) {
+        let Some(origin) = tab_origin(url) else {
+            return;
+        };
+        self.active_tabs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, granted_tab), granted_origin| {
+                *granted_tab != tab || *granted_origin == origin
+            });
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — invoking the action on a tab grants its origin until the tab navigates elsewhere.
+    pub(crate) fn grant_active_tab(&self, extension: ExtensionId, tab: TabId, url: &str) {
+        let Some(package) = self.registry.package(extension) else {
+            return;
+        };
+        let granted = self.granted(extension);
+        if !granted.allows_api(Permission::ActiveTab) || package.manifest().action.is_none() {
+            return;
+        }
+        let Some(origin) = tab_origin(url) else {
+            return;
+        };
+        self.active_tabs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((extension, tab), origin);
+    }
+
+    fn active_tab_allows(&self, extension: ExtensionId, tab_id: i64, url: &str) -> bool {
+        let Ok(raw) = u64::try_from(tab_id) else {
+            return false;
+        };
+        let tab = TabId::new(raw);
+        let Some(origin) = tab_origin(url) else {
+            return false;
+        };
+        self.active_tabs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(extension, tab))
+            .is_some_and(|granted| *granted == origin)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab — the sensitive fields appear only for an extension that may read them.
+    fn tab_view(&self, extension: ExtensionId, snapshot: &TabSnapshot) -> Tab {
+        let granted = self.granted(extension);
+        let url_visible = self.tab_url_visible(extension, &granted, snapshot, &snapshot.url);
+        let pending_visible = snapshot
+            .pending_url
+            .as_ref()
+            .is_some_and(|pending| self.tab_url_visible(extension, &granted, snapshot, pending));
+        Tab {
+            id: i64::try_from(snapshot.id.get()).unwrap_or(i64::MAX),
+            index: snapshot.index,
+            window_id: snapshot.window_id,
+            opener_tab_id: snapshot.opener_tab_id,
+            active: snapshot.active,
+            highlighted: snapshot.highlighted,
+            pinned: snapshot.pinned,
+            audible: snapshot.audible,
+            muted: snapshot.muted,
+            frozen: snapshot.frozen,
+            discarded: snapshot.discarded,
+            auto_discardable: snapshot.auto_discardable,
+            group_id: snapshot.group_id,
+            status: snapshot.status,
+            incognito: snapshot.incognito,
+            url: url_visible.then(|| snapshot.url.clone()),
+            pending_url: pending_visible
+                .then(|| snapshot.pending_url.clone())
+                .flatten(),
+            title: url_visible.then(|| snapshot.title.clone()),
+            favicon_url: url_visible.then(|| snapshot.favicon_url.clone()).flatten(),
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/tabs/tabs_api.cc — "title" and "url" are privileged data, readable only through the tabs permission, a matching host permission, or an activeTab grant.
+    fn tab_url_visible(
+        &self,
+        extension: ExtensionId,
+        granted: &GrantedPermissions,
+        snapshot: &TabSnapshot,
+        url: &str,
+    ) -> bool {
+        if granted.allows_api(Permission::Tabs) {
+            return true;
+        }
+        if let Ok(parsed) = Url::parse(url)
+            && granted
+                .hosts()
+                .iter()
+                .any(|pattern| pattern.matches(&parsed))
+        {
+            return true;
+        }
+        self.active_tab_allows(
+            extension,
+            i64::try_from(snapshot.id.get()).unwrap_or(i64::MAX),
+            url,
+        )
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/permissions/permissions_data.cc — capture needs <all_urls> (or a matching host grant) or an activeTab grant on the tab.
+    #[must_use]
+    pub(crate) fn can_capture_visible_page(
+        &self,
+        extension: ExtensionId,
+        snapshot: &TabSnapshot,
+    ) -> bool {
+        let granted = self.granted(extension);
+        let Ok(url) = Url::parse(&snapshot.url) else {
+            return false;
+        };
+        if granted.hosts().iter().any(|pattern| pattern.matches(&url)) {
+            return true;
+        }
+        granted.allows_api(Permission::ActiveTab)
+            && self.active_tab_allows(
+                extension,
+                i64::try_from(snapshot.id.get()).unwrap_or(i64::MAX),
+                &snapshot.url,
+            )
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api — an asynchronous API reply settles the exact context that awaited it.
+    pub(crate) fn respond(
+        &self,
+        extension: ExtensionId,
+        assignment: RendererAssignmentId,
+        request_id: u64,
+        reply: ExtensionApiReply,
+    ) {
+        let (response, error) = match reply {
+            ExtensionApiReply::Value(value) => (Some(value), None),
+            ExtensionApiReply::Error { message } => (None, Some(message)),
+            ExtensionApiReply::Pending(_) => (Some(StructuredValue::Null), None),
+        };
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::ApiResponse {
+            request_id,
+            response,
+            error,
+        });
+        let delivered = self.hub.deliver_to(extension, assignment, &event);
+        if let Some(broker) = self.worker_broker() {
+            broker.dispatch_extension_reply(extension, assignment, &event);
+        }
+        if !delivered {
+            logging::debug!(
+                target: "browser::extension",
+                "an asynchronous reply had no extension context waiting for it"
+            );
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action#event-onClicked — an action with no popup reports the click to every context of the extension.
+    pub(crate) fn action_clicked(&self, extension: ExtensionId, snapshot: &TabSnapshot) {
+        let event = ExtensionApiEvent::Action(ActionApiEvent::Clicked {
+            tab: self.tab_view(extension, snapshot),
+        });
+        let _ = self.broadcast(extension, None, &event);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-get — an extension sees one tab's metadata only if the tab exists in this browser.
+    pub(crate) fn tab_snapshot_view(&self, extension: ExtensionId, snapshot: &TabSnapshot) -> Tab {
+        self.tab_view(extension, snapshot)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — an extension service worker is a receiver even while stopped when its last run listened for the event.
@@ -247,10 +538,13 @@ impl ExtensionApi {
 
     #[must_use]
     pub(crate) fn worker_listens(&self, extension: ExtensionId, event: &ExtensionApiEvent) -> bool {
+        let Some(name) = event_listener_name(event) else {
+            return false;
+        };
         self.prefs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .listens(extension, event_listener_name(event))
+            .listens(extension, name)
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DeactivateExtension forgets the worker's registration and listeners
@@ -410,7 +704,284 @@ impl ExtensionApi {
             ExtensionApiCall::DeclarativeNetRequest(call) => {
                 self.declarative_net_request(caller, call)
             }
+            ExtensionApiCall::Tabs(call) => self.tabs(caller, call),
+            ExtensionApiCall::Action(call) => self.action(caller, call),
             ExtensionApiCall::Test(call) => self.test(caller, call),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — the message reaches the addressed tab's content scripts; the browser keeps the reply pending.
+    fn tabs(&self, caller: &ExtensionCaller, call: TabsApiCall) -> ExtensionApiReply {
+        match call {
+            TabsApiCall::SendMessage {
+                tab_id,
+                message,
+                options,
+            } => self.tabs_send_message(caller, tab_id, message, &options),
+            TabsApiCall::Connect {
+                tab_id,
+                name,
+                frame_id,
+                document_id,
+            } => self.tabs_connect(caller, tab_id, name, frame_id, document_id),
+            TabsApiCall::Get { .. }
+            | TabsApiCall::GetCurrent
+            | TabsApiCall::Query { .. }
+            | TabsApiCall::Create { .. }
+            | TabsApiCall::Update { .. }
+            | TabsApiCall::Remove { .. }
+            | TabsApiCall::Reload { .. }
+            | TabsApiCall::CaptureVisibleTab { .. } => ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            },
+        }
+    }
+
+    fn tabs_send_message(
+        &self,
+        caller: &ExtensionCaller,
+        tab_id: i64,
+        message: StructuredValue,
+        options: &TabMessageOptions,
+    ) -> ExtensionApiReply {
+        let Some(package) = self.registry.package(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let Ok(raw) = u64::try_from(tab_id) else {
+            return ExtensionApiReply::Error {
+                message: format!("No tab with id: {tab_id}."),
+            };
+        };
+        let tab = TabId::new(raw);
+        let frame = options.frame_id.map(renderer::FrameId::new);
+        let request_id = self.next_id();
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::Message {
+            request_id,
+            message,
+            sender: Self::sender(caller, &package),
+        });
+        let delivered = self
+            .hub
+            .broadcast_in_tab(caller.extension, tab, frame, &event);
+        if delivered == 0 {
+            return ExtensionApiReply::Error {
+                message: "Could not establish connection. Receiving end does not exist.".to_owned(),
+            };
+        }
+        self.messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                request_id,
+                PendingMessage {
+                    extension: caller.extension,
+                    source: caller.assignment,
+                    remaining: delivered,
+                    reply: PendingReply::Api,
+                },
+            );
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-connect — the source port reaches the content scripts of the addressed tab.
+    fn tabs_connect(
+        &self,
+        caller: &ExtensionCaller,
+        tab_id: i64,
+        name: Option<String>,
+        frame_id: Option<u64>,
+        _document_id: Option<String>,
+    ) -> ExtensionApiReply {
+        let Some(package) = self.registry.package(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let Ok(raw) = u64::try_from(tab_id) else {
+            return ExtensionApiReply::Error {
+                message: format!("No tab with id: {tab_id}."),
+            };
+        };
+        let tab = TabId::new(raw);
+        let frame = frame_id.map(renderer::FrameId::new);
+        let source = self.next_id();
+        let target = self.next_id();
+        let connection = self.next_id();
+        {
+            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            ports.endpoints.insert(
+                source,
+                PortEndpoint {
+                    owner: caller.assignment,
+                    role: PortRole::Source,
+                    connection,
+                },
+            );
+            ports.endpoints.insert(
+                target,
+                PortEndpoint {
+                    owner: caller.assignment,
+                    role: PortRole::Target,
+                    connection,
+                },
+            );
+            ports.connections.insert(
+                connection,
+                PortConnection {
+                    extension: caller.extension,
+                    source,
+                    target,
+                },
+            );
+        }
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::PortConnect {
+            endpoint: target,
+            name,
+            sender: Self::sender(caller, &package),
+        });
+        let delivered = self
+            .hub
+            .broadcast_in_tab(caller.extension, tab, frame, &event);
+        if delivered == 0 {
+            self.disconnect_port(source);
+            return ExtensionApiReply::Error {
+                message: "Could not establish connection. Receiving end does not exist.".to_owned(),
+            };
+        }
+        ExtensionApiReply::Value(StructuredValue::from(source))
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action — the badge, icon, title, popup and enabled state are per-tab values layered over global values.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match over the action namespace keeps the per-tab and global rules together"
+    )]
+    fn action(&self, caller: &ExtensionCaller, call: ActionApiCall) -> ExtensionApiReply {
+        let extension = caller.extension;
+        let Some(package) = self.registry.package(extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        if package.manifest().action.is_none() {
+            return ExtensionApiReply::Error {
+                message: "This extension has no action specified.".to_owned(),
+            };
+        }
+        let tab_of =
+            |tab_id: Option<i64>| tab_id.and_then(|id| u64::try_from(id).ok()).map(TabId::new);
+        match call {
+            ActionApiCall::SetBadgeText { tab_id, text } => {
+                let text = text.unwrap_or_default();
+                let size = text.len();
+                if size > 100 {
+                    return ExtensionApiReply::Error {
+                        message: format!(
+                            "Badge text size is {size} bytes which exceeds the limit of 100 bytes."
+                        ),
+                    };
+                }
+                self.actions.set_badge_text(extension, tab_of(tab_id), text);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            ActionApiCall::GetBadgeText { tab_id } => ExtensionApiReply::Value(
+                StructuredValue::String(self.action_view(extension, tab_of(tab_id)).badge_text),
+            ),
+            ActionApiCall::SetBadgeBackgroundColor { tab_id, color } => {
+                let Some(color) = action_color(color) else {
+                    return invalid_color();
+                };
+                self.actions
+                    .set_badge_background_color(extension, tab_of(tab_id), color);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            ActionApiCall::GetBadgeBackgroundColor { tab_id } => {
+                let color = self
+                    .action_view(extension, tab_of(tab_id))
+                    .badge_background_color
+                    .unwrap_or([0, 0, 0, 0]);
+                ExtensionApiReply::Value(color_value(color))
+            }
+            ActionApiCall::SetBadgeTextColor { tab_id, color } => {
+                let Some(color) = action_color(color) else {
+                    return invalid_color();
+                };
+                if color[3] == 0 {
+                    return invalid_color();
+                }
+                self.actions
+                    .set_badge_text_color(extension, tab_of(tab_id), color);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            ActionApiCall::GetBadgeTextColor { tab_id } => {
+                let color = self
+                    .action_view(extension, tab_of(tab_id))
+                    .badge_text_color
+                    .unwrap_or([0, 0, 0, 0]);
+                ExtensionApiReply::Value(color_value(color))
+            }
+            ActionApiCall::SetIcon { tab_id, icon } => {
+                self.actions.set_icon(extension, tab_of(tab_id), icon);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            ActionApiCall::SetTitle { tab_id, title } => {
+                self.actions.set_title(extension, tab_of(tab_id), title);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            ActionApiCall::GetTitle { tab_id } => {
+                ExtensionApiReply::Value(StructuredValue::String(
+                    self.action_view(extension, tab_of(tab_id))
+                        .title
+                        .unwrap_or_default(),
+                ))
+            }
+            ActionApiCall::SetPopup { tab_id, popup } => {
+                let popup = if popup.is_empty() {
+                    String::new()
+                } else {
+                    let resolved = extension_url(extension, &popup);
+                    let Ok(url) = Url::parse(&resolved) else {
+                        return invalid_popup();
+                    };
+                    if url.scheme() != "chrome-extension"
+                        || url.host_str() != Some(extension.host().as_str())
+                    {
+                        return invalid_popup();
+                    }
+                    resolved
+                };
+                self.actions.set_popup(extension, tab_of(tab_id), popup);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            ActionApiCall::GetPopup { tab_id } => {
+                ExtensionApiReply::Value(StructuredValue::String(
+                    self.action_view(extension, tab_of(tab_id))
+                        .popup
+                        .unwrap_or_default(),
+                ))
+            }
+            ActionApiCall::Enable { tab_id } => {
+                self.actions.set_enabled(extension, tab_of(tab_id), true);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            ActionApiCall::Disable { tab_id } => {
+                self.actions.set_enabled(extension, tab_of(tab_id), false);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            ActionApiCall::IsEnabled { tab_id } => ExtensionApiReply::Value(StructuredValue::Bool(
+                self.action_view(extension, tab_of(tab_id)).enabled,
+            )),
+            ActionApiCall::GetUserSettings => {
+                let mut settings = BTreeMap::new();
+                settings.insert("isOnToolbar".to_owned(), StructuredValue::Bool(true));
+                ExtensionApiReply::Value(StructuredValue::Object(settings))
+            }
+            // https://developer.chrome.com/docs/extensions/reference/api/action#method-openPopup — only the browser can open a tab, so the tab service answers this call.
+            ActionApiCall::OpenPopup { .. } => ExtensionApiReply::Error {
+                message: "Could not find an active browser window.".to_owned(),
+            },
         }
     }
 
@@ -877,6 +1448,7 @@ impl ExtensionApi {
                     extension: caller.extension,
                     source: caller.assignment,
                     remaining: delivered,
+                    reply: PendingReply::Runtime,
                 },
             );
         ExtensionApiReply::Pending(request_id)
@@ -899,28 +1471,56 @@ impl ExtensionApi {
                 message: "Extension context invalidated.".to_owned(),
             };
         }
+        let reply = pending.reply;
+        let extension = pending.extension;
+        let source = pending.source;
         if handled {
             messages.remove(&request_id);
             drop(messages);
-            let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
-                request_id,
-                response,
-                error: None,
-            });
-            let _delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
+            match reply {
+                PendingReply::Runtime => {
+                    let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
+                        request_id,
+                        response,
+                        error: None,
+                    });
+                    let _delivered =
+                        self.broadcast(caller.extension, Some(caller.assignment), &event);
+                }
+                PendingReply::Api => {
+                    let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::ApiResponse {
+                        request_id,
+                        response,
+                        error: None,
+                    });
+                    let _delivered = self.hub.deliver_to(extension, source, &event);
+                }
+            }
         } else {
             pending.remaining = pending.remaining.saturating_sub(1);
             if pending.remaining == 0 {
                 messages.remove(&request_id);
                 drop(messages);
-                let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
-                    request_id,
-                    response: None,
-                    error: Some(
-                        "The message port closed before a response was received.".to_owned(),
-                    ),
-                });
-                let _delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
+                let error = "The message port closed before a response was received.".to_owned();
+                match reply {
+                    PendingReply::Runtime => {
+                        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
+                            request_id,
+                            response: None,
+                            error: Some(error),
+                        });
+                        let _delivered =
+                            self.broadcast(caller.extension, Some(caller.assignment), &event);
+                    }
+                    PendingReply::Api => {
+                        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::ApiResponse {
+                            request_id,
+                            response: None,
+                            error: Some(error),
+                        });
+                        let _delivered = self.hub.deliver_to(extension, source, &event);
+                    }
+                }
             }
         }
         ExtensionApiReply::Value(StructuredValue::Null)
@@ -1712,7 +2312,112 @@ fn content_script_allows(call: &ExtensionApiCall) -> bool {
         }
         ExtensionApiCall::Alarms(_)
         | ExtensionApiCall::Permissions(_)
-        | ExtensionApiCall::DeclarativeNetRequest(_) => false,
+        | ExtensionApiCall::DeclarativeNetRequest(_)
+        | ExtensionApiCall::Tabs(_)
+        | ExtensionApiCall::Action(_) => false,
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — a grant is bound to the origin of the tab at invocation time.
+fn tab_origin(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https" | "ftp" | "ws" | "wss") {
+        return None;
+    }
+    Some(web_origin::serialize(&web_origin::from_url(&url)))
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/action#type-ColorArray
+fn action_color(color: ActionColor) -> Option<[u8; 4]> {
+    match color {
+        ActionColor::Rgba(color) => Some(color),
+        ActionColor::Css(text) => parse_css_color(&text),
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/action#type-ColorArray — the API accepts a CSS color, and the browser answers with the parsed array.
+fn parse_css_color(text: &str) -> Option<[u8; 4]> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix('#') {
+        let digits: Vec<u8> = hex
+            .chars()
+            .map(|digit| {
+                digit
+                    .to_digit(16)
+                    .and_then(|value| u8::try_from(value).ok())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return match digits.as_slice() {
+            [r, g, b] => Some([r * 17, g * 17, b * 17, 255]),
+            [r, g, b, a] => Some([r * 17, g * 17, b * 17, a * 17]),
+            [r1, r2, g1, g2, b1, b2] => Some([r1 * 16 + r2, g1 * 16 + g2, b1 * 16 + b2, 255]),
+            [r1, r2, g1, g2, b1, b2, a1, a2] => {
+                Some([r1 * 16 + r2, g1 * 16 + g2, b1 * 16 + b2, a1 * 16 + a2])
+            }
+            _ => None,
+        };
+    }
+    let (name, arguments) = text.split_once('(')?;
+    let arguments = arguments.strip_suffix(')')?;
+    let channels: Vec<f64> = arguments
+        .split([',', '/', ' '])
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| {
+            let part = part.trim();
+            if let Some(percent) = part.strip_suffix('%') {
+                percent.parse::<f64>().ok().map(|value| value * 2.55)
+            } else {
+                part.parse::<f64>().ok()
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let alpha_channel = |value: Option<&f64>| value.map_or(255, |alpha| channel(alpha * 255.0));
+    match (
+        name.trim().to_ascii_lowercase().as_str(),
+        channels.as_slice(),
+    ) {
+        ("rgb" | "rgba", [red, green, blue]) => {
+            Some([channel(*red), channel(*green), channel(*blue), 255])
+        }
+        ("rgb" | "rgba", [red, green, blue, alpha]) => Some([
+            channel(*red),
+            channel(*green),
+            channel(*blue),
+            alpha_channel(Some(alpha)),
+        ]),
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the channel is clamped to the 0..=255 the wire array carries"
+)]
+fn channel(value: f64) -> u8 {
+    value.round().clamp(0.0, 255.0) as u8
+}
+
+fn color_value(color: [u8; 4]) -> StructuredValue {
+    StructuredValue::Array(
+        color
+            .iter()
+            .map(|channel| StructuredValue::Number(f64::from(*channel)))
+            .collect(),
+    )
+}
+
+fn invalid_color() -> ExtensionApiReply {
+    ExtensionApiReply::Error {
+        message: "The color specification could not be parsed.".to_owned(),
+    }
+}
+
+fn invalid_popup() -> ExtensionApiReply {
+    ExtensionApiReply::Error {
+        message:
+            "The specified popup path is invalid. Ensure it is a path to a file in this extension."
+                .to_owned(),
     }
 }
 
@@ -2145,7 +2850,8 @@ mod tests {
         let subscription = api.hub().subscribe(
             extension,
             RendererAssignmentId::new(u64::MAX),
-            Box::new(move |event| {
+            None,
+            Box::new(move |event, _frame| {
                 sink.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(event.clone());

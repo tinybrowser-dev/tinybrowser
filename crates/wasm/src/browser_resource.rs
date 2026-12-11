@@ -12,11 +12,11 @@ use logging::Level;
 use net::{IdentitySpec, UserAgent, ValidIdentity};
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, ExtensionGrant,
-    ExtensionInstallError as WireExtensionInstallError, ExtensionSource, FetchError, FetchResponse,
-    GuestBrowser, InstallLifetime as WireInstallLifetime, InstalledExtension, Tab as ExportTab,
-    UserContext as ExportUserContext, UserContextOptions as WireUserContextOptions,
-    WebdriverCore as ExportWebdriverCore,
+    BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, ExtensionAction,
+    ExtensionGrant, ExtensionInstallError as WireExtensionInstallError, ExtensionSource,
+    FetchError, FetchResponse, GuestBrowser, InstallLifetime as WireInstallLifetime,
+    InstalledExtension, Tab as ExportTab, UserContext as ExportUserContext,
+    UserContextOptions as WireUserContextOptions, WebdriverCore as ExportWebdriverCore,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::bindings::tinybrowser::browser::types::{
@@ -328,6 +328,34 @@ impl GuestBrowser for BrowserResource {
                 Some(ExportTab::new(Tab::new(popup, self.browser())))
             }
             browser::ExtensionActionResult::Clicked(_) => None,
+        })
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action — the embedder polls the effective state and draws the badge itself.
+    fn extension_action_view(
+        &self,
+        id: String,
+        tab: Option<u64>,
+    ) -> Result<ExtensionAction, String> {
+        let id = extension_id(&id)?;
+        if self
+            .handle
+            .extensions()
+            .iter()
+            .all(|extension| extension.id != id)
+        {
+            return Err(format!("no such extension: {id}"));
+        }
+        let view = self.handle.extension_action_view(id, tab.map(TabId::new));
+        Ok(ExtensionAction {
+            extension: view.extension.to_string(),
+            tab,
+            badge_text: view.badge_text,
+            badge_background_color: view.badge_background_color.map(|color| color.to_vec()),
+            badge_text_color: view.badge_text_color.map(|color| color.to_vec()),
+            title: view.title,
+            popup: view.popup,
+            enabled: view.enabled,
         })
     }
 

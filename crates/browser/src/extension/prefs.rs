@@ -40,27 +40,44 @@ impl ExtensionPrefs {
     }
 }
 
-// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — the router knows an event by the same name the binding registers, so a persisted listener gates the wake of its event
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — the router knows an event by the same name the binding registers, so a persisted listener gates the wake of its event; an API reply only reaches a context that is already running
 #[must_use]
-pub(crate) fn event_listener_name(event: &ExtensionApiEvent) -> WakeableEvent {
+pub(crate) fn event_listener_name(event: &ExtensionApiEvent) -> Option<WakeableEvent> {
     match event {
         ExtensionApiEvent::Runtime(runtime) => match runtime {
-            ::extensions::RuntimeApiEvent::Startup => WakeableEvent::RuntimeStartup,
-            ::extensions::RuntimeApiEvent::Installed { .. } => WakeableEvent::RuntimeInstalled,
+            ::extensions::RuntimeApiEvent::Startup => Some(WakeableEvent::RuntimeStartup),
+            ::extensions::RuntimeApiEvent::Installed { .. } => {
+                Some(WakeableEvent::RuntimeInstalled)
+            }
             ::extensions::RuntimeApiEvent::Message { .. }
             | ::extensions::RuntimeApiEvent::MessageResponse { .. } => {
-                WakeableEvent::RuntimeMessage
+                Some(WakeableEvent::RuntimeMessage)
             }
             ::extensions::RuntimeApiEvent::PortConnect { .. }
             | ::extensions::RuntimeApiEvent::PortMessage { .. }
-            | ::extensions::RuntimeApiEvent::PortDisconnect { .. } => WakeableEvent::RuntimeConnect,
+            | ::extensions::RuntimeApiEvent::PortDisconnect { .. } => {
+                Some(WakeableEvent::RuntimeConnect)
+            }
+            ::extensions::RuntimeApiEvent::ApiResponse { .. } => None,
         },
-        ExtensionApiEvent::Storage(_) => WakeableEvent::StorageChanged,
-        ExtensionApiEvent::Alarms(_) => WakeableEvent::AlarmsAlarm,
+        ExtensionApiEvent::Storage(_) => Some(WakeableEvent::StorageChanged),
+        ExtensionApiEvent::Alarms(_) => Some(WakeableEvent::AlarmsAlarm),
         ExtensionApiEvent::Permissions(permissions) => match permissions {
-            ::extensions::PermissionsApiEvent::Added { .. } => WakeableEvent::PermissionsAdded,
-            ::extensions::PermissionsApiEvent::Removed { .. } => WakeableEvent::PermissionsRemoved,
+            ::extensions::PermissionsApiEvent::Added { .. } => {
+                Some(WakeableEvent::PermissionsAdded)
+            }
+            ::extensions::PermissionsApiEvent::Removed { .. } => {
+                Some(WakeableEvent::PermissionsRemoved)
+            }
         },
-        ExtensionApiEvent::Test(_) => WakeableEvent::TestMessage,
+        ExtensionApiEvent::Tabs(tabs) => match tabs {
+            ::extensions::TabsApiEvent::Created { .. } => Some(WakeableEvent::TabsCreated),
+            ::extensions::TabsApiEvent::Updated { .. } => Some(WakeableEvent::TabsUpdated),
+            ::extensions::TabsApiEvent::Removed { .. } => Some(WakeableEvent::TabsRemoved),
+            ::extensions::TabsApiEvent::Activated { .. } => Some(WakeableEvent::TabsActivated),
+            ::extensions::TabsApiEvent::Replaced { .. } => Some(WakeableEvent::TabsReplaced),
+        },
+        ExtensionApiEvent::Action(_) => Some(WakeableEvent::ActionClicked),
+        ExtensionApiEvent::Test(_) => Some(WakeableEvent::TestMessage),
     }
 }

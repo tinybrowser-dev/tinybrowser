@@ -21,6 +21,8 @@ pub enum ExtensionApiCall {
     Alarms(AlarmsApiCall),
     Permissions(PermissionsApiCall),
     DeclarativeNetRequest(DeclarativeNetRequestApiCall),
+    Tabs(TabsApiCall),
+    Action(ActionApiCall),
     Test(TestApiCall),
 }
 
@@ -43,6 +45,18 @@ pub enum WakeableEvent {
     PermissionsAdded,
     #[serde(rename = "permissions.onRemoved")]
     PermissionsRemoved,
+    #[serde(rename = "tabs.onCreated")]
+    TabsCreated,
+    #[serde(rename = "tabs.onUpdated")]
+    TabsUpdated,
+    #[serde(rename = "tabs.onRemoved")]
+    TabsRemoved,
+    #[serde(rename = "tabs.onActivated")]
+    TabsActivated,
+    #[serde(rename = "tabs.onReplaced")]
+    TabsReplaced,
+    #[serde(rename = "action.onClicked")]
+    ActionClicked,
     #[serde(rename = "test.onMessage")]
     TestMessage,
 }
@@ -59,6 +73,12 @@ impl WakeableEvent {
             "alarms.onAlarm" => Some(Self::AlarmsAlarm),
             "permissions.onAdded" => Some(Self::PermissionsAdded),
             "permissions.onRemoved" => Some(Self::PermissionsRemoved),
+            "tabs.onCreated" => Some(Self::TabsCreated),
+            "tabs.onUpdated" => Some(Self::TabsUpdated),
+            "tabs.onRemoved" => Some(Self::TabsRemoved),
+            "tabs.onActivated" => Some(Self::TabsActivated),
+            "tabs.onReplaced" => Some(Self::TabsReplaced),
+            "action.onClicked" => Some(Self::ActionClicked),
             "test.onMessage" => Some(Self::TestMessage),
             _ => None,
         }
@@ -306,6 +326,372 @@ pub struct TabActionCountUpdate {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/test
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#type-TabStatus
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabStatus {
+    Unloaded,
+    Loading,
+    Complete,
+}
+
+impl TabStatus {
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "unloaded" => Some(Self::Unloaded),
+            "loading" => Some(Self::Loading),
+            "complete" => Some(Self::Complete),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unloaded => "unloaded",
+            Self::Loading => "loading",
+            Self::Complete => "complete",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab — the browser fills the sensitive fields only for an extension that may see them.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the Tab type mirrors the Chrome wire shape, whose state flags are independent booleans"
+)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    pub id: i64,
+    pub index: i64,
+    pub window_id: i64,
+    pub opener_tab_id: Option<i64>,
+    pub active: bool,
+    pub highlighted: bool,
+    pub pinned: bool,
+    pub audible: bool,
+    pub muted: bool,
+    pub frozen: bool,
+    pub discarded: bool,
+    pub auto_discardable: bool,
+    pub group_id: i64,
+    pub status: TabStatus,
+    pub incognito: bool,
+    pub url: Option<String>,
+    pub pending_url: Option<String>,
+    pub title: Option<String>,
+    pub favicon_url: Option<String>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab — a tab id and an index are far below the 2^53 a JavaScript number represents exactly.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a tab id and index are far below the 2^53 a JavaScript number represents exactly"
+)]
+fn tab_number(value: i64) -> StructuredValue {
+    StructuredValue::Number(value as f64)
+}
+
+impl Tab {
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        let mut insert = |key: &str, value: StructuredValue| {
+            object.insert(key.to_owned(), value);
+        };
+        insert("id", tab_number(self.id));
+        insert("index", tab_number(self.index));
+        insert("windowId", tab_number(self.window_id));
+        if let Some(opener) = self.opener_tab_id {
+            insert("openerTabId", tab_number(opener));
+        }
+        insert("active", StructuredValue::Bool(self.active));
+        insert("selected", StructuredValue::Bool(self.active));
+        insert("highlighted", StructuredValue::Bool(self.highlighted));
+        insert("pinned", StructuredValue::Bool(self.pinned));
+        insert("audible", StructuredValue::Bool(self.audible));
+        insert("frozen", StructuredValue::Bool(self.frozen));
+        insert("discarded", StructuredValue::Bool(self.discarded));
+        insert(
+            "autoDiscardable",
+            StructuredValue::Bool(self.auto_discardable),
+        );
+        insert("groupId", tab_number(self.group_id));
+        insert(
+            "status",
+            StructuredValue::String(self.status.name().to_owned()),
+        );
+        insert("incognito", StructuredValue::Bool(self.incognito));
+        if let Some(url) = &self.url {
+            insert("url", StructuredValue::String(url.clone()));
+        }
+        if let Some(url) = &self.pending_url {
+            insert("pendingUrl", StructuredValue::String(url.clone()));
+        }
+        if let Some(title) = &self.title {
+            insert("title", StructuredValue::String(title.clone()));
+        }
+        if let Some(url) = &self.favicon_url {
+            insert("favIconUrl", StructuredValue::String(url.clone()));
+        }
+        StructuredValue::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#type-onUpdated — changeInfo names only the properties that changed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabChangeInfo {
+    pub status: Option<TabStatus>,
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub favicon_url: Option<String>,
+    pub pinned: Option<bool>,
+    pub audible: Option<bool>,
+    pub muted: Option<bool>,
+    pub discarded: Option<bool>,
+    pub auto_discardable: Option<bool>,
+    pub group_id: Option<i64>,
+}
+
+impl TabChangeInfo {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.status.is_none()
+            && self.url.is_none()
+            && self.title.is_none()
+            && self.favicon_url.is_none()
+            && self.pinned.is_none()
+            && self.audible.is_none()
+            && self.muted.is_none()
+            && self.discarded.is_none()
+            && self.auto_discardable.is_none()
+            && self.group_id.is_none()
+    }
+
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        if let Some(status) = self.status {
+            object.insert(
+                "status".to_owned(),
+                StructuredValue::String(status.name().to_owned()),
+            );
+        }
+        if let Some(url) = &self.url {
+            object.insert("url".to_owned(), StructuredValue::String(url.clone()));
+        }
+        if let Some(title) = &self.title {
+            object.insert("title".to_owned(), StructuredValue::String(title.clone()));
+        }
+        if let Some(url) = &self.favicon_url {
+            object.insert(
+                "favIconUrl".to_owned(),
+                StructuredValue::String(url.clone()),
+            );
+        }
+        if let Some(pinned) = self.pinned {
+            object.insert("pinned".to_owned(), StructuredValue::Bool(pinned));
+        }
+        if let Some(audible) = self.audible {
+            object.insert("audible".to_owned(), StructuredValue::Bool(audible));
+        }
+        if let Some(muted) = self.muted {
+            object.insert("muted".to_owned(), StructuredValue::Bool(muted));
+        }
+        if let Some(discarded) = self.discarded {
+            object.insert("discarded".to_owned(), StructuredValue::Bool(discarded));
+        }
+        if let Some(auto) = self.auto_discardable {
+            object.insert("autoDiscardable".to_owned(), StructuredValue::Bool(auto));
+        }
+        if let Some(group) = self.group_id {
+            object.insert("groupId".to_owned(), tab_number(group));
+        }
+        StructuredValue::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabQuery {
+    pub active: Option<bool>,
+    pub pinned: Option<bool>,
+    pub audible: Option<bool>,
+    pub muted: Option<bool>,
+    pub highlighted: Option<bool>,
+    pub frozen: Option<bool>,
+    pub discarded: Option<bool>,
+    pub auto_discardable: Option<bool>,
+    pub current_window: Option<bool>,
+    pub last_focused_window: Option<bool>,
+    pub status: Option<TabStatus>,
+    pub title: Option<String>,
+    pub url: Vec<String>,
+    pub group_id: Option<i64>,
+    pub split_view_id: Option<i64>,
+    pub window_id: Option<i64>,
+    pub window_type: Option<String>,
+    pub index: Option<i64>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/action#type-ColorArray — the renderer sends either an RGBA tuple or the CSS text the extension passed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionColor {
+    Rgba([u8; 4]),
+    Css(String),
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/action#method-setIcon
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ActionIconPath {
+    Single(String),
+    Sized(BTreeMap<String, String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionIcon {
+    pub path: Option<ActionIconPath>,
+    pub image_data: Option<StructuredValue>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-create
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabCreateProperties {
+    pub window_id: Option<i64>,
+    pub index: Option<i64>,
+    pub url: Option<String>,
+    pub active: Option<bool>,
+    pub pinned: Option<bool>,
+    pub opener_tab_id: Option<i64>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-update
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabUpdateProperties {
+    pub url: Option<String>,
+    pub active: Option<bool>,
+    pub highlighted: Option<bool>,
+    pub pinned: Option<bool>,
+    pub muted: Option<bool>,
+    pub opener_tab_id: Option<i64>,
+    pub auto_discardable: Option<bool>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabMessageOptions {
+    pub frame_id: Option<u64>,
+    pub document_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TabsApiCall {
+    Get {
+        tab_id: i64,
+    },
+    GetCurrent,
+    Query {
+        query: TabQuery,
+    },
+    Create {
+        properties: TabCreateProperties,
+    },
+    Update {
+        tab_id: Option<i64>,
+        properties: TabUpdateProperties,
+    },
+    Remove {
+        tab_ids: Vec<i64>,
+    },
+    Reload {
+        tab_id: Option<i64>,
+        bypass_cache: bool,
+    },
+    SendMessage {
+        tab_id: i64,
+        message: StructuredValue,
+        options: TabMessageOptions,
+    },
+    Connect {
+        tab_id: i64,
+        name: Option<String>,
+        frame_id: Option<u64>,
+        document_id: Option<String>,
+    },
+    CaptureVisibleTab {
+        window_id: Option<i64>,
+        format: ImageFormat,
+        quality: Option<u8>,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/action
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ActionApiCall {
+    SetBadgeText {
+        tab_id: Option<i64>,
+        text: Option<String>,
+    },
+    GetBadgeText {
+        tab_id: Option<i64>,
+    },
+    SetBadgeBackgroundColor {
+        tab_id: Option<i64>,
+        color: ActionColor,
+    },
+    GetBadgeBackgroundColor {
+        tab_id: Option<i64>,
+    },
+    SetBadgeTextColor {
+        tab_id: Option<i64>,
+        color: ActionColor,
+    },
+    GetBadgeTextColor {
+        tab_id: Option<i64>,
+    },
+    SetIcon {
+        tab_id: Option<i64>,
+        icon: ActionIcon,
+    },
+    SetTitle {
+        tab_id: Option<i64>,
+        title: String,
+    },
+    GetTitle {
+        tab_id: Option<i64>,
+    },
+    SetPopup {
+        tab_id: Option<i64>,
+        popup: String,
+    },
+    GetPopup {
+        tab_id: Option<i64>,
+    },
+    Enable {
+        tab_id: Option<i64>,
+    },
+    Disable {
+        tab_id: Option<i64>,
+    },
+    IsEnabled {
+        tab_id: Option<i64>,
+    },
+    GetUserSettings,
+    OpenPopup {
+        window_id: Option<i64>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TestApiCall {
     IsEnabled,
@@ -383,6 +769,12 @@ pub enum RuntimeApiEvent {
         response: Option<StructuredValue>,
         error: Option<String>,
     },
+    // https://developer.chrome.com/docs/extensions/reference/api — an API call the browser settles after an asynchronous browser operation resolves the caller with its typed result.
+    ApiResponse {
+        request_id: u64,
+        response: Option<StructuredValue>,
+        error: Option<String>,
+    },
     PortConnect {
         endpoint: u64,
         name: Option<String>,
@@ -423,6 +815,38 @@ pub enum PermissionsApiEvent {
     Removed { permissions: PermissionsSet },
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#events
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TabsApiEvent {
+    Created {
+        tab: Tab,
+    },
+    Updated {
+        tab_id: i64,
+        change: TabChangeInfo,
+        tab: Tab,
+    },
+    Removed {
+        tab_id: i64,
+        window_id: i64,
+        is_window_closing: bool,
+    },
+    Activated {
+        tab_id: i64,
+        window_id: i64,
+    },
+    Replaced {
+        added_tab_id: i64,
+        removed_tab_id: i64,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/action#event-onClicked
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ActionApiEvent {
+    Clicked { tab: Tab },
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/test
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TestApiEvent {
@@ -453,6 +877,8 @@ pub enum ExtensionApiEvent {
     Storage(StorageApiEvent),
     Alarms(AlarmsApiEvent),
     Permissions(PermissionsApiEvent),
+    Tabs(TabsApiEvent),
+    Action(ActionApiEvent),
     Test(TestApiEvent),
 }
 
@@ -648,6 +1074,16 @@ impl ExtensionApiEvent {
                     "response": response.as_ref().map_or(Value::Null, StructuredValue::to_json),
                     "error": error,
                 }),
+                RuntimeApiEvent::ApiResponse {
+                    request_id,
+                    response,
+                    error,
+                } => json!({
+                    "event": "runtime.apiResponse",
+                    "requestId": request_id,
+                    "response": response.as_ref().map_or(Value::Null, StructuredValue::to_json),
+                    "error": error,
+                }),
                 RuntimeApiEvent::PortConnect {
                     endpoint,
                     name,
@@ -694,8 +1130,57 @@ impl ExtensionApiEvent {
             Self::Permissions(PermissionsApiEvent::Removed { permissions }) => {
                 json!({"event": "permissions.removed", "permissions": permissions.to_structured().to_json()})
             }
+            Self::Tabs(event) => tabs_event_json(event),
+            Self::Action(ActionApiEvent::Clicked { tab }) => {
+                json!({"event": "action.clicked", "tab": tab.to_structured().to_json()})
+            }
             Self::Test(event) => test_event_json(event),
         }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#events
+fn tabs_event_json(event: &TabsApiEvent) -> serde_json::Value {
+    use serde_json::json;
+    match event {
+        TabsApiEvent::Created { tab } => {
+            json!({"event": "tabs.created", "tab": tab.to_structured().to_json()})
+        }
+        TabsApiEvent::Updated {
+            tab_id,
+            change,
+            tab,
+        } => json!({
+            "event": "tabs.updated",
+            "tabId": tab_id,
+            "changeInfo": change.to_structured().to_json(),
+            "tab": tab.to_structured().to_json(),
+        }),
+        TabsApiEvent::Removed {
+            tab_id,
+            window_id,
+            is_window_closing,
+        } => json!({
+            "event": "tabs.removed",
+            "tabId": tab_id,
+            "removeInfo": {
+                "windowId": window_id,
+                "isWindowClosing": is_window_closing,
+            },
+        }),
+        TabsApiEvent::Activated { tab_id, window_id } => json!({
+            "event": "tabs.activated",
+            "tabId": tab_id,
+            "windowId": window_id,
+        }),
+        TabsApiEvent::Replaced {
+            added_tab_id,
+            removed_tab_id,
+        } => json!({
+            "event": "tabs.replaced",
+            "addedTabId": added_tab_id,
+            "removedTabId": removed_tab_id,
+        }),
     }
 }
 
@@ -792,6 +1277,12 @@ mod tests {
             (WakeableEvent::AlarmsAlarm, "alarms.onAlarm"),
             (WakeableEvent::PermissionsAdded, "permissions.onAdded"),
             (WakeableEvent::PermissionsRemoved, "permissions.onRemoved"),
+            (WakeableEvent::TabsCreated, "tabs.onCreated"),
+            (WakeableEvent::TabsUpdated, "tabs.onUpdated"),
+            (WakeableEvent::TabsRemoved, "tabs.onRemoved"),
+            (WakeableEvent::TabsActivated, "tabs.onActivated"),
+            (WakeableEvent::TabsReplaced, "tabs.onReplaced"),
+            (WakeableEvent::ActionClicked, "action.onClicked"),
             (WakeableEvent::TestMessage, "test.onMessage"),
         ];
         for (event, name) in events {
