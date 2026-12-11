@@ -14,6 +14,7 @@ pub mod referrer;
 #[cfg(feature = "native")]
 mod resolve;
 mod transport;
+pub mod websocket;
 mod wildcard;
 pub mod wire_bytes;
 
@@ -54,6 +55,10 @@ pub use protocol::{
 pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer};
 
 pub use transport::{HopBudget, Transport, WireBody, WireRequest, WireResponse, buffered_body};
+pub use websocket::{
+    WebSocketRequest, WireWebSocket, WireWebSocketPayload, WireWebSocketReceived,
+    WireWebSocketRequest,
+};
 pub use wildcard::wildcard_matches;
 
 pub use web_origin::{

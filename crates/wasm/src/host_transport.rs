@@ -15,7 +15,8 @@ use net::{
 
 use crate::bindings::tinybrowser::browser::host;
 use crate::bindings::tinybrowser::browser::types::{
-    FetchError, FetchRequest, FetchResponse, Header,
+    FetchError, FetchRequest, FetchResponse, Header, WebsocketMessage, WebsocketOpen,
+    WebsocketRequest,
 };
 
 pub(crate) type Answer = Result<FetchResponse, FetchError>;
@@ -40,8 +41,16 @@ impl Exchange {
     }
 }
 
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+struct OpenState {
+    outcome: Option<Result<WebsocketOpen, FetchError>>,
+    waker: Option<Waker>,
+    inbound: tokio::sync::mpsc::UnboundedSender<net::WireWebSocketReceived>,
+}
+
 pub(crate) struct HostTransport {
     exchanges: Mutex<HashMap<u64, Arc<Exchange>>>,
+    sockets: Mutex<HashMap<u64, OpenState>>,
     max_body_bytes: u64,
     next_id: AtomicU64,
 }
@@ -50,6 +59,7 @@ impl HostTransport {
     pub(crate) fn new(max_body_bytes: u64) -> Self {
         Self {
             exchanges: Mutex::new(HashMap::new()),
+            sockets: Mutex::new(HashMap::new()),
             max_body_bytes,
             next_id: AtomicU64::new(1),
         }
@@ -76,6 +86,57 @@ impl HostTransport {
 
     pub(crate) fn has_outstanding(&self) -> bool {
         !lock(&self.exchanges).is_empty()
+    }
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    pub(crate) fn complete_websocket(
+        &self,
+        id: u64,
+        outcome: Result<WebsocketOpen, FetchError>,
+    ) -> bool {
+        let waker = {
+            let mut sockets = lock(&self.sockets);
+            let Some(state) = sockets.get_mut(&id) else {
+                return false;
+            };
+            state.outcome = Some(outcome);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
+    // https://websockets.spec.whatwg.org/#receiving-a-message
+    pub(crate) fn receive_websocket(&self, id: u64, message: WebsocketMessage) -> bool {
+        let sockets = lock(&self.sockets);
+        let Some(state) = sockets.get(&id) else {
+            return false;
+        };
+        let payload = match message {
+            WebsocketMessage::Text(text) => net::WireWebSocketPayload::Text(text),
+            WebsocketMessage::Binary(bytes) => net::WireWebSocketPayload::Binary(bytes),
+        };
+        state
+            .inbound
+            .send(net::WireWebSocketReceived::Message(payload))
+            .is_ok()
+    }
+
+    // https://websockets.spec.whatwg.org/#close-handshake
+    pub(crate) fn closed_websocket(&self, id: u64, clean: bool, code: u16, reason: String) -> bool {
+        let Some(state) = lock(&self.sockets).remove(&id) else {
+            return false;
+        };
+        state
+            .inbound
+            .send(net::WireWebSocketReceived::Close {
+                code,
+                reason,
+                clean,
+            })
+            .is_ok()
     }
 
     fn exchange_for(
@@ -171,6 +232,116 @@ impl Transport for HostTransport {
         match request.owner {
             Some(owner) => self.exchange_for(owner, request, budget),
             None => Box::pin(async { Err(refused("the fetch request has no owner")) }),
+        }
+    }
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    fn websocket(
+        &self,
+        request: net::WireWebSocketRequest,
+        budget: HopBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, NetError>> + Send + '_>> {
+        Box::pin(async move {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let (inbound, receiver) = tokio::sync::mpsc::unbounded_channel();
+            lock(&self.sockets).insert(
+                id,
+                OpenState {
+                    outcome: None,
+                    waker: None,
+                    inbound,
+                },
+            );
+            let host_request = WebsocketRequest {
+                id,
+                owner: request.owner.unwrap_or_default(),
+                url: request.url.to_string(),
+                origin: request.origin,
+                protocols: request.protocols,
+                cookie: request.cookie_header,
+            };
+            if !host::start_websocket(&host_request) {
+                let _removed = lock(&self.sockets).remove(&id);
+                return Err(refused("the host refused the websocket"));
+            }
+            let opened = OpenSlot {
+                id,
+                transport: self,
+                done: false,
+            };
+            let opened = match budget.deadline() {
+                Some(deadline) => rt::timeout_at(deadline, opened).await.map_err(|_elapsed| {
+                    NetError::Transport(TransportError::Timeout(
+                        budget.timeout_kind(TimeoutKind::PerCall),
+                    ))
+                })?,
+                None => opened.await,
+            };
+            let open = opened.map_err(|error| {
+                Self::map_error(
+                    error,
+                    request.url.host_str().unwrap_or_default(),
+                    budget.timeout_kind(TimeoutKind::PerCall),
+                )
+            })?;
+            let mut headers = net::HeaderMap::new();
+            for value in open.set_cookie {
+                headers
+                    .append("set-cookie", value.into_bytes())
+                    .map_err(|error| NetError::Decode(error.to_string().into()))?;
+            }
+            let send_id = id;
+            let send: net::websocket::host::HostSend = Arc::new(move |payload| {
+                let message = match payload {
+                    net::WireWebSocketPayload::Text(text) => WebsocketMessage::Text(text),
+                    net::WireWebSocketPayload::Binary(bytes) => WebsocketMessage::Binary(bytes),
+                };
+                host::send_websocket(send_id, &message)
+            });
+            let close_id = id;
+            let close: net::websocket::host::HostClose = Arc::new(move |code, reason| {
+                host::close_websocket(close_id, code, reason);
+            });
+            Ok(net::WireWebSocket::host(
+                open.protocol,
+                open.extensions,
+                headers,
+                net::websocket::host::HostWebSocket::new(receiver, send, close),
+            ))
+        })
+    }
+}
+
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+struct OpenSlot<'a> {
+    id: u64,
+    transport: &'a HostTransport,
+    done: bool,
+}
+
+impl Future for OpenSlot<'_> {
+    type Output = Result<WebsocketOpen, FetchError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut sockets = lock(&self.transport.sockets);
+        let Some(state) = sockets.get_mut(&self.id) else {
+            return Poll::Ready(Err(FetchError::Cancelled));
+        };
+        if let Some(outcome) = state.outcome.take() {
+            drop(sockets);
+            self.done = true;
+            Poll::Ready(outcome)
+        } else {
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for OpenSlot<'_> {
+    fn drop(&mut self) {
+        if !self.done && lock(&self.transport.sockets).remove(&self.id).is_some() {
+            host::close_websocket(self.id, 1001, "");
         }
     }
 }

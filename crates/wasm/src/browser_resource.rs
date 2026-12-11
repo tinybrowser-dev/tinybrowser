@@ -15,6 +15,7 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     UserContextOptions as WireUserContextOptions, WebdriverCore as ExportWebdriverCore,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
+use crate::bindings::tinybrowser::browser::types::{WebsocketMessage, WebsocketOpen};
 use crate::context::UserContext;
 use crate::host_transport::HostTransport;
 use crate::protocol::{CdpSession, WebdriverCore};
@@ -189,6 +190,33 @@ impl GuestBrowser for BrowserResource {
 
     fn complete_fetch(&self, id: u64, outcome: Result<FetchResponse, FetchError>) -> bool {
         if !self.transport.complete(id, outcome) {
+            return false;
+        }
+        let _ = runtime::pump();
+        true
+    }
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    fn complete_websocket(&self, id: u64, outcome: Result<WebsocketOpen, FetchError>) -> bool {
+        if !self.transport.complete_websocket(id, outcome) {
+            return false;
+        }
+        let _ = runtime::pump();
+        true
+    }
+
+    // https://websockets.spec.whatwg.org/#receiving-a-message
+    fn receive_websocket(&self, id: u64, message: WebsocketMessage) -> bool {
+        if !self.transport.receive_websocket(id, message) {
+            return false;
+        }
+        let _ = runtime::pump();
+        true
+    }
+
+    // https://websockets.spec.whatwg.org/#close-handshake
+    fn closed_websocket(&self, id: u64, clean: bool, code: u16, reason: String) -> bool {
+        if !self.transport.closed_websocket(id, clean, code, reason) {
             return false;
         }
         let _ = runtime::pump();

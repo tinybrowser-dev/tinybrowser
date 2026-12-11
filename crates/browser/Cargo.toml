@@ -21,6 +21,7 @@ webstorage = { workspace = true }
 web-origin = { workspace = true }
 thiserror = "2"
 logging = { workspace = true }
+secure-context = { workspace = true }
 # The renderer wire is postcard-encoded control plus raw body frames. The
 # format is not self-describing: both ends are the same binary, so field names
 # and JSON string escaping buy nothing and cost ~100 KiB of derived impls.

@@ -1449,6 +1449,18 @@ class FakeBrowser implements RawBrowser {
     return true;
   }
 
+  completeWebsocket(): boolean {
+    return false;
+  }
+
+  receiveWebsocket(): boolean {
+    return false;
+  }
+
+  closedWebsocket(): boolean {
+    return false;
+  }
+
   step(): bigint | undefined {
     return undefined;
   }

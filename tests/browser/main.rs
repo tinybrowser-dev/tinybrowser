@@ -17,4 +17,5 @@ mod pseudo_attributes;
 mod renderer_process;
 mod secure_context;
 mod webdriver;
+mod websocket;
 mod window;

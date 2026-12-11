@@ -379,6 +379,15 @@ mod tests {
         {
             Box::pin(async { Err(net::NetError::RejectedRequest) })
         }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async { Err(net::NetError::RejectedRequest) })
+        }
     }
 
     struct Scripted {
@@ -415,6 +424,15 @@ mod tests {
                     address_space: net::AddressSpace::Public,
                 })
             })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async { Err(net::NetError::RejectedRequest) })
         }
     }
 

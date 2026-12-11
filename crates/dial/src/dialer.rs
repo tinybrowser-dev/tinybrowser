@@ -436,6 +436,19 @@ mod tests {
                 })
             })
         }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(NetError::Transport(net::TransportError::Connect(
+                    "the recording transport has no sockets".into(),
+                )))
+            })
+        }
     }
 
     fn test_request(url: &str, policy: RequestPolicy, referrer: ReferrerRequest) -> DialRequest {
@@ -489,6 +502,19 @@ mod tests {
                         address_space: net::AddressSpace::Public,
                     })
                 }
+            })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(NetError::Transport(net::TransportError::Connect(
+                    "the revalidating transport has no sockets".into(),
+                )))
             })
         }
     }

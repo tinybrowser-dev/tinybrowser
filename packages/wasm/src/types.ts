@@ -40,6 +40,32 @@ export type PromptOutcome =
   | { tag: "accepted"; val: string | undefined }
   | { tag: "dismissed" };
 
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+export interface WebsocketRequest {
+  id: bigint;
+  owner: bigint;
+  url: string;
+  origin: string;
+  protocols: string[];
+  cookie?: string;
+}
+
+// https://websockets.spec.whatwg.org/#data-frames
+export type WebsocketMessage =
+  | { tag: "text"; val: string }
+  | { tag: "binary"; val: Uint8Array };
+
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+export interface WebsocketOpen {
+  protocol?: string;
+  extensions: string;
+  setCookie: string[];
+}
+
+export type WebsocketOutcome =
+  | { tag: "ok"; val: WebsocketOpen }
+  | { tag: "err"; val: FetchError };
+
 export interface PromptRequest {
   frame: bigint;
   kind: PromptKind;
@@ -483,6 +509,14 @@ export interface RawBrowser extends Partial<Disposable> {
   createWebdriverCore(wsBaseUrl?: string): RawWebDriverCore;
   registerFont(data: Uint8Array): number;
   completeFetch(id: bigint, outcome: FetchOutcome): boolean;
+  completeWebsocket(id: bigint, outcome: WebsocketOutcome): boolean;
+  receiveWebsocket(id: bigint, message: WebsocketMessage): boolean;
+  closedWebsocket(
+    id: bigint,
+    clean: boolean,
+    code: number,
+    reason: string,
+  ): boolean;
   step(): bigint | undefined;
   cdpJsonVersion(wsHost: string): string;
   cdpJsonList(wsHost: string): string;

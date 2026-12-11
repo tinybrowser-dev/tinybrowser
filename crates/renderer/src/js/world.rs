@@ -22,7 +22,7 @@ use crate::js::canvas::{Canvas2D, CanvasId, Gradient, Pattern, SourceImage};
 use crate::messaging::{MAX_FRAMES, SharedHandle};
 use crate::protocol::{
     FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey, StorageKind,
-    TargetName,
+    TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
 };
 
 pub(crate) use crate::protocol::PolicyContainer;
@@ -1345,6 +1345,23 @@ pub(crate) enum RealmRequest {
     ClearTimer(super::ClearTimeoutRequest),
     Fetch(Box<super::JsFetchRequest>),
     AbortFetch(super::AbortFetchRequest),
+    // https://websockets.spec.whatwg.org/#the-websocket-interface
+    WebSocketOpen(WebSocketOpenRequest),
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    WebSocketFail {
+        target: WebSocketTarget,
+        id: WebSocketId,
+    },
+    WebSocketSend {
+        id: WebSocketId,
+        payload: WebSocketPayload,
+    },
+    WebSocketClose {
+        id: WebSocketId,
+        code: u16,
+        reason: String,
+    },
+    WebSocketCancel(WebSocketId),
     Script {
         element: NodeId,
         run: ScriptRunMode,

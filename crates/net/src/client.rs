@@ -335,6 +335,64 @@ impl Agent {
         (!cookie.is_empty()).then_some((cookie, records))
     }
 
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    pub async fn websocket(
+        &self,
+        request: crate::websocket::WebSocketRequest,
+    ) -> Result<crate::websocket::WireWebSocket, NetError> {
+        // https://fetch.spec.whatwg.org/#block-bad-port
+        if request
+            .url
+            .port_or_known_default()
+            .is_none_or(crate::websocket::is_blocked_port)
+        {
+            return Err(NetError::RejectedRequest);
+        }
+        let mut probe = Request::new(Method::GET, request.url.clone());
+        probe.cors = crate::cors::CorsSettings {
+            mode: crate::cors::RequestMode::NoCors,
+            credentials: crate::cors::CredentialsMode::Include,
+            redirect: crate::cors::RedirectMode::Follow,
+            origin: request.origin.clone(),
+        };
+        probe.initiator = Some(request.origin.clone());
+        probe.destination = request.destination;
+        probe.partition_key = request.partition_key.clone();
+        probe.same_site_cookie_policy = SameSiteCookiePolicy::All;
+        let cookie_header = self
+            .outbound_cookies(&probe)
+            .map(|(header, _records)| header);
+        let mut budget = self.call_budget();
+        if let Some(deadline) = request.deadline {
+            budget.tighten_global(deadline);
+        }
+        let socket = self
+            .transport
+            .websocket(
+                crate::websocket::WireWebSocketRequest {
+                    url: request.url.clone(),
+                    origin: request.origin.ascii_serialization(),
+                    protocols: request.protocols,
+                    cookie_header,
+                    initiator_space: request.initiator_space,
+                    destination: request.destination,
+                    owner: request.owner,
+                    max_message_bytes: request.max_message_bytes,
+                },
+                budget.start_hop(),
+            )
+            .await?;
+        let set_cookie: Vec<String> = socket
+            .response_headers
+            .get_all("set-cookie")
+            .map(crate::isomorphic_decode)
+            .collect();
+        if !set_cookie.is_empty() {
+            let _stored = self.store_response_cookies(&probe, &request.url, &set_cookie);
+        }
+        Ok(socket)
+    }
+
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-cookie-header
     pub fn store_response_cookies(
         &self,
@@ -1999,6 +2057,19 @@ mod transport_port_tests {
                 })
             })
         }
+
+        fn websocket(
+            &self,
+            _request: crate::WireWebSocketRequest,
+            _budget: HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::WireWebSocket, NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(NetError::Transport(crate::TransportError::Connect(
+                    "the fake transport has no sockets".into(),
+                )))
+            })
+        }
     }
 
     fn cross_origin_request() -> Request {
@@ -2104,6 +2175,19 @@ mod transport_port_tests {
                     http2: false,
                     address_space: crate::AddressSpace::Public,
                 })
+            })
+        }
+
+        fn websocket(
+            &self,
+            _request: crate::WireWebSocketRequest,
+            _budget: HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::WireWebSocket, NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(NetError::Transport(crate::TransportError::Connect(
+                    "the scripted transport has no sockets".into(),
+                )))
             })
         }
     }

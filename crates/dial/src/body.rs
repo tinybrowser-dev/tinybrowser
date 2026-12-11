@@ -97,6 +97,19 @@ mod tests {
                 })
             })
         }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(NetError::Transport(net::TransportError::Connect(
+                    "the fixed transport has no sockets".into(),
+                )))
+            })
+        }
     }
 
     async fn read_all(body: Bytes, integrity: Option<String>) -> BodyEvent {

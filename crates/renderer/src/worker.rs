@@ -363,6 +363,11 @@ pub(crate) enum WorkerCommand {
     CspViolation {
         violations: Vec<crate::csp::Violation>,
     },
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    WebSocketEvent {
+        id: crate::protocol::WebSocketId,
+        event: crate::protocol::WebSocketEvent,
+    },
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     Execute {
         id: u64,
@@ -649,6 +654,15 @@ impl WorkerHandle {
             message,
             source,
         });
+    }
+
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    pub(crate) fn queue_websocket_event(
+        &mut self,
+        id: crate::protocol::WebSocketId,
+        event: crate::protocol::WebSocketEvent,
+    ) {
+        self.send(WorkerCommand::WebSocketEvent { id, event });
     }
 
     pub(crate) fn wake_due_timer(&mut self, now: Instant, epoch: Instant) -> bool {
@@ -978,6 +992,11 @@ enum WorkerTask {
     Timer(TimerId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks,
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    WebSocketEvent {
+        id: crate::protocol::WebSocketId,
+        event: crate::protocol::WebSocketEvent,
+    },
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
@@ -1004,6 +1023,8 @@ struct Worker {
     wake: Arc<tokio::sync::Notify>,
     pending_fetches: Arc<AtomicUsize>,
     fetches: HashMap<JsFetchId, (DialCancellation, PendingFetchGuard)>,
+    // https://websockets.spec.whatwg.org/#concept-websocket-connection — terminating the worker closes the sockets it opened.
+    websockets: Vec<crate::protocol::WebSocketId>,
     waiters: Vec<(u64, crate::protocol::ScriptSource)>,
     closed: bool,
 }
@@ -1121,6 +1142,7 @@ impl Worker {
             wake: Arc::clone(&state.wake),
             pending_fetches: Arc::clone(&state.pending_fetches),
             fetches: HashMap::new(),
+            websockets: Vec::new(),
             waiters: Vec::new(),
             closed: false,
         })
@@ -1221,6 +1243,20 @@ impl Worker {
         }
     }
 
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    fn queue_websocket_event(
+        &mut self,
+        id: crate::protocol::WebSocketId,
+        event: crate::protocol::WebSocketEvent,
+    ) {
+        if !self.closed {
+            self.tasks.push(
+                crate::task_queue::TaskSource::WebSocket,
+                WorkerTask::WebSocketEvent { id, event },
+            );
+        }
+    }
+
     fn forget_endpoints(&self, endpoints: &[u64]) {
         if endpoints.is_empty() {
             return;
@@ -1271,6 +1307,7 @@ impl Worker {
                     },
                 );
             }
+            WorkerCommand::WebSocketEvent { id, event } => self.queue_websocket_event(id, event),
             WorkerCommand::NestedLoadFailure { worker } => {
                 let _ = self.deliver_load_failure(WorkerId::new(worker));
             }
@@ -1406,6 +1443,11 @@ impl Worker {
             WorkerTask::RejectionTasks => {
                 self.js.fire_rejection_tasks();
             }
+            WorkerTask::WebSocketEvent { id, event } => {
+                if let Err(error) = self.js.fire_websocket_event(id, &event) {
+                    self.report_error(&error);
+                }
+            }
         }
         !self.closed
     }
@@ -1417,11 +1459,28 @@ impl Worker {
     // https://html.spec.whatwg.org/multipage/workers.html#close-a-worker
     fn close(&mut self) {
         self.closed = true;
+        // https://websockets.spec.whatwg.org/#close-the-websocket
+        for id in std::mem::take(&mut self.websockets) {
+            self.world.borrow().runtime.services.websocket_cancel(id);
+        }
         self.timers.clear();
         self.js_timers.clear();
         // https://fetch.spec.whatwg.org/#keepalive-flag
         self.start_queued_keepalive_fetches();
         self.discard_queued_tasks();
+    }
+
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    fn queue_websocket_failure(&mut self, id: crate::protocol::WebSocketId) {
+        self.queue_websocket_event(id, crate::protocol::WebSocketEvent::Fail);
+        self.queue_websocket_event(
+            id,
+            crate::protocol::WebSocketEvent::Close {
+                code: 1006,
+                reason: String::new(),
+                clean: false,
+            },
+        );
     }
 
     fn start_queued_keepalive_fetches(&mut self) {
@@ -1444,7 +1503,8 @@ impl Worker {
                 WorkerTask::PortClosed { .. }
                 | WorkerTask::Broadcast { .. }
                 | WorkerTask::Timer(_)
-                | WorkerTask::RejectionTasks => {}
+                | WorkerTask::RejectionTasks
+                | WorkerTask::WebSocketEvent { .. } => {}
             }
         }
     }
@@ -1581,6 +1641,35 @@ impl Worker {
                 if let Some((cancel, _pending)) = self.fetches.remove(&request.js_id) {
                     cancel();
                 }
+            }
+            // https://websockets.spec.whatwg.org/#the-websocket-interface
+            RealmRequest::WebSocketOpen(request) => {
+                let id = request.id;
+                if self.world.borrow().runtime.services.websocket_open(request) {
+                    self.websockets.push(id);
+                } else {
+                    self.queue_websocket_failure(id);
+                }
+            }
+            RealmRequest::WebSocketFail { id, .. } => self.queue_websocket_failure(id),
+            RealmRequest::WebSocketSend { id, payload } => {
+                let _sent = self
+                    .world
+                    .borrow()
+                    .runtime
+                    .services
+                    .websocket_send(id, payload);
+            }
+            RealmRequest::WebSocketClose { id, code, reason } => {
+                self.world
+                    .borrow()
+                    .runtime
+                    .services
+                    .websocket_close(id, code, &reason);
+            }
+            RealmRequest::WebSocketCancel(id) => {
+                self.websockets.retain(|existing| *existing != id);
+                self.world.borrow().runtime.services.websocket_cancel(id);
             }
             RealmRequest::CspViolation(_, violations) => {
                 // https://w3c.github.io/webappsec-csp/#report-violation

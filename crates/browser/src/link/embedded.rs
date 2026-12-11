@@ -491,6 +491,19 @@ mod tests {
                 })
             })
         }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(net::NetError::Transport(net::TransportError::Connect(
+                    "the test transport has no sockets".into(),
+                )))
+            })
+        }
     }
 
     fn page(source: &str) -> ExecuteScriptOptions<'_> {

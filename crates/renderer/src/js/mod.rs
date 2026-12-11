@@ -42,7 +42,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rquickjs::{
@@ -52,7 +52,8 @@ use rquickjs::{
 use url::Url;
 
 use crate::protocol::{
-    ConsoleLevel, DialRequest, FrameId, ReferrerRequest, RequestPolicy, TargetName, WindowId,
+    ConsoleLevel, DialRequest, FrameId, ReferrerRequest, RequestPolicy, TargetName, WebSocketId,
+    WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
 };
 
 pub(crate) use world::{CreatorInfo, NavigationReferrer, PolicyContainer, RealmRequest, World};
@@ -114,6 +115,8 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "XMLHttpRequestEventTarget",
     "XMLHttpRequestUpload",
     "ProgressEvent",
+    "WebSocket",
+    "CloseEvent",
     "navigator",
     "Navigator",
     "Origin",
@@ -1701,6 +1704,90 @@ impl JsRealm {
         })
     }
 
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    pub(crate) fn fire_websocket_event(
+        &self,
+        id: WebSocketId,
+        event: &crate::protocol::WebSocketEvent,
+    ) -> Result<(), JsError> {
+        let id = u32::try_from(id.0).unwrap_or(u32::MAX);
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                match event {
+                    crate::protocol::WebSocketEvent::Open {
+                        protocol,
+                        extensions,
+                    } => {
+                        let fire: Function = bridge::object(&ctx)?.get("__tbWebSocketOpened")?;
+                        fire.call::<_, ()>((id, protocol.clone(), extensions.clone()))?;
+                    }
+                    crate::protocol::WebSocketEvent::Message(payload) => match payload {
+                        crate::protocol::WebSocketPayload::Text(text) => {
+                            let fire: Function =
+                                bridge::object(&ctx)?.get("__tbFireWebSocketEvent")?;
+                            fire.call::<_, ()>((
+                                id,
+                                "message",
+                                Some(text.clone()),
+                                Option::<TypedArray<'_, u8>>::None,
+                                0_u16,
+                                String::new(),
+                                true,
+                            ))?;
+                        }
+                        crate::protocol::WebSocketPayload::Binary(bytes) => {
+                            let fire: Function =
+                                bridge::object(&ctx)?.get("__tbFireWebSocketEvent")?;
+                            let bytes = TypedArray::new(ctx.clone(), bytes.clone())?;
+                            fire.call::<_, ()>((
+                                id,
+                                "message",
+                                Option::<String>::None,
+                                Some(bytes),
+                                0_u16,
+                                String::new(),
+                                true,
+                            ))?;
+                        }
+                    },
+                    crate::protocol::WebSocketEvent::Sent { bytes } => {
+                        let fire: Function = bridge::object(&ctx)?.get("__tbWebSocketSent")?;
+                        fire.call::<_, ()>((id, u32::try_from(*bytes).unwrap_or(u32::MAX)))?;
+                    }
+                    crate::protocol::WebSocketEvent::Fail => {
+                        let fire: Function = bridge::object(&ctx)?.get("__tbFireWebSocketEvent")?;
+                        fire.call::<_, ()>((
+                            id,
+                            "fail",
+                            Option::<String>::None,
+                            Option::<TypedArray<'_, u8>>::None,
+                            0_u16,
+                            String::new(),
+                            true,
+                        ))?;
+                    }
+                    crate::protocol::WebSocketEvent::Close {
+                        code,
+                        reason,
+                        clean,
+                    } => {
+                        let fire: Function = bridge::object(&ctx)?.get("__tbFireWebSocketEvent")?;
+                        fire.call::<_, ()>((
+                            id,
+                            "close",
+                            Option::<String>::None,
+                            Option::<TypedArray<'_, u8>>::None,
+                            *code,
+                            reason.clone(),
+                            *clean,
+                        ))?;
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
     // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
     pub(crate) fn deliver_remote_message(
         &self,
@@ -1971,6 +2058,8 @@ impl JsRealm {
                 Self::install_crypto_host_functions(&ctx)
                     .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
                 encoding::install(&ctx)?;
+                Self::install_websocket_host_functions(&ctx, &extra_world)
+                    .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
                 bridge::evaluate_shim(&ctx, &ISOLATED_EXTRA_SHIM)?;
                 crate::js::canvas::install_serialization(&ctx)?;
                 reactions::capture(&ctx)?;
@@ -2039,6 +2128,7 @@ impl JsRealm {
             Self::install_animation_frame_host_functions(&ctx, &self.animation_frames)?;
             install_observation_host_functions(&ctx, &observations_pending)?;
             Self::install_document_host_functions(&ctx, &world)?;
+            Self::install_websocket_host_functions(&ctx, &world)?;
             Self::install_url_host_functions(&ctx, &world)?;
             install_storage_host_functions(&ctx, &world)?;
             install_window_host_functions(&ctx, &world)?;
@@ -2087,6 +2177,7 @@ impl JsRealm {
             intl::install(&ctx)?;
             self.install_task_host_functions(&ctx, &world)?;
             Self::install_url_host_functions(&ctx, &world)?;
+            Self::install_websocket_host_functions(&ctx, &world)?;
             Self::install_import_scripts_host(&ctx, &world)?;
             Self::install_crypto_host_functions(&ctx)?;
             install_storage_host_functions(&ctx, &world)?;
@@ -2460,6 +2551,135 @@ impl JsRealm {
         Ok(())
     }
 
+    // https://websockets.spec.whatwg.org/#the-websocket-interface
+    fn install_websocket_host_functions(
+        ctx: &Ctx<'_>,
+        world: &Rc<RefCell<World>>,
+    ) -> Result<(), JsError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let outbox = Rc::clone(&world.borrow().outbox);
+        let target = {
+            let world = world.borrow();
+            match world.kind {
+                world::GlobalKind::Document => WebSocketTarget::Document {
+                    frame: world.frame(),
+                    realm: world.realm_id().0,
+                },
+                world::GlobalKind::DedicatedWorker { id, .. }
+                | world::GlobalKind::SharedWorker { id, .. } => {
+                    WebSocketTarget::Worker { worker: id.get() }
+                }
+            }
+        };
+        bridge::object(ctx)?.set(
+            "__tbNextWebSocketId",
+            Func::from(|| NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+        )?;
+        Self::install_websocket_open_host(ctx, world, &outbox, target)?;
+        let send_outbox = Rc::clone(&outbox);
+        bridge::object(ctx)?.set(
+            "__tbWebSocketSend",
+            Func::from(
+                move |id: u32, text: Option<String>, bytes: Option<TypedArray<'_, u8>>| -> bool {
+                    let payload = match (text, bytes) {
+                        (Some(text), _) => WebSocketPayload::Text(text),
+                        (None, Some(bytes)) => WebSocketPayload::Binary(
+                            crate::js::bindings::buffer_source_copy(&bytes),
+                        ),
+                        (None, None) => return false,
+                    };
+                    send_outbox
+                        .borrow_mut()
+                        .push_back(RealmRequest::WebSocketSend {
+                            id: WebSocketId(u64::from(id)),
+                            payload,
+                        });
+                    true
+                },
+            ),
+        )?;
+        let close_outbox = Rc::clone(&outbox);
+        bridge::object(ctx)?.set(
+            "__tbWebSocketClose",
+            Func::from(move |id: u32, code: u16, reason: String| {
+                close_outbox
+                    .borrow_mut()
+                    .push_back(RealmRequest::WebSocketClose {
+                        id: WebSocketId(u64::from(id)),
+                        code,
+                        reason,
+                    });
+            }),
+        )?;
+        let cancel_outbox = Rc::clone(&outbox);
+        bridge::object(ctx)?.set(
+            "__tbWebSocketCancel",
+            Func::from(move |id: u32| {
+                cancel_outbox
+                    .borrow_mut()
+                    .push_back(RealmRequest::WebSocketCancel(WebSocketId(u64::from(id))));
+            }),
+        )?;
+        Ok(())
+    }
+
+    // https://websockets.spec.whatwg.org/#the-websocket-interface
+    fn install_websocket_open_host(
+        ctx: &Ctx<'_>,
+        world: &Rc<RefCell<World>>,
+        outbox: &crate::js::world::Outbox,
+        target: WebSocketTarget,
+    ) -> Result<(), JsError> {
+        let open_outbox = Rc::clone(outbox);
+        let csp_world = Rc::clone(world);
+        let initiator = {
+            let world = world.borrow();
+            let origin = world.doc.borrow().origin.clone();
+            crate::protocol::SerializedOrigin::from(&origin)
+        };
+        bridge::object(ctx)?.set(
+            "__tbWebSocketOpen",
+            Func::from(
+                move |id: u32, url: String, protocols: Vec<String>| -> bool {
+                    let Ok(url) = Url::parse(&url) else {
+                        return false;
+                    };
+                    if !matches!(url.scheme(), "ws" | "wss") || url.fragment().is_some() {
+                        return false;
+                    }
+                    let id = WebSocketId(u64::from(id));
+                    // https://websockets.spec.whatwg.org/#concept-websocket-establish — the CSP check runs on the request URL after ws becomes http and wss becomes https.
+                    let mut csp_url = url.clone();
+                    let csp_scheme = if url.scheme() == "ws" {
+                        "http"
+                    } else {
+                        "https"
+                    };
+                    if csp_url.set_scheme(csp_scheme).is_err() {
+                        return false;
+                    }
+                    if !Self::csp_connect_allows(&csp_world, &csp_url) {
+                        open_outbox
+                            .borrow_mut()
+                            .push_back(RealmRequest::WebSocketFail { target, id });
+                        return true;
+                    }
+                    open_outbox
+                        .borrow_mut()
+                        .push_back(RealmRequest::WebSocketOpen(WebSocketOpenRequest {
+                            id,
+                            target,
+                            url,
+                            initiator: initiator.clone(),
+                            protocols,
+                        }));
+                    true
+                },
+            ),
+        )?;
+        Ok(())
+    }
+
     fn install_csp_host_functions(
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
@@ -2529,36 +2749,38 @@ impl JsRealm {
         bridge::object(ctx)?.set(
             "__tbCspAllowsConnect",
             Func::from(move |url: String| {
-                let Ok(url) = url::Url::parse(&url) else {
-                    return false;
-                };
-                let world = csp_world.borrow();
-                let csp = world.effective_csp();
-                let violations = {
-                    let doc = world.doc();
-                    csp.check_request(crate::csp::RequestCheck {
-                        origin: &doc.origin,
-                        document_url: &doc.document_url,
-                        request_url: &url,
-                        destination: crate::csp::Destination::Connect,
-                        script: None,
-                    })
-                };
-                let blocked = crate::csp::blocks(&violations);
-                if blocked {
-                    let target = world.with_main_document(|parsed| crate::dom::tree::NodeId {
-                        document: parsed.id,
-                        node: parsed.document.base.root_node().id,
-                    });
-                    world
-                        .outbox
-                        .borrow_mut()
-                        .push_back(RealmRequest::CspViolation(target, violations));
-                }
-                !blocked
+                Url::parse(&url).is_ok_and(|url| Self::csp_connect_allows(&csp_world, &url))
             }),
         )?;
         Ok(())
+    }
+
+    // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
+    fn csp_connect_allows(world: &Rc<RefCell<World>>, url: &Url) -> bool {
+        let world = world.borrow();
+        let csp = world.effective_csp();
+        let violations = {
+            let doc = world.doc();
+            csp.check_request(crate::csp::RequestCheck {
+                origin: &doc.origin,
+                document_url: &doc.document_url,
+                request_url: url,
+                destination: crate::csp::Destination::Connect,
+                script: None,
+            })
+        };
+        let blocked = crate::csp::blocks(&violations);
+        if blocked {
+            let target = world.with_main_document(|parsed| crate::dom::tree::NodeId {
+                document: parsed.id,
+                node: parsed.document.base.root_node().id,
+            });
+            world
+                .outbox
+                .borrow_mut()
+                .push_back(RealmRequest::CspViolation(target, violations));
+        }
+        !blocked
     }
 
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps

@@ -15,7 +15,8 @@ use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall,
     NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply,
-    ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer,
+    ResponseStart, ServiceCall, ServiceReply, StorageCall, ToRenderer, WebSocketCall,
+    WebSocketOpen,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -153,6 +154,48 @@ impl NetworkHost for HostServices {
             Some(ServiceReply::Dial(outcome)) => *outcome,
             _ => Err(renderer::DialFailure::Connect),
         }
+    }
+
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    fn websocket_open(&self, request: renderer::WebSocketOpenRequest) -> bool {
+        matches!(
+            self.call(ServiceCall::WebSocket(WebSocketCall::Open(Box::new(
+                WebSocketOpen {
+                    id: request.id,
+                    target: request.target,
+                    url: request.url,
+                    initiator: request.initiator,
+                    protocols: request.protocols,
+                },
+            )))),
+            Some(ServiceReply::Unit)
+        )
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-send
+    fn websocket_send(
+        &self,
+        id: renderer::WebSocketId,
+        payload: renderer::WebSocketPayload,
+    ) -> bool {
+        matches!(
+            self.call(ServiceCall::WebSocket(WebSocketCall::Send { id, payload })),
+            Some(ServiceReply::Unit)
+        )
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-close
+    fn websocket_close(&self, id: renderer::WebSocketId, code: u16, reason: &str) {
+        let _reply = self.call(ServiceCall::WebSocket(WebSocketCall::Close {
+            id,
+            code,
+            reason: reason.to_owned(),
+        }));
+    }
+
+    // https://websockets.spec.whatwg.org/#close-the-websocket
+    fn websocket_cancel(&self, id: renderer::WebSocketId) {
+        let _reply = self.call(ServiceCall::WebSocket(WebSocketCall::Cancel { id }));
     }
 }
 
@@ -613,6 +656,17 @@ impl Session {
             }
             Some(Frame::Notify(HostNotice::RegisterFont { bytes })) => {
                 let _families = self.fonts.register_fallback_font(bytes);
+                true
+            }
+            Some(Frame::Notify(HostNotice::WebSocketEvent {
+                assignment,
+                target,
+                id,
+                event,
+            })) => {
+                if let Some(engine) = self.engines.get_mut(&assignment) {
+                    engine.receive_websocket_event(target, id, event);
+                }
                 true
             }
             Some(Frame::Cancel { id }) => {
