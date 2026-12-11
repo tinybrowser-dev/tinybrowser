@@ -2487,3 +2487,477 @@ fn content_scripts_run_isolated_at_their_stage_and_message_the_extension() {
         "the excluded document did not overwrite the injection record"
     );
 }
+
+const TABS_PROBE_SCRIPT: &str = r"
+globalThis.probe = (async () => {
+  const tabs = await chrome.tabs.query({});
+  const current = await chrome.tabs.getCurrent();
+  const missing = await chrome.tabs.get(999999).then(
+    (tab) => ({ ok: true, tab }),
+    (error) => ({ ok: false, message: error.message }));
+  const badQuery = await chrome.tabs.query({ url: 'not a pattern' }).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const missingUpdate = await chrome.tabs.update(999999, { active: true }).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const missingRemove = await chrome.tabs.remove([999999]).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const missingReload = await chrome.tabs.reload(999999).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const missingMessage = await chrome.tabs.sendMessage(999999, { ping: true }).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const noReceiver = await chrome.tabs.sendMessage(current.id, { ping: true }).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const created = await chrome.tabs.create({ url: 'about:blank', active: false });
+  await chrome.tabs.remove(created.id);
+  const badUrl = await chrome.tabs.create({ url: 'javascript:void 0' }).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const capture = await chrome.tabs.captureVisibleTab().then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  await chrome.action.setBadgeText({ text: '9' });
+  const badge = await chrome.action.getBadgeText({});
+  const backgroundDefault = await chrome.action.getBadgeBackgroundColor({});
+  await chrome.action.setBadgeBackgroundColor({ color: '#ff0000' });
+  const background = await chrome.action.getBadgeBackgroundColor({});
+  const badColor = await chrome.action.setBadgeBackgroundColor({ color: 'nonsense' }).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const title = await chrome.action.getTitle({});
+  await chrome.action.disable();
+  const disabled = await chrome.action.isEnabled({});
+  await chrome.action.enable();
+  const enabled = await chrome.action.isEnabled({});
+  const popup = await chrome.action.getPopup({});
+  const openPopup = await chrome.action.openPopup().then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, message: error.message }));
+  const settings = await chrome.action.getUserSettings();
+  return {
+    ids: tabs.map((tab) => tab.id),
+    urls: tabs.map((tab) => (tab.url === undefined ? null : tab.url)),
+    titles: tabs.map((tab) => (tab.title === undefined ? null : tab.title)),
+    currentId: current === undefined ? null : current.id,
+    missing,
+    badQuery,
+    missingUpdate,
+    missingRemove,
+    missingReload,
+    missingMessage,
+    noReceiver,
+    badUrl,
+    capture,
+    badge,
+    backgroundDefault,
+    background,
+    badColor,
+    title,
+    disabled,
+    enabled,
+    popup,
+    openPopup,
+    settings,
+  };
+})();
+";
+
+fn write_tabs_extension(root: &Path, name: &str, tabs_permission: bool) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    let permissions = if tabs_permission {
+        r#""permissions": ["tabs"],"#
+    } else {
+        ""
+    };
+    std::fs::write(
+        root.join("manifest.json"),
+        format!(
+            r#"{{"manifest_version": 3, "name": "{name}", "version": "1.0", {permissions}
+                "action": {{"default_title": "Probe Title"}}}}"#
+        ),
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("probe.html"),
+        b"<!doctype html><title>Probe</title><script src=\"probe.js\"></script>",
+    )
+    .expect("probe page");
+    std::fs::write(root.join("probe.js"), TABS_PROBE_SCRIPT.as_bytes()).expect("probe script");
+}
+
+fn probe_extension(fixture: &Fixture, id: ExtensionId) -> serde_json::Value {
+    let mut client = fixture.connect();
+    let session = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/probe.html"),
+        Duration::from_secs(10),
+    );
+    poll_until("the tabs probe", || {
+        let value = evaluate(
+            &mut client,
+            &session,
+            "globalThis.probe === undefined ? null : JSON.stringify(globalThis.probe)",
+        );
+        value
+            .as_str()
+            .map(|text| serde_json::from_str(text).expect("probe json"))
+    })
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs — every method answers, and the failed calls use Chromium's messages.
+#[test]
+fn the_tabs_and_action_namespaces_answer_every_call() {
+    let mut fixture = Fixture::new("tinybrowser-extension-tabs");
+    let root = fixture.data().join("tabs-extension");
+    write_tabs_extension(&root, "Tabs Probe", true);
+    let id = install_extension_root(&fixture, &root, ["tabs"]);
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    let probe = probe_extension(&fixture, id);
+    let counts = probe["ids"].as_array().expect("ids");
+    assert!(!counts.is_empty(), "{probe}");
+    assert!(
+        probe["urls"]
+            .as_array()
+            .expect("urls")
+            .iter()
+            .all(serde_json::Value::is_string),
+        "the tabs permission reveals every url: {probe}"
+    );
+    assert!(
+        probe["ids"]
+            .as_array()
+            .expect("ids")
+            .contains(&probe["currentId"]),
+        "getCurrent names the calling tab: {probe}"
+    );
+    assert_eq!(
+        probe["missing"]["message"],
+        json!("No tab with id: 999999.")
+    );
+    assert_eq!(
+        probe["missingUpdate"]["message"],
+        json!("No tab with id: 999999.")
+    );
+    assert_eq!(
+        probe["missingRemove"]["message"],
+        json!("No tab with id: 999999.")
+    );
+    assert_eq!(
+        probe["missingReload"]["message"],
+        json!("No tab with id: 999999.")
+    );
+    assert_eq!(
+        probe["missingMessage"]["message"],
+        json!("No tab with id: 999999.")
+    );
+    assert_eq!(
+        probe["noReceiver"]["message"],
+        json!("Could not establish connection. Receiving end does not exist.")
+    );
+    assert_eq!(
+        probe["badUrl"]["message"],
+        json!(
+            "JavaScript URLs are not allowed in API based extension navigations. Use chrome.scripting.executeScript instead."
+        )
+    );
+    assert_eq!(
+        probe["capture"]["message"],
+        json!("Either the '<all_urls>' or 'activeTab' permission is required.")
+    );
+    assert_eq!(probe["badQuery"]["ok"], json!(false), "{probe}");
+    assert!(
+        probe["badQuery"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "{probe}"
+    );
+    assert_eq!(probe["badge"], json!("9"));
+    assert_eq!(probe["backgroundDefault"], json!([0, 0, 0, 0]));
+    assert_eq!(probe["background"], json!([255, 0, 0, 255]));
+    assert_eq!(
+        probe["badColor"]["message"],
+        json!("The color specification could not be parsed.")
+    );
+    assert_eq!(probe["title"], json!("Probe Title"));
+    assert_eq!(probe["disabled"], json!(false));
+    assert_eq!(probe["enabled"], json!(true));
+    assert_eq!(probe["popup"], json!(""));
+    assert_eq!(
+        probe["openPopup"]["message"],
+        json!("Extension does not have a popup on the active tab.")
+    );
+    assert_eq!(probe["settings"], json!({"isOnToolbar": true}));
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab — url, title and pendingUrl stay absent without the tabs permission or a matching host permission.
+#[test]
+fn tab_urls_are_redacted_without_the_tabs_permission() {
+    let mut fixture = Fixture::new("tinybrowser-extension-tabs-redacted");
+    let root = fixture.data().join("redacted-extension");
+    write_tabs_extension(&root, "Redacted Probe", false);
+    let id = install_extension_root(&fixture, &root, []);
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    let probe = probe_extension(&fixture, id);
+    assert!(!probe["ids"].as_array().expect("ids").is_empty(), "{probe}");
+    assert!(
+        probe["urls"]
+            .as_array()
+            .expect("urls")
+            .iter()
+            .all(|url| url == &json!(null)),
+        "every url is redacted: {probe}"
+    );
+    assert!(
+        probe["titles"]
+            .as_array()
+            .expect("titles")
+            .iter()
+            .all(|title| title == &json!(null)),
+        "every title is redacted: {probe}"
+    );
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — invoking the action grants the tab's origin until that tab navigates to another origin.
+#[test]
+fn triggering_the_action_grants_the_active_tab_origin_until_it_navigates() {
+    let mut fixture = Fixture::new("tinybrowser-extension-active-tab");
+    let root = fixture.data().join("active-tab-extension");
+    write_active_tab_extension(&root);
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    let target = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>Target</title>"),
+        )],
+        None,
+    );
+    let elsewhere = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>Elsewhere</title>"),
+        )],
+        None,
+    );
+    let target_url = format!("http://{}/", target.address());
+    let elsewhere_url = format!("http://{}/", elsewhere.address());
+
+    bidi_runtime().block_on(async {
+        let (mut socket, mut next_id) = bidi_connect(&fixture).await;
+        let extension = bidi_install_path(&mut socket, &mut next_id, &root).await;
+        let target_context = bidi_open_tab(&mut socket, &mut next_id, &target_url).await;
+        let probe_url = format!("chrome-extension://{extension}/probe.html");
+        let probe_context = bidi_open_tab(&mut socket, &mut next_id, &probe_url).await;
+        let visible = active_tab_visibility(bidi_tab_id(&target_context));
+
+        assert_eq!(
+            bidi_await_value(&mut socket, &mut next_id, &probe_context, &visible).await,
+            json!(null),
+            "no grant before the action is invoked"
+        );
+
+        bidi_ok(
+            &mut socket,
+            &mut next_id,
+            "tinybrowser:webExtension.triggerAction",
+            json!({"extension": extension, "context": target_context}),
+        )
+        .await;
+        assert_eq!(
+            bidi_await_value(&mut socket, &mut next_id, &probe_context, &visible).await,
+            json!(target_url),
+            "the action grants the target origin"
+        );
+
+        bidi_ok(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.navigate",
+            json!({
+                "context": target_context,
+                "url": elsewhere_url,
+                "wait": "complete",
+            }),
+        )
+        .await;
+        assert_eq!(
+            bidi_await_value(&mut socket, &mut next_id, &probe_context, &visible).await,
+            json!(null),
+            "navigating to another origin ends the grant"
+        );
+
+        assert_action_state(&mut socket, &mut next_id, &extension, None).await;
+        assert_action_state(
+            &mut socket,
+            &mut next_id,
+            &extension,
+            Some(bidi_tab_id(&target_context)),
+        )
+        .await;
+
+        bidi_ok(&mut socket, &mut next_id, "session.end", json!({})).await;
+    });
+}
+
+fn write_active_tab_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Active Tab Probe", "version": "1.0",
+            "permissions": ["activeTab"], "action": {"default_title": "Active"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("probe.html"),
+        b"<!doctype html><title>Active probe</title>",
+    )
+    .expect("probe page");
+}
+
+async fn bidi_install_path(socket: &mut BidiSocket, next_id: &mut u64, root: &Path) -> String {
+    let installed = bidi_call(
+        socket,
+        next_id,
+        "tinybrowser:webExtension.install",
+        json!({
+            "extensionData": {"type": "path", "path": root.to_str().expect("utf8 path")},
+            "grant": "declared",
+        }),
+    )
+    .await;
+    installed["result"]["extension"]
+        .as_str()
+        .unwrap_or_else(|| panic!("install failed: {installed}"))
+        .to_owned()
+}
+
+async fn bidi_open_tab(socket: &mut BidiSocket, next_id: &mut u64, url: &str) -> String {
+    let context = bidi_ok(
+        socket,
+        next_id,
+        "browsingContext.create",
+        json!({"type": "tab"}),
+    )
+    .await["context"]
+        .as_str()
+        .expect("context")
+        .to_owned();
+    bidi_ok(
+        socket,
+        next_id,
+        "browsingContext.navigate",
+        json!({"context": context, "url": url, "wait": "complete"}),
+    )
+    .await;
+    context
+}
+
+fn active_tab_visibility(target_id: u64) -> String {
+    format!(
+        r"(async () => {{
+            const tabs = await chrome.tabs.query({{}});
+            const tab = tabs.find((entry) => entry.id === {target_id});
+            return tab.url === undefined ? null : tab.url;
+        }})()"
+    )
+}
+
+async fn assert_action_state(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    extension: &str,
+    tab: Option<u64>,
+) {
+    let state = bidi_ok(
+        socket,
+        next_id,
+        "tinybrowser:webExtension.actionState",
+        match tab {
+            Some(tab) => json!({"extension": extension, "tab": tab}),
+            None => json!({"extension": extension}),
+        },
+    )
+    .await;
+    assert_eq!(state["enabled"], json!(true), "{state}");
+    assert_eq!(state["title"], json!("Active"), "{state}");
+    assert_eq!(state["tab"].as_u64(), tab, "{state}");
+}
+
+fn bidi_tab_id(context: &str) -> u64 {
+    context
+        .strip_prefix('t')
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("context {context} is not a tab"))
+}
+
+fn install_extension_root<const N: usize>(
+    fixture: &Fixture,
+    root: &Path,
+    permissions: [&str; N],
+) -> ExtensionId {
+    let mut files = FileMap::new();
+    for entry in walk_extension(root) {
+        insert(&mut files, &entry.0, &entry.1);
+    }
+    let granted = GrantedPermissions::new(
+        permissions
+            .iter()
+            .filter_map(|name| Permission::from_name(name)),
+        Vec::<MatchPattern>::new(),
+    );
+    install_with(fixture, files, granted)
+}
+
+fn walk_extension(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(&directory).expect("read extension dir") {
+            let entry = entry.expect("extension entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("relative path")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((relative, std::fs::read(&path).expect("extension file")));
+            }
+        }
+    }
+    files
+}
+
+async fn bidi_await_value(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    context: &str,
+    expression: &str,
+) -> serde_json::Value {
+    let evaluated = bidi_call(
+        socket,
+        next_id,
+        "script.evaluate",
+        json!({
+            "expression": expression,
+            "target": {"context": context},
+            "awaitPromise": true,
+            "resultOwnership": "none",
+        }),
+    )
+    .await;
+    assert_eq!(evaluated["type"], json!("success"), "{evaluated}");
+    evaluated["result"]["result"]["value"].clone()
+}
