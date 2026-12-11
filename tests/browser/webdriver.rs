@@ -1163,6 +1163,15 @@ fn bidi_sessionless_commands_are_static_or_rejected() {
         .await;
         assert!(created["result"]["sessionId"].is_string(), "{created}");
 
+        let again = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "session.new",
+            json!({"capabilities": {}}),
+        )
+        .await;
+        assert_eq!(again["error"], json!("session not created"), "{again}");
+
         let tree = bidi_call(
             &mut socket,
             &mut next_id,
