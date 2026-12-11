@@ -12,9 +12,9 @@ use crate::headers::{
 };
 use crate::regex::{Regex, RegexError, valid_rewrite};
 use crate::rule::{
-    Action, ComponentChange, DomainList, DomainType, Filter, HeaderCondition, Method,
-    ModifyHeaderInfo, PortChange, QueryChange, QueryParam, QueryTransform, Redirect, ResourceType,
-    Rule, RuleId, UrlTransform,
+    Action, ComponentChange, DomainList, DomainType, Filter, HeaderCondition, METHOD_ANY, Method,
+    MethodBits, ModifyHeaderInfo, PortChange, QueryChange, QueryParam, QueryTransform,
+    RESOURCE_TYPE_ANY, Redirect, ResourceType, Rule, RuleId, TypeBits, UrlTransform,
 };
 use crate::url_filter::{UrlFilter, UrlFilterError};
 
@@ -829,12 +829,12 @@ fn parse_resource_types(
         return Ok(include);
     }
     let Some(exclude) = exclude else {
-        return Ok(ResourceType::any() & !ResourceType::MainFrame.bit());
+        return Ok(RESOURCE_TYPE_ANY & !ResourceType::MainFrame.bit());
     };
-    if exclude == ResourceType::any() {
+    if exclude == RESOURCE_TYPE_ANY {
         return Err(ValidationError::NoApplicableResourceTypes);
     }
-    Ok(ResourceType::any() & !exclude)
+    Ok(RESOURCE_TYPE_ANY & !exclude)
 }
 
 fn parse_resource_type_list(value: Option<&Value>) -> Result<Option<u16>, ValidationError> {
@@ -874,8 +874,8 @@ fn parse_request_methods(
         return Ok(include);
     }
     Ok(match exclude {
-        Some(exclude) => Method::any() & !exclude,
-        None => Method::any(),
+        Some(exclude) => METHOD_ANY & !exclude,
+        None => METHOD_ANY,
     })
 }
 
@@ -1316,7 +1316,7 @@ impl Rule {
             "excludedTopDomains",
             &self.excluded_top_domains,
         );
-        if self.resource_types != ResourceType::any() & !ResourceType::MainFrame.bit() {
+        if self.resource_types != RESOURCE_TYPE_ANY & !ResourceType::MainFrame.bit() {
             condition.insert(
                 "resourceTypes".to_owned(),
                 Value::Array(
@@ -1436,7 +1436,7 @@ fn insert_domains(object: &mut Map<String, Value>, key: &str, domains: &DomainLi
 }
 
 fn insert_request_methods(condition: &mut Map<String, Value>, methods: u16) {
-    if methods == Method::any() {
+    if methods == METHOD_ANY {
         return;
     }
     let excluded = methods & Method::NonHttp.bit() != 0;

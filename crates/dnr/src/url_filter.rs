@@ -357,7 +357,7 @@ mod tests {
     use url::Url;
 
     use super::UrlFilter;
-    use crate::rule::{MatchInput, Method, ResourceType};
+    use crate::rule::{MatchInput, Method, MethodBits, ResourceType, TypeBits};
 
     fn input<'a>(url: &'a Url, lower_spec: &'a str) -> MatchInput<'a> {
         let (host_start, host_end) = {

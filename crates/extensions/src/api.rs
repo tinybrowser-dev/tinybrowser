@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::id::ExtensionId;
+use crate::net_request::{Method, ResourceType};
 
 // https://developer.chrome.com/docs/extensions/reference/api
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,8 +231,8 @@ pub struct RegexOptions {
 pub struct TestMatchRequest {
     pub url: String,
     pub initiator: Option<String>,
-    pub method: DnrRequestMethod,
-    pub resource_type: DnrResourceType,
+    pub method: Method,
+    pub resource_type: ResourceType,
     pub tab_id: Option<i64>,
     pub top_url: Option<String>,
     pub response_headers: Option<BTreeMap<String, Vec<String>>>,
@@ -249,82 +250,6 @@ pub struct ExtensionActionOptions {
 pub struct TabActionCountUpdate {
     pub tab_id: i64,
     pub increment: i64,
-}
-
-// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ResourceType
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DnrResourceType {
-    MainFrame,
-    SubFrame,
-    Stylesheet,
-    Script,
-    Image,
-    Font,
-    Object,
-    XmlHttpRequest,
-    Ping,
-    CspReport,
-    Media,
-    WebSocket,
-    WebTransport,
-    WebBundle,
-    Other,
-}
-
-impl DnrResourceType {
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "main_frame" => Self::MainFrame,
-            "sub_frame" => Self::SubFrame,
-            "stylesheet" => Self::Stylesheet,
-            "script" => Self::Script,
-            "image" => Self::Image,
-            "font" => Self::Font,
-            "object" => Self::Object,
-            "xmlhttprequest" => Self::XmlHttpRequest,
-            "ping" => Self::Ping,
-            "csp_report" => Self::CspReport,
-            "media" => Self::Media,
-            "websocket" => Self::WebSocket,
-            "webtransport" => Self::WebTransport,
-            "webbundle" => Self::WebBundle,
-            "other" => Self::Other,
-            _ => return None,
-        })
-    }
-}
-
-// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-RequestMethod
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DnrRequestMethod {
-    Connect,
-    Delete,
-    Get,
-    Head,
-    Options,
-    Patch,
-    Post,
-    Put,
-    Other,
-}
-
-impl DnrRequestMethod {
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "connect" => Self::Connect,
-            "delete" => Self::Delete,
-            "get" => Self::Get,
-            "head" => Self::Head,
-            "options" => Self::Options,
-            "patch" => Self::Patch,
-            "post" => Self::Post,
-            "put" => Self::Put,
-            "other" => Self::Other,
-            _ => return None,
-        })
-    }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/test

@@ -16,8 +16,9 @@ use crate::headers::{
 use crate::index::{DomainKey, MatcherIndex, PatternIndex, RuleRef, Stage, StageIndex};
 use crate::json::{Ruleset, RulesetId};
 use crate::rule::{
-    Action, ComponentChange, Filter, MatchInput, Method, MethodMask, ModifyHeaderInfo, PortChange,
-    QueryChange, QueryTransform, Redirect, ResourceType, Rule, RuleId, UrlTransform,
+    Action, ComponentChange, Filter, MatchInput, Method, MethodBits, MethodMask, ModifyHeaderInfo,
+    PortChange, QueryChange, QueryTransform, Redirect, ResourceType, Rule, RuleId, TypeBits,
+    UrlTransform,
 };
 use crate::url_filter::ngrams_of;
 
