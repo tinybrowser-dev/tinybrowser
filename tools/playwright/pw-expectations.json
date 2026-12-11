@@ -159,6 +159,10 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
+  "page-goto.spec.ts::should be able to navigate to a page controlled by service worker": {
+    "expected": "FAIL",
+    "reason": "Test timeout of 3000ms exceeded: clients.claim() never makes the page controlled (controllerchange) until service worker clients are implemented (#570)."
+  },
   "page-goto.spec.ts::should capture cross-process iframe navigation request": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
