@@ -13,7 +13,7 @@ use crate::{
     ExtensionApiCall, ExtensionApiReply, I18nApiCall, Method, PermissionsApiCall, PermissionsSet,
     RegexOptions, ResourceType, RuntimeApiCall, StorageApiCall, StorageAreaName, StorageQuery,
     StructuredValue, TabActionCountUpdate, TestApiCall, TestMatchRequest, UpdateRuleOptions,
-    UpdateRulesetOptions, UpdateStaticRulesOptions,
+    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -82,12 +82,14 @@ fn parse_runtime(
         })),
         "openOptionsPage" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage)),
         "takeStartupEvents" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::TakeStartupEvents)),
-        "listenerRegistered" => Ok(ExtensionApiCall::Runtime(
-            RuntimeApiCall::ListenerRegistered {
-                event: string_arg(args, 0).ok_or_else(invalid)?,
-                added: args.get(1).and_then(Value::as_bool).unwrap_or(true),
-            },
-        )),
+        "listenerRegistered" => {
+            let name = string_arg(args, 0).ok_or_else(invalid)?;
+            let event = WakeableEvent::parse(&name).ok_or_else(invalid)?;
+            let added = args.get(1).and_then(Value::as_bool).ok_or_else(invalid)?;
+            Ok(ExtensionApiCall::Runtime(
+                RuntimeApiCall::ListenerRegistered { event, added },
+            ))
+        }
         "reload" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::Reload)),
         "sendMessage" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::SendMessage {
             message: structured(args.first().ok_or_else(invalid)?),

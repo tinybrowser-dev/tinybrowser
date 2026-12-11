@@ -22,7 +22,7 @@ pub use api::{
     PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
     StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, TabActionCountUpdate,
     TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions,
-    UpdateStaticRulesOptions,
+    UpdateStaticRulesOptions, WakeableEvent,
 };
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};
 pub use error::{

@@ -588,4 +588,6 @@ impl ServiceWorkerHost for NullServices {
     fn service_worker_activate_finished(&self, _worker: u64) {}
 
     fn service_worker_worker_stopped(&self, _worker: u64) {}
+
+    fn service_worker_extension_dispatched(&self, _worker: u64) {}
 }

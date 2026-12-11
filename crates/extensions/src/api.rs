@@ -17,6 +17,47 @@ pub enum ExtensionApiCall {
     Test(TestApiCall),
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — kRegisteredServiceWorkerEvents is the closed set of events that can wake a stopped worker
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WakeableEvent {
+    #[serde(rename = "runtime.onStartup")]
+    RuntimeStartup,
+    #[serde(rename = "runtime.onInstalled")]
+    RuntimeInstalled,
+    #[serde(rename = "runtime.onMessage")]
+    RuntimeMessage,
+    #[serde(rename = "runtime.onConnect")]
+    RuntimeConnect,
+    #[serde(rename = "storage.onChanged")]
+    StorageChanged,
+    #[serde(rename = "alarms.onAlarm")]
+    AlarmsAlarm,
+    #[serde(rename = "permissions.onAdded")]
+    PermissionsAdded,
+    #[serde(rename = "permissions.onRemoved")]
+    PermissionsRemoved,
+    #[serde(rename = "test.onMessage")]
+    TestMessage,
+}
+
+impl WakeableEvent {
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "runtime.onStartup" => Some(Self::RuntimeStartup),
+            "runtime.onInstalled" => Some(Self::RuntimeInstalled),
+            "runtime.onMessage" => Some(Self::RuntimeMessage),
+            "runtime.onConnect" => Some(Self::RuntimeConnect),
+            "storage.onChanged" => Some(Self::StorageChanged),
+            "alarms.onAlarm" => Some(Self::AlarmsAlarm),
+            "permissions.onAdded" => Some(Self::PermissionsAdded),
+            "permissions.onRemoved" => Some(Self::PermissionsRemoved),
+            "test.onMessage" => Some(Self::TestMessage),
+            _ => None,
+        }
+    }
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/runtime
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RuntimeApiCall {
@@ -50,7 +91,7 @@ pub enum RuntimeApiCall {
     },
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — internal to the context shim, which reports a top-level listener so the profile can wake the worker for it later.
     ListenerRegistered {
-        event: String,
+        event: WakeableEvent,
         added: bool,
     },
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup — internal to the context shim, which asks for the startup events it missed before it installed listeners.
@@ -719,7 +760,34 @@ impl MessageSender {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{ExtensionApiEvent, StorageAreaName, StructuredValue, TestApiEvent};
+    use super::{ExtensionApiEvent, StorageAreaName, StructuredValue, TestApiEvent, WakeableEvent};
+
+    #[test]
+    fn wakeable_events_use_the_chrome_names_on_the_wire() {
+        let events = [
+            (WakeableEvent::RuntimeStartup, "runtime.onStartup"),
+            (WakeableEvent::RuntimeInstalled, "runtime.onInstalled"),
+            (WakeableEvent::RuntimeMessage, "runtime.onMessage"),
+            (WakeableEvent::RuntimeConnect, "runtime.onConnect"),
+            (WakeableEvent::StorageChanged, "storage.onChanged"),
+            (WakeableEvent::AlarmsAlarm, "alarms.onAlarm"),
+            (WakeableEvent::PermissionsAdded, "permissions.onAdded"),
+            (WakeableEvent::PermissionsRemoved, "permissions.onRemoved"),
+            (WakeableEvent::TestMessage, "test.onMessage"),
+        ];
+        for (event, name) in events {
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                serde_json::json!(name)
+            );
+            assert_eq!(
+                serde_json::from_value::<WakeableEvent>(serde_json::json!(name)).unwrap(),
+                event
+            );
+            assert_eq!(WakeableEvent::parse(name), Some(event));
+        }
+        assert_eq!(WakeableEvent::parse("runtime.onSuspend"), None);
+    }
 
     #[test]
     fn test_api_events_reach_the_renderer_as_json() {

@@ -592,7 +592,8 @@ impl ServiceReply {
                 | ServiceWorkerCall::ScriptLoaded { .. }
                 | ServiceWorkerCall::InstallFinished { .. }
                 | ServiceWorkerCall::ActivateFinished { .. }
-                | ServiceWorkerCall::WorkerStopped { .. },
+                | ServiceWorkerCall::WorkerStopped { .. }
+                | ServiceWorkerCall::ExtensionEventDispatched { .. },
             )
             | ServiceCall::BrowsingContext(
                 BrowsingContextCall::WindowClose { .. }
@@ -709,6 +710,10 @@ pub enum ServiceWorkerCall {
     },
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
     WorkerStopped {
+        worker: u64,
+    },
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the renderer reports that a queued extension task reached the worker, and the browser restarts the idle timer then
+    ExtensionEventDispatched {
         worker: u64,
     },
 }

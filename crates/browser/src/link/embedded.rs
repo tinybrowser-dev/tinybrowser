@@ -428,7 +428,7 @@ mod tests {
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
-    use crate::config::BrowserConfig;
+    use crate::config::{BrowserConfig, ServiceWorkerIdleTimeout};
     use crate::context::UserContextId;
     use crate::exchange::{Frame, Queue, RequestId};
     use crate::link::RendererCallPolicy;
@@ -1116,6 +1116,8 @@ mod tests {
                 profile: Profile::default(),
                 network: net::AgentOptions::default(),
                 renderer_call_policy: RendererCallPolicy::default(),
+                service_worker_idle_timeout: ServiceWorkerIdleTimeout::with_millis(100)
+                    .expect("100 milliseconds is positive"),
                 ..BrowserConfig::default()
             },
             persistence: ProfilePersistence::Memory,
