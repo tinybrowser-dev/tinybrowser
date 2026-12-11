@@ -2492,6 +2492,9 @@ const TABS_PROBE_SCRIPT: &str = r"
 (async () => {
   const tabs = await chrome.tabs.query({});
   const current = await chrome.tabs.getCurrent();
+  const currentCallback = await new Promise((resolve) => {
+    chrome.tabs.getCurrent((tab) => resolve(tab === undefined ? null : tab.id));
+  });
   const missing = await chrome.tabs.get(999999).then(
     (tab) => ({ ok: true, tab }),
     (error) => ({ ok: false, message: error.message }));
@@ -2543,6 +2546,7 @@ const TABS_PROBE_SCRIPT: &str = r"
     ids: tabs.map((tab) => tab.id),    urls: tabs.map((tab) => (tab.url === undefined ? null : tab.url)),
     titles: tabs.map((tab) => (tab.title === undefined ? null : tab.title)),
     currentId: current === undefined ? null : current.id,
+    currentCallback,
     missing,
     badQuery,
     missingUpdate,
@@ -2637,6 +2641,10 @@ fn the_tabs_and_action_namespaces_answer_every_call() {
             .expect("ids")
             .contains(&probe["currentId"]),
         "getCurrent names the calling tab: {probe}"
+    );
+    assert_eq!(
+        probe["currentCallback"], probe["currentId"],
+        "the callback form names the calling tab: {probe}"
     );
     assert_eq!(
         probe["missing"]["message"],
