@@ -39,6 +39,7 @@ import type {
   RawBrowser,
   RawBrowserOptions,
   RawEngine,
+  RawExtensionAction,
   RawExtensionGrant,
   RawExtensionInstallError,
   RawExtensionMissingPermissions,
@@ -1829,6 +1830,15 @@ export class BrowserExtension {
     this.#assertLive();
     const raw = this.#browser.raw.triggerExtensionAction(this.id, tab.owner());
     return raw === undefined ? null : tab.context.adoptTab(raw);
+  }
+
+  // https://developer.chrome.com/docs/extensions/reference/api/action — the effective badge, title, popup and enabled state for a tab (or globally).
+  actionView(tab?: BrowserTab): RawExtensionAction {
+    this.#assertLive();
+    return this.#browser.raw.extensionActionView(
+      this.id,
+      tab === undefined ? undefined : tab.owner(),
+    );
   }
 
   // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
