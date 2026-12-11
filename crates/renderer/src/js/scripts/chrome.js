@@ -433,6 +433,107 @@
 
   const chrome = { runtime, storage, i18n, alarms, permissions };
 
+  // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
+  function dnrObject(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+  }
+
+  const declarativeNetRequest = {
+    MAX_NUMBER_OF_DYNAMIC_RULES: 30000,
+    MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES: 5000,
+    MAX_NUMBER_OF_SESSION_RULES: 5000,
+    MAX_NUMBER_OF_UNSAFE_SESSION_RULES: 5000,
+    MAX_NUMBER_OF_REGEX_RULES: 1000,
+    GUARANTEED_MINIMUM_STATIC_RULES: 30000,
+    MAX_NUMBER_OF_STATIC_RULESETS: 100,
+    MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
+    updateDynamicRules(options, callback) {
+      if (!dnrObject(options)) {
+        throw kNoSignature('declarativeNetRequest', 'updateDynamicRules');
+      }
+      return invoke('declarativeNetRequest', 'updateDynamicRules', [options], callback);
+    },
+    getDynamicRules(filter, callback) {
+      if (typeof filter === 'function') {
+        callback = filter;
+        filter = undefined;
+      }
+      if (filter !== undefined && !dnrObject(filter)) {
+        throw kNoSignature('declarativeNetRequest', 'getDynamicRules');
+      }
+      return invoke('declarativeNetRequest', 'getDynamicRules', [filter === undefined ? null : filter], callback);
+    },
+    updateSessionRules(options, callback) {
+      if (!dnrObject(options)) {
+        throw kNoSignature('declarativeNetRequest', 'updateSessionRules');
+      }
+      return invoke('declarativeNetRequest', 'updateSessionRules', [options], callback);
+    },
+    getSessionRules(filter, callback) {
+      if (typeof filter === 'function') {
+        callback = filter;
+        filter = undefined;
+      }
+      if (filter !== undefined && !dnrObject(filter)) {
+        throw kNoSignature('declarativeNetRequest', 'getSessionRules');
+      }
+      return invoke('declarativeNetRequest', 'getSessionRules', [filter === undefined ? null : filter], callback);
+    },
+    updateEnabledRulesets(options, callback) {
+      if (!dnrObject(options)) {
+        throw kNoSignature('declarativeNetRequest', 'updateEnabledRulesets');
+      }
+      return invoke('declarativeNetRequest', 'updateEnabledRulesets', [options], callback);
+    },
+    getEnabledRulesets(callback) {
+      return invoke('declarativeNetRequest', 'getEnabledRulesets', [], callback);
+    },
+    updateStaticRules(options, callback) {
+      if (!dnrObject(options)) {
+        throw kNoSignature('declarativeNetRequest', 'updateStaticRules');
+      }
+      return invoke('declarativeNetRequest', 'updateStaticRules', [options], callback);
+    },
+    getDisabledRuleIds(options, callback) {
+      if (!dnrObject(options)) {
+        throw kNoSignature('declarativeNetRequest', 'getDisabledRuleIds');
+      }
+      return invoke('declarativeNetRequest', 'getDisabledRuleIds', [options], callback);
+    },
+    getAvailableStaticRuleCount(callback) {
+      return invoke('declarativeNetRequest', 'getAvailableStaticRuleCount', [], callback);
+    },
+    isRegexSupported(options, callback) {
+      if (!dnrObject(options)) {
+        throw kNoSignature('declarativeNetRequest', 'isRegexSupported');
+      }
+      return invoke('declarativeNetRequest', 'isRegexSupported', [options], callback);
+    },
+    testMatchOutcome(options, callback) {
+      if (!dnrObject(options)) {
+        throw kNoSignature('declarativeNetRequest', 'testMatchOutcome');
+      }
+      return invoke('declarativeNetRequest', 'testMatchOutcome', [options], callback);
+    },
+    setExtensionActionOptions(options, callback) {
+      if (!dnrObject(options)) {
+        throw kNoSignature('declarativeNetRequest', 'setExtensionActionOptions');
+      }
+      return invoke('declarativeNetRequest', 'setExtensionActionOptions', [options], callback);
+    },
+  };
+
+  // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — the namespace is exposed only when the manifest declares one of the DNR permissions; the browser re-checks the grant on every call
+  const manifest = call('runtime', 'getManifest', []);
+  const declaredPermissions =
+      manifest.status === 'value' && Array.isArray(manifest.value.permissions)
+        ? manifest.value.permissions
+        : [];
+  if (declaredPermissions.indexOf('declarativeNetRequest') !== -1 ||
+      declaredPermissions.indexOf('declarativeNetRequestWithHostAccess') !== -1) {
+    chrome.declarativeNetRequest = declarativeNetRequest;
+  }
+
   function testApiEnabled() {
     try {
       const result = call('test', 'isEnabled', []);

@@ -80,6 +80,7 @@ pub struct MatchedRule {
     pub extension: ExtensionId,
     pub ruleset: RulesetId,
     pub rule: RuleId,
+    pub priority: u32,
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation
@@ -801,6 +802,7 @@ impl Engine {
                     extension: extension.id,
                     ruleset: ruleset.id().clone(),
                     rule: rule.id(),
+                    priority: rule.priority(),
                 });
             }
         }
@@ -1065,6 +1067,7 @@ fn matched_rule(action: &ActionMatch) -> MatchedRule {
         extension: action.extension,
         ruleset: action.ruleset.clone(),
         rule: action.rule,
+        priority: action.priority,
     }
 }
 

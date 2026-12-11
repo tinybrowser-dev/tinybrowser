@@ -1,11 +1,14 @@
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use ::extensions::{ExtensionId, ExtensionPackage, MatchPattern, Permission};
-use dnr::{Extension, HostAccess, Rule, RuleId, Ruleset, RulesetId, RulesetKind, parse_ruleset};
+use dnr::{
+    Extension, HostAccess, MatchedRule, Request, ResponseHeaders, Rule, RuleId, Ruleset, RulesetId,
+    RulesetKind, parse_ruleset,
+};
 use serde_json::Value;
 use url::Url;
 
@@ -18,6 +21,11 @@ pub const MAX_NUMBER_OF_UNSAFE_SESSION_RULES: usize = 5_000;
 pub const MAX_NUMBER_OF_REGEX_RULES: usize = 1_000;
 pub const MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: usize = 50;
 pub const MAX_NUMBER_OF_STATIC_RULESETS: usize = 100;
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/constants.h;l=297 — kMaxStaticRulesPerProfile
+pub(crate) const MAX_STATIC_RULES_PER_PROFILE: usize = 300_000;
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/constants.h;l=300 — kMaxDisabledStaticRules
+const MAX_DISABLED_STATIC_RULES: usize = 5_000;
 
 pub const DYNAMIC_RULESET_ID: &str = "_dynamic";
 pub const SESSION_RULESET_ID: &str = "_session";
@@ -44,8 +52,8 @@ pub enum StaticRulesetError {
 pub enum DnrApiError {
     #[error("no extension {0} is installed")]
     UnknownExtension(ExtensionId),
-    #[error("rule at index {index}: {reason}")]
-    InvalidRule { index: usize, reason: String },
+    #[error("{message}")]
+    InvalidRule { index: usize, message: String },
     #[error("rule id {0} is not unique")]
     DuplicateRuleId(RuleId),
     #[error("the extension has {count} {kind} rules, more than {limit}")]
@@ -68,14 +76,63 @@ pub enum DnrApiError {
     },
     #[error("the extension has no static ruleset {0}")]
     UnknownRuleset(String),
-    #[error("static ruleset {0} is specified as both enabled and disabled")]
-    ConflictingRuleset(String),
     #[error(
         "the extension would enable more than {MAX_NUMBER_OF_ENABLED_STATIC_RULESETS} static rulesets"
     )]
     TooManyEnabledRulesets,
+    #[error("the extension would disable more than {MAX_DISABLED_STATIC_RULES} static rules")]
+    TooManyDisabledStaticRules,
     #[error("extension profile write failed: {0}")]
     Persist(#[source] std::io::Error),
+    #[error("declarative net request engine: {0}")]
+    Engine(#[from] dnr::EngineError),
+}
+
+impl DnrApiError {
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/constants.cc;l=100
+    #[must_use]
+    pub(crate) fn api_message(&self) -> String {
+        match self {
+            Self::UnknownExtension(_) => "Extension context invalidated.".to_owned(),
+            Self::InvalidRule { message, .. } => message.clone(),
+            Self::DuplicateRuleId(id) => format!("Rule with id {id} does not have a unique ID."),
+            Self::RuleLimit { kind, .. } => match *kind {
+                "dynamic" => "Dynamic rule count exceeded.".to_owned(),
+                "session" => "Session rule count exceeded.".to_owned(),
+                _ => "Rule count exceeded.".to_owned(),
+            },
+            Self::RegexLimit { kind, .. } => match *kind {
+                "dynamic" => "Dynamic rule count for regex rules exceeded.".to_owned(),
+                "session" => "Session rule count for regex rules exceeded.".to_owned(),
+                _ => "Rule count for regex rules exceeded.".to_owned(),
+            },
+            Self::UnsafeLimit { kind, .. } => match *kind {
+                "dynamic" => "Dynamic unsafe rule count exceeded.".to_owned(),
+                "session" => "Session unsafe rule count exceeded.".to_owned(),
+                _ => "Unsafe rule count exceeded.".to_owned(),
+            },
+            Self::UnknownRuleset(id) => format!("Invalid ruleset id: {id}."),
+            Self::TooManyEnabledRulesets => {
+                "The number of enabled static rulesets exceeds the enabled ruleset count limit."
+                    .to_owned()
+            }
+            Self::TooManyDisabledStaticRules => {
+                "The number of disabled static rules exceeds the disabled rule count limit."
+                    .to_owned()
+            }
+            Self::Persist(_) | Self::Engine(_) => {
+                "Internal error while updating dynamic rules.".to_owned()
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn enabled_rulesets_message(&self) -> String {
+        match self {
+            Self::Persist(_) | Self::Engine(_) => "Internal error.".to_owned(),
+            other => other.api_message(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -91,12 +148,14 @@ pub(crate) struct PersistedDnr {
     pub(crate) install_order: u64,
     pub(crate) dynamic: Vec<Value>,
     pub(crate) enabled_static_rulesets: Vec<String>,
+    pub(crate) disabled_static_rules: BTreeMap<String, Vec<u32>>,
 }
 
 struct StaticRuleset {
     id: RulesetId,
     rules: Vec<Rule>,
     enabled: bool,
+    disabled: BTreeSet<RuleId>,
 }
 
 #[derive(Default)]
@@ -184,7 +243,12 @@ impl ExtensionDnr {
                 rulesets.push(Ruleset::new(
                     static_ruleset.id.clone(),
                     RulesetKind::Static,
-                    static_ruleset.rules.clone(),
+                    static_ruleset
+                        .rules
+                        .iter()
+                        .filter(|rule| !static_ruleset.disabled.contains(&rule.id()))
+                        .cloned()
+                        .collect(),
                 ));
             }
         }
@@ -255,17 +319,20 @@ impl ExtensionDnr {
         add: Vec<dnr::Rule>,
     ) -> Result<(), DnrApiError> {
         let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
-        let (list, rule_limit, unsafe_limit) = match kind {
+        let (rule_limit, unsafe_limit) = match kind {
             RulesetKind::Dynamic => (
-                &mut rules.dynamic,
                 MAX_NUMBER_OF_DYNAMIC_RULES,
                 MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES,
             ),
             RulesetKind::Session => (
-                &mut rules.session,
                 MAX_NUMBER_OF_SESSION_RULES,
                 MAX_NUMBER_OF_UNSAFE_SESSION_RULES,
             ),
+            RulesetKind::Static => unreachable!("static rulesets are owned by the package"),
+        };
+        let (list, other) = match kind {
+            RulesetKind::Dynamic => (&rules.dynamic, &rules.session),
+            RulesetKind::Session => (&rules.session, &rules.dynamic),
             RulesetKind::Static => unreachable!("static rulesets are owned by the package"),
         };
         let removed = list
@@ -293,21 +360,25 @@ impl ExtensionDnr {
                 return Err(DnrApiError::DuplicateRuleId(entry.id()));
             }
         }
-        let mut regex = 0;
-        let mut unsafe_rules = 0;
-        for entry in list
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/rules_monitor_service.cc;l=781 — the regex limit is shared between the dynamic and session rulesets
+        let regex = other
+            .entries
+            .iter()
+            .filter(|entry| entry.uses_regex())
+            .count()
+            + list
+                .entries
+                .iter()
+                .filter(|entry| !remove.contains(&entry.id()) && entry.uses_regex())
+                .count()
+            + add.iter().filter(|entry| entry.uses_regex()).count();
+        let unsafe_rules = list
             .entries
             .iter()
             .filter(|entry| !remove.contains(&entry.id()))
             .chain(add.iter())
-        {
-            if entry.uses_regex() {
-                regex += 1;
-            }
-            if !entry.is_safe() {
-                unsafe_rules += 1;
-            }
-        }
+            .filter(|entry| !entry.is_safe())
+            .count();
         if regex > MAX_NUMBER_OF_REGEX_RULES {
             return Err(DnrApiError::RegexLimit {
                 kind: kind_name(kind),
@@ -322,7 +393,11 @@ impl ExtensionDnr {
                 limit: unsafe_limit,
             });
         }
-        list.update(remove, add);
+        match kind {
+            RulesetKind::Dynamic => rules.dynamic.update(remove, add),
+            RulesetKind::Session => rules.session.update(remove, add),
+            RulesetKind::Static => unreachable!("static rulesets are owned by the package"),
+        }
         Ok(())
     }
 
@@ -356,11 +431,7 @@ impl ExtensionDnr {
                 return Err(DnrApiError::UnknownRuleset(id.clone()));
             }
         }
-        for id in enable {
-            if disable.iter().any(|disabled| disabled == id) {
-                return Err(DnrApiError::ConflictingRuleset(id.clone()));
-            }
-        }
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=416 — an id in both lists is enabled
         let enabled_after = rules
             .static_rulesets
             .iter()
@@ -387,6 +458,113 @@ impl ExtensionDnr {
         Ok(())
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateStaticRules
+    pub(crate) fn update_static_rules(
+        &self,
+        ruleset_id: &str,
+        disable: &[RuleId],
+        enable: &[RuleId],
+    ) -> Result<bool, DnrApiError> {
+        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(index) = rules
+            .static_rulesets
+            .iter()
+            .position(|ruleset| ruleset.id.as_str() == ruleset_id)
+        else {
+            return Err(DnrApiError::UnknownRuleset(ruleset_id.to_owned()));
+        };
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/prefs_helper.cc;l=163 — disable wins over enable for the same id
+        let mut disabled = rules.static_rulesets[index].disabled.clone();
+        for id in enable {
+            disabled.remove(id);
+        }
+        for id in disable {
+            disabled.insert(*id);
+        }
+        if disabled == rules.static_rulesets[index].disabled {
+            return Ok(false);
+        }
+        let total = disabled.len()
+            + rules
+                .static_rulesets
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, ruleset)| ruleset.disabled.len())
+                .sum::<usize>();
+        if total > MAX_DISABLED_STATIC_RULES {
+            return Err(DnrApiError::TooManyDisabledStaticRules);
+        }
+        rules.static_rulesets[index].disabled = disabled;
+        Ok(true)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getDisabledRuleIds
+    pub(crate) fn disabled_rule_ids(&self, ruleset_id: &str) -> Result<Vec<RuleId>, DnrApiError> {
+        self.rules
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .static_rulesets
+            .iter()
+            .find(|ruleset| ruleset.id.as_str() == ruleset_id)
+            .map(|ruleset| ruleset.disabled.iter().copied().collect())
+            .ok_or_else(|| DnrApiError::UnknownRuleset(ruleset_id.to_owned()))
+    }
+
+    pub(crate) fn enabled_static_rule_count(&self) -> usize {
+        self.rules
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .static_rulesets
+            .iter()
+            .filter(|ruleset| ruleset.enabled)
+            .map(|ruleset| ruleset.rules.len().saturating_sub(ruleset.disabled.len()))
+            .sum()
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=937
+    pub(crate) fn test_match_outcome(
+        &self,
+        request: &Request,
+        response_headers: Option<&ResponseHeaders>,
+    ) -> Result<Vec<MatchedRule>, DnrApiError> {
+        let engine = dnr::Engine::new(vec![self.extension()])?;
+        let frames = dnr::FrameState::new();
+        let mut state = dnr::RequestState::new();
+        let before = StageRules::new(engine.evaluate(request, &frames, &mut state));
+        let mut before_rules = before.rules;
+        let Some(response_headers) = response_headers else {
+            return Ok(before_rules);
+        };
+        if before.intercepted {
+            return Ok(before_rules);
+        }
+        let response = StageRules::new(engine.evaluate_response(
+            request,
+            response_headers,
+            &frames,
+            &mut state,
+        ));
+        before_rules.retain(|rule| rule.priority >= response.allow_priority.unwrap_or(0));
+        let response_rules = response.rules;
+        if before_rules.is_empty() || response.intercepted {
+            return Ok(response_rules);
+        }
+        if response_rules.is_empty() {
+            return Ok(before_rules);
+        }
+        if before.allow_priority.is_some() {
+            return Ok(response_rules);
+        }
+        if response.allow_priority.is_some() {
+            return Ok(before_rules);
+        }
+        let mut merged = before_rules;
+        merged.extend(response_rules);
+        merged.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
+        Ok(merged)
+    }
+
     pub(crate) fn persisted(&self) -> PersistedDnr {
         let rules = self.rules.read().unwrap_or_else(PoisonError::into_inner);
         PersistedDnr {
@@ -397,6 +575,17 @@ impl ExtensionDnr {
                 .iter()
                 .filter(|ruleset| ruleset.enabled)
                 .map(|ruleset| ruleset.id.as_str().to_owned())
+                .collect(),
+            disabled_static_rules: rules
+                .static_rulesets
+                .iter()
+                .filter(|ruleset| !ruleset.disabled.is_empty())
+                .map(|ruleset| {
+                    (
+                        ruleset.id.as_str().to_owned(),
+                        ruleset.disabled.iter().map(|id| id.get()).collect(),
+                    )
+                })
                 .collect(),
         }
     }
@@ -422,6 +611,45 @@ impl ExtensionDnr {
                 .enabled_static_rulesets
                 .iter()
                 .any(|id| id == ruleset.id.as_str());
+            ruleset.disabled = persisted
+                .disabled_static_rules
+                .get(ruleset.id.as_str())
+                .map_or_else(BTreeSet::new, |ids| {
+                    ids.iter().filter_map(|id| RuleId::new(*id)).collect()
+                });
+        }
+    }
+}
+
+struct StageRules {
+    rules: Vec<MatchedRule>,
+    allow_priority: Option<u32>,
+    intercepted: bool,
+}
+
+impl StageRules {
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=1088 — a stage reports either its single action or its modifyHeaders rules, never both
+    fn new(evaluation: dnr::Evaluation) -> Self {
+        let dnr::Evaluation {
+            action,
+            mut matched_rules,
+            ..
+        } = evaluation;
+        let allow = action.as_ref().is_some_and(dnr::ActionMatch::is_allow);
+        let allow_priority = if allow && matched_rules.len() == 1 {
+            action.as_ref().map(|action| action.priority)
+        } else {
+            None
+        };
+        if allow && matched_rules.len() > 1 {
+            matched_rules.remove(0);
+        }
+        Self {
+            rules: matched_rules,
+            allow_priority,
+            intercepted: action
+                .as_ref()
+                .is_some_and(dnr::ActionMatch::is_request_modifying),
         }
     }
 }
@@ -433,7 +661,7 @@ fn parse_added_rules(
 ) -> Result<Vec<dnr::Rule>, DnrApiError> {
     dnr::parse_rule_values(kind, base_url, add).map_err(|error| DnrApiError::InvalidRule {
         index: error.index,
-        reason: error.reason.to_string(),
+        message: error.api_message(),
     })
 }
 
@@ -488,6 +716,7 @@ fn static_rulesets(
             id: RulesetId::new(resource.id.clone()),
             rules: outcome.rules,
             enabled: resource.enabled,
+            disabled: BTreeSet::new(),
         });
     }
     Ok(parsed)

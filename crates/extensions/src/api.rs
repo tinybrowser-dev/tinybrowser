@@ -12,6 +12,7 @@ pub enum ExtensionApiCall {
     I18n(I18nApiCall),
     Alarms(AlarmsApiCall),
     Permissions(PermissionsApiCall),
+    DeclarativeNetRequest(DeclarativeNetRequestApiCall),
     Test(TestApiCall),
 }
 
@@ -175,6 +176,155 @@ pub enum PermissionsApiCall {
     Remove {
         requested: PermissionsSet,
     },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum DeclarativeNetRequestApiCall {
+    UpdateDynamicRules(UpdateRuleOptions),
+    GetDynamicRules { rule_ids: Option<Vec<u32>> },
+    UpdateSessionRules(UpdateRuleOptions),
+    GetSessionRules { rule_ids: Option<Vec<u32>> },
+    UpdateEnabledRulesets(UpdateRulesetOptions),
+    GetEnabledRulesets,
+    UpdateStaticRules(UpdateStaticRulesOptions),
+    GetDisabledRuleIds { ruleset_id: String },
+    GetAvailableStaticRuleCount,
+    IsRegexSupported(RegexOptions),
+    TestMatchOutcome(TestMatchRequest),
+    SetExtensionActionOptions(ExtensionActionOptions),
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-UpdateRuleOptions
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRuleOptions {
+    pub remove_rule_ids: Vec<u32>,
+    pub add_rules: Vec<StructuredValue>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-UpdateRulesetOptions
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateRulesetOptions {
+    pub disable_ruleset_ids: Vec<String>,
+    pub enable_ruleset_ids: Vec<String>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-UpdateStaticRulesOptions
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStaticRulesOptions {
+    pub ruleset_id: String,
+    pub disable_rule_ids: Vec<u32>,
+    pub enable_rule_ids: Vec<u32>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-RegexOptions
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegexOptions {
+    pub regex: String,
+    pub is_case_sensitive: bool,
+    pub require_capturing: bool,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-TestMatchRequestDetails
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestMatchRequest {
+    pub url: String,
+    pub initiator: Option<String>,
+    pub method: DnrRequestMethod,
+    pub resource_type: DnrResourceType,
+    pub tab_id: Option<i64>,
+    pub top_url: Option<String>,
+    pub response_headers: Option<BTreeMap<String, Vec<String>>>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ExtensionActionOptions
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionActionOptions {
+    pub display_action_count_as_badge_text: Option<bool>,
+    pub tab_update: Option<TabActionCountUpdate>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-TabActionCountUpdate
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabActionCountUpdate {
+    pub tab_id: i64,
+    pub increment: i64,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ResourceType
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DnrResourceType {
+    MainFrame,
+    SubFrame,
+    Stylesheet,
+    Script,
+    Image,
+    Font,
+    Object,
+    XmlHttpRequest,
+    Ping,
+    CspReport,
+    Media,
+    WebSocket,
+    WebTransport,
+    WebBundle,
+    Other,
+}
+
+impl DnrResourceType {
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "main_frame" => Self::MainFrame,
+            "sub_frame" => Self::SubFrame,
+            "stylesheet" => Self::Stylesheet,
+            "script" => Self::Script,
+            "image" => Self::Image,
+            "font" => Self::Font,
+            "object" => Self::Object,
+            "xmlhttprequest" => Self::XmlHttpRequest,
+            "ping" => Self::Ping,
+            "csp_report" => Self::CspReport,
+            "media" => Self::Media,
+            "websocket" => Self::WebSocket,
+            "webtransport" => Self::WebTransport,
+            "webbundle" => Self::WebBundle,
+            "other" => Self::Other,
+            _ => return None,
+        })
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-RequestMethod
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DnrRequestMethod {
+    Connect,
+    Delete,
+    Get,
+    Head,
+    Options,
+    Patch,
+    Post,
+    Put,
+    Other,
+}
+
+impl DnrRequestMethod {
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "connect" => Self::Connect,
+            "delete" => Self::Delete,
+            "get" => Self::Get,
+            "head" => Self::Head,
+            "options" => Self::Options,
+            "patch" => Self::Patch,
+            "post" => Self::Post,
+            "put" => Self::Put,
+            "other" => Self::Other,
+            _ => return None,
+        })
+    }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/test

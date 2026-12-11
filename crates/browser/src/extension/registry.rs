@@ -10,7 +10,10 @@ use ::extensions::{
 };
 use url::Url;
 
-use super::dnr::{DnrApiError, ExtensionDnr, RulesetSummary, StaticRulesetError};
+use super::dnr::{
+    DnrApiError, ExtensionDnr, GUARANTEED_MINIMUM_STATIC_RULES, MAX_STATIC_RULES_PER_PROFILE,
+    RulesetSummary, StaticRulesetError,
+};
 use super::grant::GrantedPermissions;
 use super::protocol::{
     ExtensionUrl, content_type_for_path, parse_extension_url, resource_headers,
@@ -518,6 +521,80 @@ impl ExtensionRegistry {
             return Err(DnrApiError::Persist(error));
         }
         Ok(())
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateStaticRules
+    pub(crate) fn update_static_rules(
+        &self,
+        id: ExtensionId,
+        ruleset_id: &str,
+        disable: &[dnr::RuleId],
+        enable: &[dnr::RuleId],
+    ) -> Result<(), DnrApiError> {
+        let dnr = self.stored_dnr(id)?;
+        let previous = dnr.persisted();
+        if !dnr.update_static_rules(ruleset_id, disable, enable)? {
+            return Ok(());
+        }
+        self.bump_dnr();
+        self.state.mark_dirty();
+        if let Err(error) = self.profile.save_extensions(&self.state) {
+            dnr.restore(&previous);
+            self.state.mark_clean();
+            self.bump_dnr();
+            return Err(DnrApiError::Persist(error));
+        }
+        Ok(())
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getDisabledRuleIds
+    pub(crate) fn disabled_rule_ids(
+        &self,
+        id: ExtensionId,
+        ruleset_id: &str,
+    ) -> Result<Vec<dnr::RuleId>, DnrApiError> {
+        self.stored_dnr(id)?.disabled_rule_ids(ruleset_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getAvailableStaticRuleCount
+    pub(crate) fn available_static_rule_count(
+        &self,
+        id: ExtensionId,
+    ) -> Result<usize, DnrApiError> {
+        let own = self.stored_dnr(id)?.enabled_static_rule_count();
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/global_rules_tracker.cc;l=113 — the global pool only tracks each extension's count above the guaranteed minimum
+        let allocated: usize = self
+            .state
+            .installed()
+            .iter()
+            .filter(|stored| stored.dnr.is_declarative())
+            .map(|stored| {
+                stored
+                    .dnr
+                    .enabled_static_rule_count()
+                    .saturating_sub(GUARANTEED_MINIMUM_STATIC_RULES)
+            })
+            .sum();
+        let own_allocation = own.saturating_sub(GUARANTEED_MINIMUM_STATIC_RULES);
+        let available_allocation = MAX_STATIC_RULES_PER_PROFILE
+            .saturating_sub(allocated)
+            .saturating_add(own_allocation);
+        Ok(if own < GUARANTEED_MINIMUM_STATIC_RULES {
+            (GUARANTEED_MINIMUM_STATIC_RULES - own) + available_allocation
+        } else {
+            available_allocation.saturating_sub(own - GUARANTEED_MINIMUM_STATIC_RULES)
+        })
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-testMatchOutcome
+    pub(crate) fn test_match_outcome(
+        &self,
+        id: ExtensionId,
+        request: &dnr::Request,
+        response_headers: Option<&dnr::ResponseHeaders>,
+    ) -> Result<Vec<dnr::MatchedRule>, DnrApiError> {
+        self.stored_dnr(id)?
+            .test_match_outcome(request, response_headers)
     }
 
     pub(crate) fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, dnr::EngineError> {
