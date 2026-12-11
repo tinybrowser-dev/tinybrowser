@@ -2091,10 +2091,14 @@ impl Engine {
             .service_worker_extension_dispatched(worker);
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state and pushes typed events back to every context of the extension; the service workers that accepted the event are reported so the browser can restart the idle timer.
-    pub fn receive_extension_event(&mut self, event: &crate::ExtensionApiEvent) -> Vec<u64> {
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state and pushes typed events back to every context of the extension, per extension; the service workers that accepted the event are reported so the browser can restart the idle timer.
+    pub fn receive_extension_event(
+        &mut self,
+        extension: &::extensions::ExtensionId,
+        event: &crate::ExtensionApiEvent,
+    ) -> Vec<u64> {
         for document in self.frames.values_mut() {
-            document.push_extension_event(event.clone());
+            document.push_extension_event(*extension, event.clone());
         }
         // https://developer.chrome.com/docs/extensions/reference/api — a service worker assignment hosts only its own worker, so the typed event reaches that global alone.
         let workers: Vec<(u64, crate::worker::WorkerId)> = self

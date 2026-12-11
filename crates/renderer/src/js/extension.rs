@@ -10,16 +10,24 @@ use crate::js::World;
 use crate::js::bridge;
 use crate::{
     AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, ExtensionActionOptions,
-    ExtensionApiCall, ExtensionApiReply, I18nApiCall, Method, PermissionsApiCall, PermissionsSet,
-    RegexOptions, ResourceType, RuntimeApiCall, StorageApiCall, StorageAreaName, StorageQuery,
-    StructuredValue, TabActionCountUpdate, TestApiCall, TestMatchRequest, UpdateRuleOptions,
-    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
+    ExtensionApiCall, ExtensionApiReply, ExtensionContext, I18nApiCall, Method, PermissionsApiCall,
+    PermissionsSet, RegexOptions, ResourceType, RuntimeApiCall, StorageApiCall, StorageAreaName,
+    StorageQuery, StructuredValue, TabActionCountUpdate, TestApiCall, TestMatchRequest,
+    UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
-pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> rquickjs::Result<()> {
+pub(crate) fn install(
+    ctx: &Ctx<'_>,
+    world: &Rc<RefCell<World>>,
+    context: ExtensionContext,
+) -> rquickjs::Result<()> {
     let host = bridge::object(ctx)?;
     host.set("__tbExtensionOrigin", true)?;
+    if let ExtensionContext::ContentScript { extension } = context {
+        host.set("__tbExtensionId", extension.to_string())?;
+        host.set("__tbContentScript", true)?;
+    }
     let call_world = Rc::clone(world);
     host.set(
         "__tbExtensionCall",
@@ -27,7 +35,12 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> rquickjs::Re
             move |ctx: Ctx<'_>, namespace: String, method: String, args: String| {
                 let args = parse_args(&ctx, &args)?;
                 let call = parse_call(&ctx, &namespace, &method, &args)?;
-                let reply = call_world.borrow().runtime.services.extension_call(call);
+                let frame = call_world.borrow().frame();
+                let reply = call_world
+                    .borrow()
+                    .runtime
+                    .services
+                    .extension_call(context, frame, call);
                 Ok::<_, rquickjs::Error>(reply_json(&reply).to_string())
             },
         ),

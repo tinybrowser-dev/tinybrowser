@@ -763,6 +763,16 @@ async fn forward_tab_event_loop(
     }
 }
 
+fn blank_root() -> FrameInfo {
+    FrameInfo {
+        id: FrameId::MAIN,
+        parent: None,
+        url: "about:blank".to_owned(),
+        name: None,
+        content_scripts: Vec::new(),
+    }
+}
+
 fn lifecycle_task(
     state: Arc<BidiState>,
     mut rx: broadcast::Receiver<BrowserLifecycleEvent>,
@@ -790,12 +800,7 @@ fn lifecycle_task(
                 } => {
                     state.attach_tab(tab, TabAttach::Created);
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextCreated
-                    let root = FrameInfo {
-                        id: FrameId::MAIN,
-                        parent: None,
-                        url: "about:blank".to_owned(),
-                        name: None,
-                    };
+                    let root = blank_root();
                     let info = browsing_context::navigable_info(
                         tab,
                         user_context.as_str(),
@@ -832,12 +837,7 @@ fn lifecycle_task(
                     realm::on_tab_closed(&state, tab, &user_context).await;
                     state.sessions.lock().await.input_states.clear(tab);
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
-                    let fallback = FrameInfo {
-                        id: FrameId::MAIN,
-                        parent: None,
-                        url: "about:blank".to_owned(),
-                        name: None,
-                    };
+                    let fallback = blank_root();
                     let root = frames
                         .iter()
                         .find(|f| f.id == FrameId::MAIN)
@@ -1432,6 +1432,7 @@ async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) 
         parent: Some(info.parent),
         url: info.url.to_owned(),
         name: None,
+        content_scripts: Vec::new(),
     };
     // https://w3c.github.io/webdriver-bidi/#get-the-navigable-info — contextCreated uses max depth 0, contextDestroyed uses no max depth.
     let (descendants, max_depth) = match info.descendants {
@@ -1559,6 +1560,7 @@ async fn forward_nav_tab_event(
         | TabEvent::Fetch { .. }
         | TabEvent::FetchFailed
         | TabEvent::ScriptFailed
+        | TabEvent::ContentScriptWorld { .. }
         | TabEvent::WindowOpened(_)
         | TabEvent::DocumentOpened
         | TabEvent::Crashed => return,
@@ -1664,6 +1666,10 @@ async fn forward_tab_event(
         }
         TabEvent::WorkerStopped { worker, .. } => {
             realm::on_worker_stopped(state, tab, worker).await;
+        }
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+        TabEvent::ContentScriptWorld { frame, name, .. } => {
+            realm::on_content_script_world(state, tab, frame, &name).await;
         }
         TabEvent::NavigationRequested { .. }
         | TabEvent::NavigationResponded { .. }

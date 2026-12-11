@@ -26,7 +26,7 @@ use crate::wire::{
     ServiceWorkerNotice, ServiceWorkerReply, ServiceWorkerTarget, StorageCall, WebSocketCall,
     WebSocketOpen,
 };
-use ::extensions::{ExtensionApiCall, ExtensionApiReply, RuntimeApiCall};
+use ::extensions::{ExtensionApiCall, ExtensionApiReply, ExtensionContext, RuntimeApiCall};
 use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
 use rt::JoinHandle;
 use rt::timeout;
@@ -853,9 +853,22 @@ async fn route_service_call(
         ServiceCall::WebSocket(call) => {
             return route_websocket_call(context, id, assignment_id, &assignment, call).await;
         }
-        ServiceCall::Extension(call) => {
-            let reply = context.extension_call(&assignment, call);
+        ServiceCall::Extension {
+            context: extension_context,
+            frame,
+            call,
+        } => {
+            let reply = context.extension_call(&assignment, extension_context, frame, call);
             send_reply(&context.responder, id, ServiceReply::Extension(reply)).await?;
+        }
+        ServiceCall::ContentScripts { frame, request } => {
+            let injections = context.document_content_scripts(&assignment, frame, &request);
+            send_reply(
+                &context.responder,
+                id,
+                ServiceReply::ContentScripts(injections),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -2381,8 +2394,18 @@ impl ServiceContext {
             )),
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
             ServiceCall::WebSocket(call) => websocket_control(self, &authority, call).ok(),
-            ServiceCall::Extension(call) => Some(ServiceReply::Extension(
-                self.extension_call(&authority, call),
+            ServiceCall::Extension {
+                context: extension_context,
+                frame,
+                call,
+            } => Some(ServiceReply::Extension(self.extension_call(
+                &authority,
+                extension_context,
+                frame,
+                call,
+            ))),
+            ServiceCall::ContentScripts { frame, request } => Some(ServiceReply::ContentScripts(
+                self.document_content_scripts(&authority, frame, &request),
             )),
             ServiceCall::Network(NetworkCall::CancelStream { id }) => {
                 authority.network.cancel_stream(assignment, id);
@@ -2437,42 +2460,93 @@ impl ServiceContext {
         }
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api — the browser names the caller from the assignment's site, never from a value the renderer supplies.
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser names the caller from the assignment's site and the frame's recorded content scripts, never from a value the renderer supplies.
     fn extension_call(
         &self,
         assignment: &Arc<Assignment>,
+        context: ExtensionContext,
+        frame: FrameId,
         call: ExtensionApiCall,
     ) -> ExtensionApiReply {
-        let Site::Extension(extension) = assignment.site else {
+        let tab = assignment.tab();
+        let (extension, kind, url, sender_frame) = match context {
+            ExtensionContext::Page => {
+                let Site::Extension(extension) = assignment.site else {
+                    return ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    };
+                };
+                // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker is not a document, and the browser knows which assignment it is.
+                if assignment
+                    .partition
+                    .service_workers
+                    .is_extension_worker(extension, assignment.id())
+                {
+                    (
+                        extension,
+                        ExtensionContextKind::ServiceWorker,
+                        Some(extension_url(extension, "/")),
+                        None,
+                    )
+                } else {
+                    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a document sender names the tab, not a subframe.
+                    (
+                        extension,
+                        ExtensionContextKind::Document,
+                        tab.and_then(|tab| self.tabs.frame_url(tab, FrameId::MAIN)),
+                        None,
+                    )
+                }
+            }
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web-page renderer may only speak for an extension this frame actually hosts.
+            ExtensionContext::ContentScript { extension } => {
+                let Some(tab) = tab else {
+                    return ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    };
+                };
+                let hosted = self
+                    .tabs
+                    .content_scripts(tab, frame)
+                    .iter()
+                    .any(|world| world.extension == extension);
+                if !hosted {
+                    return ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    };
+                }
+                // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — only a content script sender names its frame.
+                (
+                    extension,
+                    ExtensionContextKind::ContentScript,
+                    self.tabs.frame_url(tab, frame),
+                    Some(frame.get()),
+                )
+            }
+        };
+        if kind == ExtensionContextKind::Document && frame != FrameId::MAIN {
             return ExtensionApiReply::Error {
                 message: "Extension context invalidated.".to_owned(),
             };
-        };
-        let tab = assignment.tab();
-        let kind = if assignment
-            .partition
-            .service_workers
-            .is_extension_worker(extension, assignment.id())
-        {
-            ExtensionContextKind::ServiceWorker
-        } else {
-            ExtensionContextKind::Document
-        };
+        }
         let caller = ExtensionCaller {
             extension,
             assignment: assignment.id(),
             tab: tab.map(TabId::get),
-            url: tab.map_or_else(
-                || Some(extension_url(extension, "/")),
-                |tab| self.tabs.frame_url(tab, FrameId::MAIN),
-            ),
+            frame: sender_frame,
+            url,
             kind,
         };
         let reply = match call {
-            ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage) => {
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never opens the options page or reloads the extension.
+            ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage)
+                if kind != ExtensionContextKind::ContentScript =>
+            {
                 self.open_options_page(extension, assignment)
             }
-            ExtensionApiCall::Runtime(RuntimeApiCall::Reload) => {
+            ExtensionApiCall::Runtime(RuntimeApiCall::Reload)
+                if kind != ExtensionContextKind::ContentScript =>
+            {
                 self.reload_extension(extension);
                 ExtensionApiReply::Value(::extensions::StructuredValue::Null)
             }
@@ -2483,6 +2557,74 @@ impl ServiceContext {
             .service_workers
             .touch_assignment(assignment.id());
         reply
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the document against every installed declaration, and only then records the worlds a frame hosts.
+    fn document_content_scripts(
+        &self,
+        assignment: &Arc<Assignment>,
+        frame: FrameId,
+        request: &::extensions::ContentScriptRequest,
+    ) -> Vec<::extensions::ContentScriptInjection> {
+        let Some(tab) = assignment.tab() else {
+            return Vec::new();
+        };
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the renderer just committed this document, so the tab records its URL before the first script runs.
+        let document_url = request.url.to_string();
+        let recorded = if frame == FrameId::MAIN {
+            self.tabs.set_main_url(tab, document_url)
+        } else {
+            self.tabs.set_child_frame_url(tab, frame, document_url)
+        };
+        if recorded.is_err() {
+            return Vec::new();
+        }
+        let initiator = self.frame_initiator(tab, frame);
+        let injections = self
+            .extension_api
+            .content_scripts(request, initiator.as_ref());
+        let mut worlds: Vec<crate::frames::ContentScriptWorld> = Vec::new();
+        for injection in &injections {
+            assignment.subscribe_content_script(injection.extension);
+            let world = crate::frames::ContentScriptWorld {
+                extension: injection.extension,
+                name: injection.name.clone(),
+            };
+            if !worlds.contains(&world) {
+                worlds.push(world);
+            }
+        }
+        if self
+            .tabs
+            .set_content_scripts(tab, frame, worlds.clone())
+            .is_ok()
+        {
+            for world in worlds {
+                self.tabs.emit(
+                    tab,
+                    crate::actor::TabEvent::ContentScriptWorld {
+                        frame,
+                        extension: world.extension,
+                        name: world.name,
+                    },
+                );
+            }
+        }
+        injections
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#inject-into-related-frames — the initiator is the nearest ancestor document, skipping the intermediate about:blank frames an iframe starts in.
+    fn frame_initiator(&self, tab: TabId, frame: FrameId) -> Option<Url> {
+        let mut parent = self.tabs.frame_parent(tab, frame);
+        while let Some(current) = parent {
+            let url = self.tabs.frame_url(tab, current)?;
+            let parsed = Url::parse(&url).ok()?;
+            if parsed.scheme() != "about" {
+                return Some(parsed);
+            }
+            parent = self.tabs.frame_parent(tab, current);
+        }
+        None
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-openOptionsPage

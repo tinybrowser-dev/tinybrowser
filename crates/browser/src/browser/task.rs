@@ -367,6 +367,18 @@ impl TabRegistry {
         Ok(())
     }
 
+    pub(crate) fn advance_main_document(
+        &self,
+        tab: TabId,
+        url: &url::Url,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?
+            .frames
+            .advance_main_document(url);
+        Ok(())
+    }
+
     pub(crate) fn main_document(&self, tab: TabId) -> crate::frames::MainDocument {
         self.lock()
             .get(&tab)
@@ -425,6 +437,31 @@ impl TabRegistry {
         self.lock()
             .get(&tab)
             .and_then(|record| record.frames.frame_url(frame))
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    pub(crate) fn set_content_scripts(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+        worlds: Vec<crate::frames::ContentScriptWorld>,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?
+            .frames
+            .set_content_scripts(frame, worlds);
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn content_scripts(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Vec<crate::frames::ContentScriptWorld> {
+        self.lock()
+            .get(&tab)
+            .map_or_else(Vec::new, |record| record.frames.content_scripts(frame))
     }
 
     pub(crate) fn parent_of(

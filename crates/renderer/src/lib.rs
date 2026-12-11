@@ -743,14 +743,14 @@ impl Fonts {
 }
 
 pub use extensions::{
-    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall,
-    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, I18nApiCall,
-    InstallReason, InstalledDetails, MessageSender, Method, PermissionsApiCall,
-    PermissionsApiEvent, PermissionsSet, RegexOptions, ResourceType, RuntimeApiCall,
-    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
-    StorageValueChange, StructuredValue, TabActionCountUpdate, TestApiCall, TestApiEvent,
-    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
-    WakeableEvent,
+    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ContentScriptInjection,
+    ContentScriptRequest, DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall,
+    ExtensionApiEvent, ExtensionApiReply, ExtensionContext, I18nApiCall, InstallReason,
+    InstalledDetails, MessageSender, Method, PermissionsApiCall, PermissionsApiEvent,
+    PermissionsSet, RegexOptions, ResourceType, RuntimeApiCall, RuntimeApiEvent, StorageApiCall,
+    StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange, StructuredValue,
+    TabActionCountUpdate, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions,
+    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
 };
 pub use js::{Stop, TURN_SCRIPT_BUDGET};
 pub use protocol::{

@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 
 use renderer::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
-    EntryId, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionHost, FrameId,
-    MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost, ServiceWorkerOutcome,
-    Stop, StorageChange, StorageError, StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
+    EntryId, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext,
+    ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost,
+    ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost, StorageKind,
+    TURN_SCRIPT_BUDGET, TabError,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 use tokio::sync::Notify;
@@ -550,12 +551,32 @@ impl MessagingHost for HostServices {
 }
 
 impl ExtensionHost for HostServices {
-    fn extension_call(&self, call: ExtensionApiCall) -> ExtensionApiReply {
-        match self.call(ServiceCall::Extension(call)) {
+    fn extension_call(
+        &self,
+        context: ExtensionContext,
+        frame: FrameId,
+        call: ExtensionApiCall,
+    ) -> ExtensionApiReply {
+        match self.call(ServiceCall::Extension {
+            context,
+            frame,
+            call,
+        }) {
             Some(ServiceReply::Extension(reply)) => reply,
             _ => ExtensionApiReply::Error {
                 message: "extension APIs are unavailable".to_owned(),
             },
+        }
+    }
+
+    fn document_content_scripts(
+        &self,
+        frame: FrameId,
+        request: ::extensions::ContentScriptRequest,
+    ) -> Vec<::extensions::ContentScriptInjection> {
+        match self.call(ServiceCall::ContentScripts { frame, request }) {
+            Some(ServiceReply::ContentScripts(injections)) => injections,
+            _ => Vec::new(),
         }
     }
 }
@@ -844,11 +865,11 @@ impl Session {
                 true
             }
             HostNotice::ExtensionEvent {
-                extension: _extension,
+                extension,
                 target,
                 event,
             } => {
-                self.queue_extension_event(target, &event);
+                self.queue_extension_event(&extension, target, &event);
                 true
             }
             HostNotice::RegisterFont { bytes } => {
@@ -1153,11 +1174,16 @@ impl Session {
         }
     }
 
-    fn queue_extension_event(&mut self, target: RendererAssignmentId, event: &ExtensionApiEvent) {
+    fn queue_extension_event(
+        &mut self,
+        extension: &::extensions::ExtensionId,
+        target: RendererAssignmentId,
+        event: &ExtensionApiEvent,
+    ) {
         let Some(engine) = self.engines.get_mut(&target) else {
             return;
         };
-        for worker in engine.receive_extension_event(event) {
+        for worker in engine.receive_extension_event(extension, event) {
             engine.service_worker_extension_dispatched(worker);
         }
     }

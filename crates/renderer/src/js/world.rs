@@ -1064,6 +1064,8 @@ pub(crate) struct IsolatedRealm {
     pub(crate) name: String,
     // https://w3c.github.io/webappsec-csp/#csp-list
     pub(crate) csp: Option<crate::csp::List>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — the extension whose content script owns this world.
+    pub(crate) extension: Option<::extensions::ExtensionId>,
 }
 
 #[derive(Default)]
@@ -1509,8 +1511,8 @@ pub(crate) struct DocumentState {
     pub(crate) controls: HashMap<NodeId, ControlState>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — keyed by document so `document.open()` on an inert document cannot disturb the main parser.
     pub(crate) html_parsers: HashMap<u32, crate::html_parse::HtmlParser>,
-    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script the tokenizer finished before the realm existed.
-    pub(crate) pending_inline_script: Option<(u32, BlitzNodeId)>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script the tokenizer paused on before the realm existed or before document_start scripts ran.
+    pub(crate) pending_parser_script: Option<(u32, BlitzNodeId)>,
     // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
     pub(crate) script_nesting_level: usize,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
@@ -1607,7 +1609,7 @@ impl DocumentState {
         self.dialog_previously_focused.clear();
         self.form_past_names.borrow_mut().clear();
         self.html_parsers.clear();
-        self.pending_inline_script = None;
+        self.pending_parser_script = None;
         self.script_nesting_level = 0;
         self.throw_on_dynamic_markup_insertion = 0;
         self.ignore_opens_during_unload = 0;
@@ -1817,7 +1819,11 @@ impl World {
             compiling_handler: Cell::new(false),
             browser_eval_depth: Cell::new(0),
             driver_timers: RefCell::new(HashSet::new()),
-            isolated: Some(IsolatedRealm { name, csp: None }),
+            isolated: Some(IsolatedRealm {
+                name,
+                csp: None,
+                extension: None,
+            }),
             isolated_wrappers: RefCell::new(HashMap::new()),
             timer_string: Cell::new(false),
             outbox: Rc::clone(&main.outbox),
@@ -1880,6 +1886,20 @@ impl World {
         self.isolated
             .as_ref()
             .map(|isolated| isolated.name.as_str())
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    pub(crate) fn isolated_extension(&self) -> Option<::extensions::ExtensionId> {
+        self.isolated
+            .as_ref()
+            .and_then(|isolated| isolated.extension)
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    pub(crate) fn set_isolated_extension(&mut self, extension: ::extensions::ExtensionId) {
+        if let Some(isolated) = self.isolated.as_mut() {
+            isolated.extension = Some(extension);
+        }
     }
 
     // https://w3c.github.io/webappsec-csp/#csp-list

@@ -78,6 +78,13 @@ enum LoadCheck {
     AfterDocumentClose,
 }
 
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — a document either loads fresh, so the browser matches the declarations against it, or its markup rewrites the running document, which keeps the worlds already installed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentScriptSource {
+    Match,
+    Keep,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParserDrive {
     Continue,
@@ -149,7 +156,10 @@ enum Task {
         message: crate::messaging::SerializedMessage,
         source: Option<u64>,
     },
-    ExtensionEvent(crate::ExtensionApiEvent),
+    ExtensionEvent {
+        extension: ::extensions::ExtensionId,
+        event: crate::ExtensionApiEvent,
+    },
     PortMessage {
         endpoint: u64,
         message: crate::messaging::SerializedMessage,
@@ -633,6 +643,12 @@ pub(crate) struct Document {
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     isolated_js: HashMap<crate::task_queue::RealmId, (Rc<RefCell<World>>, crate::js::JsRealm)>,
     isolated_names: HashMap<String, crate::task_queue::RealmId>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    extension_worlds: HashMap<::extensions::ExtensionId, crate::task_queue::RealmId>,
+    content_scripts: Vec<::extensions::ContentScriptInjection>,
+    content_style: Vec<::extensions::ContentScriptInjection>,
+    content_scripts_requested: bool,
+    content_scripts_started: bool,
     js_timers: HashMap<(crate::task_queue::RealmId, PageTimerId), TimerId>,
     // https://websockets.spec.whatwg.org/#concept-websocket-connection — the document owns the sockets its realms opened, so unloading it closes them.
     websockets: Vec<crate::protocol::WebSocketId>,
@@ -840,6 +856,45 @@ fn document_task_sink(
     })
 }
 
+struct NewWorld {
+    world: Rc<RefCell<World>>,
+    new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
+    tasks: crate::task_queue::TaskQueue<Task>,
+    toggles: crate::task_queue::ToggleCoalescer,
+}
+
+fn new_world(
+    frame: FrameId,
+    runtime: &FrameRuntime,
+    init_scripts: &Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+    bindings: &Rc<RefCell<Vec<String>>>,
+) -> NewWorld {
+    let world = Rc::new(RefCell::new(World::new(
+        about_blank(),
+        frame,
+        runtime,
+        Rc::clone(init_scripts),
+        Rc::clone(bindings),
+    )));
+    runtime
+        .registry
+        .borrow_mut()
+        .insert_frame(runtime.engine_id, frame, &world);
+    let tasks = crate::task_queue::TaskQueue::default();
+    let toggles = crate::task_queue::ToggleCoalescer::default();
+    world
+        .borrow_mut()
+        .set_task_sink(document_task_sink(tasks.clone(), toggles.clone()));
+    let new_frames: Rc<RefCell<Vec<CreatedFrame>>> = Rc::new(RefCell::new(Vec::new()));
+    world.borrow_mut().set_frame_host(frame_host(&new_frames));
+    NewWorld {
+        world,
+        new_frames,
+        tasks,
+        toggles,
+    }
+}
+
 impl Document {
     pub(crate) fn with_shared(
         frame: FrameId,
@@ -847,31 +902,18 @@ impl Document {
         init_scripts: &Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
         bindings: &Rc<RefCell<Vec<String>>>,
     ) -> Self {
-        let document_url = about_blank();
         runtime.shared.lock().begin_document(frame);
-        let world = Rc::new(RefCell::new(World::new(
-            document_url.clone(),
-            frame,
-            runtime,
-            Rc::clone(init_scripts),
-            Rc::clone(bindings),
-        )));
-        runtime
-            .registry
-            .borrow_mut()
-            .insert_frame(runtime.engine_id, frame, &world);
-        let tasks = crate::task_queue::TaskQueue::default();
-        let toggles = crate::task_queue::ToggleCoalescer::default();
-        world
-            .borrow_mut()
-            .set_task_sink(document_task_sink(tasks.clone(), toggles.clone()));
-        let new_frames: Rc<RefCell<Vec<CreatedFrame>>> = Rc::new(RefCell::new(Vec::new()));
-        world.borrow_mut().set_frame_host(frame_host(&new_frames));
+        let NewWorld {
+            world,
+            new_frames,
+            tasks,
+            toggles,
+        } = new_world(frame, runtime, init_scripts, bindings);
         let (blitz_tx, blitz_rx) = tokio::sync::mpsc::unbounded_channel();
         let (settle_tx, settle_rx) = std::sync::mpsc::channel();
-        let observations_pending = Rc::clone(&world.borrow().observations_pending);
         let net_provider =
             std::sync::Arc::new(crate::render::TinyNetProvider::new(blitz_tx, settle_tx));
+        let observations_pending = Rc::clone(&world.borrow().observations_pending);
         Self {
             world,
             services: Arc::clone(&runtime.services),
@@ -895,7 +937,7 @@ impl Document {
             layout_epoch: 0,
             parent_layout_epoch: u64::MAX,
             shared: runtime.shared.clone(),
-            url: document_url,
+            url: about_blank(),
             tasks,
             toggles,
             resize_pending: false,
@@ -924,6 +966,11 @@ impl Document {
             js: None,
             isolated_js: HashMap::new(),
             isolated_names: HashMap::new(),
+            extension_worlds: HashMap::new(),
+            content_scripts: Vec::new(),
+            content_style: Vec::new(),
+            content_scripts_requested: false,
+            content_scripts_started: false,
             js_timers: HashMap::new(),
             websockets: Vec::new(),
             load_delay: LoadDelay::default(),
@@ -1459,7 +1506,7 @@ impl Document {
         // https://html.spec.whatwg.org/multipage/browsers.html#creating-a-new-browsing-context
         self.world.borrow().doc_mut().document_referrer = inherited_url.cloned();
         self.csp.http_status = 0;
-        self.load_html("");
+        self.load_html("", ContentScriptSource::Match);
         self.ensure_js_ok();
     }
 
@@ -1496,7 +1543,7 @@ impl Document {
         }
         self.response.inherited_policy = Some(policy.clone());
         self.initial_blank = false;
-        self.load_html(markup);
+        self.load_html(markup, ContentScriptSource::Match);
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
@@ -1510,7 +1557,7 @@ impl Document {
         // https://html.spec.whatwg.org/multipage/browsers.html#creating-a-new-browsing-context
         self.world.borrow().doc_mut().document_referrer = inherited_url.cloned();
         self.defer_js = true;
-        self.load_html("");
+        self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
         self.initial_blank = true;
     }
@@ -1543,7 +1590,9 @@ impl Document {
             return;
         }
         match self.eval(script) {
-            Ok(result) if !result.is_empty() => self.load_html(&result),
+            Ok(result) if !result.is_empty() => {
+                self.load_html(&result, ContentScriptSource::Keep);
+            }
             Ok(_) => {}
             Err(_) => self.record_event(RendererEvent::ScriptFailed),
         }
@@ -1768,10 +1817,14 @@ impl Document {
         );
     }
 
-    pub(crate) fn push_extension_event(&mut self, event: crate::ExtensionApiEvent) {
+    pub(crate) fn push_extension_event(
+        &mut self,
+        extension: ::extensions::ExtensionId,
+        event: crate::ExtensionApiEvent,
+    ) {
         self.tasks.push(
             crate::task_queue::TaskSource::DomManipulation,
-            Task::ExtensionEvent(event),
+            Task::ExtensionEvent { extension, event },
         );
     }
 
@@ -1872,21 +1925,33 @@ impl Document {
         self.adopt_js_work();
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api — an extension event only reaches a document of the same extension.
-    fn deliver_extension_event(&mut self, event: &crate::ExtensionApiEvent) {
+    // https://developer.chrome.com/docs/extensions/reference/api — an extension event only reaches a context of the same extension.
+    fn deliver_extension_event(
+        &mut self,
+        extension: ::extensions::ExtensionId,
+        event: &crate::ExtensionApiEvent,
+    ) {
         if !self.ensure_js_ok() {
             return;
         }
-        if !matches!(
+        let page_context = matches!(
             self.world.borrow().doc().origin,
             url::Origin::Tuple(ref scheme, _, _) if scheme == "chrome-extension"
-        ) {
-            return;
+        );
+        if page_context
+            && self
+                .js
+                .as_ref()
+                .is_some_and(|js| js.deliver_extension_event(event).is_err())
+        {
+            self.record_event(RendererEvent::ScriptFailed);
         }
-        if self
-            .js
-            .as_ref()
-            .is_some_and(|js| js.deliver_extension_event(event).is_err())
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+        if let Some(realm) = self.extension_worlds.get(&extension).copied()
+            && self
+                .isolated_js
+                .get(&realm)
+                .is_some_and(|(_, js)| js.deliver_extension_event(event).is_err())
         {
             self.record_event(RendererEvent::ScriptFailed);
         }
@@ -2027,6 +2092,190 @@ impl Document {
         self.isolated_names.insert(name.to_owned(), realm_id);
         self.isolated_js.insert(realm_id, (isolated_world, realm));
         Ok(())
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — one isolated world per extension per frame.
+    fn ensure_extension_world(
+        &mut self,
+        extension: ::extensions::ExtensionId,
+        name: &str,
+    ) -> Result<crate::task_queue::RealmId, TabError> {
+        if let Some(realm) = self.extension_worlds.get(&extension) {
+            return Ok(*realm);
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld — a world already named this way (a sandbox or another extension) is reused instead of creating a second one.
+        let adopted = if let Some(&realm) = self.isolated_names.get(name) {
+            if let Some((world, js)) = self.isolated_js.get(&realm) {
+                if world.borrow().isolated_extension().is_none() {
+                    world.borrow_mut().set_isolated_extension(extension);
+                    js.install_extension_api(::extensions::ExtensionContext::ContentScript {
+                        extension,
+                    })
+                    .map_err(TabError::from)?;
+                    Some(realm)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(realm) = adopted {
+            self.extension_worlds.insert(extension, realm);
+            return Ok(realm);
+        }
+        let isolated_world = Rc::new(RefCell::new(World::new_isolated(
+            &self.world.borrow(),
+            name.to_owned(),
+        )));
+        isolated_world
+            .borrow_mut()
+            .set_isolated_extension(extension);
+        let realm_id = isolated_world.borrow().realm_id();
+        let realm = crate::js::JsRealm::new(
+            &self.js_runtime,
+            Rc::clone(&isolated_world),
+            Arc::clone(&self.stop),
+        )
+        .map_err(TabError::from)?;
+        self.isolated_names
+            .entry(name.to_owned())
+            .or_insert(realm_id);
+        self.extension_worlds.insert(extension, realm_id);
+        self.isolated_js.insert(realm_id, (isolated_world, realm));
+        Ok(realm_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches this document against every installed declaration, once per document.
+    fn load_content_scripts(&mut self, url: &Url) {
+        if self.content_scripts_requested {
+            return;
+        }
+        self.content_scripts_requested = true;
+        let top_frame = self.shared.lock().tree.top_level(self.frame) == self.frame;
+        let request = ::extensions::ContentScriptRequest {
+            url: url.clone(),
+            top_frame,
+        };
+        let injections = self.services.document_content_scripts(self.frame, request);
+        for injection in injections {
+            if !injection.css.is_empty() {
+                self.content_style.push(injection.clone());
+            }
+            if !injection.js.is_empty() {
+                self.content_scripts.push(injection);
+            }
+        }
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — nothing waits on the document element when no script runs at document_start.
+        self.content_scripts_started = !self
+            .content_scripts
+            .iter()
+            .any(|injection| injection.run_at == ::extensions::RunAt::DocumentStart);
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS is installed before any script runs, in the user origin.
+    fn inject_content_script_styles(&mut self) {
+        let styles = std::mem::take(&mut self.content_style);
+        if styles.is_empty() {
+            return;
+        }
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — Chrome installs content script CSS as user-origin sheets; this document-level sheet keeps the user origin but attributes no owner.
+        let css = styles
+            .iter()
+            .flat_map(|injection| &injection.css)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let world = self.world.borrow();
+        let Some(mut parsed) = world.main_document_mut() else {
+            return;
+        };
+        let root = parsed.document.base.root_node().id;
+        let sheet = parsed
+            .document
+            .base
+            .make_stylesheet(&css, style::stylesheets::Origin::User);
+        parsed.document.base.add_stylesheet_for_node(sheet, root);
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — Chrome injects document_start when the parser creates the document element, before any page script.
+    fn run_document_start_content_scripts(&mut self) -> bool {
+        if self.content_scripts_started {
+            return false;
+        }
+        if !self.document_element_exists() {
+            return false;
+        }
+        self.run_content_scripts(::extensions::RunAt::DocumentStart);
+        true
+    }
+
+    fn document_element_exists(&self) -> bool {
+        let world = self.world.borrow();
+        let Some(parsed) = world.main_document() else {
+            return false;
+        };
+        let root = parsed.document.base.root_node().id;
+        crate::dom::namespaces::document_element_of(
+            &parsed.document,
+            crate::dom::tree::NodeId {
+                document: parsed.id,
+                node: root,
+            },
+        )
+        .is_some()
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time
+    fn run_content_scripts(&mut self, run_at: ::extensions::RunAt) {
+        if run_at == ::extensions::RunAt::DocumentStart {
+            self.content_scripts_started = true;
+        }
+        let scripts: Vec<::extensions::ContentScriptInjection> = self
+            .content_scripts
+            .iter()
+            .filter(|injection| injection.run_at == run_at)
+            .cloned()
+            .collect();
+        if scripts.is_empty() {
+            return;
+        }
+        self.content_scripts
+            .retain(|injection| injection.run_at != run_at);
+        for injection in scripts {
+            if injection.world == ::extensions::World::Main {
+                if !self.ensure_js_ok() {
+                    return;
+                }
+                for source in &injection.js {
+                    if self.js.as_ref().is_none_or(|js| js.eval(source).is_err()) {
+                        self.record_event(RendererEvent::ScriptFailed);
+                    }
+                }
+                self.adopt_js_work();
+                continue;
+            }
+            if !self.ensure_js_ok() {
+                return;
+            }
+            let Ok(realm) = self.ensure_extension_world(injection.extension, &injection.name)
+            else {
+                self.record_event(RendererEvent::ScriptFailed);
+                continue;
+            };
+            for source in &injection.js {
+                let failed = self
+                    .isolated_js
+                    .get(&realm)
+                    .is_none_or(|(_, js)| js.eval(source).is_err());
+                if failed {
+                    self.record_event(RendererEvent::ScriptFailed);
+                }
+            }
+            self.adopt_js_work();
+        }
     }
 
     pub(crate) fn execute_script_deadline(
@@ -2198,6 +2447,8 @@ impl Document {
         self::parser::start(&self.world, document);
         self.world.borrow().doc_mut().parser_active = true;
         self.stream_guard = Some(self.load_delay.guard());
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
+        self.inject_content_script_styles();
         // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — parser-inserted scripts need the realm before the first token.
         self.ensure_js_ok();
     }
@@ -2232,6 +2483,8 @@ impl Document {
             .unwrap_or_else(|| self.world.borrow().runtime.clock.monotonic());
         self.world.borrow_mut().set_time_origin(time_origin);
         self.reset_js_realm();
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the injections are fixed at document commit.
+        self.load_content_scripts(&head.url);
         // https://w3c.github.io/webappsec-csp/#create-violation-for-global
         self.csp.http_status = head.source.status();
         self.set_reporting_endpoints(head.source.reporting_endpoints());
@@ -2341,20 +2594,39 @@ impl Document {
         if let Some(document) = self.streaming_document() {
             // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser — a `document.open()` aborted the network parse; its remaining bytes are dead.
             if self::parser::network_open(&self.world, document) {
-                self::parser::push_network(&self.world, document, text);
-                self.drive_streaming_parser(document);
+                self.push_network_text(document, text);
             }
         } else if let Some(parse) = self.active_parse.as_mut() {
             parse.buffer.push_str(text);
         }
     }
 
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — while document_start scripts wait for the document element the parser reads the input in pieces, so it cannot build the rest of the document before them.
+    fn push_network_text(&mut self, document: u32, text: &str) {
+        let mut rest = text;
+        // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — a start tag ends at its own `>`, so feeding the input up to each `>` lets the parser stop exactly when the tree builder inserted the document element.
+        while !self.content_scripts_started && !rest.is_empty() {
+            let (piece, tail) = match rest.find('>') {
+                Some(end) => rest.split_at(end + 1),
+                None => (rest, ""),
+            };
+            self::parser::push_network(&self.world, document, piece);
+            self.drive_streaming_parser(document);
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            self::parser::push_network(&self.world, document, rest);
+            self.drive_streaming_parser(document);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_parser_in_turn(&self, document: u32, drive: ParserDrive) -> self::parser::Drive {
         let world = &self.world;
+        let start_pending = !self.content_scripts_started;
         let run = || match drive {
-            ParserDrive::Continue => self::parser::drive(world, document),
-            ParserDrive::FinishInput => self::parser::close_input(world, document),
+            ParserDrive::Continue => self::parser::drive(world, document, start_pending),
+            ParserDrive::FinishInput => self::parser::close_input(world, document, start_pending),
         };
         match self.js.as_ref() {
             Some(js) => js.with_parser_turn(run),
@@ -2363,16 +2635,33 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    fn drive_parser(&mut self, document: u32, drive: ParserDrive) {
+        loop {
+            let outcome = self.drive_parser_in_turn(document, drive);
+            if outcome == self::parser::Drive::DocumentElement
+                && self.run_document_start_content_scripts()
+            {
+                continue;
+            }
+            if outcome == self::parser::Drive::Finished {
+                // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the input can end without the parser reporting the document element, and document_start still runs before document_end.
+                self.run_document_start_content_scripts();
+            }
+            self.adopt_js_work();
+            self.deliver_mutations();
+            if outcome == self::parser::Drive::Finished {
+                self.finish_streaming_document(document);
+            }
+            return;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_streaming_parser(&mut self, document: u32) {
         if self.js.is_none() && !self.ensure_js_ok() {
             return;
         }
-        let outcome = self.drive_parser_in_turn(document, ParserDrive::Continue);
-        self.adopt_js_work();
-        self.deliver_mutations();
-        if outcome == self::parser::Drive::Finished {
-            self.finish_streaming_document(document);
-        }
+        self.drive_parser(document, ParserDrive::Continue);
     }
 
     pub(crate) fn end_body(&mut self) {
@@ -2384,12 +2673,7 @@ impl Document {
         self.parser_eof = true;
         if let Some(document) = self.streaming_document() {
             if self::parser::network_open(&self.world, document) {
-                let outcome = self.drive_parser_in_turn(document, ParserDrive::FinishInput);
-                self.adopt_js_work();
-                self.deliver_mutations();
-                if outcome == self::parser::Drive::Finished {
-                    self.finish_streaming_document(document);
-                }
+                self.drive_parser(document, ParserDrive::FinishInput);
             }
         } else {
             self.finish_parse();
@@ -2401,11 +2685,7 @@ impl Document {
         self.parser_eof = true;
         if let Some(document) = self.streaming_document() {
             if self::parser::network_open(&self.world, document) {
-                let outcome = self.drive_parser_in_turn(document, ParserDrive::FinishInput);
-                self.adopt_js_work();
-                if outcome == self::parser::Drive::Finished {
-                    self.finish_streaming_document(document);
-                }
+                self.drive_parser(document, ParserDrive::FinishInput);
             }
         } else {
             self.finish_parse();
@@ -2443,10 +2723,14 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
-    pub(crate) fn load_html(&mut self, input: &str) {
+    pub(crate) fn load_html(&mut self, input: &str, content_scripts: ContentScriptSource) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.reset_time_origin();
         self.reset_js_realm();
+        if content_scripts == ContentScriptSource::Match {
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the browser matches the new document's URL.
+            self.load_content_scripts(&self.url.clone());
+        }
         self.response.reset_for_parse();
         self.start_buffered_parser();
         if let Some(parse) = self.active_parse.as_mut() {
@@ -2572,6 +2856,8 @@ impl Document {
                 self.record_event(RendererEvent::ScriptFailed);
             }
         }
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_start runs after preload scripts, before any page script.
+        self.run_document_start_content_scripts();
     }
 
     // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — a preload runs with browser privileges or in a named sandbox.
@@ -2644,6 +2930,11 @@ impl Document {
         self.js = None;
         self.isolated_js.clear();
         self.isolated_names.clear();
+        self.extension_worlds.clear();
+        self.content_scripts.clear();
+        self.content_style.clear();
+        self.content_scripts_requested = false;
+        self.content_scripts_started = true;
     }
 
     fn reset_js_realm(&mut self) {
@@ -2731,7 +3022,7 @@ impl Document {
             doc.parser_active = false;
             doc.state.current_script = None;
             doc.state.html_parsers.clear();
-            doc.state.pending_inline_script = None;
+            doc.state.pending_parser_script = None;
             doc.state.pending_blocking_script = None;
             doc.state.deferred_parser_scripts.clear();
             doc.state.in_order_scripts.clear();
@@ -2855,6 +3146,14 @@ impl Document {
         if !self.world.borrow().win().init_scripts.borrow().is_empty() {
             return false;
         }
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — a content script needs a realm in every frame it matches.
+        if self
+            .content_scripts
+            .iter()
+            .any(|injection| !injection.js.is_empty())
+        {
+            return false;
+        }
         self.shared.lock().tree.parent(self.frame).is_some()
     }
 
@@ -2869,6 +3168,8 @@ impl Document {
             self.apply_viewport();
             self.install_policy();
             self.mark_parser_scripts();
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
+            self.inject_content_script_styles();
             if skip_js {
                 return true;
             }
@@ -4390,6 +4691,8 @@ impl Document {
             return;
         }
         self.dom_content_loaded_fired = true;
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_end runs after the DOM is complete and before DOMContentLoaded.
+        self.run_content_scripts(::extensions::RunAt::DocumentEnd);
         // https://html.spec.whatwg.org/multipage/parsing.html#the-end
         self.fire_js(crate::js::JsRealm::fire_dom_content_loaded);
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — apply the open reset before deciding whether this run still owns the document; otherwise the reset lands after the reopened document's end steps and readiness stays "loading" forever.
@@ -4398,6 +4701,8 @@ impl Document {
             return;
         }
         self.record_event(RendererEvent::Browser(BrowserEvent::DomContentLoaded));
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_idle runs after DOMContentLoaded.
+        self.run_content_scripts(::extensions::RunAt::DocumentIdle);
         // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
         self.adopt_pending_frames();
     }

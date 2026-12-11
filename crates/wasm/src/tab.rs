@@ -118,6 +118,7 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         | TabEvent::WorkerStarted { .. }
         | TabEvent::WorkerOwnerAdded { .. }
         | TabEvent::WorkerStopped { .. }
+        | TabEvent::ContentScriptWorld { .. }
         | TabEvent::Crashed => return None,
         TabEvent::NavigationStarted {
             url,

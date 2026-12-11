@@ -90,6 +90,8 @@ pub struct Session {
     lifecycle_events: bool,
     isolated_worlds: HashMap<(TabId, FrameId), Vec<String>>,
     isolated_contexts: HashMap<u64, (TabId, FrameId, String)>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated — a content-script world reports its frame's document origin, so the session remembers the last committed URL of every frame.
+    frame_urls: HashMap<(TabId, FrameId), String>,
     omit_background: HashMap<TabId, bool>,
     response_bodies: HashMap<String, (TabId, Vec<u8>)>,
     response_body_order: VecDeque<String>,
@@ -420,6 +422,7 @@ impl Session {
             frame_contexts: HashMap::new(),
             lifecycle_events: false,
             isolated_worlds: HashMap::new(),
+            frame_urls: HashMap::new(),
             isolated_contexts: HashMap::new(),
             omit_background: HashMap::new(),
             response_bodies: HashMap::new(),
@@ -1062,15 +1065,29 @@ impl Session {
             }
             TabEvent::FrameAttached { frame, parent, .. } => {
                 push_frame_attached(&mut messages, tab_id, frame, parent, sess);
-                self.replace_frame_contexts(&mut messages, tab_id, frame, "about:blank", sess);
+                self.frame_urls
+                    .insert((tab_id, frame), "about:blank".to_owned());
+                self.replace_frame_contexts(&mut messages, tab, frame, "about:blank", sess);
             }
             TabEvent::FrameNavigated { frame, parent, url } => {
                 push_frame_navigated(&mut messages, tab_id, frame, parent, &url, sess);
-                self.replace_frame_contexts(&mut messages, tab_id, frame, &url, sess);
+                self.frame_urls.insert((tab_id, frame), url.clone());
+                self.replace_frame_contexts(&mut messages, tab, frame, &url, sess);
             }
-            TabEvent::FrameDetached { frame, .. } => {
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+            TabEvent::ContentScriptWorld { frame, name, .. } => {
+                self.push_content_script_context(&mut messages, tab_id, frame, &name, sess);
+            }
+            TabEvent::FrameDetached {
+                frame, descendants, ..
+            } => {
                 push_frame_detached(&mut messages, tab_id, frame, sess);
                 self.destroy_frame_contexts(&mut messages, tab_id, frame, sess);
+                self.frame_urls.retain(|(owner, owner_frame), _| {
+                    *owner != tab_id
+                        || (*owner_frame != frame
+                            && !descendants.iter().any(|d| d.id == *owner_frame))
+                });
             }
             event @ TabEvent::ExceptionThrown { .. } => {
                 self.push_exception_event(&mut messages, tab_id, &event, timestamp, sess);
@@ -1364,7 +1381,9 @@ impl Session {
         };
         self.current_loaders.insert(tab_id, loader_id.clone());
         // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
-        self.push_execution_contexts(messages, tab_id, url, session);
+        self.frame_urls
+            .insert((tab_id, FrameId::MAIN), url.to_owned());
+        self.push_execution_contexts(messages, tab, url, session);
         let mut navigated = json!({
             "method": "Page.frameNavigated",
             "params": {"frame": {
@@ -1405,10 +1424,11 @@ impl Session {
     fn push_execution_contexts(
         &mut self,
         messages: &mut Vec<Value>,
-        tab_id: TabId,
+        tab: &TabHandle,
         url: &str,
         session: Option<&str>,
     ) {
+        let tab_id = tab.id();
         let mut cleared = json!({
             "method": "Runtime.executionContextsCleared",
             "params": {},
@@ -1432,17 +1452,29 @@ impl Session {
                 );
             }
         }
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — every extension world the document hosts has its own execution context.
+        for world in tab.content_scripts(FrameId::MAIN) {
+            self.create_frame_context(
+                messages,
+                tab_id,
+                FrameId::MAIN,
+                Some(&world.name),
+                url,
+                session,
+            );
+        }
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
     fn replace_frame_contexts(
         &mut self,
         messages: &mut Vec<Value>,
-        tab_id: TabId,
+        tab: &TabHandle,
         frame: FrameId,
         url: &str,
         session: Option<&str>,
     ) {
+        let tab_id = tab.id();
         self.destroy_frame_contexts(messages, tab_id, frame, session);
         self.create_frame_context(messages, tab_id, frame, None, url, session);
         if let Some(worlds) = self.isolated_worlds.get(&(tab_id, frame)).cloned() {
@@ -1450,6 +1482,36 @@ impl Session {
                 self.create_frame_context(messages, tab_id, frame, Some(&world), url, session);
             }
         }
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — every extension world the document hosts has its own execution context.
+        for world in tab.content_scripts(frame) {
+            self.create_frame_context(messages, tab_id, frame, Some(&world.name), url, session);
+        }
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
+    fn push_content_script_context(
+        &mut self,
+        messages: &mut Vec<Value>,
+        tab_id: TabId,
+        frame: FrameId,
+        world: &str,
+        session: Option<&str>,
+    ) {
+        let known = self
+            .isolated_contexts
+            .values()
+            .any(|(owner, owner_frame, name)| {
+                *owner == tab_id && *owner_frame == frame && name == world
+            });
+        if known {
+            return;
+        }
+        let url = self
+            .frame_urls
+            .get(&(tab_id, frame))
+            .cloned()
+            .unwrap_or_default();
+        self.create_frame_context(messages, tab_id, frame, Some(world), &url, session);
     }
 
     fn create_frame_context(
@@ -2191,10 +2253,14 @@ impl Session {
         self.subscribe_tab(tab, session)?;
         let url = tab.document_url(FrameId::MAIN).await.unwrap_or_default();
         let mut events = Vec::new();
-        self.replace_frame_contexts(&mut events, tab.id(), FrameId::MAIN, &url, session);
+        self.frame_urls
+            .insert((tab.id(), FrameId::MAIN), url.clone());
+        self.replace_frame_contexts(&mut events, tab, FrameId::MAIN, &url, session);
         let frames = tab.frames().await.unwrap_or_default();
         for frame in frames.into_iter().filter(|frame| frame.id != FrameId::MAIN) {
-            self.replace_frame_contexts(&mut events, tab.id(), frame.id, &frame.url, session);
+            self.frame_urls
+                .insert((tab.id(), frame.id), frame.url.clone());
+            self.replace_frame_contexts(&mut events, tab, frame.id, &frame.url, session);
         }
         self.events.extend(events);
         Ok(json!({}))
@@ -2494,6 +2560,7 @@ impl Session {
         self.isolated_worlds.retain(|(owner, _), _| *owner != id);
         self.isolated_contexts
             .retain(|_, (owner, _, _)| *owner != id);
+        self.frame_urls.retain(|(owner, _), _| *owner != id);
         self.compiled_scripts.retain(|_, (owner, _)| *owner != id);
         self.compiled_script_order
             .retain(|key| self.compiled_scripts.contains_key(key));

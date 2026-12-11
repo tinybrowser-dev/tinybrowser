@@ -336,7 +336,17 @@ pub enum ServiceCall {
     BrowsingContext(BrowsingContextCall),
     Messaging(MessagingCall),
     WebSocket(WebSocketCall),
-    Extension(::extensions::ExtensionApiCall),
+    // https://developer.chrome.com/docs/extensions/reference/api — the caller context and frame name the extension identity, which the browser validates.
+    Extension {
+        context: ::extensions::ExtensionContext,
+        frame: FrameId,
+        call: ::extensions::ExtensionApiCall,
+    },
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the renderer asks the browser which declared scripts a document runs.
+    ContentScripts {
+        frame: FrameId,
+        request: ::extensions::ContentScriptRequest,
+    },
     ServiceWorker(ServiceWorkerCall),
 }
 
@@ -550,6 +560,7 @@ pub enum ServiceReply {
     OpenedWindow(Option<renderer::OpenedWindow>),
     Prompt(renderer::PromptOutcome),
     Extension(::extensions::ExtensionApiReply),
+    ContentScripts(Vec<::extensions::ContentScriptInjection>),
     ServiceWorker(ServiceWorkerReply),
     Unit,
 }
@@ -621,11 +632,12 @@ impl ServiceReply {
             ServiceCall::BrowsingContext(BrowsingContextCall::UserPrompt { .. }) => {
                 ServiceReply::Prompt(renderer::PromptOutcome::Dismissed)
             }
-            ServiceCall::Extension(_) => {
+            ServiceCall::Extension { .. } => {
                 ServiceReply::Extension(::extensions::ExtensionApiReply::Error {
                     message: "extension APIs are unavailable".to_owned(),
                 })
             }
+            ServiceCall::ContentScripts { .. } => ServiceReply::ContentScripts(Vec::new()),
             ServiceCall::ServiceWorker(
                 ServiceWorkerCall::GetRegistration { .. } | ServiceWorkerCall::PostMessage { .. },
             ) => ServiceReply::ServiceWorker(ServiceWorkerReply::Unit),

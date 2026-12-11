@@ -3,10 +3,18 @@
 
 use std::collections::HashMap;
 
+use ::extensions::ExtensionId;
 use renderer::{ContextName, FrameId, FrameKind, SandboxFlags, SerializedOrigin};
 use url::Url;
 
 use crate::site::Site;
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — one isolated world per extension per frame, named after the extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentScriptWorld {
+    pub extension: ExtensionId,
+    pub name: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameInfo {
@@ -14,6 +22,7 @@ pub struct FrameInfo {
     pub parent: Option<FrameId>,
     pub url: String,
     pub name: Option<ContextName>,
+    pub content_scripts: Vec<ContentScriptWorld>,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +37,8 @@ struct FrameEntry {
     order: u64,
     // https://wicg.github.io/private-network-access/#integration-with-html
     space: Option<net::AddressSpace>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    content_scripts: Vec<ContentScriptWorld>,
 }
 
 // https://wicg.github.io/private-network-access/#integration-with-html
@@ -80,6 +91,8 @@ pub(crate) struct FrameTree {
     main: MainDocument,
     next_order: u64,
     children: HashMap<FrameId, FrameEntry>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    main_content_scripts: Vec<ContentScriptWorld>,
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
     detached: HashMap<FrameId, (u64, FrameInfo)>,
 }
@@ -93,6 +106,12 @@ impl FrameTree {
     // https://wicg.github.io/private-network-access/#integration-with-html
     pub(crate) fn commit_main_document(&mut self, url: &Url, space: MainSpace) {
         self.main = MainDocument::new(url, space, &self.main);
+        self.main_content_scripts.clear();
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — advancing the URL of the document already mounted keeps that document, so the worlds it hosts stay recorded.
+    pub(crate) fn advance_main_document(&mut self, url: &Url) {
+        self.main = MainDocument::new(url, MainSpace::Inherit, &self.main);
     }
 
     pub(crate) fn main_document(&self) -> MainDocument {
@@ -172,6 +191,7 @@ impl FrameTree {
                 self.main_url.clone()
             },
             name: main_name,
+            content_scripts: self.main_content_scripts.clone(),
         });
         let mut ordered: Vec<(FrameId, &FrameEntry)> = self
             .children
@@ -185,9 +205,30 @@ impl FrameTree {
                 parent: Some(entry.parent),
                 url: entry.url.clone(),
                 name: entry.name.clone(),
+                content_scripts: entry.content_scripts.clone(),
             });
         }
         out
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    pub(crate) fn set_content_scripts(&mut self, frame: FrameId, worlds: Vec<ContentScriptWorld>) {
+        if frame == FrameId::MAIN {
+            self.main_content_scripts = worlds;
+        } else if let Some(entry) = self.children.get_mut(&frame) {
+            entry.content_scripts = worlds;
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn content_scripts(&self, frame: FrameId) -> Vec<ContentScriptWorld> {
+        if frame == FrameId::MAIN {
+            self.main_content_scripts.clone()
+        } else {
+            self.children
+                .get(&frame)
+                .map_or_else(Vec::new, |entry| entry.content_scripts.clone())
+        }
     }
 
     pub(crate) fn ancestor_origins(&self, frame: FrameId) -> Vec<url::Origin> {
@@ -266,6 +307,7 @@ impl FrameTree {
                 name: None,
                 order,
                 space: None,
+                content_scripts: Vec::new(),
             },
         );
         true
@@ -292,6 +334,7 @@ impl FrameTree {
             entry.active = entry.creation.union(csp);
             entry.url = url.to_string();
             entry.space = Some(space);
+            entry.content_scripts.clear();
             if entry.active.origin_is_opaque() {
                 entry.origin = Some(url::Origin::new_opaque());
                 entry.site = None;
@@ -338,6 +381,7 @@ impl FrameTree {
                 parent: Some(entry.parent),
                 url: entry.url,
                 name: entry.name,
+                content_scripts: Vec::new(),
             };
             self.detached.insert(frame, (entry.order, info));
         }

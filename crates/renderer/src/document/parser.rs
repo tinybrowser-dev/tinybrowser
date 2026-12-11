@@ -12,6 +12,8 @@ pub(crate) enum Drive {
     Blocked,
     Idle,
     Finished,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the parser created the document element, so document_start scripts run before it prepares a page script.
+    DocumentElement,
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
@@ -171,7 +173,7 @@ pub(crate) fn open(
         doc.state.parser_end_pending.remove(&document);
         doc.state.active_parser_aborted = false;
         if doc.document == Some(document) {
-            doc.state.pending_inline_script = None;
+            doc.state.pending_parser_script = None;
             doc.state.pending_blocking_script = None;
             doc.state.deferred_parser_scripts.clear();
             doc.state.in_order_scripts.clear();
@@ -277,11 +279,15 @@ pub(crate) fn close(world: &Rc<RefCell<World>>, document: u32) -> Result<Drive, 
             return Ok(Drive::Blocked);
         }
     }
-    Ok(close_input(world, document))
+    Ok(close_input(world, document, false))
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#the-end
-pub(crate) fn close_input(world: &Rc<RefCell<World>>, document: u32) -> Drive {
+pub(crate) fn close_input(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    document_start_pending: bool,
+) -> Drive {
     {
         let world_ref = world.borrow();
         let mut doc = world_ref.doc_mut();
@@ -290,17 +296,22 @@ pub(crate) fn close_input(world: &Rc<RefCell<World>>, document: u32) -> Drive {
         };
         parser.close_network();
     }
-    drive(world, document)
+    drive(world, document, document_start_pending)
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
-pub(crate) fn drive(world: &Rc<RefCell<World>>, document: u32) -> Drive {
-    drive_input(world, document, Feed::All)
+pub(crate) fn drive(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    document_start_pending: bool,
+) -> Drive {
+    drive_input(world, document, Feed::All, document_start_pending)
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
 pub(crate) fn drive_script(world: &Rc<RefCell<World>>, document: u32) -> Drive {
-    drive_input(world, document, Feed::ScriptOnly)
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_start scripts have already run for any document a page script can call `document.write` on.
+    drive_input(world, document, Feed::ScriptOnly, false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -309,11 +320,16 @@ enum Feed {
     ScriptOnly,
 }
 
-fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed) -> Drive {
+fn drive_input(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    feed: Feed,
+    document_start_pending: bool,
+) -> Drive {
     loop {
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — handlers, base, meta and option selectedness must exist before a parser-inserted script runs.
         drain_inserted(world, document);
-        if let Some(pending) = take_pending_inline_script(world, document) {
+        if let Some(pending) = take_pending_parser_script(world, document) {
             if !prepare(world, document, pending) {
                 return Drive::Blocked;
             }
@@ -339,7 +355,18 @@ fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed) -> Drive {
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
         drain_inserted(world, document);
         match chunk {
+            ParseChunk::DocumentElement => {
+                // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_start runs as soon as the tree builder inserted the document element, before the parser reads a page script.
+                if document_start_pending {
+                    return Drive::DocumentElement;
+                }
+            }
             ParseChunk::Script(node) => {
+                if document_start_pending {
+                    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — the page script waits one drive so document_start scripts run before it.
+                    world.borrow().doc_mut().state.pending_parser_script = Some((document, node));
+                    return Drive::DocumentElement;
+                }
                 if !prepare(world, document, node) {
                     return Drive::Blocked;
                 }
@@ -355,15 +382,15 @@ fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed) -> Drive {
     }
 }
 
-fn take_pending_inline_script(
+fn take_pending_parser_script(
     world: &Rc<RefCell<World>>,
     document: u32,
 ) -> Option<blitz_traits::node_id::NodeId> {
     let world_ref = world.borrow();
     let mut doc = world_ref.doc_mut();
-    match doc.state.pending_inline_script {
+    match doc.state.pending_parser_script {
         Some((pending_document, node)) if pending_document == document => {
-            doc.state.pending_inline_script = None;
+            doc.state.pending_parser_script = None;
             Some(node)
         }
         _ => None,
@@ -413,7 +440,7 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
     match script {
         Script::Classic(ScriptElementSource::Inline { .. }) => {
             let Some(realm_context) = world.borrow().realm_context.clone() else {
-                world.borrow().doc_mut().state.pending_inline_script = Some((document, node.node));
+                world.borrow().doc_mut().state.pending_parser_script = Some((document, node.node));
                 return false;
             };
             // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script

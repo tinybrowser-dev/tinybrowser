@@ -21,6 +21,8 @@ pub struct DocumentHandle {
     elem_name: RefCell<Option<QualName>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     inserted: Rc<RefCell<Vec<NodeId>>>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
+    document_element: Rc<Cell<bool>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     current_line: Cell<u64>,
 }
@@ -32,6 +34,7 @@ impl DocumentHandle {
             id,
             elem_name: RefCell::new(None),
             inserted: Rc::new(RefCell::new(Vec::new())),
+            document_element: Rc::new(Cell::new(false)),
             current_line: Cell::new(1),
         }
     }
@@ -60,13 +63,23 @@ impl DocMutator for DocumentHandle {
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn on_node_inserted(&self, node: NodeId) {
         self.inserted.borrow_mut().push(node);
-        let script = self.with_mutator(|mutator| {
-            mutator
-                .doc
-                .get_node(node)
-                .and_then(|node| node.data.downcast_element())
-                .is_some_and(|element| element.name.local.as_str().eq_ignore_ascii_case("script"))
+        let (document_element, script) = self.with_mutator(|mutator| {
+            let Some(data) = mutator.doc.get_node(node) else {
+                return (false, false);
+            };
+            let Some(element) = data.data.downcast_element() else {
+                return (false, false);
+            };
+            let name = element.name.local.as_str();
+            (
+                name.eq_ignore_ascii_case("html")
+                    && data.parent == Some(mutator.doc.root_node().id),
+                name.eq_ignore_ascii_case("script"),
+            )
         });
+        if document_element {
+            self.document_element.set(true);
+        }
         if !script {
             return;
         }
@@ -90,6 +103,8 @@ const MAX_PENDING_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
 
 pub enum ParseChunk {
     Script(NodeId),
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode — the tree builder inserted the document element; the input stream waits here.
+    DocumentElement,
     Idle,
 }
 
@@ -97,6 +112,8 @@ pub struct HtmlParser {
     tokenizer: Tokenizer<TreeBuilder<NodeId, DocumentHtmlParser<DocumentHandle>>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     inserted: Rc<RefCell<Vec<NodeId>>>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
+    document_element: Rc<Cell<bool>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     network_input: BufferQueue,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
@@ -124,6 +141,7 @@ impl HtmlParser {
 
     #[must_use]
     fn with_kind(handle: DocumentHandle, script_created: bool, scripting_enabled: bool) -> Self {
+        let document_element = Rc::clone(&handle.document_element);
         let opts = ParseOpts {
             tokenizer: TokenizerOpts::default(),
             tree_builder: TreeBuilderOpts {
@@ -139,6 +157,7 @@ impl HtmlParser {
         Self {
             tokenizer: blitz_html::streaming_tokenizer(handle, opts),
             inserted,
+            document_element,
             network_input: BufferQueue::default(),
             script_input: BufferQueue::default(),
             network_closed: false,
@@ -188,7 +207,11 @@ impl HtmlParser {
             }
             match self.tokenizer.feed(queue) {
                 TokenizerResult::Script(node) => return ParseChunk::Script(node),
-                TokenizerResult::Done | TokenizerResult::EncodingIndicator(_) => {}
+                TokenizerResult::Done | TokenizerResult::EncodingIndicator(_) => {
+                    if self.take_document_element() {
+                        return ParseChunk::DocumentElement;
+                    }
+                }
             }
         }
     }
@@ -202,6 +225,12 @@ impl HtmlParser {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pub fn close_network(&mut self) {
         self.network_closed = true;
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
+    #[must_use]
+    pub fn take_document_element(&self) -> bool {
+        self.document_element.replace(false)
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
