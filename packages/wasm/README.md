@@ -70,12 +70,12 @@ const browser = await createTinyBrowser({
   transport: createNodeTransport(),
 });
 
-const context = browser.createContext({
+const context = browser.createUserContext({
   identity: { userAgent: "my-agent/1.0" },
 });
-const tab = context.openTab();
+const tab = context.createTab();
 
-const result = await tab.goto("https://example.com/", {
+const result = await tab.navigate("https://example.com/", {
   waitUntil: "load",
   timeoutMs: 20_000,
 });
@@ -89,6 +89,13 @@ browser.dispose();
 `{ userAgent: "..." }` for a literal `User-Agent` value. The two presets move
 the `User-Agent` header, the client hints, and the `navigator` values together;
 a custom string sets only the header.
+
+`createTinyBrowser` also accepts the daemon option set: `profile` (default
+`"default"`), `identity`, `userAgent`, `proxy`, `resolve`, `tlsCa`, `logLevel`
+(default `"info"`), and `rendererRequestTimeoutMs`. Validation and defaults match
+`tinybrowser daemon serve`. The wasm surface has no native socket, so `proxy`,
+`resolve`, and `tlsCa` are accepted by the type and rejected with an error naming
+the option and the `wasm` surface.
 
 `createNodeTransport` uses global `fetch`. To inject another implementation,
 pass `{ fetch }`. Keep the directory containing `core.wasm` intact. The glue
@@ -122,8 +129,8 @@ const browser = await createTinyBrowser({
   }),
 });
 
-const tab = browser.createContext().openTab();
-await tab.goto("https://example.com/");
+const tab = browser.createUserContext().createTab();
+await tab.navigate("https://example.com/");
 ```
 
 Copy the contents of `dist/wasm/` to the `baseUrl` you pass. Both loaders are
@@ -157,9 +164,9 @@ export default {
     });
 
     const tab = browser
-      .createContext()
-      .openTab();
-    await tab.goto("https://example.com/");
+      .createUserContext()
+      .createTab();
+    await tab.navigate("https://example.com/");
     const title = tab.title();
     browser.dispose();
     return new Response(title);
@@ -187,8 +194,8 @@ Storage and history are plain JSON-serializable values. Persist them wherever
 you like. The driver never writes to disk or `localStorage` on its own.
 
 ```ts
-const context = browser.createContext({ storageState });
-const tab = context.openTab();
+const context = browser.createUserContext({ storageState });
+const tab = context.createTab();
 await tab.restoreTabState(tabState);
 
 // Later:
@@ -213,7 +220,7 @@ Both `parseStorageState` and `parseTabState` validate unknown input and throw
 
 ## Navigation
 
-`goto`, `mount`, `back`, `forward`, `reload`, and `restoreTabState` return a
+`navigate`, `setContent`, `traverseHistory`, `reload`, and `restoreTabState` return a
 `NavigationResult`:
 
 ```ts
@@ -264,10 +271,10 @@ post-load boot, including a boot request's timeout, before it returns. Pass
 
 Lower-level controls are available when the high-level pump does not fit:
 `tab.step()`, `tab.raw`, `tab.dispatchInput()`, `tab.lastResponse()`,
-`tab.addInitScript()`, `tab.setViewport()`, `tab.eval()`, and
-`tab.evalBounded(source, timeoutMs)`.
+`tab.addPreloadScript()`, `tab.setViewport()`, `tab.evaluate()`, and
+`tab.evaluate(source, { timeoutMs })`.
 
-`addInitScript(script)` runs `script` before every document the context or tab
+`addPreloadScript(script)` runs `script` before every document the context or tab
 mounts. A tab runs the context scripts first, then its own scripts, then the
 document's own scripts.
 
@@ -277,7 +284,7 @@ the stored viewport to every mount until the next call changes it.
 `setDeviceScaleFactor(value)` sets the tab's device pixels per CSS pixel. It
 must be a positive finite number and defaults to `1`. The factor drives
 `window.devicePixelRatio`, `resolution` media queries, and `srcset` density
-selection. `render()` and `screenshot()` output is scaled by it and rounded to
+selection. `render()` and `captureScreenshot()` output is scaled by it and rounded to
 device pixels; screenshot clips stay in CSS pixels.
 
 `dispatchInput` accepts `pointer-move`, `pointer-down`, `pointer-up`,
@@ -337,7 +344,7 @@ import font files can embed the bytes as base64 text and decode them, as
 connect the official `playwright-core` over CDP instead.
 
 Each facade object exposes `.raw` for the driver below it: `browser.raw` is the
-`TinyBrowser`, `context.raw` is the `BrowserContext`, and `page.raw` is the
+`TinyBrowser`, `context.raw` is the `UserContext`, and `page.raw` is the
 `BrowserTab`.
 
 ## Fetch transports
