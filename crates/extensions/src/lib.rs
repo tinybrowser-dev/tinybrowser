@@ -1,4 +1,5 @@
 mod api;
+mod content_script;
 mod crx;
 mod error;
 mod i18n;
@@ -17,13 +18,15 @@ mod fixture;
 
 pub use api::{
     Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall,
-    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, I18nApiCall,
-    InstallReason, InstalledDetails, MessageSender, PermissionsApiCall, PermissionsApiEvent,
-    PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
-    StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, TabActionCountUpdate,
-    TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions,
-    UpdateStaticRulesOptions, WakeableEvent,
+    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+    ExtensionContext, I18nApiCall, InstallReason, InstalledDetails, MessageSender,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
+    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
+    StorageValueChange, StructuredValue, TabActionCountUpdate, TestApiCall, TestApiEvent,
+    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
+    WakeableEvent,
 };
+pub use content_script::{ContentScriptInjection, ContentScriptRequest};
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};
 pub use error::{
     CrxError, ExtensionIdError, I18nError, InstallError, ManifestError, MatchPatternError,

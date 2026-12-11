@@ -481,18 +481,19 @@ pub(crate) async fn on_tab_created(state: &Arc<BidiState>, tab_id: TabId) {
 
 // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
 pub(crate) async fn register_existing(state: &Arc<BidiState>, tab: &TabHandle) {
-    let mut frames = tab.frames().await.map_or_else(
-        |_| Vec::new(),
-        |frames| frames.into_iter().map(|f| f.id).collect::<Vec<_>>(),
-    );
+    let infos = tab.frames().await.unwrap_or_default();
+    let mut frames = infos.iter().map(|f| f.id).collect::<Vec<_>>();
     if !frames.contains(&FrameId::MAIN) {
         frames.insert(0, FrameId::MAIN);
     }
-    state
-        .realms
-        .lock()
-        .await
-        .register_documents(tab.id(), &frames);
+    let mut realms = state.realms.lock().await;
+    realms.register_documents(tab.id(), &frames);
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    for info in infos {
+        for world in info.content_scripts {
+            let _ = realms.sandbox(tab.id(), info.id, &world.name);
+        }
+    }
 }
 
 pub(crate) async fn on_tab_closed(
@@ -502,6 +503,37 @@ pub(crate) async fn on_tab_closed(
 ) {
     let destroyed = state.realms.lock().await.remove_tab(tab_id);
     emit_destroyed(state, tab_id, user_context, destroyed).await;
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — the browser records which extension worlds a frame hosts at document commit, so a realm exists for each one.
+async fn document_worlds(tab: &TabHandle, frame: FrameId) -> Vec<String> {
+    tab.frames().await.map_or_else(
+        |_| Vec::new(),
+        |frames| {
+            frames
+                .into_iter()
+                .find(|info| info.id == frame)
+                .map_or_else(Vec::new, |info| {
+                    info.content_scripts
+                        .into_iter()
+                        .map(|world| world.name)
+                        .collect()
+                })
+        },
+    )
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a content-script world is a named window realm, as Chrome reports it.
+pub(crate) async fn on_content_script_world(
+    state: &Arc<BidiState>,
+    tab: &TabHandle,
+    frame: FrameId,
+    name: &str,
+) {
+    let (realm, created) = state.realms.lock().await.sandbox(tab.id(), frame, name);
+    if created {
+        emit_created(state, tab, frame, &realm, Some(name)).await;
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
@@ -519,6 +551,9 @@ pub(crate) async fn on_document_committed(state: &Arc<BidiState>, tab: &TabHandl
     };
     emit_destroyed(state, tab_id, tab.user_context(), destroyed).await;
     emit_created(state, tab, frame, &realm, None).await;
+    for name in document_worlds(tab, frame).await {
+        on_content_script_world(state, tab, frame, &name).await;
+    }
 }
 
 pub(crate) async fn on_frame_attached(state: &Arc<BidiState>, tab: &TabHandle, frame: FrameId) {

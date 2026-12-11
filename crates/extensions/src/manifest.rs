@@ -110,14 +110,14 @@ pub struct BackgroundManifest {
     pub module: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RunAt {
     DocumentStart,
     DocumentEnd,
     DocumentIdle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum World {
     Isolated,
     Main,

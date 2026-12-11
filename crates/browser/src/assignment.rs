@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use ::extensions::ExtensionId;
 use tokio::sync::mpsc;
 
 use crate::actor::TabId;
@@ -70,7 +71,8 @@ pub(crate) struct Assignment {
     // https://websockets.spec.whatwg.org/#concept-websocket-connection — the assignment owns its sockets, so releasing it drops every command sender and ends the drivers.
     pub(crate) websockets: Arc<crate::websocket::WebSocketRegistry>,
     subscribers: Mutex<Vec<mpsc::Sender<RendererWake>>>,
-    _extension_events: Option<crate::extension::ExtensionEventSubscription>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web document that hosts a content script listens for that extension's events, one subscription per hosted extension.
+    extension_events: Mutex<BTreeMap<ExtensionId, crate::extension::ExtensionEventSubscription>>,
 }
 
 impl Assignment {
@@ -170,6 +172,31 @@ impl Assignment {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .updated(self.process.id, key, sites);
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a document that hosts a content script listens for that extension's events.
+    pub(crate) fn subscribe_content_script(&self, extension: ExtensionId) {
+        let mut events = self
+            .extension_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if events.contains_key(&extension) {
+            return;
+        }
+        let process = Arc::clone(&self.process);
+        let id = self.id;
+        let subscription = self.partition.extensions.hub().subscribe(
+            extension,
+            id,
+            Box::new(move |event| {
+                process.notify_lossy(HostNotice::ExtensionEvent {
+                    extension,
+                    target: id,
+                    event: event.clone(),
+                })
+            }),
+        );
+        events.insert(extension, subscription);
     }
 
     pub(crate) async fn request(&self, command: RendererCommand) -> Result<Reply, TabError> {
@@ -382,27 +409,34 @@ impl AssignmentRegistry {
         partition: PartitionServices,
     ) -> Arc<Assignment> {
         let id = RendererAssignmentId::new(self.next.fetch_add(1, Ordering::Relaxed));
-        let extension_events = match site {
+        let extension_events = Mutex::new(BTreeMap::new());
+        match site {
             // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker is a task queue, not a context hub subscriber, so the browser hands its events to the broker.
             Site::Extension(extension)
                 if !matches!(&client, AssignmentClient::ServiceWorker { .. }) =>
             {
                 // https://developer.chrome.com/docs/extensions/reference/api — each extension context listens for itself, so a broadcast counts contexts, not renderers.
                 let process = Arc::clone(&process);
-                Some(partition.extensions.hub().subscribe(
-                    extension,
-                    id,
-                    Box::new(move |event| {
-                        process.notify_lossy(HostNotice::ExtensionEvent {
+                extension_events
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        extension,
+                        partition.extensions.hub().subscribe(
                             extension,
-                            target: id,
-                            event: event.clone(),
-                        })
-                    }),
-                ))
+                            id,
+                            Box::new(move |event| {
+                                process.notify_lossy(HostNotice::ExtensionEvent {
+                                    extension,
+                                    target: id,
+                                    event: event.clone(),
+                                })
+                            }),
+                        ),
+                    );
             }
-            Site::Extension(_) | Site::Tuple(_) | Site::Opaque(_) => None,
-        };
+            Site::Extension(_) | Site::Tuple(_) | Site::Opaque(_) => {}
+        }
         let assignment = Arc::new(Assignment {
             id,
             process,
@@ -413,7 +447,7 @@ impl AssignmentRegistry {
             partition,
             websockets: Arc::new(crate::websocket::WebSocketRegistry::default()),
             subscribers: Mutex::new(Vec::new()),
-            _extension_events: extension_events,
+            extension_events,
         });
         self.live
             .lock()

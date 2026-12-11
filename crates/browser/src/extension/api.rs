@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use ::extensions::{
-    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall,
-    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionId, ExtensionPackage,
-    I18nApiCall, InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
-    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
-    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
-    StorageValueChange, StructuredValue, TestApiCall, TestApiEvent, TestMatchRequest,
-    UpdateRuleOptions, WakeableEvent,
+    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ContentScriptInjection,
+    ContentScriptRequest, DeclarativeNetRequestApiCall, ExtensionApiCall, ExtensionApiEvent,
+    ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails,
+    MatchPattern, MessageSender, Method, Permission, PermissionsApiCall, PermissionsApiEvent,
+    PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
+    StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, TestApiCall, TestApiEvent,
+    TestMatchRequest, UpdateRuleOptions, WakeableEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -61,6 +61,15 @@ pub(crate) enum ExtensionContextKind {
     Document,
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — AddLazyListener accepts a service-worker listener from that extension's own worker only
     ServiceWorker,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a content script runs in a world the browser recorded for the frame it speaks for.
+    ContentScript,
+}
+
+impl ExtensionContextKind {
+    #[must_use]
+    fn is_content_script(self) -> bool {
+        matches!(self, Self::ContentScript)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +77,7 @@ pub(crate) struct ExtensionCaller {
     pub(crate) extension: ExtensionId,
     pub(crate) assignment: RendererAssignmentId,
     pub(crate) tab: Option<u64>,
+    pub(crate) frame: Option<u64>,
     pub(crate) url: Option<String>,
     pub(crate) kind: ExtensionContextKind,
 }
@@ -281,6 +291,45 @@ impl ExtensionApi {
         }
     }
 
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches every installed declaration against the document and resolves the file bodies.
+    pub(crate) fn content_scripts(
+        &self,
+        request: &ContentScriptRequest,
+        initiator: Option<&Url>,
+    ) -> Vec<ContentScriptInjection> {
+        let mut injections = Vec::new();
+        for installed in self.registry.installed() {
+            let Some(package) = self.registry.package(installed.id) else {
+                continue;
+            };
+            let manifest = package.manifest();
+            for script in &manifest.content_scripts {
+                // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a statically declared script is authorized by its own match patterns, not by host permissions; Chrome runs it on every matching document.
+                if !request.matches(script, initiator) {
+                    continue;
+                }
+                let (Some(js), Some(css)) = (
+                    resolve_sources(&package, &script.js),
+                    resolve_sources(&package, &script.css),
+                ) else {
+                    continue;
+                };
+                if js.is_empty() && css.is_empty() {
+                    continue;
+                }
+                injections.push(ContentScriptInjection {
+                    extension: installed.id,
+                    name: package.display_name(),
+                    run_at: script.run_at,
+                    world: script.world,
+                    js,
+                    css,
+                });
+            }
+        }
+        injections
+    }
+
     #[must_use]
     pub(crate) fn test_enabled(&self) -> bool {
         self.test_enabled
@@ -347,6 +396,11 @@ impl ExtensionApi {
         caller: &ExtensionCaller,
         call: ExtensionApiCall,
     ) -> ExtensionApiReply {
+        if caller.kind.is_content_script() && !content_script_allows(&call) {
+            return ExtensionApiReply::Error {
+                message: "This API is not available to content scripts.".to_owned(),
+            };
+        }
         match call {
             ExtensionApiCall::Runtime(call) => self.runtime(caller, call),
             ExtensionApiCall::Storage(call) => self.storage(caller, call),
@@ -990,6 +1044,7 @@ impl ExtensionApi {
                 .and_then(|url| Url::parse(url).ok())
                 .map(|url| web_origin::serialize(&web_origin::from_url(&url))),
             tab: caller.tab,
+            frame_id: caller.frame,
         }
     }
 
@@ -1627,6 +1682,40 @@ pub(crate) fn extension_url(extension: ExtensionId, path: &str) -> String {
     format!("{}/{}", extension.host(), path.trim_start_matches('/'))
 }
 
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a declared path is relative to the extension root; a missing or non-UTF-8 file fails that declaration.
+fn resolve_sources(package: &ExtensionPackage, paths: &[String]) -> Option<Vec<String>> {
+    paths
+        .iter()
+        .map(|path| {
+            let path = path.trim_start_matches('/');
+            let bytes = package.resource(path)?;
+            std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
+        })
+        .collect()
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script reaches runtime messaging and the extension's own storage, and nothing else.
+fn content_script_allows(call: &ExtensionApiCall) -> bool {
+    match call {
+        ExtensionApiCall::Runtime(call) => matches!(
+            call,
+            RuntimeApiCall::GetManifest
+                | RuntimeApiCall::GetUrl { .. }
+                | RuntimeApiCall::SendMessage { .. }
+                | RuntimeApiCall::SendResponse { .. }
+                | RuntimeApiCall::Connect { .. }
+                | RuntimeApiCall::PostPortMessage { .. }
+                | RuntimeApiCall::DisconnectPort { .. }
+        ),
+        ExtensionApiCall::Storage(_) | ExtensionApiCall::I18n(_) | ExtensionApiCall::Test(_) => {
+            true
+        }
+        ExtensionApiCall::Alarms(_)
+        | ExtensionApiCall::Permissions(_)
+        | ExtensionApiCall::DeclarativeNetRequest(_) => false,
+    }
+}
+
 fn platform_info() -> StructuredValue {
     let os = match std::env::consts::OS {
         "macos" => "mac",
@@ -2033,6 +2122,7 @@ mod tests {
             extension,
             assignment: RendererAssignmentId::new(assignment),
             tab: Some(assignment + 10),
+            frame: Some(0),
             url: Some(format!("{}/page.html", extension.host())),
             kind: ExtensionContextKind::Document,
         }
@@ -2210,6 +2300,36 @@ mod tests {
             }),
         ));
         assert!(!api.worker_listens(id, &ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup)));
+    }
+
+    #[tokio::test]
+    async fn a_content_script_kind_gets_only_the_documented_subset() {
+        let (api, id) = api().await;
+        let mut script = caller(id, 1);
+        script.kind = ExtensionContextKind::ContentScript;
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — the single caller kind decides every gate.
+        for call in [
+            ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage),
+            ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
+                event: WakeableEvent::RuntimeStartup,
+                added: true,
+            }),
+            ExtensionApiCall::Alarms(AlarmsApiCall::GetAll),
+        ] {
+            let reply = api.dispatch(&script, call);
+            assert!(
+                matches!(reply, ExtensionApiReply::Error { .. }),
+                "{reply:?}"
+            );
+        }
+        assert!(!api.worker_listens(id, &ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup)));
+        assert!(matches!(
+            api.dispatch(
+                &script,
+                ExtensionApiCall::Runtime(RuntimeApiCall::GetManifest)
+            ),
+            ExtensionApiReply::Value(_)
+        ));
     }
 
     #[tokio::test]

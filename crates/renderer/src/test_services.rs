@@ -513,10 +513,23 @@ impl MessagingHost for NullServices {
 }
 
 impl crate::protocol::ExtensionHost for NullServices {
-    fn extension_call(&self, _call: crate::ExtensionApiCall) -> crate::ExtensionApiReply {
+    fn extension_call(
+        &self,
+        _context: crate::ExtensionContext,
+        _frame: FrameId,
+        _call: crate::ExtensionApiCall,
+    ) -> crate::ExtensionApiReply {
         crate::ExtensionApiReply::Error {
             message: "extension APIs are unavailable".to_owned(),
         }
+    }
+
+    fn document_content_scripts(
+        &self,
+        _frame: FrameId,
+        _request: crate::ContentScriptRequest,
+    ) -> Vec<crate::ContentScriptInjection> {
+        Vec::new()
     }
 }
 

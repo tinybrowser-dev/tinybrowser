@@ -5,6 +5,13 @@ use serde::{Deserialize, Serialize};
 use crate::id::ExtensionId;
 use crate::net_request::{Method, ResourceType};
 
+// https://developer.chrome.com/docs/extensions/reference/api — the browser names the extension context from where the call was made, never from a value the renderer supplies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtensionContext {
+    Page,
+    ContentScript { extension: ExtensionId },
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtensionApiCall {
@@ -357,6 +364,7 @@ pub struct MessageSender {
     pub url: Option<String>,
     pub origin: Option<String>,
     pub tab: Option<u64>,
+    pub frame_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -751,6 +759,17 @@ impl MessageSender {
                 reason = "a tab id is far below the 2^53 a JavaScript number represents exactly"
             )]
             object.insert("tab".to_owned(), StructuredValue::Number(tab as f64));
+        }
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — a message from a content script names the frame it ran in.
+        if let Some(frame_id) = self.frame_id {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a frame id is far below the 2^53 a JavaScript number represents exactly"
+            )]
+            object.insert(
+                "frameId".to_owned(),
+                StructuredValue::Number(frame_id as f64),
+            );
         }
         StructuredValue::Object(object)
     }

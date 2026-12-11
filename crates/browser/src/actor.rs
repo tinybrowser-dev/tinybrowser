@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::SHUTDOWN_TIMEOUT;
 use crate::wire::{Command as RendererCommand, Reply};
+use ::extensions::ExtensionId;
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
     Mount, Override, RemoteValue, RendererEvent, ResourceLimit, ResponseHead, ScriptInstallTiming,
@@ -159,6 +160,12 @@ pub enum TabEvent {
         url: String,
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed — destroyed descendants in creation order.
         descendants: Vec<crate::FrameInfo>,
+    },
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a frame gained an extension's isolated world.
+    ContentScriptWorld {
+        frame: FrameId,
+        extension: ExtensionId,
+        name: String,
     },
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-domContentLoaded
     FrameDomContentLoaded {
@@ -521,6 +528,7 @@ pub struct TabHandle {
     user_context: UserContextId,
     client: TabClient,
     closed: Arc<AtomicBool>,
+    tabs: crate::browser::TabRegistry,
 }
 
 pub struct ExecuteScriptOptions<'a> {
@@ -544,6 +552,12 @@ impl TabHandle {
     #[must_use]
     pub fn user_context(&self) -> &UserContextId {
         &self.user_context
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    #[must_use]
+    pub fn content_scripts(&self, frame: FrameId) -> Vec<crate::frames::ContentScriptWorld> {
+        self.tabs.content_scripts(self.id, frame)
     }
 
     pub async fn load_html(&self, html: &str) -> Result<(), TabError> {
@@ -997,6 +1011,7 @@ impl TabTask {
             user_context: tab.user_context.clone(),
             client,
             closed: Arc::clone(&closed),
+            tabs: runtime.tabs.clone(),
         };
         let tab = Tab::new(
             id,
@@ -1031,6 +1046,7 @@ impl TabTask {
                 user_context: UserContextId::default_context(),
                 client,
                 closed: Arc::new(AtomicBool::new(false)),
+                tabs: crate::browser::TabRegistry::new(),
             },
             deliveries,
             notifier,
@@ -2184,8 +2200,8 @@ impl Tab {
         if url.scheme() != "about" {
             self.document_origin = web_origin::from_url(&url);
         }
-        self.tabs
-            .commit_main_document(self.id, &url, MainSpace::Inherit)?;
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the document was mounted and committed already, so this only advances its URL record.
+        self.tabs.advance_main_document(self.id, &url)?;
         self.tabs.set_main_url(self.id, url.to_string())?;
         self.document_url = url;
         Ok(())

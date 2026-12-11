@@ -1842,16 +1842,41 @@ pub trait MessagingHost: Send + Sync + 'static {
 
 // https://developer.chrome.com/docs/extensions/reference/api — every chrome.* call is one typed request to the browser, which owns the extension state and the caller identity.
 pub trait ExtensionHost: Send + Sync + 'static {
-    fn extension_call(&self, call: extensions::ExtensionApiCall) -> extensions::ExtensionApiReply;
+    fn extension_call(
+        &self,
+        context: extensions::ExtensionContext,
+        frame: FrameId,
+        call: extensions::ExtensionApiCall,
+    ) -> extensions::ExtensionApiReply;
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the declared scripts and returns the typed injections for one document.
+    fn document_content_scripts(
+        &self,
+        frame: FrameId,
+        request: extensions::ContentScriptRequest,
+    ) -> Vec<extensions::ContentScriptInjection>;
 }
 
 pub struct NoExtensionHost;
 
 impl ExtensionHost for NoExtensionHost {
-    fn extension_call(&self, _call: extensions::ExtensionApiCall) -> extensions::ExtensionApiReply {
+    fn extension_call(
+        &self,
+        _context: extensions::ExtensionContext,
+        _frame: FrameId,
+        _call: extensions::ExtensionApiCall,
+    ) -> extensions::ExtensionApiReply {
         extensions::ExtensionApiReply::Error {
             message: "extension APIs are unavailable".to_owned(),
         }
+    }
+
+    fn document_content_scripts(
+        &self,
+        _frame: FrameId,
+        _request: extensions::ContentScriptRequest,
+    ) -> Vec<extensions::ContentScriptInjection> {
+        Vec::new()
     }
 }
 

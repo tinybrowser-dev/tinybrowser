@@ -5,6 +5,8 @@
     return;
   }
   const userActivationActive = host.__tbUserActivationActive;
+  // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script sees a smaller chrome.* surface than an extension page.
+  const contentScript = host.__tbContentScript === true;
 
   const kNoSignature = (namespace, method) =>
     new TypeError(`Error in invocation of chrome.${namespace}.${method}(...): No matching signature.`);
@@ -135,7 +137,9 @@
   }
 
   const runtime = {
-    id: location.host,
+    id: (typeof host.__tbExtensionId === 'string' && host.__tbExtensionId !== '')
+      ? host.__tbExtensionId
+      : location.host,
     get lastError() {
       return lastError === null ? undefined : lastError;
     },
@@ -438,7 +442,18 @@
     },
   };
 
-  const chrome = { runtime, storage, i18n, alarms, permissions };
+  const chrome = contentScript
+    ? { runtime, storage, i18n }
+    : { runtime, storage, i18n, alarms, permissions };
+
+  if (contentScript) {
+    for (const name of [
+      'setUninstallURL', 'openOptionsPage', 'reload', 'getPlatformInfo',
+      'onInstalled', 'onStartup',
+    ]) {
+      delete runtime[name];
+    }
+  }
 
   // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
   function dnrObject(value) {
@@ -530,14 +545,15 @@
     },
   };
 
-  // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — the namespace is exposed only when the manifest declares one of the DNR permissions; the browser re-checks the grant on every call
+  // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — the namespace is exposed only when the manifest declares one of the DNR permissions; the browser re-checks the grant on every call, and a content script never sees the namespace
   const manifest = call('runtime', 'getManifest', []);
   const declaredPermissions =
       manifest.status === 'value' && Array.isArray(manifest.value.permissions)
         ? manifest.value.permissions
         : [];
-  if (declaredPermissions.indexOf('declarativeNetRequest') !== -1 ||
-      declaredPermissions.indexOf('declarativeNetRequestWithHostAccess') !== -1) {
+  if (!contentScript &&
+      (declaredPermissions.indexOf('declarativeNetRequest') !== -1 ||
+       declaredPermissions.indexOf('declarativeNetRequestWithHostAccess') !== -1)) {
     chrome.declarativeNetRequest = declarativeNetRequest;
   }
 
@@ -1080,7 +1096,7 @@
   });
 
   // https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup — the shim installs before the page scripts, so the event waits one task for the listeners to register.
-  setTimeout(() => {
+  if (!contentScript) setTimeout(() => {
     const startup = call('runtime', 'takeStartupEvents', []);
     if (startup.status !== 'value' || !Array.isArray(startup.value)) {
       return;

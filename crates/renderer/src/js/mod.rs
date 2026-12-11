@@ -52,6 +52,8 @@ use rquickjs::{
 };
 use url::Url;
 
+use ::extensions::ExtensionContext;
+
 use crate::protocol::{
     ConsoleLevel, DialRequest, FrameId, ReferrerRequest, RequestPolicy, TargetName, WebSocketId,
     WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
@@ -2219,12 +2221,28 @@ impl JsRealm {
                 }
                 Self::capture_event_ctors(&ctx, &world);
             }
-            if is_extension_world(&world) {
-                crate::js::extension::install(&ctx, &world)?;
-                bridge::evaluate_shim(&ctx, &EXTENSION_API_SHIM)?;
+            if let Some(context) = extension_context(&world) {
+                Self::install_extension_api_ctx(&ctx, &world, context)?;
             }
             Ok(())
         })
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a sandbox world adopted by an extension gains the chrome.* surface of that extension.
+    pub(crate) fn install_extension_api(&self, context: ExtensionContext) -> Result<(), JsError> {
+        let world = self.world.clone();
+        self.context
+            .with(|ctx| Self::install_extension_api_ctx(&ctx, &world, context))
+    }
+
+    fn install_extension_api_ctx(
+        ctx: &Ctx<'_>,
+        world: &Rc<RefCell<World>>,
+        context: ExtensionContext,
+    ) -> Result<(), JsError> {
+        crate::js::extension::install(ctx, world, context)?;
+        bridge::evaluate_shim(ctx, &EXTENSION_API_SHIM)?;
+        Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
@@ -2247,9 +2265,8 @@ impl JsRealm {
             // https://html.spec.whatwg.org/multipage/workers.html#apis-available-to-workers
             crate::js::canvas::install(&ctx)?;
             bridge::evaluate_shim(&ctx, &WORKER_APIS_SHIM)?;
-            if is_extension_world(&world) {
-                crate::js::extension::install(&ctx, &world)?;
-                bridge::evaluate_shim(&ctx, &EXTENSION_API_SHIM)?;
+            if let Some(context) = extension_context(&world) {
+                Self::install_extension_api_ctx(&ctx, &world, context)?;
             }
             Ok(())
         })
@@ -3693,11 +3710,15 @@ fn storage_area(ctx: &Ctx<'_>, kind: &str) -> rquickjs::Result<crate::protocol::
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api — chrome.* exists only in an extension context, never on a web origin.
-fn is_extension_world(world: &Rc<RefCell<World>>) -> bool {
+fn extension_context(world: &Rc<RefCell<World>>) -> Option<ExtensionContext> {
+    if let Some(extension) = world.borrow().isolated_extension() {
+        return Some(ExtensionContext::ContentScript { extension });
+    }
     matches!(
         world.borrow().doc().origin,
         url::Origin::Tuple(ref scheme, _, _) if scheme == "chrome-extension"
     )
+    .then_some(ExtensionContext::Page)
 }
 
 impl Drop for JsRealm {

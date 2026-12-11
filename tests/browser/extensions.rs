@@ -13,7 +13,7 @@ use logging::Level;
 use serde_json::json;
 
 use crate::fixture::{
-    BidiSocket, Fixture, PIXEL, TestServer, attach, bidi_call, evaluate, load_page, ok,
+    BidiSocket, Fixture, PIXEL, TestServer, attach, bidi_call, evaluate, load_page, ok, poll_until,
     request_header,
 };
 
@@ -2065,4 +2065,364 @@ fn the_background_service_worker_runs_answers_messages_and_restarts() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+const CONTENT_START_SCRIPT: &str = r"(() => {
+  const root = document.documentElement;
+  const native = Element.prototype.getAttribute;
+  Element.prototype.getAttribute = function (name) {
+    return name === 'data-marker' ? 'patched' : native.call(this, name);
+  };
+  window.__contentPatch = 'patched';
+  chrome.storage.onChanged.addListener(() => {
+    root.dataset.storageEvents = String((Number(root.dataset.storageEvents) || 0) + 1);
+  });
+  document.addEventListener('DOMContentLoaded', () => {
+    window.__contentDcl = 'fired';
+  });
+  chrome.storage.local.set({start: {
+    href: location.href,
+    readyState: document.readyState,
+    page: root === null ? null : (root.dataset.page || null),
+    rootNull: String(root === null),
+    bodyNull: String(document.body === null),
+    pageOnly: typeof window.pageOnly,
+    extensionId: chrome.runtime.id,
+    extensionUrl: chrome.runtime.getURL('x.js'),
+    alarms: typeof chrome.alarms,
+    permissions: typeof chrome.permissions,
+  }});
+  chrome.runtime.sendMessage({kind: 'start'}).then(reply => {
+    chrome.storage.local.set({reply: reply && reply.echo});
+  });
+})();";
+
+const CONTENT_END_SCRIPT: &str = r"chrome.storage.local.set({end: {
+  readyState: document.readyState,
+  dcl: window.__contentDcl || 'pending',
+}});";
+
+const CONTENT_IDLE_SCRIPT: &str = r"(() => {
+  const root = document.documentElement;
+  chrome.storage.local.set({idle: {
+    readyState: document.readyState,
+    dcl: window.__contentDcl || 'pending',
+    pageDcl: root.dataset.pageDcl || 'no',
+    pageOnly: typeof window.pageOnly,
+    marker: document.getElementById('target').getAttribute('data-marker'),
+    pageGetAttribute: root.dataset.pageGetAttribute || 'missing',
+    isolatedVisible: root.dataset.isolatedVisible || 'missing',
+  }});
+})();";
+
+const CONTENT_MAIN_SCRIPT: &str = r"window.__mainWorld = String(window.pageOnly);";
+
+const CONTENT_FRAME_SCRIPT: &str = r"document.documentElement.dataset.frameScript = 'yes';";
+
+const CONTENT_RECEIVER_SCRIPT: &str = r"globalThis.__last = null;
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  globalThis.__last = {message, sender};
+  sendResponse({echo: message.kind});
+  return true;
+});";
+
+fn content_script_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Content Extension", "version": "1.0",
+            "permissions": ["storage"],
+            "content_scripts": [
+              {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/excluded/*"],
+               "js": ["start.js"], "css": ["style.css"], "run_at": "document_start"},
+              {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/excluded/*"],
+               "js": ["end.js"], "run_at": "document_end"},
+              {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/excluded/*"],
+               "js": ["idle.js"], "run_at": "document_idle"},
+              {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/excluded/*"],
+               "js": ["main.js"], "world": "MAIN", "run_at": "document_idle"},
+              {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/excluded/*"],
+               "js": ["frame.js"], "all_frames": true, "run_at": "document_end"}
+            ]}"#,
+    );
+    insert(
+        &mut files,
+        "receiver.html",
+        b"<!doctype html><title>Receiver</title><script src=\"receiver.js\"></script>",
+    );
+    insert(
+        &mut files,
+        "receiver.js",
+        CONTENT_RECEIVER_SCRIPT.as_bytes(),
+    );
+    insert(&mut files, "start.js", CONTENT_START_SCRIPT.as_bytes());
+    insert(&mut files, "end.js", CONTENT_END_SCRIPT.as_bytes());
+    insert(&mut files, "idle.js", CONTENT_IDLE_SCRIPT.as_bytes());
+    insert(&mut files, "main.js", CONTENT_MAIN_SCRIPT.as_bytes());
+    insert(&mut files, "frame.js", CONTENT_FRAME_SCRIPT.as_bytes());
+    insert(
+        &mut files,
+        "style.css",
+        b"#target { color: rgb(1, 2, 3) !important; }",
+    );
+    files
+}
+
+const CONTENT_PAGE: &[u8] = br#"<!doctype html><title>Content</title>
+<style>#target { color: rgb(9, 9, 9) !important; }</style>
+<p id="target" data-marker="page">target</p>
+<iframe src="/frame.html"></iframe>
+<script>
+  const root = document.documentElement;
+  window.pageOnly = 'page';
+  root.dataset.pageGetAttribute = Element.prototype.getAttribute.toString().includes('patched') ? 'patched' : 'native';
+  root.dataset.isolatedVisible = String(window.__contentPatch);
+  addEventListener('DOMContentLoaded', () => { root.dataset.pageDcl = 'yes'; });
+</script>"#;
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the document, its frame and an excluded sibling the extension must skip.
+fn content_script_page_server() -> TestServer {
+    TestServer::start(
+        vec![
+            ("/", ok("text/html", CONTENT_PAGE)),
+            (
+                "/frame.html",
+                ok(
+                    "text/html",
+                    b"<!doctype html><title>Frame</title><p id=\"frame\">frame</p>",
+                ),
+            ),
+            (
+                "/excluded/page",
+                ok(
+                    "text/html",
+                    b"<!doctype html><title>Excluded</title><p id=\"target\">excluded</p>",
+                ),
+            ),
+        ],
+        None,
+    )
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+fn assert_isolated_worlds(client: &mut cdp::Client, web: &str) {
+    assert_eq!(
+        evaluate(client, web, "window.__mainWorld"),
+        json!("page"),
+        "a MAIN world script shares the page globals"
+    );
+    assert_eq!(
+        evaluate(
+            client,
+            web,
+            "document.getElementById('target').getAttribute('data-marker')"
+        ),
+        json!("page"),
+        "the isolated world's getAttribute patch never reaches the page"
+    );
+    assert_eq!(
+        evaluate(
+            client,
+            web,
+            "document.documentElement.dataset.pageGetAttribute"
+        ),
+        json!("native"),
+        "the page sees the unpatched prototype"
+    );
+    assert_eq!(
+        evaluate(
+            client,
+            web,
+            "document.querySelector('iframe').contentDocument.documentElement.dataset.frameScript"
+        ),
+        json!("yes"),
+        "all_frames reaches a child frame"
+    );
+    assert_eq!(
+        evaluate(
+            client,
+            web,
+            "getComputedStyle(document.getElementById('target')).color"
+        ),
+        json!("rgb(1, 2, 3)"),
+        "content script CSS lands in the user origin and beats an author !important rule"
+    );
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/messaging#sender — the browser fills the sender for a content script message.
+fn assert_message_sender(
+    last: &serde_json::Value,
+    id: ExtensionId,
+    page: &str,
+    server: &TestServer,
+) {
+    assert_eq!(last["message"]["kind"], json!("start"));
+    assert_eq!(last["sender"]["id"], json!(format!("{id}")));
+    assert_eq!(last["sender"]["frameId"], json!(0));
+    assert_eq!(last["sender"]["url"], json!(page));
+    assert_eq!(
+        last["sender"]["origin"],
+        json!(format!("http://{}", server.address()))
+    );
+    assert!(
+        last["sender"]["tab"].is_number(),
+        "a content script sender names its tab"
+    );
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_start runs once the document element exists and before the page script.
+fn assert_start_stage(stored: &serde_json::Value, id: ExtensionId, page: &str) {
+    assert_eq!(stored["start"]["href"], json!(page));
+    assert_eq!(stored["start"]["readyState"], json!("loading"));
+    assert_eq!(
+        stored["start"]["page"],
+        json!(null),
+        "document_start runs before the page's own script"
+    );
+    assert_eq!(
+        stored["start"]["rootNull"],
+        json!("false"),
+        "document_start runs with the document element in place"
+    );
+    assert_eq!(
+        stored["start"]["bodyNull"],
+        json!("true"),
+        "document_start runs before the body is parsed"
+    );
+    assert_eq!(
+        stored["start"]["pageOnly"],
+        json!("undefined"),
+        "the page globals are invisible from the isolated world"
+    );
+    assert_eq!(stored["start"]["extensionId"], json!(format!("{id}")));
+    assert_eq!(
+        stored["start"]["extensionUrl"],
+        json!(format!("chrome-extension://{id}/x.js"))
+    );
+    assert_eq!(
+        stored["start"]["alarms"],
+        json!("undefined"),
+        "a content script sees only the documented subset"
+    );
+    assert_eq!(stored["start"]["permissions"], json!("undefined"));
+}
+
+fn assert_later_stages(stored: &serde_json::Value) {
+    assert_eq!(stored["end"]["readyState"], json!("interactive"));
+    assert_eq!(
+        stored["end"]["dcl"],
+        json!("pending"),
+        "document_end runs before DOMContentLoaded"
+    );
+    assert_eq!(stored["idle"]["dcl"], json!("fired"));
+    assert_eq!(stored["idle"]["pageDcl"], json!("yes"));
+    assert_eq!(
+        stored["idle"]["pageOnly"],
+        json!("undefined"),
+        "the isolated world keeps its own globals"
+    );
+    assert_eq!(
+        stored["idle"]["marker"],
+        json!("patched"),
+        "the isolated world keeps its own patched prototype"
+    );
+    assert_eq!(stored["idle"]["pageGetAttribute"], json!("native"));
+    assert_eq!(
+        stored["idle"]["isolatedVisible"],
+        json!("undefined"),
+        "the page cannot see the content script's globals"
+    );
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — declared scripts run in an isolated world at their stage, only on matching documents, and reach the extension through runtime messaging.
+#[test]
+fn content_scripts_run_isolated_at_their_stage_and_message_the_extension() {
+    let mut fixture = Fixture::new("tinybrowser-content-scripts");
+    let id = install_with(
+        &fixture,
+        content_script_files(),
+        GrantedPermissions::new([Permission::Storage], []),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let receiver = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/receiver.html"),
+        Duration::from_secs(10),
+    );
+
+    let server = content_script_page_server();
+    let page = format!("http://{}/", server.address());
+    let web = load_page(&mut client, &page, Duration::from_secs(10));
+
+    assert_isolated_worlds(&mut client, &web);
+
+    let last = poll_until("the content script message", || {
+        let value = evaluate(&mut client, &receiver, "globalThis.__last");
+        value.is_object().then_some(value)
+    });
+    assert_message_sender(&last, id, &page, &server);
+
+    let stored = poll_until("the content script stage state", || {
+        let value = evaluate(
+            &mut client,
+            &receiver,
+            "(async () => await chrome.storage.local.get(['start', 'end', 'idle']))()",
+        );
+        (value["start"].is_object() && value["end"].is_object() && value["idle"].is_object())
+            .then_some(value)
+    });
+    assert_start_stage(&stored, id, &page);
+    assert_later_stages(&stored);
+
+    let reply = poll_until("the extension page's answer", || {
+        let value = evaluate(
+            &mut client,
+            &receiver,
+            "(async () => await chrome.storage.local.get(['reply']))()",
+        );
+        value["reply"].is_string().then(|| value["reply"].clone())
+    });
+    assert_eq!(
+        reply,
+        json!("start"),
+        "the extension page answered the content script"
+    );
+
+    poll_until("a storage change delivered to the content script", || {
+        let value = evaluate(
+            &mut client,
+            &web,
+            "document.documentElement.dataset.storageEvents",
+        );
+        value
+            .as_str()
+            .and_then(|count| count.parse::<u32>().ok())
+            .filter(|count| *count >= 1)
+    });
+
+    let excluded = format!("http://{}/excluded/page", server.address());
+    let session = load_page(&mut client, &excluded, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "document.documentElement.dataset.frameScript"
+        ),
+        json!(null),
+        "an excluded document runs no content script"
+    );
+    let stored = evaluate(
+        &mut client,
+        &receiver,
+        "(async () => await chrome.storage.local.get(['start']))()",
+    );
+    assert_eq!(
+        stored["start"]["href"],
+        json!(page),
+        "the excluded document did not overwrite the injection record"
+    );
 }
