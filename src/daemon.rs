@@ -395,7 +395,8 @@ async fn serve_inner(
         permission_request: None,
     })?;
     browser.handle().warm_spare_renderer();
-    crate::extension::install_startup(browser.handle(), &extensions, &extension_grant).await?;
+    crate::extension::install_startup(browser.handle(), &extensions, extension_grant.as_ref())
+        .await?;
     let result = start_serving(&browser, &runtime, &listener, &profile, handshake, signals).await;
     remove_endpoint(&runtime);
     let close = browser.close().await.map_err(DaemonError::from);

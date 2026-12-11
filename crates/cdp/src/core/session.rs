@@ -23,7 +23,7 @@ use crate::core::dispatch::{
     delete_cdp_cookies, exception_reply, exception_text_reply, extensions, json_string,
     missing_handles_expression, open_url, open_url_with_referrer, requested_frame, route,
     run_script, runtime_release_object, runtime_release_object_group, set_cdp_cookies, target_id,
-    target_info, url_security_origin, wait_for_navigation,
+    target_info, tinybrowser, url_security_origin, wait_for_navigation,
 };
 use crate::core::files::{BoxFuture, FileReader};
 use crate::core::params;
@@ -1802,6 +1802,11 @@ impl Session {
                 .map(DispatchResult::Immediate),
             Handler::Extensions(handler) => {
                 extensions(handler, params, &self.browser, Arc::clone(&self.files))
+                    .await
+                    .map(DispatchResult::Immediate)
+            }
+            Handler::Tinybrowser(handler) => {
+                tinybrowser(handler, params, &self.browser, Arc::clone(&self.files))
                     .await
                     .map(DispatchResult::Immediate)
             }

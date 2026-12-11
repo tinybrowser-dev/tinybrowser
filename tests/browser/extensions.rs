@@ -365,6 +365,48 @@ fn write_popup_extension(root: &Path) {
     .expect("popup");
 }
 
+fn write_storage_extension(root: &Path, name: &str) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        format!(
+            r#"{{"manifest_version": 3, "name": "{name}", "version": "1.0",
+                "permissions": ["storage"], "action": {{"default_popup": "popup.html"}}}}"#
+        ),
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("popup.html"),
+        b"<!doctype html><title>Storage popup</title><p id=popup>open</p>",
+    )
+    .expect("popup");
+}
+
+fn write_declaring_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Declaring Extension", "version": "1.0",
+            "permissions": ["storage"], "host_permissions": ["https://example.test/*"]}"#,
+    )
+    .expect("manifest");
+}
+
+fn write_archive_extension(path: &Path) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+    let key = BASE64_STANDARD.encode(b"a development public key in DER");
+    let manifest = format!(
+        r#"{{"manifest_version": 3, "name": "Archive Extension", "version": "1.0", "key": "{key}"}}"#
+    );
+    let archive = crate::fixture::extension_archive(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("page.html", b"<!doctype html><title>Archive page</title>"),
+    ]);
+    std::fs::write(path, archive).expect("archive");
+}
+
 fn extension_ids(client: &mut cdp::Client) -> Vec<String> {
     let reply = client
         .call("Extensions.getExtensions", &json!({}), None)
@@ -383,7 +425,14 @@ fn daemon_startup_extension_opens_its_popup_for_the_triggering_tab() {
     let mut fixture = Fixture::new("tinybrowser-extension-popup");
     let root = fixture.data().join("popup-extension");
     write_popup_extension(&root);
-    fixture.spawn_daemon_args(&["--extension", root.to_str().expect("utf8 path")], &[]);
+    fixture.spawn_daemon_args(
+        &[
+            "--extension",
+            root.to_str().expect("utf8 path"),
+            "--extension-grant-declared",
+        ],
+        &[],
+    );
     fixture.wait_json();
     let mut client = fixture.connect();
 
@@ -422,6 +471,43 @@ fn daemon_startup_extension_opens_its_popup_for_the_triggering_tab() {
         evaluate(&mut client, &session, "location.pathname"),
         json!("/popup.html")
     );
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction — Chrome replies with no target when the action has no popup
+#[test]
+fn trigger_action_without_a_popup_replies_with_an_empty_object() {
+    let mut fixture = Fixture::new("tinybrowser-extension-no-popup");
+    let root = fixture.data().join("no-popup-extension");
+    std::fs::create_dir_all(&root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "No Popup", "version": "1.0"}"#,
+    )
+    .expect("manifest");
+    fixture.spawn_daemon_args(
+        &[
+            "--extension",
+            root.to_str().expect("utf8 path"),
+            "--extension-grant-declared",
+        ],
+        &[],
+    );
+    fixture.wait_json();
+    let mut client = fixture.connect();
+    let ids = extension_ids(&mut client);
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let tab = created["targetId"].as_str().expect("target id").to_owned();
+
+    let triggered = client
+        .call(
+            "Extensions.triggerAction",
+            &json!({"id": ids[0], "targetId": tab}),
+            None,
+        )
+        .expect("triggerAction");
+    assert_eq!(triggered, json!({}));
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked
@@ -479,6 +565,23 @@ fn cli_stdout(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+fn cli_list(fixture: &Fixture) -> serde_json::Value {
+    let listed = cli_stdout(&run_cli(fixture, &["extension", "list", "--json"]));
+    serde_json::from_str(&listed).expect("json list")
+}
+
+fn assert_listed(rows: &serde_json::Value, id: &str, name: &str, lifetime: &str, source: &str) {
+    assert!(
+        rows.as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == json!(id)
+                && row["name"] == json!(name)
+                && row["version"] == json!("1.0")
+                && row["lifetime"] == json!(lifetime)
+                && row["source"] == json!(source))),
+        "{rows}"
+    );
+}
+
 // https://developer.chrome.com/docs/webstore/using_webstore_api — a stopped profile stores the package on disk
 #[test]
 fn the_cli_installs_lists_and_uninstalls_into_a_stopped_profile() {
@@ -489,27 +592,64 @@ fn the_cli_installs_lists_and_uninstalls_into_a_stopped_profile() {
 
     let id = cli_stdout(&run_cli(
         &fixture,
-        &["extension", "install", "--path", path],
+        &["extension", "install", "--path", path, "--grant-declared"],
     ));
     assert_eq!(id.len(), 32, "{id}");
 
-    let listed = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
-    let rows: serde_json::Value = serde_json::from_str(&listed).expect("json list");
+    let rows = cli_list(&fixture);
+    assert_listed(&rows, &id, "Popup Extension", "persistent", "unpacked");
+    let text = cli_stdout(&run_cli(&fixture, &["extension", "list"]));
     assert!(
-        rows.as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["id"] == json!(id)
-                && row["name"] == json!("Popup Extension")
-                && row["version"] == json!("1.0"))),
-        "{listed}"
+        text.contains("LIFETIME") && text.contains("SOURCE") && text.contains("persistent"),
+        "{text}"
     );
 
     cli_stdout(&run_cli(&fixture, &["extension", "uninstall", &id]));
-    let empty = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
-    let rows: serde_json::Value = serde_json::from_str(&empty).expect("json list");
-    assert_eq!(rows, json!([]));
+    assert_eq!(cli_list(&fixture), json!([]));
 }
 
-// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked — a running daemon installs for the session
+// https://developer.chrome.com/docs/extensions/develop/concepts/declare-permissions — no grant flag exits 2 before anything is installed
+#[test]
+fn the_cli_refuses_an_install_with_no_grant_and_lists_what_the_manifest_declares() {
+    let fixture = Fixture::new("tinybrowser-extension-cli-no-grant");
+    let root = fixture.data().join("declaring-extension");
+    write_declaring_extension(&root);
+
+    let output = run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            root.to_str().expect("utf8 path"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no grant was given"), "{stderr}");
+    assert!(stderr.contains("Declaring Extension"), "{stderr}");
+    assert!(stderr.contains("API permissions: storage"), "{stderr}");
+    assert!(
+        stderr.contains("host permissions: https://example.test/*"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--grant-declared"), "{stderr}");
+    assert!(stderr.contains("--grant <PERM>"), "{stderr}");
+    assert_eq!(cli_list(&fixture), json!([]));
+
+    let started = fixture.run_cli(&[
+        "daemon",
+        "start",
+        "--extension",
+        root.to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(started.status.code(), Some(2), "{started:?}");
+    let stderr = String::from_utf8_lossy(&started.stderr);
+    assert!(stderr.contains("--extension-grant-declared"), "{stderr}");
+    assert!(stderr.contains("API permissions: storage"), "{stderr}");
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked — the CLI install is persistent even through a running daemon, and the list is the same in both states
 #[test]
 fn the_cli_installs_and_triggers_through_a_running_daemon() {
     let mut fixture = Fixture::new("tinybrowser-extension-cli-daemon");
@@ -526,17 +666,13 @@ fn the_cli_installs_and_triggers_through_a_running_daemon() {
             "install",
             "--path",
             root.to_str().expect("utf8 path"),
+            "--grant-declared",
         ],
     ));
 
     let listed = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
     let rows: serde_json::Value = serde_json::from_str(&listed).expect("json list");
-    assert!(
-        rows.as_array().is_some_and(|rows| rows
-            .iter()
-            .any(|row| row["id"] == json!(id) && row["name"] == json!("Popup Extension"))),
-        "{listed}"
-    );
+    assert_listed(&rows, &id, "Popup Extension", "persistent", "unpacked");
 
     let created = client
         .call("Target.createTarget", &json!({"url": "about:blank"}), None)
@@ -552,5 +688,82 @@ fn the_cli_installs_and_triggers_through_a_running_daemon() {
         json!("Popup page")
     );
 
+    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    let listed_without_daemon = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
+    assert_eq!(
+        listed, listed_without_daemon,
+        "list output must not depend on whether a daemon is running"
+    );
+
     cli_stdout(&run_cli(&fixture, &["extension", "uninstall", &id]));
+    assert_eq!(cli_list(&fixture), json!([]));
+}
+
+// https://developer.chrome.com/docs/webstore/using_webstore_api — every source installs the same way through a daemon and stays in the profile after it stops
+#[test]
+fn the_cli_installs_an_archive_and_a_listed_grant_through_a_daemon_and_both_persist() {
+    let mut fixture = Fixture::new("tinybrowser-extension-cli-sources");
+    let archive = fixture.data().join("archive-extension.zip");
+    write_archive_extension(&archive);
+    let listed_root = fixture.data().join("storage-extension");
+    write_storage_extension(&listed_root, "Storage Extension");
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    let archive_id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--archive",
+            archive.to_str().expect("utf8 path"),
+            "--grant-declared",
+        ],
+    ));
+    let listed_id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            listed_root.to_str().expect("utf8 path"),
+            "--grant",
+            "storage",
+        ],
+    ));
+
+    let with_daemon = cli_list(&fixture);
+    assert_listed(
+        &with_daemon,
+        &archive_id,
+        "Archive Extension",
+        "persistent",
+        "archive",
+    );
+    assert_listed(
+        &with_daemon,
+        &listed_id,
+        "Storage Extension",
+        "persistent",
+        "unpacked",
+    );
+
+    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    let without_daemon = cli_list(&fixture);
+    assert_eq!(with_daemon, without_daemon);
+
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let ids = extension_ids(&mut client);
+    assert!(ids.contains(&archive_id), "{ids:?}");
+    assert!(ids.contains(&listed_id), "{ids:?}");
+    let page = format!("chrome-extension://{archive_id}/page.html");
+    let session = load_page(&mut client, &page, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(&mut client, &session, "document.title"),
+        json!("Archive page")
+    );
 }

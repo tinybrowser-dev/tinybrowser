@@ -47,7 +47,45 @@ pub enum UnpackedExtensionError {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionSourceKind {
+    Unpacked,
+    Archive,
+    WebStore,
+}
+
+impl ExtensionSourceKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unpacked => "unpacked",
+            Self::Archive => "archive",
+            Self::WebStore => "web-store",
+        }
+    }
+
+    #[must_use]
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text {
+            "unpacked" => Some(Self::Unpacked),
+            "archive" => Some(Self::Archive),
+            "web-store" => Some(Self::WebStore),
+            _ => None,
+        }
+    }
+}
+
 impl ExtensionInstallSource {
+    #[must_use]
+    pub fn kind(&self) -> ExtensionSourceKind {
+        match self {
+            Self::UnpackedFiles { .. } => ExtensionSourceKind::Unpacked,
+            Self::Archive { .. } => ExtensionSourceKind::Archive,
+            Self::WebStore { .. } => ExtensionSourceKind::WebStore,
+        }
+    }
+
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/extension_l10n_util.cc — an unpacked extension id is the absolute root path, so the surface passes the root it read the files from
     pub fn unpacked(
         root_path_for_id: PathBuf,

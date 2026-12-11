@@ -3162,77 +3162,8 @@ fn extension_archive() -> Vec<u8> {
     let manifest = format!(
         r#"{{"manifest_version": 3, "name": "Archive Extension", "version": "1.0", "key": "{key}"}}"#
     );
-    zip_stored(&[
+    crate::fixture::extension_archive(&[
         ("manifest.json", manifest.as_bytes()),
         ("page.html", b"<!doctype html><title>Archive page</title>"),
     ])
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn zip_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut local = Vec::new();
-    let mut central = Vec::new();
-    for (name, data) in entries {
-        let offset = u32::try_from(local.len()).expect("offset");
-        let crc = crc32(data);
-        let size = u32::try_from(data.len()).expect("size");
-        let name_len = u16::try_from(name.len()).expect("name");
-        local.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
-        local.extend_from_slice(&20_u16.to_le_bytes());
-        local.extend_from_slice(&0_u16.to_le_bytes());
-        local.extend_from_slice(&0_u16.to_le_bytes());
-        local.extend_from_slice(&0_u16.to_le_bytes());
-        local.extend_from_slice(&0_u16.to_le_bytes());
-        local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
-        local.extend_from_slice(&name_len.to_le_bytes());
-        local.extend_from_slice(&0_u16.to_le_bytes());
-        local.extend_from_slice(name.as_bytes());
-        local.extend_from_slice(data);
-
-        central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
-        central.extend_from_slice(&20_u16.to_le_bytes());
-        central.extend_from_slice(&20_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&name_len.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u32.to_le_bytes());
-        central.extend_from_slice(&offset.to_le_bytes());
-        central.extend_from_slice(name.as_bytes());
-    }
-    let central_offset = u32::try_from(local.len()).expect("central offset");
-    let central_size = u32::try_from(central.len()).expect("central size");
-    let count = u16::try_from(entries.len()).expect("count");
-    let mut out = local;
-    out.extend_from_slice(&central);
-    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&central_size.to_le_bytes());
-    out.extend_from_slice(&central_offset.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out
 }

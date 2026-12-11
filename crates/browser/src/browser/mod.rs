@@ -326,10 +326,20 @@ impl BrowserHandle {
         source: crate::extension::ExtensionInstallSource,
         lifetime: crate::extension::InstallLifetime,
     ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
-        self.context
+        let (id, previous_version) = self
+            .context
             .extensions()
             .install_declared(source, lifetime)
-            .await
+            .await?;
+        let reason = if previous_version.is_some() {
+            ::extensions::InstallReason::Update
+        } else {
+            ::extensions::InstallReason::Install
+        };
+        self.context
+            .extension_api()
+            .installed(id, reason, previous_version);
+        Ok(id)
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall

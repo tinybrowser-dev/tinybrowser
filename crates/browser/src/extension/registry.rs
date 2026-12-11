@@ -14,7 +14,7 @@ use super::protocol::{
     ExtensionUrl, content_type_for_path, parse_extension_url, resource_headers,
     resource_is_web_accessible,
 };
-use super::source::ExtensionInstallSource;
+use super::source::{ExtensionInstallSource, ExtensionSourceKind};
 use super::store::{ExtensionState, InstallLifetime, StoredExtension};
 use crate::profile::store::ProfileStorage;
 
@@ -23,6 +23,40 @@ const WEB_STORE_PRODUCT_VERSION: &str = net::CHROME_FULL_VERSION;
 
 // https://source.chromium.org/chromium/chromium/src/+/main:components/crx_file/crx_verifier.cc — the service hands back one package; a larger body is not a package this browser holds in memory
 const MAX_EXTENSION_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct MissingExtensionPermissions {
+    pub api: Vec<Permission>,
+    pub hosts: Vec<MatchPattern>,
+}
+
+impl fmt::Display for MissingExtensionPermissions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.api.is_empty(), self.hosts.is_empty()) {
+            (false, false) => write!(
+                formatter,
+                "API permissions [{}] and host permissions [{}]",
+                joined(self.api.iter().map(|permission| permission.name())),
+                joined(self.hosts.iter().map(MatchPattern::as_str)),
+            ),
+            (false, true) => write!(
+                formatter,
+                "API permissions [{}]",
+                joined(self.api.iter().map(|permission| permission.name()))
+            ),
+            (true, false) => write!(
+                formatter,
+                "host permissions [{}]",
+                joined(self.hosts.iter().map(MatchPattern::as_str))
+            ),
+            (true, true) => formatter.write_str("no permissions"),
+        }
+    }
+}
+
+fn joined<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    items.collect::<Vec<_>>().join(", ")
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExtensionInstallError {
@@ -38,10 +72,8 @@ pub enum ExtensionInstallError {
     DownloadTooLarge(usize),
     #[error("extension package: {0}")]
     Package(#[from] InstallError),
-    #[error("the manifest requires the {0} permission, which the caller did not grant")]
-    ApiPermissionNotGranted(Permission),
-    #[error("the manifest requires the {0} host permission, which the caller did not grant")]
-    HostPermissionNotGranted(Box<MatchPattern>),
+    #[error("the grant does not cover what the manifest requires: {0}")]
+    MissingPermissions(MissingExtensionPermissions),
     #[error("extension profile write failed: {0}")]
     Persist(#[source] io::Error),
 }
@@ -66,7 +98,32 @@ pub struct InstalledExtension {
     pub name: String,
     pub version: ExtensionVersion,
     pub lifetime: InstallLifetime,
+    pub source: ExtensionSourceKind,
     pub granted: GrantedPermissions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionRequirements {
+    pub name: String,
+    pub api: Vec<Permission>,
+    pub hosts: Vec<MatchPattern>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ExtensionRequirements {
+    fn from_manifest(name: String, manifest: &Manifest) -> Self {
+        Self {
+            name,
+            api: manifest.permissions.api.clone(),
+            hosts: manifest
+                .permissions
+                .hosts
+                .iter()
+                .chain(manifest.host_permissions.hosts.iter())
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — AllowExtensionResourceLoad separates a browser-process request from one a page makes
@@ -147,6 +204,20 @@ pub(crate) struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the CLI reads a manifest before it asks for a grant; no profile is opened, so a running daemon's lock is irrelevant
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn requirements_for(
+        agent: net::Agent,
+        source: ExtensionInstallSource,
+    ) -> Result<ExtensionRequirements, ExtensionInstallError> {
+        let registry = Self {
+            state: ExtensionState::default(),
+            profile: Arc::new(crate::profile::store::MemoryProfileStorage),
+            web_store: agent,
+        };
+        registry.requirements(source).await
+    }
+
     pub(crate) fn open(
         profile: Arc<dyn ProfileStorage>,
         web_store: net::Agent,
@@ -166,21 +237,44 @@ impl ExtensionRegistry {
         granted: GrantedPermissions,
         lifetime: InstallLifetime,
     ) -> Result<(ExtensionId, Option<String>), ExtensionInstallError> {
+        let kind = source.kind();
         let resolved = self.resolve(source).await?;
         let package = ExtensionPackage::parse(resolved)?;
-        self.insert(package, granted, lifetime)
+        self.insert(package, granted, lifetime, kind)
     }
 
-    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the command has no grant field, so the install grants the manifest's own declaration
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the command has no grant field, so the install grants exactly what the package declares
     pub(crate) async fn install_declared(
         &self,
         source: ExtensionInstallSource,
         lifetime: InstallLifetime,
-    ) -> Result<ExtensionId, ExtensionInstallError> {
+    ) -> Result<(ExtensionId, Option<String>), ExtensionInstallError> {
+        let kind = source.kind();
         let resolved = self.resolve(source).await?;
         let package = ExtensionPackage::parse(resolved)?;
         let granted = GrantedPermissions::declared(package.manifest());
-        self.insert(package, granted, lifetime)
+        self.insert(package, granted, lifetime, kind)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn requirements(
+        &self,
+        source: ExtensionInstallSource,
+    ) -> Result<ExtensionRequirements, ExtensionInstallError> {
+        let package = self.parse_package(source).await?;
+        Ok(ExtensionRequirements::from_manifest(
+            package.display_name(),
+            package.manifest(),
+        ))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn parse_package(
+        &self,
+        source: ExtensionInstallSource,
+    ) -> Result<ExtensionPackage, ExtensionInstallError> {
+        let resolved = self.resolve(source).await?;
+        Ok(ExtensionPackage::parse(resolved)?)
     }
 
     fn insert(
@@ -188,7 +282,8 @@ impl ExtensionRegistry {
         package: ExtensionPackage,
         granted: GrantedPermissions,
         lifetime: InstallLifetime,
-    ) -> Result<ExtensionId, ExtensionInstallError> {
+        source: ExtensionSourceKind,
+    ) -> Result<(ExtensionId, Option<String>), ExtensionInstallError> {
         check_grant(package.manifest(), &granted)?;
         let id = package.id();
         let previous_version = self
@@ -199,6 +294,7 @@ impl ExtensionRegistry {
             package: Arc::new(package),
             granted,
             lifetime,
+            source,
         });
         if let Err(error) = self.persist() {
             self.state.remove(id);
@@ -250,6 +346,7 @@ impl ExtensionRegistry {
                 name: stored.package.display_name(),
                 version: stored.package.manifest().version.clone(),
                 lifetime: stored.lifetime,
+                source: stored.source,
                 granted: stored.granted,
             })
             .collect()
@@ -428,24 +525,27 @@ fn check_grant(
     manifest: &Manifest,
     granted: &GrantedPermissions,
 ) -> Result<(), ExtensionInstallError> {
-    for permission in &manifest.permissions.api {
-        if !granted.allows_api(*permission) {
-            return Err(ExtensionInstallError::ApiPermissionNotGranted(*permission));
-        }
-    }
-    for pattern in manifest
+    let api: Vec<Permission> = manifest
+        .permissions
+        .api
+        .iter()
+        .copied()
+        .filter(|permission| !granted.allows_api(*permission))
+        .collect();
+    let hosts: Vec<MatchPattern> = manifest
         .permissions
         .hosts
         .iter()
         .chain(manifest.host_permissions.hosts.iter())
-    {
-        if !granted.allows_host(pattern) {
-            return Err(ExtensionInstallError::HostPermissionNotGranted(Box::new(
-                pattern.clone(),
-            )));
-        }
+        .filter(|pattern| !granted.allows_host(pattern))
+        .cloned()
+        .collect();
+    if api.is_empty() && hosts.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    Err(ExtensionInstallError::MissingPermissions(
+        MissingExtensionPermissions { api, hosts },
+    ))
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:url/origin.cc — a tuple origin serializes a non-special scheme as scheme://host
@@ -479,7 +579,7 @@ mod tests {
         ExtensionUninstallError, extension_origin,
     };
     use crate::extension::grant::GrantedPermissions;
-    use crate::extension::source::ExtensionInstallSource;
+    use crate::extension::source::{ExtensionInstallSource, ExtensionSourceKind};
     use crate::extension::store::InstallLifetime;
     use crate::extension::test_support::{install_source, test_id};
     use crate::profile::store::MemoryProfileStorage;
@@ -600,6 +700,7 @@ mod tests {
         assert_eq!(installed[0].name, "Example");
         assert_eq!(installed[0].version.as_str(), "1.2.3");
         assert_eq!(installed[0].lifetime, InstallLifetime::Persistent);
+        assert_eq!(installed[0].source, ExtensionSourceKind::Unpacked);
         assert_eq!(
             installed[0].granted.api().collect::<Vec<_>>(),
             vec![Permission::Scripting, Permission::Storage]
@@ -607,7 +708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unrequested_api_permission_fails_the_install_by_name() {
+    async fn a_grant_that_misses_anything_lists_every_missing_permission() {
         let registry = registry();
         let error = registry
             .install(
@@ -616,37 +717,17 @@ mod tests {
                 InstallLifetime::Persistent,
             )
             .await
-            .expect_err("scripting is in the manifest but not the grant");
-        assert!(
-            matches!(
-                error,
-                ExtensionInstallError::ApiPermissionNotGranted(Permission::Scripting)
-            ),
-            "{error}"
-        );
+            .expect_err("scripting and the host pattern are in the manifest but not the grant");
+        let ExtensionInstallError::MissingPermissions(missing) = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(missing.api, vec![Permission::Scripting]);
+        assert_eq!(missing.hosts.len(), 1);
+        assert_eq!(missing.hosts[0].as_str(), "https://a.test/*");
         assert!(
             registry.installed().is_empty(),
             "a rejected install stores nothing"
         );
-    }
-
-    #[tokio::test]
-    async fn an_unrequested_host_permission_fails_the_install_by_name() {
-        let registry = registry();
-        let error = registry
-            .install(
-                install_source(),
-                GrantedPermissions::new([Permission::Storage, Permission::Scripting], []),
-                InstallLifetime::Persistent,
-            )
-            .await
-            .expect_err("the manifest host permission was not granted");
-        assert!(
-            matches!(&error, ExtensionInstallError::HostPermissionNotGranted(pattern)
-                if pattern.as_str() == "https://a.test/*"),
-            "{error}"
-        );
-        assert_eq!(registry.installed(), Vec::new());
     }
 
     #[tokio::test]

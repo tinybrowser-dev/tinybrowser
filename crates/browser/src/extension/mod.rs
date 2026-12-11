@@ -14,10 +14,13 @@ pub use api::{PermissionRequest, PermissionRequestHandler};
 pub use grant::GrantedPermissions;
 #[cfg(not(target_family = "wasm"))]
 pub use profile::ExtensionProfile;
+#[cfg(not(target_family = "wasm"))]
+pub use profile::extension_requirements;
 pub use registry::{
-    ExtensionActionError, ExtensionInstallError, ExtensionUninstallError, InstalledExtension,
+    ExtensionActionError, ExtensionInstallError, ExtensionRequirements, ExtensionUninstallError,
+    InstalledExtension, MissingExtensionPermissions,
 };
-pub use source::{ExtensionInstallSource, UnpackedExtensionError};
+pub use source::{ExtensionInstallSource, ExtensionSourceKind, UnpackedExtensionError};
 pub use store::InstallLifetime;
 
 pub(crate) use action::ExtensionActionState;
