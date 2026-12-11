@@ -3,9 +3,8 @@ pub(crate) mod disk;
 pub(crate) mod save;
 pub(crate) mod store;
 
-use std::env;
 use std::fmt;
-use std::io;
+#[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +84,7 @@ impl fmt::Display for ProfileName {
 pub enum ProfilePersistence {
     #[cfg(not(target_family = "wasm"))]
     File {
-        data_home: Option<PathBuf>,
+        data_home: PathBuf,
     },
     Memory,
 }
@@ -104,35 +103,3 @@ impl fmt::Display for ProfileError {
 }
 
 impl std::error::Error for ProfileError {}
-
-pub fn default_data_home() -> io::Result<PathBuf> {
-    if let Some(dir) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(dir));
-    }
-    #[cfg(windows)]
-    {
-        for var in ["LOCALAPPDATA", "APPDATA"] {
-            if let Some(dir) = env::var_os(var).filter(|value| !value.is_empty()) {
-                return Ok(PathBuf::from(dir));
-            }
-        }
-        if let Some(home) = env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
-            return Ok(PathBuf::from(home).join("AppData").join("Local"));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-            return Ok(PathBuf::from(home)
-                .join("Library")
-                .join("Application Support"));
-        }
-    }
-    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(home).join(".local/share"));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "cannot determine data directory: XDG_DATA_HOME and HOME are unset",
-    ))
-}

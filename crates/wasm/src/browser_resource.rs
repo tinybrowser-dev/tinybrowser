@@ -1,0 +1,217 @@
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use browser::PromptHandler;
+use browser::{
+    Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
+    RendererCallPolicy, TransportConfig,
+};
+use logging::Level;
+use net::{IdentitySpec, UserAgent, ValidIdentity};
+
+use crate::bindings::exports::tinybrowser::browser::engine::{
+    BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, FetchError,
+    FetchResponse, GuestBrowser, UserContext as ExportUserContext,
+    UserContextOptions as WireUserContextOptions, WebdriverCore as ExportWebdriverCore,
+};
+use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
+use crate::context::UserContext;
+use crate::host_transport::HostTransport;
+use crate::protocol::{CdpSession, WebdriverCore};
+use crate::runtime;
+
+const SURFACE: &str = "wasm";
+
+pub(crate) struct BrowserResource {
+    browser: Option<Browser>,
+    handle: BrowserHandle,
+    transport: Arc<HostTransport>,
+}
+
+impl BrowserResource {
+    fn browser(&self) -> BrowserHandle {
+        self.handle.clone()
+    }
+}
+
+fn identity(
+    spec: Option<WireIdentitySpec>,
+    user_agent: Option<String>,
+) -> Result<ValidIdentity, String> {
+    match (spec, user_agent) {
+        (Some(spec), None) => {
+            crate::identity::valid(spec).map_err(|error| format!("identity: {error}"))
+        }
+        (None, Some(user_agent)) => {
+            let user_agent =
+                UserAgent::parse(&user_agent).map_err(|error| format!("userAgent: {error}"))?;
+            ValidIdentity::try_from(IdentitySpec::Custom(user_agent))
+                .map_err(|error| format!("userAgent: {error}"))
+        }
+        (Some(_), Some(_)) => Err("identity and userAgent cannot be used together".to_owned()),
+        (None, None) => Ok(ValidIdentity::default()),
+    }
+}
+
+fn log_level(value: &str) -> Result<Level, String> {
+    value.parse().map_err(|error| format!("logLevel: {error}"))
+}
+
+fn install_logger(level: Level) -> Result<(), String> {
+    match logging::install(level, None, SystemTime::now) {
+        Ok(()) => Ok(()),
+        Err(logging::InstallError::AlreadyInstalled) if logging::level() == Some(level) => Ok(()),
+        Err(logging::InstallError::AlreadyInstalled) => {
+            Err("logLevel cannot change after the first TinyBrowser is created".to_owned())
+        }
+        Err(error) => Err(format!("logLevel: {error}")),
+    }
+}
+
+impl GuestBrowser for BrowserResource {
+    fn new(options: WireBrowserOptions) -> Result<Self, String> {
+        let WireBrowserOptions {
+            profile,
+            identity: identity_spec,
+            user_agent,
+            proxy,
+            resolve,
+            tls_ca,
+            log_level: level,
+            renderer_request_timeout_ms,
+        } = options;
+        let profile = Profile::parse(&profile).map_err(|error| format!("profile: {error}"))?;
+        let identity = identity(identity_spec, user_agent)?;
+        let proxy = proxy
+            .map(|spec| spec.parse::<net::Proxy>().map(net::ProxyConfig::All))
+            .transpose()
+            .map_err(|error| format!("proxy: {error}"))?
+            .unwrap_or(net::ProxyConfig::None);
+        let resolve = resolve
+            .into_iter()
+            .map(|spec| spec.parse::<net::ResolveRule>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("resolve: {error}"))?;
+        let tls_ca = tls_ca
+            .into_iter()
+            .map(|pem| net::TrustedCa::from_pem(pem.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("tlsCa: {error}"))?;
+        let level = log_level(&level)?;
+        let renderer_call_policy = RendererCallPolicy {
+            request_timeout: renderer_request_timeout_ms.map_or(
+                browser::DEFAULT_RENDERER_REQUEST_TIMEOUT,
+                Duration::from_millis,
+            ),
+        };
+        let config = browser::BrowserConfig {
+            profile,
+            network: net::AgentOptions {
+                identity,
+                ..net::AgentOptions::default()
+            },
+            proxy,
+            resolve,
+            tls_ca,
+            log_level: level,
+            renderer_call_policy,
+        };
+        let transport = Arc::new(HostTransport::new(
+            u64::try_from(renderer::MAX_RESPONSE_BODY_BYTES).unwrap_or(u64::MAX),
+        ));
+        let transport_config: TransportConfig = {
+            let transport = Arc::clone(&transport);
+            TransportConfig::Custom(Arc::new(move || {
+                Arc::clone(&transport) as Arc<dyn net::Transport>
+            }))
+        };
+        if let Some(option) = config.unsupported_option(&transport_config) {
+            return Err(format!(
+                "{option} is not supported by the {SURFACE} surface"
+            ));
+        }
+        install_logger(level)?;
+        let prompt: Arc<PromptHandler> =
+            Arc::new(|request: browser::PromptRequest| runtime::host_prompt(&request));
+        let browser = Browser::new(BrowserOptions {
+            config,
+            persistence: ProfilePersistence::Memory,
+            transport: transport_config,
+            carrier: Arc::new(EmbeddedCarrier::new().with_prompt_handler(prompt)),
+        })
+        .map_err(|error| error.to_string())?;
+        runtime::drive_sync(browser.handle().ensure_renderer_ready())
+            .map_err(|_| "the renderer did not settle without host input".to_owned())?
+            .map_err(|error| error.to_string())?;
+        let handle = browser.handle().clone();
+        Ok(Self {
+            browser: Some(browser),
+            handle,
+            transport,
+        })
+    }
+
+    fn create_user_context(
+        &self,
+        options: WireUserContextOptions,
+    ) -> Result<ExportUserContext, String> {
+        let browser = self.browser();
+        let identity = options.identity.map(crate::identity::valid).transpose()?;
+        let context = UserContext::open(browser, identity, options.time_zone)?;
+        Ok(ExportUserContext::new(context))
+    }
+
+    fn create_cdp_session(&self, target_tab: Option<u64>) -> Result<ExportCdpSession, String> {
+        let session = CdpSession::new(self.browser(), Arc::clone(&self.transport), target_tab)?;
+        Ok(ExportCdpSession::new(session))
+    }
+
+    fn create_webdriver_core(
+        &self,
+        ws_base_url: Option<String>,
+    ) -> Result<ExportWebdriverCore, String> {
+        let core = WebdriverCore::new(self.browser(), Arc::clone(&self.transport), ws_base_url);
+        Ok(ExportWebdriverCore::new(core))
+    }
+
+    fn register_font(&self, data: Vec<u8>) -> u32 {
+        let count = renderer::Fonts::system().register_fallback_font(data.clone());
+        if count == 0 {
+            return 0;
+        }
+        let _ = self.handle.register_font(data);
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    fn complete_fetch(&self, id: u64, outcome: Result<FetchResponse, FetchError>) -> bool {
+        if !self.transport.complete(id, outcome) {
+            return false;
+        }
+        let _ = runtime::pump();
+        true
+    }
+
+    fn step(&self) -> Option<u64> {
+        runtime::step_all()
+    }
+
+    fn cdp_json_version(&self, ws_host: String) -> String {
+        crate::protocol::cdp_json_version(&self.handle, &ws_host)
+    }
+
+    fn cdp_json_list(&self, ws_host: String) -> String {
+        crate::protocol::cdp_json_list(&self.handle, &ws_host)
+    }
+
+    fn cdp_json_protocol(&self) -> String {
+        crate::protocol::cdp_json_protocol()
+    }
+}
+
+impl Drop for BrowserResource {
+    fn drop(&mut self) {
+        if let Some(browser) = self.browser.take() {
+            let _ = runtime::drive_sync(browser.close());
+        }
+    }
+}

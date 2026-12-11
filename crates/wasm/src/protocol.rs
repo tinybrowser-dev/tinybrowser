@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use browser::{TabHandle, TabId};
+use browser::{BrowserHandle, TabHandle, TabId};
 use cdp::{FileReadError, FileReader, Flow, Session, page_targets};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -14,6 +14,7 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     GuestCdpSession, GuestWebdriverCore, WebdriverClassicResult, WebdriverHttpReply,
     WebdriverOutbound,
 };
+use crate::host_transport::HostTransport;
 use crate::runtime;
 
 // https://w3c.github.io/webdriver/#nodes — the core answers pending Classic commands, so poll while a host exchange is outstanding.
@@ -23,21 +24,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn deadline_with_pending(outbound_pending: bool) -> Option<u64> {
+fn deadline_with_pending(outbound_pending: bool, transport: &HostTransport) -> Option<u64> {
     if outbound_pending {
         return Some(0);
     }
-    if runtime::shared_transport().has_outstanding() {
+    if transport.has_outstanding() {
         return Some(PENDING_POLL_MILLIS);
     }
     runtime::next_delay()
 }
 
-pub(crate) fn cdp_version(ws_host: &str) -> String {
-    let product = runtime::handle().map_or_else(
-        |_| "tinybrowser".to_owned(),
-        |browser| browser.identity().as_identity().product.clone(),
-    );
+pub(crate) fn cdp_json_version(browser: &BrowserHandle, ws_host: &str) -> String {
+    let product = browser.identity().as_identity().product.clone();
     json!({
         "Browser": product,
         "Protocol-Version": "1.3",
@@ -46,11 +44,8 @@ pub(crate) fn cdp_version(ws_host: &str) -> String {
     .to_string()
 }
 
-pub(crate) fn cdp_list(ws_host: &str) -> String {
-    let Ok(browser) = runtime::handle() else {
-        return "[]".to_owned();
-    };
-    let targets = runtime::drive_sync(page_targets(&browser)).unwrap_or_default();
+pub(crate) fn cdp_json_list(browser: &BrowserHandle, ws_host: &str) -> String {
+    let targets = runtime::drive_sync(page_targets(browser)).unwrap_or_default();
     let list: Vec<Value> = targets
         .into_iter()
         .map(|entry| {
@@ -66,7 +61,7 @@ pub(crate) fn cdp_list(ws_host: &str) -> String {
     Value::Array(list).to_string()
 }
 
-pub(crate) fn cdp_protocol() -> String {
+pub(crate) fn cdp_json_protocol() -> String {
     json!({"version": {"major": "1", "minor": "3"}}).to_string()
 }
 
@@ -88,6 +83,7 @@ impl FileReader for HostFiles {
 pub(crate) struct CdpSession {
     commands: mpsc::UnboundedSender<String>,
     outbound: Arc<Mutex<Vec<String>>>,
+    transport: Arc<HostTransport>,
     task: rt::JoinHandle<()>,
 }
 
@@ -137,9 +133,12 @@ impl Drop for CdpSession {
     }
 }
 
-impl GuestCdpSession for CdpSession {
-    fn new(target_tab: Option<u64>) -> Result<Self, String> {
-        let browser = runtime::handle()?;
+impl CdpSession {
+    pub(crate) fn new(
+        browser: BrowserHandle,
+        transport: Arc<HostTransport>,
+        target_tab: Option<u64>,
+    ) -> Result<Self, String> {
         let tab: Option<TabHandle> = match target_tab {
             Some(raw) => Some(
                 browser
@@ -155,10 +154,13 @@ impl GuestCdpSession for CdpSession {
         Ok(Self {
             commands,
             outbound,
+            transport,
             task,
         })
     }
+}
 
+impl GuestCdpSession for CdpSession {
     fn handle_message(&self, text: String) -> Result<(), String> {
         self.commands
             .send(text)
@@ -170,7 +172,7 @@ impl GuestCdpSession for CdpSession {
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        deadline_with_pending(!lock(&self.outbound).is_empty())
+        deadline_with_pending(!lock(&self.outbound).is_empty(), &self.transport)
     }
 
     fn step(&self) -> Option<u64> {
@@ -208,9 +210,32 @@ pub(crate) struct WebdriverCore {
     core: Arc<Core>,
     state: Mutex<WebdriverState>,
     outbound: Arc<Mutex<Vec<WebdriverOutbound>>>,
+    transport: Arc<HostTransport>,
 }
 
 impl WebdriverCore {
+    pub(crate) fn new(
+        browser: BrowserHandle,
+        transport: Arc<HostTransport>,
+        ws_base_url: Option<String>,
+    ) -> Self {
+        let core = Core::new(
+            browser,
+            Arc::new(BaseUrlEndpoint { base: ws_base_url }),
+            Arc::new(HostUploads),
+        );
+        Self {
+            core: Arc::new(core),
+            state: Mutex::new(WebdriverState {
+                connections: HashMap::new(),
+                next_connection: 1,
+                next_request: 1,
+            }),
+            outbound: Arc::new(Mutex::new(Vec::new())),
+            transport,
+        }
+    }
+
     fn connection_outbound(&self, ran: &mut bool) {
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
@@ -249,24 +274,6 @@ impl Drop for WebdriverCore {
 }
 
 impl GuestWebdriverCore for WebdriverCore {
-    fn new(ws_base_url: Option<String>) -> Result<Self, String> {
-        let browser = runtime::handle()?;
-        let core = Core::new(
-            browser,
-            Arc::new(BaseUrlEndpoint { base: ws_base_url }),
-            Arc::new(HostUploads),
-        );
-        Ok(Self {
-            core: Arc::new(core),
-            state: Mutex::new(WebdriverState {
-                connections: HashMap::new(),
-                next_connection: 1,
-                next_request: 1,
-            }),
-            outbound: Arc::new(Mutex::new(Vec::new())),
-        })
-    }
-
     fn handle_classic(&self, method: String, path: String, body: String) -> WebdriverClassicResult {
         let core = Arc::clone(&self.core);
         let future = async move { core.classic(&method, &path, &body).await };
@@ -332,7 +339,7 @@ impl GuestWebdriverCore for WebdriverCore {
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        deadline_with_pending(!lock(&self.outbound).is_empty())
+        deadline_with_pending(!lock(&self.outbound).is_empty(), &self.transport)
     }
 
     fn step(&self) -> Option<u64> {

@@ -47,17 +47,6 @@ impl Default for RendererCallPolicy {
     }
 }
 
-impl RendererCallPolicy {
-    #[must_use]
-    pub fn from_env() -> Self {
-        let request_timeout = std::env::var_os("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS")
-            .and_then(|value| value.to_str()?.parse::<u64>().ok())
-            .filter(|millis| *millis > 0)
-            .map_or(DEFAULT_RENDERER_REQUEST_TIMEOUT, Duration::from_millis);
-        Self { request_timeout }
-    }
-}
-
 const MAX_RENDERER_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);

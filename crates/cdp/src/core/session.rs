@@ -3721,7 +3721,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use browser::{
-        Browser, BrowserOptions, Profile, ProfilePersistence, RendererCallPolicy, TransportConfig,
+        Browser, BrowserConfig, BrowserOptions, Profile, ProfilePersistence, RendererCallPolicy,
+        TransportConfig,
     };
 
     use super::*;
@@ -3747,14 +3748,17 @@ mod tests {
             TEST_DIR.fetch_add(1, Ordering::Relaxed)
         ));
         let browser = Browser::new(BrowserOptions {
-            profile: Profile::default(),
-            persistence: ProfilePersistence::File {
-                data_home: Some(data_home.clone()),
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
             },
-            network: net::AgentOptions::default(),
+            persistence: ProfilePersistence::File {
+                data_home: data_home.clone(),
+            },
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(browser::EmbeddedCarrier::new()),
-            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("test browser");
         (browser, data_home)

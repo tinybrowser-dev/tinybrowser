@@ -95,10 +95,39 @@ impl Fonts {
 static LINUX_SYSTEM_FONTS: std::sync::OnceLock<(Fonts, Vec<std::path::PathBuf>)> =
     std::sync::OnceLock::new();
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontConfig {
+    pub config_file: Option<std::path::PathBuf>,
+    pub dirs: Option<Vec<std::path::PathBuf>>,
+    pub user_dirs: Vec<std::path::PathBuf>,
+}
+
 #[cfg(target_os = "linux")]
+static FONT_CONFIG: std::sync::OnceLock<FontConfig> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn install_font_config(config: FontConfig) {
+    let _ = FONT_CONFIG.set(config);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_font_config(_config: FontConfig) {}
+
 #[must_use]
-pub fn linux_system_font_dirs() -> Vec<std::path::PathBuf> {
-    discover_linux_fonts().0
+pub fn font_config() -> &'static FontConfig {
+    static DEFAULT: FontConfig = FontConfig {
+        config_file: None,
+        dirs: None,
+        user_dirs: Vec::new(),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        FONT_CONFIG.get().unwrap_or(&DEFAULT)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        &DEFAULT
+    }
 }
 
 #[must_use]
@@ -593,36 +622,24 @@ fn apply_linux_script_fallbacks(
 #[cfg(target_os = "linux")]
 fn discover_linux_fonts() -> (Vec<std::path::PathBuf>, Vec<fontconfig_parser::Alias>) {
     use std::collections::HashSet;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
-    let mut config = fontconfig_parser::FontConfig::default();
-    if let Ok(path) = std::env::var("FONTCONFIG_FILE") {
-        let _ = config.merge_config(Path::new(&path));
-    } else {
-        let _ = config.merge_config(Path::new("/etc/fonts/fonts.conf"));
-    }
+    let config = font_config();
+    let mut fontconfig = fontconfig_parser::FontConfig::default();
+    let config_path = config
+        .config_file
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/etc/fonts/fonts.conf"));
+    let _ = fontconfig.merge_config(&config_path);
 
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(provided) = std::env::var("TINYBROWSER_FONT_DIRS") {
-        for entry in std::env::split_paths(&provided) {
-            if !entry.as_os_str().is_empty() {
-                dirs.push(entry);
-            }
-        }
+    if let Some(provided) = &config.dirs {
+        dirs.extend(provided.iter().cloned());
     } else {
-        dirs.extend(config.dirs.into_iter().map(|dir| dir.path));
+        dirs.extend(fontconfig.dirs.into_iter().map(|dir| dir.path));
         dirs.push(PathBuf::from("/usr/share/fonts"));
         dirs.push(PathBuf::from("/usr/local/share/fonts"));
-        if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME")
-            && !xdg_data.is_empty()
-        {
-            dirs.push(PathBuf::from(xdg_data).join("fonts"));
-        } else if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-        {
-            dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
-            dirs.push(PathBuf::from(home).join(".fonts"));
-        }
+        dirs.extend(config.user_dirs.iter().cloned());
     }
 
     let mut seen_dirs = HashSet::new();
@@ -634,7 +651,7 @@ fn discover_linux_fonts() -> (Vec<std::path::PathBuf>, Vec<fontconfig_parser::Al
             unique_dirs.push(canonical);
         }
     }
-    (unique_dirs, config.aliases)
+    (unique_dirs, fontconfig.aliases)
 }
 
 #[cfg(target_os = "linux")]

@@ -10,13 +10,12 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    Cookie, GuestContext, OpenedTab, StorageEntry, StorageState, Tab as ExportTab,
+    Cookie, GuestUserContext, OpenedTab, StorageEntry, StorageState, Tab as ExportTab,
 };
-use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::runtime;
 use crate::tab::Tab;
 
-pub(crate) struct Context {
+pub(crate) struct UserContext {
     browser: BrowserHandle,
     id: UserContextId,
     lifecycle: RefCell<broadcast::Receiver<BrowserLifecycleEvent>>,
@@ -25,7 +24,30 @@ pub(crate) struct Context {
     pending_closed: RefCell<Vec<u64>>,
 }
 
-impl Context {
+impl UserContext {
+    pub(crate) fn open(
+        browser: BrowserHandle,
+        identity: Option<net::ValidIdentity>,
+        time_zone: Option<String>,
+    ) -> Result<Self, String> {
+        let options = UserContextOptions {
+            identity,
+            time_zone,
+            ..UserContextOptions::default()
+        };
+        let id = runtime::drive_sync(browser.create_user_context_with(options))?;
+        let id = id.map_err(|error| error.to_string())?;
+        let lifecycle = browser.subscribe();
+        Ok(Self {
+            browser,
+            id,
+            lifecycle: RefCell::new(lifecycle),
+            known_tabs: RefCell::new(HashSet::new()),
+            pending_opened: RefCell::new(Vec::new()),
+            pending_closed: RefCell::new(Vec::new()),
+        })
+    }
+
     fn drain_lifecycle(&self) {
         loop {
             let event = self.lifecycle.borrow_mut().try_recv();
@@ -65,32 +87,19 @@ impl Context {
     }
 }
 
-impl Drop for Context {
+impl Drop for UserContext {
     fn drop(&mut self) {
         let _ = runtime::drive_sync(self.browser.remove_user_context(&self.id));
     }
 }
 
-impl GuestContext for Context {
-    fn new(identity: Option<WireIdentitySpec>, time_zone: Option<String>) -> Result<Self, String> {
-        let identity = identity.map(crate::identity::valid).transpose()?;
-        let browser = runtime::handle()?;
-        let options = UserContextOptions {
-            identity,
-            time_zone,
-            ..UserContextOptions::default()
-        };
-        let id = runtime::drive_sync(browser.create_user_context_with(options))?;
-        let id = id.map_err(|error| error.to_string())?;
-        let lifecycle = browser.subscribe();
-        Ok(Self {
-            browser,
-            id,
-            lifecycle: RefCell::new(lifecycle),
-            known_tabs: RefCell::new(HashSet::new()),
-            pending_opened: RefCell::new(Vec::new()),
-            pending_closed: RefCell::new(Vec::new()),
-        })
+impl GuestUserContext for UserContext {
+    fn create_tab(&self) -> Result<ExportTab, String> {
+        let handle = runtime::drive_sync(self.browser.create_tab(&self.id))?;
+        let handle = handle.map_err(|error| error.to_string())?;
+        self.known_tabs.borrow_mut().insert(handle.id().get());
+        let tab = Tab::blank(handle, self.browser.clone())?;
+        Ok(ExportTab::new(tab))
     }
 
     fn user_agent(&self) -> String {
@@ -100,17 +109,7 @@ impl GuestContext for Context {
         )
     }
 
-    fn open_tab(&self, url: String, html: String) -> Result<ExportTab, String> {
-        let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
-        let handle = runtime::drive_sync(self.browser.create_tab(&self.id))?;
-        let handle = handle.map_err(|error| error.to_string())?;
-        self.known_tabs.borrow_mut().insert(handle.id().get());
-        let tab = Tab::new(handle, self.browser.clone());
-        tab.mount_initial(parsed, html)?;
-        Ok(ExportTab::new(tab))
-    }
-
-    fn cookies(&self) -> Vec<Cookie> {
+    fn get_cookies(&self) -> Vec<Cookie> {
         self.browser
             .all_cookie_records(&self.id)
             .unwrap_or_default()
@@ -203,7 +202,7 @@ impl GuestContext for Context {
             .map_err(|error| error.to_string())
     }
 
-    fn clear_cookies(&self) {
+    fn delete_cookies(&self) {
         let _ = self.browser.clear_cookies(&self.id);
     }
 
@@ -220,13 +219,13 @@ impl GuestContext for Context {
         let _ = self.browser.clear_local_storage(&self.id, &origin);
     }
 
-    fn add_init_script(&self, script: String) -> u64 {
+    fn add_preload_script(&self, script: String) -> u64 {
         self.browser
             .add_context_init_script(&self.id, script)
             .map_or(0, InitScriptId::get)
     }
 
-    fn remove_init_script(&self, id: u64) {
+    fn remove_preload_script(&self, id: u64) {
         let _ = self
             .browser
             .remove_context_init_script(&self.id, InitScriptId::from_raw(id));

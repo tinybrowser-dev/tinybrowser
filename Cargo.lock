@@ -4076,6 +4076,7 @@ dependencies = [
  "browser",
  "bytes",
  "cdp",
+ "logging",
  "net",
  "renderer",
  "rt",

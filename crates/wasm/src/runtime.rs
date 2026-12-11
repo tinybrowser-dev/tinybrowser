@@ -1,77 +1,24 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 #[cfg(target_family = "wasm")]
 use std::time::Duration;
 use std::time::Instant;
 
 use browser::PromptRequest;
-use browser::{
-    Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
-    RendererCallPolicy, TransportConfig,
-};
-use net::Transport;
 use renderer::{PromptKind, PromptOutcome};
 
 use crate::bindings::tinybrowser::browser::host;
 use crate::bindings::tinybrowser::browser::types::{
     PromptKind as WitPromptKind, PromptOutcome as WitPromptOutcome,
 };
-use crate::host_transport::HostTransport;
 
 #[cfg(target_family = "wasm")]
 pub(crate) const PUMP_BUDGET: Duration = Duration::from_millis(5);
 
 const MAX_SETTLE_ROUNDS: usize = 1024;
 
-thread_local! {
-    static BROWSER: OnceLock<Browser> = const { OnceLock::new() };
-}
-
-pub(crate) fn shared_transport() -> Arc<HostTransport> {
-    static TRANSPORT: OnceLock<Arc<HostTransport>> = OnceLock::new();
-    Arc::clone(TRANSPORT.get_or_init(|| {
-        Arc::new(HostTransport::new(
-            u64::try_from(renderer::MAX_RESPONSE_BODY_BYTES).unwrap_or(u64::MAX),
-        ))
-    }))
-}
-
-fn open_browser() -> Result<Browser, String> {
-    let transport = shared_transport();
-    let factory: TransportConfig = TransportConfig::Custom(Arc::new(move || {
-        Arc::clone(&transport) as Arc<dyn Transport>
-    }));
-    let prompt: Arc<browser::PromptHandler> = Arc::new(|request| host_prompt(&request));
-    let browser = Browser::new(BrowserOptions {
-        profile: Profile::default(),
-        persistence: ProfilePersistence::Memory,
-        network: net::AgentOptions::default(),
-        transport: factory,
-        carrier: Arc::new(EmbeddedCarrier::new().with_prompt_handler(prompt)),
-        renderer_call_policy: RendererCallPolicy::default(),
-    })
-    .map_err(|error| error.to_string())?;
-    drive_sync(browser.handle().ensure_renderer_ready())
-        .map_err(|_| "the renderer did not settle without host input".to_owned())?
-        .map_err(|error| error.to_string())?;
-    Ok(browser)
-}
-
-pub(crate) fn handle() -> Result<BrowserHandle, String> {
-    BROWSER.with(|slot| {
-        if let Some(browser) = slot.get() {
-            return Ok(browser.handle().clone());
-        }
-        let browser = open_browser()?;
-        let handle = browser.handle().clone();
-        let _ = slot.set(browser);
-        Ok(handle)
-    })
-}
-
-fn host_prompt(request: &PromptRequest) -> PromptOutcome {
+pub(crate) fn host_prompt(request: &PromptRequest) -> PromptOutcome {
     let kind = match request.kind {
         PromptKind::Alert => WitPromptKind::Alert,
         PromptKind::Confirm => WitPromptKind::Confirm,

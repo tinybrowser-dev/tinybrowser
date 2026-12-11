@@ -24,11 +24,12 @@ use crate::wire::{
     ServiceCall, ServiceReply, ToRenderer,
 };
 
-pub fn serve(sandbox: RendererSandbox) -> io::Result<()> {
+pub fn serve(sandbox: RendererSandbox, fonts: renderer::FontConfig) -> io::Result<()> {
     #[cfg(unix)]
     let (input, mut output) = endpoint()?;
     #[cfg(not(unix))]
     let (input, mut output) = endpoint();
+    renderer::install_font_config(fonts);
     let font_dirs = renderer::preload_system_fonts();
     match sandbox {
         RendererSandbox::Enabled => {

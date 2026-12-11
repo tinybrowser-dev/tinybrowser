@@ -75,7 +75,6 @@ pub struct UserContextOptions {
     pub identity: Option<net::ValidIdentity>,
     pub time_zone: Option<String>,
     pub accept_insecure_certs: Option<bool>,
-    #[cfg(not(target_family = "wasm"))]
     pub proxy: Option<net::ProxyRules>,
     pub prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
 }
@@ -85,7 +84,6 @@ pub(crate) struct ResolvedUserContextOptions {
     pub(crate) identity: Option<net::ValidIdentity>,
     pub(crate) time_zone: Option<renderer::TimeZone>,
     pub(crate) accept_insecure_certs: Option<bool>,
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) proxy: Option<net::ProxyRules>,
     pub(crate) prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
 }
@@ -97,11 +95,7 @@ impl ResolvedUserContextOptions {
             #[cfg(not(target_family = "wasm"))]
             TransportConfig::Native(_) => true,
             TransportConfig::Custom(_) => {
-                #[cfg(not(target_family = "wasm"))]
-                let proxy_requested = self.proxy.is_some();
-                #[cfg(target_family = "wasm")]
-                let proxy_requested = false;
-                self.accept_insecure_certs != Some(true) && !proxy_requested
+                self.accept_insecure_certs != Some(true) && self.proxy.is_none()
             }
         }
     }
@@ -409,12 +403,20 @@ impl BrowserContext {
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
         #[cfg(not(target_family = "wasm"))]
-        let transport = self
-            .transport
-            .for_user_context(options.accept_insecure_certs, options.proxy)
-            .build();
+        let transport = {
+            let mut transport = self.transport.for_user_context();
+            if let TransportConfig::Native(native) = &mut transport {
+                if let Some(accept) = options.accept_insecure_certs {
+                    native.accept_invalid_certs = accept;
+                }
+                if let Some(proxy) = options.proxy {
+                    native.proxy = net::ProxyConfig::Rules(Box::new(proxy));
+                }
+            }
+            transport.build()
+        };
         #[cfg(target_family = "wasm")]
-        let transport = self.transport.build();
+        let transport = self.transport.for_user_context().build();
         let emulation = Arc::new(ContextEmulation::new(
             id.clone(),
             options.time_zone,

@@ -6,6 +6,7 @@ mod browser;
 mod carrier;
 #[cfg(not(target_family = "wasm"))]
 pub mod child;
+mod config;
 mod context;
 mod emulation;
 mod exchange;
@@ -39,6 +40,7 @@ pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
 };
 pub use carrier::{RendererCarrier, RendererLink};
+pub use config::BrowserConfig;
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};
 pub use frames::FrameInfo;
@@ -50,21 +52,22 @@ pub use intercept::{
 };
 pub use link::embedded::EmbeddedCarrier;
 #[cfg(not(target_family = "wasm"))]
-pub use link::process::ProcessCarrier;
+pub use link::process::{ProcessCarrier, ProcessCarrierOptions};
 pub use link::{DEFAULT_RENDERER_REQUEST_TIMEOUT, RendererCallPolicy};
 pub use manager::{RendererState, SpawnError};
 pub use navigable::NavigableUrl;
+#[cfg(not(target_family = "wasm"))]
+pub use net::NativeOptions;
 pub use net::{
     Agent, AgentOptions, Brand, Cookie, CookieDomain, CookieFilter, DirectCookie, Identity,
     IdentitySpec, InvalidIdentity, LanguageTag, SameSite, Site, UserAgent, ValidIdentity,
 };
-#[cfg(not(target_family = "wasm"))]
 pub use net::{
-    InvalidCa, InvalidProxy, InvalidResolveRule, NativeOptions, Proxy, ProxyConfig, ProxyRules,
-    ResolveRule, SocksProxy, SocksVersion, TrustedCa,
+    InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ProxyConfig, ProxyRules, ResolveRule,
+    SocksProxy, SocksVersion, TrustedCa,
 };
 pub use network::{TransportConfig, TransportFactory, mime_from_headers};
-pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence, default_data_home};
+pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence};
 pub use prompt::{
     ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent, PromptHandler,
     PromptRequest, PromptType,
@@ -72,7 +75,7 @@ pub use prompt::{
 pub use renderer::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, ConsoleLevel, ContextName,
     DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel, DomNode, DomNodeState, DomRect,
-    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, EventOverflow, FiniteF64,
+    DomRemoteNode, DomReply, DomRequest, DomStyleSheet, EventOverflow, FiniteF64, FontConfig,
     ForcedColorsTheme, FrameId, GeolocationCoordinates, GeolocationEmulation, MediaFeature,
     MediaFeatureValue, MediaKeyword, MediaMatch, OrientationType, Override, PromptKind,
     PromptOutcome, RemoteValue, ResourceLimit, ScreenOrientation, ScreenshotClip, ScreenshotFormat,

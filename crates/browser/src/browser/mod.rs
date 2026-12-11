@@ -14,19 +14,18 @@ use self::task::BrowserTask;
 use crate::actor::{NavigationInitiator, TabHandle, TabId};
 use crate::automation::{AutomationSession, AutomationSessionId};
 use crate::carrier::RendererCarrier;
+use crate::config::BrowserConfig;
 use crate::context::{
     BrowserContext, InitScriptId, ResolvedUserContextOptions, UserContextId, UserContextOptions,
 };
 use crate::intercept::NetworkBroker;
-use crate::link::RendererCallPolicy;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
 use crate::network::TransportConfig;
+use crate::profile::ProfilePersistence;
 #[cfg(not(target_family = "wasm"))]
-use crate::profile::default_data_home;
 #[cfg(not(target_family = "wasm"))]
 use crate::profile::disk::ProfileStore;
 use crate::profile::store::{MemoryProfileStorage, ProfileStorage};
-use crate::profile::{Profile, ProfilePersistence};
 use crate::prompt::PromptBroker;
 use crate::storage::{
     OriginStorage, StorageState, changed_origins, group_origin_rows, origin_storage_rows,
@@ -86,22 +85,18 @@ impl LifecycleNotifier {
 
 #[derive(Clone)]
 pub struct BrowserOptions {
-    pub profile: Profile,
+    pub config: BrowserConfig,
     pub persistence: ProfilePersistence,
-    pub network: net::AgentOptions,
     pub transport: TransportConfig,
     pub carrier: Arc<dyn RendererCarrier>,
-    pub renderer_call_policy: RendererCallPolicy,
 }
 
 impl fmt::Debug for BrowserOptions {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BrowserOptions")
-            .field("profile", &self.profile)
+            .field("config", &self.config)
             .field("persistence", &self.persistence)
-            .field("network", &self.network)
-            .field("renderer_call_policy", &self.renderer_call_policy)
             .finish_non_exhaustive()
     }
 }
@@ -112,11 +107,7 @@ fn open_profile_storage(
     match &options.persistence {
         #[cfg(not(target_family = "wasm"))]
         ProfilePersistence::File { data_home } => {
-            let data_home = match data_home {
-                Some(data_home) => data_home.clone(),
-                None => default_data_home().map_err(BrowserOpenError::Profile)?,
-            };
-            let store = ProfileStore::open_in(&data_home, &options.profile)
+            let store = ProfileStore::open_in(data_home, &options.config.profile)
                 .map_err(BrowserOpenError::Profile)?;
             Ok(Arc::new(store))
         }
@@ -198,13 +189,13 @@ impl Browser {
         let store = open_profile_storage(&options)?;
         let transport = options.transport.clone();
         let carrier = Arc::clone(&options.carrier);
-        let renderer_call_policy = options.renderer_call_policy;
+        let renderer_call_policy = options.config.renderer_call_policy;
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
         let context = Arc::new(
             BrowserContext::open(
                 store,
-                options.network,
+                options.config.network,
                 transport,
                 Arc::clone(&network_broker),
             )
@@ -813,7 +804,6 @@ fn resolve_user_context_options(
         identity: options.identity,
         time_zone,
         accept_insecure_certs: options.accept_insecure_certs,
-        #[cfg(not(target_family = "wasm"))]
         proxy: options.proxy,
         prompt_behavior: options.prompt_behavior,
     })
@@ -909,6 +899,7 @@ mod tests {
     use crate::actor::TabId;
     use crate::broadcast::ContextEvent;
     use crate::carrier::{RendererCarrier, RendererLink};
+    use crate::config::BrowserConfig;
     use crate::intercept::NetworkBroker;
     use crate::link::RendererCallPolicy;
     use crate::network::TransportConfig;
@@ -1183,12 +1174,20 @@ mod tests {
 
     fn browser() -> Browser {
         Browser::new(BrowserOptions {
-            profile: Profile::default(),
+            config: BrowserConfig {
+                profile: Profile::default(),
+
+                network: net::AgentOptions::default(),
+
+                renderer_call_policy: RendererCallPolicy::default(),
+
+                ..BrowserConfig::default()
+            },
+
             persistence: ProfilePersistence::Memory,
-            network: net::AgentOptions::default(),
+
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
-            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("test browser")
     }
@@ -1231,14 +1230,17 @@ mod tests {
     #[tokio::test]
     async fn a_custom_transport_rejects_options_it_cannot_apply() {
         let browser = Browser::new(BrowserOptions {
-            profile: Profile::default(),
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
             persistence: ProfilePersistence::Memory,
-            network: net::AgentOptions::default(),
             transport: TransportConfig::Custom(Arc::new(|| {
                 net::native_transport(&net::NativeOptions::default())
             })),
             carrier: Arc::new(NoRenderer),
-            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("test browser");
         let handle = browser.handle();

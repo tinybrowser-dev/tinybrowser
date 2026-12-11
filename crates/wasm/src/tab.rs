@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use browser::{
     AutomationSession, BrowserHandle, ExecuteScriptOptions, FrameInfo, ImportedHistoryEntry,
-    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle, UserContextId,
+    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle,
 };
 use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
 
@@ -42,9 +42,10 @@ impl Tab {
         }
     }
 
-    pub(crate) fn mount_initial(&self, url: url::Url, html: String) -> Result<(), String> {
-        self.ensure_open()?;
-        runtime::drive_sync(self.handle.load_html_at(url, html))?.map_err(|error| error.to_string())
+    pub(crate) fn blank(tab: TabHandle, browser: BrowserHandle) -> Result<Self, String> {
+        let view = Self::new(tab, browser);
+        view.set_content(String::new(), "about:blank".to_owned())?;
+        Ok(view)
     }
 
     fn ensure_open(&self) -> Result<(), String> {
@@ -210,24 +211,14 @@ impl Drop for Tab {
 }
 
 impl GuestTab for Tab {
-    fn new(url: String, html: String) -> Result<Self, String> {
-        let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
-        let browser = runtime::handle()?;
-        let handle = runtime::drive_sync(browser.create_tab(&UserContextId::default_context()))?;
-        let handle = handle.map_err(|error| error.to_string())?;
-        let tab = Self::new(handle, browser);
-        tab.mount_initial(parsed, html)?;
-        Ok(tab)
-    }
-
-    fn mount(&self, url: String, html: String) -> Result<(), String> {
+    fn set_content(&self, html: String, url: String) -> Result<(), String> {
         self.ensure_open()?;
         let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
         runtime::drive_sync(self.handle.load_html_at(parsed, html))?
             .map_err(|error| error.to_string())
     }
 
-    fn goto(&self, url: String) -> Result<WitGotoOutcome, String> {
+    fn navigate(&self, url: String) -> Result<WitGotoOutcome, String> {
         self.ensure_open()?;
         let outcome =
             runtime::drive_sync(self.handle.goto(&url))?.map_err(|error| error.to_string())?;
@@ -237,24 +228,21 @@ impl GuestTab for Tab {
         })
     }
 
-    fn back(&self) -> Result<bool, String> {
+    fn traverse_history(&self, delta: i32) -> Result<bool, String> {
         self.ensure_open()?;
-        let history = self.history()?;
-        if history.current_index() == 0 {
+        if delta == 0 {
             return Ok(false);
         }
-        runtime::drive_sync(self.handle.traverse_history(-1))?
+        let history = self.history()?;
+        let target = history.current_index().checked_add_signed(delta as isize);
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        if target >= history.entries().len() {
+            return Ok(false);
+        }
+        runtime::drive_sync(self.handle.traverse_history(delta))?
             .map_err(|error| error.to_string())?;
-        Ok(true)
-    }
-
-    fn forward(&self) -> Result<bool, String> {
-        self.ensure_open()?;
-        let history = self.history()?;
-        if history.current_index() + 1 >= history.entries().len() {
-            return Ok(false);
-        }
-        runtime::drive_sync(self.handle.traverse_history(1))?.map_err(|error| error.to_string())?;
         Ok(true)
     }
 
@@ -288,7 +276,7 @@ impl GuestTab for Tab {
         self.last_response.borrow().clone()
     }
 
-    fn add_init_script(&self, script: String) -> u64 {
+    fn add_preload_script(&self, script: String) -> u64 {
         runtime::drive_sync(
             self.handle
                 .add_init_script(script, ScriptInstallTiming::OnlyNextDocument),
@@ -298,7 +286,7 @@ impl GuestTab for Tab {
         .unwrap_or_default()
     }
 
-    fn remove_init_script(&self, id: u64) {
+    fn remove_preload_script(&self, id: u64) {
         let _ = runtime::drive_sync(self.handle.remove_init_script(id));
     }
 
@@ -309,41 +297,25 @@ impl GuestTab for Tab {
         );
     }
 
-    fn eval(&self, source: String) -> Result<String, String> {
-        self.ensure_open()?;
-        runtime::drive_sync(self.handle.evaluate_text(FrameId::MAIN, &source))?
-            .map_err(|error| error.to_string())
-    }
-
-    fn eval_bounded(&self, source: String, timeout_ms: u64) -> Result<String, String> {
-        self.ensure_open()?;
-        let value = runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
-            source: ScriptSource::Page(&source),
-            timeout: Some(Duration::from_millis(timeout_ms.max(1))),
-        }))?;
-        value
-            .map(|value| crate::format_remote_value(&value))
-            .map_err(|error| error.to_string())
-    }
-
-    fn eval_in(&self, frame: u64, source: String) -> Result<String, String> {
-        self.ensure_open()?;
-        runtime::drive_sync(self.handle.evaluate_text(FrameId::new(frame), &source))?
-            .map_err(|error| error.to_string())
-    }
-
-    fn eval_bounded_in(
+    fn evaluate(
         &self,
-        frame: u64,
-        source: String,
-        timeout_ms: u64,
+        expression: String,
+        frame: Option<u64>,
+        timeout_ms: Option<u64>,
     ) -> Result<String, String> {
         self.ensure_open()?;
+        let frame = FrameId::new(frame.unwrap_or_else(|| FrameId::MAIN.get()));
+        let Some(timeout_ms) = timeout_ms else {
+            return runtime::drive_sync(self.handle.evaluate_text(frame, &expression))?
+                .map_err(|error| error.to_string());
+        };
+        if timeout_ms == 0 {
+            return Err("evaluate timeoutMs must be a positive integer".to_owned());
+        }
         let value = runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
-            frame: FrameId::new(frame),
-            source: ScriptSource::Page(&source),
-            timeout: Some(Duration::from_millis(timeout_ms.max(1))),
+            frame,
+            source: ScriptSource::Page(&expression),
+            timeout: Some(Duration::from_millis(timeout_ms)),
         }))?;
         value
             .map(|value| crate::format_remote_value(&value))
@@ -373,11 +345,11 @@ impl GuestTab for Tab {
             .map_err(|error| error.to_string())
     }
 
-    fn ax_tree(&self, options: Option<AxTreeOptions>) -> Result<AxTree, String> {
+    fn get_full_ax_tree(&self, options: Option<AxTreeOptions>) -> Result<AxTree, String> {
         ax::ax_tree(&self.handle, options)
     }
 
-    fn ax_node(&self, node: NodeHandle) -> Result<AxNode, DomError> {
+    fn get_partial_ax_tree(&self, node: NodeHandle) -> Result<AxNode, DomError> {
         ax::ax_node(&self.handle, node)
     }
 
@@ -425,7 +397,7 @@ impl GuestTab for Tab {
         ax::query_selector_all(&self.handle, root, &selector)
     }
 
-    fn set_file_input(
+    fn set_file_input_files(
         &self,
         selector: String,
         files: Vec<UploadFile>,
@@ -446,7 +418,7 @@ impl GuestTab for Tab {
         }
     }
 
-    fn set_extra_headers(
+    fn set_extra_http_headers(
         &self,
         headers: Vec<crate::bindings::tinybrowser::browser::types::Header>,
     ) -> Result<(), String> {
@@ -467,7 +439,7 @@ impl GuestTab for Tab {
         let _ = runtime::drive_sync(self.handle.stop_loading());
     }
 
-    fn screenshot(&self, request: ScreenshotRequest) -> Result<Vec<u8>, String> {
+    fn capture_screenshot(&self, request: ScreenshotRequest) -> Result<Vec<u8>, String> {
         self.ensure_open()?;
         if request.width == 0 || request.height == 0 {
             return Err("viewport dimensions must be positive".into());
@@ -507,7 +479,7 @@ impl GuestTab for Tab {
         .map_err(|error| error.to_string())
     }
 
-    fn set_identity(&self, value: Option<WireIdentitySpec>) -> Result<(), String> {
+    fn set_user_agent_override(&self, value: Option<WireIdentitySpec>) -> Result<(), String> {
         self.ensure_open()?;
         let identity = value.map(crate::identity::valid).transpose()?;
         runtime::drive_sync(
