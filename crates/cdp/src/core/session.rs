@@ -3443,7 +3443,11 @@ impl Session {
                 result = &mut run => break result,
                 event = next_tab_event(&mut events) => match event {
                     Some(TabEvent::Navigated) if frame == FrameId::MAIN => {
-                        return Err(exception_text_reply("execution context was destroyed"));
+                        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — a result that settled before the navigation is still the reply the client is owed; only an unfinished evaluation is destroyed.
+                        return match Self::try_read_runtime_slot(tab, frame, id).await {
+                            Ok(Some(parsed)) => Ok(parsed),
+                            _ => Err(exception_text_reply("execution context was destroyed")),
+                        };
                     }
                     Some(_) => {}
                     None => events = None,
@@ -4270,6 +4274,62 @@ mod tests {
             reply["result"]["exceptionDetails"]["text"],
             json!("execution context was destroyed"),
             "unexpected reply: {reply:?}"
+        );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — Chrome replies with the result of an evaluation that settled before the navigation it started, even though the old document is already gone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_settled_evaluation_survives_the_navigation_that_it_caused() {
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        tab.load_html("<!doctype html><p>initial</p>")
+            .await
+            .expect("initial load");
+        let session_id = session.mint(Target::Page(tab.clone()));
+
+        let evaluate = json!({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "new Promise(resolve => setTimeout(() => resolve(7), 10))",
+                "returnByValue": true,
+                "awaitPromise": true,
+                "timeout": 30000,
+            },
+            "sessionId": session_id,
+        });
+        let initial = parsed(session.handle(&evaluate.to_string()).await.messages);
+        assert!(
+            !initial.iter().any(|msg| msg.get("id") == Some(&json!(1))),
+            "a promise evaluation defers before the navigation: {initial:?}"
+        );
+        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — the timer settles before the session reads the slot, so the result is complete when the document is replaced.
+        rt::sleep(Duration::from_millis(200)).await;
+
+        tab.load_html("<!doctype html><p>next</p>")
+            .await
+            .expect("replacement load");
+
+        let mut messages: Vec<Value> = Vec::new();
+        while !messages.iter().any(|msg| msg.get("id") == Some(&json!(1))) {
+            messages.extend(parsed(session.wait().await));
+        }
+        let reply = messages
+            .iter()
+            .find(|msg| msg.get("id") == Some(&json!(1)))
+            .expect("Runtime.evaluate reply");
+        assert_eq!(
+            reply["result"]["result"]["value"],
+            json!(7),
+            "a result that settled before the navigation is still the reply: {reply:?}"
         );
 
         browser.close().await.expect("close");
