@@ -118,6 +118,8 @@ impl fmt::Display for RulesetError {
 pub struct RuleError {
     pub index: usize,
     pub rule_id: Option<RuleId>,
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/utils.cc;l=532 — GetParseError formats the rule id the extension wrote, even when it is not a valid RuleId
+    pub rule_id_value: Option<i64>,
     pub reason: ValidationError,
 }
 
@@ -128,6 +130,112 @@ impl fmt::Display for RuleError {
             None => write!(formatter, "rule at index {}: {}", self.index, self.reason),
         }
     }
+}
+
+impl RuleError {
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/utils.cc;l=532
+    #[must_use]
+    pub fn api_message(&self) -> String {
+        let id = self
+            .rule_id_value
+            .or_else(|| self.rule_id.map(|id| i64::from(id.get())))
+            .unwrap_or(0);
+        match &self.reason {
+            ValidationError::NotAnObject => {
+                format!("Rule at index {} is not an object.", self.index)
+            }
+            ValidationError::DuplicateId(id) => {
+                format!("Rule with id {id} does not have a unique ID.")
+            }
+            reason => {
+                let suffix = key_message(reason)
+                    .or_else(|| redirect_message(reason))
+                    .or_else(|| condition_message(reason))
+                    .or_else(|| header_message(reason))
+                    .unwrap_or_else(|| unreachable!("every validation error has an API message"));
+                format!("Rule with id {id} {suffix}")
+            }
+        }
+    }
+}
+
+fn key_message(reason: &ValidationError) -> Option<String> {
+    Some(match reason {
+        ValidationError::InvalidRuleId => {
+            "has an invalid value for id key. This should be greater than or equal to 1.".to_owned()
+        }
+        ValidationError::InvalidPriority => {
+            "has an invalid value for priority key. This should be greater than or equal to 1."
+                .to_owned()
+        }
+        ValidationError::MissingKey(key)
+        | ValidationError::InvalidType(key)
+        | ValidationError::UnknownValue { key, .. } => {
+            format!("specifies an incorrect value for the \"{key}\" key.")
+        }
+        ValidationError::EmptyList(key) => {
+            format!("cannot have an empty list as the value for {key} key.")
+        }
+        ValidationError::NonAscii(key) => {
+            format!("cannot have non-ascii characters as part of \"{key}\" key.")
+        }
+        _ => return None,
+    })
+}
+
+fn redirect_message(reason: &ValidationError) -> Option<String> {
+    Some(match reason {
+        ValidationError::InvalidRedirect => "specifies an incorrect value for the \"redirect\" key.".to_owned(),
+        ValidationError::InvalidRedirectUrl => "does not provide a valid URL for redirect.url key.".to_owned(),
+        ValidationError::JavascriptRedirect => "specifies an incorrect value for the \"redirect.url\" key. Redirects to javascript urls are not supported.".to_owned(),
+        ValidationError::InvalidExtensionPath => "specifies an incorrect value for the \"redirect.extensionPath\" key.".to_owned(),
+        ValidationError::InvalidTransformScheme => "specifies an incorrect value for the \"redirect.transform.scheme\" key. Allowed values are: [http, https, ftp, chrome-extension].".to_owned(),
+        ValidationError::InvalidTransformPort => "specifies an incorrect value for the \"redirect.transform.port\" key.".to_owned(),
+        ValidationError::InvalidTransformQuery => "specifies an incorrect value for the \"redirect.transform.query\" key.".to_owned(),
+        ValidationError::InvalidTransformFragment => "specifies an incorrect value for the \"redirect.transform.fragment\" key.".to_owned(),
+        ValidationError::QueryAndTransformBothSpecified => "cannot specify both \"redirect.transform.query\" and \"redirect.transform.queryTransform\" keys.".to_owned(),
+        ValidationError::InvalidRegexSubstitution => "specifies an incorrect value for the \"redirect.regexSubstitution\" key.".to_owned(),
+        _ => return None,
+    })
+}
+
+fn condition_message(reason: &ValidationError) -> Option<String> {
+    Some(match reason {
+        ValidationError::DomainsAndInitiatorDomainsBothSpecified => "cannot use deprecated field \"domains\". Use \"initiatorDomains\" instead.".to_owned(),
+        ValidationError::ExcludedDomainsAndExcludedInitiatorDomainsBothSpecified => "cannot use deprecated field \"excludedDomains\". Use \"excludedInitiatorDomains\" instead.".to_owned(),
+        ValidationError::TabIdsOnNonSessionRule => "specifies a value for \"tabIds\" or \"excludedTabIds\" key. These are only supported for session-scoped rules.".to_owned(),
+        ValidationError::TabIdDuplicated => "includes and excludes the same tab ID.".to_owned(),
+        ValidationError::EmptyUrlFilter => "cannot have an empty value for urlFilter key.".to_owned(),
+        ValidationError::InvalidUrlFilter => "specifies an incorrect value for the \"urlFilter\" key.".to_owned(),
+        ValidationError::EmptyRegexFilter => "cannot have an empty value for regexFilter key.".to_owned(),
+        ValidationError::InvalidRegexFilter => "specifies an incorrect value for the \"regexFilter\" key.".to_owned(),
+        ValidationError::RegexTooLarge => "was skipped as the \"regexFilter\" value exceeded the 2KB memory limit when compiled. Learn more: https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#regex-rules".to_owned(),
+        ValidationError::MultipleFiltersSpecified => "can only specify one of \"urlFilter\" or \"regexFilter\" keys.".to_owned(),
+        ValidationError::RegexSubstitutionWithoutFilter => "can't specify the \"regexSubstitution\" key without specifying the \"regexFilter\" key.".to_owned(),
+        ValidationError::RequestMethodDuplicated => "includes and excludes the same request method.".to_owned(),
+        ValidationError::ResourceTypeDuplicated => "includes and excludes the same resource.".to_owned(),
+        ValidationError::NoApplicableResourceTypes => "is not applicable to any resource type.".to_owned(),
+        ValidationError::InvalidAllowAllRequestsResourceType => "is an \"allowAllRequests\" rule and must specify the \"resourceTypes\" key. It may only include the \"main_frame\" and \"sub_frame\" resource types.".to_owned(),
+        _ => return None,
+    })
+}
+
+fn header_message(reason: &ValidationError) -> Option<String> {
+    Some(match reason {
+        ValidationError::InvalidMatchingResponseHeaderName => "must specify a valid header name for \"responseHeaders\" key".to_owned(),
+        ValidationError::InvalidMatchingExcludedResponseHeaderName => "must specify a valid header name for \"excludedResponseHeaders\" key".to_owned(),
+        ValidationError::InvalidMatchingResponseHeaderValue => "must specify a valid header value for \"responseHeaders\" key".to_owned(),
+        ValidationError::MatchingResponseHeaderDuplicated => "includes and excludes the same response header.".to_owned(),
+        ValidationError::NoHeadersToModifySpecified => "does not specify a value for \"action.requestHeaders\" or \"action.responseHeaders\" key. At least one of these keys must be specified with a non-empty list.".to_owned(),
+        ValidationError::ResponseHeaderRuleCannotModifyRequestHeaders => "which matches on response headers cannot modify request headers.".to_owned(),
+        ValidationError::InvalidHeaderToModifyName => "must specify a valid header name to be modified.".to_owned(),
+        ValidationError::InvalidHeaderToModifyValue => "must provide a valid header value to be appended/set.".to_owned(),
+        ValidationError::AppendInvalidRequestHeader => "specifies an invalid request header to be appended. Only standard HTTP request headers that can specify multiple values for a single entry are supported.".to_owned(),
+        ValidationError::HeaderValuePresent => "must not provide a header value for a header to be removed.".to_owned(),
+        ValidationError::HeaderValueNotSpecified => "must provide a value for a header to be appended/set.".to_owned(),
+        ValidationError::UnsupportedHeaderSubstitution => "specifies an incorrect value for the \"action.responseHeaders\" key.".to_owned(),
+        _ => return None,
+    })
 }
 
 impl std::error::Error for RuleError {}
@@ -298,16 +406,17 @@ fn parse_rule_array(kind: RulesetKind, extension_base: &Url, rules: &[Value]) ->
     let mut outcome = ParseOutcome::default();
     let mut ids = HashSet::new();
     for (index, value) in rules.iter().enumerate() {
-        let rule_id = value
-            .get("id")
-            .and_then(Value::as_i64)
-            .and_then(|id| u32::try_from(id).ok());
+        let rule_id_value = value.get("id").and_then(Value::as_i64);
+        let rule_id = rule_id_value
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(RuleId::new);
         match parse_rule(value, kind, extension_base) {
             Ok(rule) => {
                 if !ids.insert(rule.id().get()) {
                     outcome.errors.push(RuleError {
                         index,
                         rule_id: Some(rule.id()),
+                        rule_id_value,
                         reason: ValidationError::DuplicateId(rule.id().get()),
                     });
                     continue;
@@ -316,7 +425,8 @@ fn parse_rule_array(kind: RulesetKind, extension_base: &Url, rules: &[Value]) ->
             }
             Err(reason) => outcome.errors.push(RuleError {
                 index,
-                rule_id: rule_id.and_then(RuleId::new),
+                rule_id,
+                rule_id_value,
                 reason,
             }),
         }
@@ -357,7 +467,12 @@ fn parse_rule(
     let action_value = object
         .get("action")
         .ok_or(ValidationError::MissingKey("action"))?;
-    let condition = parse_condition(condition_value, kind)?;
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/indexed_rule.cc;l=660 — captures are only required for a regex substitution
+    let require_capturing = action_value
+        .get("redirect")
+        .and_then(|redirect| redirect.get("regexSubstitution"))
+        .is_some();
+    let condition = parse_condition(condition_value, kind, require_capturing)?;
     let action = parse_action(action_value, extension_base, &condition)?;
     if matches!(action, Action::AllowAllRequests)
         && condition.resource_types
@@ -412,11 +527,15 @@ impl ParsedCondition {
     }
 }
 
-fn parse_condition(value: &Value, kind: RulesetKind) -> Result<ParsedCondition, ValidationError> {
+fn parse_condition(
+    value: &Value,
+    kind: RulesetKind,
+    require_capturing: bool,
+) -> Result<ParsedCondition, ValidationError> {
     let object = value.as_object().ok_or(ValidationError::NotAnObject)?;
     let filter_spec = parse_filter_spec(object)?;
     let domains = parse_domain_filters(object)?;
-    let filter = compile_filter(&filter_spec)?;
+    let filter = compile_filter(&filter_spec, require_capturing)?;
     let resource_types = parse_resource_types(
         object.get("resourceTypes"),
         object.get("excludedResourceTypes"),
@@ -474,7 +593,7 @@ fn parse_filter_spec(
     })
 }
 
-fn compile_filter(spec: &FilterSpec) -> Result<Filter, ValidationError> {
+fn compile_filter(spec: &FilterSpec, require_capturing: bool) -> Result<Filter, ValidationError> {
     if let Some(regex_filter) = &spec.regex {
         if regex_filter.is_empty() {
             return Err(ValidationError::EmptyRegexFilter);
@@ -483,10 +602,11 @@ fn compile_filter(spec: &FilterSpec) -> Result<Filter, ValidationError> {
             return Err(ValidationError::NonAscii("regexFilter"));
         }
         let regex =
-            Regex::compile(regex_filter, spec.case_sensitive).map_err(|error| match error {
-                RegexError::Syntax => ValidationError::InvalidRegexFilter,
-                RegexError::TooLarge => ValidationError::RegexTooLarge,
-            })?;
+            Regex::compile_with_capturing(regex_filter, spec.case_sensitive, require_capturing)
+                .map_err(|error| match error {
+                    RegexError::Syntax => ValidationError::InvalidRegexFilter,
+                    RegexError::TooLarge => ValidationError::RegexTooLarge,
+                })?;
         return Ok(Filter::Regex {
             source: regex_filter.clone(),
             regex,

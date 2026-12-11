@@ -3,14 +3,32 @@
 
 use crate::url_filter::{NGRAM_SIZE, ngram_key};
 
-// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/indexed_rule.cc;l=466 — RE2 rejects a program larger than its default 8 MiB `max_mem`, measured here as the size of the compiled instructions plus the shared character classes
-const MAX_PROGRAM_BYTES: usize = 8 << 20;
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/constants.h;l=304 — kRegexMaxMemKb is 2, and utils.cc sets it as RE2's max_mem; measured here as the size of the compiled program
+const MAX_PROGRAM_BYTES: usize = 2 << 10;
 const REPEAT_LIMIT: u32 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegexError {
     Syntax,
     TooLarge,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-UnsupportedRegexReason
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegexSupport {
+    Supported,
+    SyntaxError,
+    MemoryLimitExceeded,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-isRegexSupported
+#[must_use]
+pub fn regex_support(pattern: &str, case_sensitive: bool, require_capturing: bool) -> RegexSupport {
+    match Regex::compile_with_capturing(pattern, case_sensitive, require_capturing) {
+        Ok(_) => RegexSupport::Supported,
+        Err(RegexError::Syntax) => RegexSupport::SyntaxError,
+        Err(RegexError::TooLarge) => RegexSupport::MemoryLimitExceeded,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +117,26 @@ enum Inst {
     Match,
 }
 
+fn without_captures(expr: Expr) -> Expr {
+    match expr {
+        Expr::Group { node, .. } => without_captures(*node),
+        Expr::Concat(nodes) => Expr::Concat(nodes.into_iter().map(without_captures).collect()),
+        Expr::Alt(nodes) => Expr::Alt(nodes.into_iter().map(without_captures).collect()),
+        Expr::Repeat {
+            node,
+            min,
+            max,
+            greedy,
+        } => Expr::Repeat {
+            node: Box::new(without_captures(*node)),
+            min,
+            max,
+            greedy,
+        },
+        other => other,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hole {
     Jump(usize),
@@ -123,9 +161,22 @@ pub(crate) struct Regex {
 
 impl Regex {
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/utils.cc;l=317
+    #[cfg(test)]
     pub(crate) fn compile(pattern: &str, case_sensitive: bool) -> Result<Self, RegexError> {
+        Self::compile_with_capturing(pattern, case_sensitive, true)
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/utils.cc;l=317 — `never_capture` is the inverse of `require_capturing`; dropping the groups when captures are not needed is what keeps a group-heavy pattern inside the memory limit
+    pub(crate) fn compile_with_capturing(
+        pattern: &str,
+        case_sensitive: bool,
+        require_capturing: bool,
+    ) -> Result<Self, RegexError> {
         let mut parser = Parser::new(pattern.as_bytes());
         let mut expr = parser.parse()?;
+        if !require_capturing {
+            expr = without_captures(expr);
+        }
         // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/regex_rules_matcher.cc;l=140 — required n-grams are taken from the literal runs of the pattern before case folding, and are always lowercased because the index is built over the lowercased URL
         let required_ngrams = analyze(&expr);
         if !case_sensitive {
@@ -133,8 +184,8 @@ impl Regex {
         }
         let mut compiler = Compiler::new();
         let (start, program) = compiler.compile_program(&expr)?;
-        let bytes = program.len() * std::mem::size_of::<Inst>()
-            + compiler.classes.len() * std::mem::size_of::<Class>();
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/utils.cc;l=334 — RE2 measures the budget in program instructions; the shared character classes live outside the program
+        let bytes = program.len() * std::mem::size_of::<Inst>();
         if bytes > MAX_PROGRAM_BYTES {
             return Err(RegexError::TooLarge);
         }
@@ -1273,7 +1324,7 @@ fn write_rewrite(output: &mut String, rewrite: &str, text: &str, caps: &[usize])
 
 #[cfg(test)]
 mod tests {
-    use super::{Regex, RegexError, valid_rewrite};
+    use super::{Regex, RegexError, RegexSupport, regex_support, valid_rewrite};
 
     fn is_match(pattern: &str, text: &str) -> bool {
         Regex::compile(pattern, true)
@@ -1387,5 +1438,35 @@ mod tests {
         assert_ne!(regex.required_ngrams().len(), 0);
         let regex = Regex::compile("foo[0-9]bar", true).expect("pattern");
         assert_eq!(regex.required_ngrams().len(), 0);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-isRegexSupported
+    #[test]
+    fn reports_the_three_regex_support_outcomes() {
+        assert_eq!(
+            regex_support("[0-9]+", true, false),
+            RegexSupport::Supported
+        );
+        assert_eq!(
+            regex_support("[a-9]+", true, false),
+            RegexSupport::SyntaxError
+        );
+        assert_eq!(
+            regex_support(&"[0-9]+".repeat(1000), true, false),
+            RegexSupport::MemoryLimitExceeded
+        );
+    }
+
+    #[test]
+    fn catches_charging_capture_groups_to_the_memory_limit() {
+        let pattern = "(a)".repeat(50);
+        assert_eq!(
+            regex_support(&pattern, true, false),
+            RegexSupport::Supported
+        );
+        assert_eq!(
+            regex_support(&pattern, true, true),
+            RegexSupport::MemoryLimitExceeded
+        );
     }
 }

@@ -18,6 +18,7 @@ pub use json::{
     ParseOutcome, RuleError, Ruleset, RulesetError, RulesetId, RulesetKind, ValidationError,
     parse_rule_values, parse_ruleset,
 };
+pub use regex::{RegexSupport, regex_support};
 pub use rule::{
     Action, DomainType, Method, ModifyHeaderInfo, Redirect, ResourceType, Rule, RuleId,
 };
