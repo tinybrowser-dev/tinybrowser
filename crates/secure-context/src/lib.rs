@@ -7,7 +7,8 @@ use url::{Host, Origin, Url};
 pub fn is_potentially_trustworthy(url: &Url) -> bool {
     match url.scheme() {
         "about" => matches!(url.path(), "blank" | "srcdoc"),
-        "data" | "file" => true,
+        // https://source.chromium.org/chromium/chromium/src/+/main:url/url_util.cc — an extension page is a secure context
+        "data" | "file" | "chrome-extension" => true,
         "blob" => is_trustworthy_origin(&url.origin()) || blob_creator_is_file(url),
         _ => is_trustworthy_origin(&url.origin()),
     }

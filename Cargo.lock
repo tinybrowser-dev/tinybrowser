@@ -301,6 +301,7 @@ version = "0.0.20"
 dependencies = [
  "bytes",
  "dial",
+ "extensions",
  "landlock",
  "libc",
  "logging",
@@ -310,8 +311,10 @@ dependencies = [
  "rt",
  "seccompiler",
  "serde",
+ "thiserror",
  "tokio",
  "url",
+ "web-origin",
  "webstorage",
  "windows-sys",
 ]
@@ -2226,6 +2229,7 @@ dependencies = [
  "tokio-native-tls",
  "tower-service",
  "url",
+ "web-origin",
 ]
 
 [[package]]
@@ -3174,6 +3178,7 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "url",
+ "web-origin",
  "webidl-bindgen",
  "webstorage",
  "writeable",
@@ -4054,6 +4059,7 @@ version = "0.0.20"
 dependencies = [
  "browser",
  "cdp",
+ "extensions",
  "futures-util",
  "logging",
  "native-tls",
@@ -4548,6 +4554,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-origin"
+version = "0.0.20"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "web-time"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4611,6 +4624,7 @@ dependencies = [
  "getrandom",
  "serde",
  "url",
+ "web-origin",
 ]
 
 [[package]]

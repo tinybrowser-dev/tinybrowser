@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 dom = { workspace = true }
 webstorage = { workspace = true }
+web-origin = { workspace = true }
 enumerated = { workspace = true }
 net = { workspace = true }
 rt = { workspace = true }

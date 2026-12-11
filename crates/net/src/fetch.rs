@@ -253,7 +253,7 @@ impl SerializedOrigin {
         if spec == "null" {
             return Some(Self::Opaque);
         }
-        Url::parse(spec).ok().map(|url| Self::from(&url.origin()))
+        crate::parse_origin(spec).map(|origin| Self::from(&origin))
     }
 
     #[must_use]
@@ -284,7 +284,7 @@ impl std::fmt::Display for SerializedOrigin {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Opaque => formatter.write_str("null"),
-            Self::Tuple(origin) => formatter.write_str(&origin.ascii_serialization()),
+            Self::Tuple(origin) => formatter.write_str(&crate::serialize_origin(origin)),
         }
     }
 }

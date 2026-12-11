@@ -14,9 +14,12 @@ vendored-tls = ["net/vendored-tls"]
 [dependencies]
 net = { workspace = true }
 dial = { workspace = true }
+extensions = { workspace = true }
 renderer = { workspace = true }
 rt = { workspace = true }
 webstorage = { workspace = true }
+web-origin = { workspace = true }
+thiserror = "2"
 logging = { workspace = true }
 # The renderer wire is postcard-encoded control plus raw body frames. The
 # format is not self-describing: both ends are the same binary, so field names

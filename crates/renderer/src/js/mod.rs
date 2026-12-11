@@ -2119,7 +2119,10 @@ impl JsRealm {
                     }
                     body
                 } else {
-                    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                    if !matches!(
+                        parsed.scheme(),
+                        "http" | "https" | web_origin::EXTENSION_SCHEME
+                    ) {
                         return None;
                     }
                     let world = import_world.borrow();
@@ -3733,7 +3736,10 @@ fn sync_page_fetch(world: &World, request: SyncPageFetch) -> Option<SyncFetchLis
     let Ok(parsed) = url::Url::parse(&request.url) else {
         return None;
     };
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if !matches!(
+        parsed.scheme(),
+        "http" | "https" | web_origin::EXTENSION_SCHEME
+    ) {
         return None;
     }
     let (origin, referrer_policy) = {

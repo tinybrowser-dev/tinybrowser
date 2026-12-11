@@ -1719,7 +1719,10 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
                 csp: created.policy.csp.clone(),
             }));
         }
-        if created.url.scheme() != "http" && created.url.scheme() != "https" {
+        if !matches!(
+            created.url.scheme(),
+            "http" | "https" | web_origin::EXTENSION_SCHEME
+        ) {
             return InitialScript::Ready(Err(()));
         }
         return InitialScript::Dial(Box::new(script_dial_request(
@@ -1753,7 +1756,10 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
             None => InitialScript::Ready(Err(())),
         };
     }
-    if created.url.scheme() != "http" && created.url.scheme() != "https" {
+    if !matches!(
+        created.url.scheme(),
+        "http" | "https" | web_origin::EXTENSION_SCHEME
+    ) {
         return InitialScript::Ready(Err(()));
     }
     InitialScript::Dial(Box::new(script_dial_request(
@@ -1796,7 +1802,7 @@ fn finish_dialed_script(
         });
     }
     // https://html.spec.whatwg.org/multipage/workers.html#fetch-a-classic-worker-script
-    if outcome.final_url.origin() != created.origin {
+    if web_origin::from_url(&outcome.final_url) != created.origin {
         return Err(());
     }
     if let Some(content_type) = &outcome.content_type

@@ -9,12 +9,16 @@ use net::{Cookie, CookieDomain, SameSite, Site};
 
 use super::Profile;
 use super::store::ProfileStorage;
+use crate::extension::{
+    ExtensionState, GrantedPermissions, InstallLifetime, PersistentExtension, StoredExtension,
+};
 use crate::private_fs;
 use crate::storage::{CookieStore, StorageAreas};
 
 const COOKIES_VERSION: &str = "tinybrowser-cookies-v1";
 const LOCAL_STORAGE_VERSION: &str = "tinybrowser-localstorage-v1";
 const INDEXED_DB_VERSION: &str = "tinybrowser-indexeddb-v1";
+const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v1";
 static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl ProfileStorage for ProfileStore {
@@ -40,6 +44,14 @@ impl ProfileStorage for ProfileStore {
 
     fn save_indexed_db(&self, storage: &StorageAreas) -> io::Result<()> {
         ProfileStore::save_indexed_db(self, storage)
+    }
+
+    fn load_extensions(&self, extensions: &ExtensionState) -> io::Result<()> {
+        ProfileStore::load_extensions(self, extensions)
+    }
+
+    fn save_extensions(&self, extensions: &ExtensionState) -> io::Result<()> {
+        ProfileStore::save_extensions(self, extensions)
     }
 }
 
@@ -163,6 +175,243 @@ impl ProfileStore {
     fn cookies_path(&self) -> PathBuf {
         self.root.join("cookies")
     }
+
+    pub(crate) fn load_extensions(&self, state: &ExtensionState) -> io::Result<()> {
+        let root = self.root.join("extensions");
+        let _disk = self.lock_disk();
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            let path = entry.path();
+            if name.starts_with('.') || !path.is_dir() {
+                continue;
+            }
+            if ::extensions::ExtensionId::parse(&name).is_err() {
+                continue;
+            }
+            let stored = match load_extension(&path) {
+                Ok(stored) => stored,
+                Err(error) => {
+                    logging::warn!(
+                        target: "browser::profile",
+                        "ignoring unreadable extension tree {}: {error}",
+                        path.display()
+                    );
+                    let stamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    fs::rename(
+                        &path,
+                        path.with_file_name(format!("{name}.corrupt.{stamp}")),
+                    )?;
+                    continue;
+                }
+            };
+            state.insert_loaded(stored);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_extensions(&self, state: &ExtensionState) -> io::Result<()> {
+        if !state.is_dirty() {
+            return Ok(());
+        }
+        let root = self.root.join("extensions");
+        let _disk = self.lock_disk();
+        let persistent = state.persistent();
+        let live: std::collections::HashSet<_> =
+            persistent.iter().map(|extension| extension.id).collect();
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                    continue;
+                };
+                let Ok(id) = ::extensions::ExtensionId::parse(&name) else {
+                    continue;
+                };
+                if !live.contains(&id) {
+                    fs::remove_dir_all(entry.path())?;
+                }
+            }
+        }
+        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        for extension in &persistent {
+            write_extension(&root, extension, seq)?;
+        }
+        state.mark_clean();
+        Ok(())
+    }
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_prefs.cc — an installed package is a private profile file tree; the browser reads it back instead of the original install source
+fn load_extension(directory: &std::path::Path) -> io::Result<StoredExtension> {
+    let metadata = parse_extension_meta(&fs::read_to_string(directory.join("meta"))?)?;
+    let files = read_extension_files(&directory.join("files"))?;
+    let package = ::extensions::ExtensionPackage::from_installed_files(metadata.id, files)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(StoredExtension {
+        package: std::sync::Arc::new(package),
+        granted: metadata.granted,
+        lifetime: InstallLifetime::Persistent,
+    })
+}
+
+struct ExtensionMeta {
+    id: ::extensions::ExtensionId,
+    granted: GrantedPermissions,
+}
+
+fn parse_extension_meta(text: &str) -> io::Result<ExtensionMeta> {
+    let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_owned());
+    let mut lines = text.lines();
+    if lines.next() != Some(EXTENSIONS_VERSION) {
+        return Err(invalid("unsupported extension metadata"));
+    }
+    let id = lines
+        .next()
+        .and_then(|line| ::extensions::ExtensionId::parse(line).ok())
+        .ok_or_else(|| invalid("extension id"))?;
+    let mut api = Vec::new();
+    for name in lines.next().unwrap_or_default().split(',') {
+        if name.is_empty() {
+            continue;
+        }
+        api.push(
+            ::extensions::Permission::from_name(name)
+                .ok_or_else(|| invalid("extension api permission"))?,
+        );
+    }
+    let mut hosts = Vec::new();
+    for host in lines.next().unwrap_or_default().split('\t') {
+        if host.is_empty() {
+            continue;
+        }
+        hosts.push(
+            ::extensions::MatchPattern::parse(&unescape(host))
+                .map_err(|_| invalid("extension host permission"))?,
+        );
+    }
+    if lines.next().is_some() {
+        return Err(invalid("extension metadata has extra lines"));
+    }
+    Ok(ExtensionMeta {
+        id,
+        granted: GrantedPermissions::new(api, hosts),
+    })
+}
+
+fn encode_extension_meta(extension: &PersistentExtension) -> String {
+    let mut out = String::from(EXTENSIONS_VERSION);
+    out.push('\n');
+    out.push_str(&extension.id.to_string());
+    out.push('\n');
+    let api: Vec<&str> = extension
+        .granted
+        .api()
+        .map(::extensions::Permission::name)
+        .collect();
+    out.push_str(&api.join(","));
+    out.push('\n');
+    for (index, host) in extension.granted.hosts().iter().enumerate() {
+        if index > 0 {
+            out.push('\t');
+        }
+        push_escaped(&mut out, host.as_str());
+    }
+    out.push('\n');
+    out
+}
+
+fn write_extension(
+    root: &std::path::Path,
+    extension: &PersistentExtension,
+    seq: u64,
+) -> io::Result<()> {
+    let directory = root.join(extension.id.to_string());
+    let temporary = root.join(format!(
+        ".{}.{}.{seq}.tmp",
+        extension.id,
+        std::process::id()
+    ));
+    let _removed = fs::remove_dir_all(&temporary);
+    private_fs::create_dir(&temporary)?;
+    write_private(
+        &temporary.join("meta"),
+        encode_extension_meta(extension).as_bytes(),
+    )?;
+    let files = temporary.join("files");
+    for (path, bytes) in extension.package.files().iter() {
+        let target = files.join(path.as_str());
+        if let Some(parent) = target.parent() {
+            private_fs::create_dir(parent)?;
+        }
+        write_private(&target, bytes)?;
+    }
+    match fs::remove_dir_all(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(&temporary, &directory)
+}
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut file = private_fs::file_options()
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn read_extension_files(root: &std::path::Path) -> io::Result<::extensions::FileMap> {
+    let mut files = ::extensions::FileMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "extension path"))?;
+            let relative = relative
+                .to_str()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "extension file name"))?;
+            let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
+            let package_path = ::extensions::PackagePath::parse(&relative)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let bytes = fs::read(&path)?;
+            files.insert(package_path, bytes).map_err(|duplicate| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate extension path {duplicate}"),
+                )
+            })?;
+        }
+    }
+    Ok(files)
 }
 
 fn encode_cookies(records: &[Cookie]) -> String {
@@ -429,6 +678,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    use crate::extension::test_support;
 
     struct TempDir(PathBuf);
 
@@ -474,5 +724,122 @@ mod tests {
             .expect("lock");
         drop(lock);
         assert_eq!(mode(&root.join("lock")), 0o600, "lock file mode");
+    }
+
+    fn extensions_root(temp: &TempDir) -> PathBuf {
+        temp.path()
+            .join("tinybrowser")
+            .join("profiles")
+            .join("default")
+            .join("extensions")
+    }
+
+    fn store(temp: &TempDir) -> ProfileStore {
+        ProfileStore::open_in(temp.path(), &Profile::default_named()).expect("profile store")
+    }
+
+    fn stored_extension(lifetime: InstallLifetime) -> StoredExtension {
+        use std::sync::Arc;
+
+        use ::extensions::{MatchPattern, Permission};
+
+        use crate::extension::GrantedPermissions;
+
+        StoredExtension {
+            package: Arc::new(test_support::package()),
+            granted: GrantedPermissions::new(
+                [Permission::Scripting, Permission::Storage],
+                [MatchPattern::parse("https://a.test/*").expect("pattern")],
+            ),
+            lifetime,
+        }
+    }
+
+    #[test]
+    fn a_persistent_extension_reloads_from_the_profile() {
+        let temp = TempDir::new("profile-extensions");
+        let store = store(&temp);
+        let state = ExtensionState::default();
+        let stored = stored_extension(InstallLifetime::Persistent);
+        let id = stored.package.id();
+        let granted = stored.granted.clone();
+        state.insert(stored);
+        store.save_extensions(&state).expect("save");
+        assert!(!state.is_dirty(), "a completed save clears the dirty mark");
+
+        let reloaded = ExtensionState::default();
+        store.load_extensions(&reloaded).expect("load");
+        let installed = reloaded.installed();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].package.id(), id);
+        assert_eq!(installed[0].package.display_name(), "Example");
+        assert_eq!(installed[0].package.manifest().version.as_str(), "1.2.3");
+        assert_eq!(installed[0].lifetime, InstallLifetime::Persistent);
+        assert_eq!(installed[0].granted, granted);
+        assert!(
+            !reloaded.is_dirty(),
+            "a reload does not rewrite the profile"
+        );
+    }
+
+    #[test]
+    fn a_session_install_is_not_written_to_the_profile() {
+        let temp = TempDir::new("profile-extensions-session");
+        let store = store(&temp);
+        let state = ExtensionState::default();
+        state.insert(stored_extension(InstallLifetime::Session));
+        store.save_extensions(&state).expect("save");
+        assert!(!extensions_root(&temp).exists(), "nothing is persisted");
+
+        let reloaded = ExtensionState::default();
+        store.load_extensions(&reloaded).expect("load");
+        assert!(reloaded.installed().is_empty());
+    }
+
+    #[test]
+    fn uninstalling_removes_the_saved_tree() {
+        let temp = TempDir::new("profile-extensions-uninstall");
+        let store = store(&temp);
+        let state = ExtensionState::default();
+        let id = test_support::test_id();
+        state.insert(stored_extension(InstallLifetime::Persistent));
+        store.save_extensions(&state).expect("save");
+        assert!(extensions_root(&temp).join(id.to_string()).is_dir());
+
+        state.remove(id).expect("installed");
+        store.save_extensions(&state).expect("save removal");
+        assert!(!extensions_root(&temp).join(id.to_string()).exists());
+
+        let reloaded = ExtensionState::default();
+        store.load_extensions(&reloaded).expect("load");
+        assert!(reloaded.installed().is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_tree_is_moved_aside_and_ignored() {
+        let temp = TempDir::new("profile-extensions-corrupt");
+        let store = store(&temp);
+        let id = test_support::test_id();
+        let directory = extensions_root(&temp).join(id.to_string());
+        fs::create_dir_all(&directory).expect("directory");
+        fs::write(directory.join("meta"), "not a profile extension\n").expect("meta");
+
+        let state = ExtensionState::default();
+        store.load_extensions(&state).expect("load");
+        assert!(state.installed().is_empty(), "a broken tree is not loaded");
+        assert!(!directory.exists(), "a broken tree is renamed away");
+        let mut names: Vec<_> = fs::read_dir(extensions_root(&temp))
+            .expect("entries")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 1);
+        assert!(
+            names[0]
+                .to_string_lossy()
+                .starts_with(&format!("{id}.corrupt.")),
+            "{}",
+            names[0].to_string_lossy()
+        );
     }
 }

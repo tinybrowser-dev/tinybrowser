@@ -295,7 +295,7 @@ impl FrameTree {
                 entry.origin = Some(url::Origin::new_opaque());
                 entry.site = None;
             } else {
-                entry.origin = Some(url.origin());
+                entry.origin = Some(web_origin::from_url(url));
                 entry.site = Site::for_url(url);
             }
         }

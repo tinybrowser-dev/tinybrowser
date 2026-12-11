@@ -56,14 +56,17 @@ pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer}
 pub use transport::{HopBudget, Transport, WireBody, WireRequest, WireResponse, buffered_body};
 pub use wildcard::wildcard_matches;
 
+pub use web_origin::{
+    EXTENSION_SCHEME, from_url as origin_from_url, parse as parse_origin,
+    serialize as serialize_origin,
+};
+
 #[must_use]
 pub fn origin_url(origin: &url::Origin) -> Option<url::Url> {
     let url::Origin::Tuple(..) = origin else {
         return None;
     };
-    Some(
-        url::Url::parse(&origin.ascii_serialization()).expect("a tuple origin serializes as a URL"),
-    )
+    Some(url::Url::parse(&serialize_origin(origin)).expect("a tuple origin serializes as a URL"))
 }
 
 #[must_use]

@@ -1194,7 +1194,7 @@ impl Hop {
         if self.origin_tainted {
             Cow::Borrowed("null")
         } else {
-            Cow::Owned(settings.origin.ascii_serialization())
+            Cow::Owned(crate::serialize_origin(&settings.origin))
         }
     }
 

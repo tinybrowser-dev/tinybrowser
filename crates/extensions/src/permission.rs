@@ -25,6 +25,12 @@ macro_rules! permissions {
         }
 
         pub const ALL_PERMISSIONS: &[Permission] = &[$(Permission::$variant),+];
+
+        impl std::fmt::Display for Permission {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(self.name())
+            }
+        }
     };
 }
 

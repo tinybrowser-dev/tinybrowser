@@ -445,7 +445,7 @@ impl Resolver for WebModuleResolver {
             None => resolve_url_like_module_specifier(name, &base)
                 .ok_or(())
                 .and_then(|url| match url.scheme() {
-                    "http" | "https" | "blob" | "data" => Ok(url),
+                    "http" | "https" | "blob" | "data" | web_origin::EXTENSION_SCHEME => Ok(url),
                     _ => Err(()),
                 }),
         }
@@ -511,7 +511,7 @@ pub(crate) fn resolve_module_specifier(
     let resolved = world.doc_mut().import_map.resolve(specifier, base_url)?;
     match resolved.scheme() {
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-        "http" | "https" | "blob" | "data" => Ok(resolved),
+        "http" | "https" | "blob" | "data" | web_origin::EXTENSION_SCHEME => Ok(resolved),
         _ => Err(()),
     }
 }

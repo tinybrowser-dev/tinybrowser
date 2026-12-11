@@ -1686,7 +1686,7 @@ impl World {
             secure_context::CreatorContext::None,
         );
         let realm = runtime.registry.borrow_mut().allocate_realm();
-        let origin = document_url.origin();
+        let origin = web_origin::from_url(&document_url);
         let doc = Rc::new(RefCell::new(DocumentData {
             document: None,
             owned: HashSet::new(),
@@ -2681,7 +2681,7 @@ impl World {
             if url.scheme() == "blob" {
                 return self.object_url_origin(url.as_str()).is_some();
             }
-            url.origin() == self.doc.borrow().origin
+            web_origin::from_url(url) == self.doc.borrow().origin
         })
     }
 
@@ -2798,11 +2798,11 @@ impl World {
 
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
     pub(crate) fn origin_string(&self) -> String {
-        self.doc.borrow().origin.ascii_serialization()
+        web_origin::serialize(&self.doc.borrow().origin)
     }
 
     pub(crate) fn set_url(&mut self, url: Url) {
-        let origin = url.origin();
+        let origin = web_origin::from_url(&url);
         self.set_url_with_origin(url, origin);
     }
 
@@ -2922,7 +2922,7 @@ impl World {
             (doc.document_url.clone(), doc.origin.clone())
         };
         match origin {
-            url::Origin::Tuple(..) => url.origin() == origin,
+            url::Origin::Tuple(..) => web_origin::from_url(url) == origin,
             url::Origin::Opaque(_) => {
                 let blob_origin = if url.scheme() == "blob" {
                     self.object_url_origin(url.as_str())

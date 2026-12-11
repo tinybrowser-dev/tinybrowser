@@ -10,6 +10,7 @@ mod config;
 mod context;
 mod emulation;
 mod exchange;
+mod extension;
 mod frames;
 mod history;
 mod intercept;
@@ -43,6 +44,10 @@ pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{BrowserConfig, TransportOnlyOption};
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};
+pub use extension::{
+    ExtensionInstallError, ExtensionInstallSource, ExtensionUninstallError, GrantedPermissions,
+    InstallLifetime, InstalledExtension,
+};
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};
 pub use intercept::{

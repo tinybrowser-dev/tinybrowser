@@ -233,10 +233,9 @@ impl RendererGrants {
     }
 
     fn hosts(&self, renderer: RendererId, origin: &url::Origin) -> bool {
-        let Some(site) = net::site_for_origin(origin) else {
+        let Some(site) = Site::for_origin(origin) else {
             return false;
         };
-        let site = Site::Tuple(site);
         self.renderers
             .get(&renderer)
             .is_some_and(|tabs| tabs.values().any(|(_, sites)| sites.contains(&site)))
@@ -278,7 +277,7 @@ impl AssignmentRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, Arc::downgrade(&assignment));
         let mut sites = HashSet::new();
-        if matches!(site, Site::Tuple(_)) {
+        if !matches!(site, Site::Opaque(_)) {
             sites.insert(site);
         }
         self.grants

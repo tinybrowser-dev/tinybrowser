@@ -160,6 +160,19 @@ impl ExtensionPackage {
         })
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — a browser re-reads a package it already verified from its profile, so the id stays the one the install verified.
+    pub fn from_installed_files(id: ExtensionId, files: FileMap) -> Result<Self, InstallError> {
+        let manifest = parse_manifest(&files)?;
+        check_manifest_key(&manifest, id)?;
+        let messages = load_messages(&manifest, &files)?;
+        Ok(Self {
+            id,
+            manifest,
+            files,
+            messages,
+        })
+    }
+
     #[must_use]
     pub fn id(&self) -> ExtensionId {
         self.id
@@ -407,6 +420,37 @@ mod tests {
         assert!(matches!(
             ExtensionPackage::parse(unpacked(file_map(&[("a.js", b"x")]))),
             Err(InstallError::MissingManifest)
+        ));
+    }
+
+    #[test]
+    fn installed_files_keep_the_verified_id() {
+        let files = file_map(&[
+            ("manifest.json", &manifest_json("")),
+            ("page.html", b"<title>page</title>"),
+        ]);
+        let id = ExtensionId::from_path(Path::new("/opt/extensions/example"));
+        let package = ExtensionPackage::from_installed_files(id, files).expect("package");
+        assert_eq!(package.id(), id);
+        assert_eq!(
+            package.resource("page.html"),
+            Some(b"<title>page</title>".as_slice())
+        );
+    }
+
+    #[test]
+    fn installed_files_reject_a_manifest_key_for_another_id() {
+        let key = key_base64();
+        let files = file_map(&[(
+            "manifest.json",
+            &manifest_json(&format!(r#", "key": "{key}""#)),
+        )]);
+        assert!(matches!(
+            ExtensionPackage::from_installed_files(
+                ExtensionId::from_path(Path::new("/opt/extensions/other")),
+                files
+            ),
+            Err(InstallError::ManifestKeyMismatch { .. })
         ));
     }
 

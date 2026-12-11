@@ -137,7 +137,7 @@ fn parts(spec: &str, base: &str, encoding: &'static encoding_rs::Encoding) -> Op
         url.fragment()
             .filter(|fragment| !fragment.is_empty())
             .map_or_else(String::new, |fragment| format!("#{fragment}")),
-        url.origin().ascii_serialization(),
+        web_origin::serialize(&web_origin::from_url(&url)),
     ])
 }
 

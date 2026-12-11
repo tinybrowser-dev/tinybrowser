@@ -68,7 +68,7 @@ impl Component {
                 .filter(|fragment| !fragment.is_empty())
                 .map_or_else(String::new, |fragment| format!("#{fragment}")),
             // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-origin
-            Self::Origin => url.origin().ascii_serialization(),
+            Self::Origin => web_origin::serialize(&web_origin::from_url(url)),
             Self::Protocol => format!("{}:", url.scheme()),
             Self::Host => match url.port() {
                 Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),

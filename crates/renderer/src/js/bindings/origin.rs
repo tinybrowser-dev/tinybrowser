@@ -24,14 +24,11 @@ fn origin_from_string(ctx: Ctx<'_>, value: String) -> Result<Object<'_>> {
         }
         Ok(url) => {
             object.set("ok", true)?;
-            match url.origin() {
+            match web_origin::from_url(&url) {
                 url::Origin::Opaque(_) => object.set("opaque", true)?,
-                url::Origin::Tuple(scheme, host, port) => {
+                origin @ url::Origin::Tuple(..) => {
                     object.set("opaque", false)?;
-                    object.set(
-                        "origin",
-                        url::Origin::Tuple(scheme, host, port).ascii_serialization(),
-                    )?;
+                    object.set("origin", web_origin::serialize(&origin))?;
                 }
             }
         }
@@ -44,7 +41,7 @@ fn origin_same_site(left: String, right: String) -> bool {
     let (Ok(left), Ok(right)) = (url::Url::parse(&left), url::Url::parse(&right)) else {
         return false;
     };
-    net::origins_same_site(&left.origin(), &right.origin())
+    net::origins_same_site(&web_origin::from_url(&left), &web_origin::from_url(&right))
 }
 
 #[cfg(test)]
