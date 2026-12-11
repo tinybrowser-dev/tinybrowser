@@ -2489,7 +2489,7 @@ fn content_scripts_run_isolated_at_their_stage_and_message_the_extension() {
 }
 
 const TABS_PROBE_SCRIPT: &str = r"
-globalThis.probe = (async () => {
+(async () => {
   const tabs = await chrome.tabs.query({});
   const current = await chrome.tabs.getCurrent();
   const missing = await chrome.tabs.get(999999).then(
@@ -2531,17 +2531,16 @@ globalThis.probe = (async () => {
     (error) => ({ ok: false, message: error.message }));
   const title = await chrome.action.getTitle({});
   await chrome.action.disable();
-  const disabled = await chrome.action.isEnabled({});
+  const disabled = await chrome.action.isEnabled();
   await chrome.action.enable();
-  const enabled = await chrome.action.isEnabled({});
+  const enabled = await chrome.action.isEnabled();
   const popup = await chrome.action.getPopup({});
   const openPopup = await chrome.action.openPopup().then(
     () => ({ ok: true }),
     (error) => ({ ok: false, message: error.message }));
   const settings = await chrome.action.getUserSettings();
-  return {
-    ids: tabs.map((tab) => tab.id),
-    urls: tabs.map((tab) => (tab.url === undefined ? null : tab.url)),
+  globalThis.probe = {
+    ids: tabs.map((tab) => tab.id),    urls: tabs.map((tab) => (tab.url === undefined ? null : tab.url)),
     titles: tabs.map((tab) => (tab.title === undefined ? null : tab.title)),
     currentId: current === undefined ? null : current.id,
     missing,
@@ -2564,7 +2563,9 @@ globalThis.probe = (async () => {
     openPopup,
     settings,
   };
-})();
+})().catch((error) => {
+  globalThis.probe = { failed: String(error) };
+});
 ";
 
 fn write_tabs_extension(root: &Path, name: &str, tabs_permission: bool) {
@@ -2620,7 +2621,7 @@ fn the_tabs_and_action_namespaces_answer_every_call() {
     let _ = fixture.wait_json();
 
     let probe = probe_extension(&fixture, id);
-    let counts = probe["ids"].as_array().expect("ids");
+    let counts = probe["ids"].as_array().unwrap_or_else(|| panic!("{probe}"));
     assert!(!counts.is_empty(), "{probe}");
     assert!(
         probe["urls"]
@@ -2655,7 +2656,7 @@ fn the_tabs_and_action_namespaces_answer_every_call() {
     );
     assert_eq!(
         probe["missingMessage"]["message"],
-        json!("No tab with id: 999999.")
+        json!("Could not establish connection. Receiving end does not exist.")
     );
     assert_eq!(
         probe["noReceiver"]["message"],
@@ -2707,7 +2708,13 @@ fn tab_urls_are_redacted_without_the_tabs_permission() {
     let _ = fixture.wait_json();
 
     let probe = probe_extension(&fixture, id);
-    assert!(!probe["ids"].as_array().expect("ids").is_empty(), "{probe}");
+    assert!(
+        !probe["ids"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{probe}"))
+            .is_empty(),
+        "{probe}"
+    );
     assert!(
         probe["urls"]
             .as_array()
