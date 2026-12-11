@@ -257,6 +257,56 @@ run_driver_eval_guard() {
   return "$status"
 }
 
+run_env_guard() {
+  local status=0 file
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      src/*|build.rs|*/build.rs|tests/*|*/tests/*|third_party/*)
+        continue
+        ;;
+    esac
+    if awk '
+      BEGIN { depth = 0; skip = -1; pending = 0; found = 0 }
+      {
+        if (skip >= 0) {
+          depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+          if (depth <= skip) skip = -1
+          next
+        }
+        if ($0 ~ /^[[:space:]]*#!?\[cfg\((all\()?test[),]/) {
+          pending = 1
+          if ($0 ~ /;[[:space:]]*$/) pending = 0
+          next
+        }
+        if (pending) {
+          if ($0 ~ /\{/) {
+            skip = depth
+            depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+            pending = 0
+          } else if ($0 ~ /;[[:space:]]*$/) {
+            pending = 0
+          }
+          next
+        }
+        if ($0 ~ /(^|[^A-Za-z0-9_])env::var(_os)?\(/) {
+          printf "%s:%d:%s\n", FILENAME, FNR, $0
+          found = 1
+        }
+        depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+      }
+      END { exit found ? 1 : 0 }
+    ' "$file"; then
+      :
+    else
+      status=1
+    fi
+  done < <(find src crates tools apps packages tests -name '*.rs' -not -path '*/target/*' -not -path '*/node_modules/*' -print0 2>/dev/null)
+  if [[ "$status" -ne 0 ]]; then
+    echo "env: read environment variables only in src/, build scripts, and tests; pass resolved values to crates as explicit options" >&2
+  fi
+  return "$status"
+}
+
 run_build() {
   run_rust
   run_tool python3 tools/wpt/cli.py selftest
@@ -273,6 +323,7 @@ run_lint() {
   run_mime_guard
   run_optional_argument_guard
   run_driver_eval_guard
+  run_env_guard
   run_comments
   run_js
   run_py
