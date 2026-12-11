@@ -984,6 +984,8 @@ fn the_bidi_vendor_commands_install_list_trigger_and_uninstall() {
             .unwrap_or_else(|| panic!("no popup: {triggered}"))
             .to_owned();
         assert_ne!(popup, context);
+        assert_trigger_rejects_a_frame_context(&mut socket, &mut next_id, &extension, &context)
+            .await;
 
         let tree = bidi_call(
             &mut socket,
@@ -1118,6 +1120,22 @@ fn a_cli_session_leaves_a_concurrent_bidi_session_and_its_tab_open() {
         status.contains("\"state\":\"running\""),
         "the daemon survives a client session.end: {status}"
     );
+}
+
+async fn assert_trigger_rejects_a_frame_context(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    extension: &str,
+    context: &str,
+) {
+    let framed = bidi_call(
+        socket,
+        next_id,
+        "tinybrowser:webExtension.triggerAction",
+        json!({"extension": extension, "context": format!("{context}:f1")}),
+    )
+    .await;
+    assert_eq!(framed["error"], json!("invalid argument"), "{framed}");
 }
 
 async fn bidi_call_collecting(

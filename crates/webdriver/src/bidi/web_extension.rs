@@ -233,8 +233,15 @@ pub(crate) async fn vendor_trigger_action(state: &Arc<BidiState>, params: &Value
     let params: VendorTrigger = parse_params(params)?;
     let id = ExtensionId::parse(&params.extension)
         .map_err(|error| BidiError::invalid_argument(error.to_string()))?;
-    let (tab, _frame) = parse_context_id(&params.context)
+    let (tab, frame) = parse_context_id(&params.context)
         .ok_or_else(|| BidiError::no_such_frame(params.context.clone()))?;
+    // https://developer.chrome.com/docs/extensions/reference/api/action#method-openPopup — an action belongs to a tab, so only a top-level browsing context names one
+    if frame != FrameId::MAIN {
+        return Err(BidiError::invalid_argument(format!(
+            "context {} is not a top-level browsing context",
+            params.context
+        )));
+    }
     match state.browser.trigger_extension_action(id, tab).await {
         Ok(browser::ExtensionActionResult::Popup(popup)) => Ok(json!({
             "context": format_context_id(popup.id(), FrameId::MAIN),
