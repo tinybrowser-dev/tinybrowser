@@ -15,6 +15,8 @@ use crate::verdict;
 
 pub const RECORD_SCHEMA: u32 = 2;
 pub const FAILURES_FILE: &str = "failures.jsonl.gz";
+pub const HISTORY_FILE: &str = "history.jsonl.gz";
+pub const HISTORY_RUNS: usize = 10;
 const MAX_LISTED: usize = 40;
 const SUMMARY_FILES: usize = 50;
 const SUMMARY_SUBTESTS: usize = 20;
@@ -38,6 +40,10 @@ pub struct Counters {
     #[serde(default)]
     pub skip: u64,
     #[serde(default)]
+    pub infra: u64,
+    #[serde(default)]
+    pub flaky: u64,
+    #[serde(default)]
     pub subtests: u64,
     #[serde(default)]
     pub subfail: u64,
@@ -59,6 +65,8 @@ impl Counters {
         self.crash += other.crash;
         self.error += other.error;
         self.skip += other.skip;
+        self.infra += other.infra;
+        self.flaky += other.flaky;
         self.subtests += other.subtests;
         self.subfail += other.subfail;
         self.subtest_unreported += other.subtest_unreported;
@@ -85,6 +93,10 @@ pub struct Failure {
     pub subtest: String,
     #[serde(default = "default_fail_status")]
     pub status: String,
+    #[serde(default)]
+    pub chunk: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 fn default_fail_status() -> String {
@@ -102,6 +114,12 @@ pub struct RunRecord {
     pub areas: BTreeMap<String, Counters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failures: Option<Vec<Failure>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra: Option<Vec<Failure>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flaky: Option<Vec<Failure>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -123,6 +141,10 @@ pub struct Regression {
     #[serde(default)]
     pub newly_measured: Vec<Failure>,
     pub fixes: Vec<Failure>,
+    #[serde(default)]
+    pub infra: Vec<Failure>,
+    #[serde(default)]
+    pub flaky: Vec<Failure>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -130,6 +152,9 @@ pub struct Attention {
     pub test: String,
     pub subtest: String,
     pub detail: String,
+    pub status: String,
+    pub chunk: String,
+    pub message: String,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +169,18 @@ pub struct DiffResult {
     pub new_timeouts: Vec<Failure>,
     pub newly_measured: Vec<Failure>,
     pub fixes: Vec<Failure>,
+    pub flaky: Vec<Failure>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HistoryRun {
+    pub sha: Option<String>,
+    pub wpt_revision: Option<String>,
+    pub date: String,
+    #[serde(default)]
+    pub measured: Vec<String>,
+    #[serde(default)]
+    pub failures: Vec<Failure>,
 }
 
 #[derive(Clone, Debug)]
@@ -159,13 +196,93 @@ pub fn is_hard_status(status: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_infra_status(status: &str) -> bool {
+    status == "INFRA"
+}
+
+#[must_use]
+pub fn is_flaky_status(status: &str) -> bool {
+    status == "FLAKY"
+}
+
+#[must_use]
 pub fn is_timeout_status(status: &str) -> bool {
     matches!(status, "TIMEOUT" | "EXTERNAL-TIMEOUT")
 }
 
 #[must_use]
 pub fn is_unmeasured_status(status: &str) -> bool {
-    is_hard_status(status) || is_timeout_status(status)
+    is_hard_status(status) || is_timeout_status(status) || matches!(status, "INFRA" | "FLAKY")
+}
+
+const INFRA_RENDERER: &str = "renderer unavailable: ";
+const INFRA_CAUSES: [(&str, &str); 1] = [(
+    "the harness process died while this file ran",
+    "harness process died",
+)];
+const NAVIGATION_FAILURE: (&str, &str) = ("navigation failed: Failed", "navigation failed");
+
+#[must_use]
+pub fn infra_cause(message: &str) -> Option<&'static str> {
+    let line = message.lines().next().unwrap_or("").trim();
+    if line == "renderer unavailable: renderer process budget exhausted" {
+        return Some("renderer process budget exhausted");
+    }
+    if line.starts_with(INFRA_RENDERER) {
+        return Some("renderer unavailable");
+    }
+    INFRA_CAUSES
+        .iter()
+        .find(|(message, _)| line == *message)
+        .map(|(_, cause)| *cause)
+}
+
+#[must_use]
+pub fn navigation_cause(message: &str) -> Option<&'static str> {
+    let line = message.lines().next().unwrap_or("").trim();
+    (line == NAVIGATION_FAILURE.0).then_some(NAVIGATION_FAILURE.1)
+}
+
+#[must_use]
+pub fn unhealthy_chunks(results: &[Value]) -> BTreeSet<String> {
+    let mut chunks = BTreeSet::new();
+    for result in results {
+        if infra_cause(result.get("message").and_then(Value::as_str).unwrap_or("")).is_none() {
+            continue;
+        }
+        let chunk = result
+            .get("chunk")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        chunks.insert(chunk);
+    }
+    chunks
+}
+
+#[must_use]
+pub fn effective_status<'a>(result: &'a Value, unhealthy: &BTreeSet<String>) -> &'a str {
+    let status = verdict(result);
+    if matches!(status, "PASS" | "SKIP" | "FLAKY") {
+        return status;
+    }
+    let message = result.get("message").and_then(Value::as_str).unwrap_or("");
+    if infra_cause(message).is_some() {
+        return "INFRA";
+    }
+    let chunk = result.get("chunk").and_then(Value::as_str).unwrap_or("");
+    if unhealthy.contains(chunk) && navigation_cause(message).is_some() {
+        return "INFRA";
+    }
+    let subtests = result.get("subtests").and_then(Value::as_array);
+    if subtests.is_some_and(|subtests| {
+        subtests.iter().any(|subtest| {
+            infra_cause(subtest.get("message").and_then(Value::as_str).unwrap_or("")).is_some()
+        })
+    }) {
+        return "INFRA";
+    }
+    status
 }
 
 #[must_use]
@@ -256,6 +373,13 @@ fn tally_subtests(row: &mut Counters, subtests: &[Value]) -> usize {
 
 #[must_use]
 pub fn classify_results(results: &[Value]) -> (BTreeMap<String, Counters>, Vec<Attention>) {
+    classify_results_with(results, &unhealthy_chunks(results))
+}
+
+fn classify_results_with(
+    results: &[Value],
+    unhealthy: &BTreeSet<String>,
+) -> (BTreeMap<String, Counters>, Vec<Attention>) {
     let mut rows: BTreeMap<String, Counters> = BTreeMap::new();
     let mut attention: Vec<Attention> = Vec::new();
     for result in results {
@@ -272,9 +396,39 @@ pub fn classify_results(results: &[Value]) -> (BTreeMap<String, Counters>, Vec<A
             .map_or(&[][..], Vec::as_slice);
         let mismatched = unexpected_subs(subtests);
         let sub_failed = tally_subtests(row, subtests);
-        let status = verdict(result);
+        let status = effective_status(result, unhealthy);
+        let chunk = result
+            .get("chunk")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let message = result
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         if status == "SKIP" {
             row.skip += 1;
+        } else if is_infra_status(status) {
+            row.infra += 1;
+            attention.push(entry(
+                test,
+                String::new(),
+                format_status_detail(status, result),
+                status,
+                &chunk,
+                message,
+            ));
+        } else if is_flaky_status(status) {
+            row.flaky += 1;
+            attention.push(entry(
+                test,
+                String::new(),
+                format_status_detail(status, result),
+                status,
+                &chunk,
+                message,
+            ));
         } else if is_hard_status(status) {
             match status {
                 "TIMEOUT" => row.timeout += 1,
@@ -282,34 +436,42 @@ pub fn classify_results(results: &[Value]) -> (BTreeMap<String, Counters>, Vec<A
                 "ERROR" => row.error += 1,
                 _ => {}
             }
-            attention.push(Attention {
-                test: test.to_owned(),
-                subtest: String::new(),
-                detail: format_status_detail(status, result),
-            });
+            attention.push(entry(
+                test,
+                String::new(),
+                format_status_detail(status, result),
+                status,
+                &chunk,
+                message,
+            ));
         } else if !is_expected(result) || !mismatched.is_empty() {
             row.unexpected += 1;
             if !is_expected(result) {
-                attention.push(Attention {
-                    test: test.to_owned(),
-                    subtest: String::new(),
-                    detail: format_status_detail(status, result),
-                });
+                attention.push(entry(
+                    test,
+                    String::new(),
+                    format_status_detail(status, result),
+                    status,
+                    &chunk,
+                    message,
+                ));
             }
             for sub in mismatched {
-                attention.push(Attention {
-                    test: test.to_owned(),
-                    subtest: sub
-                        .get("name")
+                let sub_status = sub.get("status").and_then(Value::as_str).unwrap_or("ERROR");
+                attention.push(entry(
+                    test,
+                    sub.get("name")
                         .and_then(Value::as_str)
                         .unwrap_or("?")
                         .to_owned(),
-                    detail: sub
-                        .get("status")
+                    sub_status.to_owned(),
+                    sub_status,
+                    &chunk,
+                    sub.get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("ERROR")
+                        .unwrap_or("")
                         .to_owned(),
-                });
+                ));
             }
         } else if sub_failed > 0 || !matches!(status, "PASS" | "OK") {
             row.expected_fail += 1;
@@ -318,6 +480,24 @@ pub fn classify_results(results: &[Value]) -> (BTreeMap<String, Counters>, Vec<A
         }
     }
     (rows, attention)
+}
+
+fn entry(
+    test: &str,
+    subtest: String,
+    detail: String,
+    status: &str,
+    chunk: &str,
+    message: String,
+) -> Attention {
+    Attention {
+        test: test.to_owned(),
+        subtest,
+        detail,
+        status: status.to_owned(),
+        chunk: chunk.to_owned(),
+        message,
+    }
 }
 
 #[must_use]
@@ -329,7 +509,7 @@ pub fn format_results_table(results: &[Value]) -> Option<String> {
     let width = rows.keys().map(String::len).max().unwrap_or(0);
     let mut out = String::new();
     let header = format!(
-        "{:<width$}  tests  pass  expfail  unexp  timeout  crash  error  skip  subtests  subfail  test time",
+        "{:<width$}  tests  pass  expfail  unexp  timeout  crash  error  skip  infra  flaky  subtests  subfail  test time",
         "directory"
     );
     let divider = "-".repeat(header.len());
@@ -340,7 +520,7 @@ pub fn format_results_table(results: &[Value]) -> Option<String> {
 
     let format_line = |name: &str, row: &Counters| -> String {
         format!(
-            "{:<width$}  {:5}  {:4}  {:7}  {:5}  {:7}  {:5}  {:5}  {:4}  {:8}  {:7}  {:8.1}s",
+            "{:<width$}  {:5}  {:4}  {:7}  {:5}  {:7}  {:5}  {:5}  {:4}  {:5}  {:5}  {:8}  {:7}  {:8.1}s",
             name,
             row.tests,
             row.pass,
@@ -350,6 +530,8 @@ pub fn format_results_table(results: &[Value]) -> Option<String> {
             row.crash,
             row.error,
             row.skip,
+            row.infra,
+            row.flaky,
             row.subtests,
             row.subfail,
             row.time_ms / 1000.0
@@ -487,7 +669,17 @@ pub fn fold_reports(loaded: &[(PathBuf, Value)]) -> Result<FoldOutput, String> {
                 ));
             }
             where_seen.insert(key, index);
-            results.push(result.clone());
+            let mut result = result.clone();
+            let chunk = report
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("")
+                .trim_start_matches("wpt-report-")
+                .to_owned();
+            if let Some(object) = result.as_object_mut() {
+                object.insert(String::from("chunk"), Value::String(chunk));
+            }
+            results.push(result);
         }
         fold_metadata(report, data, &mut run_info, &mut subsuites, &mut warnings);
         if let Some(start) = data.get("time_start").and_then(Value::as_f64) {
@@ -605,7 +797,8 @@ pub fn build_record(
         .get("results")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let (mut rows, attention) = classify_results(results);
+    let unhealthy = unhealthy_chunks(results);
+    let (mut rows, attention) = classify_results_with(results, &unhealthy);
     if let Some(corpus) = corpus {
         let mut reported = BTreeMap::new();
         for result in results {
@@ -631,18 +824,34 @@ pub fn build_record(
         .and_then(|info| info.get("revision"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let failures: Vec<Failure> = attention
-        .into_iter()
-        .map(|entry| Failure {
+    let mut failures = Vec::new();
+    let mut infra = Vec::new();
+    let mut flaky = Vec::new();
+    for entry in attention {
+        let failure = Failure {
             test: entry.test,
             subtest: entry.subtest,
-            status: entry
-                .detail
-                .split_once(' ')
-                .map_or(entry.detail.as_str(), |(head, _)| head)
-                .to_owned(),
-        })
+            status: entry.status,
+            chunk: entry.chunk,
+            message: entry.message,
+        };
+        if is_infra_status(&failure.status) {
+            infra.push(failure);
+        } else if is_flaky_status(&failure.status) {
+            flaky.push(failure);
+        } else {
+            failures.push(failure);
+        }
+    }
+    let mut measured: Vec<String> = results
+        .iter()
+        .filter(|result| !is_infra_status(effective_status(result, &unhealthy)))
+        .filter_map(|result| result.get("test").and_then(Value::as_str))
+        .filter(|test| !test.is_empty())
+        .map(str::to_owned)
         .collect();
+    measured.sort();
+    measured.dedup();
     RunRecord {
         schema: RECORD_SCHEMA,
         product_revision,
@@ -652,15 +861,72 @@ pub fn build_record(
         totals,
         areas: rows,
         failures: Some(failures),
+        infra: Some(infra),
+        flaky: Some(flaky),
+        measured: Some(measured),
     }
 }
 
 #[must_use]
-pub fn diff_failures(previous: &[Failure], current: &[Failure], comparable: bool) -> DiffResult {
-    let before: BTreeMap<(&str, &str), &Failure> = previous
-        .iter()
-        .map(|entry| ((entry.test.as_str(), entry.subtest.as_str()), entry))
-        .collect();
+pub fn expected_statuses(history: &[HistoryRun]) -> BTreeMap<(String, String), BTreeSet<String>> {
+    let mut keys_by_test: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for run in history {
+        for failure in &run.failures {
+            keys_by_test
+                .entry(failure.test.as_str())
+                .or_default()
+                .insert(failure.subtest.as_str());
+        }
+    }
+    let mut expected: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for run in history {
+        let failing: BTreeMap<(&str, &str), &str> = run
+            .failures
+            .iter()
+            .map(|failure| {
+                (
+                    (failure.test.as_str(), failure.subtest.as_str()),
+                    failure.status.as_str(),
+                )
+            })
+            .collect();
+        let measured: BTreeSet<&str> = run.measured.iter().map(String::as_str).collect();
+        for test in measured {
+            let keys = keys_by_test.get(test).cloned().unwrap_or_default();
+            for subtest in keys {
+                let entry = (test.to_owned(), subtest.to_owned());
+                let status = failing
+                    .get(&(test, subtest))
+                    .map_or_else(|| String::from("PASS"), |status| (*status).to_owned());
+                let statuses = expected.entry(entry).or_default();
+                if status == "FLAKY" {
+                    statuses.extend([String::from("PASS"), String::from("FAIL")]);
+                } else {
+                    statuses.insert(status);
+                }
+            }
+            let entry = (test.to_owned(), String::new());
+            let status = failing
+                .get(&(test, ""))
+                .map_or_else(|| String::from("PASS"), |status| (*status).to_owned());
+            let statuses = expected.entry(entry).or_default();
+            if status == "FLAKY" {
+                statuses.extend([String::from("PASS"), String::from("FAIL")]);
+            } else {
+                statuses.insert(status);
+            }
+        }
+    }
+    expected
+}
+
+#[must_use]
+pub fn diff_history(
+    history: &[HistoryRun],
+    current: &[Failure],
+    measured: &[String],
+    comparable: bool,
+) -> DiffResult {
     let after: BTreeMap<(&str, &str), &Failure> = current
         .iter()
         .map(|entry| ((entry.test.as_str(), entry.subtest.as_str()), entry))
@@ -671,49 +937,129 @@ pub fn diff_failures(previous: &[Failure], current: &[Failure], comparable: bool
             new_timeouts: Vec::new(),
             newly_measured: Vec::new(),
             fixes: Vec::new(),
+            flaky: Vec::new(),
         };
     }
-
-    let failing_tests: BTreeSet<&str> = after.keys().map(|(test, _)| *test).collect();
+    let expected = expected_statuses(history);
+    let measured_tests: BTreeSet<&str> = measured
+        .iter()
+        .map(String::as_str)
+        .chain(after.keys().map(|(test, _)| *test))
+        .collect();
     let mut regressions = Vec::new();
     let mut new_timeouts = Vec::new();
     let mut newly_measured = Vec::new();
-
-    for (&key, &entry) in &after {
-        if before.contains_key(&key) {
+    let mut flaky = Vec::new();
+    for (key, entry) in &after {
+        if is_flaky_status(&entry.status) {
+            flaky.push((*entry).clone());
             continue;
         }
-        if is_timeout_status(&entry.status) {
-            new_timeouts.push(entry.clone());
+        if is_infra_status(&entry.status) {
             continue;
         }
-        let file_row = before.get(&(key.0, ""));
-        if !key.1.is_empty()
-            && let Some(row) = file_row
-            && is_unmeasured_status(&row.status)
-        {
-            newly_measured.push(entry.clone());
-        } else {
-            regressions.push(entry.clone());
+        let expected_key = (key.0.to_owned(), key.1.to_owned());
+        match expected.get(&expected_key) {
+            None => newly_measured.push((*entry).clone()),
+            Some(statuses) if statuses.contains(&entry.status) => {
+                if statuses.len() > 1 {
+                    flaky.push((*entry).clone());
+                }
+            }
+            Some(_) => {
+                if is_timeout_status(&entry.status) {
+                    new_timeouts.push((*entry).clone());
+                } else {
+                    regressions.push((*entry).clone());
+                }
+            }
         }
     }
-
+    let latest: BTreeMap<(&str, &str), &Failure> =
+        history.last().map_or_else(BTreeMap::default, |run| {
+            run.failures
+                .iter()
+                .map(|failure| ((failure.test.as_str(), failure.subtest.as_str()), failure))
+                .collect()
+        });
     let mut fixes = Vec::new();
-    for (&key, &entry) in &before {
+    for (&key, &entry) in &latest {
         if after.contains_key(&key) {
             continue;
         }
-        if !key.1.is_empty() || !failing_tests.contains(key.0) {
-            fixes.push(entry.clone());
+        if !measured_tests.contains(key.0) {
+            continue;
         }
+        if key.1.is_empty() && after.keys().any(|(test, _)| *test == key.0) {
+            continue;
+        }
+        if !key.1.is_empty()
+            && let Some(file) = after.get(&(key.0, ""))
+            && is_unmeasured_status(&file.status)
+        {
+            continue;
+        }
+        fixes.push((*entry).clone());
     }
-
     DiffResult {
         regressions,
         new_timeouts,
         newly_measured,
         fixes,
+        flaky,
     }
+}
+
+#[must_use]
+pub fn history_run(record: &RunRecord, date: String) -> HistoryRun {
+    let mut failures = record.failures.clone().unwrap_or_default();
+    failures.extend(record.flaky.clone().unwrap_or_default());
+    failures.sort_by(|left, right| {
+        (left.test.as_str(), left.subtest.as_str())
+            .cmp(&(right.test.as_str(), right.subtest.as_str()))
+    });
+    failures.dedup_by(|left, right| left.test == right.test && left.subtest == right.subtest);
+    HistoryRun {
+        sha: record.product_revision.clone(),
+        wpt_revision: record.wpt_revision.clone(),
+        date,
+        measured: record.measured.clone().unwrap_or_default(),
+        failures,
+    }
+}
+
+pub fn read_history(path: &Path) -> Result<Vec<HistoryRun>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let reader = BufReader::new(GzDecoder::new(file));
+    let mut out = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.map_err(|error| format!("{}: {error}", path.display()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry = serde_json::from_str::<HistoryRun>(&line)
+            .map_err(|error| format!("{} line {}: {error}", path.display(), index + 1))?;
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+pub fn write_history(path: &Path, history: &[HistoryRun]) -> io::Result<()> {
+    let temporary = path.with_extension("jsonl.gz.tmp");
+    {
+        let file = File::create(&temporary)?;
+        let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::default());
+        for entry in history {
+            serde_json::to_writer(&mut encoder, entry)?;
+            encoder.write_all(b"\n")?;
+        }
+        encoder.finish()?.flush()?;
+    }
+    std::fs::rename(&temporary, path)
 }
 
 #[must_use]
@@ -799,6 +1145,30 @@ pub fn index_entry(record: &RunRecord) -> IndexEntry {
     }
 }
 
+fn write_index(path: &Path, record: &RunRecord) -> Result<String, String> {
+    let mut index: Vec<IndexEntry> = if path.is_file() {
+        if let Some(items) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+        {
+            items
+        } else {
+            eprintln!("publish: ignoring unreadable {}", path.display());
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let entry = index_entry(record);
+    let date = entry.date.clone();
+    index.retain(|item| item.sha != entry.sha);
+    index.insert(0, entry);
+    let json = serde_json::to_string(&index).map_err(|error| error.to_string())?;
+    std::fs::write(path, json)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(date)
+}
+
 pub fn publish(
     record_path: &Path,
     data_dir: &Path,
@@ -827,40 +1197,54 @@ pub fn publish(
         .map_err(|error| format!("cannot create {}: {error}", data_dir.display()))?;
     let latest_path = data_dir.join("latest.json");
     let failures_path = data_dir.join(FAILURES_FILE);
+    let history_path = data_dir.join(HISTORY_FILE);
 
-    let current_failures = record.failures.take().unwrap_or_default();
-    let previous_failures = read_failures(&failures_path);
-    let previous: Option<RunRecord> = if latest_path.is_file() {
-        if let Some(prev) = std::fs::read_to_string(&latest_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-        {
-            Some(prev)
-        } else {
-            eprintln!("publish: ignoring unreadable latest.json");
-            None
-        }
-    } else {
-        None
-    };
-
-    let comparable = previous
-        .as_ref()
-        .is_some_and(|prev| prev.wpt_revision == record.wpt_revision);
-    let diff_parts = diff_failures(&previous_failures, &current_failures, comparable);
+    let current_failures = record.failures.clone().unwrap_or_default();
+    let measured = record.measured.clone().unwrap_or_default();
+    let mut history = read_history(&history_path)?;
+    history.sort_by(|left, right| left.date.cmp(&right.date));
+    let relevant: Vec<HistoryRun> = history
+        .iter()
+        .filter(|run| run.sha != record.product_revision)
+        .filter(|run| run.wpt_revision == record.wpt_revision)
+        .cloned()
+        .collect();
+    let comparable = !relevant.is_empty();
+    let previous_sha = relevant.last().and_then(|run| run.sha.clone());
+    let diff_parts = diff_history(&relevant, &current_failures, &measured, comparable);
+    let mut flaky = record.flaky.clone().unwrap_or_default();
+    flaky.extend(diff_parts.flaky);
+    flaky.sort_by(|left, right| {
+        (left.test.as_str(), left.subtest.as_str())
+            .cmp(&(right.test.as_str(), right.subtest.as_str()))
+    });
+    flaky.dedup_by(|left, right| left.test == right.test && left.subtest == right.subtest);
     let diff = Regression {
         sha: record.product_revision.clone(),
-        previous_sha: previous
-            .as_ref()
-            .and_then(|prev| prev.product_revision.clone()),
+        previous_sha,
         wpt_revision: record.wpt_revision.clone(),
         comparable,
         regressions: diff_parts.regressions,
         new_timeouts: diff_parts.new_timeouts,
         newly_measured: diff_parts.newly_measured,
         fixes: diff_parts.fixes,
+        infra: record.infra.take().unwrap_or_default(),
+        flaky,
     };
 
+    let date = record_date(&record);
+    history.retain(|run| run.sha != record.product_revision);
+    history.push(history_run(&record, date));
+    history.sort_by(|left, right| left.date.cmp(&right.date));
+    if history.len() > HISTORY_RUNS {
+        history.drain(0..history.len() - HISTORY_RUNS);
+    }
+    write_history(&history_path, &history)
+        .map_err(|error| format!("cannot write {}: {error}", history_path.display()))?;
+
+    record.measured = None;
+    record.failures = None;
+    record.flaky = None;
     let latest_json = serde_json::to_string(&record).map_err(|error| error.to_string())?;
     std::fs::write(&latest_path, latest_json)
         .map_err(|error| format!("cannot write {}: {error}", latest_path.display()))?;
@@ -872,26 +1256,7 @@ pub fn publish(
         .map_err(|error| format!("cannot write {}: {error}", diff_path.display()))?;
 
     let index_path = data_dir.join("index.json");
-    let mut index: Vec<IndexEntry> = if index_path.is_file() {
-        if let Some(items) = std::fs::read_to_string(&index_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-        {
-            items
-        } else {
-            eprintln!("publish: ignoring unreadable index.json");
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-    let entry = index_entry(&record);
-    let date = entry.date.clone();
-    index.retain(|item| item.sha != entry.sha);
-    index.insert(0, entry);
-    let index_json = serde_json::to_string(&index).map_err(|error| error.to_string())?;
-    std::fs::write(&index_path, index_json)
-        .map_err(|error| format!("cannot write {}: {error}", index_path.display()))?;
+    let date = write_index(&index_path, &record)?;
 
     Ok(PublishSummary {
         sha: product_revision,
@@ -949,6 +1314,20 @@ pub fn format_regression_summary(diff: &Regression) -> String {
             );
         }
     }
+    if !diff.infra.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{} INFRA results (not test failures).",
+            diff.infra.len()
+        );
+    }
+    if !diff.flaky.is_empty() {
+        let _ = writeln!(
+            out,
+            "{} flaky results (seen in the history set).",
+            diff.flaky.len()
+        );
+    }
     let _ = writeln!(
         out,
         "\nNew timeouts: {}; newly measured: {}; fixes: {}.",
@@ -978,6 +1357,8 @@ export type Counters = {{
   crash: number
   error: number
   skip: number
+  infra: number
+  flaky: number
   subtests: number
   subfail: number
   subtest_unreported: number
@@ -989,6 +1370,8 @@ export type Failure = {{
   test: string
   subtest: string
   status: string
+  chunk: string
+  message: string
 }}
 
 export type RunRecord = {{
@@ -1000,6 +1383,9 @@ export type RunRecord = {{
   totals: Counters
   areas: Record<string, Counters>
   failures?: Array<Failure>
+  infra?: Array<Failure>
+  flaky?: Array<Failure>
+  measured?: Array<string>
 }}
 
 export type IndexEntry = {{
@@ -1018,6 +1404,8 @@ export type Regression = {{
   new_timeouts: Array<Failure>
   newly_measured: Array<Failure>
   fixes: Array<Failure>
+  infra: Array<Failure>
+  flaky: Array<Failure>
 }}
 
 export type Snapshot = {{

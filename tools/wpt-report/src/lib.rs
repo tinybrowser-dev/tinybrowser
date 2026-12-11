@@ -17,6 +17,7 @@ pub enum Status {
     Timeout,
     Error,
     Skip,
+    Infra,
 }
 
 impl Status {
@@ -28,6 +29,7 @@ impl Status {
             Self::Timeout => "TIMEOUT",
             Self::Error => "ERROR",
             Self::Skip => "SKIP",
+            Self::Infra => "INFRA",
         }
     }
 }
@@ -103,6 +105,7 @@ pub fn write_report(path: &Path, outcomes: &[Outcome]) -> io::Result<()> {
                     Status::Timeout => "TIMEOUT",
                     Status::Error => "ERROR",
                     Status::Skip => "SKIP",
+                    Status::Infra => "INFRA",
                 }
             } else {
                 outcome.status.as_str()
@@ -181,6 +184,9 @@ pub fn compare(baseline: &Path, outcomes: &[Outcome]) -> io::Result<Comparison> 
         seen.insert(outcome.id.as_str());
         let current = outcome.status.as_str();
         match previous.get(&outcome.id).map(String::as_str) {
+            previous
+                if matches!(previous, Some("INFRA" | "FLAKY"))
+                    || (previous.is_none() && matches!(current, "INFRA" | "FLAKY")) => {}
             Some("PASS" | "SKIP") if current == "FAIL" => {
                 comparison.regressions.push(outcome.id.clone());
             }
@@ -206,7 +212,7 @@ pub fn compare(baseline: &Path, outcomes: &[Outcome]) -> io::Result<Comparison> 
 pub fn verdict(result: &Value) -> &str {
     let status = result.get("status").and_then(Value::as_str);
     if let Some(status) = status
-        && matches!(status, "TIMEOUT" | "ERROR" | "CRASH")
+        && matches!(status, "TIMEOUT" | "ERROR" | "CRASH" | "INFRA" | "FLAKY")
     {
         return status;
     }
@@ -245,6 +251,7 @@ pub fn summarize(outcomes: &[Outcome], wall: Duration, verbose: bool) {
     let mut timeout = 0;
     let mut error = 0;
     let mut skip = 0;
+    let mut infra = 0;
     let mut failures = Vec::new();
     let mut slowest: Vec<&Outcome> = outcomes.iter().collect();
     for outcome in outcomes {
@@ -257,13 +264,14 @@ pub fn summarize(outcomes: &[Outcome], wall: Duration, verbose: bool) {
             Status::Timeout => timeout += 1,
             Status::Error => error += 1,
             Status::Skip => skip += 1,
+            Status::Infra => infra += 1,
         }
     }
     slowest.sort_by_key(|outcome| std::cmp::Reverse(outcome.duration));
     let count = u32::try_from(outcomes.len()).unwrap_or(u32::MAX);
     println!(
         "{} tests in {:.1?} ({:.2} ms/test): {pass} pass, {fail} fail, {timeout} timeout, \
-         {error} error, {skip} skip",
+         {error} error, {skip} skip, {infra} infra",
         outcomes.len(),
         wall,
         wall.as_secs_f64() * 1000.0 / f64::from(count)
@@ -387,9 +395,9 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wpt/verdict-cases.json");
         let text = std::fs::read_to_string(&path).expect("read verdict cases");
         let cases: serde_json::Value = serde_json::from_str(&text).expect("parse cases");
-        let cases = cases["cases"].as_array().expect("cases array");
-        assert!(!cases.is_empty(), "no cases pinned");
-        for case in cases {
+        let verdicts = cases["cases"].as_array().expect("cases array");
+        assert!(!verdicts.is_empty(), "no cases pinned");
+        for case in verdicts {
             let result = &case["result"];
             let expected = case["verdict"].as_str().expect("verdict string");
             assert_eq!(
@@ -398,6 +406,35 @@ mod tests {
                 "{}",
                 case["why"].as_str().unwrap_or("case")
             );
+        }
+        let regressions = cases["regression_cases"]
+            .as_array()
+            .expect("regression cases array");
+        assert!(!regressions.is_empty(), "no regression cases pinned");
+        for case in regressions {
+            if let Some(message) = case["infra"].as_str() {
+                if case["needs_unhealthy"].as_bool().unwrap_or(false) {
+                    assert_eq!(
+                        crate::record::infra_cause(message),
+                        None,
+                        "{}",
+                        case["why"].as_str().unwrap_or("case")
+                    );
+                    assert_eq!(
+                        crate::record::navigation_cause(message),
+                        case["cause"].as_str(),
+                        "{}",
+                        case["why"].as_str().unwrap_or("case")
+                    );
+                } else {
+                    assert_eq!(
+                        crate::record::infra_cause(message),
+                        case["cause"].as_str(),
+                        "{}",
+                        case["why"].as_str().unwrap_or("case")
+                    );
+                }
+            }
         }
     }
 
@@ -415,38 +452,40 @@ mod tests {
     }
 
     #[test]
-    fn diff_failures_separates_newly_measured_and_timeouts() {
-        use crate::record::{Failure, diff_failures};
-        let prev = vec![
-            Failure {
-                test: "/a.html".into(),
-                subtest: String::new(),
-                status: "TIMEOUT".into(),
-            },
-            Failure {
-                test: "/b.html".into(),
-                subtest: "old".into(),
-                status: "FAIL".into(),
-            },
+    fn history_sets_separate_newly_measured_and_timeouts() {
+        use crate::record::{Failure, HistoryRun, diff_history};
+        let failure = |test: &str, subtest: &str, status: &str| Failure {
+            test: test.into(),
+            subtest: subtest.into(),
+            status: status.into(),
+            chunk: String::new(),
+            message: String::new(),
+        };
+        let history = vec![HistoryRun {
+            sha: Some("old".into()),
+            wpt_revision: Some("rev".into()),
+            date: String::from("2026-12-01T00:00:00Z"),
+            measured: vec![
+                "/a.html".into(),
+                "/b.html".into(),
+                "/c.html".into(),
+                "/d.html".into(),
+            ],
+            failures: vec![
+                failure("/a.html", "", "TIMEOUT"),
+                failure("/b.html", "old", "FAIL"),
+            ],
+        }];
+        let current = vec![
+            failure("/a.html", "sub1", "FAIL"),
+            failure("/c.html", "", "TIMEOUT"),
+            failure("/d.html", "", "FAIL"),
         ];
-        let curr = vec![
-            Failure {
-                test: "/a.html".into(),
-                subtest: "sub1".into(),
-                status: "FAIL".into(),
-            },
-            Failure {
-                test: "/c.html".into(),
-                subtest: String::new(),
-                status: "TIMEOUT".into(),
-            },
-            Failure {
-                test: "/d.html".into(),
-                subtest: "new".into(),
-                status: "FAIL".into(),
-            },
-        ];
-        let diff = diff_failures(&prev, &curr, true);
+        let measured: Vec<String> = ["/a.html", "/b.html", "/c.html", "/d.html"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let diff = diff_history(&history, &current, &measured, true);
         assert_eq!(diff.newly_measured.len(), 1);
         assert_eq!(diff.newly_measured[0].test, "/a.html");
         assert_eq!(diff.new_timeouts.len(), 1);
@@ -455,5 +494,54 @@ mod tests {
         assert_eq!(diff.regressions[0].test, "/d.html");
         assert_eq!(diff.fixes.len(), 1);
         assert_eq!(diff.fixes[0].test, "/b.html");
+    }
+
+    #[test]
+    fn a_status_seen_in_history_is_flaky_not_a_regression() {
+        use crate::record::{Failure, HistoryRun, diff_history};
+        let failure = |test: &str, status: &str| Failure {
+            test: test.into(),
+            subtest: String::new(),
+            status: status.into(),
+            chunk: String::new(),
+            message: String::new(),
+        };
+        let measured = vec![String::from("/a.html")];
+        let failed = HistoryRun {
+            sha: Some("one".into()),
+            wpt_revision: Some("rev".into()),
+            date: String::from("2026-12-01T00:00:00Z"),
+            measured: measured.clone(),
+            failures: vec![failure("/a.html", "FAIL")],
+        };
+        let passed = HistoryRun {
+            sha: Some("two".into()),
+            wpt_revision: Some("rev".into()),
+            date: String::from("2026-12-02T00:00:00Z"),
+            measured: measured.clone(),
+            failures: Vec::new(),
+        };
+        let current = vec![failure("/a.html", "FAIL")];
+        let diff = diff_history(&[failed.clone(), passed.clone()], &current, &measured, true);
+        assert_eq!(diff.regressions.len(), 0);
+        assert_eq!(diff.flaky.len(), 1);
+        assert_eq!(diff.flaky[0].test, "/a.html");
+        assert_eq!(diff.fixes.len(), 0);
+
+        let diff = diff_history(std::slice::from_ref(&failed), &[], &measured, true);
+        assert_eq!(diff.fixes.len(), 1);
+        let diff = diff_history(&[failed, passed], &[], &measured, true);
+        assert_eq!(diff.fixes.len(), 0);
+
+        let flaked = HistoryRun {
+            sha: Some("three".into()),
+            wpt_revision: Some("rev".into()),
+            date: String::from("2026-12-03T00:00:00Z"),
+            measured: measured.clone(),
+            failures: vec![failure("/a.html", "FLAKY")],
+        };
+        let diff = diff_history(&[flaked], &current, &measured, true);
+        assert_eq!(diff.regressions.len(), 0);
+        assert_eq!(diff.flaky.len(), 1);
     }
 }

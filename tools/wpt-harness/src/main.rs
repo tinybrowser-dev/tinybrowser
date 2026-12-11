@@ -222,7 +222,7 @@ fn run_selected(
 
 fn interrupted(case: &TestCase, stale: journal::Stale) -> wpt_report::Outcome {
     let status = match stale {
-        journal::Stale::Died => engine::Status::Error,
+        journal::Stale::Died => engine::Status::Infra,
         journal::Stale::TimedOut => engine::Status::Timeout,
     };
     wpt_report::Outcome {
@@ -385,7 +385,7 @@ impl Worker<'_> {
             let started = Instant::now();
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run(case)));
-            let outcome = if let Ok(outcome) = result {
+            let mut outcome = if let Ok(outcome) = result {
                 outcome
             } else {
                 // https://doc.rust-lang.org/std/panic/fn.catch_unwind.html — a caught panic leaves the session unusable, so leak it and give the worker a fresh one.
@@ -400,6 +400,10 @@ impl Worker<'_> {
                     duration: started.elapsed(),
                 }
             };
+            if outcome.status == engine::Status::Infra {
+                session.restart();
+                outcome = session.run(case);
+            }
             self.watchdog.leave(slot);
             let outcome = reported(&outcome);
             if let Some(journal) = self.journal {
