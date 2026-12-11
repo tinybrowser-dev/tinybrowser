@@ -1,0 +1,31 @@
+mod crx;
+mod error;
+mod i18n;
+mod id;
+mod manifest;
+mod match_pattern;
+mod package;
+mod permission;
+mod source;
+mod wire;
+mod zip;
+
+#[cfg(test)]
+mod fixture;
+
+pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};
+pub use error::{
+    CrxError, ExtensionIdError, I18nError, InstallError, ManifestError, MatchPatternError,
+    PackagePathError, SourceError, WireError, ZipError,
+};
+pub use i18n::I18nMessages;
+pub use id::ExtensionId;
+pub use manifest::{
+    ActionManifest, BackgroundManifest, Command, ContentScript, ContentSecurityPolicy,
+    ExtensionVersion, IconPath, Incognito, LocalizedString, Manifest, ManifestIcon, MessageKey,
+    OptionsUi, PermissionSet, RuleResource, RunAt, SuggestedKey, WebAccessibleResource, World,
+};
+pub use match_pattern::MatchPattern;
+pub use package::{ExtensionPackage, FileMap, PackagePath};
+pub use permission::{ALL_PERMISSIONS, Permission};
+pub use source::{ExtensionSource, UnpackedRootPath, WebStoreExtensionId, web_store_download_url};

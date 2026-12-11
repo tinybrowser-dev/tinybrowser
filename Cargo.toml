@@ -13,6 +13,7 @@ members = [
     "crates/dial",
     "crates/dom",
     "crates/enumerated",
+    "crates/extensions",
     "crates/logging",
     "crates/net",
     "crates/renderer",
