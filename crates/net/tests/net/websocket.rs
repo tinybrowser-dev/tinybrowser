@@ -70,6 +70,39 @@ async fn a_redirected_handshake_fails_the_socket() {
     server.assert_clean();
 }
 
+// https://wicg.github.io/private-network-access/#integration-with-fetch
+#[tokio::test]
+async fn a_public_initiator_cannot_reach_a_loopback_literal() {
+    let server = TestServer::start(|connection| {
+        let _request = connection.read_request();
+        let _ = connection.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let mut public = request(socket_url(&server), None);
+    public.initiator_space = AddressSpace::Public;
+    let Err(error) = agent().websocket(public).await else {
+        panic!("a public initiator cannot dial a loopback literal");
+    };
+    assert!(matches!(error, NetError::RejectedRequest), "{error:?}");
+    assert!(
+        server.requests().is_empty(),
+        "the address-space check runs before any TCP connection"
+    );
+
+    let local = request(socket_url(&server), None);
+    assert!(matches!(
+        agent().websocket(local).await,
+        Err(NetError::Transport(_))
+    ));
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "a local initiator reaches the loopback literal"
+    );
+    server.assert_clean();
+}
+
 // https://websockets.spec.whatwg.org/#websocket-opening-handshake — a server that never answers the handshake must not hold the socket forever
 #[tokio::test]
 async fn a_stalled_handshake_respects_the_deadline() {

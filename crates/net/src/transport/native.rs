@@ -67,7 +67,7 @@ impl<V> BoundedHostMap<V> {
 }
 
 // https://url.spec.whatwg.org/#host-parsing
-fn literal_host(url: &Url) -> Option<IpAddr> {
+pub(crate) fn literal_host(url: &Url) -> Option<IpAddr> {
     match url.host()? {
         url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
         url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
@@ -89,14 +89,14 @@ pub(crate) fn is_cloud_metadata(ip: IpAddr) -> bool {
 
 // https://wicg.github.io/private-network-access/#integration-with-fetch
 #[derive(Clone)]
-pub(crate) struct HostResolver {
+pub(crate) struct HostResolver<R = GaiResolver> {
     host_map: HostMap,
-    system: GaiResolver,
+    system: R,
     initiator: AddressSpace,
 }
 
-impl HostResolver {
-    pub(crate) fn new(host_map: HostMap, system: GaiResolver, initiator: AddressSpace) -> Self {
+impl<R> HostResolver<R> {
+    pub(crate) fn new(host_map: HostMap, system: R, initiator: AddressSpace) -> Self {
         Self {
             host_map,
             system,
@@ -105,7 +105,23 @@ impl HostResolver {
     }
 }
 
-impl Service<Name> for HostResolver {
+// https://www.rfc-editor.org/rfc/rfc6761#section-6.3
+// https://source.chromium.org/chromium/chromium/src/+/main:net/dns/host_resolver_manager.cc — ServeLocalhost answers a localhost name with ::1 before 127.0.0.1 and never asks DNS
+fn loopback_addresses(host: &str) -> Option<Vec<SocketAddr>> {
+    if !crate::is_local_hostname(host) {
+        return None;
+    }
+    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    Some(vec![v6, v4])
+}
+
+impl<R> Service<Name> for HostResolver<R>
+where
+    R: Service<Name, Error = std::io::Error> + Clone + Send + 'static,
+    R::Response: Iterator<Item = SocketAddr> + Send + 'static,
+    R::Future: Send + 'static,
+{
     type Response = std::vec::IntoIter<SocketAddr>;
     type Error = ResolveFailure;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
@@ -131,6 +147,18 @@ impl Service<Name> for HostResolver {
             }
             Some(Target::Fail) => Box::pin(async move { Err(ResolveFailure::Denied) }),
             None => {
+                if let Some(addrs) = loopback_addresses(name.as_str()) {
+                    let allowed = addrs
+                        .iter()
+                        .all(|addr| initiator.permits(classify_ip(addr.ip())));
+                    return Box::pin(async move {
+                        if allowed {
+                            Ok(addrs.into_iter())
+                        } else {
+                            Err(ResolveFailure::Denied)
+                        }
+                    });
+                }
                 let mut system = self.system.clone();
                 Box::pin(async move {
                     let addrs = Service::call(&mut system, name)
@@ -758,7 +786,8 @@ fn map_client_error(error: hyper_util::client::legacy::Error, host: &str) -> Net
 #[cfg(test)]
 mod tests {
     use super::{
-        AddressSpace, GaiResolver, HostResolver, Name, Service, classify_ip, is_cloud_metadata,
+        AddressSpace, Context, GaiResolver, HostResolver, HttpConnector, Name, Poll, Service,
+        classify_ip, is_cloud_metadata,
     };
     use crate::config::ResolveRule;
     use crate::resolve::HostMap;
@@ -799,7 +828,7 @@ mod tests {
         assert_eq!(super::with_default_port(explicit).port_u16(), Some(8443));
     }
 
-    use std::net::IpAddr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::str::FromStr;
 
     #[test]
@@ -870,6 +899,117 @@ mod tests {
         assert!(resolves_ok(AddressSpace::Local, "intranet.test", "127.0.0.1").await);
         assert!(resolves_ok(AddressSpace::Local, "public.test", "93.184.216.34").await);
         assert!(!resolves_ok(AddressSpace::Local, "metadata.test", "169.254.169.254").await);
+    }
+
+    #[derive(Clone)]
+    struct ScriptedResolver {
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        addresses: std::sync::Arc<Vec<std::net::SocketAddr>>,
+    }
+
+    impl ScriptedResolver {
+        fn new(addresses: Vec<std::net::SocketAddr>) -> Self {
+            Self {
+                asked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                addresses: std::sync::Arc::new(addresses),
+            }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().expect("resolver log").clone()
+        }
+    }
+
+    impl Service<Name> for ScriptedResolver {
+        type Response = std::vec::IntoIter<std::net::SocketAddr>;
+        type Error = std::io::Error;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, name: Name) -> Self::Future {
+            self.asked
+                .lock()
+                .expect("resolver log")
+                .push(name.as_str().to_owned());
+            let addresses = (*self.addresses).clone();
+            std::future::ready(Ok(addresses.into_iter()))
+        }
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc6761#section-6.3
+    #[tokio::test]
+    async fn a_localhost_name_resolves_to_loopback_without_asking_dns() {
+        let scripted = ScriptedResolver::new(vec![std::net::SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            0,
+        )]);
+        let mut resolver =
+            HostResolver::new(HostMap::default(), scripted.clone(), AddressSpace::Local);
+        for host in ["localhost", "LOCALHOST.", "app.localhost", "APP.LOCALHOST."] {
+            let addrs: Vec<std::net::SocketAddr> =
+                Service::call(&mut resolver, Name::from_str(host).expect("name"))
+                    .await
+                    .expect("loopback")
+                    .collect();
+            assert_eq!(
+                addrs,
+                vec![
+                    std::net::SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+                    std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                ],
+                "{host} is loopback"
+            );
+        }
+        assert!(
+            scripted.asked().is_empty(),
+            "a localhost name never reaches the system resolver: {:?}",
+            scripted.asked()
+        );
+
+        for host in ["notlocalhost", "localhost.evil.test", "localhost.example"] {
+            let _addrs: Vec<std::net::SocketAddr> =
+                Service::call(&mut resolver, Name::from_str(host).expect("name"))
+                    .await
+                    .expect("system")
+                    .collect();
+        }
+        assert_eq!(
+            scripted.asked(),
+            vec![
+                "notlocalhost".to_owned(),
+                "localhost.evil.test".to_owned(),
+                "localhost.example".to_owned(),
+            ],
+            "only localhost and *.localhost skip DNS"
+        );
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc8305#section-3
+    #[tokio::test]
+    async fn a_connector_tries_the_next_address_after_the_first_refuses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let accepted = std::thread::spawn(move || listener.accept().map(|_| ()));
+        let scripted = ScriptedResolver::new(vec![
+            std::net::SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+            std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        ]);
+        let resolver = HostResolver::new(HostMap::default(), scripted, AddressSpace::Local);
+        let mut connector = HttpConnector::new_with_resolver(resolver);
+        let uri: hyper::Uri = format!("http://dial.test:{port}/")
+            .parse()
+            .expect("dial URI");
+        let stream = Service::call(&mut connector, uri)
+            .await
+            .expect("the IPv4 address answers after IPv6 refuses");
+        drop(stream);
+        accepted
+            .join()
+            .expect("accept thread")
+            .expect("an address was reached");
     }
 
     #[test]

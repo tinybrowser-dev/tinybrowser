@@ -940,7 +940,8 @@ fn redirect_navigation_referrer(
 ) -> Option<Url> {
     match &request.referrer {
         renderer::ReferrerRequest::Client { url } | renderer::ReferrerRequest::Url(url) => {
-            (url.origin() == *initiator).then(|| url.clone())
+            // https://url.spec.whatwg.org/#origin — an extension URL keeps the tuple origin the browser assigns its scheme
+            (web_origin::from_url(url) == *initiator).then(|| url.clone())
         }
         renderer::ReferrerRequest::NoReferrer => None,
     }
@@ -1274,7 +1275,7 @@ fn frame_blocked_by_headers(
     url: &Url,
     ancestors: &[url::Origin],
 ) -> bool {
-    let target_origin = url.origin();
+    let target_origin = web_origin::from_url(url);
     let mut has_frame_ancestors = false;
     for (name, value) in headers {
         if !name.eq_ignore_ascii_case("content-security-policy") {

@@ -4089,6 +4089,7 @@ dependencies = [
  "serde",
  "serde_json",
  "server",
+ "sha1",
  "thiserror",
  "tokio",
  "tokio-tungstenite",

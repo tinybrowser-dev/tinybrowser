@@ -125,6 +125,37 @@ enum Route {
     Socks(SocksProxy),
 }
 
+// https://wicg.github.io/private-network-access/#integration-with-fetch — a proxied dial reaches the proxy's own address space, as the fetch path does
+fn address_space_requirement(
+    route: &Route,
+    url: &Url,
+    initiator: crate::AddressSpace,
+) -> Result<crate::AddressSpace, NetError> {
+    let required = match route {
+        Route::Direct => initiator,
+        Route::Http(_) | Route::Socks(_) => crate::AddressSpace::Local,
+    };
+    // https://url.spec.whatwg.org/#host-parsing — an IP-literal host bypasses the resolver, so the address-space check runs on the literal
+    if matches!(route, Route::Direct)
+        && let Some(ip) = super::native::literal_host(url)
+    {
+        permit_address_space(required, ip)?;
+    }
+    Ok(required)
+}
+
+// https://wicg.github.io/private-network-access/#ip-address-space
+fn permit_address_space(
+    required: crate::AddressSpace,
+    ip: std::net::IpAddr,
+) -> Result<(), NetError> {
+    if required.permits(crate::classify_ip(ip)) && !super::native::is_cloud_metadata(ip) {
+        Ok(())
+    } else {
+        Err(NetError::RejectedRequest)
+    }
+}
+
 impl HttpEngine {
     fn websocket_route(&self, url: &Url) -> Route {
         if self.proxy.bypasses(url.host_str().unwrap_or_default()) {
@@ -229,6 +260,7 @@ impl HttpEngine {
             .build()
             .map_err(|_| transport_error(TransportError::Connect("invalid authority".into())))?;
         let route = self.websocket_route(url);
+        let required = address_space_requirement(&route, url, initiator_space)?;
         let connect = async {
             match route {
                 Route::Direct => {
@@ -237,7 +269,13 @@ impl HttpEngine {
                         .map_err(|_| {
                             transport_error(TransportError::Connect("connect failed".into()))
                         })?;
-                    Ok::<BoxedStream, NetError>(Box::new(io.into_inner()))
+                    let stream = io.into_inner();
+                    // https://wicg.github.io/private-network-access/#ip-address-space — the connected address is what the initiator reaches
+                    let remote = stream
+                        .peer_addr()
+                        .map_err(|error| transport_error(TransportError::Io(error)))?;
+                    permit_address_space(required, remote.ip())?;
+                    Ok::<BoxedStream, NetError>(Box::new(stream))
                 }
                 Route::Http(proxy) => {
                     let mut tunnel = Tunnel::new(proxy.destination().clone(), connector);

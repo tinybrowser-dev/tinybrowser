@@ -285,9 +285,12 @@ impl State {
             return;
         }
         // https://wicg.github.io/private-network-access/#integration-with-service-workers — a restart keeps the address space the script fetch first learned.
+        // https://url.spec.whatwg.org/#origin — `Url::origin` is opaque for a chrome-extension script URL, so the space comes from the origin the browser assigns the scheme
         let space = space
             .or_else(|| self.spaces.get(&worker).copied())
-            .unwrap_or_else(|| crate::site::address_space_for_origin(&script_url.origin()));
+            .unwrap_or_else(|| {
+                crate::site::address_space_for_origin(&web_origin::from_url(&script_url))
+            });
         self.spaces.insert(worker, space);
         self.starting.push_back(PendingStart {
             worker,
