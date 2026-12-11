@@ -85,11 +85,11 @@ applies it before work starts:
 
 | Field | Effect |
 | --- | --- |
-| `userAgent` | Passed to `createContext({ identity: { userAgent } })` |
+| `userAgent` | Passed to `createUserContext({ identity: { userAgent } })` |
 | `viewport` | `width`, `height`, and optional `deviceScaleFactor` (device pixels per CSS pixel, default 1); applied with `tab.setViewport` and `tab.setDeviceScaleFactor`; defaults to 1280x800 |
-| `extraHeaders` | Applied with `tab.setExtraHeaders` |
-| `blockedUrls` | Applied with `tab.setBlockedUrls` |
-| `initScripts` | Registered with `context.addInitScript` |
+| `extraHeaders` | Applied with `tab.setExtraHTTPHeaders` |
+| `blockedUrls` | Applied with `tab.setBlockedURLs` |
+| `initScripts` | Registered with `context.addPreloadScript` |
 | `dialogPolicy` | Answers dialogs as accepted (`defaultValue`) or dismissed |
 
 `sessions.list` and `sessions.get` return the profile with tab and cookie
@@ -229,7 +229,7 @@ disposed. This keeps every network hop tied to the call that started it without
 `AsyncLocalStorage` and without re-instantiating the engine. Bodies are capped
 at 4 MiB.
 
-`withSessionTab` hydrates a fresh `BrowserContext` and `BrowserTab`, applies the
+`withSessionTab` hydrates a fresh `UserContext` and `BrowserTab`, applies the
 session profile, imports `storageState` and tab state, and optionally reloads the
 current entry. On exit it drains logs, exports storage and tab state, and persists
 both in one synchronous transaction. Nothing awaits inside `ctx.sql.transaction`.

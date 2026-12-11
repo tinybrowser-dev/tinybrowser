@@ -53,8 +53,8 @@ const browser = await createTinyBrowser({
   transport: createNodeTransport(),
 })
 
-const tab = browser.createContext().openTab()
-const result = await tab.goto("https://example.com/", { waitUntil: "networkidle" })
+const tab = browser.createUserContext().createTab()
+const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
 
 console.log(result.ok, result.reason, tab.title())
 browser.dispose()`
@@ -71,23 +71,23 @@ const waitModes = [
 
 const wasmApi = [
   [
-    "createTinyBrowser({ instantiate, module, transport, wasi })",
-    "Boots one engine. fonts, loadFonts, onWake, and onError are optional.",
+    "createTinyBrowser({ instantiate, module, transport, wasi, profile, logLevel })",
+    "Boots one browser with the daemon option set. fonts, loadFonts, onWake, and onError are optional.",
   ],
   [
-    "browser.createContext({ identity, storageState })",
+    "browser.createUserContext({ identity, storageState })",
     'A cookie and storage jar. Tabs belong to a context. identity is "tinybrowser", "chrome", or { userAgent }.',
   ],
   [
-    "context.openTab(url?, html?)",
-    "Opens a tab. With no arguments it starts on a blank about:blank document; pass a URL and HTML string to mount a document instead.",
+    "context.createTab()",
+    "Opens a tab on about:blank. Load a document with tab.setContent(html, url) or tab.navigate(url).",
   ],
   [
-    "tab.goto(url, options) / tab.mount(url, html, options)",
-    "Navigates. mount loads the HTML string as the document.",
+    "tab.navigate(url, options) / tab.setContent(html, url, options)",
+    "Navigates, or loads an HTML string as the document.",
   ],
   [
-    "tab.back(options) / tab.forward(options) / tab.reload(options)",
+    "tab.traverseHistory(delta, options) / tab.reload(options)",
     "History traversal and refetch of the current entry, same result shape. An empty history is navigation-failed.",
   ],
   [
@@ -96,8 +96,8 @@ const wasmApi = [
   ],
   ["tab.text()", "The rendered document's text."],
   [
-    "tab.eval(source) / tab.evalBounded(source, timeoutMs)",
-    "Runs JS in the page and returns a string. The bounded form has its own wall clock.",
+    "tab.evaluate(expression, { frame, timeoutMs })",
+    "Runs JS in the page and returns a string. timeoutMs gives the call its own wall clock.",
   ],
   [
     "await tab.render(width, height)",

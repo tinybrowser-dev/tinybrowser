@@ -77,8 +77,8 @@ const browser = await createTinyBrowser({
   transport: createNodeTransport(),
 })
 
-const tab = browser.createContext().openTab()
-const result = await tab.goto("https://example.com/", { waitUntil: "networkidle" })
+const tab = browser.createUserContext().createTab()
+const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
 
 console.log(result.ok, result.reason, tab.title())
 browser.dispose()
