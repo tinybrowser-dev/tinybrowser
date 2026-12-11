@@ -1675,6 +1675,109 @@ describe("live Wasm extensions", () => {
       expect(browser.getExtensions()).toEqual([]);
     });
   });
+
+  test("a dynamic declarativeNetRequest rule blocks a subresource", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-dnr",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live DNR",
+                version: "1.0",
+                permissions: ["declarativeNetRequest"],
+                host_permissions: ["<all_urls>"],
+                action: { default_popup: "popup.html" },
+              }),
+            ),
+            "popup.html": encoder.encode(
+              "<!doctype html><title>Live DNR</title>",
+            ),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const popup = context.createTab();
+      const tab = context.createTab();
+      try {
+        const navigation = await popup.navigate(
+          `chrome-extension://${extension.id}/popup.html`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+
+        const plain = await tab.navigate(`${live.baseUrl}${BLOCKED_PATH}`, {
+          waitUntil: "load",
+        });
+        expect(plain.ok).toBe(true);
+        settle(tab);
+        expect(tab.evaluate("String(window.__blockedScript)")).toBe("true");
+
+        popup.evaluate(`(() => {
+          window.__dnr = "pending";
+          const namespace = chrome.declarativeNetRequest;
+          const present = typeof namespace === "object" && namespace !== null;
+          namespace
+            .updateDynamicRules({
+              addRules: [{
+                id: 1,
+                action: { type: "block" },
+                condition: {
+                  urlFilter: "${BLOCKED_SCRIPT_PATH}",
+                  resourceTypes: ["script"],
+                },
+              }],
+            })
+            .then(() => namespace.getDynamicRules())
+            .then((rules) => {
+              window.__dnr = JSON.stringify({ present, rules });
+            })
+            .catch((error) => {
+              window.__dnr = "error:" + error.message;
+            });
+        })();`);
+        const state = await stepUntil(
+          popup,
+          "String(window.__dnr)",
+          (value) => value !== "pending",
+        );
+        expect(JSON.parse(state)).toEqual({
+          present: true,
+          rules: [
+            {
+              id: 1,
+              action: { type: "block" },
+              condition: {
+                urlFilter: BLOCKED_SCRIPT_PATH,
+                resourceTypes: ["script"],
+              },
+            },
+          ],
+        });
+
+        const before = live.requests.length;
+        const blocked = await tab.navigate(`${live.baseUrl}${BLOCKED_PATH}`, {
+          waitUntil: "load",
+        });
+        expect(blocked.ok).toBe(true);
+        settle(tab);
+        expect(tab.evaluate("typeof window.__blockedScript")).toBe("undefined");
+        expect(live.requests.slice(before)).not.toContain(
+          BLOCKED_SCRIPT_PATH,
+        );
+      } finally {
+        tab.dispose();
+        popup.dispose();
+        context.dispose();
+      }
+    });
+  });
 });
 
 describe("live Wasm time zone", () => {
