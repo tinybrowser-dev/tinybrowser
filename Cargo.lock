@@ -815,6 +815,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dnr"
+version = "0.0.20"
+dependencies = [
+ "cookies",
+ "extensions",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "dom"
 version = "0.0.20"
 dependencies = [

@@ -1341,7 +1341,9 @@ pub fn site_for_origin(origin: &Origin) -> Option<Site> {
     Site::for_origin(origin)
 }
 
-fn registrable_domain(host: &str) -> String {
+// https://source.chromium.org/chromium/chromium/src/+/main:net/base/registry_controlled_domains/registry_controlled_domain.cc — DNR `domainType` and cookie partitioning both compare eTLD+1
+#[must_use]
+pub fn registrable_domain(host: &str) -> String {
     if is_ip(host) {
         return host.to_owned();
     }
