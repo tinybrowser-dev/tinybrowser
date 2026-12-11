@@ -9,9 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use browser::{
-    AgentOptions, Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions,
-    NativeOptions, ProcessCarrier, Profile, ProfileName, ProfilePersistence, RendererCallPolicy,
-    RendererSandbox, RendererState, TabError, TransportConfig, UserContextId, private_fs,
+    Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions, ProcessCarrier,
+    ProcessCarrierOptions, Profile, ProfileName, ProfilePersistence, RendererState, TabError,
+    UserContextId, private_fs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -320,24 +320,10 @@ impl DaemonEndpoint {
 }
 
 pub(crate) async fn serve(
-    profile: &Profile,
-    data_home: &Path,
-    port: Option<u16>,
-    network: AgentOptions,
-    native: NativeOptions,
-    sandbox: RendererSandbox,
+    config: crate::cli::ServeConfig,
     mut handshake: Option<HandshakeChannel>,
 ) -> Result<(), DaemonError> {
-    let result = serve_inner(
-        profile,
-        data_home,
-        port,
-        network,
-        native,
-        sandbox,
-        &mut handshake,
-    )
-    .await;
+    let result = serve_inner(config, &mut handshake).await;
     if let Err(ref error) = result
         && let Some(channel) = handshake.take()
     {
@@ -347,15 +333,21 @@ pub(crate) async fn serve(
 }
 
 async fn serve_inner(
-    profile: &Profile,
-    data_home: &Path,
-    port: Option<u16>,
-    network: AgentOptions,
-    native: NativeOptions,
-    sandbox: RendererSandbox,
+    config: crate::cli::ServeConfig,
     handshake: &mut Option<HandshakeChannel>,
 ) -> Result<(), DaemonError> {
-    let runtime = profile_runtime_dir(profile.name(), data_home);
+    let crate::cli::ServeConfig {
+        config,
+        data_home,
+        port,
+        sandbox,
+        process_limit,
+        fonts,
+        renderer_env,
+        ..
+    } = config;
+    let profile = config.profile.clone();
+    let runtime = profile_runtime_dir(profile.name(), &data_home);
     private_fs::create_dir(&runtime)?;
     let Some(_lock) = acquire_lock(&runtime)? else {
         let existing = wait_for_endpoint(&runtime, ENDPOINT_WAIT_TIMEOUT)?;
@@ -381,18 +373,24 @@ async fn serve_inner(
         addr.port()
     );
     let signals = ShutdownSignals::register()?;
+    let log_level = config.log_level;
+    let transport = config.native_transport();
     let browser = Browser::new(BrowserOptions {
         persistence: ProfilePersistence::File {
-            data_home: Some(data_home.to_path_buf()),
+            data_home: data_home.clone(),
         },
-        profile: profile.clone(),
-        network,
-        transport: TransportConfig::Native(native),
-        carrier: Arc::new(ProcessCarrier::new(sandbox)),
-        renderer_call_policy: RendererCallPolicy::from_env(),
+        config,
+        transport,
+        carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {
+            sandbox,
+            process_limit,
+            fonts,
+            env: renderer_env,
+            log_level,
+        })),
     })?;
     browser.handle().warm_spare_renderer();
-    let result = start_serving(&browser, &runtime, &listener, profile, handshake, signals).await;
+    let result = start_serving(&browser, &runtime, &listener, &profile, handshake, signals).await;
     remove_endpoint(&runtime);
     let close = browser.close().await.map_err(DaemonError::from);
     result.and(close)

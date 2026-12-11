@@ -17,33 +17,41 @@ pub(crate) mod channel;
 
 const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 
+pub struct ProcessCarrierOptions {
+    pub sandbox: RendererSandbox,
+    pub process_limit: usize,
+    pub fonts: renderer::FontConfig,
+    pub env: Vec<(String, String)>,
+    pub log_level: logging::Level,
+}
+
 pub struct ProcessCarrier {
-    sandbox: RendererSandbox,
+    options: ProcessCarrierOptions,
 }
 
 impl ProcessCarrier {
     #[must_use]
-    pub fn new(sandbox: RendererSandbox) -> Self {
-        if sandbox == RendererSandbox::Disabled {
+    pub fn new(options: ProcessCarrierOptions) -> Self {
+        if options.sandbox == RendererSandbox::Disabled {
             logging::warn!(
                 target: "browser::sandbox",
                 "renderer OS sandbox disabled via --no-sandbox"
             );
         }
-        Self { sandbox }
+        Self { options }
     }
 }
 
 impl RendererCarrier for ProcessCarrier {
     fn renderer_limit(&self) -> usize {
-        renderer_process_limit()
+        self.options.process_limit
     }
 
     fn spawn(
         &self,
         kill: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = io::Result<RendererLink>> + Send + '_>> {
-        let sandbox = self.sandbox;
+        let options = &self.options;
         Box::pin(async move {
             let SpawnedRenderer {
                 mut child,
@@ -51,7 +59,7 @@ impl RendererCarrier for ProcessCarrier {
                 writer,
                 #[cfg(windows)]
                 job,
-            } = spawn_transport(sandbox)?;
+            } = spawn_transport(options)?;
             let Some(stderr) = child.stderr.take() else {
                 let _ = child.start_kill();
                 return Err(io::Error::other("renderer stderr missing"));
@@ -227,8 +235,8 @@ struct SpawnedRenderer {
 }
 
 #[cfg(unix)]
-fn spawn_transport(sandbox: RendererSandbox) -> io::Result<SpawnedRenderer> {
-    let mut command = renderer_command(sandbox)?;
+fn spawn_transport(options: &ProcessCarrierOptions) -> io::Result<SpawnedRenderer> {
+    let mut command = renderer_command(options)?;
     let (host, child_end) = std::os::unix::net::UnixStream::pair()?;
     command
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(child_end)))
@@ -247,8 +255,8 @@ fn spawn_transport(sandbox: RendererSandbox) -> io::Result<SpawnedRenderer> {
 }
 
 #[cfg(not(unix))]
-fn spawn_transport(sandbox: RendererSandbox) -> io::Result<SpawnedRenderer> {
-    let mut command = renderer_command(sandbox)?;
+fn spawn_transport(options: &ProcessCarrierOptions) -> io::Result<SpawnedRenderer> {
+    let mut command = renderer_command(options)?;
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = command.spawn()?;
     #[cfg(windows)]
@@ -280,51 +288,35 @@ fn spawn_transport(sandbox: RendererSandbox) -> io::Result<SpawnedRenderer> {
     })
 }
 
-fn renderer_command(sandbox: RendererSandbox) -> io::Result<Command> {
+fn renderer_command(options: &ProcessCarrierOptions) -> io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("--renderer");
-    match sandbox {
+    match options.sandbox {
         RendererSandbox::Enabled => {}
         RendererSandbox::Disabled => {
             command.arg("--no-sandbox");
         }
     }
+    if let Some(path) = &options.fonts.config_file {
+        command.arg("--renderer-font-config").arg(path);
+    }
+    if let Some(dirs) = &options.fonts.dirs {
+        for dir in dirs {
+            command.arg("--renderer-font-dir").arg(dir);
+        }
+        command.arg("--renderer-font-dirs-override");
+    }
+    for dir in &options.fonts.user_dirs {
+        command.arg("--renderer-font-user-dir").arg(dir);
+    }
     command
         .env_clear()
-        .env(
-            "TINYBROWSER_LOG",
-            logging::level().unwrap_or(logging::Level::Info).as_str(),
-        )
+        .env("TINYBROWSER_LOG", options.log_level.as_str())
         .stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
-    #[cfg(target_os = "linux")]
-    {
-        static LINUX_FONT_DIRS: std::sync::OnceLock<Option<std::ffi::OsString>> =
-            std::sync::OnceLock::new();
-        if let Some(joined) = LINUX_FONT_DIRS.get_or_init(|| {
-            let dirs = renderer::linux_system_font_dirs();
-            if dirs.is_empty() {
-                None
-            } else {
-                std::env::join_paths(dirs).ok()
-            }
-        }) {
-            command.env("TINYBROWSER_FONT_DIRS", joined);
-        }
-    }
-    for key in [
-        "FONTCONFIG_FILE",
-        "FONTCONFIG_PATH",
-        "XDG_DATA_DIRS",
-        "LANG",
-        "LC_ALL",
-        "TZ",
-        "SYSTEMROOT",
-    ] {
-        if let Ok(value) = std::env::var(key) {
-            command.env(key, value);
-        }
+    for (key, value) in &options.env {
+        command.env(key, value);
     }
     Ok(command)
 }
@@ -356,61 +348,6 @@ async fn child_task(
         }
     }
     let _ = broken.send(true);
-}
-
-fn renderer_process_limit() -> usize {
-    if let Some(limit) = std::env::var_os("TINYBROWSER_RENDERER_PROCESS_LIMIT")
-        .and_then(|value| value.to_str()?.parse::<usize>().ok())
-        .filter(|limit| *limit > 0)
-    {
-        return limit;
-    }
-    if let Some(available_kib) = system_memory_kib() {
-        return (available_kib / (64 * 1024)).clamp(1, 128);
-    }
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .saturating_mul(2)
-        .clamp(1, 128)
-}
-
-fn system_memory_kib() -> Option<usize> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        parse_meminfo_kib(&text, "MemAvailable:").or_else(|| parse_meminfo_kib(&text, "MemTotal:"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let output = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let bytes = std::str::from_utf8(&output.stdout)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
-        usize::try_from(bytes / 1024).ok()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    {
-        None
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn parse_meminfo_kib(text: &str, prefix: &str) -> Option<usize> {
-    text.lines().find_map(|line| {
-        line.strip_prefix(prefix)?
-            .split_whitespace()
-            .next()?
-            .parse::<usize>()
-            .ok()
-    })
 }
 
 #[cfg(test)]

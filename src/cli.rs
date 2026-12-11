@@ -1,27 +1,32 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io;
 use std::iter::Peekable;
 use std::path::PathBuf;
 
 use browser::{
-    AgentOptions, IdentitySpec, InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule,
-    NativeOptions, Profile, ProfileError, Proxy, ProxyConfig, RendererSandbox, TrustedCa,
-    UserAgent, ValidIdentity,
+    AgentOptions, BrowserConfig, DEFAULT_RENDERER_REQUEST_TIMEOUT, FontConfig, IdentitySpec,
+    InvalidCa, InvalidIdentity, InvalidProxy, InvalidResolveRule, NativeOptions, Profile,
+    ProfileError, Proxy, ProxyConfig, RendererCallPolicy, RendererSandbox, TrustedCa, UserAgent,
+    ValidIdentity,
 };
 use logging::Level;
+use std::time::Duration;
 
 pub(crate) struct ServeConfig {
-    pub(crate) profile: Profile,
+    pub(crate) config: BrowserConfig,
+    pub(crate) data_home: PathBuf,
     pub(crate) port: Option<u16>,
-    pub(crate) network: AgentOptions,
-    pub(crate) native: NativeOptions,
     pub(crate) sandbox: RendererSandbox,
+    pub(crate) process_limit: usize,
+    pub(crate) fonts: FontConfig,
+    pub(crate) renderer_env: Vec<(String, String)>,
     pub(crate) log: LogConfig,
 }
 
 pub(crate) struct RendererConfig {
     pub(crate) sandbox: RendererSandbox,
+    pub(crate) fonts: FontConfig,
     pub(crate) log: LogConfig,
 }
 
@@ -101,6 +106,16 @@ pub(crate) enum CliError {
     ConflictingIdentity,
     #[error("--tls-ca {}: {source}", path.display())]
     TlsCa { path: PathBuf, source: TlsCaError },
+    #[error(
+        "invalid value '{0}' for 'TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS'; expected a positive integer"
+    )]
+    InvalidRendererRequestTimeout(String),
+    #[error(
+        "invalid value '{0}' for 'TINYBROWSER_RENDERER_PROCESS_LIMIT'; expected a positive integer"
+    )]
+    InvalidRendererProcessLimit(String),
+    #[error(transparent)]
+    DataHome(#[from] io::Error),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -478,6 +493,10 @@ struct Scanner<I: Iterator<Item = OsString>> {
     network: AgentOptions,
     native: NativeOptions,
     tls_ca: Vec<PathBuf>,
+    font_config: Option<PathBuf>,
+    font_dirs: Vec<PathBuf>,
+    font_dirs_override: bool,
+    font_user_dirs: Vec<PathBuf>,
     first_flag: Option<&'static str>,
     first_daemon_run_flag: Option<&'static str>,
 }
@@ -560,6 +579,10 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             network: AgentOptions::default(),
             native: NativeOptions::default(),
             tls_ca: Vec::new(),
+            font_config: None,
+            font_dirs: Vec::new(),
+            font_dirs_override: false,
+            font_user_dirs: Vec::new(),
             first_flag: None,
             first_daemon_run_flag: None,
         }
@@ -751,8 +774,56 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 self.record_flag("profile");
                 Ok(None)
             }
+            "renderer-font-config"
+            | "renderer-font-dir"
+            | "renderer-font-user-dir"
+            | "renderer-font-dirs-override" => self.renderer_font_flag(name, inline),
             _ => self.daemon_run_flag(name, inline),
         }
+    }
+
+    fn renderer_font_flag(
+        &mut self,
+        name: &str,
+        inline: Option<&str>,
+    ) -> Result<Option<Outcome>, CliError> {
+        if self.path != CommandPath::Renderer {
+            return Err(unexpected(name));
+        }
+        match name {
+            "renderer-font-config" => {
+                if self.font_config.is_some() {
+                    return Err(CliError::Repeated {
+                        spelling: "--renderer-font-config <PATH>",
+                    });
+                }
+                let raw = self.value("renderer-font-config", "<PATH>", inline)?;
+                self.font_config = Some(PathBuf::from(raw));
+            }
+            "renderer-font-dir" => {
+                let raw = self.value("renderer-font-dir", "<PATH>", inline)?;
+                self.font_dirs.push(PathBuf::from(raw));
+            }
+            "renderer-font-user-dir" => {
+                let raw = self.value("renderer-font-user-dir", "<PATH>", inline)?;
+                self.font_user_dirs.push(PathBuf::from(raw));
+            }
+            "renderer-font-dirs-override" => {
+                if inline.is_some() {
+                    return Err(CliError::UnexpectedValue {
+                        flag: "renderer-font-dirs-override",
+                    });
+                }
+                if self.font_dirs_override {
+                    return Err(CliError::Repeated {
+                        spelling: "--renderer-font-dirs-override",
+                    });
+                }
+                self.font_dirs_override = true;
+            }
+            _ => return Err(unexpected(name)),
+        }
+        Ok(None)
     }
 
     fn daemon_run_flag(
@@ -884,9 +955,15 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 if self.profile.is_some() {
                     return Err(unexpected("profile"));
                 }
+                let log = self.log_config();
                 Mode::Renderer(RendererConfig {
                     sandbox: self.sandbox.unwrap_or(RendererSandbox::Enabled),
-                    log: self.log_config(),
+                    fonts: FontConfig {
+                        config_file: self.font_config,
+                        dirs: self.font_dirs_override.then_some(self.font_dirs),
+                        user_dirs: self.font_user_dirs,
+                    },
+                    log,
                 })
             }
             CommandPath::Daemon(Some(DaemonAction::Stop)) => {
@@ -937,12 +1014,25 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             self.native.tls_cas.push(read_ca(path)?);
         }
         let log = self.log_config();
+        let renderer_call_policy = RendererCallPolicy {
+            request_timeout: request_timeout_from_env()?,
+        };
         Ok(ServeConfig {
-            profile: self.profile.unwrap_or_default(),
+            config: BrowserConfig {
+                profile: self.profile.unwrap_or_default(),
+                network: self.network,
+                proxy: self.native.proxy,
+                resolve: self.native.resolve,
+                tls_ca: self.native.tls_cas,
+                log_level: log.level,
+                renderer_call_policy,
+            },
+            data_home: default_data_home()?,
             port: self.port,
-            network: self.network,
-            native: self.native,
             sandbox: self.sandbox.unwrap_or(RendererSandbox::Enabled),
+            process_limit: process_limit_from_env()?,
+            fonts: font_config_from_env(),
+            renderer_env: renderer_env(),
             log,
         })
     }
@@ -964,6 +1054,163 @@ fn env_level() -> Option<Level> {
     std::env::var("TINYBROWSER_LOG")
         .ok()
         .and_then(|value| value.parse().ok())
+}
+
+pub(crate) fn default_data_home() -> io::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    #[cfg(windows)]
+    {
+        for var in ["LOCALAPPDATA", "APPDATA"] {
+            if let Some(dir) = std::env::var_os(var).filter(|value| !value.is_empty()) {
+                return Ok(PathBuf::from(dir));
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+            return Ok(PathBuf::from(home).join("AppData").join("Local"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return Ok(PathBuf::from(home)
+                .join("Library")
+                .join("Application Support"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(home).join(".local/share"));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "cannot determine data directory: XDG_DATA_HOME and HOME are unset",
+    ))
+}
+
+fn request_timeout_from_env() -> Result<Duration, CliError> {
+    parse_request_timeout(std::env::var_os("TINYBROWSER_RENDERER_REQUEST_TIMEOUT_MS").as_deref())
+}
+
+fn parse_request_timeout(value: Option<&OsStr>) -> Result<Duration, CliError> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_RENDERER_REQUEST_TIMEOUT);
+    };
+    let text = value.to_string_lossy();
+    match text.parse::<u64>() {
+        Ok(millis) if millis > 0 => Ok(Duration::from_millis(millis)),
+        Ok(_) | Err(_) => Err(CliError::InvalidRendererRequestTimeout(text.into_owned())),
+    }
+}
+
+fn process_limit_from_env() -> Result<usize, CliError> {
+    match std::env::var_os("TINYBROWSER_RENDERER_PROCESS_LIMIT") {
+        Some(value) => parse_process_limit(&value),
+        None => Ok(default_process_limit()),
+    }
+}
+
+fn parse_process_limit(value: &OsStr) -> Result<usize, CliError> {
+    let text = value.to_string_lossy();
+    match text.parse::<usize>() {
+        Ok(limit) if limit > 0 => Ok(limit),
+        Ok(_) | Err(_) => Err(CliError::InvalidRendererProcessLimit(text.into_owned())),
+    }
+}
+
+fn default_process_limit() -> usize {
+    if let Some(available_kib) = system_memory_kib() {
+        return (available_kib / (64 * 1024)).clamp(1, 128);
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .saturating_mul(2)
+        .clamp(1, 128)
+}
+
+fn system_memory_kib() -> Option<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo_kib(&text, "MemAvailable:").or_else(|| parse_meminfo_kib(&text, "MemTotal:"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let bytes = std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        usize::try_from(bytes / 1024).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn parse_meminfo_kib(text: &str, prefix: &str) -> Option<usize> {
+    text.lines().find_map(|line| {
+        line.strip_prefix(prefix)?
+            .split_whitespace()
+            .next()?
+            .parse::<usize>()
+            .ok()
+    })
+}
+
+fn font_config_from_env() -> FontConfig {
+    let config_file = std::env::var_os("FONTCONFIG_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let dirs = std::env::var_os("TINYBROWSER_FONT_DIRS").map(|value| {
+        std::env::split_paths(&value)
+            .filter(|entry| !entry.as_os_str().is_empty())
+            .collect()
+    });
+    let user_dirs = if let Some(xdg_data) =
+        std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty())
+    {
+        vec![PathBuf::from(xdg_data).join("fonts")]
+    } else if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        vec![
+            PathBuf::from(&home).join(".local/share/fonts"),
+            PathBuf::from(home).join(".fonts"),
+        ]
+    } else {
+        Vec::new()
+    };
+    FontConfig {
+        config_file,
+        dirs,
+        user_dirs,
+    }
+}
+
+fn renderer_env() -> Vec<(String, String)> {
+    const FORWARDED: &[&str] = &[
+        "FONTCONFIG_PATH",
+        "XDG_DATA_DIRS",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "SYSTEMROOT",
+    ];
+    FORWARDED
+        .iter()
+        .filter_map(|key| {
+            let value = std::env::var(key).ok()?;
+            Some(((*key).to_owned(), value))
+        })
+        .collect()
 }
 
 fn unexpected(name: &str) -> CliError {
@@ -1026,19 +1273,22 @@ mod tests {
             panic!("expected serve");
         };
 
-        assert_eq!(from_start.profile, from_serve.profile);
+        assert_eq!(from_start.config.profile, from_serve.config.profile);
         assert_eq!(from_start.port, from_serve.port);
         assert_eq!(from_start.sandbox, from_serve.sandbox);
         assert_eq!(from_start.log, from_serve.log);
-        assert_eq!(from_start.network.identity, from_serve.network.identity);
-        assert_eq!(from_start.native.resolve, from_serve.native.resolve);
         assert_eq!(
-            matches!(from_start.native.proxy, ProxyConfig::None),
-            matches!(from_serve.native.proxy, ProxyConfig::None)
+            from_start.config.network.identity,
+            from_serve.config.network.identity
+        );
+        assert_eq!(from_start.config.resolve, from_serve.config.resolve);
+        assert_eq!(
+            matches!(from_start.config.proxy, ProxyConfig::None),
+            matches!(from_serve.config.proxy, ProxyConfig::None)
         );
         assert_eq!(
-            from_start.native.tls_cas.len(),
-            from_serve.native.tls_cas.len()
+            from_start.config.tls_ca.len(),
+            from_serve.config.tls_ca.len()
         );
     }
 
@@ -1058,7 +1308,7 @@ mod tests {
 
     fn network(args: &[&str]) -> browser::AgentOptions {
         match mode_from(args.iter().map(OsString::from)) {
-            Mode::Serve(config) => config.network,
+            Mode::Serve(config) => config.config.network,
             Mode::Start(_)
             | Mode::Stop { .. }
             | Mode::Status { .. }
@@ -1154,5 +1404,57 @@ mod tests {
     fn a_user_agent_value_must_be_a_header_value() {
         let error = parse_error(&["daemon", "serve", "--user-agent", "bad\nvalue"]);
         assert!(matches!(error, CliError::InvalidUserAgent(_)), "{error}");
+    }
+
+    #[test]
+    fn an_unset_renderer_request_timeout_uses_the_default() {
+        assert_eq!(
+            parse_request_timeout(None).unwrap(),
+            DEFAULT_RENDERER_REQUEST_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn a_positive_renderer_request_timeout_is_milliseconds() {
+        assert_eq!(
+            parse_request_timeout(Some(OsStr::new("2500"))).unwrap(),
+            Duration::from_millis(2_500)
+        );
+    }
+
+    #[test]
+    fn an_invalid_renderer_request_timeout_is_an_error() {
+        for value in ["0", "-1", "abc", ""] {
+            assert!(
+                matches!(
+                    parse_request_timeout(Some(OsStr::new(value))),
+                    Err(CliError::InvalidRendererRequestTimeout(ref text)) if text == value
+                ),
+                "{value:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_positive_renderer_process_limit_is_used() {
+        assert_eq!(parse_process_limit(OsStr::new("3")).unwrap(), 3);
+    }
+
+    #[test]
+    fn an_invalid_renderer_process_limit_is_an_error() {
+        for value in ["0", "-1", "many", ""] {
+            assert!(
+                matches!(
+                    parse_process_limit(OsStr::new(value)),
+                    Err(CliError::InvalidRendererProcessLimit(ref text)) if text == value
+                ),
+                "{value:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_renderer_process_limit_stays_bounded() {
+        assert!((1..=128).contains(&default_process_limit()));
     }
 }

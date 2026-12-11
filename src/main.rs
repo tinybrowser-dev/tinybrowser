@@ -43,22 +43,13 @@ fn run(mode: Mode, raw_args: &[OsString], handshake: Option<daemon::HandshakeCha
 }
 
 fn serve(config: ServeConfig, mut handshake: Option<daemon::HandshakeChannel>) -> ExitCode {
-    let default_log = profile_log_file(&config.profile);
+    let default_log = profile_log_file(&config.config.profile);
     if let Err(error) = install_logger(&config.log, default_log) {
         report_startup(&mut handshake, &error);
         return ExitCode::from(2);
     }
-    let ServeConfig {
-        profile,
-        port,
-        network,
-        native,
-        sandbox,
-        ..
-    } = config;
     let code = run_browser_process(handshake, |handshake| async move {
-        let home = browser::default_data_home()?;
-        daemon::serve(&profile, &home, port, network, native, sandbox, handshake).await
+        daemon::serve(config, handshake).await
     });
     flush_logs();
     code
@@ -66,7 +57,7 @@ fn serve(config: ServeConfig, mut handshake: Option<daemon::HandshakeChannel>) -
 
 fn start(config: &StartConfig, raw_args: &[OsString]) -> ExitCode {
     let serve_args = config.serve_args(raw_args);
-    let result = browser::default_data_home()
+    let result = cli::default_data_home()
         .map_err(daemon::DaemonError::from)
         .and_then(|home| daemon::start(&config.profile, &home, config.port, &serve_args));
     match result {
@@ -79,7 +70,7 @@ fn start(config: &StartConfig, raw_args: &[OsString]) -> ExitCode {
 }
 
 fn stop(profile: &Profile) -> ExitCode {
-    let result = browser::default_data_home()
+    let result = cli::default_data_home()
         .map_err(daemon::DaemonError::from)
         .and_then(|home| daemon::stop(profile, &home));
     match result {
@@ -92,7 +83,7 @@ fn stop(profile: &Profile) -> ExitCode {
 }
 
 fn status(profile: &Profile) -> ExitCode {
-    let result = browser::default_data_home()
+    let result = cli::default_data_home()
         .map_err(daemon::DaemonError::from)
         .and_then(|home| daemon::status(profile, &home));
     match result {
@@ -121,7 +112,7 @@ fn renderer(config: &RendererConfig) -> ExitCode {
         report(&error);
         return ExitCode::from(2);
     }
-    let code = match browser::child::serve(config.sandbox) {
+    let code = match browser::child::serve(config.sandbox, config.fonts.clone()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             logging::error!(target: "renderer", "{}", error_chain(&error));
@@ -163,7 +154,7 @@ fn flush_logs() {
 }
 
 fn profile_log_file(profile: &Profile) -> Option<PathBuf> {
-    let home = browser::default_data_home().ok()?;
+    let home = cli::default_data_home().ok()?;
     Some(daemon::profile_log_file(profile.name(), &home))
 }
 

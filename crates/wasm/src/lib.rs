@@ -1,4 +1,5 @@
 mod ax;
+mod browser_resource;
 mod context;
 mod host_transport;
 mod identity;
@@ -28,56 +29,19 @@ mod bindings {
 use crate::bindings::exports::tinybrowser::browser::engine::{
     ConsoleLevel as WitConsoleLevel, Cookie, Guest, OriginStorage, StorageEntry,
 };
-use crate::bindings::tinybrowser::browser::types::{FetchError, FetchResponse};
-use crate::context::Context;
+use crate::browser_resource::BrowserResource;
+use crate::context::UserContext;
 use crate::protocol::{CdpSession, WebdriverCore};
 use crate::tab::Tab;
 
 struct Component;
 
 impl Guest for Component {
-    type Context = Context;
+    type Browser = BrowserResource;
+    type UserContext = UserContext;
     type Tab = Tab;
     type CdpSession = CdpSession;
     type WebdriverCore = WebdriverCore;
-
-    fn register_font(data: Vec<u8>) -> u32 {
-        let count = renderer::Fonts::system().register_fallback_font(data.clone());
-        if count == 0 {
-            return 0;
-        }
-        match runtime::handle() {
-            Ok(browser) => {
-                let _ = browser.register_font(data);
-                u32::try_from(count).unwrap_or(u32::MAX)
-            }
-            Err(_) => 0,
-        }
-    }
-
-    fn step() -> Option<u64> {
-        runtime::step_all()
-    }
-
-    fn cdp_version(ws_host: String) -> String {
-        protocol::cdp_version(&ws_host)
-    }
-
-    fn cdp_list(ws_host: String) -> String {
-        protocol::cdp_list(&ws_host)
-    }
-
-    fn cdp_protocol() -> String {
-        protocol::cdp_protocol()
-    }
-
-    fn complete_fetch(id: u64, result: Result<FetchResponse, FetchError>) -> bool {
-        if !runtime::shared_transport().complete(id, result) {
-            return false;
-        }
-        let _ = runtime::pump();
-        true
-    }
 }
 
 fn same_site_name(same_site: SameSite) -> &'static str {

@@ -425,6 +425,7 @@ mod tests {
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
+    use crate::config::BrowserConfig;
     use crate::context::UserContextId;
     use crate::exchange::{Frame, Queue, RequestId};
     use crate::link::RendererCallPolicy;
@@ -449,12 +450,15 @@ mod tests {
 
     fn open(carrier: Arc<dyn RendererCarrier>) -> Browser {
         Browser::new(BrowserOptions {
-            profile: Profile::default(),
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
             persistence: ProfilePersistence::Memory,
-            network: net::AgentOptions::default(),
             transport: transport(),
             carrier,
-            renderer_call_policy: RendererCallPolicy::default(),
         })
         .expect("browser opens")
     }
@@ -531,12 +535,15 @@ mod tests {
                         || Arc::new(TestTransport) as Arc<dyn net::Transport>,
                     ));
                     let browser = Browser::new(BrowserOptions {
-                        profile: Profile::default(),
+                        config: BrowserConfig {
+                            profile: Profile::default(),
+                            network: net::AgentOptions::default(),
+                            renderer_call_policy: RendererCallPolicy::default(),
+                            ..BrowserConfig::default()
+                        },
                         persistence: ProfilePersistence::Memory,
-                        network: net::AgentOptions::default(),
                         transport,
                         carrier: Arc::new(EmbeddedCarrier::new()),
-                        renderer_call_policy: RendererCallPolicy::default(),
                     })
                     .expect("browser opens");
                     let handle = browser.handle();

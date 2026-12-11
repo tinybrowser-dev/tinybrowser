@@ -70,6 +70,22 @@ interface host {
 interface engine {
     use types.{fetch-error, fetch-response, header, identity-spec};
 
+    record browser-options {
+        profile: string,
+        identity: option<identity-spec>,
+        user-agent: option<string>,
+        proxy: option<string>,
+        resolve: list<string>,
+        tls-ca: list<string>,
+        log-level: string,
+        renderer-request-timeout-ms: option<u64>,
+    }
+
+    record user-context-options {
+        identity: option<identity-spec>,
+        time-zone: option<string>,
+    }
+
     enum console-level {
         log,
         debug,
@@ -354,19 +370,23 @@ interface engine {
         session-storage: list<origin-storage>,
     }
 
-    resource context {
-        constructor(identity: option<identity-spec>, time-zone: option<string>) -> result<context, string>;
+    resource user-context {
+        /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-create
+        create-tab: func() -> result<tab, string>;
         user-agent: func() -> string;
-        open-tab: func(url: string, html: string) -> result<tab, string>;
-        cookies: func() -> list<cookie>;
+        /// https://w3c.github.io/webdriver-bidi/#command-storage-getCookies
+        get-cookies: func() -> list<cookie>;
         export-storage-state: func() -> storage-state;
         import-storage-state: func(state: storage-state) -> result<_, string>;
         set-cookie: func(url: string, header: string) -> result<bool, string>;
-        clear-cookies: func();
+        /// https://w3c.github.io/webdriver-bidi/#command-storage-deleteCookies
+        delete-cookies: func();
         local-storage: func(origin: string) -> list<storage-entry>;
         clear-local-storage: func(origin: string);
-        add-init-script: func(script: string) -> u64;
-        remove-init-script: func(id: u64);
+        /// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+        add-preload-script: func(script: string) -> u64;
+        /// https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+        remove-preload-script: func(id: u64);
         clear-cache: func();
         set-cache-disabled: func(disabled: bool);
         take-opened-tabs: func() -> list<opened-tab>;
@@ -374,35 +394,33 @@ interface engine {
     }
 
     resource tab {
-        constructor(url: string, html: string) -> result<tab, string>;
-        mount: func(url: string, html: string) -> result<_, string>;
-        /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-        goto: func(url: string) -> result<goto-outcome, string>;
-        /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
-        back: func() -> result<bool, string>;
-        forward: func() -> result<bool, string>;
+        /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
+        navigate: func(url: string) -> result<goto-outcome, string>;
+        /// https://pptr.dev/api/puppeteer.page.setcontent
+        set-content: func(html: string, url: string) -> result<_, string>;
+        /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-traverseHistory
+        traverse-history: func(delta: s32) -> result<bool, string>;
+        /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-reload
         reload: func() -> result<_, string>;
         can-go-back: func() -> bool;
         can-go-forward: func() -> bool;
         owner: func() -> u64;
         url: func() -> result<string, string>;
         last-response: func() -> option<navigation-response>;
-        add-init-script: func(script: string) -> u64;
-        remove-init-script: func(id: u64);
+        /// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+        add-preload-script: func(script: string) -> u64;
+        /// https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+        remove-preload-script: func(id: u64);
         add-binding: func(name: string);
-        eval: func(source: string) -> result<string, string>;
-        eval-bounded: func(source: string, timeout-ms: u64) -> result<string, string>;
-        eval-in: func(frame: u64, source: string) -> result<string, string>;
-        eval-bounded-in: func(
-            frame: u64,
-            source: string,
-            timeout-ms: u64,
-        ) -> result<string, string>;
+        /// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+        evaluate: func(expression: string, frame: option<u64>, timeout-ms: option<u64>) -> result<string, string>;
         frames: func() -> result<list<frame>, string>;
         content-size: func(frame: u64) -> result<content-size, string>;
         document-generation: func(frame: u64) -> result<u64, string>;
-        ax-tree: func(options: option<ax-tree-options>) -> result<ax-tree, string>;
-        ax-node: func(node: node-handle) -> result<ax-node, dom-error>;
+        /// https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree
+        get-full-ax-tree: func(options: option<ax-tree-options>) -> result<ax-tree, string>;
+        /// https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getPartialAXTree
+        get-partial-ax-tree: func(node: node-handle) -> result<ax-node, dom-error>;
         node-box: func(node: node-handle) -> result<option<rect>, dom-error>;
         node-quads: func(node: node-handle) -> result<list<rect>, dom-error>;
         node-state: func(node: node-handle) -> result<node-state, dom-error>;
@@ -418,17 +436,22 @@ interface engine {
             root: option<node-handle>,
             selector: string,
         ) -> result<list<node-handle>, dom-error>;
-        set-file-input: func(
+        /// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
+        set-file-input-files: func(
             selector: string,
             files: list<upload-file>,
             append: bool,
         ) -> result<_, string>;
-        set-extra-headers: func(headers: list<header>) -> result<_, string>;
+        /// https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
+        set-extra-http-headers: func(headers: list<header>) -> result<_, string>;
+        /// https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBlockedURLs
         set-blocked-urls: func(patterns: list<string>);
         stop-loading: func();
-        screenshot: func(request: screenshot-request) -> result<list<u8>, string>;
+        /// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
+        capture-screenshot: func(request: screenshot-request) -> result<list<u8>, string>;
         dispatch-input: func(event: input-event) -> result<_, string>;
-        set-identity: func(value: option<identity-spec>) -> result<_, string>;
+        /// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+        set-user-agent-override: func(value: option<identity-spec>) -> result<_, string>;
         user-agent: func() -> string;
         set-viewport: func(width: u32, height: u32) -> result<_, string>;
         set-device-scale-factor: func(value: f64) -> result<_, string>;
@@ -447,18 +470,23 @@ interface engine {
         is-closed: func() -> bool;
     }
 
-    register-font: func(data: list<u8>) -> u32;
-
-    step: func() -> option<u64>;
-
-    cdp-version: func(ws-host: string) -> string;
-
-    cdp-list: func(ws-host: string) -> string;
-
-    cdp-protocol: func() -> string;
+    resource browser {
+        constructor(options: browser-options) -> result<browser, string>;
+        create-user-context: func(options: user-context-options) -> result<user-context, string>;
+        create-cdp-session: func(target-tab: option<u64>) -> result<cdp-session, string>;
+        create-webdriver-core: func(ws-base-url: option<string>) -> result<webdriver-core, string>;
+        register-font: func(data: list<u8>) -> u32;
+        complete-fetch: func(id: u64, outcome: result<fetch-response, fetch-error>) -> bool;
+        step: func() -> option<u64>;
+        /// https://chromedevtools.github.io/devtools-protocol/#endpoints
+        cdp-json-version: func(ws-host: string) -> string;
+        /// https://chromedevtools.github.io/devtools-protocol/#endpoints
+        cdp-json-list: func(ws-host: string) -> string;
+        /// https://chromedevtools.github.io/devtools-protocol/#endpoints
+        cdp-json-protocol: func() -> string;
+    }
 
     resource cdp-session {
-        constructor(target-tab: option<u64>) -> result<cdp-session, string>;
         handle-message: func(text: string) -> result<_, string>;
         take-outbound: func() -> list<string>;
         next-deadline: func() -> option<u64>;
@@ -482,7 +510,6 @@ interface engine {
     }
 
     resource webdriver-core {
-        constructor(ws-base-url: option<string>) -> result<webdriver-core, string>;
         handle-classic: func(method: string, path: string, body: string) -> webdriver-classic-result;
         has-session: func(session-id: string) -> bool;
         open-bidi: func(session-id: option<string>) -> result<u64, string>;
@@ -493,8 +520,6 @@ interface engine {
         next-deadline: func() -> option<u64>;
         step: func() -> option<u64>;
     }
-
-    complete-fetch: func(id: u64, outcome: result<fetch-response, fetch-error>) -> bool;
 }
 
 world browser {

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use browser::{
-    Browser, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence, RendererCallPolicy,
-    TabError, TabEvent, TabHandle, TransportFactory,
+    Browser, BrowserConfig, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
+    RendererCallPolicy, TabError, TabEvent, TabHandle, TransportFactory,
 };
 use renderer::{FrameId, RemoteValue};
 use serde_json::Value;
@@ -206,15 +206,18 @@ impl Session {
             let _entered = local.enter();
             runtime.block_on(local.run_until(async {
                 Browser::new(BrowserOptions {
-                    profile: Profile::default(),
-                    persistence: ProfilePersistence::Memory,
-                    network: net::AgentOptions {
-                        clock,
-                        ..net::AgentOptions::default()
+                    config: BrowserConfig {
+                        profile: Profile::default(),
+                        network: net::AgentOptions {
+                            clock,
+                            ..net::AgentOptions::default()
+                        },
+                        renderer_call_policy: RendererCallPolicy::default(),
+                        ..BrowserConfig::default()
                     },
+                    persistence: ProfilePersistence::Memory,
                     transport: browser::TransportConfig::Custom(factory),
                     carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
-                    renderer_call_policy: RendererCallPolicy::default(),
                 })
                 .map_err(|error| Failure::Error(format!("browser: {error}")))
             }))?
