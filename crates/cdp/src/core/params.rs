@@ -658,36 +658,6 @@ pub(crate) struct InstallExtension {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ConfigureExtensionTest {
-    #[serde(default)]
-    pub(crate) custom_arg: Option<String>,
-    #[serde(default)]
-    pub(crate) test_server_port: Option<u16>,
-    #[serde(default)]
-    pub(crate) test_data_directory: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ReplyExtensionTestMessage {
-    pub(crate) id: u64,
-    #[serde(default)]
-    pub(crate) response: Option<String>,
-    #[serde(default)]
-    pub(crate) error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SendExtensionTestMessage {
-    pub(crate) extension: String,
-    pub(crate) message: String,
-    #[serde(default)]
-    pub(crate) last_message: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(
     rename_all = "camelCase",
     rename_all_fields = "camelCase",

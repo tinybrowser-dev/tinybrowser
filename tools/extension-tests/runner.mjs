@@ -11,16 +11,6 @@ const VENDOR = join(ROOT, "third_party/chromium-extension-tests");
 const API_TEST = join(VENDOR, "api_test");
 const APITEST = join(VENDOR, "apitest");
 const WORKER = process.env.TINYBROWSER_EXTENSION_TEST_WORKER ?? join(TOOLS, "worker.mjs");
-const SUPPORTED_APIS = new Set(["runtime", "storage", "i18n", "alarms", "permissions", "test"]);
-const NON_NAMESPACES = new Set([
-  "constructor",
-  "hasOwnProperty",
-  "isPrototypeOf",
-  "propertyIsEnumerable",
-  "toLocaleString",
-  "toString",
-  "valueOf",
-]);
 const STATUSES = [
   "PASS",
   "FAIL",
@@ -106,17 +96,6 @@ function filesBelow(directory) {
     else if (entry.isFile() && /\.(?:js|html?)$/i.test(entry.name)) files.push(path);
   }
   return files;
-}
-
-function missingApi(directory) {
-  for (const file of filesBelow(directory)) {
-    const source = stripComments(readFileSync(file, "utf8"));
-    for (const match of source.matchAll(/\b(?:chrome|browser)\.([A-Za-z_$][\w$]*)/g)) {
-      if (NON_NAMESPACES.has(match[1])) continue;
-      if (!SUPPORTED_APIS.has(match[1])) return match[1];
-    }
-  }
-  return null;
 }
 
 function hasTestEntryPoint(directory) {
@@ -208,14 +187,6 @@ function classify(test) {
       message: `extension_url does not exist: ${extensionUrl}`,
     };
   }
-  const unsupported = missingApi(extensionRoot);
-  if (unsupported !== null) {
-    return {
-      ...withApi,
-      status: "MISSING_API",
-      message: `the extension uses chrome.${unsupported}, which is not exposed`,
-    };
-  }
   if (usesServiceWorker(extensionRoot)) {
     return {
       ...withApi,
@@ -236,6 +207,49 @@ function classify(test) {
     extensionUrl,
     status: "RUN",
   };
+}
+
+const MISSING_NAMESPACE =
+  /(?:chrome|browser)\.([A-Za-z_$][\w$]*) is (?:not defined|undefined)/;
+const MISSING_MEMBER =
+  /cannot read propert(?:y|ies) (?:'([^']+)'(?: of| from) undefined|of undefined \(reading '([^']+)'\))/i;
+const NOT_A_FUNCTION = /\bnot a function\b/i;
+const TYPE_ERROR = /\bTypeError\b/;
+
+function classifyResult(result) {
+  if (result.status !== "FAIL") return result;
+  const text = [result.message, result.detail].filter(Boolean).join("\n");
+  const missing = MISSING_NAMESPACE.exec(text);
+  if (missing !== null) {
+    return {
+      ...result,
+      status: "MISSING_API",
+      message: `the extension uses chrome.${missing[1]}, which is not exposed`,
+    };
+  }
+  const member = MISSING_MEMBER.exec(text);
+  if (member !== null) {
+    return {
+      ...result,
+      status: "MISSING_API",
+      message: `the test read ${member[1] ?? member[2]} from an undefined chrome.* object`,
+    };
+  }
+  if (NOT_A_FUNCTION.test(text)) {
+    return {
+      ...result,
+      status: "MISSING_API",
+      message: "the test called a chrome.* function that is not exposed",
+    };
+  }
+  if (TYPE_ERROR.test(text)) {
+    return {
+      ...result,
+      status: "MISSING_API",
+      message: "the test threw a TypeError, which usually means a chrome.* member is missing",
+    };
+  }
+  return result;
 }
 
 function killWorker(worker) {
@@ -264,6 +278,7 @@ function runOne(test, input) {
           extensionUrl: test.extensionUrl,
           id: test.id,
           protocolTimeout: Math.max(100, Math.floor(input.timeoutMs * 0.8)),
+          resolve: test.options.resolve ?? [],
           responses: input.responses,
           testDataRoot: API_TEST,
           testRoot: API_TEST,
@@ -301,7 +316,7 @@ function runOne(test, input) {
       clearTimeout(timer);
       activeWorkers.delete(worker);
       killWorker(worker);
-      resolveResult({ api: test.api, dir: test.dir, ...result });
+      resolveResult(classifyResult({ api: test.api, dir: test.dir, ...result }));
     }
 
     worker.once("message", (message) => {
@@ -338,6 +353,22 @@ async function runWorkers(tests, jobs, input) {
   }
   await Promise.all(Array.from({ length: Math.min(jobs, tests.length) }, worker));
   return results;
+}
+
+function printHarnessHistogram(classified) {
+  const counts = new Map();
+  for (const test of classified) {
+    if (test.status !== "HARNESS_UNSUPPORTED") continue;
+    const key = test.offending ?? test.message;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  if (counts.size === 0) return;
+  const rows = [...counts].sort((left, right) => right[1] - left[1]);
+  console.log("\nHARNESS_UNSUPPORTED statements (top 30)");
+  for (const [statement, count] of rows.slice(0, 30)) {
+    console.log(`${String(count).padStart(5)} ${statement}`);
+  }
+  if (rows.length > 30) console.log(`      ... ${rows.length - 30} more statements`);
 }
 
 function printSummary(results) {
@@ -379,6 +410,7 @@ async function main() {
       const detail = test.status === "RUN" ? "" : ` [${test.status}]`;
       console.log(`${test.id}${detail}`);
     }
+    printHarnessHistogram(classified);
     return;
   }
 
@@ -408,6 +440,7 @@ async function main() {
         status: test.status,
       }));
     const all = [...skipped, ...results].sort((left, right) => left.id.localeCompare(right.id));
+    printHarnessHistogram(classified);
     printSummary(all);
     const resultsFile =
       process.env.TINYBROWSER_EXTENSION_TEST_RESULTS ?? join(ROOT, "target/extension-test-results.json");

@@ -147,9 +147,6 @@ pub(crate) enum ExtensionsHandler {
 pub(crate) enum TinybrowserHandler {
     InstallExtension,
     GetExtensions,
-    ConfigureExtensionTest,
-    ReplyExtensionTestMessage,
-    SendExtensionTestMessage,
 }
 
 #[derive(Clone, Copy)]
@@ -874,21 +871,6 @@ const ROUTES: &[Route] = &[
         handler: Handler::Tinybrowser(TinybrowserHandler::GetExtensions),
     },
     Route {
-        method: "Tinybrowser.configureExtensionTest",
-        target: TargetClass::Both,
-        handler: Handler::Tinybrowser(TinybrowserHandler::ConfigureExtensionTest),
-    },
-    Route {
-        method: "Tinybrowser.replyExtensionTestMessage",
-        target: TargetClass::Both,
-        handler: Handler::Tinybrowser(TinybrowserHandler::ReplyExtensionTestMessage),
-    },
-    Route {
-        method: "Tinybrowser.sendExtensionTestMessage",
-        target: TargetClass::Both,
-        handler: Handler::Tinybrowser(TinybrowserHandler::SendExtensionTestMessage),
-    },
-    Route {
         method: "Overlay.enable",
         target: TargetClass::Both,
         handler: Handler::Accept(Accepted::DomainWithoutEvents),
@@ -1104,50 +1086,6 @@ pub(crate) async fn tinybrowser(
                 }))
                 .collect::<Vec<_>>(),
         })),
-        TinybrowserHandler::ConfigureExtensionTest => {
-            require_extension_test(browser)?;
-            let params: crate::core::params::ConfigureExtensionTest = params.parse()?;
-            browser.configure_extension_test(browser::ExtensionTestConfig {
-                custom_arg: params.custom_arg,
-                test_server_port: params.test_server_port,
-                test_data_directory: params.test_data_directory,
-            });
-            Ok(json!({}))
-        }
-        TinybrowserHandler::ReplyExtensionTestMessage => {
-            require_extension_test(browser)?;
-            let params: crate::core::params::ReplyExtensionTestMessage = params.parse()?;
-            if browser.reply_extension_test_message(params.id, params.response, params.error) {
-                Ok(json!({}))
-            } else {
-                Err(DispatchError::Failed(format!(
-                    "no pending extension test message {}",
-                    params.id
-                )))
-            }
-        }
-        TinybrowserHandler::SendExtensionTestMessage => {
-            require_extension_test(browser)?;
-            let params: crate::core::params::SendExtensionTestMessage = params.parse()?;
-            let id = extension_id(&params.extension)?;
-            if !browser.has_extension(id) {
-                return Err(DispatchError::Failed(format!(
-                    "no extension {} is installed",
-                    params.extension
-                )));
-            }
-            if browser.send_extension_test_message(
-                id,
-                params.message,
-                params.last_message.unwrap_or(true),
-            ) {
-                Ok(json!({}))
-            } else {
-                Err(DispatchError::Failed(
-                    "the extension has no context listening for test messages".to_owned(),
-                ))
-            }
-        }
     }
 }
 
@@ -1191,18 +1129,6 @@ async fn install_extension(
     }
     .map_err(|error| DispatchError::Failed(error.to_string()))?;
     Ok(json!({ "id": id.to_string() }))
-}
-
-// https://developer.chrome.com/docs/extensions/reference/api/test — the namespace and its events exist only when the embedder opted in.
-fn require_extension_test(browser: &BrowserHandle) -> Result<(), DispatchError> {
-    if browser.extension_test_enabled() {
-        Ok(())
-    } else {
-        Err(DispatchError::Failed(
-            "the extension test API is not enabled; start the daemon with --extension-test-api"
-                .to_owned(),
-        ))
-    }
 }
 
 fn granted_permissions(
