@@ -251,3 +251,66 @@ fn catches_accepting_a_cross_origin_extension_path() {
     );
     assert_eq!(only_error(&outcome), &ValidationError::InvalidExtensionPath);
 }
+
+const ROUND_TRIP_RULES: &str = r##"[
+    {"id": 1, "action": {"type": "block"}, "condition": {}},
+    {"id": 2, "priority": 3, "action": {"type": "allow"},
+     "condition": {"excludedResourceTypes": ["main_frame"]}},
+    {"id": 3, "action": {"type": "allowAllRequests"},
+     "condition": {"resourceTypes": ["main_frame", "sub_frame"]}},
+    {"id": 4, "action": {"type": "upgradeScheme"},
+     "condition": {"urlFilter": "||example.test/", "requestDomains": ["example.test"]}},
+    {"id": 5, "priority": 7,
+     "action": {"type": "redirect", "redirect": {"transform": {
+         "scheme": "https", "host": "redirect.test", "port": "", "path": "/new",
+         "query": "?a=1", "fragment": "#frag", "username": "u", "password": "p"}}},
+     "condition": {
+         "urlFilter": "||Example.test/path^", "isUrlFilterCaseSensitive": true,
+         "initiatorDomains": ["a.test", "B.test"],
+         "excludedInitiatorDomains": ["excluded.test"],
+         "requestDomains": ["request.test"], "excludedRequestDomains": ["other.test"],
+         "topDomains": ["top.test"], "excludedTopDomains": ["nottop.test"],
+         "resourceTypes": ["script", "image"], "requestMethods": ["get", "post"],
+         "domainType": "thirdParty",
+         "responseHeaders": [{"header": "content-type", "values": ["text/*"],
+                              "excludedValues": ["text/html"]}],
+         "excludedResponseHeaders": [{"header": "cache-control"}]}},
+    {"id": 6, "action": {"type": "redirect", "redirect": {"extensionPath": "/page.html"}},
+     "condition": {"regexFilter": "^https://example\\.test/(.*)",
+                   "regexSubstitution": "\\1"}},
+    {"id": 7,
+     "action": {"type": "modifyHeaders",
+                "requestHeaders": [{"header": "x-remove", "operation": "remove"},
+                                   {"header": "x-set", "operation": "set", "value": "one"}],
+                "responseHeaders": [{"header": "x-append", "operation": "append",
+                                     "value": "two"}]},
+     "condition": {"urlFilter": "/path"}},
+    {"id": 8, "action": {"type": "redirect", "redirect": {"url": "https://redirect.test/"}},
+     "condition": {"excludedRequestMethods": ["get", "post"], "tabIds": [1, 2]}}
+]"##;
+
+#[test]
+fn a_serialized_rule_parses_back_to_the_same_rule() {
+    let values: Vec<serde_json::Value> =
+        serde_json::from_str(ROUND_TRIP_RULES).expect("rules json");
+    let rules =
+        dnr::parse_rule_values(RulesetKind::Session, &base(), &values).expect("valid rules");
+    let serialized: Vec<serde_json::Value> = rules.iter().map(dnr::Rule::to_value).collect();
+    let reparsed = dnr::parse_rule_values(RulesetKind::Session, &base(), &serialized)
+        .expect("serialized rules parse");
+    assert_eq!(reparsed, rules);
+}
+
+#[test]
+fn serializing_a_rule_drops_keys_the_idl_does_not_define() {
+    let outcome = parse(
+        r#"[{"id": 1, "unknown": 1,
+             "action": {"type": "block", "unknown": 2},
+             "condition": {"unknown": 3}}]"#,
+    );
+    assert!(outcome.errors.is_empty());
+    let value = outcome.rules[0].to_value();
+    assert!(value.get("unknown").is_none());
+    assert!(value["action"].get("unknown").is_none());
+    assert!(value["condition"].get("unknown").is_none());
+}

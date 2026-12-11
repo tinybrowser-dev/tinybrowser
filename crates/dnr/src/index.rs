@@ -8,18 +8,31 @@ pub(crate) struct RuleRef {
     pub(crate) rule: usize,
 }
 
-// https://source.chromium.org/chromium/chromium/src/+/main:components/url_pattern_index/url_pattern_index.cc;l=535 — one bucket per distinctive n-gram, fallback for rules with none
+// https://source.chromium.org/chromium/chromium/src/+/main:components/url_pattern_index/url_pattern_index.cc;l=535 — one bucket per distinctive n-gram, plus a domain map and a fallback list
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DomainKey<'a> {
+    None,
+    Request(&'a [String]),
+    Initiator(&'a [String]),
+}
+
 pub(crate) struct PatternIndex {
     buckets: HashMap<u64, Vec<RuleRef>>,
+    request_domains: HashMap<String, Vec<RuleRef>>,
+    initiator_domains: HashMap<String, Vec<RuleRef>>,
     fallback: Vec<RuleRef>,
 }
 
 impl PatternIndex {
-    pub(crate) fn build(entries: impl IntoIterator<Item = (RuleRef, Vec<u64>)>) -> Self {
+    pub(crate) fn build<'a>(
+        entries: impl IntoIterator<Item = (RuleRef, Vec<u64>, DomainKey<'a>)>,
+    ) -> Self {
         let mut buckets: HashMap<u64, Vec<RuleRef>> = HashMap::new();
+        let mut request_domains: HashMap<String, Vec<RuleRef>> = HashMap::new();
+        let mut initiator_domains: HashMap<String, Vec<RuleRef>> = HashMap::new();
         let mut counts: HashMap<u64, usize> = HashMap::new();
         let mut fallback = Vec::new();
-        for (reference, ngrams) in entries {
+        for (reference, ngrams, domains) in entries {
             let chosen = ngrams
                 .iter()
                 .copied()
@@ -27,29 +40,77 @@ impl PatternIndex {
             if let Some(ngram) = chosen {
                 *counts.entry(ngram).or_default() += 1;
                 buckets.entry(ngram).or_default().push(reference);
-            } else {
-                fallback.push(reference);
+                continue;
+            }
+            match domains {
+                DomainKey::None => fallback.push(reference),
+                DomainKey::Request(domains) => {
+                    for domain in domains {
+                        request_domains
+                            .entry(domain.clone())
+                            .or_default()
+                            .push(reference);
+                    }
+                }
+                DomainKey::Initiator(domains) => {
+                    for domain in domains {
+                        initiator_domains
+                            .entry(domain.clone())
+                            .or_default()
+                            .push(reference);
+                    }
+                }
             }
         }
-        Self { buckets, fallback }
+        Self {
+            buckets,
+            request_domains,
+            initiator_domains,
+            fallback,
+        }
     }
 
-    pub(crate) fn collect(&self, ngrams: &[u64], out: &mut Vec<RuleRef>) {
-        if self.buckets.is_empty() {
-            out.extend_from_slice(&self.fallback);
-            return;
-        }
+    pub(crate) fn collect(
+        &self,
+        ngrams: &[u64],
+        request_host: &str,
+        initiator_host: Option<&str>,
+        out: &mut Vec<RuleRef>,
+    ) {
         out.extend_from_slice(&self.fallback);
         for ngram in ngrams {
             if let Some(bucket) = self.buckets.get(ngram) {
                 out.extend_from_slice(bucket);
             }
         }
+        collect_domains(&self.request_domains, request_host, out);
+        if let Some(host) = initiator_host {
+            collect_domains(&self.initiator_domains, host, out);
+        }
     }
 
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.buckets.is_empty() && self.fallback.is_empty()
+        self.buckets.is_empty()
+            && self.request_domains.is_empty()
+            && self.initiator_domains.is_empty()
+            && self.fallback.is_empty()
+    }
+}
+
+fn collect_domains(map: &HashMap<String, Vec<RuleRef>>, host: &str, out: &mut Vec<RuleRef>) {
+    if map.is_empty() || host.is_empty() {
+        return;
+    }
+    let mut remaining = host.trim_end_matches('.');
+    loop {
+        if let Some(bucket) = map.get(remaining) {
+            out.extend_from_slice(bucket);
+        }
+        match remaining.find('.') {
+            Some(dot) => remaining = &remaining[dot + 1..],
+            None => return,
+        }
     }
 }
 

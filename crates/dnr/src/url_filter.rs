@@ -13,7 +13,7 @@ pub(crate) enum Anchor {
     Subdomain,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UrlFilter {
     pattern: Vec<u8>,
     case_sensitive: bool,
@@ -76,6 +76,10 @@ impl UrlFilter {
 
     pub(crate) fn required_ngrams(&self) -> &[u64] {
         &self.required_ngrams
+    }
+
+    pub(crate) fn is_case_sensitive(&self) -> bool {
+        self.case_sensitive
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:components/url_pattern_index/url_pattern.cc;l=351

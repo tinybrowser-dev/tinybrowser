@@ -4,6 +4,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use ::extensions::{ExtensionId, ExtensionPackage};
 
+use super::dnr::ExtensionDnr;
 use super::grant::GrantedPermissions;
 use super::source::ExtensionSourceKind;
 
@@ -39,6 +40,7 @@ pub(crate) struct StoredExtension {
     pub(crate) granted: GrantedPermissions,
     pub(crate) lifetime: InstallLifetime,
     pub(crate) source: ExtensionSourceKind,
+    pub(crate) dnr: Arc<ExtensionDnr>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -48,6 +50,7 @@ pub(crate) struct PersistentExtension {
     pub(crate) package: Arc<ExtensionPackage>,
     pub(crate) granted: GrantedPermissions,
     pub(crate) source: ExtensionSourceKind,
+    pub(crate) dnr: Arc<ExtensionDnr>,
 }
 
 #[derive(Default)]
@@ -129,6 +132,7 @@ impl ExtensionState {
                 package: Arc::clone(&stored.package),
                 granted: stored.granted.clone(),
                 source: stored.source,
+                dnr: Arc::clone(&stored.dnr),
             })
             .collect()
     }
@@ -154,12 +158,15 @@ mod tests {
     use super::{ExtensionState, InstallLifetime, StoredExtension};
     use crate::extension::grant::GrantedPermissions;
     use crate::extension::source::ExtensionSourceKind;
-    use crate::extension::test_support::{package, test_id};
+    use crate::extension::test_support::{dnr, package, test_id};
 
     fn stored(lifetime: InstallLifetime) -> StoredExtension {
+        let package = package();
+        let granted = GrantedPermissions::none();
         StoredExtension {
-            package: Arc::new(package()),
-            granted: GrantedPermissions::none(),
+            dnr: dnr(&package, &granted),
+            package: Arc::new(package),
+            granted,
             lifetime,
             source: ExtensionSourceKind::Unpacked,
         }

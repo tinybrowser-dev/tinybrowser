@@ -427,6 +427,16 @@ impl TabRegistry {
             .and_then(|record| record.frames.frame_url(frame))
     }
 
+    pub(crate) fn parent_of(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Option<renderer::FrameId> {
+        self.lock()
+            .get(&tab)
+            .and_then(|record| record.frames.parent_of(frame))
+    }
+
     pub(crate) fn frame_snapshot(&self, tab: TabId) -> Vec<FrameInfo> {
         self.lock().get(&tab).map_or_else(Vec::new, |record| {
             record.frames.snapshot(record.names.live.clone())

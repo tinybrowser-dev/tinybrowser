@@ -626,17 +626,22 @@ struct DialTask {
 
 impl DialTask {
     async fn race(&mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        let top_frame = self
+            .tabs
+            .frame_url(self.tab_id, FrameId::MAIN)
+            .and_then(|url| Url::parse(&url).ok());
         tokio::select! {
             biased;
             _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
             _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
-            result = self.network.dial_request(
+            result = Box::pin(self.network.dial_request(
                 &self.request,
                 &self.initiator,
                 self.initiator_space,
                 self.assignment,
                 self.redirect.as_ref(),
-            ) => result,
+                top_frame.as_ref(),
+            )) => result,
         }
     }
 
@@ -721,6 +726,44 @@ impl DialTask {
                 && let Some(assignment) = self.registry.resolve(self.assignment)
             {
                 assignment.refresh_grants(&self.tabs);
+            }
+            if committed
+                && !matches!(outcome.as_ref(), Ok(head) if matches!(head.status, 204 | 205 | 304))
+            {
+                if let Ok(head) = &outcome {
+                    let initiator = crate::network::origin_url(&self.initiator);
+                    let top_frame = self
+                        .tabs
+                        .frame_url(self.tab_id, FrameId::MAIN)
+                        .and_then(|url| Url::parse(&url).ok());
+                    let resource_type = if frame == FrameId::MAIN {
+                        dnr::ResourceType::MainFrame
+                    } else {
+                        dnr::ResourceType::SubFrame
+                    };
+                    let request = self.network.dnr_request(
+                        head.final_url.clone(),
+                        &head.final_method,
+                        resource_type,
+                        initiator.as_ref(),
+                        top_frame.as_ref(),
+                        Some(frame),
+                    );
+                    let parent = self.tabs.parent_of(self.tab_id, frame);
+                    self.network.dnr_record_document(
+                        frame,
+                        parent,
+                        dnr::DocumentKind::Committed,
+                        &request,
+                        &head.headers,
+                    );
+                }
+            } else if !committed {
+                if frame == FrameId::MAIN {
+                    self.network.dnr_reset_tab();
+                } else {
+                    self.network.dnr_forget_frame(frame);
+                }
             }
             if !committed {
                 outcome = Err(renderer::DialFailure::Cancelled);
@@ -828,6 +871,7 @@ fn destination_matches_policy(request: &renderer::DialRequest) -> bool {
             matches!(request.destination, net::Destination::Iframe)
         }
         renderer::RequestPolicy::Fetch(_)
+        | renderer::RequestPolicy::Ping(_)
         | renderer::RequestPolicy::ClassicScript { .. }
         | renderer::RequestPolicy::WorkerScript
         | renderer::RequestPolicy::ModuleWorkerScript { .. }
@@ -1021,6 +1065,10 @@ fn open_websocket(
     }
     let assignment_id = assignment.id();
     let target = open.target;
+    let frame = match target {
+        renderer::WebSocketTarget::Document { frame, .. } => Some(frame),
+        renderer::WebSocketTarget::Worker { .. } => None,
+    };
     let id = open.id;
     let request = net::WebSocketRequest {
         url: open.url,
@@ -1030,6 +1078,8 @@ fn open_websocket(
         destination: net::Destination::Subresource,
         partition_key: assignment.site.as_partition_key(),
         owner: Some(assignment_id.get()),
+        header_modifications: Vec::new(),
+        cookie_header: None,
         deadline: None,
         max_message_bytes: crate::websocket::MAX_MESSAGE_BYTES,
     };
@@ -1048,7 +1098,7 @@ fn open_websocket(
                     .await;
             }
         };
-        if let Ok(socket) = network.websocket(request).await {
+        if let Ok(socket) = network.websocket(request, frame).await {
             crate::websocket::drive(process, assignment_id, target, id, socket, rx, registry).await;
         } else {
             notify(renderer::WebSocketEvent::Fail).await;

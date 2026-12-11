@@ -242,6 +242,11 @@ impl Transport for HostTransport {
         budget: HopBudget,
     ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, NetError>> + Send + '_>> {
         Box::pin(async move {
+            if !request.header_modifications.is_empty() {
+                return Err(refused(
+                    "the host websocket transport cannot apply header modifications",
+                ));
+            }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (inbound, receiver) = tokio::sync::mpsc::unbounded_channel();
             lock(&self.sockets).insert(

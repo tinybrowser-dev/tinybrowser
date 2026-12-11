@@ -45,6 +45,7 @@ browser = { path = "crates/browser" }
 cdp = { path = "crates/cdp" }
 cookies = { path = "crates/cookies" }
 dial = { path = "crates/dial" }
+dnr = { path = "crates/dnr" }
 dom = { path = "crates/dom" }
 enumerated = { path = "crates/enumerated" }
 extensions = { path = "crates/extensions" }

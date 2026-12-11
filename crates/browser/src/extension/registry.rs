@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ::extensions::{
     ExtensionId, ExtensionPackage, ExtensionSource, ExtensionVersion, InstallError, Manifest,
@@ -9,6 +10,7 @@ use ::extensions::{
 };
 use url::Url;
 
+use super::dnr::{DnrApiError, ExtensionDnr, RulesetSummary, StaticRulesetError};
 use super::grant::GrantedPermissions;
 use super::protocol::{
     ExtensionUrl, content_type_for_path, parse_extension_url, resource_headers,
@@ -76,6 +78,8 @@ pub enum ExtensionInstallError {
     MissingPermissions(MissingExtensionPermissions),
     #[error("extension profile write failed: {0}")]
     Persist(#[source] io::Error),
+    #[error("declarative net request: {0}")]
+    DeclarativeRules(#[from] StaticRulesetError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -201,6 +205,9 @@ pub(crate) struct ExtensionRegistry {
     state: ExtensionState,
     profile: Arc<dyn ProfileStorage>,
     web_store: net::Agent,
+    dnr_revision: AtomicU64,
+    next_install_order: AtomicU64,
+    engine: Mutex<Option<(u64, Arc<dnr::Engine>)>>,
 }
 
 impl ExtensionRegistry {
@@ -214,6 +221,9 @@ impl ExtensionRegistry {
             state: ExtensionState::default(),
             profile: Arc::new(crate::profile::store::MemoryProfileStorage),
             web_store: agent,
+            dnr_revision: AtomicU64::new(0),
+            next_install_order: AtomicU64::new(1),
+            engine: Mutex::new(None),
         };
         registry.requirements(source).await
     }
@@ -226,8 +236,19 @@ impl ExtensionRegistry {
             state: ExtensionState::default(),
             profile,
             web_store,
+            dnr_revision: AtomicU64::new(0),
+            next_install_order: AtomicU64::new(1),
+            engine: Mutex::new(None),
         };
         registry.profile.load_extensions(&registry.state)?;
+        let next = registry
+            .state
+            .installed()
+            .iter()
+            .map(|stored| stored.dnr.install_order())
+            .max()
+            .map_or(1, |order| order.saturating_add(1));
+        registry.next_install_order.store(next, Ordering::Release);
         Ok(registry)
     }
 
@@ -290,15 +311,20 @@ impl ExtensionRegistry {
             .state
             .get(id)
             .map(|stored| stored.package.manifest().version.to_string());
+        let order = self.next_install_order.fetch_add(1, Ordering::AcqRel);
+        let dnr = ExtensionDnr::for_package(&package, granted.api(), granted.hosts(), order)?;
         self.state.insert(StoredExtension {
+            dnr: Arc::new(dnr),
             package: Arc::new(package),
             granted,
             lifetime,
             source,
         });
+        self.bump_dnr();
         if let Err(error) = self.persist() {
             self.state.remove(id);
             self.state.mark_clean();
+            self.bump_dnr();
             return Err(error);
         }
         Ok((id, previous_version))
@@ -329,9 +355,11 @@ impl ExtensionRegistry {
         let Some(removed) = self.state.remove(id) else {
             return Err(ExtensionUninstallError::Unknown(id));
         };
+        self.bump_dnr();
         if let Err(error) = self.profile.save_extensions(&self.state) {
             self.state.insert_loaded(removed);
             self.state.mark_clean();
+            self.bump_dnr();
             return Err(ExtensionUninstallError::Persist(error));
         }
         Ok(())
@@ -415,6 +443,108 @@ impl ExtensionRegistry {
             return Err(error);
         }
         Ok(())
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — the browser answers a chrome-extension request from the package, never from the network
+    fn stored_dnr(&self, id: ExtensionId) -> Result<Arc<ExtensionDnr>, DnrApiError> {
+        self.state
+            .get(id)
+            .map(|stored| Arc::clone(&stored.dnr))
+            .ok_or(DnrApiError::UnknownExtension(id))
+    }
+
+    pub(crate) fn get_dynamic_rules(&self, id: ExtensionId) -> Result<Vec<dnr::Rule>, DnrApiError> {
+        Ok(self.stored_dnr(id)?.get_dynamic_rules())
+    }
+
+    pub(crate) fn update_dynamic_rules(
+        &self,
+        id: ExtensionId,
+        remove: &[dnr::RuleId],
+        add: Vec<dnr::Rule>,
+    ) -> Result<(), DnrApiError> {
+        let dnr = self.stored_dnr(id)?;
+        let previous = dnr.persisted();
+        dnr.update_dynamic_rules(remove, add)?;
+        self.bump_dnr();
+        self.state.mark_dirty();
+        if let Err(error) = self.profile.save_extensions(&self.state) {
+            dnr.restore(&previous);
+            self.state.mark_clean();
+            self.bump_dnr();
+            return Err(DnrApiError::Persist(error));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_session_rules(&self, id: ExtensionId) -> Result<Vec<dnr::Rule>, DnrApiError> {
+        Ok(self.stored_dnr(id)?.get_session_rules())
+    }
+
+    pub(crate) fn update_session_rules(
+        &self,
+        id: ExtensionId,
+        remove: &[dnr::RuleId],
+        add: Vec<dnr::Rule>,
+    ) -> Result<(), DnrApiError> {
+        let dnr = self.stored_dnr(id)?;
+        dnr.update_session_rules(remove, add)?;
+        self.bump_dnr();
+        Ok(())
+    }
+
+    pub(crate) fn static_rulesets(
+        &self,
+        id: ExtensionId,
+    ) -> Result<Vec<RulesetSummary>, DnrApiError> {
+        Ok(self.stored_dnr(id)?.static_rulesets())
+    }
+
+    pub(crate) fn update_enabled_rulesets(
+        &self,
+        id: ExtensionId,
+        enable: &[String],
+        disable: &[String],
+    ) -> Result<(), DnrApiError> {
+        let dnr = self.stored_dnr(id)?;
+        let previous = dnr.persisted();
+        dnr.update_enabled_rulesets(enable, disable)?;
+        self.bump_dnr();
+        self.state.mark_dirty();
+        if let Err(error) = self.profile.save_extensions(&self.state) {
+            dnr.restore(&previous);
+            self.state.mark_clean();
+            self.bump_dnr();
+            return Err(DnrApiError::Persist(error));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, dnr::EngineError> {
+        let revision = self.dnr_revision.load(Ordering::Acquire);
+        {
+            let cached = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((cached_revision, engine)) = cached.as_ref()
+                && *cached_revision == revision
+            {
+                return Ok(Arc::clone(engine));
+            }
+        }
+        let extensions: Vec<_> = self
+            .state
+            .installed()
+            .into_iter()
+            .filter(|stored| stored.dnr.is_declarative())
+            .map(|stored| stored.dnr.extension())
+            .collect();
+        let engine = Arc::new(dnr::Engine::new(extensions)?);
+        let mut cached = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        *cached = Some((revision, Arc::clone(&engine)));
+        Ok(engine)
+    }
+
+    fn bump_dnr(&self) {
+        self.dnr_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — the browser answers a chrome-extension request from the package, never from the network
@@ -581,7 +711,7 @@ mod tests {
     use crate::extension::grant::GrantedPermissions;
     use crate::extension::source::{ExtensionInstallSource, ExtensionSourceKind};
     use crate::extension::store::InstallLifetime;
-    use crate::extension::test_support::{install_source, test_id};
+    use crate::extension::test_support::{dnr_id, dnr_install_source, install_source, test_id};
     use crate::profile::store::MemoryProfileStorage;
 
     struct Unreachable;
@@ -882,6 +1012,83 @@ mod tests {
             .0;
         assert_eq!(first, second);
         assert_eq!(registry.installed().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dynamic_rules_and_enabled_rulesets_survive_a_reopen() {
+        let data_home = std::env::temp_dir().join(format!(
+            "tinybrowser-dnr-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&data_home).expect("temp dir");
+        let open = || {
+            let store = crate::profile::disk::ProfileStore::open_in(
+                &data_home,
+                &crate::profile::Profile::default_named(),
+            )
+            .expect("profile store");
+            ExtensionRegistry::open(
+                Arc::new(store),
+                net::Agent::with_transport(net::AgentOptions::default(), Arc::new(Unreachable)),
+            )
+            .expect("registry")
+        };
+        let registry = open();
+        let (id, _) = registry
+            .install(
+                dnr_install_source(),
+                GrantedPermissions::new(
+                    [Permission::DeclarativeNetRequest],
+                    [MatchPattern::parse("<all_urls>").expect("pattern")],
+                ),
+                InstallLifetime::Persistent,
+            )
+            .await
+            .expect("install");
+        assert_eq!(id, dnr_id());
+        let dynamic = dnr::parse_rule_values(
+            dnr::RulesetKind::Dynamic,
+            &Url::parse("chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef/")
+                .expect("extension base"),
+            &[serde_json::json!({
+                "id": 7,
+                "unknown": true,
+                "action": {"type": "block"},
+                "condition": {"urlFilter": "||example.test/"}
+            })],
+        )
+        .expect("valid dynamic rules");
+        registry
+            .update_dynamic_rules(id, &[], dynamic)
+            .expect("dynamic rules");
+        registry
+            .update_enabled_rulesets(id, &[], &["main".to_owned()])
+            .expect("disable the static ruleset");
+        drop(registry);
+
+        let reopened = open();
+        let rules = reopened.get_dynamic_rules(id).expect("dynamic rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id().get(), 7);
+        assert!(matches!(rules[0].action(), dnr::Action::Block));
+        assert!(
+            rules[0].to_value().get("unknown").is_none(),
+            "the stored dynamic rule is the typed API shape"
+        );
+        let rulesets = reopened.static_rulesets(id).expect("static rulesets");
+        assert_eq!(rulesets.len(), 1);
+        assert!(!rulesets[0].enabled, "{rulesets:?}");
+        assert!(
+            reopened
+                .get_session_rules(id)
+                .expect("session rules")
+                .is_empty(),
+            "session rules stay in memory"
+        );
     }
 
     #[tokio::test]

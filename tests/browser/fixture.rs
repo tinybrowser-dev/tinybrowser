@@ -381,7 +381,7 @@ fn request_target(head: &str) -> Option<&str> {
     (!method.is_empty() && version.starts_with("HTTP/")).then_some(target)
 }
 
-fn request_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn request_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().skip(1).find_map(|line| {
         let (header, value) = line.split_once(':')?;
         header.eq_ignore_ascii_case(name).then(|| value.trim())

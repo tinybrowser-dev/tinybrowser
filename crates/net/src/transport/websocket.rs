@@ -331,5 +331,32 @@ fn websocket_handshake_request(
                 .map_err(|_| transport_error(TransportError::Connect("invalid cookie".into())))?,
         );
     }
+    for modification in &request.header_modifications {
+        let name = hyper::header::HeaderName::from_bytes(modification.name.as_bytes())
+            .map_err(|_| transport_error(TransportError::Connect("invalid header name".into())))?;
+        match modification.operation {
+            crate::HeaderModificationOperation::Remove => {
+                headers.remove(&name);
+            }
+            crate::HeaderModificationOperation::Set => {
+                let value = modification.value.as_deref().ok_or_else(|| {
+                    transport_error(TransportError::Connect("missing header value".into()))
+                })?;
+                let value = hyper::header::HeaderValue::from_str(value).map_err(|_| {
+                    transport_error(TransportError::Connect("invalid header value".into()))
+                })?;
+                headers.insert(name, value);
+            }
+            crate::HeaderModificationOperation::Append => {
+                let value = modification.value.as_deref().ok_or_else(|| {
+                    transport_error(TransportError::Connect("missing header value".into()))
+                })?;
+                let value = hyper::header::HeaderValue::from_str(value).map_err(|_| {
+                    transport_error(TransportError::Connect("invalid header value".into()))
+                })?;
+                headers.append(name, value);
+            }
+        }
+    }
     Ok(client_request)
 }

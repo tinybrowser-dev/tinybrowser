@@ -111,7 +111,7 @@ struct Frag {
     out: Vec<Hole>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Regex {
     program: Vec<Inst>,
     classes: Vec<Class>,

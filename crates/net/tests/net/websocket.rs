@@ -29,6 +29,8 @@ fn request(url: Url, deadline: Option<Instant>) -> WebSocketRequest {
         destination: Destination::Subresource,
         partition_key: None,
         owner: None,
+        header_modifications: Vec::new(),
+        cookie_header: None,
         deadline,
         max_message_bytes: 64 * 1024 * 1024,
     }

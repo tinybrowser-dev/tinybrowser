@@ -1,5 +1,6 @@
 mod action;
 mod api;
+mod dnr;
 mod events;
 mod grant;
 #[cfg(not(target_family = "wasm"))]
@@ -11,6 +12,12 @@ mod store;
 
 pub use action::{ExtensionActionClick, ExtensionActionResult, ExtensionTriggerError};
 pub use api::{PermissionRequest, PermissionRequestHandler};
+pub use dnr::{
+    DYNAMIC_RULESET_ID, DnrApiError, GUARANTEED_MINIMUM_STATIC_RULES, MAX_NUMBER_OF_DYNAMIC_RULES,
+    MAX_NUMBER_OF_ENABLED_STATIC_RULESETS, MAX_NUMBER_OF_REGEX_RULES, MAX_NUMBER_OF_SESSION_RULES,
+    MAX_NUMBER_OF_STATIC_RULESETS, MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES,
+    MAX_NUMBER_OF_UNSAFE_SESSION_RULES, RulesetSummary, SESSION_RULESET_ID,
+};
 pub use grant::GrantedPermissions;
 #[cfg(not(target_family = "wasm"))]
 pub use profile::ExtensionProfile;
@@ -25,6 +32,7 @@ pub use store::InstallLifetime;
 
 pub(crate) use action::ExtensionActionState;
 pub(crate) use api::{ExtensionApi, ExtensionCaller, StorageData, extension_url};
+pub(crate) use dnr::ExtensionDnr;
 pub(crate) use events::ExtensionEventSubscription;
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
 pub(crate) use registry::{ExtensionRegistry, ExtensionRequester};
@@ -43,9 +51,35 @@ pub(crate) mod test_support {
     use super::source::ExtensionInstallSource;
 
     pub(crate) const ROOT: &str = "/tmp/tinybrowser-extension-fixture";
+    pub(crate) const DNR_ROOT: &str = "/tmp/tinybrowser-extension-dnr-fixture";
 
     pub(crate) fn test_id() -> ExtensionId {
         ExtensionId::from_path(std::path::Path::new(ROOT))
+    }
+
+    pub(crate) fn dnr_id() -> ExtensionId {
+        ExtensionId::from_path(std::path::Path::new(DNR_ROOT))
+    }
+
+    pub(crate) fn dnr_files() -> FileMap {
+        let mut files = FileMap::new();
+        insert(
+            &mut files,
+            "manifest.json",
+            br#"{"manifest_version": 3, "name": "DNRTests", "version": "1.0.0",
+                "permissions": ["declarativeNetRequest"],
+                "host_permissions": ["<all_urls>"],
+                "declarative_net_request": {"rule_resources": [{"id": "main", "enabled": true, "path": "rules.json"}]}}"#,
+        );
+        insert(&mut files, "rules.json", b"[]");
+        files
+    }
+
+    pub(crate) fn dnr_install_source() -> ExtensionInstallSource {
+        ExtensionInstallSource::UnpackedFiles {
+            root_path_for_id: UnpackedRootPath::new(DNR_ROOT.into()).expect("root"),
+            files: dnr_files(),
+        }
     }
 
     fn insert(files: &mut FileMap, path: &str, bytes: &[u8]) {
@@ -94,6 +128,16 @@ pub(crate) mod test_support {
 
     pub(crate) fn package() -> ExtensionPackage {
         ExtensionPackage::parse(source()).expect("package")
+    }
+
+    pub(crate) fn dnr(
+        package: &ExtensionPackage,
+        granted: &super::GrantedPermissions,
+    ) -> std::sync::Arc<super::ExtensionDnr> {
+        std::sync::Arc::new(
+            super::ExtensionDnr::for_package(package, granted.api(), granted.hosts(), 0)
+                .expect("static rulesets"),
+        )
     }
 
     pub(crate) fn install_source() -> ExtensionInstallSource {

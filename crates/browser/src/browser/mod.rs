@@ -376,6 +376,66 @@ impl BrowserHandle {
             .map_err(BrowserError::ServiceWorker)
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getDynamicRules
+    pub fn get_dynamic_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<dnr::Rule>, crate::extension::DnrApiError> {
+        self.context.extensions().get_dynamic_rules(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateDynamicRules
+    pub fn update_dynamic_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+        remove: &[dnr::RuleId],
+        add: Vec<dnr::Rule>,
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.context
+            .extensions()
+            .update_dynamic_rules(id, remove, add)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getSessionRules
+    pub fn get_session_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<dnr::Rule>, crate::extension::DnrApiError> {
+        self.context.extensions().get_session_rules(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateSessionRules
+    pub fn update_session_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+        remove: &[dnr::RuleId],
+        add: Vec<dnr::Rule>,
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.context
+            .extensions()
+            .update_session_rules(id, remove, add)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getEnabledRulesets
+    pub fn static_rulesets(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<crate::extension::RulesetSummary>, crate::extension::DnrApiError> {
+        self.context.extensions().static_rulesets(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateEnabledRulesets
+    pub fn update_enabled_rulesets(
+        &self,
+        id: ::extensions::ExtensionId,
+        enable: &[String],
+        disable: &[String],
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.context
+            .extensions()
+            .update_enabled_rulesets(id, enable, disable)
+    }
+
     #[must_use]
     pub(crate) fn extension_api(&self) -> &Arc<crate::extension::ExtensionApi> {
         self.context.extension_api()

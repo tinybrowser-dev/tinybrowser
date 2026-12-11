@@ -5,6 +5,7 @@ use url::Url;
 use crate::AddressSpace;
 use crate::Destination;
 use crate::error::NetError;
+use crate::fetch::HeaderModification;
 use crate::protocol::HeaderMap;
 
 // https://fetch.spec.whatwg.org/#block-bad-port
@@ -31,6 +32,10 @@ pub struct WebSocketRequest {
     pub destination: Destination,
     pub partition_key: Option<String>,
     pub owner: Option<u64>,
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied to the opening handshake request
+    pub header_modifications: Vec<HeaderModification>,
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — an explicit Cookie value replaces the jar's
+    pub cookie_header: Option<String>,
     // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — the handshake shares the caller's fetch deadline
     pub deadline: Option<std::time::Instant>,
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake — UA-defined: the cap bounds one message's memory before the renderer sees it.
@@ -45,6 +50,8 @@ pub struct WireWebSocketRequest {
     pub protocols: Vec<String>,
     // https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch — the handshake's credentials mode is "include"
     pub cookie_header: Option<String>,
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied to the opening handshake request
+    pub header_modifications: Vec<HeaderModification>,
     pub initiator_space: AddressSpace,
     pub destination: Destination,
     pub owner: Option<u64>,

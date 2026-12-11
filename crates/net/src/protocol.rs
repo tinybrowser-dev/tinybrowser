@@ -205,6 +205,33 @@ impl HeaderMap {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — request header modifications run in rule order; a `set` replaces every earlier value and a later `append` adds to it
+    pub fn apply_modifications(
+        &mut self,
+        modifications: &[crate::HeaderModification],
+    ) -> Result<(), HeaderError> {
+        for modification in modifications {
+            match (modification.operation, modification.value.as_deref()) {
+                (crate::HeaderModificationOperation::Remove, _) => {
+                    self.remove(&modification.name);
+                }
+                (crate::HeaderModificationOperation::Set, Some(value)) => {
+                    self.remove(&modification.name);
+                    self.append(&modification.name, value.as_bytes())?;
+                }
+                (crate::HeaderModificationOperation::Append, Some(value)) => {
+                    self.append(&modification.name, value.as_bytes())?;
+                }
+                (
+                    crate::HeaderModificationOperation::Set
+                    | crate::HeaderModificationOperation::Append,
+                    None,
+                ) => return Err(HeaderError::InvalidValue(modification.name.clone().into())),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

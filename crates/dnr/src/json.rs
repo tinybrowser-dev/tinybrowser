@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use url::Url;
 
 use crate::headers::{
@@ -12,9 +12,9 @@ use crate::headers::{
 };
 use crate::regex::{Regex, RegexError, valid_rewrite};
 use crate::rule::{
-    Action, ComponentChange, DomainList, Filter, HeaderCondition, Method, ModifyHeaderInfo,
-    PortChange, QueryChange, QueryParam, QueryTransform, Redirect, ResourceType, Rule, RuleId,
-    UrlTransform,
+    Action, ComponentChange, DomainList, DomainType, Filter, HeaderCondition, Method,
+    ModifyHeaderInfo, PortChange, QueryChange, QueryParam, QueryTransform, Redirect, ResourceType,
+    Rule, RuleId, UrlTransform,
 };
 use crate::url_filter::{UrlFilter, UrlFilterError};
 
@@ -83,6 +83,20 @@ pub struct ParseOutcome {
     pub rules: Vec<Rule>,
     pub errors: Vec<RuleError>,
     pub ruleset_error: Option<RulesetError>,
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=300 — getDynamicRules returns `ReadJSONRules()`'s typed `dnr_api::Rule` values, so this parser is the boundary
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateDynamicRules
+pub fn parse_rule_values(
+    kind: RulesetKind,
+    extension_base: &Url,
+    values: &[Value],
+) -> Result<Vec<Rule>, RuleError> {
+    let outcome = parse_rule_array(kind, extension_base, values);
+    if let Some(error) = outcome.errors.into_iter().next() {
+        return Err(error);
+    }
+    Ok(outcome.rules)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,15 +279,23 @@ impl fmt::Display for ValidationError {
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-Rule
 #[must_use]
 pub fn parse_ruleset(kind: RulesetKind, extension_base: &Url, json: &[u8]) -> ParseOutcome {
-    let mut outcome = ParseOutcome::default();
     let Ok(value) = serde_json::from_slice::<Value>(json) else {
-        outcome.ruleset_error = Some(RulesetError::InvalidJson);
-        return outcome;
+        return ParseOutcome {
+            ruleset_error: Some(RulesetError::InvalidJson),
+            ..ParseOutcome::default()
+        };
     };
     let Value::Array(rules) = value else {
-        outcome.ruleset_error = Some(RulesetError::NotAnArray);
-        return outcome;
+        return ParseOutcome {
+            ruleset_error: Some(RulesetError::NotAnArray),
+            ..ParseOutcome::default()
+        };
     };
+    parse_rule_array(kind, extension_base, &rules)
+}
+
+fn parse_rule_array(kind: RulesetKind, extension_base: &Url, rules: &[Value]) -> ParseOutcome {
+    let mut outcome = ParseOutcome::default();
     let mut ids = HashSet::new();
     for (index, value) in rules.iter().enumerate() {
         let rule_id = value
@@ -465,7 +487,10 @@ fn compile_filter(spec: &FilterSpec) -> Result<Filter, ValidationError> {
                 RegexError::Syntax => ValidationError::InvalidRegexFilter,
                 RegexError::TooLarge => ValidationError::RegexTooLarge,
             })?;
-        return Ok(Filter::Regex(regex));
+        return Ok(Filter::Regex {
+            source: regex_filter.clone(),
+            regex,
+        });
     }
     if let Some(url_filter) = &spec.url {
         if url_filter.is_empty() {
@@ -477,7 +502,10 @@ fn compile_filter(spec: &FilterSpec) -> Result<Filter, ValidationError> {
         let filter = UrlFilter::parse(url_filter, spec.case_sensitive).map_err(
             |UrlFilterError::SubdomainAnchorFollowedByWildcard| ValidationError::InvalidUrlFilter,
         )?;
-        return Ok(Filter::Pattern(filter));
+        return Ok(Filter::Pattern {
+            source: url_filter.clone(),
+            filter,
+        });
     }
     Ok(Filter::All)
 }
@@ -850,7 +878,10 @@ fn parse_redirect(
         if url.scheme() != extension_base.scheme() || url.host_str() != extension_base.host_str() {
             return Err(ValidationError::InvalidExtensionPath);
         }
-        return Ok(Redirect::ExtensionPath(url));
+        return Ok(Redirect::ExtensionPath {
+            url,
+            path: path.to_owned(),
+        });
     }
     if let Some(transform) = object.get("transform") {
         let transform = parse_transform(transform)?;
@@ -859,7 +890,7 @@ fn parse_redirect(
     if let Some(substitution) =
         optional_string(object.get("regexSubstitution"), "regexSubstitution")?
     {
-        let Filter::Regex(regex) = &condition.filter else {
+        let Filter::Regex { regex, .. } = &condition.filter else {
             return Err(ValidationError::RegexSubstitutionWithoutFilter);
         };
         if substitution.is_empty() || !valid_rewrite(substitution, regex.capture_group_count()) {
@@ -1112,4 +1143,353 @@ fn optional_integer_list(
         integers.push(item);
     }
     Ok(Some(integers))
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=300 — getDynamicRules returns `ReadJSONRules()`'s typed `dnr_api::Rule` values, so this serializer is the return shape
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/file_backed_ruleset_source.cc;l=408 — persisted dynamic rules use the same schema `Rule::ToValue()` shape
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/api/declarative_net_request.webidl;l=499
+impl Rule {
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        let mut object = Map::new();
+        object.insert("id".to_owned(), Value::from(self.id.get()));
+        if self.priority != 1 {
+            object.insert("priority".to_owned(), Value::from(self.priority));
+        }
+        object.insert("condition".to_owned(), self.condition_to_value());
+        object.insert("action".to_owned(), self.action_to_value());
+        Value::Object(object)
+    }
+
+    fn condition_to_value(&self) -> Value {
+        let mut condition = Map::new();
+        match &self.filter {
+            Filter::All => {}
+            Filter::Pattern { source, filter } => {
+                condition.insert("urlFilter".to_owned(), Value::from(source.clone()));
+                if filter.is_case_sensitive() {
+                    condition.insert("isUrlFilterCaseSensitive".to_owned(), Value::Bool(true));
+                }
+            }
+            Filter::Regex { source, regex } => {
+                condition.insert("regexFilter".to_owned(), Value::from(source.clone()));
+                if regex.is_case_sensitive() {
+                    condition.insert("isUrlFilterCaseSensitive".to_owned(), Value::Bool(true));
+                }
+            }
+        }
+        insert_domains(&mut condition, "initiatorDomains", &self.initiator_domains);
+        insert_domains(
+            &mut condition,
+            "excludedInitiatorDomains",
+            &self.excluded_initiator_domains,
+        );
+        insert_domains(&mut condition, "requestDomains", &self.request_domains);
+        insert_domains(
+            &mut condition,
+            "excludedRequestDomains",
+            &self.excluded_request_domains,
+        );
+        insert_domains(&mut condition, "topDomains", &self.top_domains);
+        insert_domains(
+            &mut condition,
+            "excludedTopDomains",
+            &self.excluded_top_domains,
+        );
+        if self.resource_types != ResourceType::any() & !ResourceType::MainFrame.bit() {
+            condition.insert(
+                "resourceTypes".to_owned(),
+                Value::Array(
+                    ResourceType::ALL
+                        .iter()
+                        .filter(|resource| self.resource_types & resource.bit() != 0)
+                        .map(|resource| Value::from(resource.as_str()))
+                        .collect(),
+                ),
+            );
+        }
+        insert_request_methods(&mut condition, self.request_methods);
+        if let Some(domain_type) = self.domain_type {
+            condition.insert(
+                "domainType".to_owned(),
+                Value::from(match domain_type {
+                    DomainType::FirstParty => "firstParty",
+                    DomainType::ThirdParty => "thirdParty",
+                }),
+            );
+        }
+        if !self.tab_ids.is_empty() {
+            condition.insert(
+                "tabIds".to_owned(),
+                Value::Array(self.tab_ids.iter().map(|id| Value::from(*id)).collect()),
+            );
+        }
+        if !self.excluded_tab_ids.is_empty() {
+            condition.insert(
+                "excludedTabIds".to_owned(),
+                Value::Array(
+                    self.excluded_tab_ids
+                        .iter()
+                        .map(|id| Value::from(*id))
+                        .collect(),
+                ),
+            );
+        }
+        if !self.response_headers.is_empty() {
+            condition.insert(
+                "responseHeaders".to_owned(),
+                Value::Array(
+                    self.response_headers
+                        .iter()
+                        .map(header_condition_to_value)
+                        .collect(),
+                ),
+            );
+        }
+        if !self.excluded_response_headers.is_empty() {
+            condition.insert(
+                "excludedResponseHeaders".to_owned(),
+                Value::Array(
+                    self.excluded_response_headers
+                        .iter()
+                        .map(header_condition_to_value)
+                        .collect(),
+                ),
+            );
+        }
+        Value::Object(condition)
+    }
+
+    fn action_to_value(&self) -> Value {
+        let mut action = Map::new();
+        match &self.action {
+            Action::Block => {
+                action.insert("type".to_owned(), Value::from("block"));
+            }
+            Action::Allow => {
+                action.insert("type".to_owned(), Value::from("allow"));
+            }
+            Action::AllowAllRequests => {
+                action.insert("type".to_owned(), Value::from("allowAllRequests"));
+            }
+            Action::UpgradeScheme => {
+                action.insert("type".to_owned(), Value::from("upgradeScheme"));
+            }
+            Action::Redirect(redirect) => {
+                action.insert("type".to_owned(), Value::from("redirect"));
+                action.insert("redirect".to_owned(), redirect_to_value(redirect));
+            }
+            Action::ModifyHeaders { request, response } => {
+                action.insert("type".to_owned(), Value::from("modifyHeaders"));
+                if !request.is_empty() {
+                    action.insert(
+                        "requestHeaders".to_owned(),
+                        Value::Array(request.iter().map(modify_header_to_value).collect()),
+                    );
+                }
+                if !response.is_empty() {
+                    action.insert(
+                        "responseHeaders".to_owned(),
+                        Value::Array(response.iter().map(modify_header_to_value).collect()),
+                    );
+                }
+            }
+        }
+        Value::Object(action)
+    }
+}
+
+fn insert_domains(object: &mut Map<String, Value>, key: &str, domains: &DomainList) {
+    if domains.is_empty() {
+        return;
+    }
+    object.insert(
+        key.to_owned(),
+        Value::Array(
+            domains
+                .domains()
+                .iter()
+                .map(|domain| Value::from(domain.clone()))
+                .collect(),
+        ),
+    );
+}
+
+fn insert_request_methods(condition: &mut Map<String, Value>, methods: u16) {
+    if methods == Method::any() {
+        return;
+    }
+    let excluded = methods & Method::NonHttp.bit() != 0;
+    let selected: Vec<Value> = Method::ALL
+        .iter()
+        .filter(|method| {
+            if excluded {
+                methods & method.bit() == 0
+            } else {
+                methods & method.bit() != 0
+            }
+        })
+        .map(|method| Value::from(method.as_str()))
+        .collect();
+    condition.insert(
+        if excluded {
+            "excludedRequestMethods".to_owned()
+        } else {
+            "requestMethods".to_owned()
+        },
+        Value::Array(selected),
+    );
+}
+
+fn header_condition_to_value(condition: &HeaderCondition) -> Value {
+    let mut object = Map::new();
+    object.insert("header".to_owned(), Value::from(condition.header()));
+    if !condition.values().is_empty() {
+        object.insert(
+            "values".to_owned(),
+            Value::Array(
+                condition
+                    .values()
+                    .iter()
+                    .map(|value| Value::from(value.source()))
+                    .collect(),
+            ),
+        );
+    }
+    if !condition.excluded_values().is_empty() {
+        object.insert(
+            "excludedValues".to_owned(),
+            Value::Array(
+                condition
+                    .excluded_values()
+                    .iter()
+                    .map(|value| Value::from(value.source()))
+                    .collect(),
+            ),
+        );
+    }
+    Value::Object(object)
+}
+
+fn redirect_to_value(redirect: &Redirect) -> Value {
+    let mut object = Map::new();
+    match redirect {
+        Redirect::Url(url) => {
+            object.insert("url".to_owned(), Value::from(url.as_str()));
+        }
+        Redirect::ExtensionPath { path, .. } => {
+            object.insert("extensionPath".to_owned(), Value::from(path.clone()));
+        }
+        Redirect::Transform(transform) => {
+            object.insert("transform".to_owned(), transform_to_value(transform));
+        }
+        Redirect::RegexSubstitution(substitution) => {
+            object.insert(
+                "regexSubstitution".to_owned(),
+                Value::from(substitution.clone()),
+            );
+        }
+    }
+    Value::Object(object)
+}
+
+fn transform_to_value(transform: &UrlTransform) -> Value {
+    let mut object = Map::new();
+    if let Some(scheme) = &transform.scheme {
+        object.insert("scheme".to_owned(), Value::from(scheme.clone()));
+    }
+    if let Some(host) = &transform.host {
+        object.insert("host".to_owned(), Value::from(host.clone()));
+    }
+    if let Some(port) = &transform.port {
+        let port = match port {
+            PortChange::Clear => String::new(),
+            PortChange::Set(port) => port.to_string(),
+        };
+        object.insert("port".to_owned(), Value::from(port));
+    }
+    if let Some(path) = &transform.path {
+        let path = match path {
+            ComponentChange::Clear => String::new(),
+            ComponentChange::Set(path) => path.clone(),
+        };
+        object.insert("path".to_owned(), Value::from(path));
+    }
+    if let Some(query) = &transform.query {
+        match query {
+            QueryChange::Clear => {
+                object.insert("query".to_owned(), Value::from(""));
+            }
+            QueryChange::Set(query) => {
+                object.insert("query".to_owned(), Value::from(format!("?{query}")));
+            }
+            QueryChange::Transform(query) => {
+                object.insert("queryTransform".to_owned(), query_transform_to_value(query));
+            }
+        }
+    }
+    if let Some(fragment) = &transform.fragment {
+        let fragment = match fragment {
+            ComponentChange::Clear => String::new(),
+            ComponentChange::Set(fragment) => format!("#{fragment}"),
+        };
+        object.insert("fragment".to_owned(), Value::from(fragment));
+    }
+    if let Some(username) = &transform.username {
+        object.insert("username".to_owned(), Value::from(username.clone()));
+    }
+    if let Some(password) = &transform.password {
+        object.insert("password".to_owned(), Value::from(password.clone()));
+    }
+    Value::Object(object)
+}
+
+fn query_transform_to_value(transform: &QueryTransform) -> Value {
+    let mut object = Map::new();
+    if !transform.remove.is_empty() {
+        object.insert(
+            "removeParams".to_owned(),
+            Value::Array(
+                transform
+                    .remove
+                    .iter()
+                    .map(|param| Value::from(param.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if !transform.add_or_replace.is_empty() {
+        object.insert(
+            "addOrReplaceParams".to_owned(),
+            Value::Array(
+                transform
+                    .add_or_replace
+                    .iter()
+                    .map(|param| {
+                        let mut object = Map::new();
+                        object.insert("key".to_owned(), Value::from(param.key.clone()));
+                        object.insert("value".to_owned(), Value::from(param.value.clone()));
+                        if param.replace_only {
+                            object.insert("replaceOnly".to_owned(), Value::Bool(true));
+                        }
+                        Value::Object(object)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    Value::Object(object)
+}
+
+fn modify_header_to_value(header: &ModifyHeaderInfo) -> Value {
+    let mut object = Map::new();
+    object.insert("header".to_owned(), Value::from(header.header()));
+    object.insert(
+        "operation".to_owned(),
+        Value::from(header.action().as_str()),
+    );
+    if let Some(value) = header.value() {
+        object.insert("value".to_owned(), Value::from(value));
+    }
+    Value::Object(object)
 }

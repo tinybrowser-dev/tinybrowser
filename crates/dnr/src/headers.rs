@@ -32,16 +32,22 @@ impl HeaderOperation {
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:base/strings/pattern.cc — `*` spans any run, `?` exactly one character, a backslash escapes the next character
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ValuePattern {
+    source: String,
     pattern: Vec<u8>,
 }
 
 impl ValuePattern {
     pub(crate) fn new(pattern: &str) -> Self {
         Self {
+            source: pattern.to_owned(),
             pattern: pattern.as_bytes().to_vec(),
         }
+    }
+
+    pub(crate) fn source(&self) -> &str {
+        &self.source
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/request_params.cc;l=78
@@ -179,6 +185,8 @@ pub enum HeaderTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderOperationRecord {
     pub extension_id: ExtensionId,
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — rules from a more recently installed extension apply before an older extension's rules
+    pub install_order: u64,
     pub rule_id: RuleId,
     pub index_priority: u64,
     pub header: String,

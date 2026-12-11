@@ -5,8 +5,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use dnr::{
-    Engine, Extension, ExtensionId, FrameState, Method, Request, RequestState, ResourceType,
-    Ruleset, RulesetId, RulesetKind, parse_ruleset,
+    Engine, Extension, ExtensionId, FrameState, HostAccess, Method, Request, RequestState,
+    ResourceType, Ruleset, RulesetId, RulesetKind, parse_ruleset,
 };
 use url::Url;
 
@@ -42,6 +42,7 @@ fn main() {
             ExtensionId::from_bytes(&[u8::try_from(extension_index).expect("index fits")]),
             u64::try_from(extension_index).expect("index fits"),
             rulesets,
+            HostAccess::unrestricted(),
         ));
     }
     let parse_time = parse_start.elapsed();
@@ -68,6 +69,7 @@ fn main() {
         ExtensionId::from_bytes(b"empty"),
         0,
         Vec::new(),
+        HostAccess::unrestricted(),
     )])
     .expect("valid engine");
     let overhead = measure(&empty, &miss);

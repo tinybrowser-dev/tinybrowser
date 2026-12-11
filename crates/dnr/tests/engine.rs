@@ -1,7 +1,7 @@
 use dnr::{
     ActionKind, DocumentKind, Engine, Evaluation, Extension, ExtensionId, FrameId, FrameState,
-    HeaderList, Method, Request, RequestState, ResourceType, ResponseHeaders, Rule, Ruleset,
-    RulesetId, RulesetKind, parse_ruleset,
+    HeaderList, HostAccess, Method, Request, RequestState, ResourceType, ResponseHeaders, Rule,
+    Ruleset, RulesetId, RulesetKind, parse_ruleset,
 };
 use url::Url;
 
@@ -30,6 +30,7 @@ fn extension(letter: char, install_order: u64, rulesets: &[(&str, &str)]) -> Ext
             .iter()
             .map(|(id, json)| Ruleset::new(RulesetId::new(*id), RulesetKind::Static, rules(json)))
             .collect(),
+        HostAccess::unrestricted(),
     )
 }
 
@@ -490,6 +491,187 @@ fn catches_resurrecting_a_removed_header() {
 }
 
 #[test]
+fn catches_dropping_a_response_header_operation_from_the_before_request_actions() {
+    let engine = build(vec![extension(
+        'a',
+        1,
+        &[(
+            "r",
+            r#"[{"id": 1, "action": {"type": "modifyHeaders",
+                 "responseHeaders": [{"header": "x-a", "operation": "set", "value": "b"}]},
+                 "condition": {"urlFilter": "example.com"}}]"#,
+        )],
+    )]);
+    let request = request("https://example.com/a", ResourceType::Image);
+    let mut state = RequestState::new();
+    let before = engine.evaluate(&request, &FrameState::new(), &mut state);
+    assert_eq!(
+        before.header_operations.len(),
+        1,
+        "the rule matches before the request and carries its response operation"
+    );
+    let headers = ResponseHeaders::from_pairs([("x-a", "a")]);
+    let response = engine.evaluate_response(&request, &headers, &FrameState::new(), &mut state);
+    let mut list = HeaderList::from_pairs([("x-a", "a")]);
+    list.apply(&response.header_operations);
+    assert_eq!(list.values("x-a").collect::<Vec<_>>(), ["b"]);
+}
+
+#[test]
+fn catches_requiring_host_access_for_a_plain_declarative_net_request_block() {
+    let engine = Engine::new(vec![Extension::new(
+        id('a'),
+        1,
+        vec![Ruleset::new(
+            RulesetId::new("r"),
+            RulesetKind::Static,
+            rules(
+                r#"[{"id": 1, "action": {"type": "block"}, "condition": {"urlFilter": "example.com"}}]"#,
+            ),
+        )],
+        HostAccess::new(false, Vec::new()),
+    )])
+    .expect("valid engine");
+    let evaluation = evaluate(
+        &engine,
+        &request("https://example.com/a", ResourceType::Image),
+    );
+    expect_block(&evaluation);
+}
+
+#[test]
+fn catches_granting_a_plain_declarative_net_request_redirect_without_host_access() {
+    let engine = Engine::new(vec![Extension::new(
+        id('a'),
+        1,
+        vec![Ruleset::new(
+            RulesetId::new("r"),
+            RulesetKind::Static,
+            rules(
+                r#"[{"id": 1, "action": {"type": "redirect", "redirect": {"url": "https://example.org/"}},
+                     "condition": {"urlFilter": "example.com"}}]"#,
+            ),
+        )],
+        HostAccess::new(false, Vec::new()),
+    )])
+    .expect("valid engine");
+    let evaluation = evaluate(
+        &engine,
+        &request("https://example.com/a", ResourceType::Image),
+    );
+    assert!(evaluation.action.is_none(), "{evaluation:?}");
+}
+
+#[test]
+fn catches_applying_plain_declarative_net_request_headers_without_host_access() {
+    let engine = Engine::new(vec![Extension::new(
+        id('a'),
+        1,
+        vec![Ruleset::new(
+            RulesetId::new("r"),
+            RulesetKind::Static,
+            rules(
+                r#"[{"id": 1, "action": {"type": "modifyHeaders",
+                     "requestHeaders": [{"header": "x-a", "operation": "set", "value": "b"}]},
+                     "condition": {"urlFilter": "example.com"}}]"#,
+            ),
+        )],
+        HostAccess::new(false, Vec::new()),
+    )])
+    .expect("valid engine");
+    let evaluation = evaluate(
+        &engine,
+        &request("https://example.com/a", ResourceType::Image),
+    );
+    assert!(evaluation.header_operations.is_empty(), "{evaluation:?}");
+}
+
+#[test]
+fn catches_granting_a_with_host_access_block_without_host_access() {
+    let engine = Engine::new(vec![Extension::new(
+        id('a'),
+        1,
+        vec![Ruleset::new(
+            RulesetId::new("r"),
+            RulesetKind::Static,
+            rules(
+                r#"[{"id": 1, "action": {"type": "block"}, "condition": {"urlFilter": "example.com"}}]"#,
+            ),
+        )],
+        HostAccess::new(true, Vec::new()),
+    )])
+    .expect("valid engine");
+    let evaluation = evaluate(
+        &engine,
+        &request("https://example.com/a", ResourceType::Image),
+    );
+    assert!(evaluation.action.is_none(), "{evaluation:?}");
+}
+
+#[test]
+fn catches_reading_subresource_access_from_the_initiator_only() {
+    let pattern = extensions::MatchPattern::parse("https://sub.example.com/*").expect("pattern");
+    let engine = Engine::new(vec![Extension::new(
+        id('a'),
+        1,
+        vec![Ruleset::new(
+            RulesetId::new("r"),
+            RulesetKind::Static,
+            rules(
+                r#"[{"id": 1, "action": {"type": "block"}, "condition": {"urlFilter": "cdn.test"}}]"#,
+            ),
+        )],
+        HostAccess::new(true, vec![pattern]),
+    )])
+    .expect("valid engine");
+    let subresource = request("https://cdn.test/a.js", ResourceType::Script)
+        .initiator(url("https://sub.example.com/page"));
+    expect_block(&evaluate(&engine, &subresource));
+
+    let navigation = request("https://cdn.test/a.js", ResourceType::MainFrame)
+        .initiator(url("https://sub.example.com/page"));
+    assert!(
+        evaluate(&engine, &navigation).action.is_none(),
+        "a navigation needs the request URL, not the initiator"
+    );
+}
+
+#[test]
+fn catches_matching_a_request_initiated_by_another_extension() {
+    let engine = build(vec![extension(
+        'a',
+        1,
+        &[(
+            "r",
+            r#"[{"id": 1, "action": {"type": "block"},
+                 "condition": {"urlFilter": "cdn.test", "resourceTypes": ["main_frame", "script"]}}]"#,
+        )],
+    )]);
+    let foreign = request("https://cdn.test/a.js", ResourceType::Script).initiator(url(
+        "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/a.js",
+    ));
+    assert!(
+        evaluate(&engine, &foreign).action.is_none(),
+        "another extension's request is invisible"
+    );
+
+    let own = request("https://cdn.test/a.js", ResourceType::Script).initiator(url(
+        "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/a.js",
+    ));
+    assert!(
+        evaluate(&engine, &own).action.is_some(),
+        "an extension's own request is visible"
+    );
+
+    let navigation = request("https://cdn.test/", ResourceType::MainFrame)
+        .initiator(url("chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/"));
+    assert!(
+        evaluate(&engine, &navigation).action.is_some(),
+        "a main frame navigation is visible to every extension"
+    );
+}
+
+#[test]
 fn catches_ignoring_the_allow_priority_in_header_collection() {
     let engine = build(vec![extension(
         'a',
@@ -754,6 +936,7 @@ fn catches_ignoring_tab_ids() {
             RulesetKind::Session,
             rules.rules,
         )],
+        HostAccess::unrestricted(),
     )]);
     let matched = request("https://example.com/a", ResourceType::Image).tab_id(3);
     expect_block(&evaluate(&engine, &matched));
@@ -784,4 +967,99 @@ fn catches_reporting_only_the_winning_rule() {
         .map(|rule| rule.rule.get())
         .collect();
     assert_eq!(ids, [1, 2]);
+}
+
+#[test]
+fn catches_dropping_a_request_domain_only_rule_from_the_index() {
+    let engine = build(vec![extension(
+        'a',
+        1,
+        &[(
+            "r",
+            r#"[{"id": 1, "action": {"type": "block"},
+                 "condition": {"requestDomains": ["ads.example"]}}]"#,
+        )],
+    )]);
+    expect_block(&evaluate(
+        &engine,
+        &request("https://cdn.ads.example/a", ResourceType::Image),
+    ));
+    assert!(
+        evaluate(
+            &engine,
+            &request("https://badads.example/a", ResourceType::Image)
+        )
+        .action
+        .is_none()
+    );
+}
+
+#[test]
+fn catches_dropping_an_initiator_domain_only_rule_from_the_index() {
+    let engine = build(vec![extension(
+        'a',
+        1,
+        &[(
+            "r",
+            r#"[{"id": 1, "action": {"type": "block"},
+                 "condition": {"initiatorDomains": ["publisher.test"]}}]"#,
+        )],
+    )]);
+    let matched = request("https://cdn.other.test/a", ResourceType::Image)
+        .initiator(url("https://www.publisher.test/"));
+    expect_block(&evaluate(&engine, &matched));
+    let unmatched = request("https://cdn.other.test/a", ResourceType::Image)
+        .initiator(url("https://www.elsewhere.test/"));
+    assert!(evaluate(&engine, &unmatched).action.is_none());
+}
+
+#[test]
+fn catches_skipping_the_fallback_for_a_rule_with_only_an_excluded_domain() {
+    let engine = build(vec![extension(
+        'a',
+        1,
+        &[(
+            "r",
+            r#"[{"id": 1, "action": {"type": "block"},
+                 "condition": {"excludedRequestDomains": ["safe.example"]}}]"#,
+        )],
+    )]);
+    expect_block(&evaluate(
+        &engine,
+        &request("https://ads.example/a", ResourceType::Image),
+    ));
+    assert!(
+        evaluate(
+            &engine,
+            &request("https://safe.example/a", ResourceType::Image)
+        )
+        .action
+        .is_none()
+    );
+}
+
+#[test]
+fn rejects_a_duplicate_ruleset_id_within_an_extension() {
+    let duplicate = Extension::new(
+        id('a'),
+        1,
+        vec![
+            Ruleset::new(RulesetId::new("r"), RulesetKind::Static, Vec::new()),
+            Ruleset::new(RulesetId::new("r"), RulesetKind::Static, Vec::new()),
+        ],
+        HostAccess::unrestricted(),
+    );
+    assert!(matches!(
+        Engine::new(vec![duplicate]),
+        Err(dnr::EngineError::DuplicateRuleset { .. })
+    ));
+}
+
+#[test]
+fn rejects_a_duplicate_extension_id() {
+    let extensions = vec![extension('a', 1, &[]), extension('a', 2, &[])];
+    assert!(matches!(
+        Engine::new(extensions),
+        Err(dnr::EngineError::DuplicateExtension(_))
+    ));
 }
