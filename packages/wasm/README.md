@@ -349,9 +349,10 @@ Each facade object exposes `.raw` for the driver below it: `browser.raw` is the
 
 ## Extensions
 
-Install MV3 extensions from an archive, an in-memory file map, or the Chrome Web
-Store. The grant is explicit: nothing is granted implicitly, and an install
-fails if the manifest asks for more than the grant allows.
+Install MV3 extensions from an archive or an in-memory file map. The grant is
+explicit: nothing is granted implicitly, and an install fails if the manifest
+asks for more than the grant allows. Pass `grant: "declared"` to grant exactly
+what the manifest declares, or list both arrays explicitly.
 
 ```ts
 const extension = browser.installExtension(
@@ -364,13 +365,20 @@ const popup = extension.triggerAction(tab); // a BrowserTab tied to `tab`, or nu
 extension.uninstall();
 ```
 
-`installExtension` accepts `{ type: "archive", bytes }`, `{ type: "files",
-files, rootPathForId }`, or `{ type: "webStore", id }`. `browser.getExtensions()`
-returns `BrowserExtension[]`; each has `id`, `name`, `version`, `persistent`,
-`triggerAction(tab)`, and `uninstall()`. An installed extension page is reachable
-at `chrome-extension://<id>/<page>` through `tab.navigate`. The wasm surface has
-no filesystem, so it rejects WebDriver BiDi `extensionData` types `path` and
-`archivePath` with `unsupported operation`; send `base64` instead.
+`installExtension` accepts `{ type: "archive", bytes }` or `{ type: "files",
+files, rootPathForId }`. `browser.getExtensions()` returns
+`BrowserExtension[]`; each has `id`, `name`, `version`, `lifetime`, `source`,
+`triggerAction(tab)`, and `uninstall()`. `lifetime` is `"persistent"` or
+`"session"`; `source` is `"unpacked"`, `"archive"`, or `"webStore"`. The
+extension lives in the in-memory profile the embedder controls. An installed
+extension page is reachable at `chrome-extension://<id>/<page>` through
+`tab.navigate`. The wasm surface has no filesystem and no Web Store client, so
+it rejects WebDriver BiDi `extensionData` types `path`, `archivePath`, and
+`webStore` with `unsupported operation` naming the option and the surface; send
+`base64` or an in-memory file map instead. Install failures throw
+`ExtensionInstallError` with a `code` of `"missing-permissions"` (plus
+`missingPermissions` and `missingHostPermissions`), `"invalid-package"`, or
+`"persist"`.
 
 ## Fetch transports
 

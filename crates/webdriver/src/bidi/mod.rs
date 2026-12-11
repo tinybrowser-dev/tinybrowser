@@ -1107,6 +1107,12 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         // https://w3c.github.io/webdriver-bidi/#module-webExtension
         "webExtension.install" => web_extension::install(state, params).await,
         "webExtension.uninstall" => web_extension::uninstall(state, params),
+        // https://w3c.github.io/webdriver-bidi/#protocol-modules — vendor-prefixed extension module commands
+        "tinybrowser:webExtension.install" => web_extension::vendor_install(state, params).await,
+        "tinybrowser:webExtension.getExtensions" => Ok(web_extension::vendor_extensions(state)),
+        "tinybrowser:webExtension.triggerAction" => {
+            web_extension::vendor_trigger_action(state, params).await
+        }
 
         // https://w3c.github.io/webdriver-bidi/#protocol-modules
         "tinybrowser:extensionTest.configure" => extension_test::configure(state, params),

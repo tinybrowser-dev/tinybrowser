@@ -38,6 +38,7 @@ pub enum ExtensionSourceError {
 pub trait ExtensionSources: Send + Sync {
     fn read_directory(&self, path: String) -> ExtensionSourceFuture;
     fn read_archive(&self, path: String) -> ExtensionSourceFuture;
+    fn read_web_store(&self, id: String) -> ExtensionSourceFuture;
 }
 
 pub trait Endpoint: Send + Sync {

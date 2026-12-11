@@ -63,7 +63,6 @@ pub(crate) enum Handler {
     StorageSetCookies,
     StorageClearCookies,
     Extensions(ExtensionsHandler),
-    Tinybrowser(TinybrowserHandler),
     Page(PageHandler),
     Browser(BrowserHandler),
 }
@@ -141,12 +140,6 @@ pub(crate) enum ExtensionsHandler {
     SetStorageItems,
     RemoveStorageItems,
     ClearStorageItems,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum TinybrowserHandler {
-    InstallExtension,
-    GetExtensions,
 }
 
 #[derive(Clone, Copy)]
@@ -859,17 +852,6 @@ const ROUTES: &[Route] = &[
         target: TargetClass::Both,
         handler: Handler::Extensions(ExtensionsHandler::ClearStorageItems),
     },
-    // https://developer.chrome.com/docs/extensions/reference/api — no standard command carries a source, grant, and lifetime, so the CLI needs this one tinybrowser command
-    Route {
-        method: "Tinybrowser.installExtension",
-        target: TargetClass::Both,
-        handler: Handler::Tinybrowser(TinybrowserHandler::InstallExtension),
-    },
-    Route {
-        method: "Tinybrowser.getExtensions",
-        target: TargetClass::Both,
-        handler: Handler::Tinybrowser(TinybrowserHandler::GetExtensions),
-    },
     Route {
         method: "Overlay.enable",
         target: TargetClass::Both,
@@ -1063,99 +1045,6 @@ pub(crate) async fn extensions(
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/storage — the extension storage areas land with #576
-// https://developer.chrome.com/docs/extensions/reference/api — the tinybrowser domain exists because no standard command carries a source, a grant, and a lifetime at once
-pub(crate) async fn tinybrowser(
-    handler: TinybrowserHandler,
-    params: RawParams<'_>,
-    browser: &BrowserHandle,
-    files: Arc<dyn FileReader>,
-) -> Result<Value, DispatchError> {
-    match handler {
-        TinybrowserHandler::InstallExtension => install_extension(params, browser, files).await,
-        TinybrowserHandler::GetExtensions => Ok(json!({
-            "extensions": browser
-                .extensions()
-                .into_iter()
-                .map(|extension| json!({
-                    "id": extension.id.to_string(),
-                    "name": extension.name,
-                    "version": extension.version.as_str(),
-                    "lifetime": extension.lifetime.as_str(),
-                    "source": extension.source.as_str(),
-                    "enabled": true,
-                }))
-                .collect::<Vec<_>>(),
-        })),
-    }
-}
-
-async fn install_extension(
-    params: RawParams<'_>,
-    browser: &BrowserHandle,
-    files: Arc<dyn FileReader>,
-) -> Result<Value, DispatchError> {
-    let params: crate::core::params::InstallExtension = params.parse()?;
-    let lifetime = browser::InstallLifetime::parse(&params.lifetime)
-        .ok_or_else(|| DispatchError::InvalidParams(format!("lifetime: {}", params.lifetime)))?;
-    let source = match params.source {
-        crate::core::params::ExtensionSourceParam::Path { path } => files
-            .read_unpacked_extension(path)
-            .await
-            .map_err(|error| DispatchError::Failed(format!("{error:?}")))?,
-        crate::core::params::ExtensionSourceParam::Archive { base64 } => {
-            let bytes = BASE64_STANDARD
-                .decode(base64)
-                .map_err(|error| DispatchError::InvalidParams(format!("source.base64: {error}")))?;
-            browser::ExtensionInstallSource::Archive { bytes }
-        }
-        crate::core::params::ExtensionSourceParam::WebStore { id } => {
-            browser::ExtensionInstallSource::WebStore {
-                id: browser::ExtensionId::parse(&id)
-                    .map_err(|error| DispatchError::InvalidParams(format!("source.id: {error}")))?,
-            }
-        }
-    };
-    let id = match params.grant {
-        crate::core::params::ExtensionGrantParam::Declared => {
-            browser.install_extension_declared(source, lifetime).await
-        }
-        crate::core::params::ExtensionGrantParam::Listed {
-            permissions,
-            host_permissions,
-        } => {
-            let granted = granted_permissions(&permissions, &host_permissions)?;
-            browser.install_extension(source, granted, lifetime).await
-        }
-    }
-    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(json!({ "id": id.to_string() }))
-}
-
-fn granted_permissions(
-    permissions: &[String],
-    host_permissions: &[String],
-) -> Result<browser::GrantedPermissions, DispatchError> {
-    let api = permissions
-        .iter()
-        .map(|name| {
-            browser::Permission::from_name(name).ok_or_else(|| {
-                DispatchError::InvalidParams(format!(
-                    "grant.permissions: {name:?} is not a known permission"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let hosts = host_permissions
-        .iter()
-        .map(|pattern| {
-            browser::MatchPattern::parse(pattern).map_err(|error| {
-                DispatchError::InvalidParams(format!("grant.hostPermissions: {pattern:?}: {error}"))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(browser::GrantedPermissions::new(api, hosts))
-}
-
 fn storage_area_unavailable(area: &str) -> DispatchError {
     DispatchError::Failed(format!(
         "chrome.storage.{area} is not available in this build; extension storage is tracked in #576"

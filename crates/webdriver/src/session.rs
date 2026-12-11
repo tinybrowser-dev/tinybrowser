@@ -645,6 +645,9 @@ pub(crate) struct Session {
     pub(crate) emulated_user_contexts: HashSet<UserContextId>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
     pub(crate) emulated_tabs: HashSet<TabId>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — a connection owns its session, so ending it clears only the global values that session stored
+    pub(crate) global_locale: bool,
+    pub(crate) global_emulation: Vec<browser::EmulationUpdate>,
     // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — insertion order is the order a user context created later runs them in.
     pub(crate) preload_scripts: Vec<(String, PreloadScriptEntry)>,
     pub(crate) strict_file_interactability: bool,
@@ -808,7 +811,6 @@ pub(crate) async fn blank_window(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Readiness {
     Ready,
-    SessionActive,
     NoRenderer,
     RendererFailed(browser::SpawnError),
 }
@@ -823,7 +825,6 @@ impl std::fmt::Display for Readiness {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ready => formatter.write_str("ready"),
-            Self::SessionActive => formatter.write_str("session already started"),
             Self::NoRenderer => formatter.write_str("no live renderer"),
             Self::RendererFailed(error) => error.fmt(formatter),
         }
@@ -833,9 +834,6 @@ impl std::fmt::Display for Readiness {
 pub(crate) async fn status(sessions: &tokio::sync::Mutex<Sessions>) -> Readiness {
     let browser = {
         let guard = sessions.lock().await;
-        if !guard.open.is_empty() || guard.creating {
-            return Readiness::SessionActive;
-        }
         guard.browser.clone()
     };
     match browser.renderer_health().await {
@@ -845,14 +843,26 @@ pub(crate) async fn status(sessions: &tokio::sync::Mutex<Sessions>) -> Readiness
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-session-new — the daemon runs one session per connection instead of one globally, so a short CLI session can share the browser with an automation client
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionPolicy {
+    One,
+    PerConnection,
+}
+
 pub(crate) async fn create_session(
     sessions: &tokio::sync::Mutex<Sessions>,
     caps: MatchedCapabilities,
+    policy: SessionPolicy,
 ) -> Result<(String, Value), String> {
     let (browser, endpoint) = {
         let mut guard = sessions.lock().await;
-        if !guard.open.is_empty() || guard.creating {
+        // https://w3c.github.io/webdriver/#new-session — a remote end that is already running a session rejects a second one
+        if policy == SessionPolicy::One && !guard.open.is_empty() {
             return Err("already have a session".into());
+        }
+        if guard.creating {
+            return Err("another session is being created".into());
         }
         guard.creating = true;
         (guard.browser.clone(), Arc::clone(&guard.endpoint))
@@ -910,6 +920,8 @@ pub(crate) async fn create_session(
             permissions: HashMap::new(),
             emulated_user_contexts: HashSet::new(),
             emulated_tabs: HashSet::new(),
+            global_locale: false,
+            global_emulation: Vec::new(),
             preload_scripts: Vec::new(),
             strict_file_interactability: caps.strict_file_interactability,
         },
@@ -958,6 +970,8 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         windows,
         emulated_user_contexts,
         emulated_tabs,
+        global_locale,
+        global_emulation,
         ..
     } = session;
     drop(automation);
@@ -982,7 +996,12 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         clear_emulation(browser, &Target::UserContext(emulated));
     }
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
-    clear_emulation(browser, &Target::Global);
+    if global_locale {
+        let _ = browser.store_locale(Target::Global, None);
+    }
+    for update in global_emulation {
+        let _ = browser.store_emulation(Target::Global, update.cleared());
+    }
     for id in browser.all_tabs().unwrap_or_default() {
         if let Ok(tab) = browser.tab(id) {
             let _ = tab.sync_identity().await;

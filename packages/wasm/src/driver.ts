@@ -40,6 +40,8 @@ import type {
   RawBrowserOptions,
   RawEngine,
   RawExtensionGrant,
+  RawExtensionInstallError,
+  RawExtensionMissingPermissions,
   RawExtensionSource,
   RawGotoOutcome,
   RawIdentitySpec,
@@ -91,7 +93,6 @@ function identityToWit(identity: Identity): RawIdentitySpec {
 
 function extensionSourceToWit(source: ExtensionInstallSource): RawExtensionSource {
   if (source.type === "archive") return { tag: "archive", val: source.bytes };
-  if (source.type === "webStore") return { tag: "web-store", val: source.id };
   return {
     tag: "files",
     val: {
@@ -102,10 +103,52 @@ function extensionSourceToWit(source: ExtensionInstallSource): RawExtensionSourc
 }
 
 function extensionGrantToWit(grant: ExtensionGrant): RawExtensionGrant {
+  if (grant === "declared") return { tag: "declared" };
+  if (
+    !Array.isArray(grant.permissions) ||
+    !Array.isArray(grant.hostPermissions)
+  ) {
+    throw new TypeError(
+      "a listed extension grant requires permissions and hostPermissions arrays",
+    );
+  }
   return {
-    permissions: [...(grant.permissions ?? [])],
-    hostPermissions: [...(grant.hostPermissions ?? [])],
+    tag: "listed",
+    val: {
+      permissions: [...grant.permissions],
+      hostPermissions: [...grant.hostPermissions],
+    },
   };
+}
+
+function extensionInstallErrorPayload(
+  error: unknown,
+): RawExtensionInstallError | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const payload: unknown = Reflect.get(error, "payload");
+  if (typeof payload !== "object" || payload === null) return undefined;
+  switch (Reflect.get(payload, "tag")) {
+    case "missing-permissions": {
+      const missing: unknown = Reflect.get(payload, "val");
+      if (typeof missing !== "object" || missing === null) return undefined;
+      const permissions: unknown = Reflect.get(missing, "permissions");
+      const hosts: unknown = Reflect.get(missing, "hosts");
+      if (!isStringArray(permissions) || !isStringArray(hosts)) return undefined;
+      return { tag: "missing-permissions", val: { permissions, hosts } };
+    }
+    case "invalid-package":
+    case "persist": {
+      const reason: unknown = Reflect.get(payload, "val");
+      if (typeof reason !== "string") return undefined;
+      return { tag: Reflect.get(payload, "tag"), val: reason };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
 export interface TinyBrowserOptions {
@@ -188,26 +231,85 @@ export interface OpenedTab {
   tab: BrowserTab;
 }
 
+export type ExtensionLifetime = "persistent" | "session";
+
+export type ExtensionSourceKind = "unpacked" | "archive" | "webStore";
+
+function extensionSourceKind(source: string): ExtensionSourceKind {
+  switch (source) {
+    case "unpacked":
+      return source;
+    case "archive":
+      return source;
+    case "webStore":
+      return source;
+    default:
+      throw new Error(`unknown extension source ${source}`);
+  }
+}
+
 export interface ExtensionInfo {
   id: string;
   name: string;
   version: string;
-  persistent: boolean;
+  lifetime: ExtensionLifetime;
+  source: ExtensionSourceKind;
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
 export type ExtensionInstallSource =
   | { type: "archive"; bytes: Uint8Array }
-  | { type: "files"; files: Record<string, Uint8Array>; rootPathForId: string }
-  | { type: "webStore"; id: string };
+  | { type: "files"; files: Record<string, Uint8Array>; rootPathForId: string };
 
-export interface ExtensionGrant {
-  permissions?: readonly string[];
-  hostPermissions?: readonly string[];
-}
+export type ExtensionGrant =
+  | "declared"
+  | { permissions: readonly string[]; hostPermissions: readonly string[] };
 
 export interface InstallExtensionOptions {
   grant: ExtensionGrant;
+}
+
+export type ExtensionInstallErrorCode =
+  | "missing-permissions"
+  | "invalid-package"
+  | "persist";
+
+function missingPermissionsMessage(missing: RawExtensionMissingPermissions): string {
+  const permissions = missing.permissions.join(", ");
+  const hosts = missing.hosts.join(", ");
+  if (missing.permissions.length > 0 && missing.hosts.length > 0) {
+    return `API permissions [${permissions}] and host permissions [${hosts}]`;
+  }
+  if (missing.permissions.length > 0) return `API permissions [${permissions}]`;
+  if (missing.hosts.length > 0) return `host permissions [${hosts}]`;
+  return "no permissions";
+}
+
+function extensionInstallErrorMessage(payload: RawExtensionInstallError): string {
+  switch (payload.tag) {
+    case "missing-permissions":
+      return `the grant does not cover what the manifest requires: ${missingPermissionsMessage(payload.val)}`;
+    case "invalid-package":
+      return payload.val;
+    case "persist":
+      return `extension profile write failed: ${payload.val}`;
+  }
+}
+
+export class ExtensionInstallError extends Error {
+  readonly code: ExtensionInstallErrorCode;
+  readonly missingPermissions: readonly string[];
+  readonly missingHostPermissions: readonly string[];
+
+  constructor(payload: RawExtensionInstallError) {
+    super(extensionInstallErrorMessage(payload));
+    this.name = "ExtensionInstallError";
+    this.code = payload.tag;
+    this.missingPermissions =
+      payload.tag === "missing-permissions" ? payload.val.permissions : [];
+    this.missingHostPermissions =
+      payload.tag === "missing-permissions" ? payload.val.hosts : [];
+  }
 }
 
 interface UserContextInit {
@@ -686,10 +788,17 @@ export class TinyBrowser {
     options: InstallExtensionOptions,
   ): BrowserExtension {
     this.#assertLive();
-    const id = this.raw.installExtension(
-      extensionSourceToWit(source),
-      extensionGrantToWit(options.grant),
-    );
+    let id: string;
+    try {
+      id = this.raw.installExtension(
+        extensionSourceToWit(source),
+        extensionGrantToWit(options.grant),
+      );
+    } catch (error) {
+      const payload = extensionInstallErrorPayload(error);
+      if (payload === undefined) throw error;
+      throw new ExtensionInstallError(payload);
+    }
     const info = this.raw.extensions().find((extension) => extension.id === id);
     if (info === undefined) {
       throw new Error(`installed extension ${id} is missing from the extension list`);
@@ -1687,7 +1796,8 @@ export class BrowserExtension {
   readonly id: string;
   readonly name: string;
   readonly version: string;
-  readonly persistent: boolean;
+  readonly lifetime: ExtensionLifetime;
+  readonly source: ExtensionSourceKind;
   readonly #browser: TinyBrowser;
   #uninstalled = false;
 
@@ -1696,7 +1806,8 @@ export class BrowserExtension {
     this.id = info.id;
     this.name = info.name;
     this.version = info.version;
-    this.persistent = info.persistent;
+    this.lifetime = info.lifetime;
+    this.source = extensionSourceKind(info.source);
   }
 
   // https://developer.chrome.com/docs/extensions/reference/api/action

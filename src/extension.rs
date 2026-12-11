@@ -1,18 +1,19 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     BrowserHandle, ExtensionActionError, ExtensionId, ExtensionInstallSource, ExtensionProfile,
     ExtensionRequirements, ExtensionTriggerError, ExtensionUninstallError, GrantedPermissions,
     InstallLifetime, MatchPattern, Permission, UnpackedExtensionError,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use webdriver::BidiClient;
 
 use crate::cli::{ExtensionAction, ExtensionGrantArg, ExtensionMode, ExtensionSourceArg};
 
-// https://developer.chrome.com/docs/extensions/reference/api — the CLI talks to the running daemon over the same CDP surface an embedder uses
+// https://w3c.github.io/webdriver-bidi/#module-webExtension — the CLI talks to the running daemon over the same BiDi surface an embedder uses
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ExtensionError {
     #[error(transparent)]
@@ -39,11 +40,11 @@ pub(crate) enum ExtensionError {
         "no daemon is running for profile {0:?}; `extension trigger-action` needs a running daemon"
     )]
     DaemonRequired(String),
-    #[error("cdp: {0}")]
-    Cdp(#[source] io::Error),
+    #[error(transparent)]
+    Bidi(#[from] webdriver::BidiClientError),
     #[error("async runtime: {0}")]
     Runtime(#[source] io::Error),
-    #[error("cdp returned an unexpected result: {0}")]
+    #[error("the daemon returned an unexpected result: {0}")]
     Protocol(String),
 }
 
@@ -194,18 +195,18 @@ pub(crate) async fn install_startup(
         let id = match &listed {
             None => {
                 browser
-                    .install_extension_declared(source, InstallLifetime::Session)
+                    .install_extension_declared(source, InstallLifetime::Persistent)
                     .await?
             }
             Some(granted) => {
                 browser
-                    .install_extension(source, granted.clone(), InstallLifetime::Session)
+                    .install_extension(source, granted.clone(), InstallLifetime::Persistent)
                     .await?
             }
         };
         logging::info!(
             target: "daemon",
-            "installed session extension {id} from {}",
+            "installed persistent extension {id} from {}",
             path.display()
         );
     }
@@ -227,16 +228,16 @@ fn install(
         })));
     };
     let id = if let Some(addr) = endpoint {
-        call(
-            addr,
-            "Tinybrowser.installExtension",
-            &json!({
-                "source": daemon_source(source)?,
-                "grant": daemon_grant(&grant)?,
-                "lifetime": InstallLifetime::Persistent.as_str(),
-            }),
-            "id",
-        )?
+        let request = InstallRequest {
+            extension_data: bidi_source(source),
+            grant: bidi_grant(&grant)?,
+        };
+        let request = to_params(&request)?;
+        with_bidi_session(addr, |session| {
+            let result = session.call("tinybrowser:webExtension.install", &request)?;
+            let result: InstallResult = from_result(result)?;
+            Ok(result.extension)
+        })?
     } else {
         let resolved = install_source(source)?;
         let profile =
@@ -264,11 +265,11 @@ fn list(
     as_json: bool,
 ) -> Result<(), ExtensionError> {
     let extensions = if let Some(addr) = endpoint {
-        let mut client = cdp::Client::connect(addr).map_err(ExtensionError::Cdp)?;
-        let result = client
-            .call("Tinybrowser.getExtensions", &json!({}), None)
-            .map_err(ExtensionError::Cdp)?;
-        parse_list(&result)?
+        with_bidi_session(addr, |session| {
+            let result = session.call("tinybrowser:webExtension.getExtensions", &json!({}))?;
+            let result: ExtensionsResult = from_result(result)?;
+            Ok(result.extensions)
+        })?
     } else {
         let profile =
             ExtensionProfile::open(data_home, profile).map_err(ExtensionError::Profile)?;
@@ -280,26 +281,14 @@ fn list(
                 name: extension.name,
                 version: extension.version.to_string(),
                 lifetime: extension.lifetime.as_str().to_owned(),
-                source: extension.source.as_str().to_owned(),
+                source: extension.source.protocol_name().to_owned(),
             })
             .collect()
     };
     if as_json {
-        let rows: Vec<Value> = extensions
-            .iter()
-            .map(|extension| {
-                json!({
-                    "id": extension.id,
-                    "name": extension.name,
-                    "version": extension.version,
-                    "lifetime": extension.lifetime,
-                    "source": extension.source,
-                })
-            })
-            .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&rows).unwrap_or_default()
+            serde_json::to_string_pretty(&extensions).unwrap_or_default()
         );
         return Ok(());
     }
@@ -333,7 +322,10 @@ fn uninstall(
 ) -> Result<(), ExtensionError> {
     let id = ExtensionId::parse(raw).map_err(|_| ExtensionError::InvalidId(raw.to_owned()))?;
     if let Some(addr) = endpoint {
-        call_unit(addr, "Extensions.uninstall", &json!({ "id": raw }))?;
+        with_bidi_session(addr, |session| {
+            session.call("webExtension.uninstall", &json!({ "extension": raw }))?;
+            Ok(())
+        })?;
         return Ok(());
     }
     let profile = ExtensionProfile::open(data_home, profile).map_err(ExtensionError::Profile)?;
@@ -342,22 +334,24 @@ fn uninstall(
 }
 
 fn trigger_action(addr: std::net::SocketAddr, raw: &str, tab: &str) -> Result<(), ExtensionError> {
-    let mut client = cdp::Client::connect(addr).map_err(ExtensionError::Cdp)?;
-    let result = client
-        .call(
-            "Extensions.triggerAction",
-            &json!({ "id": raw, "targetId": tab }),
-            None,
-        )
-        .map_err(ExtensionError::Cdp)?;
-    if let Some(target) = result.get("targetId").and_then(Value::as_str) {
-        println!("{target}");
-    } else {
-        println!("clicked");
+    let request = TriggerRequest {
+        extension: raw,
+        context: bidi_context(tab),
+    };
+    let request = to_params(&request)?;
+    let result = with_bidi_session(addr, |session| {
+        let result = session.call("tinybrowser:webExtension.triggerAction", &request)?;
+        let result: TriggerResult = from_result(result)?;
+        Ok(result.context)
+    })?;
+    match result {
+        Some(context) => println!("{}", tab_from_context(&context)),
+        None => println!("clicked"),
     }
     Ok(())
 }
 
+#[derive(Deserialize, Serialize)]
 struct ListedExtension {
     id: String,
     name: String,
@@ -366,41 +360,125 @@ struct ListedExtension {
     source: String,
 }
 
-fn parse_list(result: &Value) -> Result<Vec<ListedExtension>, ExtensionError> {
-    let entries = result
-        .get("extensions")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ExtensionError::Protocol(result.to_string()))?;
-    Ok(entries
-        .iter()
-        .map(|entry| ListedExtension {
-            id: entry
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            name: entry
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            version: entry
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            lifetime: entry
-                .get("lifetime")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            source: entry
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        })
-        .collect())
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallRequest {
+    extension_data: ExtensionData,
+    grant: ExtensionGrant,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum ExtensionData {
+    Path { path: String },
+    ArchivePath { path: String },
+    WebStore { id: String },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ExtensionGrant {
+    Declared(WireDeclaredGrant),
+    Listed(ListedGrant),
+}
+
+#[derive(Serialize)]
+enum WireDeclaredGrant {
+    #[serde(rename = "declared")]
+    Declared,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedGrant {
+    permissions: Vec<String>,
+    host_permissions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct InstallResult {
+    extension: String,
+}
+
+#[derive(Deserialize)]
+struct ExtensionsResult {
+    extensions: Vec<ListedExtension>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TriggerRequest<'a> {
+    extension: &'a str,
+    context: String,
+}
+
+#[derive(Deserialize)]
+struct TriggerResult {
+    context: Option<String>,
+}
+
+fn to_params<T: Serialize>(value: &T) -> Result<Value, ExtensionError> {
+    serde_json::to_value(value).map_err(|error| ExtensionError::Protocol(error.to_string()))
+}
+
+fn from_result<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, ExtensionError> {
+    serde_json::from_value(value).map_err(|error| ExtensionError::Protocol(error.to_string()))
+}
+
+fn with_bidi_session<T>(
+    addr: std::net::SocketAddr,
+    operation: impl FnOnce(&mut BidiClient) -> Result<T, ExtensionError>,
+) -> Result<T, ExtensionError> {
+    let mut session = BidiClient::open_session(addr)?;
+    let result = operation(&mut session);
+    session.end();
+    result
+}
+
+fn bidi_source(source: &ExtensionSourceArg) -> ExtensionData {
+    match source {
+        ExtensionSourceArg::Path(path) => ExtensionData::Path {
+            path: path.display().to_string(),
+        },
+        ExtensionSourceArg::Archive(path) => ExtensionData::ArchivePath {
+            path: path.display().to_string(),
+        },
+        ExtensionSourceArg::WebStore(id) => ExtensionData::WebStore { id: id.clone() },
+    }
+}
+
+fn bidi_grant(grant: &ExtensionGrantArg) -> Result<ExtensionGrant, ExtensionError> {
+    Ok(match grant {
+        ExtensionGrantArg::Declared => ExtensionGrant::Declared(WireDeclaredGrant::Declared),
+        ExtensionGrantArg::Listed(values) => {
+            let granted = granted(values)?;
+            ExtensionGrant::Listed(ListedGrant {
+                permissions: granted
+                    .api()
+                    .map(|permission| permission.name().to_owned())
+                    .collect(),
+                host_permissions: granted
+                    .hosts()
+                    .iter()
+                    .map(|pattern| pattern.as_str().to_owned())
+                    .collect(),
+            })
+        }
+    })
+}
+
+fn bidi_context(raw: &str) -> String {
+    match raw.parse::<u64>() {
+        Ok(id) => format!("t{id}"),
+        Err(_) => raw.to_owned(),
+    }
+}
+
+fn tab_from_context(context: &str) -> &str {
+    context
+        .strip_prefix('t')
+        .filter(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
+        .unwrap_or(context)
 }
 
 fn source_label(source: &ExtensionSourceArg) -> String {
@@ -423,35 +501,6 @@ fn install_source(source: &ExtensionSourceArg) -> Result<ExtensionInstallSource,
     })
 }
 
-fn daemon_source(source: &ExtensionSourceArg) -> Result<Value, ExtensionError> {
-    Ok(match source {
-        ExtensionSourceArg::Path(path) => json!({ "type": "path", "path": path }),
-        ExtensionSourceArg::Archive(path) => {
-            let bytes = BASE64_STANDARD.encode(std::fs::read(path)?);
-            json!({ "type": "archive", "base64": bytes })
-        }
-        ExtensionSourceArg::WebStore(id) => json!({ "type": "webStore", "id": id }),
-    })
-}
-
-fn daemon_grant(grant: &ExtensionGrantArg) -> Result<Value, ExtensionError> {
-    Ok(match grant {
-        ExtensionGrantArg::Declared => json!({ "type": "declared" }),
-        ExtensionGrantArg::Listed(values) => {
-            let granted = granted(values)?;
-            json!({
-                "type": "listed",
-                "permissions": granted.api().map(Permission::name).collect::<Vec<_>>(),
-                "hostPermissions": granted
-                    .hosts()
-                    .iter()
-                    .map(MatchPattern::as_str)
-                    .collect::<Vec<_>>(),
-            })
-        }
-    })
-}
-
 fn declared_grant(label: String, requirements: ExtensionRequirements) -> DeclaredGrant {
     DeclaredGrant {
         label,
@@ -463,39 +512,6 @@ fn declared_grant(label: String, requirements: ExtensionRequirements) -> Declare
 
 fn requirements(source: ExtensionInstallSource) -> Result<ExtensionRequirements, ExtensionError> {
     Ok(block_on(browser::extension_requirements(source))??)
-}
-
-fn call(
-    addr: std::net::SocketAddr,
-    method: &str,
-    params: &Value,
-    field: &str,
-) -> Result<String, ExtensionError> {
-    let result = call_value(addr, method, params)?;
-    result
-        .get(field)
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| ExtensionError::Protocol(result.to_string()))
-}
-
-fn call_unit(
-    addr: std::net::SocketAddr,
-    method: &str,
-    params: &Value,
-) -> Result<(), ExtensionError> {
-    call_value(addr, method, params).map(|_| ())
-}
-
-fn call_value(
-    addr: std::net::SocketAddr,
-    method: &str,
-    params: &Value,
-) -> Result<Value, ExtensionError> {
-    let mut client = cdp::Client::connect(addr).map_err(ExtensionError::Cdp)?;
-    client
-        .call(method, params, None)
-        .map_err(ExtensionError::Cdp)
 }
 
 fn granted(values: &[String]) -> Result<GrantedPermissions, ExtensionError> {

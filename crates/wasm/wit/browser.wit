@@ -78,7 +78,6 @@ interface types {
     variant extension-source {
         archive(list<u8>),
         files(extension-files),
-        web-store(string),
     }
 
     record extension-files {
@@ -86,16 +85,40 @@ interface types {
         root-path-for-id: string,
     }
 
-    record extension-grant {
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    variant extension-grant {
+        declared,
+        listed(extension-grant-lists),
+    }
+
+    record extension-grant-lists {
         permissions: list<string>,
         host-permissions: list<string>,
+    }
+
+    record extension-missing-permissions {
+        permissions: list<string>,
+        hosts: list<string>,
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    variant extension-install-error {
+        missing-permissions(extension-missing-permissions),
+        invalid-package(string),
+        persist(string),
+    }
+
+    enum install-lifetime {
+        persistent,
+        session,
     }
 
     record installed-extension {
         id: string,
         name: string,
         version: string,
-        persistent: bool,
+        lifetime: install-lifetime,
+        source: string,
     }
 }
 
@@ -126,11 +149,14 @@ interface host {
 interface engine {
     use types.{
         extension-grant,
+        extension-install-error,
+        extension-missing-permissions,
         extension-source,
         fetch-error,
         fetch-response,
         header,
         identity-spec,
+        install-lifetime,
         installed-extension,
         websocket-message,
         websocket-open,
@@ -543,7 +569,7 @@ interface engine {
         create-cdp-session: func(target-tab: option<u64>) -> result<cdp-session, string>;
         create-webdriver-core: func(ws-base-url: option<string>) -> result<webdriver-core, string>;
         /// https://w3c.github.io/webdriver-bidi/#command-webExtension-install
-        install-extension: func(source: extension-source, grant: extension-grant) -> result<string, string>;
+        install-extension: func(source: extension-source, grant: extension-grant) -> result<string, extension-install-error>;
         /// https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
         uninstall-extension: func(id: string) -> result<_, string>;
         extensions: func() -> list<installed-extension>;

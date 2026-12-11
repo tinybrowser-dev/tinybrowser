@@ -236,6 +236,14 @@ impl ExtensionSources for HostExtensions {
             ))
         })
     }
+
+    fn read_web_store(&self, _id: String) -> ExtensionSourceFuture {
+        Box::pin(async {
+            Err(ExtensionSourceError::Unsupported(
+                "webExtension.install extensionData type \"webStore\" is not supported by the wasm surface; send type \"base64\" instead".to_owned(),
+            ))
+        })
+    }
 }
 
 struct WebdriverState {

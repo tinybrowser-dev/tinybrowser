@@ -64,13 +64,23 @@ impl ExtensionSourceKind {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#protocol-modules — a protocol value follows the camelCase style of BiDi's own fields, such as archivePath
+    #[must_use]
+    pub fn protocol_name(self) -> &'static str {
+        match self {
+            Self::Unpacked => "unpacked",
+            Self::Archive => "archive",
+            Self::WebStore => "webStore",
+        }
+    }
+
     #[must_use]
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "unpacked" => Some(Self::Unpacked),
             "archive" => Some(Self::Archive),
-            "web-store" => Some(Self::WebStore),
+            "web-store" | "webStore" => Some(Self::WebStore),
             _ => None,
         }
     }
