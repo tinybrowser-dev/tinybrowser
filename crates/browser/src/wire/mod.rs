@@ -14,7 +14,8 @@ use crate::exchange::{Frame, RequestId};
 use renderer::{
     DialFailure, DialOutcome, DialRequest, EntryId, FrameId, NavigationSource, OpenerPolicy,
     PostedMessage, RemoteValue, RendererEvent, SerializedOrigin, StorageChange, StorageError,
-    StorageKey, StorageKind, StreamId, TabError, TargetName, WindowId,
+    StorageKey, StorageKind, StreamId, TabError, TargetName, WebSocketEvent, WebSocketPayload,
+    WindowId,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -220,6 +221,13 @@ pub enum HostNotice {
     RegisterFont {
         bytes: Vec<u8>,
     },
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    WebSocketEvent {
+        assignment: RendererAssignmentId,
+        target: renderer::WebSocketTarget,
+        id: renderer::WebSocketId,
+        event: WebSocketEvent,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,6 +321,40 @@ pub enum ServiceCall {
     Storage(StorageCall),
     BrowsingContext(BrowsingContextCall),
     Messaging(MessagingCall),
+    WebSocket(WebSocketCall),
+}
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WebSocketCall {
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    Open(Box<WebSocketOpen>),
+    // https://websockets.spec.whatwg.org/#dom-websocket-send
+    Send {
+        id: renderer::WebSocketId,
+        payload: WebSocketPayload,
+    },
+    // https://websockets.spec.whatwg.org/#dom-websocket-close
+    Close {
+        id: renderer::WebSocketId,
+        code: u16,
+        reason: String,
+    },
+    // https://websockets.spec.whatwg.org/#close-the-websocket
+    Cancel {
+        id: renderer::WebSocketId,
+    },
+}
+
+// https://websockets.spec.whatwg.org/#concept-websocket-establish
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebSocketOpen {
+    pub id: renderer::WebSocketId,
+    pub target: renderer::WebSocketTarget,
+    pub url: Url,
+    // https://fetch.spec.whatwg.org/#concept-request-origin
+    pub initiator: renderer::SerializedOrigin,
+    pub protocols: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -520,6 +562,12 @@ impl ServiceReply {
                 | StorageCall::BlobUnload { .. },
             )
             | ServiceCall::Messaging(MessagingCall::BroadcastPost { .. })
+            | ServiceCall::WebSocket(
+                WebSocketCall::Open(_)
+                | WebSocketCall::Send { .. }
+                | WebSocketCall::Close { .. }
+                | WebSocketCall::Cancel { .. },
+            )
             | ServiceCall::BrowsingContext(
                 BrowsingContextCall::WindowClose { .. }
                 | BrowsingContextCall::WindowMessage { .. }

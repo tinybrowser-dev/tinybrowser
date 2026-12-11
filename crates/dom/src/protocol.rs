@@ -17,6 +17,59 @@ pub use webstorage::{
 
 use net::cors::CrossOrigin;
 
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WebSocketId(pub u64);
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface — delivery stays in the realm that created the socket, which is a frame realm or a worker global.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebSocketTarget {
+    Document { frame: FrameId, realm: u64 },
+    Worker { worker: u64 },
+}
+
+// https://websockets.spec.whatwg.org/#data-frames
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WebSocketPayload {
+    Text(String),
+    Binary(#[serde(with = "net::wire_bytes::vec_u8")] Vec<u8>),
+}
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WebSocketEvent {
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    Open {
+        protocol: Option<String>,
+        extensions: String,
+    },
+    // https://websockets.spec.whatwg.org/#receiving-a-message
+    Message(WebSocketPayload),
+    // https://websockets.spec.whatwg.org/#dom-websocket-bufferedamount
+    Sent {
+        bytes: u64,
+    },
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    Fail,
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    Close {
+        code: u16,
+        reason: String,
+        clean: bool,
+    },
+}
+
+// https://websockets.spec.whatwg.org/#concept-websocket-establish
+#[derive(Clone, Debug)]
+pub struct WebSocketOpenRequest {
+    pub id: WebSocketId,
+    pub target: WebSocketTarget,
+    pub url: Url,
+    // https://fetch.spec.whatwg.org/#concept-request-origin
+    pub initiator: SerializedOrigin,
+    pub protocols: Vec<String>,
+}
+
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attributes
 #[must_use]
 pub fn cross_origin(setting: Option<blitz_traits::net::CorsSetting>) -> Option<CrossOrigin> {
@@ -1314,6 +1367,28 @@ pub trait NetworkHost: Send + Sync + 'static {
 
     // https://xhr.spec.whatwg.org/#the-send(
     fn dial_sync(&self, request: DialRequest) -> Result<DialOutcome, DialFailure>;
+
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    fn websocket_open(&self, request: WebSocketOpenRequest) -> bool {
+        let _ = request;
+        false
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-send
+    fn websocket_send(&self, id: WebSocketId, payload: WebSocketPayload) -> bool {
+        let _ = (id, payload);
+        false
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-close
+    fn websocket_close(&self, id: WebSocketId, code: u16, reason: &str) {
+        let _ = (id, code, reason);
+    }
+
+    // https://websockets.spec.whatwg.org/#close-the-websocket
+    fn websocket_cancel(&self, id: WebSocketId) {
+        let _ = id;
+    }
 }
 
 pub struct NoNetwork;

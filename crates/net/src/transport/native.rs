@@ -153,6 +153,16 @@ pub(crate) struct HostResolver {
     initiator: AddressSpace,
 }
 
+impl HostResolver {
+    pub(crate) fn new(host_map: HostMap, system: GaiResolver, initiator: AddressSpace) -> Self {
+        Self {
+            host_map,
+            system,
+            initiator,
+        }
+    }
+}
+
 impl Service<Name> for HostResolver {
     type Response = std::vec::IntoIter<SocketAddr>;
     type Error = ResolveFailure;
@@ -298,6 +308,11 @@ pub(crate) struct HttpEngine {
     clients: PnaClients,
     proxied: ProxyRoutes,
     dial_gates: Arc<Mutex<BoundedHostMap<Arc<DialGate>>>>,
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake — ws switches through the http proxy rules and wss through https, the same mapping the fetch path uses.
+    pub(crate) proxy: ProxyRules,
+    pub(crate) host_map: HostMap,
+    // https://www.rfc-editor.org/rfc/rfc8441#section-4 — a websocket dial speaks HTTP/1.1, so it uses a connector that never negotiates h2
+    pub(crate) websocket_tls: tokio_native_tls::TlsConnector,
 }
 
 #[derive(Clone)]
@@ -417,10 +432,24 @@ fn tls_connector(cas: &[TrustedCa], accept_invalid_certs: bool) -> tokio_native_
     static DEFAULT_TLS: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
     if cas.is_empty() && !accept_invalid_certs {
         return DEFAULT_TLS
-            .get_or_init(|| build_tls_connector(&[], false))
+            .get_or_init(|| build_tls_connector(&[], false, &["h2", "http/1.1"]))
             .clone();
     }
-    build_tls_connector(cas, accept_invalid_certs)
+    build_tls_connector(cas, accept_invalid_certs, &["h2", "http/1.1"])
+}
+
+// https://www.rfc-editor.org/rfc/rfc8441#section-4 — the opening handshake is HTTP/1.1 here, so ALPN must not select h2
+fn websocket_tls_connector(
+    cas: &[TrustedCa],
+    accept_invalid_certs: bool,
+) -> tokio_native_tls::TlsConnector {
+    static DEFAULT_TLS: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
+    if cas.is_empty() && !accept_invalid_certs {
+        return DEFAULT_TLS
+            .get_or_init(|| build_tls_connector(&[], false, &["http/1.1"]))
+            .clone();
+    }
+    build_tls_connector(cas, accept_invalid_certs, &["http/1.1"])
 }
 
 #[cfg(test)]
@@ -429,6 +458,7 @@ static TLS_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 fn build_tls_connector(
     cas: &[TrustedCa],
     accept_invalid_certs: bool,
+    alpns: &[&str],
 ) -> tokio_native_tls::TlsConnector {
     #[cfg(test)]
     TLS_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -442,7 +472,7 @@ fn build_tls_connector(
             .danger_accept_invalid_hostnames(true);
     }
     let tls = tls
-        .request_alpns(&["h2", "http/1.1"])
+        .request_alpns(alpns)
         .build()
         .expect("openssl tls connector");
     tokio_native_tls::TlsConnector::from(tls)
@@ -497,13 +527,14 @@ impl HttpEngine {
     ) -> Self {
         let system = GaiResolver::new();
         let tls = tls_connector(tls_cas, accept_invalid_certs);
+        let websocket_tls = websocket_tls_connector(tls_cas, accept_invalid_certs);
         let clients = PnaClients {
             public: pna_client(AddressSpace::Public, &host_map, &system, &tls),
             private: pna_client(AddressSpace::Private, &host_map, &system, &tls),
             local: pna_client(AddressSpace::Local, &host_map, &system, &tls),
         };
         let proxy_resolver = HostResolver {
-            host_map,
+            host_map: host_map.clone(),
             system,
             initiator: AddressSpace::Local,
         };
@@ -533,6 +564,7 @@ impl HttpEngine {
                 ))))
             }
         };
+        let websocket_proxy = proxy.clone();
         let proxied = if proxy.is_empty() {
             ProxyRoutes::default()
         } else {
@@ -547,6 +579,9 @@ impl HttpEngine {
             clients,
             proxied,
             dial_gates: Arc::new(Mutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
+            proxy: websocket_proxy,
+            host_map,
+            websocket_tls,
         }
     }
 
@@ -676,6 +711,16 @@ impl Transport for HttpEngine {
                 address_space,
             })
         })
+    }
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    fn websocket(
+        &self,
+        request: crate::websocket::WireWebSocketRequest,
+        budget: HopBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::websocket::WireWebSocket, NetError>> + Send + '_>>
+    {
+        Box::pin(self.websocket_inner(request, budget))
     }
 }
 

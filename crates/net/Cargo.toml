@@ -18,20 +18,24 @@ default = ["native"]
 # without this feature: a host without sockets supplies its own `Transport`
 # (the wasm component's host contract, an in-memory conformance origin).
 native = [
+    "dep:futures-util",
     "dep:hyper",
     "dep:hyper-tls",
     "dep:hyper-util",
     "dep:native-tls",
     "dep:tokio-native-tls",
+    "dep:tokio-tungstenite",
     "dep:tower-service",
     "tokio/net",
     "tokio/time",
+    "tokio-tungstenite/handshake",
 ]
 vendored-tls = ["native-tls?/vendored"]
 
 [dependencies]
 base64 = "0.23"
 bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -43,8 +47,9 @@ percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 tokio-native-tls = { version = "0.3", optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, optional = true }
 thiserror = "2"
-tokio = { version = "1.53", default-features = false, features = ["io-util"] }
+tokio = { version = "1.53", default-features = false, features = ["io-util", "sync"] }
 tower-service = { version = "0.3", optional = true }
 async-compression = { version = "0.4", features = ["tokio", "gzip", "deflate", "zlib", "brotli"] }
 cookies = { workspace = true }

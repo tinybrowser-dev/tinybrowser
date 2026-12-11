@@ -944,6 +944,26 @@ impl TabNetworkHandle {
         Ok((request_meta, keepalive))
     }
 
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    pub(crate) async fn websocket(
+        &self,
+        mut request: net::WebSocketRequest,
+    ) -> Result<net::WireWebSocket, DialFailure> {
+        let deadline = Instant::now() + dial::PAGE_FETCH_TIMEOUT;
+        let admission = TabAdmission {
+            global: &self.permits.global,
+            tab: &self.tab,
+        };
+        let _permit = admission.acquire(deadline).await?;
+        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — the opening handshake shares the page's fetch budget
+        request.deadline = Some(deadline);
+        self.dialer
+            .agent()
+            .websocket(request)
+            .await
+            .map_err(|error| dial_failure(&error))
+    }
+
     pub(crate) async fn dial_request(
         &self,
         request: &DialRequest,

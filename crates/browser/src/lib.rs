@@ -25,6 +25,7 @@ mod renderer_session;
 mod sandbox;
 mod site;
 mod storage;
+mod websocket;
 mod wire;
 
 use std::time::Duration;

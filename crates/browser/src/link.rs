@@ -21,7 +21,8 @@ use crate::storage::SessionStorage;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command as RendererCommand, FromRenderer,
     HostNotice, MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice,
-    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall,
+    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall, WebSocketCall,
+    WebSocketOpen,
 };
 use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
 use rt::JoinHandle;
@@ -214,6 +215,11 @@ impl RendererHandle {
 
     pub(crate) fn notify_lossy(&self, notice: HostNotice) -> bool {
         self.client.try_notify_lossy(notice, Queue::Data).is_ok()
+    }
+
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — an event a page waits on must not be dropped when the bounded queue is full, so the driver waits for room.
+    pub(crate) async fn notify(&self, notice: HostNotice) -> bool {
+        self.client.notify(notice, Queue::Data).await.is_ok()
     }
 
     pub(crate) fn try_notify_release(&self, assignment: RendererAssignmentId) {
@@ -792,6 +798,9 @@ async fn route_service_call(
         ServiceCall::BrowsingContext(call) => {
             return route_window_call(context, &assignment, id, call).await;
         }
+        ServiceCall::WebSocket(call) => {
+            return route_websocket_call(context, id, assignment_id, &assignment, call).await;
+        }
     }
     Ok(())
 }
@@ -933,6 +942,162 @@ fn commit_frame_load(
     let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
     tabs.commit_child_frame(tab, frame, &head.final_url, csp, head.address_space)
         .is_ok()
+}
+
+async fn route_websocket_call(
+    context: &ServiceContext,
+    id: RequestId,
+    _assignment_id: RendererAssignmentId,
+    assignment: &Assignment,
+    call: WebSocketCall,
+) -> Result<(), RendererViolation> {
+    let reply = websocket_control(context, assignment, call)?;
+    send_reply(&context.responder, id, reply).await
+}
+
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+fn websocket_control(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    call: WebSocketCall,
+) -> Result<ServiceReply, RendererViolation> {
+    match call {
+        WebSocketCall::Open(open) => {
+            open_websocket(context, assignment, *open)?;
+            Ok(ServiceReply::Unit)
+        }
+        WebSocketCall::Send { id, payload } => {
+            let _sent = assignment
+                .websockets
+                .send(id, crate::websocket::SocketCommand::Send(payload));
+            Ok(ServiceReply::Unit)
+        }
+        WebSocketCall::Close { id, code, reason } => {
+            let _sent = assignment
+                .websockets
+                .send(id, crate::websocket::SocketCommand::Close { code, reason });
+            Ok(ServiceReply::Unit)
+        }
+        WebSocketCall::Cancel { id } => {
+            let _removed = assignment.websockets.remove(id);
+            Ok(ServiceReply::Unit)
+        }
+    }
+}
+
+// https://websockets.spec.whatwg.org/#concept-websocket-establish
+fn open_websocket(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    open: WebSocketOpen,
+) -> Result<(), RendererViolation> {
+    let initiator = match assignment.site.authorize_origin(&open.initiator) {
+        Some(initiator) => initiator,
+        None if open.initiator.is_opaque() => url::Origin::new_opaque(),
+        None => return Err(RendererViolation),
+    };
+    // https://websockets.spec.whatwg.org/#dom-websocket-websocket
+    if !matches!(open.url.scheme(), "ws" | "wss") || open.url.fragment().is_some() {
+        fail_websocket(assignment, open.target, open.id);
+        return Ok(());
+    }
+    // https://www.w3.org/TR/mixed-content/#should-block-fetch
+    let secure_client = secure_context::is_potentially_trustworthy(&initiator_url(&initiator));
+    if secure_client && !secure_context::is_potentially_trustworthy(&open.url) {
+        fail_websocket(assignment, open.target, open.id);
+        return Ok(());
+    }
+    let space = dial_initiator_space(&context.tabs, assignment.tab, &initiator);
+    let process = Arc::clone(assignment.process());
+    let network = assignment.network.clone();
+    let registry = Arc::downgrade(&assignment.websockets);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    if !assignment.websockets.insert(open.id, tx) {
+        return Err(RendererViolation);
+    }
+    let assignment_id = assignment.id();
+    let target = open.target;
+    let id = open.id;
+    let request = net::WebSocketRequest {
+        url: open.url,
+        origin: initiator,
+        protocols: open.protocols,
+        initiator_space: space,
+        destination: net::Destination::Subresource,
+        partition_key: assignment.site.as_partition_key(),
+        owner: Some(assignment_id.get()),
+        deadline: None,
+        max_message_bytes: crate::websocket::MAX_MESSAGE_BYTES,
+    };
+    rt::spawn(async move {
+        // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+        let notify = |event: renderer::WebSocketEvent| {
+            let process = Arc::clone(&process);
+            async move {
+                let _sent = process
+                    .notify(crate::wire::HostNotice::WebSocketEvent {
+                        assignment: assignment_id,
+                        target,
+                        id,
+                        event,
+                    })
+                    .await;
+            }
+        };
+        if let Ok(socket) = network.websocket(request).await {
+            crate::websocket::drive(process, assignment_id, target, id, socket, rx, registry).await;
+        } else {
+            notify(renderer::WebSocketEvent::Fail).await;
+            notify(renderer::WebSocketEvent::Close {
+                code: 1006,
+                reason: String::new(),
+                clean: false,
+            })
+            .await;
+            if let Some(registry) = registry.upgrade() {
+                let _removed = registry.remove(id);
+            }
+        }
+    });
+    Ok(())
+}
+
+// https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+fn fail_websocket(
+    assignment: &Assignment,
+    target: renderer::WebSocketTarget,
+    id: renderer::WebSocketId,
+) {
+    let process = Arc::clone(assignment.process());
+    let assignment_id = assignment.id();
+    rt::spawn(async move {
+        for event in [
+            renderer::WebSocketEvent::Fail,
+            renderer::WebSocketEvent::Close {
+                code: 1006,
+                reason: String::new(),
+                clean: false,
+            },
+        ] {
+            let _sent = process
+                .notify(crate::wire::HostNotice::WebSocketEvent {
+                    assignment: assignment_id,
+                    target,
+                    id,
+                    event,
+                })
+                .await;
+        }
+    });
+}
+
+fn initiator_url(origin: &url::Origin) -> Url {
+    match origin {
+        url::Origin::Tuple(..) => {
+            Url::parse(&origin.ascii_serialization()).unwrap_or_else(|_| net::about_blank())
+        }
+        url::Origin::Opaque(_) => net::about_blank(),
+    }
 }
 
 fn route_dial_call(
@@ -2163,6 +2328,7 @@ impl ServiceContext {
                 Some(ServiceReply::Unit)
             }
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
+            ServiceCall::WebSocket(call) => websocket_control(self, &authority, call).ok(),
             ServiceCall::Network(NetworkCall::CancelStream { id }) => {
                 authority.network.cancel_stream(assignment, id);
                 Some(ServiceReply::Unit)

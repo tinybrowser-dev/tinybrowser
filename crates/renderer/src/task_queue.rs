@@ -23,10 +23,12 @@ pub(crate) enum TaskSource {
     Networking,
     Timer,
     PostedMessage,
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    WebSocket,
 }
 
 impl TaskSource {
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
 
     const ALL: [Self; Self::COUNT] = [
         Self::DomManipulation,
@@ -34,6 +36,7 @@ impl TaskSource {
         Self::Networking,
         Self::Timer,
         Self::PostedMessage,
+        Self::WebSocket,
     ];
 
     const fn index(self) -> usize {
@@ -43,6 +46,7 @@ impl TaskSource {
             Self::Networking => 2,
             Self::Timer => 3,
             Self::PostedMessage => 4,
+            Self::WebSocket => 5,
         }
     }
 }

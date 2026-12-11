@@ -178,6 +178,12 @@ enum Task {
     FilePickerCancel(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(crate::task_queue::RealmId),
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    WebSocketEvent {
+        realm: crate::task_queue::RealmId,
+        id: crate::protocol::WebSocketId,
+        event: crate::protocol::WebSocketEvent,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
     FragmentHashChange {
         old_url: String,
@@ -625,6 +631,8 @@ pub(crate) struct Document {
     isolated_js: HashMap<crate::task_queue::RealmId, (Rc<RefCell<World>>, crate::js::JsRealm)>,
     isolated_names: HashMap<String, crate::task_queue::RealmId>,
     js_timers: HashMap<(crate::task_queue::RealmId, PageTimerId), TimerId>,
+    // https://websockets.spec.whatwg.org/#concept-websocket-connection — the document owns the sockets its realms opened, so unloading it closes them.
+    websockets: Vec<crate::protocol::WebSocketId>,
     load_delay: LoadDelay,
     init_scripts_deferred: bool,
     defer_js: bool,
@@ -914,6 +922,7 @@ impl Document {
             isolated_js: HashMap::new(),
             isolated_names: HashMap::new(),
             js_timers: HashMap::new(),
+            websockets: Vec::new(),
             load_delay: LoadDelay::default(),
             init_scripts_deferred: false,
             defer_js: false,
@@ -1699,6 +1708,26 @@ impl Document {
             crate::task_queue::TaskSource::DomManipulation,
             Task::StorageEvent(event),
         );
+    }
+
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    pub(crate) fn push_websocket_event(
+        &mut self,
+        target: crate::protocol::WebSocketTarget,
+        id: crate::protocol::WebSocketId,
+        event: crate::protocol::WebSocketEvent,
+    ) {
+        let crate::protocol::WebSocketTarget::Document { realm, .. } = target else {
+            return;
+        };
+        let realm = crate::task_queue::RealmId(realm);
+        let live = self.world.borrow().realm_id() == realm || self.isolated_js.contains_key(&realm);
+        if live {
+            self.tasks.push(
+                crate::task_queue::TaskSource::WebSocket,
+                Task::WebSocketEvent { realm, id, event },
+            );
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#posted-message-task-source
@@ -2604,6 +2633,10 @@ impl Document {
             DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),
         );
         old.terminate();
+        // https://websockets.spec.whatwg.org/#close-the-websocket
+        for id in std::mem::take(&mut self.websockets) {
+            self.services.websocket_cancel(id);
+        }
         self.load_delay = LoadDelay::default();
         self.events.retain(|(_, event)| {
             !matches!(

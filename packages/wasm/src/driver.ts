@@ -38,7 +38,6 @@ import type {
   RawUserContext,
   RawBrowser,
   RawBrowserOptions,
-  RawEngine,
   RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
@@ -1618,6 +1617,9 @@ export async function createTinyBrowser(
     [HOST_INTERFACE]: {
       startFetch: bridge.startFetch,
       cancelFetch: bridge.cancelFetch,
+      startWebsocket: bridge.startWebsocket,
+      sendWebsocket: bridge.sendWebsocket,
+      closeWebsocket: bridge.closeWebsocket,
       userPrompt: (
         frame: bigint,
         kind: PromptKind,

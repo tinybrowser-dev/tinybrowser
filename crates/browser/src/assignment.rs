@@ -35,6 +35,8 @@ pub(crate) struct Assignment {
     pub(crate) site: Site,
     pub(crate) network: TabNetworkHandle,
     pub(crate) partition: PartitionServices,
+    // https://websockets.spec.whatwg.org/#concept-websocket-connection — the assignment owns its sockets, so releasing it drops every command sender and ends the drivers.
+    pub(crate) websockets: Arc<crate::websocket::WebSocketRegistry>,
     subscribers: Mutex<Vec<mpsc::Sender<RendererWake>>>,
 }
 
@@ -270,6 +272,7 @@ impl AssignmentRegistry {
             site: site.clone(),
             network,
             partition,
+            websockets: Arc::new(crate::websocket::WebSocketRegistry::default()),
             subscribers: Mutex::new(Vec::new()),
         });
         self.live

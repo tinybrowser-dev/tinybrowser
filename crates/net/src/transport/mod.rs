@@ -15,6 +15,8 @@ use crate::protocol::{HeaderMap, Method};
 
 #[cfg(feature = "native")]
 pub(crate) mod native;
+#[cfg(feature = "native")]
+pub(crate) mod websocket;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CallBudget {
@@ -119,6 +121,13 @@ pub trait Transport: Send + Sync + 'static {
         request: WireRequest,
         budget: HopBudget,
     ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>>;
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    fn websocket(
+        &self,
+        request: crate::websocket::WireWebSocketRequest,
+        budget: HopBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::websocket::WireWebSocket, NetError>> + Send + '_>>;
 }
 
 #[derive(Clone, Debug)]

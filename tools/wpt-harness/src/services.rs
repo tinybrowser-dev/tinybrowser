@@ -431,6 +431,15 @@ impl net::Transport for FrameTransport {
             })
         })
     }
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake — the in-process harness serves the checkout over its own exchange, which cannot carry an upgraded connection.
+    fn websocket(
+        &self,
+        _request: net::WireWebSocketRequest,
+        _budget: net::HopBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, NetError>> + Send + '_>> {
+        Box::pin(async { Err(connect("the in-process harness has no websocket transport")) })
+    }
 }
 
 fn path_with_suffix(base: &Path, suffix: &str) -> PathBuf {

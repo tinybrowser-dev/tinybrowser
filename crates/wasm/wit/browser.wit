@@ -50,10 +50,33 @@ interface types {
         accepted(option<string>),
         dismissed,
     }
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    record websocket-request {
+        id: u64,
+        owner: u64,
+        url: string,
+        origin: string,
+        protocols: list<string>,
+        cookie: option<string>,
+    }
+
+    // https://websockets.spec.whatwg.org/#data-frames
+    variant websocket-message {
+        text(string),
+        binary(list<u8>),
+    }
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    record websocket-open {
+        protocol: option<string>,
+        extensions: string,
+        set-cookie: list<string>,
+    }
 }
 
 interface host {
-    use types.{fetch-request, prompt-kind, prompt-outcome};
+    use types.{fetch-request, prompt-kind, prompt-outcome, websocket-message, websocket-request};
 
     start-fetch: func(request: fetch-request) -> bool;
 
@@ -65,10 +88,19 @@ interface host {
         message: string,
         default-value: option<string>,
     ) -> prompt-outcome;
+
+    // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+    start-websocket: func(request: websocket-request) -> bool;
+
+    // https://websockets.spec.whatwg.org/#sending-and-receiving-data
+    send-websocket: func(id: u64, message: websocket-message) -> bool;
+
+    // https://websockets.spec.whatwg.org/#close-handshake
+    close-websocket: func(id: u64, code: u16, reason: string);
 }
 
 interface engine {
-    use types.{fetch-error, fetch-response, header, identity-spec};
+    use types.{fetch-error, fetch-response, header, identity-spec, websocket-message, websocket-open};
 
     record browser-options {
         profile: string,
@@ -477,6 +509,15 @@ interface engine {
         create-webdriver-core: func(ws-base-url: option<string>) -> result<webdriver-core, string>;
         register-font: func(data: list<u8>) -> u32;
         complete-fetch: func(id: u64, outcome: result<fetch-response, fetch-error>) -> bool;
+
+        // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+        complete-websocket: func(id: u64, outcome: result<websocket-open, fetch-error>) -> bool;
+
+        // https://websockets.spec.whatwg.org/#receiving-a-message
+        receive-websocket: func(id: u64, message: websocket-message) -> bool;
+
+        // https://websockets.spec.whatwg.org/#close-handshake
+        closed-websocket: func(id: u64, clean: bool, code: u16, reason: string) -> bool;
         step: func() -> option<u64>;
         /// https://chromedevtools.github.io/devtools-protocol/#endpoints
         cdp-json-version: func(ws-host: string) -> string;

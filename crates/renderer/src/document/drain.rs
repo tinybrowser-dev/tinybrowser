@@ -274,6 +274,10 @@ impl Document {
                 });
                 self.adopt_js_work();
             }
+            Task::WebSocketEvent { realm, id, event } => {
+                self.fire_realm(realm, |js| js.fire_websocket_event(id, &event));
+                self.adopt_js_work();
+            }
         }
     }
 
@@ -332,6 +336,14 @@ impl Document {
             RealmRequest::AbortFetch(request) => {
                 self.dials.cancel_fetch(request.realm, request.js_id);
             }
+            // https://websockets.spec.whatwg.org/#the-websocket-interface
+            RealmRequest::WebSocketOpen(request) => self.open_websocket(request),
+            RealmRequest::WebSocketFail { target, id } => self.fail_websocket(target, id),
+            RealmRequest::WebSocketSend { id, payload } => self.send_websocket(id, payload),
+            RealmRequest::WebSocketClose { id, code, reason } => {
+                self.close_websocket(id, code, &reason);
+            }
+            RealmRequest::WebSocketCancel(id) => self.cancel_websocket(id),
             RealmRequest::Script {
                 element,
                 run,
@@ -368,8 +380,8 @@ impl Document {
                 self.deliver_csp_violations(&violations);
                 self.push_worker_load_failed(worker);
             }
+            // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
             RealmRequest::Binding { name, payload } => {
-                // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
                 self.record_event(RendererEvent::Browser(BrowserEvent::Binding {
                     name,
                     payload,
@@ -380,31 +392,14 @@ impl Document {
                 args,
                 stack,
                 world,
-            } => {
-                // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
-                self.record_event(RendererEvent::Browser(BrowserEvent::Console {
-                    level,
-                    args,
-                    stack,
-                    world,
-                }));
-            }
+            } => self.record_console(level, args, stack, world),
             RealmRequest::ExceptionThrown {
                 text,
                 filename,
                 line,
                 column,
                 stack,
-            } => {
-                // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
-                self.record_event(RendererEvent::Browser(BrowserEvent::ExceptionThrown {
-                    text,
-                    filename,
-                    line,
-                    column,
-                    stack,
-                }));
-            }
+            } => self.record_exception(text, filename, line, column, stack),
             RealmRequest::FileDialogOpened { picker, multiple } => {
                 // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
                 self.record_event(RendererEvent::Browser(BrowserEvent::FileDialogOpened {
@@ -413,6 +408,89 @@ impl Document {
                 }));
             }
         }
+    }
+
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    fn open_websocket(&mut self, request: crate::protocol::WebSocketOpenRequest) {
+        let target = request.target;
+        let id = request.id;
+        if self.services.websocket_open(request) {
+            self.websockets.push(id);
+        } else {
+            self.fail_websocket(target, id);
+        }
+    }
+
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish
+    fn fail_websocket(
+        &mut self,
+        target: crate::protocol::WebSocketTarget,
+        id: crate::protocol::WebSocketId,
+    ) {
+        self.push_websocket_event(target, id, crate::protocol::WebSocketEvent::Fail);
+        self.push_websocket_event(
+            target,
+            id,
+            crate::protocol::WebSocketEvent::Close {
+                code: 1006,
+                reason: String::new(),
+                clean: false,
+            },
+        );
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-send
+    fn send_websocket(
+        &mut self,
+        id: crate::protocol::WebSocketId,
+        payload: crate::protocol::WebSocketPayload,
+    ) {
+        let _sent = self.services.websocket_send(id, payload);
+    }
+
+    // https://websockets.spec.whatwg.org/#dom-websocket-close
+    fn close_websocket(&self, id: crate::protocol::WebSocketId, code: u16, reason: &str) {
+        self.services.websocket_close(id, code, reason);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
+    fn record_console(
+        &mut self,
+        level: crate::protocol::ConsoleLevel,
+        args: String,
+        stack: Vec<crate::protocol::StackFrame>,
+        world: Option<String>,
+    ) {
+        self.record_event(RendererEvent::Browser(BrowserEvent::Console {
+            level,
+            args,
+            stack,
+            world,
+        }));
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
+    fn record_exception(
+        &mut self,
+        text: String,
+        filename: String,
+        line: u32,
+        column: u32,
+        stack: Vec<crate::protocol::StackFrame>,
+    ) {
+        self.record_event(RendererEvent::Browser(BrowserEvent::ExceptionThrown {
+            text,
+            filename,
+            line,
+            column,
+            stack,
+        }));
+    }
+
+    // https://websockets.spec.whatwg.org/#close-the-websocket
+    fn cancel_websocket(&mut self, id: crate::protocol::WebSocketId) {
+        self.websockets.retain(|existing| *existing != id);
+        self.services.websocket_cancel(id);
     }
 
     fn apply_history_push(

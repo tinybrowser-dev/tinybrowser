@@ -1915,6 +1915,29 @@ impl Engine {
         self.runtime.pending_storage.borrow_mut().push(event);
     }
 
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    pub fn receive_websocket_event(
+        &mut self,
+        target: crate::protocol::WebSocketTarget,
+        id: crate::protocol::WebSocketId,
+        event: crate::protocol::WebSocketEvent,
+    ) {
+        match target {
+            crate::protocol::WebSocketTarget::Document { frame, .. } => {
+                if let Some(document) = self.frames.get_mut(&frame) {
+                    document.push_websocket_event(target, id, event);
+                }
+            }
+            crate::protocol::WebSocketTarget::Worker { worker } => {
+                self.runtime.worker_dir.with_workers(|workers| {
+                    if let Some(worker) = workers.get_mut(&WorkerId::new(worker)) {
+                        worker.queue_websocket_event(id, event);
+                    }
+                });
+            }
+        }
+    }
+
     fn drain_storage_events(&mut self) {
         let pending: Vec<PendingStorageEvent> =
             std::mem::take(&mut *self.runtime.pending_storage.borrow_mut());

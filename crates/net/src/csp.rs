@@ -1544,6 +1544,38 @@ mod tests {
         ));
     }
 
+    // https://w3c.github.io/webappsec-csp/#connect-src
+    // https://w3c.github.io/webappsec-csp/#match-schemes
+    // https://websockets.spec.whatwg.org/#concept-websocket-establish — WebSockets check CSP on the http(s) form of the URL
+    #[test]
+    fn connect_src_matches_websocket_schemes() {
+        let origin = url("http://example.test/").origin();
+        let document_url = url("http://example.test/page");
+        let allows = |sources: &str, target: &str| {
+            let header = format!("connect-src {sources}");
+            List::from_headers(CspHeaders {
+                enforce: Some(&header),
+                report_only: None,
+            })
+            .check_request(RequestCheck {
+                origin: &origin,
+                document_url: &document_url,
+                request_url: &url(target),
+                destination: Destination::Connect,
+                script: None,
+            })
+            .is_empty()
+        };
+        assert!(allows("'self'", "http://example.test/socket"));
+        assert!(allows("'self'", "https://example.test/socket"));
+        assert!(!allows("'self'", "http://other.test/socket"));
+        assert!(allows("ws:", "http://other.test/socket"));
+        assert!(allows("ws:", "https://other.test/socket"));
+        assert!(allows("wss:", "https://other.test/socket"));
+        assert!(!allows("wss:", "http://other.test/socket"));
+        assert!(!allows("https:", "http://other.test/socket"));
+    }
+
     #[test]
     fn base64_value_accepts_both_alphabets_and_padding() {
         assert!(is_base64_value("abc-123_"));
