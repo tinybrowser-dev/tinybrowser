@@ -530,9 +530,9 @@ export function resolveSnapshotRef(
 }
 
 export function collectScrollMetrics(tab: BrowserTab): ScrollMetrics {
-  const raw = tab.evalBounded(
+  const raw = tab.evaluate(
     "(() => { const d = document.documentElement; return JSON.stringify({ x: window.scrollX, y: window.scrollY, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, pageWidth: d === null ? window.innerWidth : Math.max(d.scrollWidth, window.innerWidth), pageHeight: d === null ? window.innerHeight : Math.max(d.scrollHeight, window.innerHeight) }); })()",
-    SCROLL_TIMEOUT_MS,
+    { timeoutMs: SCROLL_TIMEOUT_MS },
   );
   let parsed: unknown;
   try {

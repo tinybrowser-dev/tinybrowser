@@ -696,7 +696,7 @@ const navigate = mutation(
           : { userAgent: input.userAgent }),
       },
       async (session) => {
-        const result = await session.tab.goto(
+        const result = await session.tab.navigate(
           input.url,
           navigationOptions(input, ctx.signal),
         );
@@ -763,7 +763,7 @@ const read = mutation(
       return withEphemeralTab({
         fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
         work: async (tab) => {
-          const result = await tab.goto(
+          const result = await tab.navigate(
             url,
             navigationOptions(input, ctx.signal),
           );
@@ -795,7 +795,7 @@ const read = mutation(
           input.url === undefined
             ? session.tab.lastResponse()?.status
             : ensureNavigation(
-                await session.tab.goto(
+                await session.tab.navigate(
                   input.url,
                   navigationOptions(input, ctx.signal),
                 ),
@@ -862,7 +862,7 @@ const snapshot = mutation(
       return withEphemeralTab({
         fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
         work: async (tab) => {
-          const result = await tab.goto(
+          const result = await tab.navigate(
             url,
             navigationOptions(input, ctx.signal),
           );
@@ -887,7 +887,7 @@ const snapshot = mutation(
           input.url === undefined
             ? session.tab.lastResponse()?.status
             : ensureNavigation(
-                await session.tab.goto(
+                await session.tab.navigate(
                   input.url,
                   navigationOptions(input, ctx.signal),
                 ),
@@ -950,7 +950,7 @@ const extract = mutation(
       return withEphemeralTab({
         fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
         work: async (tab) => {
-          const result = await tab.goto(
+          const result = await tab.navigate(
             url,
             navigationOptions(input, ctx.signal),
           );
@@ -972,7 +972,7 @@ const extract = mutation(
           input.url === undefined
             ? session.tab.lastResponse()?.status
             : ensureNavigation(
-                await session.tab.goto(
+                await session.tab.navigate(
                   input.url,
                   navigationOptions(input, ctx.signal),
                 ),
@@ -1037,7 +1037,7 @@ const screenshot = mutation(
         outputWidth = input.width ?? Math.max(content.width, width);
         height = input.height ?? Math.max(content.height, viewport.height);
       }
-      const bytes = await tab.screenshot({
+      const bytes = await tab.captureScreenshot({
         width: outputWidth,
         height,
         ...(input.clip === undefined ? {} : { clip: input.clip }),
@@ -1068,7 +1068,7 @@ const screenshot = mutation(
       return withEphemeralTab({
         fetch: (requestUrl, init) => ctx.fetch(requestUrl, init),
         work: async (tab) => {
-          const result = await tab.goto(
+          const result = await tab.navigate(
             url,
             navigationOptions(input, ctx.signal),
           );
@@ -1091,7 +1091,7 @@ const screenshot = mutation(
       async (session) => {
         if (input.url !== undefined) {
           ensureNavigation(
-            await session.tab.goto(
+            await session.tab.navigate(
               input.url,
               navigationOptions(input, ctx.signal),
             ),
@@ -1216,7 +1216,7 @@ const evaluate = mutation(
                 session.storedState ?? emptyTabState,
                 evalNavigationOptions(input, ctx.signal),
               )
-            : await session.tab.goto(
+            : await session.tab.navigate(
                 input.url,
                 evalNavigationOptions(input, ctx.signal),
               );
@@ -1257,7 +1257,7 @@ const back = mutation(
         fetch: (url, init) => ctx.fetch(url, init),
       },
       async (session) => {
-        const result = await session.tab.back(
+        const result = await session.tab.traverseHistory(-1, 
           navigationOptions(input, ctx.signal),
         );
         const logs = session.drainLogs();
@@ -1300,7 +1300,7 @@ const forward = mutation(
         fetch: (url, init) => ctx.fetch(url, init),
       },
       async (session) => {
-        const result = await session.tab.forward(
+        const result = await session.tab.traverseHistory(1, 
           navigationOptions(input, ctx.signal),
         );
         const logs = session.drainLogs();

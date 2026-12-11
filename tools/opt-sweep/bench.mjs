@@ -36,16 +36,16 @@ async function open(dist) {
     transport: createNodeTransport(),
     fonts: [font],
   });
-  const tab = browser.createContext().openTab();
+  const tab = browser.createUserContext().createTab();
   tab.setViewport(1200, 630);
   return tab;
 }
 
 async function render(tab, html) {
   const start = performance.now();
-  await tab.mount("https://og.example/", html, { waitUntil: "load" });
+  await tab.setContent(html, "https://og.example/", { waitUntil: "load" });
   const mounted = performance.now();
-  await tab.screenshot({ width: 1200, height: 630 });
+  await tab.captureScreenshot({ width: 1200, height: 630 });
   return [mounted - start, performance.now() - mounted];
 }
 

@@ -214,10 +214,10 @@ describe("runtime entries", () => {
       coreModule: new WebAssembly.Module(MINIMAL_WASM),
       transport: immediateTransport(),
     });
-    const context = browser.createContext();
-    const tab = context.openTab("http://tinybrowser.invalid/", "");
+    const context = browser.createUserContext();
+    const tab = context.createTab();
 
-    const result = await tab.goto("https://example.com/");
+    const result = await tab.navigate("https://example.com/");
 
     expect(result.reason).toBe("load");
     expect(module.state.contexts).toHaveLength(1);

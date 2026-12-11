@@ -386,47 +386,52 @@ export interface RawOpenedTab {
   tab: RawTab;
 }
 
-export interface RawContext extends Partial<Disposable> {
+export interface RawUserContext extends Partial<Disposable> {
+  createTab(): RawTab;
   userAgent(): string;
-  openTab(url: string, html: string): RawTab;
-  cookies(): WitCookie[];
+  getCookies(): WitCookie[];
   setCookie(url: string, header: string): boolean;
-  clearCookies(): void;
+  deleteCookies(): void;
   localStorage(origin: string): WitStorageEntry[];
   clearLocalStorage(origin: string): void;
   exportStorageState(): WitStorageState;
   importStorageState(state: WitStorageState): void;
-  addInitScript(script: string): bigint;
-  removeInitScript(id: bigint): void;
+  addPreloadScript(script: string): bigint;
+  removePreloadScript(id: bigint): void;
   clearCache(): void;
   setCacheDisabled(disabled: boolean): void;
   takeOpenedTabs(): RawOpenedTab[];
   takeClosedTabs(): BigUint64Array;
 }
 
+export interface RawUserContextOptions {
+  identity?: RawIdentitySpec;
+  timeZone?: string;
+}
+
 export interface RawTab extends Partial<Disposable> {
-  mount(url: string, html: string): void;
-  goto(url: string): RawGotoOutcome;
-  back(): boolean;
-  forward(): boolean;
+  setContent(html: string, url: string): void;
+  navigate(url: string): RawGotoOutcome;
+  traverseHistory(delta: number): boolean;
   reload(): void;
   canGoBack(): boolean;
   canGoForward(): boolean;
   owner(): bigint;
   url(): string;
   lastResponse(): NavigationResponse | undefined;
-  addInitScript(script: string): bigint;
-  removeInitScript(id: bigint): void;
+  addPreloadScript(script: string): bigint;
+  removePreloadScript(id: bigint): void;
   addBinding(name: string): void;
-  eval(source: string): string;
-  evalBounded(source: string, timeoutMs: bigint): string;
-  evalIn(frame: bigint, source: string): string;
-  evalBoundedIn(frame: bigint, source: string, timeoutMs: bigint): string;
+  evaluate(
+    expression: string,
+    frame: bigint | undefined,
+    timeoutMs: bigint | undefined,
+  ): string;
   frames(): FrameInfo[];
   contentSize(frame: bigint): ContentSize;
   documentGeneration(frame: bigint): bigint;
-  axTree(options: AxTreeOptions | undefined): AxTree;
-  axNode(node: NodeHandle): AxNode;
+  getFullAxTree(options: AxTreeOptions | undefined): AxTree;
+  getPartialAxTree(node: NodeHandle): AxNode;
   nodeBox(node: NodeHandle): DomRect | undefined;
   nodeQuads(node: NodeHandle): DomRect[];
   nodeState(node: NodeHandle): NodeState;
@@ -436,13 +441,13 @@ export interface RawTab extends Partial<Disposable> {
   hitTest(x: number, y: number): NodeHandle | undefined;
   querySelector(root: NodeHandle | undefined, selector: string): NodeHandle | undefined;
   querySelectorAll(root: NodeHandle | undefined, selector: string): NodeHandle[];
-  setFileInput(selector: string, files: UploadFile[], append: boolean): void;
-  setExtraHeaders(headers: FetchHeader[]): void;
+  setFileInputFiles(selector: string, files: UploadFile[], append: boolean): void;
+  setExtraHttpHeaders(headers: FetchHeader[]): void;
   setBlockedUrls(patterns: string[]): void;
   stopLoading(): void;
-  screenshot(request: RawScreenshotRequest): Uint8Array;
+  captureScreenshot(request: RawScreenshotRequest): Uint8Array;
   dispatchInput(event: RawInputEvent): void;
-  setIdentity(value?: RawIdentitySpec): void;
+  setUserAgentOverride(value?: RawIdentitySpec): void;
   userAgent(): string;
   setViewport(width: number, height: number): void;
   setDeviceScaleFactor(value: number): void;
@@ -461,12 +466,31 @@ export interface RawTab extends Partial<Disposable> {
   isClosed(): boolean;
 }
 
-export interface RawContextConstructor {
-  new (identity?: RawIdentitySpec, timeZone?: string): RawContext;
+export interface RawBrowserOptions {
+  profile: string;
+  identity?: RawIdentitySpec;
+  userAgent?: string;
+  proxy?: string;
+  resolve: string[];
+  tlsCa: string[];
+  logLevel: string;
+  rendererRequestTimeoutMs?: bigint;
 }
 
-export interface RawTabConstructor {
-  new (url: string, html: string): RawTab;
+export interface RawBrowser extends Partial<Disposable> {
+  createUserContext(options: RawUserContextOptions): RawUserContext;
+  createCdpSession(targetTab?: bigint): RawCdpSession;
+  createWebdriverCore(wsBaseUrl?: string): RawWebDriverCore;
+  registerFont(data: Uint8Array): number;
+  completeFetch(id: bigint, outcome: FetchOutcome): boolean;
+  step(): bigint | undefined;
+  cdpJsonVersion(wsHost: string): string;
+  cdpJsonList(wsHost: string): string;
+  cdpJsonProtocol(): string;
+}
+
+export interface RawBrowserConstructor {
+  new (options: RawBrowserOptions): RawBrowser;
 }
 
 export interface RawCdpSession extends Partial<Disposable> {
@@ -474,10 +498,6 @@ export interface RawCdpSession extends Partial<Disposable> {
   takeOutbound(): string[];
   nextDeadline(): bigint | undefined;
   step(): bigint | undefined;
-}
-
-export interface RawCdpSessionConstructor {
-  new (targetTab?: bigint): RawCdpSession;
 }
 
 export interface RawWebDriverHttpReply {
@@ -510,10 +530,6 @@ export interface RawWebDriverCore extends Partial<Disposable> {
   step(): bigint | undefined;
 }
 
-export interface RawWebDriverCoreConstructor {
-  new (wsBaseUrl?: string): RawWebDriverCore;
-}
-
 export interface WebDriverClassicReply {
   tag: "immediate";
   status: number;
@@ -530,12 +546,11 @@ export type WebDriverClassicResult =
   | WebDriverClassicPending;
 
 export interface EngineProtocol {
-  CdpSession: RawCdpSessionConstructor;
-  WebdriverCore: RawWebDriverCoreConstructor;
+  createCdpSession(targetTab?: bigint): RawCdpSession;
   step(): bigint | undefined;
-  cdpVersion(wsHost: string): string;
-  cdpList(wsHost: string): string;
-  cdpProtocol(): string;
+  cdpJsonVersion(wsHost: string): string;
+  cdpJsonList(wsHost: string): string;
+  cdpJsonProtocol(): string;
 }
 
 export type WebDriverCoreOutbound =
@@ -544,16 +559,7 @@ export type WebDriverCoreOutbound =
   | { tag: "bidi-close"; connectionId: bigint };
 
 export interface RawEngine {
-  Context: RawContextConstructor;
-  Tab?: RawTabConstructor;
-  CdpSession?: RawCdpSessionConstructor;
-  WebdriverCore?: RawWebDriverCoreConstructor;
-  registerFont(data: Uint8Array): number;
-  completeFetch(id: bigint, outcome: FetchOutcome): boolean;
-  step?: () => bigint | undefined;
-  cdpVersion?: (wsHost: string) => string;
-  cdpList?: (wsHost: string) => string;
-  cdpProtocol?: () => string;
+  Browser: RawBrowserConstructor;
 }
 
 export interface EngineExports {

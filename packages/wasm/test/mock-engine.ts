@@ -18,7 +18,11 @@ import type {
   NodeState,
   PromptKind,
   PromptOutcome,
-  RawContext,
+  RawUserContext,
+  RawUserContextOptions,
+  RawBrowser,
+  RawBrowserOptions,
+  RawCdpSession,
   RawEngine,
   RawGotoOutcome,
   RawIdentitySpec,
@@ -26,6 +30,7 @@ import type {
   RawOpenedTab,
   RawScreenshotRequest,
   RawTab,
+  RawWebDriverCore,
   RenderedFrame,
   UploadFile,
   WitCookie,
@@ -67,7 +72,9 @@ export interface MockScenario {
 
 export interface MockState {
   scenario: MockScenario;
-  contexts: MockContext[];
+  browsers: MockBrowser[];
+  browserOptions: RawBrowserOptions[];
+  contexts: MockUserContext[];
   tabs: MockTab[];
   fonts: Uint8Array[];
   completions: Array<{ id: bigint; outcome: FetchOutcome }>;
@@ -78,9 +85,10 @@ export interface MockState {
   stopCalls: number;
   nextFetchId: bigint;
   nextOwner: bigint;
-  evalBoundedCalls: Array<{ source: string; timeoutMs: bigint }>;
+  evaluateCalls: Array<{ source: string; timeoutMs: bigint }>;
   renderCalls: number;
   reloadCalls: number;
+  traverseHistoryCalls: number[];
   importedStorageStates: WitStorageState[];
   importedTabStates: WitTabState[];
   contextInitScripts: string[];
@@ -91,13 +99,13 @@ export interface MockState {
   bindingNames: string[];
   inputEvents: RawInputEvent[];
   evalInCalls: Array<{ frame: bigint; source: string }>;
-  evalBoundedInCalls: Array<{
+  evaluateInCalls: Array<{
     frame: bigint;
     source: string;
     timeoutMs: bigint;
   }>;
-  axTreeCalls: Array<AxTreeOptions | undefined>;
-  axTreeValue: AxTree;
+  fullAXTreeCalls: Array<AxTreeOptions | undefined>;
+  fullAXTreeValue: AxTree;
   axNodeValue: AxNode | undefined;
   nodeBoxValue: DomRect | undefined;
   nodeQuadsValue: DomRect[];
@@ -180,7 +188,7 @@ export class MockTab implements RawTab {
     }
   }
 
-  mount(url: string, html: string): void {
+  setContent(html: string, url: string): void {
     this.#url = url;
     this.#text = html.length === 0 ? (this.state.scenario.htmlText ?? "") : html;
     this.#lastResponse = undefined;
@@ -190,7 +198,7 @@ export class MockTab implements RawTab {
     this.#historyIndex = 0;
   }
 
-  goto(url: string): RawGotoOutcome {
+  navigate(url: string): RawGotoOutcome {
     if (this.#events.length > 0) this.state.gotoSawPendingEvents = true;
     if (this.state.scenario.gotoFragment === true) {
       this.#url = url;
@@ -219,16 +227,17 @@ export class MockTab implements RawTab {
     return "cross-document";
   }
 
-  back(): boolean {
-    if (this.#historyIndex <= 0) return false;
-    this.#historyIndex -= 1;
-    this.#restoreHistoryUrl();
-    return true;
-  }
-
-  forward(): boolean {
-    if (this.#historyIndex >= this.#history.length - 1) return false;
-    this.#historyIndex += 1;
+  traverseHistory(delta: number): boolean {
+    this.state.traverseHistoryCalls.push(delta);
+    if (delta < 0) {
+      if (this.#historyIndex <= 0) return false;
+      this.#historyIndex -= 1;
+    } else if (delta > 0) {
+      if (this.#historyIndex >= this.#history.length - 1) return false;
+      this.#historyIndex += 1;
+    } else {
+      return false;
+    }
     this.#restoreHistoryUrl();
     return true;
   }
@@ -277,33 +286,38 @@ export class MockTab implements RawTab {
     return this.#text;
   }
 
-  eval(source: string): string {
-    const prompt = this.state.scenario.prompt;
-    if (prompt !== undefined && this.state.userPrompt !== undefined) {
-      const outcome = this.state.userPrompt(
-        0n,
-        prompt.kind,
-        prompt.message,
-        prompt.defaultValue,
-      );
-      return JSON.stringify(outcome);
+  evaluate(
+    expression: string,
+    frame: bigint | undefined,
+    timeoutMs: bigint | undefined,
+  ): string {
+    if (timeoutMs === undefined) {
+      if (frame === undefined) {
+        const prompt = this.state.scenario.prompt;
+        if (prompt !== undefined && this.state.userPrompt !== undefined) {
+          const outcome = this.state.userPrompt(
+            0n,
+            prompt.kind,
+            prompt.message,
+            prompt.defaultValue,
+          );
+          return JSON.stringify(outcome);
+        }
+        return expression;
+      }
+      this.state.evalInCalls.push({ frame, source: expression });
+      return expression;
     }
-    return source;
-  }
-
-  evalBounded(source: string, timeoutMs: bigint): string {
-    this.state.evalBoundedCalls.push({ source, timeoutMs });
-    return source;
-  }
-
-  evalIn(frame: bigint, source: string): string {
-    this.state.evalInCalls.push({ frame, source });
-    return source;
-  }
-
-  evalBoundedIn(frame: bigint, source: string, timeoutMs: bigint): string {
-    this.state.evalBoundedInCalls.push({ frame, source, timeoutMs });
-    return source;
+    if (frame === undefined) {
+      this.state.evaluateCalls.push({ source: expression, timeoutMs });
+      return expression;
+    }
+    this.state.evaluateInCalls.push({
+      frame,
+      source: expression,
+      timeoutMs,
+    });
+    return expression;
   }
 
   frames(): FrameInfo[] {
@@ -322,12 +336,12 @@ export class MockTab implements RawTab {
     return this.state.generationValue;
   }
 
-  axTree(options: AxTreeOptions | undefined): AxTree {
-    this.state.axTreeCalls.push(options);
-    return this.state.axTreeValue;
+  getFullAxTree(options: AxTreeOptions | undefined): AxTree {
+    this.state.fullAXTreeCalls.push(options);
+    return this.state.fullAXTreeValue;
   }
 
-  axNode(node: NodeHandle): AxNode {
+  getPartialAxTree(node: NodeHandle): AxNode {
     this.#throwDom();
     void node;
     if (this.state.axNodeValue === undefined) {
@@ -398,7 +412,7 @@ export class MockTab implements RawTab {
     return this.state.querySelectorAllValue;
   }
 
-  setFileInput(
+  setFileInputFiles(
     selector: string,
     files: UploadFile[],
     append: boolean,
@@ -406,7 +420,7 @@ export class MockTab implements RawTab {
     this.state.fileInputs.push({ selector, files, append });
   }
 
-  setExtraHeaders(headers: FetchHeader[]): void {
+  setExtraHttpHeaders(headers: FetchHeader[]): void {
     this.state.extraHeaders = headers;
   }
 
@@ -418,7 +432,7 @@ export class MockTab implements RawTab {
     this.state.stopLoadingCalls += 1;
   }
 
-  screenshot(request: RawScreenshotRequest): Uint8Array {
+  captureScreenshot(request: RawScreenshotRequest): Uint8Array {
     this.state.screenshotRequests.push(request);
     return this.state.screenshotResult;
   }
@@ -439,7 +453,7 @@ export class MockTab implements RawTab {
     return this.#closed;
   }
 
-  setIdentity(value?: RawIdentitySpec): void {
+  setUserAgentOverride(value?: RawIdentitySpec): void {
     this.#userAgent = identityUserAgent(value);
   }
 
@@ -549,7 +563,7 @@ export class MockTab implements RawTab {
     };
   }
 
-  addInitScript(script: string): bigint {
+  addPreloadScript(script: string): bigint {
     const id = this.state.initScriptId;
     this.state.initScriptId += 1n;
     this.state.tabInitScripts.push(script);
@@ -557,7 +571,7 @@ export class MockTab implements RawTab {
     return id;
   }
 
-  removeInitScript(id: bigint): void {
+  removePreloadScript(id: bigint): void {
     const script = this.state.tabInitScriptIds.get(id);
     if (script === undefined) return;
     this.state.tabInitScriptIds.delete(id);
@@ -652,7 +666,7 @@ export class MockTab implements RawTab {
   }
 }
 
-export class MockContext implements RawContext {
+export class MockUserContext implements RawUserContext {
   readonly state: MockState;
   readonly timeZone: string | undefined;
   readonly #userAgent: string;
@@ -660,10 +674,10 @@ export class MockContext implements RawContext {
   readonly #localStorage = new Map<string, WitStorageEntry[]>();
   readonly #indexedDb = new Map<string, WitStorageEntry[]>();
 
-  constructor(state: MockState, identity?: RawIdentitySpec, timeZone?: string) {
+  constructor(state: MockState, options: RawUserContextOptions = {}) {
     this.state = state;
-    this.timeZone = timeZone;
-    this.#userAgent = identityUserAgent(identity);
+    this.timeZone = options.timeZone;
+    this.#userAgent = identityUserAgent(options.identity);
     state.contexts.push(this);
   }
 
@@ -671,13 +685,13 @@ export class MockContext implements RawContext {
     return this.#userAgent;
   }
 
-  openTab(url: string, html: string): RawTab {
-    const tab = new MockTab(this.state, url, html);
+  createTab(): RawTab {
+    const tab = new MockTab(this.state, "about:blank", "");
     this.state.tabs.push(tab);
     return tab;
   }
 
-  cookies(): WitCookie[] {
+  getCookies(): WitCookie[] {
     return this.#cookies.map((cookie) => ({ ...cookie }));
   }
 
@@ -685,7 +699,7 @@ export class MockContext implements RawContext {
     return true;
   }
 
-  clearCookies(): void {
+  deleteCookies(): void {
     this.#cookies.length = 0;
   }
 
@@ -726,7 +740,7 @@ export class MockContext implements RawContext {
     }
   }
 
-  addInitScript(script: string): bigint {
+  addPreloadScript(script: string): bigint {
     const id = this.state.initScriptId;
     this.state.initScriptId += 1n;
     this.state.contextInitScripts.push(script);
@@ -734,7 +748,7 @@ export class MockContext implements RawContext {
     return id;
   }
 
-  removeInitScript(id: bigint): void {
+  removePreloadScript(id: bigint): void {
     const script = this.state.contextInitScriptIds.get(id);
     if (script === undefined) return;
     this.state.contextInitScriptIds.delete(id);
@@ -766,6 +780,8 @@ export class MockContext implements RawContext {
 export function createMockState(scenario: MockScenario = {}): MockState {
   return {
     scenario,
+    browsers: [],
+    browserOptions: [],
     contexts: [],
     tabs: [],
     fonts: [],
@@ -777,9 +793,10 @@ export function createMockState(scenario: MockScenario = {}): MockState {
     stopCalls: 0,
     nextFetchId: 1n,
     nextOwner: 1n,
-    evalBoundedCalls: [],
+    evaluateCalls: [],
     renderCalls: 0,
     reloadCalls: 0,
+    traverseHistoryCalls: [],
     importedStorageStates: [],
     importedTabStates: [],
     contextInitScripts: [],
@@ -790,9 +807,9 @@ export function createMockState(scenario: MockScenario = {}): MockState {
     bindingNames: [],
     inputEvents: [],
     evalInCalls: [],
-    evalBoundedInCalls: [],
-    axTreeCalls: [],
-    axTreeValue: {
+    evaluateInCalls: [],
+    fullAXTreeCalls: [],
+    fullAXTreeValue: {
       nodes: [],
       truncated: false,
       mutationEpoch: 0n,
@@ -829,21 +846,74 @@ export function createMockState(scenario: MockScenario = {}): MockState {
   };
 }
 
+export class MockBrowser implements RawBrowser {
+  readonly state: MockState;
+
+  constructor(state: MockState, options: RawBrowserOptions) {
+    this.state = state;
+    state.browsers.push(this);
+    state.browserOptions.push(options);
+  }
+
+  createUserContext(options: RawUserContextOptions = {}): RawUserContext {
+    return new MockUserContext(this.state, options);
+  }
+
+  createCdpSession(): RawCdpSession {
+    throw new Error("the mock browser does not provide CDP sessions");
+  }
+
+  createWebdriverCore(): RawWebDriverCore {
+    throw new Error("the mock browser does not provide a WebDriver core");
+  }
+
+  registerFont(data: Uint8Array): number {
+    this.state.fonts.push(data);
+    return 1;
+  }
+
+  completeFetch(id: bigint, outcome: FetchOutcome): boolean {
+    this.state.completions.push({ id, outcome });
+    const tab = this.state.tabs.find((candidate) => candidate.receiveFetch(id));
+    return tab === undefined ? this.state.completeFetchResult : true;
+  }
+
+  step(): bigint | undefined {
+    return undefined;
+  }
+
+  cdpJsonVersion(wsHost: string): string {
+    return JSON.stringify({
+      Browser: "TinyBrowser/Mock",
+      "Protocol-Version": "1.3",
+      webSocketDebuggerUrl: `ws://${wsHost}/devtools/browser`,
+    });
+  }
+
+  cdpJsonList(wsHost: string): string {
+    return JSON.stringify([
+      {
+        id: "1",
+        type: "page",
+        url: "about:blank",
+        webSocketDebuggerUrl: `ws://${wsHost}/devtools/page/1`,
+      },
+    ]);
+  }
+
+  cdpJsonProtocol(): string {
+    return JSON.stringify({ version: { major: "1", minor: "3" } });
+  }
+
+  [resourceDispose](): void {}
+}
+
 export function createMockEngine(state: MockState): RawEngine {
   return {
-    Context: class extends MockContext {
-      constructor(identity?: RawIdentitySpec, timeZone?: string) {
-        super(state, identity, timeZone);
+    Browser: class extends MockBrowser {
+      constructor(options: RawBrowserOptions) {
+        super(state, options);
       }
-    },
-    registerFont: (data: Uint8Array): number => {
-      state.fonts.push(data);
-      return 1;
-    },
-    completeFetch: (id: bigint, outcome: FetchOutcome): boolean => {
-      state.completions.push({ id, outcome });
-      const tab = state.tabs.find((candidate) => candidate.receiveFetch(id));
-      return tab === undefined ? state.completeFetchResult : true;
     },
   };
 }

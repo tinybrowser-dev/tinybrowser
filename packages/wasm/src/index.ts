@@ -38,10 +38,10 @@ export type {
   PromptKind,
   PromptOutcome,
   PromptRequest,
+  RawBrowser,
+  RawBrowserConstructor,
+  RawBrowserOptions,
   RawCdpSession,
-  RawCdpSessionConstructor,
-  RawContext,
-  RawContextConstructor,
   RawEngine,
   RawGotoOutcome,
   RawHistoryHandling,
@@ -52,10 +52,10 @@ export type {
   RawPointerEvent,
   RawScreenshotRequest,
   RawTab,
-  RawTabConstructor,
+  RawUserContext,
+  RawUserContextOptions,
   RawWebDriverClassicResult,
   RawWebDriverCore,
-  RawWebDriverCoreConstructor,
   RawWebDriverHttpReply,
   RawWebDriverOutbound,
   RawWheelEvent,
@@ -108,7 +108,7 @@ export {
 } from "./state.js";
 
 export {
-  BrowserContext,
+  UserContext,
   BrowserTab,
   createTinyBrowser,
   DEFAULT_NAVIGATION_BUDGET,
@@ -116,7 +116,8 @@ export {
   TinyBrowser,
 } from "./driver.js";
 export type {
-  CreateContextOptions,
+  CreateUserContextOptions,
+  EvaluateOptions,
   IdleOptions,
   NavigationOptions,
   OpenedTab,

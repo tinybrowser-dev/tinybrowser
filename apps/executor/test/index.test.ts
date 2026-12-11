@@ -113,7 +113,8 @@ function recordingTarget(): {
   return {
     calls,
     target: {
-      evalBounded(source, timeoutMs) {
+      evaluate(source, options) {
+        const timeoutMs = options?.timeoutMs ?? 0;
         calls.push({ source, timeoutMs });
         return `${source}:${timeoutMs}`;
       },

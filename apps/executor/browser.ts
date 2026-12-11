@@ -3,7 +3,7 @@ import core2Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core2.wasm";
 import core3Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core3.wasm";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
 import {
-  type BrowserContext,
+  type UserContext,
   type BrowserTab,
   type FetchLike,
   type FetchOutcome,
@@ -134,19 +134,19 @@ function promptHandler(policy: SessionProfile["dialogPolicy"]): PromptHandler {
 }
 
 export function applyProfile(
-  context: BrowserContext,
+  context: UserContext,
   tab: BrowserTab,
   profile: SessionProfile,
 ): void {
   for (const script of profile.initScripts ?? []) {
-    context.addInitScript(script);
+    context.addPreloadScript(script);
   }
   context.setPromptHandler(promptHandler(profile.dialogPolicy));
   const viewport = profile.viewport ?? DEFAULT_VIEWPORT;
   tab.setDeviceScaleFactor(viewport.deviceScaleFactor ?? 1);
   tab.setViewport(viewport.width, viewport.height);
   if (profile.extraHeaders !== undefined && profile.extraHeaders.length > 0) {
-    tab.setExtraHeaders(
+    tab.setExtraHTTPHeaders(
       profile.extraHeaders.map((header) => ({
         name: header.name,
         value: header.value,
@@ -154,7 +154,7 @@ export function applyProfile(
     );
   }
   if (profile.blockedUrls !== undefined && profile.blockedUrls.length > 0) {
-    tab.setBlockedUrls([...profile.blockedUrls]);
+    tab.setBlockedURLs([...profile.blockedUrls]);
   }
 }
 
@@ -232,7 +232,7 @@ export function captureSnapshot(
   tab: BrowserTab,
   options: CaptureSnapshotOptions = {},
 ): CapturedSnapshot {
-  const tree = tab.axTree({
+  const tree = tab.getFullAXTree({
     includeIgnored: false,
     includeText: true,
     maxNodes: SNAPSHOT_MAX_NODES,
@@ -305,7 +305,7 @@ export interface SessionTabOptions {
 }
 
 export interface SessionTab {
-  readonly context: BrowserContext;
+  readonly context: UserContext;
   readonly tab: BrowserTab;
   readonly tabId: string;
   readonly storedState: TabState | undefined;
@@ -325,11 +325,11 @@ export async function withSessionTab<T>(
   const storedState = loadTabState(sql, options.sessionId, options.tabId);
   const storageState = loadStorageState(sql, options.sessionId);
   const userAgent = options.userAgent ?? profile.userAgent;
-  const context = engine.createContext({
+  const context = engine.createUserContext({
     storageState,
-    ...(userAgent === undefined ? {} : { userAgent }),
+    ...(userAgent === undefined ? {} : { identity: { userAgent } }),
   });
-  const tab = context.openTab();
+  const tab = context.createTab();
   const owner = tab.owner();
   ownerTransport.register(owner, options.fetch);
   const captured: FrameEvent[] = [];
@@ -420,12 +420,12 @@ export async function withEphemeralTab<T>(
 ): Promise<T> {
   const engine = await getBrowser();
   const profile = options.profile ?? {};
-  const context = engine.createContext(
+  const context = engine.createUserContext(
     profile.userAgent === undefined
       ? {}
       : { identity: { userAgent: profile.userAgent } },
   );
-  const tab = context.openTab();
+  const tab = context.createTab();
   const owner = tab.owner();
   ownerTransport.register(owner, options.fetch);
 

@@ -16,7 +16,8 @@ function fakeTab(payload: unknown): {
 } {
   const calls: Array<{ source: string; timeoutMs: number }> = [];
   const tab = {
-    evalBounded(source: string, timeoutMs: number): string {
+    evaluate(source: string, options?: { timeoutMs?: number }): string {
+      const timeoutMs = options?.timeoutMs ?? 0;
       calls.push({ source, timeoutMs });
       return typeof payload === "string" ? payload : JSON.stringify(payload);
     },

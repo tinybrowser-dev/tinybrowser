@@ -491,7 +491,7 @@ function resolveTarget(
         `ref ${action.ref} is not in the stored snapshot. Call browse.snapshot to get fresh refs.`,
       );
     }
-    const tree = tab.axTree({
+    const tree = tab.getFullAXTree({
       includeIgnored: false,
       includeText: true,
       maxNodes: 2000,
@@ -679,33 +679,25 @@ function setUpload(
 ): void {
   const files = uploadFiles(action.files);
   if (action.selector !== undefined) {
-    tab.setFileInput(action.selector, files, false);
+    tab.setFileInputFiles(action.selector, files, false);
     return;
   }
   const handle = resolveTarget(tab, action, storedSnapshot);
   tab.focusNode(handle);
   const token = crypto.randomUUID();
   const attribute = `data-tb-upload-${token}`;
-  tab.evalBoundedIn(
-    handle.frame,
-    `(function () {
+  tab.evaluate(`(function () {
   const element = document.activeElement;
   if (!element) throw new Error("no focused element");
   element.setAttribute(${JSON.stringify(attribute)}, "");
-})()`,
-    1000,
-  );
+})()`, { frame: handle.frame, timeoutMs: 1_000 });
   try {
-    tab.setFileInput(`[${attribute}]`, files, false);
+    tab.setFileInputFiles(`[${attribute}]`, files, false);
   } finally {
-    tab.evalBoundedIn(
-      handle.frame,
-      `(function () {
+    tab.evaluate(`(function () {
   const element = document.querySelector(${JSON.stringify(`[${attribute}]`)});
   if (element) element.removeAttribute(${JSON.stringify(attribute)});
-})()`,
-      1000,
-    );
+})()`, { frame: handle.frame, timeoutMs: 1_000 });
   }
 }
 
@@ -771,7 +763,7 @@ async function executeAction(
       const handle = resolveTarget(tab, action, storedSnapshot);
       tab.scrollIntoView(handle);
       tab.focusNode(handle);
-      tab.evalBoundedIn(handle.frame, fillScript(action.value), 2000);
+      tab.evaluate(fillScript(action.value), { frame: handle.frame, timeoutMs: 2_000 });
       await settle(tab);
       return;
     }
@@ -779,11 +771,10 @@ async function executeAction(
       const handle = resolveTarget(tab, action, storedSnapshot);
       tab.scrollIntoView(handle);
       tab.focusNode(handle);
-      tab.evalBoundedIn(
-        handle.frame,
-        selectScript(action.value, action.label, action.index),
-        2000,
-      );
+      tab.evaluate(selectScript(action.value, action.label, action.index), {
+        frame: handle.frame,
+        timeoutMs: 2_000,
+      });
       await settle(tab);
       return;
     }

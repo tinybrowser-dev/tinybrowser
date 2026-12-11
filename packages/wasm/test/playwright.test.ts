@@ -19,7 +19,11 @@ import type {
   NavigationResponse,
   NodeHandle,
   NodeState,
-  RawContext,
+  RawUserContext,
+  RawUserContextOptions,
+  RawBrowser,
+  RawBrowserOptions,
+  RawCdpSession,
   RawEngine,
   RawGotoOutcome,
   RawIdentitySpec,
@@ -27,6 +31,7 @@ import type {
   RawOpenedTab,
   RawScreenshotRequest,
   RawTab,
+  RawWebDriverCore,
   RenderedFrame,
   Transport,
   UploadFile,
@@ -717,7 +722,7 @@ class FakeTab implements RawTab {
     parseHtml(this.#document, this.#document.body, html);
   }
 
-  mount(url: string, html: string): void {
+  setContent(html: string, url: string): void {
     this.#url = url;
     this.#document.load(html);
     this.#lastResponse = undefined;
@@ -727,7 +732,7 @@ class FakeTab implements RawTab {
     this.#loadPending = true;
   }
 
-  goto(url: string): RawGotoOutcome {
+  navigate(url: string): RawGotoOutcome {
     this.#url = url;
     if (url === "about:blank") this.#document.load("");
     else this.#document.load(this.#state.config.html ?? "fake document");
@@ -743,16 +748,16 @@ class FakeTab implements RawTab {
     return "cross-document";
   }
 
-  back(): boolean {
-    if (this.#historyIndex <= 0) return false;
-    this.#historyIndex -= 1;
-    this.#restoreHistory();
-    return true;
-  }
-
-  forward(): boolean {
-    if (this.#historyIndex >= this.#history.length - 1) return false;
-    this.#historyIndex += 1;
+  traverseHistory(delta: number): boolean {
+    if (delta < 0) {
+      if (this.#historyIndex <= 0) return false;
+      this.#historyIndex -= 1;
+    } else if (delta > 0) {
+      if (this.#historyIndex >= this.#history.length - 1) return false;
+      this.#historyIndex += 1;
+    } else {
+      return false;
+    }
     this.#restoreHistory();
     return true;
   }
@@ -792,11 +797,11 @@ class FakeTab implements RawTab {
     return this.#document.body.textContent;
   }
 
-  eval(source: string): string {
-    return this.evalBounded(source, 1n);
-  }
-
-  evalBounded(source: string, _timeoutMs: bigint): string {
+  evaluate(
+    source: string,
+    _frame: bigint | undefined,
+    _timeoutMs: bigint | undefined,
+  ): string {
     this.#state.evalCalls += 1;
     const runner = new Function(
       "document",
@@ -864,7 +869,7 @@ class FakeTab implements RawTab {
     }
   }
 
-  setIdentity(value?: RawIdentitySpec): void {
+  setUserAgentOverride(value?: RawIdentitySpec): void {
     this.#userAgent = identityUserAgent(value);
   }
 
@@ -969,27 +974,19 @@ class FakeTab implements RawTab {
     };
   }
 
-  addInitScript(script: string): bigint {
+  addPreloadScript(script: string): bigint {
     this.#state.tabInitScripts.push(script);
     const id = this.#state.nextInitScriptId;
     this.#state.nextInitScriptId += 1n;
     return id;
   }
 
-  removeInitScript(id: bigint): void {
+  removePreloadScript(id: bigint): void {
     void id;
   }
 
   addBinding(name: string): void {
     void name;
-  }
-
-  evalIn(_frame: bigint, source: string): string {
-    return this.evalBounded(source, 1n);
-  }
-
-  evalBoundedIn(_frame: bigint, source: string, timeoutMs: bigint): string {
-    return this.evalBounded(source, timeoutMs);
   }
 
   frames(): FrameInfo[] {
@@ -1004,7 +1001,7 @@ class FakeTab implements RawTab {
     return 1n;
   }
 
-  axTree(options: AxTreeOptions | undefined): AxTree {
+  getFullAxTree(options: AxTreeOptions | undefined): AxTree {
     const scope =
       options?.root === undefined
         ? null
@@ -1073,8 +1070,8 @@ class FakeTab implements RawTab {
     };
   }
 
-  axNode(node: NodeHandle): AxNode {
-    const tree = this.axTree(undefined);
+  getPartialAxTree(node: NodeHandle): AxNode {
+    const tree = this.getFullAxTree(undefined);
     const found = tree.nodes.find(
       (candidate) =>
         candidate.handle.node === node.node &&
@@ -1171,19 +1168,19 @@ class FakeTab implements RawTab {
       .map((element) => this.#handleOf(element));
   }
 
-  setFileInput(
+  setFileInputFiles(
     _selector: string,
     _files: UploadFile[],
     _append: boolean,
   ): void {}
 
-  setExtraHeaders(_headers: FetchHeader[]): void {}
+  setExtraHttpHeaders(_headers: FetchHeader[]): void {}
 
   setBlockedUrls(_patterns: string[]): void {}
 
   stopLoading(): void {}
 
-  screenshot(request: RawScreenshotRequest): Uint8Array {
+  captureScreenshot(request: RawScreenshotRequest): Uint8Array {
     this.#state.screenshotRequests.push(request);
     return this.#state.screenshotResult;
   }
@@ -1317,7 +1314,7 @@ class FakeTab implements RawTab {
   }
 }
 
-class FakeContext implements RawContext {
+class FakeContext implements RawUserContext {
   readonly #state: FakeState;
   readonly timeZone: string | undefined;
   readonly #userAgent: string;
@@ -1325,10 +1322,10 @@ class FakeContext implements RawContext {
   readonly #localStorage = new Map<string, WitStorageEntry[]>();
   readonly #indexedDb = new Map<string, WitStorageEntry[]>();
 
-  constructor(state: FakeState, identity?: RawIdentitySpec, timeZone?: string) {
+  constructor(state: FakeState, options: RawUserContextOptions = {}) {
     this.#state = state;
-    this.timeZone = timeZone;
-    this.#userAgent = identityUserAgent(identity);
+    this.timeZone = options.timeZone;
+    this.#userAgent = identityUserAgent(options.identity);
     state.contexts.push(this);
   }
 
@@ -1336,13 +1333,13 @@ class FakeContext implements RawContext {
     return this.#userAgent;
   }
 
-  openTab(url: string, html: string): RawTab {
-    const tab = new FakeTab(this.#state, url, html);
+  createTab(): RawTab {
+    const tab = new FakeTab(this.#state, "about:blank", "");
     this.#state.tabs.push(tab);
     return tab;
   }
 
-  cookies(): WitCookie[] {
+  getCookies(): WitCookie[] {
     return this.#cookies.map((cookie) => ({ ...cookie }));
   }
 
@@ -1350,7 +1347,7 @@ class FakeContext implements RawContext {
     return true;
   }
 
-  clearCookies(): void {
+  deleteCookies(): void {
     this.#cookies.length = 0;
   }
 
@@ -1399,14 +1396,14 @@ class FakeContext implements RawContext {
     }
   }
 
-  addInitScript(script: string): bigint {
+  addPreloadScript(script: string): bigint {
     this.#state.contextInitScripts.push(script);
     const id = this.#state.nextInitScriptId;
     this.#state.nextInitScriptId += 1n;
     return id;
   }
 
-  removeInitScript(id: bigint): void {
+  removePreloadScript(id: bigint): void {
     void id;
   }
 
@@ -1420,6 +1417,52 @@ class FakeContext implements RawContext {
 
   takeClosedTabs(): BigUint64Array {
     return new BigUint64Array();
+  }
+
+  [resourceDispose](): void {}
+}
+
+class FakeBrowser implements RawBrowser {
+  readonly #state: FakeState;
+
+  constructor(state: FakeState, _options: RawBrowserOptions) {
+    this.#state = state;
+  }
+
+  createUserContext(options: RawUserContextOptions = {}): RawUserContext {
+    return new FakeContext(this.#state, options);
+  }
+
+  createCdpSession(): RawCdpSession {
+    throw new Error("the Playwright fake does not provide CDP sessions");
+  }
+
+  createWebdriverCore(): RawWebDriverCore {
+    throw new Error("the Playwright fake does not provide a WebDriver core");
+  }
+
+  registerFont(_data: Uint8Array): number {
+    return 1;
+  }
+
+  completeFetch(_id: bigint, _outcome: FetchOutcome): boolean {
+    return true;
+  }
+
+  step(): bigint | undefined {
+    return undefined;
+  }
+
+  cdpJsonVersion(_wsHost: string): string {
+    return JSON.stringify({});
+  }
+
+  cdpJsonList(_wsHost: string): string {
+    return JSON.stringify([]);
+  }
+
+  cdpJsonProtocol(): string {
+    return JSON.stringify({});
   }
 
   [resourceDispose](): void {}
@@ -1508,13 +1551,11 @@ async function createFakeBrowser(
     nextInitScriptId: 1n,
   };
   const engine: RawEngine = {
-    Context: class extends FakeContext {
-      constructor(identity?: RawIdentitySpec, timeZone?: string) {
-        super(state, identity, timeZone);
+    Browser: class extends FakeBrowser {
+      constructor(options: RawBrowserOptions) {
+        super(state, options);
       }
     },
-    registerFont: (_data: Uint8Array): number => 1,
-    completeFetch: (_id: bigint, _outcome: FetchOutcome): boolean => true,
   };
   const instantiate: Instantiate = async (): Promise<EngineExports> => ({
     engine,
@@ -1861,7 +1902,7 @@ describe("playwright navigation", () => {
   test("waitForLoadState steps the page until load", async () => {
     const { playwright, state } = await createFakeBrowser();
     const page = await playwright.newPage();
-    (state.tabs[0] as FakeTab).mount("https://example.com/", "<p>pending</p>");
+    (state.tabs[0] as FakeTab).setContent("<p>pending</p>", "https://example.com/");
     const before = state.stepCalls;
     await page.waitForLoadState("load", { timeout: 5_000 });
     expect(state.stepCalls).toBeGreaterThan(before);
