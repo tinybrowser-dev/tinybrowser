@@ -21,6 +21,7 @@ members = [
     "crates/rt",
     "crates/secure-context",
     "crates/server",
+    "crates/service-workers",
     "crates/web-origin",
     "crates/webstorage",
     "crates/wasm",
@@ -56,11 +57,13 @@ rt = { path = "crates/rt" }
 wpt-report = { path = "tools/wpt-report" }
 secure-context = { path = "crates/secure-context" }
 server = { path = "crates/server" }
+service-workers = { path = "crates/service-workers" }
 webdriver = { path = "crates/webdriver" }
 web-origin = { path = "crates/web-origin" }
 webstorage = { path = "crates/webstorage" }
 # `[patch.crates-io]` supplies the fork path.
 html5ever = "0.40"
+serde_json = "1"
 xml5ever = "0.40"
 markup5ever = "0.40"
 # WOFF/WOFF2 decoding for `@font-face` and `FontFace` sources.
