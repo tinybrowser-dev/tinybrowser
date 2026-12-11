@@ -5,13 +5,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use ::extensions::{
-    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ExtensionApiCall, ExtensionApiEvent,
-    ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails,
-    MatchPattern, MessageSender, Permission, PermissionsApiCall, PermissionsApiEvent,
-    PermissionsSet, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
+    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall,
+    DnrRequestMethod, DnrResourceType, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+    ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails, MatchPattern,
+    MessageSender, Permission, PermissionsApiCall, PermissionsApiEvent, PermissionsSet,
+    RegexOptions, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
     StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, TestApiCall, TestApiEvent,
+    TestMatchRequest, UpdateRuleOptions,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::sync::{Notify, broadcast};
 use url::Url;
 
@@ -226,7 +229,279 @@ impl ExtensionApi {
             ExtensionApiCall::I18n(call) => self.i18n(caller, call),
             ExtensionApiCall::Alarms(call) => self.alarms(caller, call),
             ExtensionApiCall::Permissions(call) => self.permissions(caller, call),
+            ExtensionApiCall::DeclarativeNetRequest(call) => {
+                self.declarative_net_request(caller, call)
+            }
             ExtensionApiCall::Test(call) => self.test(caller, call),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — the namespace exists only when the manifest grants one of the two DNR permissions, but the browser checks the grant on every call
+    fn declarative_net_request(
+        &self,
+        caller: &ExtensionCaller,
+        call: DeclarativeNetRequestApiCall,
+    ) -> ExtensionApiReply {
+        if let Err(reply) = self.require_declarative_net_request(caller.extension) {
+            return reply;
+        }
+        let extension = caller.extension;
+        match call {
+            DeclarativeNetRequestApiCall::UpdateDynamicRules(options) => {
+                self.update_dnr_rules(extension, dnr::RulesetKind::Dynamic, &options)
+            }
+            DeclarativeNetRequestApiCall::GetDynamicRules { rule_ids } => {
+                self.get_dnr_rules(extension, dnr::RulesetKind::Dynamic, rule_ids.as_deref())
+            }
+            DeclarativeNetRequestApiCall::UpdateSessionRules(options) => {
+                self.update_dnr_rules(extension, dnr::RulesetKind::Session, &options)
+            }
+            DeclarativeNetRequestApiCall::GetSessionRules { rule_ids } => {
+                self.get_dnr_rules(extension, dnr::RulesetKind::Session, rule_ids.as_deref())
+            }
+            DeclarativeNetRequestApiCall::UpdateEnabledRulesets(options) => {
+                let result = self.registry.update_enabled_rulesets(
+                    extension,
+                    &options.enable_ruleset_ids,
+                    &options.disable_ruleset_ids,
+                );
+                match result {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(error) => ExtensionApiReply::Error {
+                        message: error.enabled_rulesets_message(),
+                    },
+                }
+            }
+            DeclarativeNetRequestApiCall::GetEnabledRulesets => {
+                match self.registry.static_rulesets(extension) {
+                    Ok(rulesets) => ExtensionApiReply::Value(StructuredValue::Array(
+                        rulesets
+                            .iter()
+                            .filter(|ruleset| ruleset.enabled)
+                            .map(|ruleset| StructuredValue::String(ruleset.id.clone()))
+                            .collect(),
+                    )),
+                    Err(error) => ExtensionApiReply::Error {
+                        message: error.api_message(),
+                    },
+                }
+            }
+            DeclarativeNetRequestApiCall::UpdateStaticRules(options) => {
+                let disable = rule_ids(&options.disable_rule_ids);
+                let enable = rule_ids(&options.enable_rule_ids);
+                match self.registry.update_static_rules(
+                    extension,
+                    &options.ruleset_id,
+                    &disable,
+                    &enable,
+                ) {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(error) => ExtensionApiReply::Error {
+                        message: error.api_message(),
+                    },
+                }
+            }
+            DeclarativeNetRequestApiCall::GetDisabledRuleIds { ruleset_id } => {
+                match self.registry.disabled_rule_ids(extension, &ruleset_id) {
+                    Ok(ids) => ExtensionApiReply::Value(StructuredValue::Array(
+                        ids.iter()
+                            .map(|id| StructuredValue::Number(f64::from(id.get())))
+                            .collect(),
+                    )),
+                    Err(error) => ExtensionApiReply::Error {
+                        message: error.api_message(),
+                    },
+                }
+            }
+            DeclarativeNetRequestApiCall::GetAvailableStaticRuleCount => {
+                match self.registry.available_static_rule_count(extension) {
+                    Ok(count) => ExtensionApiReply::Value(StructuredValue::Number(f64::from(
+                        u32::try_from(count).expect("a static rule count fits in u32"),
+                    ))),
+                    Err(error) => ExtensionApiReply::Error {
+                        message: error.api_message(),
+                    },
+                }
+            }
+            DeclarativeNetRequestApiCall::IsRegexSupported(options) => is_regex_supported(&options),
+            DeclarativeNetRequestApiCall::TestMatchOutcome(request) => {
+                self.test_match_outcome(extension, request)
+            }
+            DeclarativeNetRequestApiCall::SetExtensionActionOptions(options) => {
+                // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=729 — a tab update cannot land without the action count shown as badge text, and this browser has no action badge to update
+                if options.tab_update.is_some() {
+                    return ExtensionApiReply::Error {
+                        message:
+                            "Cannot increment action count unless displaying action count as badge text."
+                                .to_owned(),
+                    };
+                }
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+        }
+    }
+
+    fn require_declarative_net_request(
+        &self,
+        extension: ExtensionId,
+    ) -> Result<(), ExtensionApiReply> {
+        match self.registry.stored(extension) {
+            Some(stored)
+                if stored.granted.allows_api(Permission::DeclarativeNetRequest)
+                    || stored
+                        .granted
+                        .allows_api(Permission::DeclarativeNetRequestWithHostAccess) =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(ExtensionApiReply::Error {
+                message: "You do not have permission to use this function.".to_owned(),
+            }),
+            None => Err(ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            }),
+        }
+    }
+
+    fn update_dnr_rules(
+        &self,
+        extension: ExtensionId,
+        kind: dnr::RulesetKind,
+        options: &UpdateRuleOptions,
+    ) -> ExtensionApiReply {
+        let values: Vec<serde_json::Value> = options
+            .add_rules
+            .iter()
+            .map(StructuredValue::to_json)
+            .collect();
+        let add = match parse_dnr_rules(kind, extension, &values) {
+            Ok(add) => add,
+            Err(message) => return ExtensionApiReply::Error { message },
+        };
+        let remove = rule_ids(&options.remove_rule_ids);
+        let result = match kind {
+            dnr::RulesetKind::Dynamic => {
+                self.registry.update_dynamic_rules(extension, &remove, add)
+            }
+            dnr::RulesetKind::Session => {
+                self.registry.update_session_rules(extension, &remove, add)
+            }
+            dnr::RulesetKind::Static => unreachable!("static rulesets are updated by id"),
+        };
+        match result {
+            Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+            Err(error) => ExtensionApiReply::Error {
+                message: error.api_message(),
+            },
+        }
+    }
+
+    fn get_dnr_rules(
+        &self,
+        extension: ExtensionId,
+        kind: dnr::RulesetKind,
+        rule_ids: Option<&[u32]>,
+    ) -> ExtensionApiReply {
+        let rules = match kind {
+            dnr::RulesetKind::Dynamic => self.registry.get_dynamic_rules(extension),
+            dnr::RulesetKind::Session => self.registry.get_session_rules(extension),
+            dnr::RulesetKind::Static => unreachable!("static rulesets are listed by id"),
+        };
+        match rules {
+            Ok(rules) => ExtensionApiReply::Value(StructuredValue::Array(
+                rules
+                    .iter()
+                    .filter(|rule| {
+                        rule_ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&rule.id().get()))
+                    })
+                    .map(|rule| StructuredValue::from_json(&rule.to_value()))
+                    .collect(),
+            )),
+            Err(error) => ExtensionApiReply::Error {
+                message: error.api_message(),
+            },
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-testMatchOutcome
+    fn test_match_outcome(
+        &self,
+        extension: ExtensionId,
+        request: TestMatchRequest,
+    ) -> ExtensionApiReply {
+        let url = match Url::parse(&request.url) {
+            Ok(url) if !url.cannot_be_a_base() => url,
+            _ => {
+                return ExtensionApiReply::Error {
+                    message: "Invalid test request URL.".to_owned(),
+                };
+            }
+        };
+        let initiator = match request.initiator {
+            None => None,
+            Some(initiator) => match Url::parse(&initiator) {
+                Ok(url) if !url.cannot_be_a_base() => Some(url),
+                _ => {
+                    return ExtensionApiReply::Error {
+                        message: "Invalid test request initiator.".to_owned(),
+                    };
+                }
+            },
+        };
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=575 — a tab id below zero is not a tab
+        if request.tab_id.is_some_and(|tab_id| tab_id < 0) {
+            return ExtensionApiReply::Error {
+                message: "Invalid test request tab ID.".to_owned(),
+            };
+        }
+        let top_url = match request.top_url {
+            None => None,
+            Some(top_url) => match Url::parse(&top_url) {
+                Ok(url) if !url.cannot_be_a_base() => Some(url),
+                _ => {
+                    return ExtensionApiReply::Error {
+                        message: "Invalid test request top URL.".to_owned(),
+                    };
+                }
+            },
+        };
+        let mut dnr_request = dnr::Request::new(
+            url,
+            dnr_method(request.method),
+            dnr_resource_type(request.resource_type),
+        );
+        if let Some(initiator) = initiator {
+            dnr_request = dnr_request.initiator(initiator);
+        }
+        if let Some(top_url) = top_url {
+            dnr_request = dnr_request.top_frame(top_url);
+        }
+        if let Some(tab_id) = request.tab_id {
+            dnr_request = dnr_request.tab_id(tab_id);
+        }
+        let response_headers = request.response_headers.map(|headers| {
+            dnr::ResponseHeaders::from_pairs(headers.into_iter().flat_map(|(name, values)| {
+                values.into_iter().map(move |value| (name.clone(), value))
+            }))
+        });
+        match self
+            .registry
+            .test_match_outcome(extension, &dnr_request, response_headers.as_ref())
+        {
+            Ok(matched) => ExtensionApiReply::Value(StructuredValue::from_json(&json!({
+                "matchedRules": matched
+                    .iter()
+                    .map(|rule| json!({
+                        "ruleId": rule.rule.get(),
+                        "rulesetId": rule.ruleset.as_str(),
+                    }))
+                    .collect::<Vec<_>>(),
+            }))),
+            Err(error) => ExtensionApiReply::Error {
+                message: error.api_message(),
+            },
         }
     }
 
@@ -1259,6 +1534,106 @@ fn validate_alarm(info: &AlarmCreateInfo) -> Result<(), String> {
     Ok(())
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-isRegexSupported
+fn is_regex_supported(options: &RegexOptions) -> ExtensionApiReply {
+    let result = match dnr::regex_support(
+        &options.regex,
+        options.is_case_sensitive,
+        options.require_capturing,
+    ) {
+        dnr::RegexSupport::Supported => serde_json::json!({"isSupported": true}),
+        dnr::RegexSupport::SyntaxError => {
+            serde_json::json!({"isSupported": false, "reason": "syntaxError"})
+        }
+        dnr::RegexSupport::MemoryLimitExceeded => {
+            serde_json::json!({"isSupported": false, "reason": "memoryLimitExceeded"})
+        }
+    };
+    ExtensionApiReply::Value(StructuredValue::from_json(&result))
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=300 — a rule id the caller sends is filtered to the ids the browser can hold
+fn rule_ids(ids: &[u32]) -> Vec<dnr::RuleId> {
+    ids.iter().filter_map(|id| dnr::RuleId::new(*id)).collect()
+}
+
+fn parse_dnr_rules(
+    kind: dnr::RulesetKind,
+    extension: ExtensionId,
+    values: &[serde_json::Value],
+) -> Result<Vec<dnr::Rule>, String> {
+    let base_url =
+        Url::parse(&format!("{}/", extension.host())).expect("an extension host is a valid url");
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — every rule number is an integer, but the renderer wire carries numbers as doubles
+    let values: Vec<serde_json::Value> = values
+        .iter()
+        .map(|value| {
+            let mut value = value.clone();
+            normalize_integral_numbers(&mut value);
+            value
+        })
+        .collect();
+    dnr::parse_rule_values(kind, &base_url, &values).map_err(|error| error.api_message())
+}
+
+fn normalize_integral_numbers(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                normalize_integral_numbers(item);
+            }
+        }
+        serde_json::Value::Object(entries) => {
+            for entry in entries.values_mut() {
+                normalize_integral_numbers(entry);
+            }
+        }
+        serde_json::Value::Number(number) => {
+            let Some(value) = number.as_f64() else {
+                return;
+            };
+            if let Ok(integer) = value.to_string().parse::<i64>() {
+                *number = serde_json::Number::from(integer);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dnr_method(method: DnrRequestMethod) -> dnr::Method {
+    match method {
+        DnrRequestMethod::Connect => dnr::Method::Connect,
+        DnrRequestMethod::Delete => dnr::Method::Delete,
+        DnrRequestMethod::Get => dnr::Method::Get,
+        DnrRequestMethod::Head => dnr::Method::Head,
+        DnrRequestMethod::Options => dnr::Method::Options,
+        DnrRequestMethod::Patch => dnr::Method::Patch,
+        DnrRequestMethod::Post => dnr::Method::Post,
+        DnrRequestMethod::Put => dnr::Method::Put,
+        DnrRequestMethod::Other => dnr::Method::Other,
+    }
+}
+
+fn dnr_resource_type(resource: DnrResourceType) -> dnr::ResourceType {
+    match resource {
+        DnrResourceType::MainFrame => dnr::ResourceType::MainFrame,
+        DnrResourceType::SubFrame => dnr::ResourceType::SubFrame,
+        DnrResourceType::Stylesheet => dnr::ResourceType::Stylesheet,
+        DnrResourceType::Script => dnr::ResourceType::Script,
+        DnrResourceType::Image => dnr::ResourceType::Image,
+        DnrResourceType::Font => dnr::ResourceType::Font,
+        DnrResourceType::Object => dnr::ResourceType::Object,
+        DnrResourceType::XmlHttpRequest => dnr::ResourceType::XmlHttpRequest,
+        DnrResourceType::Ping => dnr::ResourceType::Ping,
+        DnrResourceType::CspReport => dnr::ResourceType::CspReport,
+        DnrResourceType::Media => dnr::ResourceType::Media,
+        DnrResourceType::WebSocket => dnr::ResourceType::WebSocket,
+        DnrResourceType::WebTransport => dnr::ResourceType::WebTransport,
+        DnrResourceType::WebBundle => dnr::ResourceType::WebBundle,
+        DnrResourceType::Other => dnr::ResourceType::Other,
+    }
+}
+
 fn contains(granted: &GrantedPermissions, requested: &PermissionsSet) -> bool {
     let Some(api) = parse_api_permissions(&requested.permissions) else {
         return false;
@@ -1432,10 +1807,13 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use ::extensions::{
-        AlarmCreateInfo, AlarmsApiCall, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
-        ExtensionId, FileMap, I18nApiCall, InstallReason, PackagePath, PermissionsApiCall,
-        PermissionsSet, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageAreaName,
-        StorageQuery, StructuredValue, UnpackedRootPath,
+        AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, DnrRequestMethod,
+        DnrResourceType, ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent,
+        ExtensionApiReply, ExtensionId, FileMap, I18nApiCall, InstallReason, PackagePath,
+        PermissionsApiCall, PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent,
+        StorageApiCall, StorageAreaName, StorageQuery, StructuredValue, TabActionCountUpdate,
+        TestMatchRequest, UnpackedRootPath, UpdateRuleOptions, UpdateRulesetOptions,
+        UpdateStaticRulesOptions,
     };
 
     use super::{ExtensionApi, ExtensionCaller, PermissionRequestHandler, StorageData};
@@ -1625,6 +2003,47 @@ mod tests {
 
     async fn api() -> (Arc<ExtensionApi>, ExtensionId) {
         api_with(rt::Clock::default(), None).await
+    }
+
+    async fn api_with_dnr() -> (Arc<ExtensionApi>, ExtensionId) {
+        let registry = Arc::new(
+            ExtensionRegistry::open(
+                Arc::new(MemoryProfileStorage),
+                net::Agent::with_transport(
+                    net::AgentOptions {
+                        clock: rt::Clock::default(),
+                        ..net::AgentOptions::default()
+                    },
+                    Arc::new(Unreachable),
+                ),
+            )
+            .expect("registry"),
+        );
+        let (id, _) = registry
+            .install(
+                crate::extension::test_support::dnr_install_source(),
+                GrantedPermissions::new(
+                    [::extensions::Permission::DeclarativeNetRequest],
+                    [::extensions::MatchPattern::parse("<all_urls>").expect("pattern")],
+                ),
+                InstallLifetime::Session,
+            )
+            .await
+            .expect("install");
+        let api = ExtensionApi::open(
+            registry,
+            Arc::new(MemoryProfileStorage),
+            rt::Clock::default(),
+            vec!["en-US".to_owned(), "en".to_owned()],
+            None,
+            false,
+        )
+        .expect("api");
+        (api, id)
+    }
+
+    fn dnr(value: DeclarativeNetRequestApiCall) -> ExtensionApiCall {
+        ExtensionApiCall::DeclarativeNetRequest(value)
     }
 
     fn value(reply: ExtensionApiReply) -> StructuredValue {
@@ -2140,5 +2559,309 @@ mod tests {
             .insert("key".to_owned(), StructuredValue::Bool(true));
         let encoded = serde_json::to_string(&data).expect("encode");
         assert!(!encoded.contains("key"));
+    }
+
+    fn rule(value: &serde_json::Value) -> StructuredValue {
+        StructuredValue::from_json(value)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateDynamicRules
+    #[tokio::test]
+    async fn declarative_rules_need_the_grant_and_round_trip_normalized() {
+        let (plain, plain_id) = api().await;
+        let denied = plain.dispatch(
+            &caller(plain_id, 1),
+            dnr(DeclarativeNetRequestApiCall::UpdateDynamicRules(
+                UpdateRuleOptions {
+                    remove_rule_ids: Vec::new(),
+                    add_rules: vec![rule(&serde_json::json!({
+                        "id": 1,
+                        "action": {"type": "block"},
+                        "condition": {"urlFilter": "blocked.example"}
+                    }))],
+                },
+            )),
+        );
+        assert!(matches!(
+            denied,
+            ExtensionApiReply::Error { ref message }
+                if message == "You do not have permission to use this function."
+        ));
+
+        let (api, id) = api_with_dnr().await;
+        let caller = caller(id, 1);
+        value(api.dispatch(
+            &caller,
+            dnr(DeclarativeNetRequestApiCall::UpdateDynamicRules(
+                UpdateRuleOptions {
+                    remove_rule_ids: Vec::new(),
+                    add_rules: vec![rule(&serde_json::json!({
+                        "id": 1,
+                        "action": {"type": "block"},
+                        "condition": {"urlFilter": "blocked.example"}
+                    }))],
+                },
+            )),
+        ));
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::GetDynamicRules { rule_ids: None }),
+            )),
+            StructuredValue::Array(vec![rule(&serde_json::json!({
+                "id": 1,
+                "action": {"type": "block"},
+                "condition": {"urlFilter": "blocked.example"}
+            }))])
+        );
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::GetDynamicRules {
+                    rule_ids: Some(vec![2]),
+                }),
+            )),
+            StructuredValue::Array(Vec::new())
+        );
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::GetDynamicRules {
+                    rule_ids: Some(Vec::new()),
+                }),
+            )),
+            StructuredValue::Array(Vec::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_rules_enforce_the_unsafe_rule_limit() {
+        let (api, id) = api_with_dnr().await;
+        let rules = (1..=5001)
+            .map(|rule_id| {
+                rule(&serde_json::json!({
+                    "id": rule_id,
+                    "action": {"type": "redirect", "redirect": {"url": "https://example.test/"}},
+                    "condition": {"urlFilter": "x"}
+                }))
+            })
+            .collect();
+        let reply = api.dispatch(
+            &caller(id, 1),
+            dnr(DeclarativeNetRequestApiCall::UpdateDynamicRules(
+                UpdateRuleOptions {
+                    remove_rule_ids: Vec::new(),
+                    add_rules: rules,
+                },
+            )),
+        );
+        assert!(matches!(
+            reply,
+            ExtensionApiReply::Error { ref message }
+                if message == "Dynamic unsafe rule count exceeded."
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_rules_match_requests_and_regex_support_reports() {
+        let (api, id) = api_with_dnr().await;
+        let caller = caller(id, 1);
+        value(api.dispatch(
+            &caller,
+            dnr(DeclarativeNetRequestApiCall::UpdateSessionRules(
+                UpdateRuleOptions {
+                    remove_rule_ids: Vec::new(),
+                    add_rules: vec![rule(&serde_json::json!({
+                        "id": 7,
+                        "action": {"type": "block"},
+                        "condition": {"requestDomains": ["blocked.example"], "tabIds": [31337]}
+                    }))],
+                },
+            )),
+        ));
+        let matched = value(api.dispatch(
+            &caller,
+            dnr(DeclarativeNetRequestApiCall::TestMatchOutcome(
+                TestMatchRequest {
+                    url: "https://blocked.example/path".to_owned(),
+                    initiator: None,
+                    method: DnrRequestMethod::Get,
+                    resource_type: DnrResourceType::Image,
+                    tab_id: Some(31337),
+                    top_url: None,
+                    response_headers: None,
+                },
+            )),
+        ));
+        assert_eq!(
+            matched,
+            rule(&serde_json::json!({
+                "matchedRules": [{"ruleId": 7, "rulesetId": "_session"}]
+            }))
+        );
+        let wrong_tab = value(api.dispatch(
+            &caller,
+            dnr(DeclarativeNetRequestApiCall::TestMatchOutcome(
+                TestMatchRequest {
+                    url: "https://blocked.example/path".to_owned(),
+                    initiator: None,
+                    method: DnrRequestMethod::Get,
+                    resource_type: DnrResourceType::Image,
+                    tab_id: Some(1),
+                    top_url: None,
+                    response_headers: None,
+                },
+            )),
+        ));
+        assert_eq!(wrong_tab, rule(&serde_json::json!({"matchedRules": []})));
+        assert!(matches!(
+            api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::TestMatchOutcome(
+                    TestMatchRequest {
+                        url: "http:://example.example".to_owned(),
+                        initiator: None,
+                        method: DnrRequestMethod::Get,
+                        resource_type: DnrResourceType::SubFrame,
+                        tab_id: None,
+                        top_url: None,
+                        response_headers: None,
+                    },
+                )),
+            ),
+            ExtensionApiReply::Error { ref message } if message == "Invalid test request URL."
+        ));
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::IsRegexSupported(
+                    RegexOptions {
+                        regex: "[0-9]+".to_owned(),
+                        is_case_sensitive: true,
+                        require_capturing: false,
+                    }
+                )),
+            )),
+            rule(&serde_json::json!({"isSupported": true}))
+        );
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::IsRegexSupported(
+                    RegexOptions {
+                        regex: "[a-9]+".to_owned(),
+                        is_case_sensitive: true,
+                        require_capturing: false,
+                    }
+                )),
+            )),
+            rule(&serde_json::json!({"isSupported": false, "reason": "syntaxError"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn static_ruleset_state_is_updated_and_read_back() {
+        let (api, id) = api_with_dnr().await;
+        let caller = caller(id, 1);
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::GetEnabledRulesets),
+            )),
+            StructuredValue::Array(vec![StructuredValue::String("main".to_owned())])
+        );
+        value(api.dispatch(
+            &caller,
+            dnr(DeclarativeNetRequestApiCall::UpdateEnabledRulesets(
+                UpdateRulesetOptions {
+                    disable_ruleset_ids: vec!["main".to_owned()],
+                    enable_ruleset_ids: Vec::new(),
+                },
+            )),
+        ));
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::GetEnabledRulesets),
+            )),
+            StructuredValue::Array(Vec::new())
+        );
+        assert!(matches!(
+            api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::UpdateEnabledRulesets(
+                    UpdateRulesetOptions {
+                        disable_ruleset_ids: Vec::new(),
+                        enable_ruleset_ids: vec!["invalid_rules".to_owned()],
+                    },
+                )),
+            ),
+            ExtensionApiReply::Error { ref message } if message == "Invalid ruleset id: invalid_rules."
+        ));
+        value(api.dispatch(
+            &caller,
+            dnr(DeclarativeNetRequestApiCall::UpdateStaticRules(
+                UpdateStaticRulesOptions {
+                    ruleset_id: "main".to_owned(),
+                    disable_rule_ids: vec![3],
+                    enable_rule_ids: Vec::new(),
+                },
+            )),
+        ));
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::GetDisabledRuleIds {
+                    ruleset_id: "main".to_owned(),
+                }),
+            )),
+            StructuredValue::Array(vec![StructuredValue::Number(3.0)])
+        );
+        assert!(matches!(
+            api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::GetDisabledRuleIds {
+                    ruleset_id: "invalid_rules".to_owned(),
+                }),
+            ),
+            ExtensionApiReply::Error { ref message } if message == "Invalid ruleset id: invalid_rules."
+        ));
+        let available = value(api.dispatch(
+            &caller,
+            dnr(DeclarativeNetRequestApiCall::GetAvailableStaticRuleCount),
+        ));
+        assert_eq!(
+            available,
+            StructuredValue::Number(330_000.0),
+            "a fresh extension sees its guaranteed minimum plus the whole global pool"
+        );
+    }
+
+    #[test]
+    fn an_action_count_update_without_badge_text_is_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (api, id) = api_with_dnr().await;
+            let reply = api.dispatch(
+                &caller(id, 1),
+                dnr(DeclarativeNetRequestApiCall::SetExtensionActionOptions(
+                    ExtensionActionOptions {
+                        display_action_count_as_badge_text: None,
+                        tab_update: Some(TabActionCountUpdate {
+                            tab_id: 1,
+                            increment: 1,
+                        }),
+                    },
+                )),
+            );
+            assert!(matches!(
+                reply,
+                ExtensionApiReply::Error { ref message }
+                    if message == "Cannot increment action count unless displaying action count as badge text."
+            ));
+        });
     }
 }

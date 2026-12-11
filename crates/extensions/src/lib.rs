@@ -15,11 +15,13 @@ mod zip;
 mod fixture;
 
 pub use api::{
-    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ExtensionApiCall, ExtensionApiEvent,
+    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall,
+    DnrRequestMethod, DnrResourceType, ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent,
     ExtensionApiReply, I18nApiCall, InstallReason, InstalledDetails, MessageSender,
-    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RuntimeApiCall, RuntimeApiEvent,
-    StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange,
-    StructuredValue, TestApiCall, TestApiEvent,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
+    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
+    StorageValueChange, StructuredValue, TabActionCountUpdate, TestApiCall, TestApiEvent,
+    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
 };
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};
 pub use error::{

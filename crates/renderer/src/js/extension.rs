@@ -9,9 +9,11 @@ use serde_json::{Value, json};
 use crate::js::World;
 use crate::js::bridge;
 use crate::{
-    AlarmCreateInfo, AlarmsApiCall, ExtensionApiCall, ExtensionApiReply, I18nApiCall,
-    PermissionsApiCall, PermissionsSet, RuntimeApiCall, StorageApiCall, StorageAreaName,
-    StorageQuery, StructuredValue, TestApiCall,
+    AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, DnrRequestMethod,
+    DnrResourceType, ExtensionActionOptions, ExtensionApiCall, ExtensionApiReply, I18nApiCall,
+    PermissionsApiCall, PermissionsSet, RegexOptions, RuntimeApiCall, StorageApiCall,
+    StorageAreaName, StorageQuery, StructuredValue, TabActionCountUpdate, TestApiCall,
+    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -57,6 +59,7 @@ fn parse_call(
         "i18n" => parse_i18n(ctx, method, args),
         "alarms" => parse_alarms(ctx, method, args),
         "permissions" => parse_permissions(ctx, method, args),
+        "declarativeNetRequest" => parse_declarative_net_request(ctx, method, args),
         "test" => parse_test(ctx, method, args),
         _ => Err(no_signature(ctx, namespace, method)),
     }
@@ -200,6 +203,210 @@ fn parse_permissions(
             requested: permissions_arg(args.first()).ok_or_else(invalid)?,
         })),
         _ => Err(invalid()),
+    }
+}
+
+fn parse_declarative_net_request(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "declarativeNetRequest", method);
+    let call = match method {
+        "updateDynamicRules" => DeclarativeNetRequestApiCall::UpdateDynamicRules(
+            update_rule_options(args.first()).ok_or_else(invalid)?,
+        ),
+        "getDynamicRules" => DeclarativeNetRequestApiCall::GetDynamicRules {
+            rule_ids: get_rules_filter(args.first()).ok_or_else(invalid)?.rule_ids,
+        },
+        "updateSessionRules" => DeclarativeNetRequestApiCall::UpdateSessionRules(
+            update_rule_options(args.first()).ok_or_else(invalid)?,
+        ),
+        "getSessionRules" => DeclarativeNetRequestApiCall::GetSessionRules {
+            rule_ids: get_rules_filter(args.first()).ok_or_else(invalid)?.rule_ids,
+        },
+        "updateEnabledRulesets" => DeclarativeNetRequestApiCall::UpdateEnabledRulesets(
+            update_ruleset_options(args.first()).ok_or_else(invalid)?,
+        ),
+        "getEnabledRulesets" => DeclarativeNetRequestApiCall::GetEnabledRulesets,
+        "updateStaticRules" => DeclarativeNetRequestApiCall::UpdateStaticRules(
+            update_static_rules_options(args.first()).ok_or_else(invalid)?,
+        ),
+        "getDisabledRuleIds" => DeclarativeNetRequestApiCall::GetDisabledRuleIds {
+            ruleset_id: get_disabled_rule_ids_options(args.first()).ok_or_else(invalid)?,
+        },
+        "getAvailableStaticRuleCount" => DeclarativeNetRequestApiCall::GetAvailableStaticRuleCount,
+        "isRegexSupported" => DeclarativeNetRequestApiCall::IsRegexSupported(
+            regex_options(args.first()).ok_or_else(invalid)?,
+        ),
+        "testMatchOutcome" => DeclarativeNetRequestApiCall::TestMatchOutcome(
+            test_match_request(args.first()).ok_or_else(invalid)?,
+        ),
+        "setExtensionActionOptions" => DeclarativeNetRequestApiCall::SetExtensionActionOptions(
+            extension_action_options(args.first()).ok_or_else(invalid)?,
+        ),
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::DeclarativeNetRequest(call))
+}
+
+fn update_rule_options(value: Option<&Value>) -> Option<UpdateRuleOptions> {
+    let object = match value {
+        None | Some(Value::Null) => return Some(UpdateRuleOptions::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return None,
+    };
+    Some(UpdateRuleOptions {
+        remove_rule_ids: u32_list(object.get("removeRuleIds"))?,
+        add_rules: match object.get("addRules") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(values)) => values.iter().map(StructuredValue::from_json).collect(),
+            Some(_) => return None,
+        },
+    })
+}
+
+#[derive(Default)]
+struct GetRulesFilter {
+    rule_ids: Option<Vec<u32>>,
+}
+
+fn get_rules_filter(value: Option<&Value>) -> Option<GetRulesFilter> {
+    let object = match value {
+        None | Some(Value::Null) => return Some(GetRulesFilter::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return None,
+    };
+    Some(GetRulesFilter {
+        rule_ids: match object.get("ruleIds") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(u32_list(Some(value))?),
+        },
+    })
+}
+
+fn update_ruleset_options(value: Option<&Value>) -> Option<UpdateRulesetOptions> {
+    let object = match value {
+        None | Some(Value::Null) => return Some(UpdateRulesetOptions::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return None,
+    };
+    Some(UpdateRulesetOptions {
+        disable_ruleset_ids: string_list(object.get("disableRulesetIds"))?,
+        enable_ruleset_ids: string_list(object.get("enableRulesetIds"))?,
+    })
+}
+
+fn update_static_rules_options(value: Option<&Value>) -> Option<UpdateStaticRulesOptions> {
+    let Value::Object(object) = value? else {
+        return None;
+    };
+    Some(UpdateStaticRulesOptions {
+        ruleset_id: object.get("rulesetId")?.as_str()?.to_owned(),
+        disable_rule_ids: u32_list(object.get("disableRuleIds"))?,
+        enable_rule_ids: u32_list(object.get("enableRuleIds"))?,
+    })
+}
+
+fn get_disabled_rule_ids_options(value: Option<&Value>) -> Option<String> {
+    let Value::Object(object) = value? else {
+        return None;
+    };
+    Some(object.get("rulesetId")?.as_str()?.to_owned())
+}
+
+fn regex_options(value: Option<&Value>) -> Option<RegexOptions> {
+    let Value::Object(object) = value? else {
+        return None;
+    };
+    Some(RegexOptions {
+        regex: object.get("regex")?.as_str()?.to_owned(),
+        is_case_sensitive: optional_bool(object.get("isCaseSensitive")).unwrap_or(true),
+        require_capturing: optional_bool(object.get("requireCapturing")).unwrap_or(false),
+    })
+}
+
+fn test_match_request(value: Option<&Value>) -> Option<TestMatchRequest> {
+    let Value::Object(object) = value? else {
+        return None;
+    };
+    Some(TestMatchRequest {
+        url: object.get("url")?.as_str()?.to_owned(),
+        initiator: optional_string(object.get("initiator")),
+        method: match object.get("method") {
+            None | Some(Value::Null) => DnrRequestMethod::Get,
+            Some(value) => DnrRequestMethod::parse(value.as_str()?)?,
+        },
+        resource_type: DnrResourceType::parse(object.get("type")?.as_str()?)?,
+        tab_id: match object.get("tabId") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_i64()?),
+        },
+        top_url: optional_string(object.get("topUrl")),
+        response_headers: match object.get("responseHeaders") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(headers)) => {
+                let mut parsed = BTreeMap::new();
+                for (name, values) in headers {
+                    let Value::Array(values) = values else {
+                        return None;
+                    };
+                    let values = values
+                        .iter()
+                        .map(|value| value.as_str().map(ToOwned::to_owned))
+                        .collect::<Option<Vec<String>>>()?;
+                    parsed.insert(name.clone(), values);
+                }
+                Some(parsed)
+            }
+            Some(_) => return None,
+        },
+    })
+}
+
+fn extension_action_options(value: Option<&Value>) -> Option<ExtensionActionOptions> {
+    let Value::Object(object) = value? else {
+        return None;
+    };
+    let tab_update = match object.get("tabUpdate") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(update)) => Some(TabActionCountUpdate {
+            tab_id: update.get("tabId")?.as_i64()?,
+            increment: update.get("increment")?.as_i64()?,
+        }),
+        Some(_) => return None,
+    };
+    Some(ExtensionActionOptions {
+        display_action_count_as_badge_text: optional_bool(
+            object.get("displayActionCountAsBadgeText"),
+        ),
+        tab_update,
+    })
+}
+
+fn optional_bool(value: Option<&Value>) -> Option<bool> {
+    value.and_then(Value::as_bool)
+}
+
+fn u32_list(value: Option<&Value>) -> Option<Vec<u32>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| u32::try_from(value.as_u64()?).ok())
+            .collect(),
+        Some(_) => None,
+    }
+}
+
+fn string_list(value: Option<&Value>) -> Option<Vec<String>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_str().map(ToOwned::to_owned))
+            .collect(),
+        Some(_) => None,
     }
 }
 
