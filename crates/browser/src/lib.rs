@@ -46,6 +46,7 @@ pub use browser::{
 pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{BrowserConfig, TransportOnlyOption};
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
+pub use dnr;
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};
 #[cfg(not(target_family = "wasm"))]
 pub use extension::ExtensionProfile;
@@ -54,11 +55,14 @@ pub use extension::extension_requirements;
 #[cfg(not(target_family = "wasm"))]
 pub use extension::read_unpacked_extension;
 pub use extension::{
-    ExtensionActionClick, ExtensionActionError, ExtensionActionResult, ExtensionInstallError,
-    ExtensionInstallSource, ExtensionRequirements, ExtensionSourceKind, ExtensionTriggerError,
-    ExtensionUninstallError, GrantedPermissions, InstallLifetime, InstalledExtension,
-    MissingExtensionPermissions, PermissionRequest, PermissionRequestHandler,
-    UnpackedExtensionError,
+    DYNAMIC_RULESET_ID, DnrApiError, ExtensionActionClick, ExtensionActionError,
+    ExtensionActionResult, ExtensionInstallError, ExtensionInstallSource, ExtensionRequirements,
+    ExtensionSourceKind, ExtensionTriggerError, ExtensionUninstallError,
+    GUARANTEED_MINIMUM_STATIC_RULES, GrantedPermissions, InstallLifetime, InstalledExtension,
+    MAX_NUMBER_OF_DYNAMIC_RULES, MAX_NUMBER_OF_ENABLED_STATIC_RULESETS, MAX_NUMBER_OF_REGEX_RULES,
+    MAX_NUMBER_OF_SESSION_RULES, MAX_NUMBER_OF_STATIC_RULESETS, MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES,
+    MAX_NUMBER_OF_UNSAFE_SESSION_RULES, MissingExtensionPermissions, PermissionRequest,
+    PermissionRequestHandler, RulesetSummary, SESSION_RULESET_ID, UnpackedExtensionError,
 };
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};

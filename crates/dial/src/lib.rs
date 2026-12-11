@@ -213,7 +213,7 @@ pub fn outbound_request<S: BuildHasher>(
     let url = request.url.clone();
     let kind = request.policy.kind();
     // https://fetch.spec.whatwg.org/#forbidden-method
-    if kind == DialKind::JsFetch && request.method.is_forbidden() {
+    if matches!(kind, DialKind::JsFetch | DialKind::Ping) && request.method.is_forbidden() {
         return Err(DialFailure::Connect);
     }
     let cors = request.policy.cors();
@@ -225,8 +225,14 @@ pub fn outbound_request<S: BuildHasher>(
         return Err(DialFailure::Connect);
     }
     let mut outbound = Request::new(request.method.clone(), url);
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch — a cross-origin internal redirect sets the request origin to a new opaque origin
+    let cors_origin = if request.origin_tainted {
+        url::Origin::new_opaque()
+    } else {
+        initiator.origin.clone()
+    };
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-    outbound.cors = cors.with_origin(initiator.origin.clone());
+    outbound.cors = cors.with_origin(cors_origin);
     if let Some(content_type) = &request.content_type {
         let content_type = isomorphic_encode(content_type).ok_or(DialFailure::Connect)?;
         // https://fetch.spec.whatwg.org/#dom-request
@@ -261,7 +267,7 @@ pub fn outbound_request<S: BuildHasher>(
         Destination::Document { .. } => "document",
         Destination::Iframe => "iframe",
         Destination::Subresource => match kind {
-            DialKind::JsFetch => "empty",
+            DialKind::JsFetch | DialKind::Ping => "empty",
             DialKind::ClassicScript | DialKind::ModuleScript => "script",
             DialKind::Stylesheet => "style",
             DialKind::Image => "image",
@@ -307,6 +313,11 @@ pub fn outbound_request<S: BuildHasher>(
     outbound.same_site_cookie_policy = request.cookie_policy;
     outbound.partition_key.clone_from(&request.partition_key);
     outbound.cookie_header.clone_from(&request.cookie_header);
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — extension header changes sit below the fetch header guard, so a no-cors request may carry a header the page cannot set
+    outbound
+        .headers
+        .apply_modifications(&request.header_modifications)
+        .map_err(|_| DialFailure::Connect)?;
     Ok(outbound)
 }
 

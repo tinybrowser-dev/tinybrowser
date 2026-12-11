@@ -7,13 +7,13 @@ use std::fmt;
 use url::Url;
 
 use cookies::registrable_domain;
-use extensions::ExtensionId;
+use extensions::{ExtensionId, MatchPattern};
 
 use crate::headers::{
     HeaderList, HeaderOperationRecord, HeaderTarget, request_append_separator,
     response_append_separator,
 };
-use crate::index::{MatcherIndex, PatternIndex, RuleRef, Stage, StageIndex};
+use crate::index::{DomainKey, MatcherIndex, PatternIndex, RuleRef, Stage, StageIndex};
 use crate::json::{Ruleset, RulesetId};
 use crate::rule::{
     Action, ComponentChange, Filter, MatchInput, Method, MethodMask, ModifyHeaderInfo, PortChange,
@@ -183,12 +183,42 @@ impl Request {
     pub fn url(&self) -> &Url {
         &self.url
     }
+
+    #[must_use]
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    #[must_use]
+    pub fn resource_type(&self) -> ResourceType {
+        self.resource_type
+    }
+
+    #[must_use]
+    pub fn initiator_url(&self) -> Option<&Url> {
+        self.initiator.as_ref()
+    }
+
+    #[must_use]
+    pub fn frame_id(&self) -> Option<FrameId> {
+        self.frame
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=687 — only frame resources are navigations for the host-permission check
+    #[must_use]
+    pub fn is_navigation(&self) -> bool {
+        matches!(
+            self.resource_type,
+            ResourceType::MainFrame | ResourceType::SubFrame
+        )
+    }
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=536 — per-request ruleset state carried from before-request to the response stage
 #[derive(Clone, Debug, Default)]
 pub struct RequestState {
     allow: Vec<Option<ActionMatch>>,
+    response_operations: Vec<HeaderOperationRecord>,
 }
 
 impl RequestState {
@@ -240,16 +270,75 @@ pub struct Extension {
     id: ExtensionId,
     install_order: u64,
     rulesets: Vec<Ruleset>,
+    host_access: HostAccess,
 }
 
 impl Extension {
     #[must_use]
-    pub fn new(id: ExtensionId, install_order: u64, rulesets: Vec<Ruleset>) -> Self {
+    pub fn new(
+        id: ExtensionId,
+        install_order: u64,
+        rulesets: Vec<Ruleset>,
+        host_access: HostAccess,
+    ) -> Self {
         Self {
             id,
             install_order,
             rulesets,
+            host_access,
         }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#permissions
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=690
+#[derive(Clone, Debug)]
+pub struct HostAccess {
+    always_required: bool,
+    unrestricted: bool,
+    patterns: Vec<MatchPattern>,
+}
+
+impl HostAccess {
+    #[must_use]
+    pub fn new(always_required: bool, patterns: Vec<MatchPattern>) -> Self {
+        Self {
+            always_required,
+            unrestricted: false,
+            patterns,
+        }
+    }
+
+    #[must_use]
+    pub fn unrestricted() -> Self {
+        Self {
+            always_required: false,
+            unrestricted: true,
+            patterns: Vec::new(),
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/web_request/web_request_permissions.cc;l=79 — a subresource request may reach a URL through its initiator; a navigation needs the request URL only
+    fn allows(&self, url: &Url, initiator: Option<&Url>, resource_type: ResourceType) -> bool {
+        if self.unrestricted {
+            return true;
+        }
+        let request_allowed = self.patterns.iter().any(|pattern| pattern.matches(url));
+        if matches!(
+            resource_type,
+            ResourceType::MainFrame | ResourceType::SubFrame
+        ) {
+            return request_allowed;
+        }
+        if request_allowed {
+            return true;
+        }
+        let Some(initiator) = initiator else {
+            return false;
+        };
+        self.patterns
+            .iter()
+            .any(|pattern| pattern.matches(initiator))
     }
 }
 
@@ -280,8 +369,10 @@ impl std::error::Error for EngineError {}
 
 struct CompiledExtension {
     id: ExtensionId,
+    id_host: String,
     install_order: u64,
     rulesets: Vec<Ruleset>,
+    host_access: HostAccess,
     before_request: StageIndex,
     response: StageIndex,
 }
@@ -292,6 +383,27 @@ impl CompiledExtension {
             Stage::BeforeRequest => &self.before_request,
             Stage::Response => &self.response,
         }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=687 — a request initiated by another extension is not visible to this extension unless it is a main frame navigation
+    fn should_evaluate(&self, request: &Request) -> bool {
+        if request.is_navigation() {
+            return true;
+        }
+        request.initiator.as_ref().is_none_or(|initiator| {
+            initiator.scheme() != "chrome-extension"
+                || initiator.host_str() == Some(self.id_host.as_str())
+        })
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=690
+    fn page_access(&self, request: &Request) -> bool {
+        let initiator = request.initiator.as_ref().filter(|initiator| {
+            initiator.scheme() != "chrome-extension"
+                || initiator.host_str() != Some(self.id_host.as_str())
+        });
+        self.host_access
+            .allows(&request.url, initiator, request.resource_type)
     }
 }
 
@@ -338,9 +450,11 @@ impl Engine {
                 CompiledExtension {
                     before_request: build_stage(&extension, Stage::BeforeRequest),
                     response: build_stage(&extension, Stage::Response),
+                    id_host: extension.id.to_string(),
                     id: extension.id,
                     install_order: extension.install_order,
                     rulesets: extension.rulesets,
+                    host_access: extension.host_access,
                 }
             })
             .collect();
@@ -452,8 +566,25 @@ impl Engine {
         let input = prepared.input();
         let mut candidates = Vec::new();
         let mut best: Option<(u64, ActionMatch)> = None;
+        let mut page_access = vec![false; self.extensions.len()];
         for (index, extension) in self.extensions.iter().enumerate() {
+            if !extension.should_evaluate(request) {
+                continue;
+            }
+            let allowed = extension.page_access(request);
+            page_access[index] = allowed;
+            if extension.host_access.always_required && !allowed {
+                continue;
+            }
             let matched = Self::match_extension(extension, phase, &input, &ngrams, &mut candidates);
+            let matched = match matched {
+                Some(action)
+                    if matches!(action.action, ActionKind::Redirect { .. }) && !allowed =>
+                {
+                    None
+                }
+                other => other,
+            };
             let inherited = frames.get(request.frame, index);
             let candidate = max_action(matched, inherited);
             let cached = request_state.allow[index].take();
@@ -484,10 +615,10 @@ impl Engine {
         }
         let Some((_, action)) = best else {
             let (header_operations, matched_rules) =
-                self.collect_headers(phase, &input, &ngrams, request_state);
+                self.collect_headers(phase, &input, &ngrams, request_state, &page_access);
             return Evaluation {
                 action: None,
-                header_operations,
+                header_operations: stage_operations(phase, request_state, header_operations),
                 matched_rules,
             };
         };
@@ -499,11 +630,11 @@ impl Engine {
             };
         }
         let (header_operations, mut matched_rules) =
-            self.collect_headers(phase, &input, &ngrams, request_state);
+            self.collect_headers(phase, &input, &ngrams, request_state, &page_access);
         matched_rules.insert(0, matched_rule(&action));
         Evaluation {
             action: Some(action),
-            header_operations,
+            header_operations: stage_operations(phase, request_state, header_operations),
             matched_rules,
         }
     }
@@ -574,7 +705,12 @@ impl Engine {
             return None;
         }
         candidates.clear();
-        index.collect(ngrams, candidates);
+        index.collect(
+            ngrams,
+            &input.spec[input.host_start..input.host_end],
+            input.initiator_host,
+            candidates,
+        );
         let mut best: Option<(RuleRef, &'a Rule)> = None;
         for reference in candidates.iter().copied() {
             let rule = &extension.rulesets[reference.ruleset].rules()[reference.rule];
@@ -603,22 +739,34 @@ impl Engine {
         input: &MatchInput<'_>,
         ngrams: &[u64],
         request_state: &RequestState,
+        page_access: &[bool],
     ) -> (Vec<HeaderOperationRecord>, Vec<MatchedRule>) {
         let mut operations = Vec::new();
         let mut matched_rules = Vec::new();
         let mut candidates = Vec::new();
         for index in &self.order {
             let extension = &self.extensions[*index];
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_manager.cc;l=443 — modifyHeaders is skipped when the extension has no host access to the request
+            if !page_access[*index] {
+                continue;
+            }
             let minimum_priority = request_state.allow[*index]
                 .as_ref()
                 .map_or(0, |action| action.index_priority);
             candidates.clear();
             let stage = extension.stage(phase);
-            stage
-                .pattern
-                .modify_headers
-                .collect(ngrams, &mut candidates);
-            stage.regex.modify_headers.collect(ngrams, &mut candidates);
+            stage.pattern.modify_headers.collect(
+                ngrams,
+                &input.spec[input.host_start..input.host_end],
+                input.initiator_host,
+                &mut candidates,
+            );
+            stage.regex.modify_headers.collect(
+                ngrams,
+                &input.spec[input.host_start..input.host_end],
+                input.initiator_host,
+                &mut candidates,
+            );
             candidates.retain(|reference| {
                 let rule = &extension.rulesets[reference.ruleset].rules()[reference.rule];
                 rule.index_priority > minimum_priority && rule.matches(input)
@@ -660,6 +808,36 @@ impl Engine {
     }
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=937 — a request keeps the response header operations from its before-request actions, merges them with the headers-received actions, and applies them in descending priority
+fn stage_operations(
+    phase: Stage,
+    request_state: &mut RequestState,
+    header_operations: Vec<HeaderOperationRecord>,
+) -> Vec<HeaderOperationRecord> {
+    match phase {
+        Stage::BeforeRequest => {
+            request_state.response_operations = header_operations
+                .iter()
+                .filter(|operation| operation.target == HeaderTarget::Response)
+                .cloned()
+                .collect();
+            header_operations
+        }
+        Stage::Response => {
+            let mut operations = std::mem::take(&mut request_state.response_operations);
+            operations.extend(header_operations);
+            operations.sort_by(|left, right| {
+                (right.install_order, right.index_priority, right.rule_id).cmp(&(
+                    left.install_order,
+                    left.index_priority,
+                    left.rule_id,
+                ))
+            });
+            operations
+        }
+    }
+}
+
 fn build_stage(extension: &Extension, phase: Stage) -> StageIndex {
     let mut pattern = MatcherIndexBuilder::default();
     let mut regex = MatcherIndexBuilder::default();
@@ -673,16 +851,27 @@ fn build_stage(extension: &Extension, phase: Stage) -> StageIndex {
                 rule: rule_index,
             };
             let ngrams = rule.filter.required_ngrams().to_vec();
-            let target = if matches!(rule.filter, Filter::Regex(_)) {
+            let domains = if rule.request_domains.is_empty() {
+                if rule.initiator_domains.is_empty() {
+                    DomainKey::None
+                } else {
+                    DomainKey::Initiator(rule.initiator_domains.domains())
+                }
+            } else {
+                DomainKey::Request(rule.request_domains.domains())
+            };
+            let target = if matches!(rule.filter, Filter::Regex { .. }) {
                 &mut regex
             } else {
                 &mut pattern
             };
             match rule.action() {
-                Action::ModifyHeaders { .. } => target.modify_headers.push((reference, ngrams)),
-                Action::AllowAllRequests => target.allow_all.push((reference, ngrams)),
+                Action::ModifyHeaders { .. } => {
+                    target.modify_headers.push((reference, ngrams, domains));
+                }
+                Action::AllowAllRequests => target.allow_all.push((reference, ngrams, domains)),
                 Action::Block | Action::Allow | Action::Redirect(_) | Action::UpgradeScheme => {
-                    target.actions.push((reference, ngrams));
+                    target.actions.push((reference, ngrams, domains));
                 }
             }
         }
@@ -694,13 +883,13 @@ fn build_stage(extension: &Extension, phase: Stage) -> StageIndex {
 }
 
 #[derive(Default)]
-struct MatcherIndexBuilder {
-    actions: Vec<(RuleRef, Vec<u64>)>,
-    allow_all: Vec<(RuleRef, Vec<u64>)>,
-    modify_headers: Vec<(RuleRef, Vec<u64>)>,
+struct MatcherIndexBuilder<'a> {
+    actions: Vec<(RuleRef, Vec<u64>, DomainKey<'a>)>,
+    allow_all: Vec<(RuleRef, Vec<u64>, DomainKey<'a>)>,
+    modify_headers: Vec<(RuleRef, Vec<u64>, DomainKey<'a>)>,
 }
 
-impl MatcherIndexBuilder {
+impl MatcherIndexBuilder<'_> {
     fn build(self) -> MatcherIndex {
         MatcherIndex {
             actions: PatternIndex::build(self.actions),
@@ -751,10 +940,10 @@ fn build_action(
 
 fn redirect_url(rule: &Rule, redirect: &Redirect, request_url: &Url) -> Option<Url> {
     match redirect {
-        Redirect::Url(url) | Redirect::ExtensionPath(url) => Some(url.clone()),
+        Redirect::Url(url) | Redirect::ExtensionPath { url, .. } => Some(url.clone()),
         Redirect::Transform(transform) => transform_url(transform, request_url),
         Redirect::RegexSubstitution(rewrite) => {
-            let Filter::Regex(regex) = &rule.filter else {
+            let Filter::Regex { regex, .. } = &rule.filter else {
                 return None;
             };
             let replaced = regex.replace_first(request_url.as_str(), rewrite)?;
@@ -860,6 +1049,7 @@ fn header_record(
     };
     HeaderOperationRecord {
         extension_id: extension.id,
+        install_order: extension.install_order,
         rule_id: rule.id(),
         index_priority: rule.index_priority,
         header: info.header.clone(),

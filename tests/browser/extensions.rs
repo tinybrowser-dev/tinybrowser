@@ -8,11 +8,11 @@ use browser::{
     InstallLifetime, NativeOptions, ProcessCarrier, ProcessCarrierOptions, Profile,
     ProfilePersistence, RendererSandbox, TransportConfig,
 };
-use extensions::{ExtensionId, FileMap, PackagePath, Permission, UnpackedRootPath};
+use extensions::{ExtensionId, FileMap, MatchPattern, PackagePath, Permission, UnpackedRootPath};
 use logging::Level;
 use serde_json::json;
 
-use crate::fixture::{Fixture, TestServer, attach, evaluate, load_page, ok};
+use crate::fixture::{Fixture, PIXEL, TestServer, attach, evaluate, load_page, ok, request_header};
 
 const ROOT: &str = "/tmp/tinybrowser-e2e-extension";
 
@@ -765,5 +765,115 @@ fn the_cli_installs_an_archive_and_a_listed_grant_through_a_daemon_and_both_pers
     assert_eq!(
         evaluate(&mut client, &session, "document.title"),
         json!("Archive page")
+    );
+}
+
+fn dnr_files(redirect_url: &str) -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "DNR Fixture", "version": "1.0",
+            "permissions": ["declarativeNetRequest"],
+            "host_permissions": ["<all_urls>"],
+            "declarative_net_request": {"rule_resources": [
+                {"id": "main", "enabled": true, "path": "rules.json"}
+            ]}}"#,
+    );
+    insert(
+        &mut files,
+        "rules.json",
+        format!(
+            r#"[
+                {{"id": 1, "priority": 1, "action": {{"type": "block"}},
+                  "condition": {{"urlFilter": "/blocked.js", "resourceTypes": ["script"]}}}},
+                {{"id": 2, "priority": 1,
+                  "action": {{"type": "redirect", "redirect": {{"url": "{redirect_url}"}}}},
+                  "condition": {{"urlFilter": "/original.png", "resourceTypes": ["image"]}}}},
+                {{"id": 3, "priority": 1,
+                  "action": {{"type": "modifyHeaders",
+                             "requestHeaders": [{{"header": "x-dnr", "operation": "remove"}}]}},
+                  "condition": {{"urlFilter": "/header"}}}}
+            ]"#
+        )
+        .as_bytes(),
+    );
+    files
+}
+
+fn install_dnr(fixture: &Fixture, redirect_url: &str) -> ExtensionId {
+    install_with(
+        fixture,
+        dnr_files(redirect_url),
+        GrantedPermissions::new(
+            [Permission::DeclarativeNetRequest],
+            [MatchPattern::parse("<all_urls>").expect("pattern")],
+        ),
+    )
+}
+
+#[test]
+fn declarative_rules_block_redirect_and_strip_headers_before_the_network() {
+    let mut fixture = Fixture::new("tinybrowser-extension-dnr");
+    let server = TestServer::start(
+        vec![
+            (
+                "/page",
+                ok(
+                    "text/html",
+                    b"<!doctype html><title>DNR</title><script src=\"/blocked.js\"></script><script src=\"/allowed.js\"></script><img src=\"/original.png\"><script>fetch('/header', {headers: {'x-dnr': 'gone', 'x-keep': 'yes'}})</script>",
+                ),
+            ),
+            (
+                "/allowed.js",
+                ok(
+                    "text/javascript",
+                    b"document.documentElement.dataset.allowed = 'yes';",
+                ),
+            ),
+            ("/redirected.png", ok("image/png", PIXEL)),
+            ("/header", ok("text/plain", b"ok")),
+        ],
+        None,
+    );
+    let redirect = format!("http://{}/redirected.png", server.address());
+    let _ = install_dnr(&fixture, &redirect);
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let page = format!("http://{}/page", server.address());
+    let session = load_page(&mut client, &page, Duration::from_secs(10));
+
+    let _ = server.wait("/allowed.js");
+    assert!(
+        !server.requested("/blocked.js"),
+        "a blocked script never reaches the server"
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "document.documentElement.dataset.allowed"
+        ),
+        json!("yes"),
+        "the allowed script still runs"
+    );
+
+    let _ = server.wait("/redirected.png");
+    assert!(
+        !server.requested("/original.png"),
+        "the redirect is applied before the request leaves the browser"
+    );
+
+    let head = server.wait("/header");
+    assert_eq!(
+        request_header(&head, "x-dnr"),
+        None,
+        "the extension removed the request header"
+    );
+    assert_eq!(
+        request_header(&head, "x-keep"),
+        Some("yes"),
+        "the page's other header still arrives"
     );
 }

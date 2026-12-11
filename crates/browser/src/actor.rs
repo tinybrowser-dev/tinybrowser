@@ -26,7 +26,7 @@ use crate::history::{
 };
 use crate::manager::RendererProcessManager;
 use crate::navigable::NavigableUrl;
-use crate::network::{NavBody, NavOutcome, TabNetworkHandle, dial_failure};
+use crate::network::{DnrDocument, NavBody, NavOutcome, TabNetworkHandle, dial_failure};
 use crate::prompt::{PromptBehavior, PromptBroker};
 use crate::site::Site;
 
@@ -1353,7 +1353,13 @@ impl Tab {
         }
         let previous_main = self.tabs.main_document(self.id);
         if let Err(error) = self
-            .mount(&site, &url, MainSpace::Set(net::AddressSpace::Local), mount)
+            .mount(
+                &site,
+                &url,
+                MainSpace::Set(net::AddressSpace::Local),
+                mount,
+                None,
+            )
             .await
         {
             if let Err(restore) = self.tabs.restore_main_document(self.id, previous_main) {
@@ -1472,7 +1478,13 @@ impl Tab {
         };
         let previous_main = self.tabs.main_document(self.id);
         if let Err(error) = self
-            .mount(&site, &url, MainSpace::Set(net::AddressSpace::Local), mount)
+            .mount(
+                &site,
+                &url,
+                MainSpace::Set(net::AddressSpace::Local),
+                mount,
+                None,
+            )
             .await
         {
             if let Err(restore) = self.tabs.restore_main_document(self.id, previous_main) {
@@ -1649,6 +1661,7 @@ impl Tab {
         url: &Url,
         space: MainSpace,
         mount: Mount,
+        dnr: Option<Box<DnrDocument>>,
     ) -> Result<(), TabError> {
         let inherited = self.inherited_main_space();
         self.ensure_renderer(site).await?;
@@ -1660,6 +1673,8 @@ impl Tab {
         let generation = self.mount_generation;
         self.tabs
             .commit_main_document(self.id, url, MainSpace::Set(space.resolve(inherited)))?;
+        let previous_dnr = self.network.dnr_take_tab_state();
+        self.commit_dnr_document(dnr);
         let result = self
             .renderer
             .as_ref()
@@ -1670,9 +1685,23 @@ impl Tab {
         if result.is_ok() {
             self.renderer_mounted();
         } else {
+            self.network.dnr_restore_tab_state(previous_dnr);
             self.drop_renderer();
         }
         result
+    }
+
+    fn commit_dnr_document(&self, document: Option<Box<DnrDocument>>) {
+        match document {
+            Some(document) => self.network.dnr_record_document(
+                FrameId::MAIN,
+                None,
+                dnr::DocumentKind::Committed,
+                &document.request,
+                &document.headers,
+            ),
+            None => self.network.dnr_reset_tab(),
+        }
     }
 
     async fn mount_stream(
@@ -1681,6 +1710,7 @@ impl Tab {
         url: &Url,
         space: MainSpace,
         mount: Mount,
+        dnr: Option<Box<DnrDocument>>,
         body: NavBody,
     ) -> Result<Vec<u8>, TabError> {
         match body {
@@ -1694,6 +1724,7 @@ impl Tab {
                         body: bytes,
                         ..mount
                     },
+                    dnr,
                 )
                 .await?;
                 Ok(captured)
@@ -1712,59 +1743,75 @@ impl Tab {
                     url,
                     MainSpace::Set(space.resolve(inherited)),
                 )?;
-                let renderer = self.renderer.as_ref().ok_or(TabError::ActorStopped)?;
-                let stream = match renderer
-                    .start_response(FrameId::MAIN, generation, &mount)
-                    .await
-                {
-                    Ok(stream) => stream,
-                    Err(error) => {
+                let previous_dnr = self.network.dnr_take_tab_state();
+                self.commit_dnr_document(dnr);
+                let result = self
+                    .stream_main_document(generation, &mount, &mut body)
+                    .await;
+                if result.is_err() {
+                    self.network.dnr_restore_tab_state(previous_dnr);
+                }
+                result
+            }
+        }
+    }
+
+    async fn stream_main_document(
+        &mut self,
+        generation: u64,
+        mount: &Mount,
+        body: &mut net::Body,
+    ) -> Result<Vec<u8>, TabError> {
+        let renderer = self.renderer.as_ref().ok_or(TabError::ActorStopped)?;
+        let stream = match renderer
+            .start_response(FrameId::MAIN, generation, mount)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.drop_renderer();
+                return Err(error);
+            }
+        };
+        let mut received = 0usize;
+        let capture_body = self.network.broker().is_active() || self.subscribers.has_subscribers();
+        let mut captured = Vec::new();
+        loop {
+            match body.read_chunk().await {
+                Ok(Some(chunk)) => {
+                    received = received.saturating_add(chunk.len());
+                    if received > MAX_RESPONSE_BODY_BYTES {
+                        let _ = stream.abort(DialFailure::Limit).await;
+                        self.drop_renderer();
+                        return Err(renderer_unavailable(&format!(
+                            "navigation body exceeds {MAX_RESPONSE_BODY_BYTES} bytes ({received} received)"
+                        )));
+                    }
+                    if capture_body {
+                        captured.extend_from_slice(&chunk);
+                    }
+                    if let Err(error) = stream.write(chunk).await {
+                        drop(stream);
                         self.drop_renderer();
                         return Err(error);
                     }
-                };
-                let mut received = 0usize;
-                let capture_body =
-                    self.network.broker().is_active() || self.subscribers.has_subscribers();
-                let mut captured = Vec::new();
-                loop {
-                    match body.read_chunk().await {
-                        Ok(Some(chunk)) => {
-                            received = received.saturating_add(chunk.len());
-                            if received > MAX_RESPONSE_BODY_BYTES {
-                                let _ = stream.abort(DialFailure::Limit).await;
-                                self.drop_renderer();
-                                return Err(renderer_unavailable(&format!(
-                                    "navigation body exceeds {MAX_RESPONSE_BODY_BYTES} bytes ({received} received)"
-                                )));
-                            }
-                            if capture_body {
-                                captured.extend_from_slice(&chunk);
-                            }
-                            if let Err(error) = stream.write(chunk).await {
-                                drop(stream);
-                                self.drop_renderer();
-                                return Err(error);
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            let failure = dial_failure(&error);
-                            let _ = stream.abort(failure).await;
-                            self.drop_renderer();
-                            return Err(renderer_unavailable(&error.to_string()));
-                        }
-                    }
                 }
-                let result = stream.finish().await.and_then(reply_unit);
-                if result.is_ok() {
-                    self.renderer_mounted();
-                } else {
+                Ok(None) => break,
+                Err(error) => {
+                    let failure = dial_failure(&error);
+                    let _ = stream.abort(failure).await;
                     self.drop_renderer();
+                    return Err(renderer_unavailable(&error.to_string()));
                 }
-                result.map(|()| captured)
             }
         }
+        let result = stream.finish().await.and_then(reply_unit);
+        if result.is_ok() {
+            self.renderer_mounted();
+        } else {
+            self.drop_renderer();
+        }
+        result.map(|()| captured)
     }
 
     fn drop_renderer(&mut self) {
@@ -1928,7 +1975,7 @@ impl Tab {
         let site = Site::for_url(&url)
             .or_else(|| self.site.clone())
             .unwrap_or_else(|| Site::opaque(self.id));
-        self.mount(&site, &url, space, mount).await
+        self.mount(&site, &url, space, mount, None).await
     }
 
     // https://fetch.spec.whatwg.org/#data-url-processor
@@ -2042,7 +2089,10 @@ impl Tab {
             tab: state,
             body,
         };
-        if let Err(error) = self.mount(&site, &url, MainSpace::Inherit, mount).await {
+        if let Err(error) = self
+            .mount(&site, &url, MainSpace::Inherit, mount, None)
+            .await
+        {
             drop(names);
             if let Err(error) = self.tabs.restore_main_document(self.id, previous_main) {
                 logging::debug!(target: "browser::tab", "document restore skipped: {error}");
@@ -2409,6 +2459,7 @@ impl Tab {
             }
         };
         let previous_main = self.tabs.main_document(self.id);
+        let dnr = outcome.dnr.take();
         let body = match self
             .mount_stream(
                 &site,
@@ -2419,6 +2470,7 @@ impl Tab {
                     tab: state,
                     body: Vec::new(),
                 },
+                dnr,
                 outcome.body,
             )
             .await

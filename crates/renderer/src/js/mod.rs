@@ -287,6 +287,8 @@ pub(crate) struct DialOptions {
     pub(crate) cache: crate::protocol::RequestCache,
     pub(crate) delivery: crate::protocol::BodyDelivery,
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
+    // https://w3c.github.io/beacon/#sec-sendBeacon-method
+    pub(crate) beacon: bool,
 }
 
 impl DialOptions {
@@ -364,6 +366,7 @@ impl DialOptions {
             cache,
             delivery,
             referrer_policy,
+            beacon: options.get::<_, Option<bool>>("beacon")?.unwrap_or(false),
         })
     }
 }

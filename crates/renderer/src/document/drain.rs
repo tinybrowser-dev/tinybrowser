@@ -846,7 +846,11 @@ impl Document {
                 id: fetch.js_id,
                 realm: fetch.realm,
             },
-            crate::protocol::RequestPolicy::Fetch(fetch.options.cors),
+            if fetch.options.beacon {
+                crate::protocol::RequestPolicy::Ping(fetch.options.cors)
+            } else {
+                crate::protocol::RequestPolicy::Fetch(fetch.options.cors)
+            },
             &url,
             &self.dial_initiator(),
         );

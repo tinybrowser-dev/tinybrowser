@@ -151,6 +151,19 @@ pub enum Method {
 }
 
 impl Method {
+    pub const ALL: [Self; 10] = [
+        Self::NonHttp,
+        Self::Connect,
+        Self::Delete,
+        Self::Get,
+        Self::Head,
+        Self::Options,
+        Self::Patch,
+        Self::Post,
+        Self::Put,
+        Self::Other,
+    ];
+
     pub(crate) const fn bit(self) -> MethodMask {
         1 << (self as MethodMask)
     }
@@ -215,7 +228,7 @@ pub enum DomainType {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModifyHeaderInfo {
     pub(crate) header: String,
     pub(crate) action: HeaderOperation,
@@ -223,7 +236,7 @@ pub struct ModifyHeaderInfo {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-QueryKeyValue
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QueryParam {
     pub(crate) key: String,
     pub(crate) value: String,
@@ -231,14 +244,14 @@ pub struct QueryParam {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-QueryTransform
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueryTransform {
     pub(crate) remove: Vec<String>,
     pub(crate) add_or_replace: Vec<QueryParam>,
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-URLTransform
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UrlTransform {
     pub(crate) scheme: Option<String>,
     pub(crate) host: Option<String>,
@@ -250,19 +263,19 @@ pub struct UrlTransform {
     pub(crate) password: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PortChange {
     Clear,
     Set(u16),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ComponentChange {
     Clear,
     Set(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum QueryChange {
     Clear,
     Set(String),
@@ -270,16 +283,16 @@ pub(crate) enum QueryChange {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-Redirect
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Redirect {
     Url(Url),
-    ExtensionPath(Url),
+    ExtensionPath { url: Url, path: String },
     Transform(UrlTransform),
     RegexSubstitution(String),
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-RuleAction
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Block,
     Allow,
@@ -306,7 +319,7 @@ impl Action {
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:components/url_pattern_index/url_pattern.cc;l=80 — domains match a host that equals the entry or is a subdomain of it
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DomainList {
     domains: Vec<String>,
 }
@@ -323,7 +336,7 @@ impl DomainList {
                 trimmed.to_ascii_lowercase()
             })
             .collect();
-        domains.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        domains.sort();
         domains.dedup();
         Self { domains }
     }
@@ -332,28 +345,35 @@ impl DomainList {
         self.domains.is_empty()
     }
 
+    pub(crate) fn domains(&self) -> &[String] {
+        &self.domains
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:net/base/url_util.cc;l=693 — `DomainIs` matches the host itself or any label-aligned suffix
     pub(crate) fn longest_match(&self, host: &str) -> usize {
-        let host = host.trim_end_matches('.');
-        if host.is_empty() {
+        if self.domains.is_empty() {
             return 0;
         }
-        self.domains
-            .iter()
-            .find(|domain| domain_is(host, domain))
-            .map_or(0, String::len)
+        let mut remaining = host.trim_end_matches('.');
+        while !remaining.is_empty() {
+            if self
+                .domains
+                .binary_search_by(|domain| domain.as_str().cmp(remaining))
+                .is_ok()
+            {
+                return remaining.len();
+            }
+            match remaining.find('.') {
+                Some(dot) => remaining = &remaining[dot + 1..],
+                None => break,
+            }
+        }
+        0
     }
 }
 
-// https://source.chromium.org/chromium/chromium/src/+/main:net/base/url_util.cc;l=693 — `DomainIs` compares dot-separated labels, never raw suffixes
-fn domain_is(host: &str, domain: &str) -> bool {
-    host == domain
-        || host
-            .strip_suffix(domain)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
-
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-HeaderInfo
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeaderCondition {
     header: String,
     values: Vec<ValuePattern>,
@@ -402,31 +422,39 @@ impl HeaderCondition {
         &self.header
     }
 
+    pub(crate) fn values(&self) -> &[ValuePattern] {
+        &self.values
+    }
+
+    pub(crate) fn excluded_values(&self) -> &[ValuePattern] {
+        &self.excluded_values
+    }
+
     pub(crate) fn has_no_value_conditions(&self) -> bool {
         self.values.is_empty() && self.excluded_values.is_empty()
     }
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/indexed_rule.cc;l=275 — the filter is parsed once into an anchor/pattern pair
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Filter {
     All,
-    Pattern(UrlFilter),
-    Regex(Regex),
+    Pattern { source: String, filter: UrlFilter },
+    Regex { source: String, regex: Regex },
 }
 
 impl Filter {
     pub(crate) fn required_ngrams(&self) -> &[u64] {
         match self {
             Self::All => &[],
-            Self::Pattern(filter) => filter.required_ngrams(),
-            Self::Regex(regex) => regex.required_ngrams(),
+            Self::Pattern { filter, .. } => filter.required_ngrams(),
+            Self::Regex { regex, .. } => regex.required_ngrams(),
         }
     }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-Rule
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Rule {
     pub(crate) id: RuleId,
     pub(crate) priority: u32,
@@ -462,6 +490,21 @@ impl Rule {
     #[must_use]
     pub fn action(&self) -> &Action {
         &self.action
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rules-that-use-regular-expressions
+    #[must_use]
+    pub fn uses_regex(&self) -> bool {
+        matches!(self.filter, Filter::Regex { .. })
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#safe_rules
+    #[must_use]
+    pub fn is_safe(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Block | Action::Allow | Action::AllowAllRequests | Action::UpgradeScheme
+        )
     }
 
     pub(crate) fn has_response_header_conditions(&self) -> bool {
@@ -504,8 +547,8 @@ impl Rule {
         }
         let url_matches = match &self.filter {
             Filter::All => true,
-            Filter::Pattern(filter) => filter.matches(input),
-            Filter::Regex(regex) => {
+            Filter::Pattern { filter, .. } => filter.matches(input),
+            Filter::Regex { regex, .. } => {
                 if regex.is_case_sensitive() {
                     regex.is_match(input.spec.as_bytes())
                 } else {

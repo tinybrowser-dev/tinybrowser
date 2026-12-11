@@ -39,9 +39,10 @@ pub use csp::{CspHeaders, RedirectGate, RequestCheck, integrity_verifies};
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
     AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
-    DialOutcome, DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest,
-    RequestCache, RequestPolicy, RequestTimeout, ResponseBody, SandboxFlag, SandboxFlags,
-    SerializedOrigin, StreamId, classify_ip, cross_origin_credentials,
+    DialOutcome, DialRequest, FrameId, HeaderModification, HeaderModificationOperation,
+    MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest, RequestCache, RequestPolicy,
+    RequestTimeout, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId,
+    classify_ip, cross_origin_credentials,
 };
 pub use identity::{
     Brand, CHROME_FULL_VERSION, ClientHints, Identity, IdentitySpec, InvalidIdentity, LanguageTag,

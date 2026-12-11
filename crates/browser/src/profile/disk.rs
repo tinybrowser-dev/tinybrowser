@@ -322,7 +322,24 @@ fn load_extension(directory: &std::path::Path) -> io::Result<StoredExtension> {
     let files = read_extension_files(&directory.join("files"))?;
     let package = ::extensions::ExtensionPackage::from_installed_files(metadata.id, files)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let dnr = crate::extension::ExtensionDnr::for_package(
+        &package,
+        metadata.granted.api(),
+        metadata.granted.hosts(),
+        0,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    match fs::read(directory.join("dnr")) {
+        Ok(bytes) => {
+            let persisted = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            dnr.restore(&persisted);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     Ok(StoredExtension {
+        dnr: std::sync::Arc::new(dnr),
         package: std::sync::Arc::new(package),
         granted: metadata.granted,
         lifetime: InstallLifetime::Persistent,
@@ -421,6 +438,9 @@ fn write_extension(
         &temporary.join("meta"),
         encode_extension_meta(extension).as_bytes(),
     )?;
+    let dnr = serde_json::to_vec(&extension.dnr.persisted())
+        .expect("the declarative net request state serializes");
+    write_private(&temporary.join("dnr"), &dnr)?;
     let files = temporary.join("files");
     for (path, bytes) in extension.package.files().iter() {
         let target = files.join(path.as_str());
@@ -818,12 +838,15 @@ mod tests {
 
         use crate::extension::GrantedPermissions;
 
+        let package = test_support::package();
+        let granted = GrantedPermissions::new(
+            [Permission::Scripting, Permission::Storage],
+            [MatchPattern::parse("https://a.test/*").expect("pattern")],
+        );
         StoredExtension {
-            package: Arc::new(test_support::package()),
-            granted: GrantedPermissions::new(
-                [Permission::Scripting, Permission::Storage],
-                [MatchPattern::parse("https://a.test/*").expect("pattern")],
-            ),
+            dnr: test_support::dnr(&package, &granted),
+            package: Arc::new(package),
+            granted,
             lifetime,
             source: ExtensionSourceKind::Unpacked,
         }

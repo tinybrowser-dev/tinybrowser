@@ -690,6 +690,15 @@ impl BrowserContext {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .forget_tab(tab);
+        self.default_partition.network.dnr_forget_tab(tab);
+        for partition in self
+            .ephemeral
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            partition.network.dnr_forget_tab(tab);
+        }
     }
 
     pub(crate) async fn persist(&self) -> io::Result<()> {

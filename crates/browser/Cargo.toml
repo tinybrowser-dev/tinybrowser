@@ -15,6 +15,7 @@ vendored-tls = ["net/vendored-tls"]
 net = { workspace = true }
 dial = { workspace = true }
 extensions = { workspace = true }
+dnr = { workspace = true }
 renderer = { workspace = true }
 rt = { workspace = true }
 service-workers = { workspace = true }

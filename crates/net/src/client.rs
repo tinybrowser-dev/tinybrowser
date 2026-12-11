@@ -359,9 +359,10 @@ impl Agent {
         probe.destination = request.destination;
         probe.partition_key = request.partition_key.clone();
         probe.same_site_cookie_policy = SameSiteCookiePolicy::All;
-        let cookie_header = self
-            .outbound_cookies(&probe)
-            .map(|(header, _records)| header);
+        let cookie_header = request.cookie_header.clone().or_else(|| {
+            self.outbound_cookies(&probe)
+                .map(|(header, _records)| header)
+        });
         let mut budget = self.call_budget();
         if let Some(deadline) = request.deadline {
             budget.tighten_global(deadline);
@@ -374,6 +375,7 @@ impl Agent {
                     origin: request.origin.ascii_serialization(),
                     protocols: request.protocols,
                     cookie_header,
+                    header_modifications: request.header_modifications,
                     initiator_space: request.initiator_space,
                     destination: request.destination,
                     owner: request.owner,

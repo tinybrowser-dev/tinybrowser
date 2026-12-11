@@ -316,6 +316,8 @@ pub enum DialFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DialKind {
     JsFetch,
+    // https://w3c.github.io/beacon/#sec-sendBeacon-method
+    Ping,
     ClassicScript,
     ModuleScript,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
@@ -576,6 +578,26 @@ pub struct DialRequest {
     // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
     #[serde(default)]
     pub cookie_header: Option<String>,
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch — an internal redirect keeps the original initiator for cookies but taints the request origin, so the Origin header becomes null
+    #[serde(default)]
+    pub origin_tainted: bool,
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied after the Fetch header guard, because Chrome changes the outgoing request below the fetch layer
+    #[serde(default)]
+    pub header_modifications: Vec<HeaderModification>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HeaderModificationOperation {
+    Append,
+    Set,
+    Remove,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeaderModification {
+    pub name: String,
+    pub operation: HeaderModificationOperation,
+    pub value: Option<String>,
 }
 
 impl DialRequest {
@@ -585,6 +607,7 @@ impl DialRequest {
         let destination = match policy {
             RequestPolicy::FrameLoad => Destination::Iframe,
             RequestPolicy::Fetch(_)
+            | RequestPolicy::Ping(_)
             | RequestPolicy::ClassicScript { .. }
             | RequestPolicy::WorkerScript
             | RequestPolicy::ModuleWorkerScript { .. }
@@ -618,6 +641,8 @@ impl DialRequest {
             partition_key: None,
             destination,
             cookie_header: None,
+            origin_tainted: false,
+            header_modifications: Vec::new(),
         }
     }
 }
@@ -710,6 +735,8 @@ pub struct CorsRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestPolicy {
     Fetch(CorsRequest),
+    // https://w3c.github.io/beacon/#sec-sendBeacon-method
+    Ping(CorsRequest),
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#create-a-potential-cors-request
     ClassicScript {
         crossorigin: Option<CrossOrigin>,
@@ -745,6 +772,7 @@ impl RequestPolicy {
     pub fn kind(self) -> DialKind {
         match self {
             Self::Fetch(_) => DialKind::JsFetch,
+            Self::Ping(_) => DialKind::Ping,
             Self::ClassicScript { .. } | Self::WorkerScript => DialKind::ClassicScript,
             Self::ModuleScript { .. } | Self::ModuleWorkerScript { .. } => DialKind::ModuleScript,
             Self::Stylesheet { .. } => DialKind::Stylesheet,
@@ -758,7 +786,7 @@ impl RequestPolicy {
     #[must_use]
     pub fn cors(self) -> crate::cors::CorsParameters {
         match self {
-            Self::Fetch(cors) => crate::cors::CorsParameters {
+            Self::Fetch(cors) | Self::Ping(cors) => crate::cors::CorsParameters {
                 mode: cors.mode.request_mode(),
                 credentials: cors.credentials,
                 redirect: cors.redirect,
@@ -797,7 +825,7 @@ impl RequestPolicy {
     // https://fetch.spec.whatwg.org/#concept-internal-response
     #[must_use]
     pub fn exposes_response(self) -> bool {
-        matches!(self, Self::Fetch(_))
+        matches!(self, Self::Fetch(_) | Self::Ping(_))
     }
 }
 
@@ -887,6 +915,26 @@ pub struct DialOutcome {
 }
 
 impl DialOutcome {
+    // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque-redirect
+    #[must_use]
+    pub fn opaque_redirect(url: Url, final_method: crate::Method) -> Self {
+        Self {
+            status: 0,
+            status_text: String::new(),
+            final_url: url,
+            final_method,
+            content_type: None,
+            headers: Vec::new(),
+            body: ResponseBody::Bytes(Vec::new()),
+            response_type: crate::cors::ResponseType::OpaqueRedirect,
+            crossed_origin: false,
+            redirect_count: 0,
+            cookies_stored: false,
+            referrer: None,
+            address_space: AddressSpace::Public,
+        }
+    }
+
     // https://w3c.github.io/webappsec-csp/#should-block-response
     #[must_use]
     pub fn blocked_by_csp(url: Url) -> Self {
