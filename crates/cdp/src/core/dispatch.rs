@@ -62,6 +62,7 @@ pub(crate) enum Handler {
     StorageGetCookies,
     StorageSetCookies,
     StorageClearCookies,
+    Extensions(ExtensionsHandler),
     Page(PageHandler),
     Browser(BrowserHandler),
 }
@@ -127,6 +128,18 @@ pub(crate) enum BrowserHandler {
     AttachToTarget,
     AttachToBrowserTarget,
     DetachFromTarget,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExtensionsHandler {
+    LoadUnpacked,
+    Uninstall,
+    TriggerAction,
+    GetExtensions,
+    GetStorageItems,
+    SetStorageItems,
+    RemoveStorageItems,
+    ClearStorageItems,
 }
 
 #[derive(Clone, Copy)]
@@ -798,6 +811,47 @@ const ROUTES: &[Route] = &[
         target: TargetClass::Page,
         handler: Handler::Page(PageHandler::Script(ScriptMethod::ClearGeolocationOverride)),
     },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Extensions — Chrome exposes the domain only when an extension is loaded; we always route it so a client can install the first one
+    Route {
+        method: "Extensions.loadUnpacked",
+        target: TargetClass::Both,
+        handler: Handler::Extensions(ExtensionsHandler::LoadUnpacked),
+    },
+    Route {
+        method: "Extensions.uninstall",
+        target: TargetClass::Both,
+        handler: Handler::Extensions(ExtensionsHandler::Uninstall),
+    },
+    Route {
+        method: "Extensions.triggerAction",
+        target: TargetClass::Both,
+        handler: Handler::Extensions(ExtensionsHandler::TriggerAction),
+    },
+    Route {
+        method: "Extensions.getExtensions",
+        target: TargetClass::Both,
+        handler: Handler::Extensions(ExtensionsHandler::GetExtensions),
+    },
+    Route {
+        method: "Extensions.getStorageItems",
+        target: TargetClass::Both,
+        handler: Handler::Extensions(ExtensionsHandler::GetStorageItems),
+    },
+    Route {
+        method: "Extensions.setStorageItems",
+        target: TargetClass::Both,
+        handler: Handler::Extensions(ExtensionsHandler::SetStorageItems),
+    },
+    Route {
+        method: "Extensions.removeStorageItems",
+        target: TargetClass::Both,
+        handler: Handler::Extensions(ExtensionsHandler::RemoveStorageItems),
+    },
+    Route {
+        method: "Extensions.clearStorageItems",
+        target: TargetClass::Both,
+        handler: Handler::Extensions(ExtensionsHandler::ClearStorageItems),
+    },
     Route {
         method: "Overlay.enable",
         target: TargetClass::Both,
@@ -903,6 +957,136 @@ pub(crate) async fn run_script(
         ScriptMethod::CssGetComputedStyleForNode => css_computed_style(tab, params).await,
         ScriptMethod::AccessibilityGetFullAxTree => accessibility_full_tree(tab).await,
     }
+}
+
+pub(crate) async fn extensions(
+    handler: ExtensionsHandler,
+    params: RawParams<'_>,
+    browser: &BrowserHandle,
+    files: Arc<dyn FileReader>,
+) -> Result<Value, DispatchError> {
+    match handler {
+        // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked
+        ExtensionsHandler::LoadUnpacked => {
+            let params: crate::core::params::LoadUnpacked = params.parse()?;
+            if params.enable_in_incognito == Some(true) {
+                return Err(DispatchError::Failed(
+                    "Extensions.loadUnpacked enableInIncognito is not supported by the CDP surface"
+                        .to_owned(),
+                ));
+            }
+            let source = files
+                .read_unpacked_extension(params.path)
+                .await
+                .map_err(|error| DispatchError::Failed(format!("{error:?}")))?;
+            let id = browser
+                .install_extension_declared(source, browser::InstallLifetime::Session)
+                .await
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            Ok(json!({ "id": id.to_string() }))
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-uninstall
+        ExtensionsHandler::Uninstall => {
+            let params: crate::core::params::ExtensionId = params.parse()?;
+            let id = extension_id(&params.id)?;
+            browser
+                .uninstall_extension(id)
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            Ok(json!({}))
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction
+        ExtensionsHandler::TriggerAction => {
+            let params: crate::core::params::TriggerAction = params.parse()?;
+            let id = extension_id(&params.id)?;
+            let tab = target_id(&params.target_id)?;
+            match browser.trigger_extension_action(id, tab).await {
+                Ok(browser::ExtensionActionResult::Popup(popup)) => {
+                    Ok(json!({ "targetId": popup.id().to_string() }))
+                }
+                Ok(browser::ExtensionActionResult::Clicked(click)) => Ok(json!({
+                    "targetId": Value::Null,
+                    "clicked": true,
+                    "extension": click.extension.to_string(),
+                    "tabId": click.tab.to_string(),
+                })),
+                Err(error) => Err(DispatchError::Failed(error.to_string())),
+            }
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getExtensions
+        ExtensionsHandler::GetExtensions => {
+            let extensions: Vec<Value> = browser
+                .extensions()
+                .into_iter()
+                .map(|extension| {
+                    json!({
+                        "id": extension.id.to_string(),
+                        "name": extension.name,
+                        "version": extension.version.as_str(),
+                        "enabled": true,
+                    })
+                })
+                .collect();
+            Ok(json!({ "extensions": extensions }))
+        }
+        ExtensionsHandler::GetStorageItems
+        | ExtensionsHandler::SetStorageItems
+        | ExtensionsHandler::RemoveStorageItems
+        | ExtensionsHandler::ClearStorageItems => {
+            let params: crate::core::params::ExtensionStorage = params.parse()?;
+            let id = extension_id(&params.id)?;
+            let area =
+                crate::core::params::StorageArea::parse(&params.storage_area).ok_or_else(|| {
+                    DispatchError::InvalidParams(format!("storageArea: {}", params.storage_area))
+                })?;
+            validate_storage_params(handler, &params)?;
+            if !browser.has_extension(id) {
+                return Err(DispatchError::Failed(format!(
+                    "no extension {id} is installed"
+                )));
+            }
+            Err(storage_area_unavailable(area.name()))
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/storage — the extension storage areas land with #576
+fn storage_area_unavailable(area: &str) -> DispatchError {
+    DispatchError::Failed(format!(
+        "chrome.storage.{area} is not available in this build; extension storage is tracked in #576"
+    ))
+}
+
+fn validate_storage_params(
+    handler: ExtensionsHandler,
+    params: &crate::core::params::ExtensionStorage,
+) -> Result<(), DispatchError> {
+    match handler {
+        ExtensionsHandler::GetStorageItems | ExtensionsHandler::ClearStorageItems => {
+            let _ = &params.keys;
+            Ok(())
+        }
+        ExtensionsHandler::SetStorageItems => {
+            if params.values.is_none() {
+                return Err(DispatchError::InvalidParams("values".to_owned()));
+            }
+            Ok(())
+        }
+        ExtensionsHandler::RemoveStorageItems => {
+            if params.keys.is_none() {
+                return Err(DispatchError::InvalidParams("keys".to_owned()));
+            }
+            Ok(())
+        }
+        ExtensionsHandler::LoadUnpacked
+        | ExtensionsHandler::Uninstall
+        | ExtensionsHandler::TriggerAction
+        | ExtensionsHandler::GetExtensions => Ok(()),
+    }
+}
+
+fn extension_id(raw: &str) -> Result<browser::ExtensionId, DispatchError> {
+    browser::ExtensionId::parse(raw)
+        .map_err(|error| DispatchError::InvalidParams(error.to_string()))
 }
 
 pub(crate) fn cdp_frame_id(tab: TabId, frame: FrameId) -> String {

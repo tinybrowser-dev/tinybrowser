@@ -8,7 +8,10 @@ use browser::{BrowserHandle, TabHandle, TabId};
 use cdp::{FileReadError, FileReader, Flow, Session, page_targets};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use webdriver::{Connection, Core, Endpoint, UploadFuture, Uploads};
+use webdriver::{
+    Connection, Core, Endpoint, ExtensionSourceError, ExtensionSourceFuture, ExtensionSources,
+    UploadFuture, Uploads,
+};
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
     GuestCdpSession, GuestWebdriverCore, WebdriverClassicResult, WebdriverHttpReply,
@@ -75,6 +78,21 @@ impl FileReader for HostFiles {
         Box::pin(async {
             Err(FileReadError::Failed(
                 "the wasm host cannot read files".to_owned(),
+            ))
+        })
+    }
+
+    fn read_unpacked_extension(
+        &self,
+        _path: String,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<browser::ExtensionInstallSource, FileReadError>> + Send + '_,
+        >,
+    > {
+        Box::pin(async {
+            Err(FileReadError::Failed(
+                "the wasm host cannot read a directory".to_owned(),
             ))
         })
     }
@@ -200,6 +218,26 @@ impl Uploads for HostUploads {
     }
 }
 
+struct HostExtensions;
+
+impl ExtensionSources for HostExtensions {
+    fn read_directory(&self, _path: String) -> ExtensionSourceFuture {
+        Box::pin(async {
+            Err(ExtensionSourceError::Unsupported(
+                "webExtension.install extensionData type \"path\" needs a filesystem, which the wasm surface does not have; send type \"base64\" instead".to_owned(),
+            ))
+        })
+    }
+
+    fn read_archive(&self, _path: String) -> ExtensionSourceFuture {
+        Box::pin(async {
+            Err(ExtensionSourceError::Unsupported(
+                "webExtension.install extensionData type \"archivePath\" needs a filesystem, which the wasm surface does not have; send type \"base64\" instead".to_owned(),
+            ))
+        })
+    }
+}
+
 struct WebdriverState {
     connections: HashMap<u64, Connection>,
     next_connection: u64,
@@ -223,6 +261,7 @@ impl WebdriverCore {
             browser,
             Arc::new(BaseUrlEndpoint { base: ws_base_url }),
             Arc::new(HostUploads),
+            Arc::new(HostExtensions),
         );
         Self {
             core: Arc::new(core),

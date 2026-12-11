@@ -73,6 +73,30 @@ interface types {
         extensions: string,
         set-cookie: list<string>,
     }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    variant extension-source {
+        archive(list<u8>),
+        files(extension-files),
+        web-store(string),
+    }
+
+    record extension-files {
+        files: list<tuple<string, list<u8>>>,
+        root-path-for-id: string,
+    }
+
+    record extension-grant {
+        permissions: list<string>,
+        host-permissions: list<string>,
+    }
+
+    record installed-extension {
+        id: string,
+        name: string,
+        version: string,
+        persistent: bool,
+    }
 }
 
 interface host {
@@ -100,7 +124,17 @@ interface host {
 }
 
 interface engine {
-    use types.{fetch-error, fetch-response, header, identity-spec, websocket-message, websocket-open};
+    use types.{
+        extension-grant,
+        extension-source,
+        fetch-error,
+        fetch-response,
+        header,
+        identity-spec,
+        installed-extension,
+        websocket-message,
+        websocket-open,
+    };
 
     record browser-options {
         profile: string,
@@ -507,6 +541,13 @@ interface engine {
         create-user-context: func(options: user-context-options) -> result<user-context, string>;
         create-cdp-session: func(target-tab: option<u64>) -> result<cdp-session, string>;
         create-webdriver-core: func(ws-base-url: option<string>) -> result<webdriver-core, string>;
+        /// https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+        install-extension: func(source: extension-source, grant: extension-grant) -> result<string, string>;
+        /// https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+        uninstall-extension: func(id: string) -> result<_, string>;
+        extensions: func() -> list<installed-extension>;
+        /// https://developer.chrome.com/docs/extensions/reference/api/action
+        trigger-extension-action: func(id: string, tab: u64) -> result<option<tab>, string>;
         register-font: func(data: list<u8>) -> u32;
         complete-fetch: func(id: u64, outcome: result<fetch-response, fetch-error>) -> bool;
 

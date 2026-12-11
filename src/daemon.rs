@@ -233,6 +233,8 @@ pub(crate) enum DaemonError {
     ChildExited(ExitStatus),
     #[error("{message}")]
     Startup { message: String },
+    #[error(transparent)]
+    Extension(#[from] crate::extension::ExtensionError),
 }
 
 #[derive(Debug)]
@@ -344,6 +346,8 @@ async fn serve_inner(
         process_limit,
         fonts,
         renderer_env,
+        extensions,
+        extension_grant,
         ..
     } = config;
     let profile = config.profile.clone();
@@ -391,6 +395,7 @@ async fn serve_inner(
         permission_request: None,
     })?;
     browser.handle().warm_spare_renderer();
+    crate::extension::install_startup(browser.handle(), &extensions, &extension_grant).await?;
     let result = start_serving(&browser, &runtime, &listener, &profile, handshake, signals).await;
     remove_endpoint(&runtime);
     let close = browser.close().await.map_err(DaemonError::from);
@@ -606,6 +611,14 @@ fn decode_handshake_line(trimmed: &str, child: &mut ChildGuard) -> Result<(), Da
             let _status = child.wait()?;
             Err(DaemonError::Startup { message })
         }
+    }
+}
+
+pub(crate) fn running_endpoint(profile: &Profile, data_home: &Path) -> Option<SocketAddr> {
+    let runtime = profile_runtime_dir(profile.name(), data_home);
+    match daemon_state(&runtime, data_home, profile.name()).ok()? {
+        DaemonState::Running(endpoint) => Some(endpoint.addr),
+        DaemonState::Stopped | DaemonState::Starting | DaemonState::Crashed { .. } => None,
     }
 }
 

@@ -30,6 +30,16 @@ impl BidiError {
         Self::new("unsupported operation", message)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    pub(crate) fn invalid_web_extension(message: impl Into<String>) -> Self {
+        Self::new("invalid web extension", message)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    pub(crate) fn no_such_web_extension(message: impl Into<String>) -> Self {
+        Self::new("no such web extension", message)
+    }
+
     pub(crate) fn no_such_node(message: impl Into<String>) -> Self {
         Self::new("no such node", message)
     }

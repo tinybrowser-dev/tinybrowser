@@ -133,6 +133,7 @@ pub struct BrowserHandle {
     lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
     prompt_broker: Arc<PromptBroker>,
+    extension_actions: Arc<crate::extension::ExtensionActionState>,
     next_automation_session: Arc<AtomicU64>,
 }
 
@@ -221,6 +222,7 @@ impl Browser {
             lifecycle: lifecycle.clone(),
             network_broker: Arc::clone(&network_broker),
             prompt_broker: Arc::clone(&prompt_broker),
+            extension_actions: Arc::new(crate::extension::ExtensionActionState::default()),
             next_automation_session: Arc::new(AtomicU64::new(1)),
         };
         let renderers = Arc::new(RendererProcessManager::new(
@@ -318,6 +320,18 @@ impl BrowserHandle {
         Ok(id)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the command has no grant field, so the install grants the manifest's own declaration
+    pub async fn install_extension_declared(
+        &self,
+        source: crate::extension::ExtensionInstallSource,
+        lifetime: crate::extension::InstallLifetime,
+    ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
+        self.context
+            .extensions()
+            .install_declared(source, lifetime)
+            .await
+    }
+
     // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
     pub fn uninstall_extension(
         &self,
@@ -334,6 +348,53 @@ impl BrowserHandle {
     #[must_use]
     pub(crate) fn extension_api(&self) -> &Arc<crate::extension::ExtensionApi> {
         self.context.extension_api()
+    }
+
+    #[must_use]
+    pub fn has_extension(&self, id: ::extensions::ExtensionId) -> bool {
+        self.context.extensions().contains(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action#event-onClicked
+    pub async fn trigger_extension_action(
+        &self,
+        id: ::extensions::ExtensionId,
+        tab: TabId,
+    ) -> Result<crate::extension::ExtensionActionResult, crate::extension::ExtensionTriggerError>
+    {
+        self.ensure_open()?;
+        let source = self
+            .tabs
+            .tab(tab)
+            .ok_or(crate::extension::ExtensionTriggerError::UnknownTab(tab))?;
+        let popup = self.context.extensions().action_popup(id)?;
+        let Some(popup_path) = popup else {
+            let click = crate::extension::ExtensionActionClick { extension: id, tab };
+            self.extension_actions
+                .push_click(click.extension, click.tab);
+            return Ok(crate::extension::ExtensionActionResult::Clicked(click));
+        };
+        let popup = self.create_tab(source.user_context()).await?;
+        self.extension_actions.tie(popup.id(), tab);
+        let url = format!("{}/{}", id.host(), popup_path.trim_start_matches('/'));
+        let navigation = popup.goto(&url).await;
+        if let Err(error) = navigation {
+            self.extension_actions.tab_closed(popup.id());
+            let _ = self.close_tab(popup.id()).await;
+            return Err(error.into());
+        }
+        Ok(crate::extension::ExtensionActionResult::Popup(popup))
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query — the popup answers the tab its action was triggered from
+    #[must_use]
+    pub fn extension_popup_tied_tab(&self, popup: TabId) -> Option<TabId> {
+        self.extension_actions.tied_tab(popup)
+    }
+
+    #[must_use]
+    pub fn take_extension_action_clicks(&self) -> Vec<crate::extension::ExtensionActionClick> {
+        self.extension_actions.take_clicks()
     }
 
     #[must_use]
@@ -395,7 +456,9 @@ impl BrowserHandle {
     }
 
     pub async fn close_tab(&self, id: TabId) -> Result<(), BrowserError> {
-        self.call(|reply| Command::CloseTab { id, reply }).await?
+        self.call(|reply| Command::CloseTab { id, reply }).await??;
+        self.extension_actions.tab_closed(id);
+        Ok(())
     }
 
     pub async fn create_user_context(&self) -> Result<UserContextId, BrowserError> {
@@ -978,6 +1041,7 @@ mod tests {
             lifecycle,
             network_broker: Arc::new(NetworkBroker::new()),
             prompt_broker: Arc::new(PromptBroker::new()),
+            extension_actions: Arc::new(crate::extension::ExtensionActionState::default()),
             next_automation_session: Arc::new(AtomicU64::new(1)),
         };
         (handle, commands_rx)

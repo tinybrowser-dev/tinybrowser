@@ -54,6 +54,12 @@ pub enum ExtensionUninstallError {
     Persist(#[source] io::Error),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ExtensionActionError {
+    #[error("no extension {0} is installed")]
+    Unknown(ExtensionId),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledExtension {
     pub id: ExtensionId,
@@ -162,6 +168,27 @@ impl ExtensionRegistry {
     ) -> Result<(ExtensionId, Option<String>), ExtensionInstallError> {
         let resolved = self.resolve(source).await?;
         let package = ExtensionPackage::parse(resolved)?;
+        self.insert(package, granted, lifetime)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the command has no grant field, so the install grants the manifest's own declaration
+    pub(crate) async fn install_declared(
+        &self,
+        source: ExtensionInstallSource,
+        lifetime: InstallLifetime,
+    ) -> Result<ExtensionId, ExtensionInstallError> {
+        let resolved = self.resolve(source).await?;
+        let package = ExtensionPackage::parse(resolved)?;
+        let granted = GrantedPermissions::declared(package.manifest());
+        self.insert(package, granted, lifetime)
+    }
+
+    fn insert(
+        &self,
+        package: ExtensionPackage,
+        granted: GrantedPermissions,
+        lifetime: InstallLifetime,
+    ) -> Result<ExtensionId, ExtensionInstallError> {
         check_grant(package.manifest(), &granted)?;
         let id = package.id();
         let previous_version = self
@@ -179,6 +206,27 @@ impl ExtensionRegistry {
             return Err(error);
         }
         Ok((id, previous_version))
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action — triggerAction opens the manifest popup when it names one
+    pub(crate) fn action_popup(
+        &self,
+        id: ExtensionId,
+    ) -> Result<Option<String>, ExtensionActionError> {
+        let stored = self
+            .state
+            .get(id)
+            .ok_or(ExtensionActionError::Unknown(id))?;
+        Ok(stored
+            .package
+            .manifest()
+            .action
+            .as_ref()
+            .and_then(|action| action.default_popup.clone()))
+    }
+
+    pub(crate) fn contains(&self, id: ExtensionId) -> bool {
+        self.state.get(id).is_some()
     }
 
     pub(crate) fn uninstall(&self, id: ExtensionId) -> Result<(), ExtensionUninstallError> {

@@ -16,7 +16,10 @@ use serde_json::json;
 use server::ws::{SocketTasks, WebSocket, WsMessage};
 use server::{Request, Response, Shutdown};
 
-use crate::core::{Core, Endpoint, UploadFuture, Uploads};
+use crate::core::{
+    Core, Endpoint, ExtensionSourceError, ExtensionSourceFuture, ExtensionSources, UploadFuture,
+    Uploads,
+};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -80,6 +83,37 @@ impl Uploads for NativeUploads {
     }
 }
 
+struct NativeExtensions;
+
+impl ExtensionSources for NativeExtensions {
+    fn read_directory(&self, path: String) -> ExtensionSourceFuture {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                browser::read_unpacked_extension(std::path::Path::new(&path))
+                    .map_err(|error| ExtensionSourceError::Failed(error.to_string()))
+            })
+            .await
+            .map_err(|error| {
+                ExtensionSourceError::Failed(format!("extension reader failed: {error}"))
+            })?
+        })
+    }
+
+    fn read_archive(&self, path: String) -> ExtensionSourceFuture {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&path)
+                    .map_err(|error| ExtensionSourceError::Failed(error.to_string()))?;
+                Ok(browser::ExtensionInstallSource::Archive { bytes })
+            })
+            .await
+            .map_err(|error| {
+                ExtensionSourceError::Failed(format!("extension reader failed: {error}"))
+            })?
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Router {
     core: Arc<Core>,
@@ -103,7 +137,12 @@ impl Router {
             bound: bound.into(),
         });
         Self {
-            core: Arc::new(Core::new(browser, endpoint, Arc::new(NativeUploads))),
+            core: Arc::new(Core::new(
+                browser,
+                endpoint,
+                Arc::new(NativeUploads),
+                Arc::new(NativeExtensions),
+            )),
             shutdown,
             sockets: Arc::new(SocketTasks::new()),
         }

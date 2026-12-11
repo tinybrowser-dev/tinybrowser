@@ -33,6 +33,7 @@ use std::time::Duration;
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA-defined: teardown of one browser caps each phase (the tab actor, then the renderer tasks it owns), so a page turn that ignores its deadline cannot hold the host.
 pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub use ::extensions::{ExtensionId, MatchPattern, Permission};
 pub use actor::{
     ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, SameDocumentKind,
     TabEvent, TabHandle, TabId,
@@ -45,9 +46,15 @@ pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{BrowserConfig, TransportOnlyOption};
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};
+#[cfg(not(target_family = "wasm"))]
+pub use extension::ExtensionProfile;
+#[cfg(not(target_family = "wasm"))]
+pub use extension::read_unpacked_extension;
 pub use extension::{
-    ExtensionInstallError, ExtensionInstallSource, ExtensionUninstallError, GrantedPermissions,
+    ExtensionActionClick, ExtensionActionError, ExtensionActionResult, ExtensionInstallError,
+    ExtensionInstallSource, ExtensionTriggerError, ExtensionUninstallError, GrantedPermissions,
     InstallLifetime, InstalledExtension, PermissionRequest, PermissionRequestHandler,
+    UnpackedExtensionError,
 };
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};

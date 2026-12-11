@@ -111,6 +111,14 @@ const wasmApi = [
     "tab.exportTabState() / tab.restoreTabState(state)",
     "URL, history, and sessionStorage. restoreTabState reloads the saved entry.",
   ],
+  [
+    "browser.installExtension(source, { grant }) / browser.getExtensions()",
+    'source is { type: "archive", bytes }, { type: "files", files, rootPathForId }, or { type: "webStore", id }. grant is { permissions, hostPermissions }; nothing is implicit.',
+  ],
+  [
+    "extension.triggerAction(tab) / extension.uninstall()",
+    "Opens the action popup as a tab tied to tab, or returns null when the extension declares no popup. navigate to chrome-extension://<id>/<page> to load an extension page.",
+  ],
   ["browser.dispose()", "Closes contexts, tabs, and the engine."],
 ]
 
@@ -126,6 +134,7 @@ const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed an
    - Ensure the install directory (~/.local/bin, %LOCALAPPDATA%\\tinybrowser\\bin, or $PREFIX/bin on Termux) is on PATH, then run \`tinybrowser --help\`, \`tinybrowser daemon --help\`, and \`tinybrowser daemon start --help\` to inspect all commands, endpoints, flags, and paths.
    - Start the browser daemon once per profile with \`tinybrowser daemon start\` (or \`tinybrowser daemon start --port 4444\`). It stays open across tabs and commands and serves both CDP and W3C WebDriver on one loopback port. It waits until the server is bound and a renderer is verified ready, then prints \`{"profile","pid","host","port","url"}\` on stdout.
    - Check or stop explicitly with \`tinybrowser daemon status\` and \`tinybrowser daemon stop\` (use \`tinybrowser daemon serve\` for foreground/supervisor mode).
+   - Install MV3 extensions with \`tinybrowser extension install --path <dir>\` (or \`--archive\`, \`--web-store\`), list them with \`tinybrowser extension list --json\`, open an action popup with \`tinybrowser extension trigger-action <id> --tab <target>\`, and remove one with \`tinybrowser extension uninstall <id>\`. A running daemon installs for the session; a stopped profile installs persistently.
    - Connect over CDP (\`chromium.connectOverCDP("http://127.0.0.1:<port>")\`, using \`browser.contexts()[0].pages()[0]\`) or W3C WebDriver (\`POST http://127.0.0.1:<port>/session\`).
 3. Treat the source as ground truth. The documentation source pointers (${docsUrl}) map every topic to its file: \`crates/wasm/wit/browser.wit\` for the WIT interface, \`packages/wasm/README.md\` for the loaders and storage state, and \`tinybrowser --help\` for flags and paths.`
 ---

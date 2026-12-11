@@ -25,9 +25,12 @@ import type {
   RawBrowserOptions,
   RawCdpSession,
   RawEngine,
+  RawExtensionGrant,
+  RawExtensionSource,
   RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
+  RawInstalledExtension,
   RawOpenedTab,
   RawScreenshotRequest,
   RawTab,
@@ -1439,6 +1442,25 @@ class FakeBrowser implements RawBrowser {
 
   createWebdriverCore(): RawWebDriverCore {
     throw new Error("the Playwright fake does not provide a WebDriver core");
+  }
+
+  installExtension(
+    _source: RawExtensionSource,
+    _grant: RawExtensionGrant,
+  ): string {
+    throw new Error("the Playwright fake does not install extensions");
+  }
+
+  uninstallExtension(_id: string): void {
+    throw new Error("the Playwright fake does not install extensions");
+  }
+
+  extensions(): RawInstalledExtension[] {
+    return [];
+  }
+
+  triggerExtensionAction(_id: string, _tab: bigint): RawTab | undefined {
+    throw new Error("the Playwright fake does not install extensions");
   }
 
   registerFont(_data: Uint8Array): number {

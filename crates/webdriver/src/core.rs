@@ -20,6 +20,26 @@ pub trait Uploads: Send + Sync {
     fn read(&self, paths: Vec<String>) -> UploadFuture;
 }
 
+pub type ExtensionSourceFuture = Pin<
+    Box<
+        dyn Future<Output = Result<browser::ExtensionInstallSource, ExtensionSourceError>>
+            + Send
+            + 'static,
+    >,
+>;
+
+#[derive(Debug)]
+pub enum ExtensionSourceError {
+    Unsupported(String),
+    Failed(String),
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install — "path" and "archivePath" name files on the remote end; a host without a filesystem rejects them
+pub trait ExtensionSources: Send + Sync {
+    fn read_directory(&self, path: String) -> ExtensionSourceFuture;
+    fn read_archive(&self, path: String) -> ExtensionSourceFuture;
+}
+
 pub trait Endpoint: Send + Sync {
     #[must_use]
     fn web_socket_url(&self, session_id: &str) -> Option<String>;
@@ -57,9 +77,12 @@ impl Core {
         browser: BrowserHandle,
         endpoint: Arc<dyn Endpoint>,
         uploads: Arc<dyn Uploads>,
+        extensions: Arc<dyn ExtensionSources>,
     ) -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(Sessions::new(browser, endpoint, uploads))),
+            sessions: Arc::new(Mutex::new(Sessions::new(
+                browser, endpoint, uploads, extensions,
+            ))),
             flow: Flow::new(),
         }
     }

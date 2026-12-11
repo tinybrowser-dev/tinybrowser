@@ -122,6 +122,8 @@ rustix = { version = "1.1", features = ["process"] }
 # leave an assertion naming the old build.
 net = { workspace = true, features = ["native"] }
 extensions = { workspace = true }
+# The BiDi webExtension test sends an extension archive as base64.
+base64 = "0.23"
 # The TLS tests serve a real certificate, so `--tls-ca` has something to trust.
 native-tls = "0.2"
 # The BiDi smoke test speaks the same websocket protocol clients use.

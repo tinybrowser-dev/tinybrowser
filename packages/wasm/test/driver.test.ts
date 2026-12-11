@@ -1374,3 +1374,35 @@ describe("driver 0.9.0 surface", () => {
     browser.dispose();
   });
 });
+
+// https://w3c.github.io/webdriver-bidi/#module-webExtension
+describe("extensions", () => {
+  test("installs, lists, triggers, and uninstalls", async () => {
+    const { browser } = await createBrowser();
+    const context = browser.createUserContext();
+    const tab = context.createTab();
+
+    const extension = browser.installExtension(
+      {
+        type: "files",
+        files: { "manifest.json": new Uint8Array([1, 2, 3]) },
+        rootPathForId: "/tmp/extension",
+      },
+      { grant: { permissions: ["storage"], hostPermissions: ["https://example.test/*"] } },
+    );
+    expect(extension.id).toBe("mock-extension-1");
+    expect(extension.name).toBe("Mock Extension");
+    expect(extension.version).toBe("1.0.0");
+    expect(extension.persistent).toBe(true);
+    expect(browser.getExtensions().map((listed) => listed.id)).toEqual([extension.id]);
+
+    const popup = extension.triggerAction(tab);
+    expect(popup).not.toBeNull();
+    expect(popup?.url()).toBe(`chrome-extension://${extension.id}/popup.html`);
+
+    extension.uninstall();
+    expect(browser.getExtensions()).toEqual([]);
+    expect(extension.isUninstalled()).toBe(true);
+    expect(() => extension.triggerAction(tab)).toThrow(BrowserDisposedError);
+  });
+});

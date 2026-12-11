@@ -20,7 +20,7 @@ use crate::core::dispatch::{
     BrowserHandler, DispatchError, Handler, PageHandler, RUNTIME_CLEAR_HANDLES, RUNTIME_HANDLE,
     RUNTIME_READ, RUNTIME_SCHEDULE, Target, accept, add_binding, arguments_expression,
     attach_session, capture_screenshot, cdp_cookie_json, cdp_frame_id, css_stylesheets,
-    delete_cdp_cookies, exception_reply, exception_text_reply, json_string,
+    delete_cdp_cookies, exception_reply, exception_text_reply, extensions, json_string,
     missing_handles_expression, open_url, open_url_with_referrer, requested_frame, route,
     run_script, runtime_release_object, runtime_release_object_group, set_cdp_cookies, target_id,
     target_info, url_security_origin, wait_for_navigation,
@@ -1800,6 +1800,11 @@ impl Session {
             Handler::StorageClearCookies => self
                 .dispatch_storage_cookies(StorageCookieOp::Clear, params, &target_uc)
                 .map(DispatchResult::Immediate),
+            Handler::Extensions(handler) => {
+                extensions(handler, params, &self.browser, Arc::clone(&self.files))
+                    .await
+                    .map(DispatchResult::Immediate)
+            }
             Handler::GetTargetInfo => match target {
                 Target::Page(tab) => {
                     let context_id = cdp_context_id(tab.user_context());
@@ -3738,6 +3743,17 @@ mod tests {
             _paths: Vec<String>,
         ) -> BoxFuture<'_, Result<Vec<Value>, FileReadError>> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_unpacked_extension(
+            &self,
+            _path: String,
+        ) -> BoxFuture<'_, Result<browser::ExtensionInstallSource, FileReadError>> {
+            Box::pin(async {
+                Err(FileReadError::Failed(
+                    "the test host cannot read a directory".to_owned(),
+                ))
+            })
         }
     }
 

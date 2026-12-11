@@ -503,10 +503,36 @@ export interface RawBrowserOptions {
   rendererRequestTimeoutMs?: bigint;
 }
 
+export interface RawExtensionFiles {
+  files: Array<[string, Uint8Array]>;
+  rootPathForId: string;
+}
+
+export type RawExtensionSource =
+  | { tag: "archive"; val: Uint8Array }
+  | { tag: "files"; val: RawExtensionFiles }
+  | { tag: "web-store"; val: string };
+
+export interface RawExtensionGrant {
+  permissions: string[];
+  hostPermissions: string[];
+}
+
+export interface RawInstalledExtension {
+  id: string;
+  name: string;
+  version: string;
+  persistent: boolean;
+}
+
 export interface RawBrowser extends Partial<Disposable> {
   createUserContext(options: RawUserContextOptions): RawUserContext;
   createCdpSession(targetTab?: bigint): RawCdpSession;
   createWebdriverCore(wsBaseUrl?: string): RawWebDriverCore;
+  installExtension(source: RawExtensionSource, grant: RawExtensionGrant): string;
+  uninstallExtension(id: string): void;
+  extensions(): RawInstalledExtension[];
+  triggerExtensionAction(id: string, tab: bigint): RawTab | undefined;
   registerFont(data: Uint8Array): number;
   completeFetch(id: bigint, outcome: FetchOutcome): boolean;
   completeWebsocket(id: bigint, outcome: WebsocketOutcome): boolean;
@@ -525,9 +551,7 @@ export interface RawBrowser extends Partial<Disposable> {
 
 export interface RawBrowserConstructor {
   new (options: RawBrowserOptions): RawBrowser;
-}
-
-export interface RawCdpSession extends Partial<Disposable> {
+}export interface RawCdpSession extends Partial<Disposable> {
   handleMessage(text: string): void;
   takeOutbound(): string[];
   nextDeadline(): bigint | undefined;

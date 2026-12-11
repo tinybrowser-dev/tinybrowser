@@ -3,16 +3,18 @@ use std::time::SystemTime;
 
 use browser::PromptHandler;
 use browser::{
-    Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile, ProfilePersistence,
-    RendererCallPolicy, TransportConfig, TransportOnlyOption,
+    Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, ExtensionId, ExtensionInstallSource,
+    GrantedPermissions, InstallLifetime, MatchPattern, Permission, Profile, ProfilePersistence,
+    RendererCallPolicy, TabId, TransportConfig, TransportOnlyOption,
 };
 use logging::Level;
 use net::{IdentitySpec, UserAgent, ValidIdentity};
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, FetchError,
-    FetchResponse, GuestBrowser, UserContext as ExportUserContext,
-    UserContextOptions as WireUserContextOptions, WebdriverCore as ExportWebdriverCore,
+    BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, ExtensionGrant,
+    ExtensionSource, FetchError, FetchResponse, GuestBrowser, InstalledExtension, Tab as ExportTab,
+    UserContext as ExportUserContext, UserContextOptions as WireUserContextOptions,
+    WebdriverCore as ExportWebdriverCore,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::bindings::tinybrowser::browser::types::{WebsocketMessage, WebsocketOpen};
@@ -20,6 +22,7 @@ use crate::context::UserContext;
 use crate::host_transport::HostTransport;
 use crate::protocol::{CdpSession, WebdriverCore};
 use crate::runtime;
+use crate::tab::Tab;
 
 const SURFACE: &str = "wasm";
 
@@ -67,6 +70,41 @@ fn install_logger(level: Level) -> Result<(), String> {
         }
         Err(error) => Err(format!("logLevel: {error}")),
     }
+}
+
+fn extension_source(source: ExtensionSource) -> Result<ExtensionInstallSource, String> {
+    match source {
+        ExtensionSource::Archive(bytes) => Ok(ExtensionInstallSource::Archive { bytes }),
+        ExtensionSource::Files(files) => ExtensionInstallSource::unpacked(
+            std::path::PathBuf::from(files.root_path_for_id),
+            files.files,
+        )
+        .map_err(|error| error.to_string()),
+        ExtensionSource::WebStore(id) => Ok(ExtensionInstallSource::WebStore {
+            id: ExtensionId::parse(&id).map_err(|error| format!("webStore: {error}"))?,
+        }),
+    }
+}
+
+fn extension_grant(grant: ExtensionGrant) -> Result<GrantedPermissions, String> {
+    let mut api = Vec::with_capacity(grant.permissions.len());
+    for name in grant.permissions {
+        let permission =
+            Permission::from_name(&name).ok_or_else(|| format!("unknown permission {name:?}"))?;
+        api.push(permission);
+    }
+    let mut hosts = Vec::with_capacity(grant.host_permissions.len());
+    for pattern in grant.host_permissions {
+        hosts.push(
+            MatchPattern::parse(&pattern)
+                .map_err(|error| format!("hostPermissions {pattern:?}: {error}"))?,
+        );
+    }
+    Ok(GrantedPermissions::new(api, hosts))
+}
+
+fn extension_id(raw: &str) -> Result<ExtensionId, String> {
+    ExtensionId::parse(raw).map_err(|error| format!("extension id {raw:?}: {error}"))
 }
 
 impl GuestBrowser for BrowserResource {
@@ -178,6 +216,56 @@ impl GuestBrowser for BrowserResource {
     ) -> Result<ExportWebdriverCore, String> {
         let core = WebdriverCore::new(self.browser(), Arc::clone(&self.transport), ws_base_url);
         Ok(ExportWebdriverCore::new(core))
+    }
+
+    fn install_extension(
+        &self,
+        source: ExtensionSource,
+        grant: ExtensionGrant,
+    ) -> Result<String, String> {
+        let source = extension_source(source)?;
+        let grant = extension_grant(grant)?;
+        let installed = runtime::drive_sync(self.handle.install_extension(
+            source,
+            grant,
+            InstallLifetime::Persistent,
+        ))?;
+        installed
+            .map(|id| id.to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    fn uninstall_extension(&self, id: String) -> Result<(), String> {
+        let id = extension_id(&id)?;
+        self.handle
+            .uninstall_extension(id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn extensions(&self) -> Vec<InstalledExtension> {
+        self.handle
+            .extensions()
+            .into_iter()
+            .map(|extension| InstalledExtension {
+                id: extension.id.to_string(),
+                name: extension.name,
+                version: extension.version.to_string(),
+                persistent: extension.lifetime == InstallLifetime::Persistent,
+            })
+            .collect()
+    }
+
+    fn trigger_extension_action(&self, id: String, tab: u64) -> Result<Option<ExportTab>, String> {
+        let id = extension_id(&id)?;
+        let result =
+            runtime::drive_sync(self.handle.trigger_extension_action(id, TabId::new(tab)))?;
+        let result = result.map_err(|error| error.to_string())?;
+        Ok(match result {
+            browser::ExtensionActionResult::Popup(popup) => {
+                Some(ExportTab::new(Tab::new(popup, self.browser())))
+            }
+            browser::ExtensionActionResult::Clicked(_) => None,
+        })
     }
 
     fn register_font(&self, data: Vec<u8>) -> u32 {

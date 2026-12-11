@@ -11,6 +11,7 @@ pub(crate) mod realm;
 pub(crate) mod script;
 pub(crate) mod session;
 pub(crate) mod storage;
+pub(crate) mod web_extension;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -554,6 +555,7 @@ pub(crate) struct BidiState {
     pub(crate) realms: Arc<Mutex<realm::RealmRegistry>>,
     pub(crate) log_buffer: Arc<Mutex<VecDeque<BufferedLogEntry>>>,
     pub(crate) data_collectors: Arc<Mutex<HashMap<String, DataCollector>>>,
+    pub(crate) extension_sources: Arc<dyn crate::core::ExtensionSources>,
 }
 
 impl BidiState {
@@ -874,6 +876,10 @@ impl Connection {
             let guard = sessions.lock().await;
             guard.browser.clone()
         };
+        let extension_sources = {
+            let guard = sessions.lock().await;
+            guard.extensions()
+        };
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Value>();
         let automation = browser.open_automation_session();
         let lifecycle_rx = automation.subscribe_lifecycle();
@@ -895,6 +901,7 @@ impl Connection {
             realms: Arc::new(Mutex::new(realm::RealmRegistry::default())),
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             data_collectors: Arc::new(Mutex::new(HashMap::new())),
+            extension_sources,
         });
         state.attach_all_existing_tabs();
         let mut tasks = vec![
@@ -1080,6 +1087,10 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         "storage.getCookies" => storage::get_cookies(state, params).await,
         "storage.setCookie" => storage::set_cookie(state, params).await,
         "storage.deleteCookies" => storage::delete_cookies(state, params).await,
+
+        // https://w3c.github.io/webdriver-bidi/#module-webExtension
+        "webExtension.install" => web_extension::install(state, params).await,
+        "webExtension.uninstall" => web_extension::uninstall(state, params),
 
         // https://w3c.github.io/webdriver-bidi/#module-input
         "input.performActions" => input::perform_actions(state, params).await,
