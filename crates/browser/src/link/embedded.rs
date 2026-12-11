@@ -208,6 +208,13 @@ impl ClientInner {
 
 impl HostClient for EmbeddedClient {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
+        // https://websockets.spec.whatwg.org/#concept-websocket-establish — the dial spawns on the runtime that owns the network stack, so a worker's synchronous host call must take the renderer's asynchronous service path instead of running the dial on the worker thread.
+        if matches!(call, ServiceCall::WebSocket(_)) {
+            return self
+                .inner
+                .send_with(assignment, call, Box::new(|_| {}))
+                .map(|_| ServiceReply::Unit);
+        }
         self.inner.services.call(assignment, call)
     }
 
@@ -636,6 +643,66 @@ mod tests {
         assert!(
             completed.is_ok(),
             "the embedded carrier deadlocked a synchronous service call"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_websocket_open_runs_on_the_browser_runtime() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(30),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let tab = browser
+                    .handle()
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("tab");
+                tab.goto("https://example.test/a").await.expect("page");
+
+                tab.execute_script(page(
+                    r"
+                    window.workerMessage = null;
+                    const source = `
+                        const socket = new WebSocket('wss://example.test/socket');
+                        socket.onerror = () => postMessage('error');
+                        socket.onclose = () => postMessage('close');
+                        socket.onopen = () => postMessage('open');
+                    `;
+                    const worker = new Worker('data:text/javascript,' + encodeURIComponent(source));
+                    worker.onmessage = (event) => { window.workerMessage = event.data; };
+                    ",
+                ))
+                .await
+                .expect("the worker starts");
+
+                let answered = tab
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page("window.workerMessage !== null"),
+                        timeout: Some(Duration::from_secs(10)),
+                    })
+                    .await
+                    .expect("the worker's socket reports an outcome");
+                assert!(answered, "the worker's socket never reported an outcome");
+                let message = string(
+                    tab.execute_script(page("window.workerMessage"))
+                        .await
+                        .expect("the worker's message"),
+                );
+                assert!(
+                    message == "error" || message == "close",
+                    "a failed dial reports an error or close event, got {message}"
+                );
+
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "a worker's WebSocket open panicked or never reached the browser runtime"
         );
     }
 
