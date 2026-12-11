@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use rt::JoinHandle;
 use tokio::sync::{Semaphore, mpsc, watch};
 
-use crate::actor::TabId;
-use crate::assignment::{Assignment, AssignmentRegistry};
+use crate::assignment::{Assignment, AssignmentClient, AssignmentRegistry};
 use crate::browser::TabRegistry;
 use crate::carrier::RendererCarrier;
 use crate::context::{PartitionServices, UserContextId};
@@ -302,7 +301,7 @@ impl RendererProcessManager {
 
     pub(crate) async fn acquire(
         &self,
-        tab: TabId,
+        client: AssignmentClient,
         user_context: UserContextId,
         site: Site,
         network: TabNetworkHandle,
@@ -312,7 +311,7 @@ impl RendererProcessManager {
         for _ in 0..2 {
             let (process, assignment) = self
                 .acquire_reserved(
-                    tab,
+                    client.clone(),
                     user_context.clone(),
                     site.clone(),
                     network.clone(),
@@ -336,7 +335,7 @@ impl RendererProcessManager {
 
     async fn acquire_reserved(
         &self,
-        tab: TabId,
+        client: AssignmentClient,
         user_context: UserContextId,
         site: Site,
         network: TabNetworkHandle,
@@ -400,7 +399,7 @@ impl RendererProcessManager {
         let assignment =
             self.inner
                 .registry
-                .reserve(Arc::clone(&process), tab, site, network, partition);
+                .reserve(Arc::clone(&process), client, site, network, partition);
         Ok((process, assignment))
     }
 }

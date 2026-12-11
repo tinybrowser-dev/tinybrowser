@@ -92,6 +92,26 @@ impl Site {
     }
 }
 
+// https://wicg.github.io/private-network-access/#ip-address-space
+#[must_use]
+pub(crate) fn address_space_for_origin(origin: &url::Origin) -> net::AddressSpace {
+    let url::Origin::Tuple(_, host, _) = origin else {
+        return net::AddressSpace::Public;
+    };
+    match host {
+        url::Host::Ipv4(address) => net::classify_ip(std::net::IpAddr::V4(*address)),
+        url::Host::Ipv6(address) => net::classify_ip(std::net::IpAddr::V6(*address)),
+        url::Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            if domain == "localhost" || domain.ends_with(".localhost") {
+                net::AddressSpace::Local
+            } else {
+                net::AddressSpace::Public
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

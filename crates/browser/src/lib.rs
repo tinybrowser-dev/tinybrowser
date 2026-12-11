@@ -100,5 +100,9 @@ pub use renderer::{
     StackFrame, TabError, TimeZone, Viewport, WorkerStart, is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
+pub use service_workers::{
+    JobError as ServiceWorkerError, RegisterInput, RegistrationSnapshot,
+    UpdateViaCache as ServiceWorkerUpdateViaCache, WorkerType as ServiceWorkerType,
+};
 pub use storage::{OriginStorage, StorageState};
 pub use wire::RgbaFrame;

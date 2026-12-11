@@ -344,6 +344,71 @@ impl AddressSpace {
     }
 }
 
+// https://www.rfc-editor.org/rfc/rfc6052#section-2.1
+// https://www.rfc-editor.org/rfc/rfc3056#section-2
+// https://www.rfc-editor.org/rfc/rfc4380#section-4
+#[must_use]
+pub(crate) fn unwrap_embedded_ipv4(ip: std::net::IpAddr) -> std::net::IpAddr {
+    use std::net::{IpAddr, Ipv4Addr};
+    let IpAddr::V6(v6) = ip else {
+        return ip;
+    };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return IpAddr::V4(v4);
+    }
+    let s = v6.segments();
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return IpAddr::V4(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])));
+    }
+    if s[0] == 0x2002 {
+        return IpAddr::V4(Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])));
+    }
+    if s[0] == 0x2001 && s[1] == 0x0000 {
+        let inverted = ((u32::from(s[6]) << 16) | u32::from(s[7])) ^ 0xffff_ffff;
+        return IpAddr::V4(Ipv4Addr::from(inverted));
+    }
+    IpAddr::V6(v6)
+}
+
+// https://wicg.github.io/private-network-access/#ip-address-space
+#[must_use]
+pub fn classify_ip(ip: std::net::IpAddr) -> AddressSpace {
+    use std::net::IpAddr;
+    match unwrap_embedded_ipv4(ip) {
+        IpAddr::V4(v4) => classify_ipv4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if v6.is_loopback() || v6.is_unspecified() {
+                AddressSpace::Local
+            } else if (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+            {
+                AddressSpace::Private
+            } else {
+                AddressSpace::Public
+            }
+        }
+    }
+}
+
+fn classify_ipv4(v4: std::net::Ipv4Addr) -> AddressSpace {
+    let octets = v4.octets();
+    if v4.is_loopback() || octets[0] == 0 {
+        AddressSpace::Local
+    } else if v4.is_private()
+        || v4.is_link_local()
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+    {
+        AddressSpace::Private
+    } else {
+        AddressSpace::Public
+    }
+}
+
 // https://fetch.spec.whatwg.org/#concept-request-destination
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

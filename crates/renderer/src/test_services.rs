@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use url::Url;
 
 use crate::protocol::{
-    BrowsingContextHost, DialCancellation, DialCompletion, DialFailure, DialRequest, FrameId,
-    MessagingHost, NetworkHost, ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome,
-    StorageChange, StorageError, StorageHost, StorageKind,
+    BrowsingContextHost, ClientId, DialCancellation, DialCompletion, DialFailure, DialRequest,
+    FrameId, MessagingHost, NetworkHost, ServiceWorkerHost, ServiceWorkerOutcome, StorageChange,
+    StorageError, StorageHost, StorageKind,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 
@@ -528,7 +528,7 @@ impl ServiceWorkerHost for NullServices {
         _scope: Option<&str>,
         _worker_type: WorkerType,
         _update_via_cache: UpdateViaCache,
-        _client: &ServiceWorkerClient,
+        _client_url: &str,
     ) -> Result<ServiceWorkerOutcome, JobError> {
         Err(JobError::NotFound)
     }
@@ -572,14 +572,14 @@ impl ServiceWorkerHost for NullServices {
         _frame: FrameId,
         _scope: &str,
         _data: &str,
-        _client: &ServiceWorkerClient,
+        _client_url: &str,
     ) -> bool {
         false
     }
 
     fn skip_service_worker_waiting(&self, _worker: u64) {}
 
-    fn post_client_message(&self, _worker: u64, _client: &str, _data: &str) {}
+    fn post_client_message(&self, _worker: u64, _client: &ClientId, _data: &str) {}
 
     fn service_worker_script_loaded(&self, _worker: u64, _loaded: bool) {}
 

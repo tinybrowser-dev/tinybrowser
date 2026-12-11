@@ -1846,22 +1846,19 @@ impl Engine {
     }
 
     // https://w3c.github.io/ServiceWorker/#extendableevent-interface
-    pub fn receive_service_worker(&mut self, event: service_workers::ServiceWorkerEvent) {
+    pub fn receive_service_worker(
+        &mut self,
+        event: service_workers::ServiceWorkerEvent,
+        frame: Option<FrameId>,
+    ) {
         use service_workers::ServiceWorkerEvent;
         match event {
             ServiceWorkerEvent::Start {
                 worker,
-                frame,
                 script_url,
                 scope,
                 worker_type,
-            } => self.start_service_worker(
-                worker,
-                FrameId::new(frame),
-                &script_url,
-                &scope,
-                worker_type,
-            ),
+            } => self.start_service_worker(worker, &script_url, &scope, worker_type),
             ServiceWorkerEvent::Install { worker, .. }
             | ServiceWorkerEvent::Activate { worker, .. }
             | ServiceWorkerEvent::Message { worker, .. } => {
@@ -1884,21 +1881,16 @@ impl Engine {
             | ServiceWorkerEvent::Gone { .. } => {
                 self.queue_service_worker_notice(&event);
             }
-            ServiceWorkerEvent::ClientMessage { ref client, .. } => {
-                let frame = client
-                    .split_once(':')
-                    .and_then(|(_, frame)| frame.parse::<u64>().ok())
-                    .map(FrameId::new);
+            ServiceWorkerEvent::ClientMessage { .. } => {
                 self.queue_service_worker_notice_to(&event, frame);
             }
         }
     }
 
-    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser starts a worker with no document, so the script URL alone builds its global.
     fn start_service_worker(
         &mut self,
         worker: u64,
-        frame: FrameId,
         script_url: &str,
         scope: &str,
         worker_type: service_workers::WorkerType,
@@ -1907,34 +1899,19 @@ impl Engine {
             return;
         }
         let Ok(url) = Url::parse(script_url) else {
+            self.runtime
+                .services
+                .service_worker_script_loaded(worker, false);
             return;
         };
-        let document = self
-            .frames
-            .get(&frame)
-            .or_else(|| self.frames.get(&FrameId::MAIN));
-        let Some(document) = document else {
-            return;
-        };
-        let world = document.world();
         let id = self.runtime.next_worker_id();
-        let mut created = {
-            let world = world.borrow();
-            crate::worker::CreatedWorker::from_creator(
-                &world,
-                id,
-                url,
-                String::new(),
-                crate::worker::CreatedWorkerOptions::dedicated(
-                    worker_type == service_workers::WorkerType::Module,
-                    net::cors::CredentialsMode::SameOrigin,
-                ),
-            )
-        };
-        created.service_worker = Some(crate::worker::ServiceWorkerContext {
+        let created = crate::worker::CreatedWorker::service_worker(
+            id,
             worker,
-            scope: scope.to_owned(),
-        });
+            &url,
+            scope.to_owned(),
+            worker_type == service_workers::WorkerType::Module,
+        );
         self.service_workers.insert(worker, id);
         self.runtime.worker_dir.spawn_worker(created);
     }

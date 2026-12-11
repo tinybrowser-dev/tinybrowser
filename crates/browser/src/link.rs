@@ -23,7 +23,8 @@ use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command as RendererCommand, FromRenderer,
     HostNotice, MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice,
     RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, ServiceWorkerCall,
-    ServiceWorkerNotice, ServiceWorkerReply, StorageCall, WebSocketCall, WebSocketOpen,
+    ServiceWorkerNotice, ServiceWorkerReply, ServiceWorkerTarget, StorageCall, WebSocketCall,
+    WebSocketOpen,
 };
 use ::extensions::{ExtensionApiCall, ExtensionApiReply, RuntimeApiCall};
 use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
@@ -620,7 +621,7 @@ struct DialTask {
     tabs: TabRegistry,
     browser: crate::browser::BrowserHandle,
     site: Site,
-    tab_id: TabId,
+    tab_id: Option<TabId>,
 }
 
 impl DialTask {
@@ -656,7 +657,8 @@ impl DialTask {
     ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
         self.cancel_streamed(outcome);
         if redirect_is_bodyless_get(&self.request, hop_status)
-            && let Ok(handle) = self.browser.tab(self.tab_id)
+            && let Some(tab_id) = self.tab_id
+            && let Ok(handle) = self.browser.tab(tab_id)
         {
             let navigation = crate::actor::NavigationInitiator {
                 origin: self.initiator.clone(),
@@ -708,17 +710,12 @@ impl DialTask {
         }
         if self.request.policy == renderer::RequestPolicy::FrameLoad
             && let Some(frame) = self.request.frame
+            && let Some(tab_id) = self.tab_id
             && let Ok(head) = &outcome
         {
             let mut cancel = |stream| self.network.cancel_stream(self.assignment, stream);
-            let committed = commit_frame_load(
-                &self.tabs,
-                &self.site,
-                self.tab_id,
-                frame,
-                head,
-                &mut cancel,
-            );
+            let committed =
+                commit_frame_load(&self.tabs, &self.site, tab_id, frame, head, &mut cancel);
             if committed
                 && frame != FrameId::MAIN
                 && let Some(assignment) = self.registry.resolve(self.assignment)
@@ -790,9 +787,8 @@ async fn route_service_call(
             payload,
             channel,
         }) => {
-            let origin = context
-                .tabs
-                .storage_key(assignment.tab, &assignment.site, &origin)
+            let origin = assignment
+                .storage_key(&context.tabs, &origin)
                 .ok_or(RendererViolation)?;
             assignment
                 .partition
@@ -852,15 +848,6 @@ fn partition_key_for(request: &renderer::DialRequest, site: &crate::site::Site) 
         net::Destination::Document { .. } => net::site(&request.url).map(|site| site.to_string()),
         net::Destination::Iframe | net::Destination::Subresource => site.as_partition_key(),
     }
-}
-
-// https://wicg.github.io/private-network-access/#integration-with-fetch
-pub(crate) fn dial_initiator_space(
-    tabs: &TabRegistry,
-    tab: TabId,
-    initiator: &url::Origin,
-) -> net::AddressSpace {
-    tabs.address_space_for(tab, initiator)
 }
 
 // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
@@ -1024,7 +1011,7 @@ fn open_websocket(
         fail_websocket(assignment, open.target, open.id);
         return Ok(());
     }
-    let space = dial_initiator_space(&context.tabs, assignment.tab, &initiator);
+    let space = assignment.address_space(&context.tabs, &initiator);
     let process = Arc::clone(assignment.process());
     let network = assignment.network.clone();
     let registry = Arc::downgrade(&assignment.websockets);
@@ -1125,15 +1112,11 @@ fn route_dial_call(
     mut request: Box<renderer::DialRequest>,
 ) -> Result<(), RendererViolation> {
     // https://fetch.spec.whatwg.org/#concept-request-origin
-    let initiator =
-        match context
-            .tabs
-            .authorize_origin(assignment.tab, &assignment.site, &request.initiator)
-        {
-            Some(initiator) => initiator,
-            None if request.initiator.is_opaque() => url::Origin::new_opaque(),
-            None => return Err(RendererViolation),
-        };
+    let initiator = match assignment.authorize_origin(&context.tabs, &request.initiator) {
+        Some(initiator) => initiator,
+        None if request.initiator.is_opaque() => url::Origin::new_opaque(),
+        None => return Err(RendererViolation),
+    };
     if !destination_matches_policy(&request) {
         return Err(RendererViolation);
     }
@@ -1141,7 +1124,7 @@ fn route_dial_call(
         return Err(RendererViolation);
     }
     // https://wicg.github.io/private-network-access/#integration-with-fetch
-    let initiator_space = dial_initiator_space(&context.tabs, assignment.tab, &initiator);
+    let initiator_space = assignment.address_space(&context.tabs, &initiator);
     request.partition_key = partition_key_for(&request, &assignment.site);
     let blocked_navigation = Arc::new(Mutex::new(None));
     let redirect = main_frame_redirect_gate(&assignment.site, &request, &blocked_navigation);
@@ -1176,7 +1159,7 @@ fn route_dial_call(
         tabs: context.tabs.clone(),
         browser: context.browser.clone(),
         site: assignment.site.clone(),
-        tab_id: assignment.tab,
+        tab_id: assignment.tab(),
     };
     rt::spawn(async move {
         let outcome = task.run().await;
@@ -1196,9 +1179,12 @@ fn route_dial_call(
 }
 
 fn message_related(context: &ServiceContext, assignment: &Assignment, target: TabId) -> bool {
-    target == assignment.tab
-        || context.tabs.opener(target) == Some(assignment.tab)
-        || context.tabs.opener(assignment.tab) == Some(target)
+    let Some(tab) = assignment.tab() else {
+        return false;
+    };
+    target == tab
+        || context.tabs.opener(target) == Some(tab)
+        || context.tabs.opener(tab) == Some(target)
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
@@ -1365,13 +1351,13 @@ fn window_initiator(
         user_activated,
     } = source;
     // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-    let origin = match tabs.authorize_origin(assignment.tab, &assignment.site, &claim) {
+    let origin = match assignment.authorize_origin(tabs, &claim) {
         Some(origin) => origin,
         None if claim.is_opaque() => url::Origin::new_opaque(),
         None => return Err(RendererViolation),
     };
-    let referrer = tabs
-        .allows_url(assignment.tab, &assignment.site, &referrer)
+    let referrer = assignment
+        .allows_url(tabs, &referrer)
         .then_some(referrer)
         .filter(|referrer| referrer.origin() == origin);
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
@@ -1418,7 +1404,10 @@ fn plan_window_open(
         return Err(RendererViolation);
     }
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-auxiliary-navigation-browsing-context-flag
-    let Some(active) = context.tabs.frame_sandbox(assignment.tab, source.frame) else {
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
+    let Some(active) = context.tabs.frame_sandbox(tab, source.frame) else {
         return Err(RendererViolation);
     };
     if active.blocks_auxiliary_navigation() {
@@ -1445,7 +1434,7 @@ fn plan_window_open(
         crate::browser::OpenWindowOptions {
             url,
             target,
-            source: Some(assignment.tab),
+            source: Some(tab),
             source_frame: calling_frame,
             opener,
             initiator,
@@ -1469,11 +1458,10 @@ async fn open_browser_window(
             id: renderer::WindowId::new(opened.handle.id().get()),
             local: opened.local,
         });
-    if let Some(opened) = &window {
-        context.tabs.emit(
-            assignment.tab,
-            crate::actor::TabEvent::WindowOpened(opened.id.get()),
-        );
+    if let (Some(opened), Some(tab)) = (&window, assignment.tab()) {
+        context
+            .tabs
+            .emit(tab, crate::actor::TabEvent::WindowOpened(opened.id.get()));
     }
     window
 }
@@ -1664,17 +1652,20 @@ impl WindowRouter<'_> {
             assignment,
             request: id,
         } = self;
-        let Some(target) = context.tabs.find_by_name(assignment.tab, &name) else {
+        let Some(caller) = assignment.tab() else {
+            return Err(RendererViolation);
+        };
+        let Some(target) = context.tabs.find_by_name(caller, &name) else {
             return send_reply(&context.responder, id, ServiceReply::Window(None)).await;
         };
         if let Some(url) = url.and_then(navigable_popup_url) {
             // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-navigation-browsing-context-flag
-            let Some(active) = context.tabs.frame_sandbox(assignment.tab, source.frame) else {
+            let Some(active) = context.tabs.frame_sandbox(caller, source.frame) else {
                 return Err(RendererViolation);
             };
-            let created_by_caller = context.tabs.opener(target) == Some(assignment.tab)
+            let created_by_caller = context.tabs.opener(target) == Some(caller)
                 && context.tabs.opener_frame(target) == Some(source.frame);
-            if target != assignment.tab && active.blocks_navigation() && !created_by_caller {
+            if target != caller && active.blocks_navigation() && !created_by_caller {
                 logging::debug!(
                     target: "browser::tabs",
                     "window.open navigation refused: a sandboxed document cannot navigate another browsing context"
@@ -1699,6 +1690,10 @@ async fn route_window_call(
     id: RequestId,
     call: BrowsingContextCall,
 ) -> Result<(), RendererViolation> {
+    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context, so it cannot open, name, navigate or close one.
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
     match call {
         BrowsingContextCall::WindowOpen {
             url,
@@ -1716,7 +1711,7 @@ async fn route_window_call(
         }
         BrowsingContextCall::WindowName { change } => {
             // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-            match context.tabs.rename(assignment.tab, change) {
+            match context.tabs.rename(tab, change) {
                 Ok(())
                 | Err(
                     crate::browser::RegistryError::UnknownTab(_)
@@ -1757,17 +1752,12 @@ async fn route_window_call(
             let target = TabId::new(window.get());
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
             send_reply(&context.responder, id, ServiceReply::Unit).await?;
-            spawn_window_close(
-                context.browser.clone(),
-                context.tabs.clone(),
-                assignment.tab,
-                target,
-            );
+            spawn_window_close(context.browser.clone(), context.tabs.clone(), tab, target);
         }
         BrowsingContextCall::Opener => {
             let opener = context
                 .tabs
-                .opener(assignment.tab)
+                .opener(tab)
                 .map(|tab| renderer::WindowId::new(tab.get()));
             send_reply(&context.responder, id, ServiceReply::Window(opener)).await?;
         }
@@ -1780,15 +1770,7 @@ async fn route_window_call(
             message,
             default_value,
         } => {
-            spawn_user_prompt(
-                context,
-                assignment.tab,
-                id,
-                frame,
-                kind,
-                message,
-                default_value,
-            );
+            spawn_user_prompt(context, tab, id, frame, kind, message, default_value);
         }
     }
     Ok(())
@@ -1801,10 +1783,7 @@ async fn route_window_message(
     window: renderer::WindowId,
     message: renderer::PostedMessage,
 ) -> Result<(), RendererViolation> {
-    if !context
-        .tabs
-        .allows_message_origin(assignment.tab, &assignment.site, &message.origin)
-    {
+    if !assignment.allows_message_origin(&context.tabs, &message.origin) {
         return Err(RendererViolation);
     }
     let target = TabId::new(window.get());
@@ -1823,6 +1802,9 @@ async fn route_navigate_top_level(
     url: Url,
     source: renderer::NavigationSource,
 ) -> Result<(), RendererViolation> {
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
     if let Some(url) = navigable_popup_url(url) {
         let initiator = window_initiator(
             &context.tabs,
@@ -1830,7 +1812,7 @@ async fn route_navigate_top_level(
             source,
             renderer::OpenerPolicy::Keep,
         )?;
-        if let Ok(handle) = context.browser.tab(assignment.tab) {
+        if let Ok(handle) = context.browser.tab(tab) {
             rt::spawn(async move {
                 let _result = handle.goto_from(url.as_str(), initiator).await;
             });
@@ -1876,9 +1858,12 @@ async fn route_frame_created(
     kind: renderer::FrameKind,
     sandbox: renderer::SandboxFlags,
 ) -> Result<(), RendererViolation> {
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
     match context
         .tabs
-        .register_frame(assignment.tab, frame, parent, kind, sandbox)
+        .register_frame(tab, frame, parent, kind, sandbox)
     {
         Ok(false) => return Err(RendererViolation),
         Ok(true)
@@ -1896,7 +1881,10 @@ async fn route_frame_destroyed(
     id: RequestId,
     frame: FrameId,
 ) -> Result<(), RendererViolation> {
-    match context.tabs.remove_frame(assignment.tab, frame) {
+    let Some(tab) = assignment.tab() else {
+        return Err(RendererViolation);
+    };
+    match context.tabs.remove_frame(tab, frame) {
         Ok(true) => assignment.refresh_grants(&context.tabs),
         Ok(false) => return Err(RendererViolation),
         Err(
@@ -2055,11 +2043,7 @@ impl StorageRouter<'_> {
         &self,
         claim: &renderer::SerializedOrigin,
     ) -> Result<Option<url::Origin>, RendererViolation> {
-        match self
-            .context
-            .tabs
-            .authorize_origin(self.authority.tab, &self.authority.site, claim)
-        {
+        match self.authority.authorize_origin(&self.context.tabs, claim) {
             Some(origin) => Ok(Some(origin)),
             None if claim.is_opaque() => Ok(None),
             None => Err(RendererViolation),
@@ -2128,20 +2112,15 @@ impl StorageRouter<'_> {
     }
 
     fn key(&self, origin: &renderer::SerializedOrigin) -> Result<StorageKey, RendererViolation> {
-        self.context
-            .tabs
-            .storage_key(self.authority.tab, &self.authority.site, origin)
+        self.authority
+            .storage_key(&self.context.tabs, origin)
             .ok_or(RendererViolation)
     }
 
     fn authorize_cookie_url(&self, url: &str) -> Result<Url, RendererViolation> {
         Url::parse(url)
             .ok()
-            .filter(|parsed| {
-                self.context
-                    .tabs
-                    .allows_url(self.authority.tab, &self.authority.site, parsed)
-            })
+            .filter(|parsed| self.authority.allows_url(&self.context.tabs, parsed))
             .ok_or(RendererViolation)
     }
 
@@ -2150,11 +2129,7 @@ impl StorageRouter<'_> {
             .ok()
             .filter(|parsed| {
                 matches!(parsed.scheme(), "about" | "data")
-                    || self.context.tabs.allows_url(
-                        self.authority.tab,
-                        &self.authority.site,
-                        parsed,
-                    )
+                    || self.authority.allows_url(&self.context.tabs, parsed)
             })
             .map(|_| ())
             .ok_or(RendererViolation)
@@ -2163,7 +2138,10 @@ impl StorageRouter<'_> {
     fn get(&self, kind: StorageKind, origin: &StorageKey, key: &str) -> ServiceReply {
         let value = match kind {
             StorageKind::Local => self.authority.partition.local_storage.get(origin, key),
-            StorageKind::Session => self.context.sessions.get(self.authority.tab, origin, key),
+            StorageKind::Session => self
+                .authority
+                .tab()
+                .and_then(|tab| self.context.sessions.get(tab, origin, key)),
             StorageKind::IndexedDb => self.authority.partition.indexed_db.get(origin, key),
         };
         ServiceReply::StorageValue(value)
@@ -2172,7 +2150,10 @@ impl StorageRouter<'_> {
     fn keys(&self, kind: StorageKind, origin: &StorageKey) -> ServiceReply {
         let keys = match kind {
             StorageKind::Local => self.authority.partition.local_storage.keys(origin),
-            StorageKind::Session => self.context.sessions.keys(self.authority.tab, origin),
+            StorageKind::Session => self
+                .authority
+                .tab()
+                .map_or_else(Vec::new, |tab| self.context.sessions.keys(tab, origin)),
             StorageKind::IndexedDb => self.authority.partition.indexed_db.keys(origin),
         };
         ServiceReply::StorageKeys(keys)
@@ -2195,9 +2176,8 @@ impl StorageRouter<'_> {
                 .local_storage
                 .set(origin, key, value),
             StorageKind::Session => {
-                self.context
-                    .sessions
-                    .set(self.authority.tab, origin, key, value)
+                let tab = self.authority.tab().ok_or(RendererViolation)?;
+                self.context.sessions.set(tab, origin, key, value)
             }
             StorageKind::IndexedDb => self.authority.partition.indexed_db.set(origin, key, value),
         };
@@ -2222,10 +2202,10 @@ impl StorageRouter<'_> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self.authority.partition.local_storage.remove(origin, key),
-            StorageKind::Session => self
-                .context
-                .sessions
-                .remove(self.authority.tab, origin, key),
+            StorageKind::Session => {
+                let tab = self.authority.tab().ok_or(RendererViolation)?;
+                self.context.sessions.remove(tab, origin, key)
+            }
             StorageKind::IndexedDb => self.authority.partition.indexed_db.remove(origin, key),
         };
         self.publish(source, kind, origin, url, change.as_ref());
@@ -2242,7 +2222,10 @@ impl StorageRouter<'_> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self.authority.partition.local_storage.clear(origin),
-            StorageKind::Session => self.context.sessions.clear(self.authority.tab, origin),
+            StorageKind::Session => {
+                let tab = self.authority.tab().ok_or(RendererViolation)?;
+                self.context.sessions.clear(tab, origin)
+            }
             StorageKind::IndexedDb => self.authority.partition.indexed_db.clear(origin),
         };
         self.publish(source, kind, origin, url, change.as_ref());
@@ -2330,9 +2313,7 @@ impl ServiceContext {
                 payload,
                 channel,
             }) => {
-                let origin = self
-                    .tabs
-                    .storage_key(authority.tab, &authority.site, &origin)?;
+                let origin = authority.storage_key(&self.tabs, &origin)?;
                 authority
                     .partition
                     .events
@@ -2374,10 +2355,9 @@ impl ServiceContext {
         kind: renderer::FrameKind,
         sandbox: renderer::SandboxFlags,
     ) -> Option<ServiceReply> {
-        match self
-            .tabs
-            .register_frame(assignment.tab, frame, parent, kind, sandbox)
-        {
+        // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context.
+        let tab = assignment.tab()?;
+        match self.tabs.register_frame(tab, frame, parent, kind, sandbox) {
             Ok(true)
             | Err(
                 crate::browser::RegistryError::UnknownTab(_)
@@ -2392,7 +2372,8 @@ impl ServiceContext {
         assignment: &Assignment,
         frame: FrameId,
     ) -> Option<ServiceReply> {
-        match self.tabs.remove_frame(assignment.tab, frame) {
+        let tab = assignment.tab()?;
+        match self.tabs.remove_frame(tab, frame) {
             Ok(true) => {
                 assignment.refresh_grants(&self.tabs);
                 Some(ServiceReply::Unit)
@@ -2416,11 +2397,16 @@ impl ServiceContext {
                 message: "Extension context invalidated.".to_owned(),
             };
         };
+        let Some(tab) = assignment.tab() else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
         let caller = ExtensionCaller {
             extension,
             assignment: assignment.id(),
-            tab: Some(assignment.tab.get()),
-            url: self.tabs.frame_url(assignment.tab, FrameId::MAIN),
+            tab: Some(tab.get()),
+            url: self.tabs.frame_url(tab, FrameId::MAIN),
         };
         match call {
             ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage) => {
@@ -2446,7 +2432,12 @@ impl ServiceContext {
             };
         };
         let url = extension_url(extension, &page);
-        let user_context = self.tabs.user_context(assignment.tab);
+        let Some(tab) = assignment.tab() else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let user_context = self.tabs.user_context(tab);
         let browser = self.browser.clone();
         rt::spawn(async move {
             if let Ok(tab) = browser.create_tab(&user_context).await {
@@ -2462,7 +2453,7 @@ impl ServiceContext {
             .registry
             .assignments_for_site(&Site::Extension(extension))
             .into_iter()
-            .map(|assignment| assignment.tab)
+            .filter_map(|assignment| assignment.tab())
             .collect();
         tabs.sort_unstable();
         tabs.dedup();
@@ -2480,9 +2471,11 @@ impl ServiceContext {
         assignment: &Arc<Assignment>,
         call: BrowsingContextCall,
     ) -> Option<ServiceReply> {
+        // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context.
+        let caller = assignment.tab()?;
         match call {
             BrowsingContextCall::WindowName { change } => {
-                match self.tabs.rename(assignment.tab, change) {
+                match self.tabs.rename(caller, change) {
                     Ok(())
                     | Err(
                         crate::browser::RegistryError::UnknownTab(_)
@@ -2500,7 +2493,7 @@ impl ServiceContext {
                         renderer::OpenerPolicy::Keep,
                     )
                     .ok()?;
-                    if let Ok(handle) = self.browser.tab(assignment.tab) {
+                    if let Ok(handle) = self.browser.tab(caller) {
                         rt::spawn(async move {
                             let _result = handle.goto_from(url.as_str(), initiator).await;
                         });
@@ -2514,13 +2507,12 @@ impl ServiceContext {
                 opener,
                 source,
             } => {
-                let target = self.tabs.find_by_name(assignment.tab, &name)?;
+                let target = self.tabs.find_by_name(caller, &name)?;
                 if let Some(url) = url.and_then(navigable_popup_url) {
-                    let active = self.tabs.frame_sandbox(assignment.tab, source.frame)?;
-                    let created_by_caller = self.tabs.opener(target) == Some(assignment.tab)
+                    let active = self.tabs.frame_sandbox(caller, source.frame)?;
+                    let created_by_caller = self.tabs.opener(target) == Some(caller)
                         && self.tabs.opener_frame(target) == Some(source.frame);
-                    if target == assignment.tab || !active.blocks_navigation() || created_by_caller
-                    {
+                    if target == caller || !active.blocks_navigation() || created_by_caller {
                         let initiator =
                             window_initiator(&self.tabs, assignment, source, opener).ok()?;
                         if let Ok(handle) = self.browser.tab(target) {
@@ -2545,17 +2537,12 @@ impl ServiceContext {
             }
             BrowsingContextCall::WindowClose { window } => {
                 let target = TabId::new(window.get());
-                spawn_window_close(
-                    self.browser.clone(),
-                    self.tabs.clone(),
-                    assignment.tab,
-                    target,
-                );
+                spawn_window_close(self.browser.clone(), self.tabs.clone(), caller, target);
                 Some(ServiceReply::Unit)
             }
             BrowsingContextCall::Opener => Some(ServiceReply::Window(
                 self.tabs
-                    .opener(assignment.tab)
+                    .opener(caller)
                     .map(|tab| renderer::WindowId::new(tab.get())),
             )),
             BrowsingContextCall::WindowMessage { window, message } => {
@@ -2582,10 +2569,7 @@ impl ServiceContext {
         window: renderer::WindowId,
         message: renderer::PostedMessage,
     ) -> Option<ServiceReply> {
-        if !self
-            .tabs
-            .allows_message_origin(assignment.tab, &assignment.site, &message.origin)
-        {
+        if !assignment.allows_message_origin(&self.tabs, &message.origin) {
             return None;
         }
         let target = TabId::new(window.get());
@@ -2833,19 +2817,50 @@ fn attach_service_workers(
             }
         }
     });
-    let client = client.clone();
     broker.attach(
         renderer,
-        Arc::new(move |assignment, event| {
-            client
-                .try_notify_lossy(
-                    HostNotice::ServiceWorker(ServiceWorkerNotice { assignment, event }),
-                    Queue::Data,
-                )
-                .is_ok()
+        Arc::new(LinkServiceWorkerPort {
+            client: client.clone(),
         }),
     );
     detach
+}
+
+struct LinkServiceWorkerPort {
+    client: RendererClient,
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a closed link is a renderer that can no longer run or reach its workers.
+impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
+    fn worker_event(
+        &self,
+        assignment: RendererAssignmentId,
+        frame: Option<renderer::FrameId>,
+        event: service_workers::ServiceWorkerEvent,
+    ) -> bool {
+        self.client
+            .try_notify_lossy(
+                HostNotice::ServiceWorker(ServiceWorkerNotice {
+                    target: ServiceWorkerTarget::Worker { assignment, frame },
+                    event,
+                }),
+                Queue::Data,
+            )
+            .is_ok()
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm
+    fn registration_event(&self, event: service_workers::ServiceWorkerEvent) -> bool {
+        self.client
+            .try_notify_lossy(
+                HostNotice::ServiceWorker(ServiceWorkerNotice {
+                    target: ServiceWorkerTarget::Registration,
+                    event,
+                }),
+                Queue::Data,
+            )
+            .is_ok()
+    }
 }
 
 async fn complete_handshake(
@@ -2889,16 +2904,10 @@ fn route_service_worker_call(
             scope,
             worker_type,
             update_via_cache,
-            client,
+            client_url,
         } => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client.url)?;
-            door.register(
-                &script_url,
-                scope.as_deref(),
-                worker_type,
-                update_via_cache,
-                client,
-            )
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            door.register(&script_url, scope.as_deref(), worker_type, update_via_cache)
         }
         ServiceWorkerCall::GetRegistration { frame, client_url } => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
@@ -2928,10 +2937,10 @@ fn route_service_worker_call(
             frame,
             scope,
             data,
-            client,
+            client_url,
         } => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client.url)?;
-            door.post_message(&scope, data, client)
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            door.post_message(&scope, data)
         }
         // https://w3c.github.io/ServiceWorker/#service-workerglobalscope-interface
         ServiceWorkerCall::SkipWaiting { worker } => {
@@ -2968,7 +2977,7 @@ fn route_service_worker_call(
 // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a container call names one document frame this renderer owns, and the storage key its origin reaches.
 struct ServiceWorkerDoor {
     broker: Arc<crate::service_worker::ServiceWorkerBroker>,
-    owner: crate::service_worker::Owner,
+    client: crate::service_worker::ClientRef,
     storage: Option<service_workers::StorageKey>,
     client_url: String,
 }
@@ -2981,17 +2990,24 @@ impl ServiceWorkerDoor {
         frame: FrameId,
         client_url: &str,
     ) -> Result<Self, RendererViolation> {
-        if frame != FrameId::MAIN && context.tabs.frame_parent(assignment.tab, frame).is_none() {
+        let Some(tab) = assignment.tab() else {
+            return Err(RendererViolation);
+        };
+        if frame != FrameId::MAIN && context.tabs.frame_parent(tab, frame).is_none() {
             return Err(RendererViolation);
         }
+        let url = Url::parse(client_url).map_err(|_| RendererViolation)?;
+        // https://wicg.github.io/private-network-access/#integration-with-service-workers — the worker inherits the address space of the same-origin client that registers it.
+        let space = assignment.address_space(&context.tabs, &web_origin::from_url(&url));
         Ok(Self {
             broker: Arc::clone(broker),
-            owner: crate::service_worker::Owner {
+            client: crate::service_worker::ClientRef {
                 renderer: context.renderer,
                 assignment: assignment.id(),
                 frame,
+                space,
             },
-            storage: service_worker_storage(context, assignment, client_url)?,
+            storage: service_worker_storage(&context.tabs, assignment, client_url)?,
             client_url: client_url.to_owned(),
         })
     }
@@ -3003,7 +3019,6 @@ impl ServiceWorkerDoor {
         scope: Option<&str>,
         worker_type: service_workers::WorkerType,
         update_via_cache: service_workers::UpdateViaCache,
-        client: service_workers::ServiceWorkerClient,
     ) -> Result<ServiceWorkerReply, RendererViolation> {
         let Some(storage_key) = self.storage else {
             return Ok(ServiceWorkerReply::Error(
@@ -3015,12 +3030,11 @@ impl ServiceWorkerDoor {
             scope: scope.map(parse_service_worker_url).transpose()?,
             worker_type,
             update_via_cache,
-            referrer: parse_service_worker_url(&client.url)?,
         };
         Ok(
             match self
                 .broker
-                .register(&storage_key, input, client, self.owner)
+                .register(&storage_key, &self.client_url, input, self.client)
             {
                 Ok(reply) => reply,
                 Err(error) => ServiceWorkerReply::Error(error),
@@ -3055,7 +3069,7 @@ impl ServiceWorkerDoor {
             ));
         };
         let scope = parse_service_worker_url(scope)?;
-        Ok(match self.broker.update(storage_key, &scope, self.owner) {
+        Ok(match self.broker.update(storage_key, &scope, self.client) {
             Ok(job) => ServiceWorkerReply::Queued { job },
             Err(error) => ServiceWorkerReply::Error(error),
         })
@@ -3070,7 +3084,7 @@ impl ServiceWorkerDoor {
         };
         let scope = parse_service_worker_url(scope)?;
         Ok(ServiceWorkerReply::Queued {
-            job: self.broker.unregister(storage_key, &scope, self.owner),
+            job: self.broker.unregister(storage_key, &scope, self.client),
         })
     }
 
@@ -3079,7 +3093,6 @@ impl ServiceWorkerDoor {
         self,
         scope: &str,
         data: String,
-        client: service_workers::ServiceWorkerClient,
     ) -> Result<ServiceWorkerReply, RendererViolation> {
         let Some(storage_key) = self.storage else {
             return Ok(ServiceWorkerReply::Error(
@@ -3090,7 +3103,7 @@ impl ServiceWorkerDoor {
         Ok(
             if self
                 .broker
-                .post_message(&storage_key, &scope, client, data, self.owner)
+                .post_message(&storage_key, &scope, &self.client_url, data, self.client)
             {
                 ServiceWorkerReply::Posted
             } else {
@@ -3102,16 +3115,13 @@ impl ServiceWorkerDoor {
 
 // https://w3c.github.io/ServiceWorker/#dfn-storage-key
 fn service_worker_storage(
-    context: &ServiceContext,
+    tabs: &crate::browser::TabRegistry,
     assignment: &Assignment,
     client_url: &str,
 ) -> Result<Option<service_workers::StorageKey>, RendererViolation> {
     let url = Url::parse(client_url).map_err(|_| RendererViolation)?;
-    let claim = renderer::SerializedOrigin::from(&url.origin());
-    let Some(origin) = context
-        .tabs
-        .authorize_origin(assignment.tab, &assignment.site, &claim)
-    else {
+    let claim = renderer::SerializedOrigin::from(&web_origin::from_url(&url));
+    let Some(origin) = assignment.authorize_origin(tabs, &claim) else {
         return Ok(None);
     };
     Ok(StorageKey::from_origin(&origin)
@@ -3520,8 +3530,7 @@ mod tests {
         let tabs = TabRegistry::new();
         let tab = TabId::new(1);
         assert_eq!(
-            super::dial_initiator_space(
-                &tabs,
+            tabs.address_space_for(
                 tab,
                 &Url::parse("https://public.example/").expect("url").origin()
             ),
@@ -3648,8 +3657,7 @@ mod tests {
             "the rejected streamed body is cancelled"
         );
         assert_eq!(
-            super::dial_initiator_space(
-                &tabs,
+            tabs.address_space_for(
                 tab,
                 &Url::parse("https://public.example/").expect("url").origin()
             ),
@@ -3666,8 +3674,7 @@ mod tests {
         let (allowed, _) = commit(&tabs, &site, tab, &committed);
         assert!(allowed);
         assert_eq!(
-            super::dial_initiator_space(
-                &tabs,
+            tabs.address_space_for(
                 tab,
                 &Url::parse("https://public.example/").expect("url").origin()
             ),
@@ -3686,8 +3693,7 @@ mod tests {
         let (allowed, _) = commit(&fresh, &site, fresh_tab, &no_content);
         assert!(allowed);
         assert_eq!(
-            super::dial_initiator_space(
-                &fresh,
+            fresh.address_space_for(
                 fresh_tab,
                 &Url::parse("https://public.example/").expect("url").origin()
             ),

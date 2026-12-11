@@ -8,24 +8,7 @@ use rquickjs::{Ctx, Exception, Result};
 use service_workers::{JobError, UpdateViaCache, WorkerType};
 
 use crate::js::world::World;
-use crate::protocol::{ServiceWorkerClient, ServiceWorkerOutcome};
-
-fn client_id(world: &World) -> String {
-    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a client is one document, so the tab and frame identify it for the lifetime of the page.
-    let tab = world
-        .runtime
-        .tab
-        .get()
-        .map_or(0, dom::protocol::WindowId::get);
-    format!("{}:{}", tab, world.frame().get())
-}
-
-fn client(world: &World) -> ServiceWorkerClient {
-    ServiceWorkerClient {
-        id: client_id(world),
-        url: world.doc().document_url.to_string(),
-    }
-}
+use crate::protocol::ServiceWorkerOutcome;
 
 fn worker_type(ctx: &Ctx<'_>, raw: &str) -> Result<WorkerType> {
     match raw {
@@ -66,13 +49,6 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
 fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
-    let id_world = Rc::clone(world);
-    host.set(
-        "__tbServiceWorkerClientId",
-        rquickjs::prelude::Func::from(move || client_id(&id_world.borrow())),
-    )?;
-
-    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
     let register_world = Rc::clone(world);
     host.set(
         "__tbServiceWorkerRegister",
@@ -86,11 +62,9 @@ fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) ->
                   -> Result<String> {
                 let worker_type = worker_type(&ctx, &kind)?;
                 let update_via_cache = update_via_cache(&ctx, &update)?;
-                let (frame, caller, services) = {
+                let (frame, services) = {
                     let world = register_world.borrow();
-                    let mut caller = client(&world);
-                    caller.url = client_url;
-                    (world.frame(), caller, Arc::clone(&world.runtime.services))
+                    (world.frame(), Arc::clone(&world.runtime.services))
                 };
                 let reply = services.register_service_worker(
                     frame,
@@ -98,7 +72,7 @@ fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) ->
                     scope.as_deref(),
                     worker_type,
                     update_via_cache,
-                    &caller,
+                    &client_url,
                 );
                 Ok(match reply {
                     Ok(ServiceWorkerOutcome::Registration(registration)) => {
@@ -184,15 +158,15 @@ fn install_registration(
     host.set(
         "__tbServiceWorkerPostMessage",
         rquickjs::prelude::Func::from(move |scope: String, data: String| -> bool {
-            let (frame, caller, services) = {
+            let (frame, client_url, services) = {
                 let world = post_world.borrow();
                 (
                     world.frame(),
-                    client(&world),
+                    world.doc().document_url.to_string(),
                     Arc::clone(&world.runtime.services),
                 )
             };
-            services.post_service_worker_message(frame, &scope, &data, &caller)
+            services.post_service_worker_message(frame, &scope, &data, &client_url)
         }),
     )?;
 
@@ -248,6 +222,7 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
             };
             let services = Arc::clone(&world.runtime.services);
             drop(world);
+            let client = service_workers::ClientId::new(client);
             services.post_client_message(worker, &client, &data);
         }),
     )?;

@@ -646,7 +646,7 @@ pub enum ServiceWorkerCall {
         scope: Option<String>,
         worker_type: service_workers::WorkerType,
         update_via_cache: service_workers::UpdateViaCache,
-        client: service_workers::ServiceWorkerClient,
+        client_url: String,
     },
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
     GetRegistration {
@@ -675,7 +675,7 @@ pub enum ServiceWorkerCall {
         frame: FrameId,
         scope: String,
         data: String,
-        client: service_workers::ServiceWorkerClient,
+        client_url: String,
     },
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
     SkipWaiting {
@@ -684,7 +684,7 @@ pub enum ServiceWorkerCall {
     // https://w3c.github.io/ServiceWorker/#client-postmessage
     ClientMessage {
         worker: u64,
-        client: String,
+        client: service_workers::ClientId,
         data: String,
     },
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
@@ -720,9 +720,21 @@ pub enum ServiceWorkerReply {
     Error(service_workers::JobError),
 }
 
+// https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ServiceWorkerTarget {
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    Worker {
+        assignment: RendererAssignmentId,
+        frame: Option<FrameId>,
+    },
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm — the renderer fans a registration change out to every document it hosts.
+    Registration,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServiceWorkerNotice {
-    pub assignment: RendererAssignmentId,
+    pub target: ServiceWorkerTarget,
     pub event: service_workers::ServiceWorkerEvent,
 }
 

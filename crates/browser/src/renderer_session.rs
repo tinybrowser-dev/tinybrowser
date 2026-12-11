@@ -5,9 +5,8 @@ use std::time::{Duration, Instant};
 use renderer::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
     EntryId, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionHost, FrameId,
-    MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerClient, ServiceWorkerHost,
-    ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost, StorageKind,
-    TURN_SCRIPT_BUDGET, TabError,
+    MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost, ServiceWorkerOutcome,
+    Stop, StorageChange, StorageError, StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 use tokio::sync::Notify;
@@ -569,7 +568,7 @@ impl ServiceWorkerHost for HostServices {
         scope: Option<&str>,
         worker_type: WorkerType,
         update_via_cache: UpdateViaCache,
-        client: &ServiceWorkerClient,
+        client_url: &str,
     ) -> Result<ServiceWorkerOutcome, JobError> {
         match self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::Register {
             frame,
@@ -577,10 +576,7 @@ impl ServiceWorkerHost for HostServices {
             scope: scope.map(str::to_owned),
             worker_type,
             update_via_cache,
-            client: ServiceWorkerClient {
-                id: client.id.clone(),
-                url: client.url.clone(),
-            },
+            client_url: client_url.to_owned(),
         })) {
             Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Resolved(registration))) => {
                 Ok(ServiceWorkerOutcome::Registration(registration))
@@ -668,17 +664,14 @@ impl ServiceWorkerHost for HostServices {
         frame: FrameId,
         scope: &str,
         data: &str,
-        client: &ServiceWorkerClient,
+        client_url: &str,
     ) -> bool {
         matches!(
             self.call(ServiceCall::ServiceWorker(ServiceWorkerCall::PostMessage {
                 frame,
                 scope: scope.to_owned(),
                 data: data.to_owned(),
-                client: ServiceWorkerClient {
-                    id: client.id.clone(),
-                    url: client.url.clone(),
-                },
+                client_url: client_url.to_owned(),
             })),
             Some(ServiceReply::ServiceWorker(ServiceWorkerReply::Posted))
         )
@@ -690,11 +683,11 @@ impl ServiceWorkerHost for HostServices {
         }));
     }
 
-    fn post_client_message(&self, worker: u64, client: &str, data: &str) {
+    fn post_client_message(&self, worker: u64, client: &service_workers::ClientId, data: &str) {
         let _reply = self.call(ServiceCall::ServiceWorker(
             ServiceWorkerCall::ClientMessage {
                 worker,
-                client: client.to_owned(),
+                client: client.clone(),
                 data: data.to_owned(),
             },
         ));
@@ -769,22 +762,7 @@ impl Session {
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context — a local popup's engine is queued from the opener's script, and the browser may address its first response before the next page turn.
         self.drain_pending_windows();
         match input {
-            Some(Frame::Notify(HostNotice::Hello { identity })) => {
-                self.identity = *identity;
-                true
-            }
-            Some(Frame::Notify(HostNotice::Assign { assignment })) => {
-                self.generations.insert(assignment, 0);
-                self.assign_engine(assignment)
-            }
-            Some(Frame::Notify(HostNotice::Release { assignment })) => {
-                self.responses.release(assignment, &mut self.engines);
-                self.generations.remove(&assignment);
-                if let Some(mut engine) = self.engines.remove(&assignment) {
-                    engine.release();
-                }
-                true
-            }
+            Some(Frame::Notify(notice)) => self.handle_notice(notice),
             Some(Frame::Call {
                 id,
                 body:
@@ -806,7 +784,33 @@ impl Session {
             Some(Frame::RequestEnd { id, error }) => {
                 self.handle_request_end(out, id, error.as_deref())
             }
-            Some(Frame::Notify(HostNotice::StorageEvent {
+            Some(Frame::Cancel { id }) => {
+                self.responses.cancel(id, &mut self.engines);
+                true
+            }
+            Some(Frame::Reply { .. } | Frame::ResponseChunk { .. }) | None => false,
+        }
+    }
+
+    fn handle_notice(&mut self, notice: HostNotice) -> bool {
+        match notice {
+            HostNotice::Hello { identity } => {
+                self.identity = *identity;
+                true
+            }
+            HostNotice::Assign { assignment } => {
+                self.generations.insert(assignment, 0);
+                self.assign_engine(assignment)
+            }
+            HostNotice::Release { assignment } => {
+                self.responses.release(assignment, &mut self.engines);
+                self.generations.remove(&assignment);
+                if let Some(mut engine) = self.engines.remove(&assignment) {
+                    engine.release();
+                }
+                true
+            }
+            HostNotice::StorageEvent {
                 origin,
                 kind,
                 key,
@@ -814,7 +818,7 @@ impl Session {
                 new_value,
                 url,
                 source,
-            })) => {
+            } => {
                 self.queue_storage_event(
                     &renderer::PendingStorageEvent::broadcast(
                         origin, kind, key, old_value, new_value, url,
@@ -823,54 +827,70 @@ impl Session {
                 );
                 true
             }
-            Some(Frame::Notify(HostNotice::BroadcastMessage {
+            HostNotice::BroadcastMessage {
                 origin,
                 name,
                 payload,
                 source,
-            })) => {
+            } => {
                 self.queue_broadcast_message(&origin, &name, &payload, source);
                 true
             }
-            Some(Frame::Notify(HostNotice::ExtensionEvent {
+            HostNotice::ExtensionEvent {
                 extension: _extension,
                 target,
                 event,
-            })) => {
+            } => {
                 self.queue_extension_event(target, &event);
                 true
             }
-            Some(Frame::Notify(HostNotice::RegisterFont { bytes })) => {
+            HostNotice::RegisterFont { bytes } => {
                 let _families = self.fonts.register_fallback_font(bytes);
                 true
             }
-            Some(Frame::Notify(HostNotice::WebSocketEvent {
+            HostNotice::WebSocketEvent {
                 assignment,
                 target,
                 id,
                 event,
-            })) => {
+            } => {
+                self.receive_websocket_event(assignment, target, id, event);
+                true
+            }
+            HostNotice::ServiceWorker(notice) => {
+                self.receive_service_worker_notice(notice);
+                true
+            }
+            HostNotice::Shutdown => false,
+        }
+    }
+
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — the event names the assignment that owns the socket.    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — the event names the assignment that owns the socket.
+    fn receive_websocket_event(
+        &mut self,
+        assignment: RendererAssignmentId,
+        target: renderer::WebSocketTarget,
+        id: renderer::WebSocketId,
+        event: renderer::WebSocketEvent,
+    ) {
+        if let Some(engine) = self.engines.get_mut(&assignment) {
+            engine.receive_websocket_event(target, id, event);
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm — a worker event names its assignment; a registration event reaches every engine.
+    fn receive_service_worker_notice(&mut self, notice: crate::wire::ServiceWorkerNotice) {
+        match notice.target {
+            crate::wire::ServiceWorkerTarget::Worker { assignment, frame } => {
                 if let Some(engine) = self.engines.get_mut(&assignment) {
-                    engine.receive_websocket_event(target, id, event);
+                    engine.receive_service_worker(notice.event, frame);
                 }
-                true
             }
-            Some(Frame::Notify(HostNotice::ServiceWorker(notice))) => {
-                if let Some(engine) = self.engines.get_mut(&notice.assignment) {
-                    engine.receive_service_worker(notice.event);
+            crate::wire::ServiceWorkerTarget::Registration => {
+                for engine in self.engines.values_mut() {
+                    engine.receive_service_worker(notice.event.clone(), None);
                 }
-                true
             }
-            Some(Frame::Cancel { id }) => {
-                self.responses.cancel(id, &mut self.engines);
-                true
-            }
-            Some(
-                Frame::Notify(HostNotice::Shutdown)
-                | Frame::Reply { .. }
-                | Frame::ResponseChunk { .. },
-            )
-            | None => false,
         }
     }
 

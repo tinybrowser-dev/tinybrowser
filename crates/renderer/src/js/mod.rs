@@ -2627,7 +2627,8 @@ impl JsRealm {
                     realm: world.realm_id().0,
                 },
                 world::GlobalKind::DedicatedWorker { id, .. }
-                | world::GlobalKind::SharedWorker { id, .. } => {
+                | world::GlobalKind::SharedWorker { id, .. }
+                | world::GlobalKind::ServiceWorker { id, .. } => {
                     WebSocketTarget::Worker { worker: id.get() }
                 }
             }
