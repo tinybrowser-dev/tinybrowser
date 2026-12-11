@@ -145,6 +145,12 @@ impl Drop for NameCommit {
     }
 }
 
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the frame state a renderer may read, captured while its ownership of the frame is verified.
+pub(crate) struct HostedFrame {
+    pub(crate) url: Option<String>,
+    pub(crate) content_scripts: Vec<crate::frames::ContentScriptWorld>,
+}
+
 #[derive(Clone)]
 pub(crate) struct TabRegistry {
     records: Arc<Mutex<HashMap<TabId, TabRecord>>>,
@@ -318,10 +324,22 @@ impl TabRegistry {
         parent: renderer::FrameId,
         kind: renderer::FrameKind,
         reported: renderer::SandboxFlags,
+        host: crate::wire::RendererAssignmentId,
     ) -> Result<bool, RegistryError> {
         Ok(record_mut(&mut self.lock(), tab)?
             .frames
-            .register(frame, parent, kind, reported))
+            .register(frame, parent, kind, reported, host))
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — an adopted renderer inherits the host of the blank document it already runs.
+    pub(crate) fn set_main_host(
+        &self,
+        tab: TabId,
+        host: crate::wire::RendererAssignmentId,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?.frames.set_main_host(host);
+        Ok(())
     }
 
     pub(crate) fn frame_sandbox(
@@ -359,11 +377,12 @@ impl TabRegistry {
         tab: TabId,
         url: &url::Url,
         space: crate::frames::MainSpace,
+        host: Option<crate::wire::RendererAssignmentId>,
     ) -> Result<(), RegistryError> {
         let mut records = self.lock();
         record_mut(&mut records, tab)?
             .frames
-            .commit_main_document(url, space);
+            .commit_main_document(url, space, host);
         Ok(())
     }
 
@@ -437,6 +456,24 @@ impl TabRegistry {
         self.lock()
             .get(&tab)
             .and_then(|record| record.frames.frame_url(frame))
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a frame's URL and worlds are trusted only while the asking renderer still owns it, read under one lock so a commit cannot slip between the check and the read.
+    pub(crate) fn hosted_frame(
+        &self,
+        tab: TabId,
+        host: crate::wire::RendererAssignmentId,
+        frame: renderer::FrameId,
+    ) -> Option<HostedFrame> {
+        let records = self.lock();
+        let record = records.get(&tab)?;
+        if !record.frames.hosts_frame(host, frame) {
+            return None;
+        }
+        Some(HostedFrame {
+            url: record.frames.frame_url(frame),
+            content_scripts: record.frames.content_scripts(frame),
+        })
     }
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
@@ -883,6 +920,7 @@ impl BrowserTask {
             id,
             &net::about_blank(),
             crate::frames::MainSpace::Set(tab.initial_space),
+            None,
         )?;
         if let (Some(opener), Some(frame)) = (tab.opener, tab.opener_frame) {
             self.tabs.set_opener(id, opener, frame)?;
@@ -1099,6 +1137,11 @@ impl BrowserTask {
 mod tests {
     use super::TabRegistry;
     use crate::actor::TabId;
+    use crate::wire::RendererAssignmentId;
+
+    fn host() -> RendererAssignmentId {
+        RendererAssignmentId::new(1)
+    }
 
     fn name(raw: &str) -> renderer::ContextName {
         renderer::ContextName::parse(raw).expect("a test name is non-empty")
@@ -1112,7 +1155,7 @@ mod tests {
         kind: renderer::FrameKind,
         sandbox: renderer::SandboxFlags,
     ) -> bool {
-        tabs.register_frame(tab, frame, parent, kind, sandbox)
+        tabs.register_frame(tab, frame, parent, kind, sandbox, host())
             .expect("a fixture tab registers frames")
     }
 
@@ -1521,6 +1564,7 @@ mod tests {
             tab,
             &page,
             crate::frames::MainSpace::Set(net::AddressSpace::Public),
+            None,
         )
         .expect("a fixture tab commits a main document");
 
@@ -1534,6 +1578,7 @@ mod tests {
             tab,
             &page,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
+            None,
         )
         .expect("a fixture tab commits a main document");
         assert_eq!(
@@ -1554,6 +1599,7 @@ mod tests {
             tab,
             &previous,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
+            None,
         )
         .expect("a fixture tab commits a main document");
         let committed = tabs.main_document(tab);
@@ -1563,6 +1609,7 @@ mod tests {
             tab,
             &rejected,
             crate::frames::MainSpace::Set(net::AddressSpace::Public),
+            None,
         )
         .expect("a fixture tab commits a main document");
         assert_eq!(
@@ -1595,6 +1642,7 @@ mod tests {
             tab,
             &local,
             crate::frames::MainSpace::Set(net::AddressSpace::Local),
+            None,
         )
         .expect("a fixture tab commits a main document");
 
@@ -1777,6 +1825,34 @@ mod tests {
         assert_eq!(detached.len(), 1);
         assert_eq!(detached[0].parent, Some(main));
         assert_eq!(detached[0].url, "https://child.example/");
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — both the content-script and extension service calls read a frame only while the asking renderer owns it.
+    #[tokio::test]
+    async fn a_frame_belongs_only_to_the_renderer_that_committed_it() {
+        let tabs = TabRegistry::new();
+        let tab = TabId::new(1);
+        tabs.add_fixture(tab);
+        let owner = RendererAssignmentId::new(1);
+        let intruder = RendererAssignmentId::new(2);
+        let page = url::Url::parse("https://site.example/page").expect("url");
+        tabs.commit_main_document(tab, &page, crate::frames::MainSpace::Inherit, Some(owner))
+            .expect("a fixture tab commits a main document");
+
+        let hosted = tabs
+            .hosted_frame(tab, owner, renderer::FrameId::MAIN)
+            .expect("the committing renderer owns the document");
+        assert_eq!(hosted.url.as_deref(), Some(page.as_str()));
+        assert!(
+            tabs.hosted_frame(tab, intruder, renderer::FrameId::MAIN)
+                .is_none(),
+            "another renderer cannot read the URL or worlds of this document"
+        );
+        assert!(
+            tabs.hosted_frame(tab, owner, renderer::FrameId::new(9))
+                .is_none(),
+            "a frame this tab never registered is not hosted"
+        );
     }
 
     #[tokio::test]

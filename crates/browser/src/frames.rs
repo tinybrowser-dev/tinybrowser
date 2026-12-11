@@ -8,6 +8,7 @@ use renderer::{ContextName, FrameId, FrameKind, SandboxFlags, SerializedOrigin};
 use url::Url;
 
 use crate::site::Site;
+use crate::wire::RendererAssignmentId;
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — one isolated world per extension per frame, named after the extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +38,8 @@ struct FrameEntry {
     order: u64,
     // https://wicg.github.io/private-network-access/#integration-with-html
     space: Option<net::AddressSpace>,
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the renderer that created the frame is the only one that may speak for it.
+    host: Option<RendererAssignmentId>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
     content_scripts: Vec<ContentScriptWorld>,
 }
@@ -89,6 +92,8 @@ pub(crate) struct FrameTree {
     main_csp: SandboxFlags,
     main_url: String,
     main: MainDocument,
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the renderer that committed the document is the only one that may speak for it.
+    main_host: Option<RendererAssignmentId>,
     next_order: u64,
     children: HashMap<FrameId, FrameEntry>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
@@ -104,14 +109,38 @@ impl FrameTree {
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://wicg.github.io/private-network-access/#integration-with-html
-    pub(crate) fn commit_main_document(&mut self, url: &Url, space: MainSpace) {
+    pub(crate) fn commit_main_document(
+        &mut self,
+        url: &Url,
+        space: MainSpace,
+        host: Option<RendererAssignmentId>,
+    ) {
         self.main = MainDocument::new(url, space, &self.main);
+        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the browser matches this document against its own committed URL, never one the renderer names later.
+        self.main_url = url.to_string();
+        self.main_host = host;
         self.main_content_scripts.clear();
     }
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — advancing the URL of the document already mounted keeps that document, so the worlds it hosts stay recorded.
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — advancing the URL of the document already mounted keeps that document, so its host and the worlds it hosts stay recorded.
     pub(crate) fn advance_main_document(&mut self, url: &Url) {
         self.main = MainDocument::new(url, MainSpace::Inherit, &self.main);
+        self.main_url = url.to_string();
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    pub(crate) fn set_main_host(&mut self, host: RendererAssignmentId) {
+        self.main_host = Some(host);
+    }
+
+    #[must_use]
+    pub(crate) fn hosts_frame(&self, host: RendererAssignmentId, frame: FrameId) -> bool {
+        if frame == FrameId::MAIN {
+            return self.main_host == Some(host);
+        }
+        self.children
+            .get(&frame)
+            .is_some_and(|entry| entry.host == Some(host))
     }
 
     pub(crate) fn main_document(&self) -> MainDocument {
@@ -280,6 +309,7 @@ impl FrameTree {
         parent: FrameId,
         kind: FrameKind,
         reported: SandboxFlags,
+        host: RendererAssignmentId,
     ) -> bool {
         if frame == FrameId::MAIN || self.children.contains_key(&frame) {
             return false;
@@ -307,6 +337,7 @@ impl FrameTree {
                 name: None,
                 order,
                 space: None,
+                host: Some(host),
                 content_scripts: Vec::new(),
             },
         );
@@ -456,6 +487,8 @@ impl FrameTree {
 #[cfg(test)]
 mod tests {
     use super::{FrameId, FrameTree, MainSpace};
+    use crate::wire::RendererAssignmentId;
+    use renderer::{FrameKind, SandboxFlags};
     use url::Url;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -464,14 +497,14 @@ mod tests {
     fn a_main_document_stamp_inherits_or_replaces_the_space() {
         let mut tree = FrameTree::default();
         let local = Url::parse("http://intranet.test/").expect("url");
-        tree.commit_main_document(&local, MainSpace::Set(net::AddressSpace::Local));
+        tree.commit_main_document(&local, MainSpace::Set(net::AddressSpace::Local), None);
         assert_eq!(
             tree.address_space(FrameId::MAIN),
             Some(net::AddressSpace::Local)
         );
 
         let about = Url::parse("about:blank").expect("url");
-        tree.commit_main_document(&about, MainSpace::Inherit);
+        tree.commit_main_document(&about, MainSpace::Inherit, None);
         assert_eq!(
             tree.address_space(FrameId::MAIN),
             Some(net::AddressSpace::Local),
@@ -484,7 +517,7 @@ mod tests {
         );
 
         let public = Url::parse("https://public.example/").expect("url");
-        tree.commit_main_document(&public, MainSpace::Set(net::AddressSpace::Public));
+        tree.commit_main_document(&public, MainSpace::Set(net::AddressSpace::Public), None);
         assert_eq!(
             tree.address_space(FrameId::MAIN),
             Some(net::AddressSpace::Public)
@@ -508,11 +541,63 @@ mod tests {
             0,
         );
         let mut tree = FrameTree::default();
-        tree.commit_main_document(&page, MainSpace::Set(net::AddressSpace::Local));
+        tree.commit_main_document(&page, MainSpace::Set(net::AddressSpace::Local), None);
         assert_eq!(
             tree.address_space_for(&renderer_origin),
             net::AddressSpace::Local,
             "the renderer's extension origin names the committed document"
+        );
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    #[test]
+    fn only_the_renderer_that_committed_a_frame_may_speak_for_it() {
+        let mut tree = FrameTree::default();
+        let url = Url::parse("https://site.example/").expect("url");
+        let first = RendererAssignmentId::new(1);
+        let second = RendererAssignmentId::new(2);
+        tree.commit_main_document(&url, MainSpace::Inherit, Some(first));
+        assert!(tree.hosts_frame(first, FrameId::MAIN));
+        assert!(
+            !tree.hosts_frame(second, FrameId::MAIN),
+            "another renderer cannot speak for this tab's document"
+        );
+
+        let child = FrameId::new(4);
+        assert!(tree.register(
+            child,
+            FrameId::MAIN,
+            FrameKind::Child,
+            SandboxFlags::empty(),
+            first,
+        ));
+        assert!(tree.hosts_frame(first, child));
+        assert!(
+            !tree.hosts_frame(second, child),
+            "another renderer cannot speak for a frame it did not create"
+        );
+        assert!(
+            !tree.hosts_frame(first, FrameId::new(5)),
+            "a frame this tab never registered is not hosted"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    #[test]
+    fn advancing_the_document_keeps_its_host() {
+        let mut tree = FrameTree::default();
+        let host = RendererAssignmentId::new(1);
+        let start = Url::parse("https://site.example/start").expect("url");
+        tree.commit_main_document(&start, MainSpace::Inherit, Some(host));
+        let next = Url::parse("https://site.example/next").expect("url");
+        tree.advance_main_document(&next);
+        assert!(
+            tree.hosts_frame(host, FrameId::MAIN),
+            "a same-document URL change does not hand the document to another renderer"
+        );
+        assert_eq!(
+            tree.frame_url(FrameId::MAIN).as_deref(),
+            Some(next.as_str())
         );
     }
 }

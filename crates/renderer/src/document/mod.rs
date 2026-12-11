@@ -2154,12 +2154,7 @@ impl Document {
             return;
         }
         self.content_scripts_requested = true;
-        let top_frame = self.shared.lock().tree.top_level(self.frame) == self.frame;
-        let request = ::extensions::ContentScriptRequest {
-            url: url.clone(),
-            top_frame,
-        };
-        let injections = self.services.document_content_scripts(self.frame, request);
+        let injections = self.services.document_content_scripts(self.frame, url);
         for injection in injections {
             if !injection.css.is_empty() {
                 self.content_style.push(injection.clone());
@@ -2951,13 +2946,13 @@ impl Document {
             }
         }
         self.shared.lock().begin_document(self.frame);
-        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
+        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — a result computed before the navigation is the reply the client is owed; only an unfinished evaluation is destroyed.
         self.world
             .borrow()
             .win()
             .evaluation_replies
             .borrow_mut()
-            .clear();
+            .retain(|_, slot| matches!(slot, crate::js::world::EvaluationSlot::Complete(_)));
         let old = std::mem::replace(
             &mut self.dials,
             DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),

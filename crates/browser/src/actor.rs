@@ -1649,6 +1649,10 @@ impl Tab {
         let pending = self.pending_mount.take()?;
         self.site = Some(assignment.site.clone());
         self.events_rx = Some(assignment.subscribe());
+        // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the renderer that adopted this tab runs its initial document, so it owns that document.
+        if let Err(error) = self.tabs.set_main_host(self.id, assignment.id()) {
+            logging::debug!(target: "browser::tab", "adopted document host skipped: {error}");
+        }
         self.renderer = Some(assignment);
         self.renderer_mounted();
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#creating-a-new-browsing-context
@@ -1687,8 +1691,13 @@ impl Tab {
         self.document_loaded = false;
         self.mount_generation = self.mount_generation.saturating_add(1);
         let generation = self.mount_generation;
-        self.tabs
-            .commit_main_document(self.id, url, MainSpace::Set(space.resolve(inherited)))?;
+        let host = self.renderer.as_ref().map(|renderer| renderer.id());
+        self.tabs.commit_main_document(
+            self.id,
+            url,
+            MainSpace::Set(space.resolve(inherited)),
+            host,
+        )?;
         let previous_dnr = self.network.dnr_take_tab_state();
         self.commit_dnr_document(dnr);
         let result = self
@@ -1754,10 +1763,12 @@ impl Tab {
                 self.document_loaded = false;
                 self.mount_generation = self.mount_generation.saturating_add(1);
                 let generation = self.mount_generation;
+                let host = self.renderer.as_ref().map(|renderer| renderer.id());
                 self.tabs.commit_main_document(
                     self.id,
                     url,
                     MainSpace::Set(space.resolve(inherited)),
+                    host,
                 )?;
                 let previous_dnr = self.network.dnr_take_tab_state();
                 self.commit_dnr_document(dnr);
@@ -2202,7 +2213,6 @@ impl Tab {
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the document was mounted and committed already, so this only advances its URL record.
         self.tabs.advance_main_document(self.id, &url)?;
-        self.tabs.set_main_url(self.id, url.to_string())?;
         self.document_url = url;
         Ok(())
     }
@@ -4359,50 +4369,29 @@ mod tests {
         let tab = TabId::new(1);
         let tabs = TabRegistry::new();
         tabs.add_fixture(tab);
+        let host = crate::wire::RendererAssignmentId::new(1);
         let sandboxed = FrameId::new(2);
         let sandboxed_real_url = FrameId::new(3);
         let inheriting = FrameId::new(4);
         let unsandboxed = FrameId::new(5);
-        assert!(
-            tabs.register_frame(
-                tab,
-                sandboxed,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::parse(Some(""))
-            )
-            .expect("a fixture tab registers frames")
-        );
-        assert!(
-            tabs.register_frame(
-                tab,
-                sandboxed_real_url,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::parse(Some(""))
-            )
-            .expect("a fixture tab registers frames")
-        );
-        assert!(
-            tabs.register_frame(
-                tab,
-                inheriting,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::parse(Some("allow-same-origin"))
-            )
-            .expect("a fixture tab registers frames")
-        );
-        assert!(
-            tabs.register_frame(
-                tab,
-                unsandboxed,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::empty()
-            )
-            .expect("a fixture tab registers frames")
-        );
+        for (frame, sandbox) in [
+            (sandboxed, Some("")),
+            (sandboxed_real_url, Some("")),
+            (inheriting, Some("allow-same-origin")),
+            (unsandboxed, None),
+        ] {
+            assert!(
+                tabs.register_frame(
+                    tab,
+                    frame,
+                    FrameId::MAIN,
+                    FrameKind::Child,
+                    SandboxFlags::parse(sandbox),
+                    host,
+                )
+                .expect("a fixture tab registers frames")
+            );
+        }
         let mut history = SessionHistory::new(NavigableUrl::about_blank(), None);
         history.add_frame(
             sandboxed,
