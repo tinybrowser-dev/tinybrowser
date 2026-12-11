@@ -10,7 +10,8 @@ use net::{Cookie, CookieDomain, SameSite, Site};
 use super::Profile;
 use super::store::ProfileStorage;
 use crate::extension::{
-    ExtensionState, GrantedPermissions, InstallLifetime, PersistentExtension, StoredExtension,
+    ExtensionSourceKind, ExtensionState, GrantedPermissions, InstallLifetime, PersistentExtension,
+    StoredExtension,
 };
 use crate::private_fs;
 use crate::storage::{CookieStore, StorageAreas};
@@ -18,7 +19,8 @@ use crate::storage::{CookieStore, StorageAreas};
 const COOKIES_VERSION: &str = "tinybrowser-cookies-v1";
 const LOCAL_STORAGE_VERSION: &str = "tinybrowser-localstorage-v1";
 const INDEXED_DB_VERSION: &str = "tinybrowser-indexeddb-v1";
-const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v1";
+const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v2";
+const EXTENSIONS_VERSION_V1: &str = "tinybrowser-extensions-v1";
 const EXTENSION_STORAGE_VERSION: &str = "tinybrowser-extension-storage-v1";
 static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -325,20 +327,30 @@ fn load_extension(directory: &std::path::Path) -> io::Result<StoredExtension> {
         package: std::sync::Arc::new(package),
         granted: metadata.granted,
         lifetime: InstallLifetime::Persistent,
+        source: metadata.source,
     })
 }
 
 struct ExtensionMeta {
     id: ::extensions::ExtensionId,
     granted: GrantedPermissions,
+    source: ExtensionSourceKind,
 }
 
 fn parse_extension_meta(text: &str) -> io::Result<ExtensionMeta> {
     let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_owned());
     let mut lines = text.lines();
-    if lines.next() != Some(EXTENSIONS_VERSION) {
-        return Err(invalid("unsupported extension metadata"));
-    }
+    let source = match lines.next() {
+        Some(EXTENSIONS_VERSION) => {
+            let source = lines
+                .next()
+                .and_then(ExtensionSourceKind::parse)
+                .ok_or_else(|| invalid("extension source"))?;
+            Some(source)
+        }
+        Some(EXTENSIONS_VERSION_V1) => None,
+        _ => return Err(invalid("unsupported extension metadata")),
+    };
     let id = lines
         .next()
         .and_then(|line| ::extensions::ExtensionId::parse(line).ok())
@@ -369,11 +381,14 @@ fn parse_extension_meta(text: &str) -> io::Result<ExtensionMeta> {
     Ok(ExtensionMeta {
         id,
         granted: GrantedPermissions::new(api, hosts),
+        source: source.unwrap_or(ExtensionSourceKind::Unpacked),
     })
 }
 
 fn encode_extension_meta(extension: &PersistentExtension) -> String {
     let mut out = String::from(EXTENSIONS_VERSION);
+    out.push('\n');
+    out.push_str(extension.source.as_str());
     out.push('\n');
     out.push_str(&extension.id.to_string());
     out.push('\n');
@@ -815,6 +830,7 @@ mod tests {
                 [MatchPattern::parse("https://a.test/*").expect("pattern")],
             ),
             lifetime,
+            source: ExtensionSourceKind::Unpacked,
         }
     }
 
@@ -838,11 +854,22 @@ mod tests {
         assert_eq!(installed[0].package.display_name(), "Example");
         assert_eq!(installed[0].package.manifest().version.as_str(), "1.2.3");
         assert_eq!(installed[0].lifetime, InstallLifetime::Persistent);
+        assert_eq!(installed[0].source, ExtensionSourceKind::Unpacked);
         assert_eq!(installed[0].granted, granted);
         assert!(
             !reloaded.is_dirty(),
             "a reload does not rewrite the profile"
         );
+    }
+
+    #[test]
+    fn v1_extension_metadata_loads_as_an_unpacked_install() {
+        let id = test_support::test_id();
+        let meta =
+            format!("tinybrowser-extensions-v1\n{id}\nscripting,storage\nhttps://a.test/*\n");
+        let meta = parse_extension_meta(&meta).expect("v1 meta");
+        assert_eq!(meta.id, id);
+        assert_eq!(meta.source, ExtensionSourceKind::Unpacked);
     }
 
     #[test]

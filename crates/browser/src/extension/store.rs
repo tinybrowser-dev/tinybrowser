@@ -5,6 +5,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use ::extensions::{ExtensionId, ExtensionPackage};
 
 use super::grant::GrantedPermissions;
+use super::source::ExtensionSourceKind;
 
 // https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world — an unpacked install lasts the session; a profile install reloads on start
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,11 +14,31 @@ pub enum InstallLifetime {
     Session,
 }
 
+impl InstallLifetime {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Persistent => "persistent",
+            Self::Session => "session",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "persistent" => Some(Self::Persistent),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct StoredExtension {
     pub(crate) package: Arc<ExtensionPackage>,
     pub(crate) granted: GrantedPermissions,
     pub(crate) lifetime: InstallLifetime,
+    pub(crate) source: ExtensionSourceKind,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -26,6 +47,7 @@ pub(crate) struct PersistentExtension {
     pub(crate) id: ExtensionId,
     pub(crate) package: Arc<ExtensionPackage>,
     pub(crate) granted: GrantedPermissions,
+    pub(crate) source: ExtensionSourceKind,
 }
 
 #[derive(Default)]
@@ -106,6 +128,7 @@ impl ExtensionState {
                 id: *id,
                 package: Arc::clone(&stored.package),
                 granted: stored.granted.clone(),
+                source: stored.source,
             })
             .collect()
     }
@@ -130,6 +153,7 @@ mod tests {
 
     use super::{ExtensionState, InstallLifetime, StoredExtension};
     use crate::extension::grant::GrantedPermissions;
+    use crate::extension::source::ExtensionSourceKind;
     use crate::extension::test_support::{package, test_id};
 
     fn stored(lifetime: InstallLifetime) -> StoredExtension {
@@ -137,6 +161,7 @@ mod tests {
             package: Arc::new(package()),
             granted: GrantedPermissions::none(),
             lifetime,
+            source: ExtensionSourceKind::Unpacked,
         }
     }
 

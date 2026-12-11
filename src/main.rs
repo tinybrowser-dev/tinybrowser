@@ -43,7 +43,17 @@ fn run(mode: Mode, raw_args: &[OsString], handshake: Option<daemon::HandshakeCha
     }
 }
 
-fn serve(config: ServeConfig, mut handshake: Option<daemon::HandshakeChannel>) -> ExitCode {
+fn serve(mut config: ServeConfig, mut handshake: Option<daemon::HandshakeChannel>) -> ExitCode {
+    match crate::extension::resolve_startup_grant(
+        &config.extensions,
+        config.extension_grant.as_ref(),
+    ) {
+        Ok(grant) => config.extension_grant = grant,
+        Err(error) => {
+            report(&error);
+            return ExitCode::from(error.exit_code());
+        }
+    }
     let default_log = profile_log_file(&config.config.profile);
     if let Err(error) = install_logger(&config.log, default_log) {
         report_startup(&mut handshake, &error);
@@ -57,6 +67,12 @@ fn serve(config: ServeConfig, mut handshake: Option<daemon::HandshakeChannel>) -
 }
 
 fn start(config: &StartConfig, raw_args: &[OsString]) -> ExitCode {
+    if let Err(error) =
+        crate::extension::resolve_startup_grant(&config.extensions, config.extension_grant.as_ref())
+    {
+        report(&error);
+        return ExitCode::from(error.exit_code());
+    }
     let serve_args = config.serve_args(raw_args);
     let result = cli::default_data_home()
         .map_err(daemon::DaemonError::from)
@@ -129,7 +145,7 @@ fn extension(mode: cli::ExtensionMode) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report(&error);
-            ExitCode::from(1)
+            ExitCode::from(error.exit_code())
         }
     }
 }

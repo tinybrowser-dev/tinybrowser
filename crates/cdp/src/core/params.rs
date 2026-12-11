@@ -648,11 +648,49 @@ impl StorageArea {
     }
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api — the tinybrowser domain carries what no standard command does: a source, a grant, and a lifetime in one install
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InstallExtension {
+    pub(crate) source: ExtensionSourceParam,
+    pub(crate) grant: ExtensionGrantParam,
+    pub(crate) lifetime: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "type"
+)]
+pub(crate) enum ExtensionSourceParam {
+    Path { path: String },
+    Archive { base64: String },
+    WebStore { id: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "type"
+)]
+pub(crate) enum ExtensionGrantParam {
+    Declared,
+    Listed {
+        permissions: Vec<String>,
+        host_permissions: Vec<String>,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{LoadUnpacked, StorageArea, TriggerAction};
+    use super::{
+        ExtensionGrantParam, ExtensionSourceParam, InstallExtension, LoadUnpacked, StorageArea,
+        TriggerAction,
+    };
 
     #[test]
     fn load_unpacked_parses_camel_case_and_rejects_a_missing_path() {
@@ -683,5 +721,51 @@ mod tests {
         assert_eq!(StorageArea::parse("session"), Some(StorageArea::Session));
         assert_eq!(StorageArea::parse("managed"), Some(StorageArea::Managed));
         assert_eq!(StorageArea::parse("other"), None);
+    }
+
+    #[test]
+    fn tinybrowser_install_parses_every_source_and_grant() {
+        let params: InstallExtension = serde_json::from_value(json!({
+            "source": {"type": "path", "path": "/tmp/ext"},
+            "grant": {"type": "declared"},
+            "lifetime": "persistent",
+        }))
+        .expect("path install");
+        assert!(matches!(params.source, ExtensionSourceParam::Path { path } if path == "/tmp/ext"));
+        assert!(matches!(params.grant, ExtensionGrantParam::Declared));
+
+        let params: InstallExtension = serde_json::from_value(json!({
+            "source": {"type": "archive", "base64": "AAEC"},
+            "grant": {
+                "type": "listed",
+                "permissions": ["storage"],
+                "hostPermissions": ["https://example.test/*"],
+            },
+            "lifetime": "session",
+        }))
+        .expect("archive install");
+        assert!(
+            matches!(params.source, ExtensionSourceParam::Archive { base64 } if base64 == "AAEC")
+        );
+        let ExtensionGrantParam::Listed {
+            permissions,
+            host_permissions,
+        } = params.grant
+        else {
+            panic!("listed grant");
+        };
+        assert_eq!(permissions, vec!["storage"]);
+        assert_eq!(host_permissions, vec!["https://example.test/*"]);
+        assert_eq!(params.lifetime, "session");
+
+        let params: InstallExtension = serde_json::from_value(json!({
+            "source": {"type": "webStore", "id": "cfhdojbkjhnklbpkdaibdccddilifddb"},
+            "grant": {"type": "declared"},
+            "lifetime": "persistent",
+        }))
+        .expect("web store install");
+        assert!(
+            matches!(params.source, ExtensionSourceParam::WebStore { id } if id == "cfhdojbkjhnklbpkdaibdccddilifddb")
+        );
     }
 }

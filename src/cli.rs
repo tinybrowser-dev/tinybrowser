@@ -21,7 +21,7 @@ pub(crate) struct ServeConfig {
     pub(crate) renderer_env: Vec<(String, String)>,
     pub(crate) log: LogConfig,
     pub(crate) extensions: Vec<PathBuf>,
-    pub(crate) extension_grant: ExtensionGrantArg,
+    pub(crate) extension_grant: Option<ExtensionGrantArg>,
 }
 
 pub(crate) struct RendererConfig {
@@ -34,6 +34,8 @@ pub(crate) struct StartConfig {
     pub(crate) profile: Profile,
     pub(crate) port: Option<u16>,
     pub(crate) command_index: usize,
+    pub(crate) extensions: Vec<PathBuf>,
+    pub(crate) extension_grant: Option<ExtensionGrantArg>,
 }
 
 impl StartConfig {
@@ -70,7 +72,7 @@ pub(crate) struct ExtensionMode {
 pub(crate) enum ExtensionAction {
     Install {
         source: ExtensionSourceArg,
-        grant: ExtensionGrantArg,
+        grant: Option<ExtensionGrantArg>,
     },
     List {
         json: bool,
@@ -383,14 +385,14 @@ const DAEMON_RUN_OPTIONS: &[OptionGroup] = &[OptionGroup {
             short: None,
             long: "--extension-grant <PERM>",
             description: &[
-                "Grant one API permission name or host match pattern to every --extension (repeatable)",
+                "Grant one API permission name or host match pattern to every --extension (repeatable; required unless --extension-grant-declared is used)",
             ],
         },
         OptionSpec {
             short: None,
             long: "--extension-grant-declared",
             description: &[
-                "Grant every permission each --extension manifest declares (cannot be combined with --extension-grant)",
+                "Grant every permission each --extension manifest declares (required unless --extension-grant is used)",
             ],
         },
         VERSION_OPTION,
@@ -575,9 +577,9 @@ static EXTENSION_INSTALL_SPEC: CommandSpec = CommandSpec {
     name: "install",
     summary: "Install an unpacked directory, archive, or Chrome Web Store extension",
     about: "Install an unpacked directory, a `.crx` archive, or a Chrome Web Store extension.\n\n\
-            With a running daemon the install goes through CDP `Extensions.loadUnpacked` \
-            and lasts the session. Without a daemon it is written to the selected profile and \
-            survives restarts.",
+            A running daemon owns the profile, so the install goes through it; without a daemon the \
+            profile is edited directly. Either way the install is persistent and requires exactly \
+            one grant flag.",
     usage: "tinybrowser extension install (--path <DIR>|--archive <FILE>|--web-store <ID|URL>) [OPTIONS]",
     subcommands: &[],
     options: &[
@@ -608,14 +610,14 @@ static EXTENSION_INSTALL_SPEC: CommandSpec = CommandSpec {
                     short: None,
                     long: "--grant <PERM>",
                     description: &[
-                        "Grant one API permission name or host match pattern (repeatable)",
+                        "Grant one API permission name or host match pattern (repeatable; required unless --grant-declared is used)",
                     ],
                 },
                 OptionSpec {
                     short: None,
                     long: "--grant-declared",
                     description: &[
-                        "Grant every permission the manifest declares (default; required for a running daemon)",
+                        "Grant every permission the manifest declares (required unless --grant is used)",
                     ],
                 },
             ],
@@ -678,11 +680,10 @@ const EXTENSION_SECTIONS: &[HelpSection] = &[
     HelpSection {
         heading: "Behaviour",
         lines: &[
-            "A running daemon installs session-only through CDP `Extensions.loadUnpacked`.",
-            "Without a daemon, installs/uninstalls edit `$XDG_DATA_HOME/tinybrowser/profiles/<profile>/`",
-            "directly and survive restarts.",
+            "A running daemon owns the profile; the install goes through it and both states are persistent.",
+            "`extension install` requires exactly one of `--grant-declared` or `--grant <PERM>`.",
+            "With no grant flag it reads the manifest and exits 2 listing what the extension declares.",
             "`--grant` narrows the grant; `--grant-declared` grants exactly what the manifest asks for.",
-            "A running daemon can only grant declared permissions, because CDP carries no grant.",
         ],
     },
     HelpSection {
@@ -690,7 +691,7 @@ const EXTENSION_SECTIONS: &[HelpSection] = &[
         lines: &[
             "0  Success",
             "1  Runtime failure, unknown extension, or a daemon that cannot honour the request",
-            "2  Command-line usage or flag validation error",
+            "2  Command-line usage, a missing grant, or flag validation error",
         ],
     },
 ];
@@ -1314,7 +1315,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         }
     }
 
-    fn finish(self) -> Result<Outcome, CliError> {
+    fn finish(mut self) -> Result<Outcome, CliError> {
         if !self.saw_any {
             return Ok(Outcome::Help(&ROOT_SPEC));
         }
@@ -1363,11 +1364,29 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                     profile: self.profile.unwrap_or_default(),
                 }
             }
-            CommandPath::Daemon(Some(DaemonAction::Start)) => Mode::Start(StartConfig {
-                profile: self.profile.unwrap_or_default(),
-                port: self.port,
-                command_index: self.action_index.unwrap_or(0),
-            }),
+            CommandPath::Daemon(Some(DaemonAction::Start)) => {
+                if self.daemon_extensions.grant_declared
+                    && !self.daemon_extensions.grants.is_empty()
+                {
+                    return Err(CliError::ConflictingExtensionGrant);
+                }
+                let extension_grant = if self.daemon_extensions.grant_declared {
+                    Some(ExtensionGrantArg::Declared)
+                } else if self.daemon_extensions.grants.is_empty() {
+                    None
+                } else {
+                    Some(ExtensionGrantArg::Listed(std::mem::take(
+                        &mut self.daemon_extensions.grants,
+                    )))
+                };
+                Mode::Start(StartConfig {
+                    profile: self.profile.unwrap_or_default(),
+                    port: self.port,
+                    command_index: self.action_index.unwrap_or(0),
+                    extensions: std::mem::take(&mut self.daemon_extensions.paths),
+                    extension_grant,
+                })
+            }
             CommandPath::Daemon(Some(DaemonAction::Serve)) => {
                 Mode::Serve(Box::new(self.serve_config()?))
             }
@@ -1385,10 +1404,12 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 if self.extension.grant_declared && !self.extension.grants.is_empty() {
                     return Err(CliError::ConflictingExtensionGrant);
                 }
-                let grant = if self.extension.grant_declared || self.extension.grants.is_empty() {
-                    ExtensionGrantArg::Declared
+                let grant = if self.extension.grant_declared {
+                    Some(ExtensionGrantArg::Declared)
+                } else if self.extension.grants.is_empty() {
+                    None
                 } else {
-                    ExtensionGrantArg::Listed(self.extension.grants)
+                    Some(ExtensionGrantArg::Listed(self.extension.grants))
                 };
                 ExtensionAction::Install { source, grant }
             }
@@ -1455,10 +1476,14 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         if self.daemon_extensions.grant_declared && !self.daemon_extensions.grants.is_empty() {
             return Err(CliError::ConflictingExtensionGrant);
         }
-        let extension_grant = if self.daemon_extensions.grants.is_empty() {
-            ExtensionGrantArg::Declared
+        let extension_grant = if self.daemon_extensions.grant_declared {
+            Some(ExtensionGrantArg::Declared)
+        } else if self.daemon_extensions.grants.is_empty() {
+            None
         } else {
-            ExtensionGrantArg::Listed(std::mem::take(&mut self.daemon_extensions.grants))
+            Some(ExtensionGrantArg::Listed(std::mem::take(
+                &mut self.daemon_extensions.grants,
+            )))
         };
         if let Some(identity) = self.identity.take() {
             self.network.identity = ValidIdentity::try_from(identity)?;
@@ -1672,16 +1697,31 @@ fn unexpected(name: &str) -> CliError {
     CliError::UnexpectedArgument(format!("--{name}"))
 }
 
-// https://developer.chrome.com/docs/webstore/using_webstore_api — a listing url ends in the 32-letter id; a bare id is accepted too
+// https://developer.chrome.com/docs/webstore/using_webstore_api — a listing url is `…/detail/<slug>/<id>`; a bare 32-letter id is accepted too
 fn web_store_id(raw: &str) -> Result<String, CliError> {
-    let path = raw.split(['?', '#']).next().unwrap_or(raw);
-    let candidate = path
-        .rsplit('/')
-        .find(|segment| !segment.is_empty())
-        .unwrap_or(path);
-    browser::ExtensionId::parse(candidate)
+    if let Ok(id) = browser::ExtensionId::parse(raw) {
+        return Ok(id.to_string());
+    }
+    let invalid = || CliError::InvalidWebStore(raw.to_owned());
+    let url = url::Url::parse(raw).map_err(|_| invalid())?;
+    let host = url.host_str().ok_or_else(invalid)?;
+    let detail = match host {
+        "chromewebstore.google.com" => ["detail"].as_slice(),
+        "chrome.google.com" => ["webstore", "detail"].as_slice(),
+        _ => return Err(invalid()),
+    };
+    let segments: Vec<&str> = url
+        .path_segments()
+        .ok_or_else(invalid)?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let rest = segments.strip_prefix(detail).ok_or_else(invalid)?;
+    if rest.len() != 2 || rest[0].is_empty() {
+        return Err(invalid());
+    }
+    browser::ExtensionId::parse(rest[1])
         .map(|id| id.to_string())
-        .map_err(|_| CliError::InvalidWebStore(raw.to_owned()))
+        .map_err(|_| invalid())
 }
 
 fn read_ca(path: &std::path::Path) -> Result<TrustedCa, CliError> {
@@ -1947,46 +1987,130 @@ mod tests {
     }
 
     #[test]
-    fn extension_install_parses_an_unpacked_directory_with_a_declared_grant() {
+    fn extension_install_requires_a_grant_flag() {
         let mode = extension_mode(&["extension", "install", "--path", "/tmp/ext"]);
         assert_eq!(mode.profile, Profile::default());
         match mode.action {
             ExtensionAction::Install { source, grant } => {
                 assert_eq!(source, ExtensionSourceArg::Path(PathBuf::from("/tmp/ext")));
-                assert_eq!(grant, ExtensionGrantArg::Declared);
+                assert_eq!(grant, None);
+            }
+            _ => panic!("expected install"),
+        }
+
+        let mode = extension_mode(&[
+            "extension",
+            "install",
+            "--path",
+            "/tmp/ext",
+            "--grant-declared",
+        ]);
+        match mode.action {
+            ExtensionAction::Install { grant, .. } => {
+                assert_eq!(grant, Some(ExtensionGrantArg::Declared));
             }
             _ => panic!("expected install"),
         }
     }
 
     #[test]
-    fn extension_install_parses_a_web_store_listing_url() {
+    fn extension_install_parses_an_archive_with_a_listed_grant() {
         let mode = extension_mode(&[
             "extension",
             "install",
-            "--web-store",
-            "https://chromewebstore.google.com/detail/cfhdojbkjhnklbpkdaibdccddilifddb",
+            "--archive",
+            "/tmp/ext.crx",
             "--grant",
             "storage",
-            "--grant",
-            "https://example.test/*",
         ]);
         match mode.action {
             ExtensionAction::Install { source, grant } => {
                 assert_eq!(
                     source,
-                    ExtensionSourceArg::WebStore("cfhdojbkjhnklbpkdaibdccddilifddb".to_owned())
+                    ExtensionSourceArg::Archive(PathBuf::from("/tmp/ext.crx"))
                 );
                 assert_eq!(
                     grant,
-                    ExtensionGrantArg::Listed(vec![
-                        "storage".to_owned(),
-                        "https://example.test/*".to_owned()
-                    ])
+                    Some(ExtensionGrantArg::Listed(vec!["storage".to_owned()]))
                 );
             }
             _ => panic!("expected install"),
         }
+    }
+
+    #[test]
+    fn extension_install_parses_both_chrome_web_store_listing_urls() {
+        for url in [
+            "https://chromewebstore.google.com/detail/ublock-origin-lite/cfhdojbkjhnklbpkdaibdccddilifddb?hl=en",
+            "https://chrome.google.com/webstore/detail/ublock-origin-lite/cfhdojbkjhnklbpkdaibdccddilifddb?hl=en",
+        ] {
+            let mode = extension_mode(&[
+                "extension",
+                "install",
+                "--web-store",
+                url,
+                "--grant",
+                "storage",
+                "--grant",
+                "https://example.test/*",
+            ]);
+            match mode.action {
+                ExtensionAction::Install { source, grant } => {
+                    assert_eq!(
+                        source,
+                        ExtensionSourceArg::WebStore("cfhdojbkjhnklbpkdaibdccddilifddb".to_owned()),
+                        "{url}"
+                    );
+                    assert_eq!(
+                        grant,
+                        Some(ExtensionGrantArg::Listed(vec![
+                            "storage".to_owned(),
+                            "https://example.test/*".to_owned()
+                        ]))
+                    );
+                }
+                _ => panic!("expected install"),
+            }
+        }
+    }
+
+    #[test]
+    fn extension_install_parses_a_bare_web_store_id() {
+        let mode = extension_mode(&[
+            "extension",
+            "install",
+            "--web-store",
+            "cfhdojbkjhnklbpkdaibdccddilifddb",
+            "--grant",
+            "storage",
+        ]);
+        match mode.action {
+            ExtensionAction::Install { source, .. } => {
+                assert_eq!(
+                    source,
+                    ExtensionSourceArg::WebStore("cfhdojbkjhnklbpkdaibdccddilifddb".to_owned())
+                );
+            }
+            _ => panic!("expected install"),
+        }
+    }
+
+    #[test]
+    fn extension_install_rejects_a_bare_web_store_url() {
+        let error = parse_error(&[
+            "extension",
+            "install",
+            "--web-store",
+            "https://chromewebstore.google.com/",
+        ]);
+        assert!(matches!(error, CliError::InvalidWebStore(_)), "{error}");
+        let error = parse_error(&[
+            "extension",
+            "install",
+            "--web-store",
+            "https://example.test/detail/cfhdojbkjhnklbpkdaibdccddilifddb",
+        ]);
+        assert!(matches!(error, CliError::InvalidWebStore(_)), "{error}");
     }
 
     #[test]
@@ -2091,7 +2215,49 @@ mod tests {
         );
         assert_eq!(
             config.extension_grant,
-            ExtensionGrantArg::Listed(vec!["storage".to_owned()])
+            Some(ExtensionGrantArg::Listed(vec!["storage".to_owned()]))
+        );
+
+        let Mode::Serve(config) = mode_from(
+            ["daemon", "serve", "--extension", "/tmp/a"]
+                .iter()
+                .map(OsString::from),
+        ) else {
+            panic!("expected serve");
+        };
+        assert_eq!(config.extension_grant, None);
+    }
+
+    #[test]
+    fn daemon_start_flags_carry_the_extension_grant_to_the_serve_mode() {
+        let Mode::Start(config) = mode_from(
+            [
+                "daemon",
+                "start",
+                "--extension",
+                "/tmp/a",
+                "--extension-grant-declared",
+            ]
+            .iter()
+            .map(OsString::from),
+        ) else {
+            panic!("expected start");
+        };
+        assert_eq!(config.extensions, vec![PathBuf::from("/tmp/a")]);
+        assert_eq!(config.extension_grant, Some(ExtensionGrantArg::Declared));
+
+        let error = parse_error(&[
+            "daemon",
+            "start",
+            "--extension",
+            "/tmp/a",
+            "--extension-grant",
+            "storage",
+            "--extension-grant-declared",
+        ]);
+        assert!(
+            matches!(error, CliError::ConflictingExtensionGrant),
+            "{error}"
         );
     }
 }

@@ -49,11 +49,14 @@ pub use emulation::{EmulationUpdate, MediaFeatures, Target};
 #[cfg(not(target_family = "wasm"))]
 pub use extension::ExtensionProfile;
 #[cfg(not(target_family = "wasm"))]
+pub use extension::extension_requirements;
+#[cfg(not(target_family = "wasm"))]
 pub use extension::read_unpacked_extension;
 pub use extension::{
     ExtensionActionClick, ExtensionActionError, ExtensionActionResult, ExtensionInstallError,
-    ExtensionInstallSource, ExtensionTriggerError, ExtensionUninstallError, GrantedPermissions,
-    InstallLifetime, InstalledExtension, PermissionRequest, PermissionRequestHandler,
+    ExtensionInstallSource, ExtensionRequirements, ExtensionSourceKind, ExtensionTriggerError,
+    ExtensionUninstallError, GrantedPermissions, InstallLifetime, InstalledExtension,
+    MissingExtensionPermissions, PermissionRequest, PermissionRequestHandler,
     UnpackedExtensionError,
 };
 pub use frames::FrameInfo;
