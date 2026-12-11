@@ -215,7 +215,7 @@ impl RendererProcessManager {
                 return Err(SpawnError::Stopped);
             }
         }
-        let result = spawn_slot(&self.inner, None).await;
+        let result = spawn_slot(&self.inner, None, SlotWait::Opportunity).await;
         let mut shutdown_after = None;
         let outcome = {
             let mut state = self.inner.state.lock().await;
@@ -283,6 +283,8 @@ impl RendererProcessManager {
                 }
             }
             state.sites.clear();
+            // https://docs.rs/tokio/latest/tokio/sync/struct.Semaphore.html#method.close — a page waiting for a slot during shutdown fails at once instead of waiting for renderers that are already stopping.
+            self.inner.slots.close();
             (spare, live)
         };
         notify_spare(&self.inner);
@@ -345,49 +347,34 @@ impl RendererProcessManager {
             user_context: user_context.clone(),
             site: site.clone(),
         };
+        let spare = {
+            let mut state = self.inner.state.lock().await;
+            if matches!(state.spare, Spare::ShuttingDown) {
+                return Err(SpawnError::Stopped.into());
+            }
+            match std::mem::replace(&mut state.spare, Spare::Empty) {
+                Spare::Ready(handle) if handle.alive.load(Ordering::Relaxed) => Some(handle),
+                Spare::Ready(_) | Spare::Empty => None,
+                other @ (Spare::Spawning | Spare::Failed(_) | Spare::ShuttingDown) => {
+                    state.spare = other;
+                    None
+                }
+            }
+        };
+        let process = match spare {
+            Some(spare) => {
+                spare.bind(&lock, &partition, &self.inner.registry)?;
+                spare
+            }
+            None => {
+                self.acquire_process(lock.clone(), partition.clone())
+                    .await?
+            }
+        };
         let mut state = self.inner.state.lock().await;
-        if matches!(state.spare, Spare::ShuttingDown) {
-            return Err(SpawnError::Stopped.into());
+        if matches!(state.spare, Spare::Failed(_)) {
+            state.spare = Spare::Empty;
         }
-        let spare = match std::mem::replace(&mut state.spare, Spare::Empty) {
-            Spare::Ready(handle) if handle.alive.load(Ordering::Relaxed) => Some(handle),
-            Spare::Ready(_) | Spare::Empty => None,
-            other @ (Spare::Spawning | Spare::Failed(_) | Spare::ShuttingDown) => {
-                state.spare = other;
-                None
-            }
-        };
-        let process = if let Some(spare) = spare {
-            spare.bind(&lock, &partition, &self.inner.registry)?;
-            spare
-        } else {
-            match spawn_slot(&self.inner, Some((lock.clone(), partition.clone()))).await {
-                Ok(Some(process)) => {
-                    if matches!(state.spare, Spare::Failed(_)) {
-                        state.spare = Spare::Empty;
-                    }
-                    process
-                }
-                Ok(None) => {
-                    let candidates = state.sites.entry(lock.clone()).or_default();
-                    candidates.retain(|candidate| {
-                        candidate
-                            .upgrade()
-                            .is_some_and(|process| process.alive.load(Ordering::Relaxed))
-                    });
-                    candidates
-                        .iter()
-                        .find_map(Weak::upgrade)
-                        .ok_or_else(|| io::Error::from(SpawnError::BudgetExhausted))?
-                }
-                Err(error) => {
-                    if !matches!(state.spare, Spare::Spawning | Spare::ShuttingDown) {
-                        state.spare = Spare::Failed(SpawnError::Launch(error.to_string()));
-                    }
-                    return Err(error);
-                }
-            }
-        };
         let processes = state.sites.entry(lock).or_default();
         if !processes.iter().any(|candidate| {
             candidate
@@ -401,6 +388,51 @@ impl RendererProcessManager {
                 .registry
                 .reserve(Arc::clone(&process), client, site, network, partition);
         Ok((process, assignment))
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the process count bounds memory; a page still gets a renderer, waiting for a slot the way a navigation waits for `RenderProcessHost::Init`.
+    async fn acquire_process(
+        &self,
+        lock: RendererLock,
+        partition: PartitionServices,
+    ) -> io::Result<Arc<RendererHandle>> {
+        match spawn_slot(
+            &self.inner,
+            Some((lock.clone(), partition.clone())),
+            SlotWait::Opportunity,
+        )
+        .await
+        {
+            Ok(Some(process)) => Ok(process),
+            Ok(None) => {
+                if let Some(process) = self.reusable_process(&lock).await {
+                    return Ok(process);
+                }
+                match spawn_slot(&self.inner, Some((lock, partition)), SlotWait::Required).await? {
+                    Some(process) => Ok(process),
+                    None => Err(SpawnError::Stopped.into()),
+                }
+            }
+            Err(error) => {
+                let mut state = self.inner.state.lock().await;
+                if !matches!(state.spare, Spare::Spawning | Spare::ShuttingDown) {
+                    state.spare = Spare::Failed(SpawnError::Launch(error.to_string()));
+                }
+                drop(state);
+                Err(error)
+            }
+        }
+    }
+
+    async fn reusable_process(&self, lock: &RendererLock) -> Option<Arc<RendererHandle>> {
+        let mut state = self.inner.state.lock().await;
+        let candidates = state.sites.entry(lock.clone()).or_default();
+        candidates.retain(|candidate| {
+            candidate
+                .upgrade()
+                .is_some_and(|process| process.alive.load(Ordering::Relaxed))
+        });
+        candidates.iter().find_map(Weak::upgrade)
     }
 }
 
@@ -481,7 +513,7 @@ fn fill_spare(inner: &Arc<ManagerInner>) {
                 }
             }
         }
-        let result = spawn_slot(&inner_clone, None).await;
+        let result = spawn_slot(&inner_clone, None, SlotWait::Opportunity).await;
         let mut shutdown_after = None;
         {
             let mut state = inner_clone.state.lock().await;
@@ -515,13 +547,37 @@ fn fill_spare(inner: &Arc<ManagerInner>) {
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotWait {
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a spare is an optimization, so it never queues behind or ahead of the pages that need a process.
+    Opportunity,
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the budget bounds memory; a page waits for the next released process instead of failing its navigation.
+    Required,
+}
+
 async fn spawn_slot(
     inner: &Arc<ManagerInner>,
     bound: Option<(RendererLock, PartitionServices)>,
+    wait: SlotWait,
 ) -> io::Result<Option<Arc<RendererHandle>>> {
-    let Ok(slot) = Arc::clone(&inner.slots).try_acquire_owned() else {
-        return Ok(None);
+    let slot = match wait {
+        SlotWait::Opportunity => {
+            let Ok(slot) = Arc::clone(&inner.slots).try_acquire_owned() else {
+                return Ok(None);
+            };
+            slot
+        }
+        SlotWait::Required => Arc::clone(&inner.slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| io::Error::from(SpawnError::Stopped))?,
     };
+    {
+        let state = inner.state.lock().await;
+        if matches!(state.spare, Spare::ShuttingDown) {
+            return Err(SpawnError::Stopped.into());
+        }
+    }
     let id = RendererId(inner.next.fetch_add(1, Ordering::Relaxed));
     let process = Arc::new(
         spawn_process(
