@@ -1,0 +1,996 @@
+// https://w3c.github.io/ServiceWorker/
+
+use std::collections::{BTreeMap, VecDeque};
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+// https://storage.spec.whatwg.org/#storage-key — the manager owns the serialization; the registry only compares keys for equality.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StorageKey(String);
+
+impl StorageKey {
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+// https://w3c.github.io/ServiceWorker/#dfn-update-via-cache
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateViaCache {
+    #[default]
+    Imports,
+    All,
+    None,
+}
+
+// https://html.spec.whatwg.org/multipage/workers.html#worker-type
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerType {
+    #[default]
+    Classic,
+    Module,
+}
+
+// https://w3c.github.io/ServiceWorker/#dfn-state
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerState {
+    Parsed,
+    Installing,
+    Installed,
+    Activating,
+    Activated,
+    Redundant,
+}
+
+// https://w3c.github.io/ServiceWorker/#serviceworker-interface
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerSnapshot {
+    pub id: u64,
+    #[serde(rename = "scriptURL")]
+    pub script_url: String,
+    #[serde(rename = "type")]
+    pub worker_type: WorkerType,
+    pub state: WorkerState,
+}
+
+// https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationSnapshot {
+    pub scope: String,
+    #[serde(rename = "scriptURL")]
+    pub script_url: String,
+    pub update_via_cache: UpdateViaCache,
+    pub installing: Option<WorkerSnapshot>,
+    pub waiting: Option<WorkerSnapshot>,
+    pub active: Option<WorkerSnapshot>,
+}
+
+impl RegistrationSnapshot {
+    // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface — the renderer hands snapshots to script as JSON.
+    #[must_use]
+    pub fn to_json(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JobId(u64);
+
+impl JobId {
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterInput {
+    pub script_url: Url,
+    pub scope: Option<Url>,
+    pub worker_type: WorkerType,
+    pub update_via_cache: UpdateViaCache,
+    pub referrer: Url,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterError {
+    // https://w3c.github.io/ServiceWorker/#validate-and-normalize-a-service-worker-url-algorithm
+    InvalidUrl,
+    // https://w3c.github.io/ServiceWorker/#register-algorithm
+    Security,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    Resolved(RegistrationSnapshot),
+    Queued(JobId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobError {
+    // https://w3c.github.io/ServiceWorker/#dfn-typeerror
+    Type,
+    // https://w3c.github.io/ServiceWorker/#dfn-securityerror
+    Security,
+    // https://w3c.github.io/ServiceWorker/#update-algorithm
+    NotFound,
+}
+
+// https://w3c.github.io/ServiceWorker/#dfn-job — each action is the browser-side work of one algorithm step. The renderer performs the script and event steps; the registry never does I/O.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 7
+    FetchScript {
+        job: JobId,
+        worker: u64,
+        script_url: Url,
+        scope: String,
+        worker_type: WorkerType,
+        update_via_cache: UpdateViaCache,
+    },
+    // https://w3c.github.io/ServiceWorker/#installation-algorithm
+    Install {
+        worker: u64,
+        registration: RegistrationSnapshot,
+    },
+    // https://w3c.github.io/ServiceWorker/#activation-algorithm
+    Activate {
+        worker: u64,
+        registration: RegistrationSnapshot,
+    },
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    Terminate {
+        worker: u64,
+    },
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm
+    Changed {
+        storage_key: StorageKey,
+        registration: RegistrationSnapshot,
+    },
+    // https://w3c.github.io/ServiceWorker/#clear-registration-algorithm — the registration left the map, so clients clear their objects.
+    Gone {
+        storage_key: StorageKey,
+        scope: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#resolve-job-promise-algorithm
+    Resolved {
+        job: JobId,
+        registration: RegistrationSnapshot,
+    },
+    // https://w3c.github.io/ServiceWorker/#reject-job-promise-algorithm
+    Rejected {
+        job: JobId,
+        error: JobError,
+    },
+    // https://w3c.github.io/ServiceWorker/#unregister-algorithm — the boolean is the promise value.
+    Unregistered {
+        job: JobId,
+        removed: bool,
+    },
+}
+
+struct Worker {
+    id: u64,
+    script_url: Url,
+    kind: WorkerType,
+    state: WorkerState,
+    skip_waiting: bool,
+    running: bool,
+}
+
+struct Registration {
+    scope: Url,
+    script_url: Url,
+    update_via_cache: UpdateViaCache,
+    installing: Option<u64>,
+    waiting: Option<u64>,
+    active: Option<u64>,
+}
+
+impl Registration {
+    // https://w3c.github.io/ServiceWorker/#get-newest-worker-algorithm
+    fn newest(&self) -> Option<u64> {
+        self.installing.or(self.waiting).or(self.active)
+    }
+
+    fn workers(&self) -> impl Iterator<Item = u64> {
+        [self.installing, self.waiting, self.active]
+            .into_iter()
+            .flatten()
+    }
+}
+
+enum JobKind {
+    // https://w3c.github.io/ServiceWorker/#register-algorithm
+    Register {
+        script_url: Url,
+        worker_type: WorkerType,
+        update_via_cache: UpdateViaCache,
+        had_newest: bool,
+    },
+    // https://w3c.github.io/ServiceWorker/#soft-update-algorithm
+    Update {
+        script_url: Url,
+        worker_type: WorkerType,
+        update_via_cache: UpdateViaCache,
+    },
+    // https://w3c.github.io/ServiceWorker/#unregister-algorithm
+    Unregister,
+}
+
+struct Job {
+    id: JobId,
+    storage_key: StorageKey,
+    scope: Url,
+    kind: JobKind,
+    worker: Option<u64>,
+}
+
+pub struct Registry {
+    registrations: BTreeMap<(StorageKey, String), Registration>,
+    workers: BTreeMap<u64, Worker>,
+    queue: VecDeque<Job>,
+    running: Option<Job>,
+    actions: VecDeque<Action>,
+    next_job: u64,
+    next_worker: u64,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Registry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            registrations: BTreeMap::new(),
+            workers: BTreeMap::new(),
+            queue: VecDeque::new(),
+            running: None,
+            actions: VecDeque::new(),
+            next_job: 1,
+            next_worker: 1,
+        }
+    }
+
+    #[must_use]
+    pub fn next_action(&mut self) -> Option<Action> {
+        if self.actions.is_empty() {
+            self.start_next_job();
+        }
+        let action = self.actions.pop_front()?;
+        if self.actions.is_empty() {
+            self.start_next_job();
+        }
+        Some(action)
+    }
+
+    #[must_use]
+    pub fn registrations(&self, storage_key: &StorageKey) -> Vec<RegistrationSnapshot> {
+        self.registrations
+            .iter()
+            .filter(|(key, _)| &key.0 == storage_key)
+            .map(|(_, registration)| self.registration_snapshot(registration))
+            .collect()
+    }
+
+    // https://w3c.github.io/ServiceWorker/#scope-match-algorithm
+    #[must_use]
+    pub fn matching(&self, storage_key: &StorageKey, url: &Url) -> Option<RegistrationSnapshot> {
+        let client = url.as_str();
+        let mut best: Option<(&(StorageKey, String), &Registration)> = None;
+        for (key, registration) in &self.registrations {
+            if &key.0 != storage_key || !client.starts_with(&key.1) {
+                continue;
+            }
+            if best.is_none_or(|(best_key, _)| key.1.len() > best_key.1.len()) {
+                best = Some((key, registration));
+            }
+        }
+        best.map(|(_, registration)| self.registration_snapshot(registration))
+    }
+
+    // https://w3c.github.io/ServiceWorker/#get-registration-algorithm
+    #[must_use]
+    pub fn registration(
+        &self,
+        storage_key: &StorageKey,
+        scope: &Url,
+    ) -> Option<RegistrationSnapshot> {
+        self.registrations
+            .get(&(storage_key.clone(), scope_key(scope)))
+            .map(|registration| self.registration_snapshot(registration))
+    }
+
+    // https://w3c.github.io/ServiceWorker/#start-register-algorithm
+    pub fn start_register(
+        &mut self,
+        storage_key: &StorageKey,
+        input: RegisterInput,
+    ) -> Result<RegisterOutcome, RegisterError> {
+        let script_url = validate_url(&input.script_url).ok_or(RegisterError::InvalidUrl)?;
+        let scope = match input.scope {
+            Some(scope) => validate_url(&scope).ok_or(RegisterError::InvalidUrl)?,
+            None => validate_url(
+                &script_url
+                    .join("./")
+                    .map_err(|_| RegisterError::InvalidUrl)?,
+            )
+            .ok_or(RegisterError::InvalidUrl)?,
+        };
+        // https://w3c.github.io/ServiceWorker/#register-algorithm — potentially trustworthy and same-origin checks.
+        if !trustworthy(&script_url)
+            || script_url.origin() != input.referrer.origin()
+            || scope.origin() != input.referrer.origin()
+        {
+            return Err(RegisterError::Security);
+        }
+        // https://w3c.github.io/ServiceWorker/#path-restriction — the register algorithm carries only the origin checks; browsers reject a scope outside the script's directory. The `Service-Worker-Allowed` header is not fetched yet.
+        if !scope_within_directory(script_url.path(), scope.path()) {
+            return Err(RegisterError::Security);
+        }
+        let key = (storage_key.clone(), scope_key(&scope));
+        if let Some(registration) = self.registrations.get(&key) {
+            let newest = registration.newest().and_then(|id| self.workers.get(&id));
+            if let Some(newest) = newest
+                && newest.script_url == script_url
+                && newest.kind == input.worker_type
+                && registration.update_via_cache == input.update_via_cache
+            {
+                return Ok(RegisterOutcome::Resolved(
+                    self.registration_snapshot(registration),
+                ));
+            }
+        } else {
+            // https://w3c.github.io/ServiceWorker/#set-registration-algorithm
+            self.registrations.insert(
+                key.clone(),
+                Registration {
+                    scope: scope.clone(),
+                    script_url: script_url.clone(),
+                    update_via_cache: input.update_via_cache,
+                    installing: None,
+                    waiting: None,
+                    active: None,
+                },
+            );
+        }
+        let had_newest = self
+            .registrations
+            .get(&key)
+            .is_some_and(|registration| registration.newest().is_some());
+        if let Some(registration) = self.registrations.get_mut(&key) {
+            registration.script_url = script_url.clone();
+            registration.update_via_cache = input.update_via_cache;
+        }
+        let job = self.enqueue(Job {
+            id: JobId(self.next_job),
+            storage_key: storage_key.clone(),
+            scope,
+            kind: JobKind::Register {
+                script_url,
+                worker_type: input.worker_type,
+                update_via_cache: input.update_via_cache,
+                had_newest,
+            },
+            worker: None,
+        });
+        Ok(RegisterOutcome::Queued(job))
+    }
+
+    // https://w3c.github.io/ServiceWorker/#soft-update-algorithm
+    pub fn update(&mut self, storage_key: &StorageKey, scope: &Url) -> Result<JobId, JobError> {
+        let key = (storage_key.clone(), scope_key(scope));
+        let Some(registration) = self.registrations.get(&key) else {
+            return Err(JobError::NotFound);
+        };
+        let Some(newest) = registration.newest().and_then(|id| self.workers.get(&id)) else {
+            return Err(JobError::NotFound);
+        };
+        let script_url = newest.script_url.clone();
+        let worker_type = newest.kind;
+        let update_via_cache = registration.update_via_cache;
+        Ok(self.enqueue(Job {
+            id: JobId(self.next_job),
+            storage_key: storage_key.clone(),
+            scope: scope.clone(),
+            kind: JobKind::Update {
+                script_url,
+                worker_type,
+                update_via_cache,
+            },
+            worker: None,
+        }))
+    }
+
+    // https://w3c.github.io/ServiceWorker/#unregister-algorithm
+    pub fn unregister(&mut self, storage_key: &StorageKey, scope: &Url) -> JobId {
+        self.enqueue(Job {
+            id: JobId(self.next_job),
+            storage_key: storage_key.clone(),
+            scope: scope.clone(),
+            kind: JobKind::Unregister,
+            worker: None,
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — steps 8, 15-17 for the fetch and evaluation result.
+    pub fn script_loaded(&mut self, job: JobId, loaded: bool) {
+        let Some(mut running) = self.take_running(job) else {
+            return;
+        };
+        let key = (running.storage_key.clone(), scope_key(&running.scope));
+        let (update_via_cache, had_newest) = match &running.kind {
+            JobKind::Register {
+                update_via_cache,
+                had_newest,
+                ..
+            } => (*update_via_cache, *had_newest),
+            JobKind::Update {
+                update_via_cache, ..
+            } => (*update_via_cache, true),
+            JobKind::Unregister => {
+                self.running = Some(running);
+                return;
+            }
+        };
+        if !loaded {
+            // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8.2
+            if let Some(worker) = running.worker {
+                self.set_worker_state(worker, WorkerState::Redundant);
+            }
+            if !had_newest {
+                self.registrations.remove(&key);
+            }
+            self.actions.push_back(Action::Rejected {
+                job,
+                error: JobError::Type,
+            });
+            self.finish(job);
+            return;
+        }
+        let Some(worker) = running.worker else {
+            self.finish(job);
+            return;
+        };
+        running.worker = Some(worker);
+        // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 4-6
+        if let Some(registration) = self.registrations.get_mut(&key) {
+            registration.installing = Some(worker);
+            registration.update_via_cache = update_via_cache;
+        }
+        self.set_worker_state(worker, WorkerState::Installing);
+        self.running = Some(running);
+        let Some(registration) = self.registrations.get(&key) else {
+            self.finish(job);
+            return;
+        };
+        let snapshot = self.registration_snapshot(registration);
+        self.actions.push_back(Action::Changed {
+            storage_key: key.0.clone(),
+            registration: snapshot.clone(),
+        });
+        self.actions.push_back(Action::Resolved {
+            job,
+            registration: snapshot.clone(),
+        });
+        // https://w3c.github.io/ServiceWorker/#installation-algorithm — step 9
+        self.actions.push_back(Action::Install {
+            worker,
+            registration: snapshot,
+        });
+    }
+
+    // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21 — the worker reports the end of its install event, after the register job already resolved.
+    pub fn install_finished(&mut self, worker: u64, success: bool) {
+        let Some(running) = self.take_running_worker(worker) else {
+            return;
+        };
+        let job = running.id;
+        let key = (running.storage_key.clone(), scope_key(&running.scope));
+        let Some(worker) = running.worker else {
+            self.finish(job);
+            return;
+        };
+        let had_newest = match &running.kind {
+            JobKind::Register { had_newest, .. } => *had_newest,
+            JobKind::Update { .. } => true,
+            JobKind::Unregister => false,
+        };
+        if !self.registrations.contains_key(&key) {
+            self.finish(job);
+            return;
+        }
+        if !success {
+            // https://w3c.github.io/ServiceWorker/#installation-algorithm — step 11
+            self.set_worker_state(worker, WorkerState::Redundant);
+            if let Some(registration) = self.registrations.get_mut(&key) {
+                registration.installing = None;
+            }
+            if !had_newest {
+                self.registrations.remove(&key);
+                self.actions.push_back(Action::Gone {
+                    storage_key: key.0.clone(),
+                    scope: key.1.clone(),
+                });
+            } else if let Some(registration) = self.registrations.get(&key) {
+                self.actions.push_back(Action::Changed {
+                    storage_key: key.0.clone(),
+                    registration: self.registration_snapshot(registration),
+                });
+            }
+            self.finish(job);
+            return;
+        }
+        // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 15-18
+        let previous = self
+            .registrations
+            .get_mut(&key)
+            .and_then(|registration| registration.waiting.take());
+        if let Some(previous) = previous {
+            self.set_worker_state(previous, WorkerState::Redundant);
+            self.actions
+                .push_back(Action::Terminate { worker: previous });
+        }
+        if let Some(registration) = self.registrations.get_mut(&key) {
+            registration.installing = None;
+            registration.waiting = Some(worker);
+        }
+        self.set_worker_state(worker, WorkerState::Installed);
+        if let Some(registration) = self.registrations.get(&key) {
+            self.actions.push_back(Action::Changed {
+                storage_key: key.0.clone(),
+                registration: self.registration_snapshot(registration),
+            });
+        }
+        self.finish(job);
+        // https://w3c.github.io/ServiceWorker/#installation-algorithm — step 21
+        self.try_activate(&key);
+    }
+
+    // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 11
+    pub fn activate_finished(&mut self, worker: u64) {
+        let Some(entry) = self
+            .registrations
+            .iter()
+            .find(|(_, registration)| registration.active == Some(worker))
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        self.set_worker_state(worker, WorkerState::Activated);
+        if let Some(registration) = self.registrations.get(&entry) {
+            self.actions.push_back(Action::Changed {
+                storage_key: entry.0.clone(),
+                registration: self.registration_snapshot(registration),
+            });
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
+    pub fn skip_waiting(&mut self, worker: u64) {
+        let Some(entry) = self
+            .registrations
+            .iter()
+            .find(|(_, registration)| {
+                registration.installing == Some(worker) || registration.waiting == Some(worker)
+            })
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        if let Some(worker) = self.workers.get_mut(&worker) {
+            worker.skip_waiting = true;
+        }
+        let installing = self
+            .registrations
+            .get(&entry)
+            .is_some_and(|registration| registration.installing.is_some());
+        if !installing {
+            self.try_activate(&entry);
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser tracks which worker owns the running global object.
+    pub fn worker_started(&mut self, worker: u64) {
+        if let Some(worker) = self.workers.get_mut(&worker) {
+            worker.running = true;
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    pub fn worker_stopped(&mut self, worker: u64) {
+        if let Some(worker) = self.workers.get_mut(&worker) {
+            worker.running = false;
+        }
+    }
+
+    #[must_use]
+    pub fn is_running(&self, worker: u64) -> bool {
+        self.workers
+            .get(&worker)
+            .is_some_and(|worker| worker.running)
+    }
+
+    // https://w3c.github.io/ServiceWorker/#get-newest-worker-algorithm
+    #[must_use]
+    pub fn active_worker(&self, storage_key: &StorageKey, scope: &Url) -> Option<WorkerSnapshot> {
+        let registration = self
+            .registrations
+            .get(&(storage_key.clone(), scope_key(scope)))?;
+        registration
+            .active
+            .and_then(|id| self.workers.get(&id))
+            .map(|worker| WorkerSnapshot {
+                id: worker.id,
+                script_url: worker.script_url.to_string(),
+                worker_type: worker.kind,
+                state: worker.state,
+            })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#serviceworker-interface
+    #[must_use]
+    pub fn worker(&self, id: u64) -> Option<WorkerSnapshot> {
+        self.workers.get(&id).map(|worker| WorkerSnapshot {
+            id: worker.id,
+            script_url: worker.script_url.to_string(),
+            worker_type: worker.kind,
+            state: worker.state,
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#try-activate-algorithm
+    fn try_activate(&mut self, key: &(StorageKey, String)) {
+        let Some(registration) = self.registrations.get(key) else {
+            return;
+        };
+        let Some(waiting) = registration.waiting else {
+            return;
+        };
+        let skip = self
+            .workers
+            .get(&waiting)
+            .is_some_and(|worker| worker.skip_waiting);
+        match registration.active {
+            // https://w3c.github.io/ServiceWorker/#try-activate-algorithm — step 3
+            None => self.activate(key, waiting),
+            Some(previous) if skip => {
+                // https://w3c.github.io/ServiceWorker/#activation-algorithm — steps 2-5
+                self.actions
+                    .push_back(Action::Terminate { worker: previous });
+                self.set_worker_state(previous, WorkerState::Redundant);
+                self.activate(key, waiting);
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn activate(&mut self, key: &(StorageKey, String), worker: u64) {
+        if self
+            .registrations
+            .get(key)
+            .is_none_or(|registration| registration.waiting != Some(worker))
+        {
+            return;
+        }
+        // https://w3c.github.io/ServiceWorker/#activation-algorithm — steps 3-5
+        if let Some(registration) = self.registrations.get_mut(key) {
+            registration.active = Some(worker);
+            registration.waiting = None;
+        }
+        self.set_worker_state(worker, WorkerState::Activating);
+        let Some(registration) = self.registrations.get(key) else {
+            return;
+        };
+        let snapshot = self.registration_snapshot(registration);
+        self.actions.push_back(Action::Changed {
+            storage_key: key.0.clone(),
+            registration: snapshot.clone(),
+        });
+        self.actions.push_back(Action::Activate {
+            worker,
+            registration: snapshot,
+        });
+    }
+
+    fn set_worker_state(&mut self, worker: u64, state: WorkerState) {
+        if let Some(worker) = self.workers.get_mut(&worker) {
+            worker.state = state;
+        }
+    }
+
+    fn allocate_worker(
+        &mut self,
+        script_url: Url,
+        worker_type: WorkerType,
+        state: WorkerState,
+    ) -> u64 {
+        let id = self.next_worker;
+        self.next_worker += 1;
+        self.workers.insert(
+            id,
+            Worker {
+                id,
+                script_url,
+                kind: worker_type,
+                state,
+                skip_waiting: false,
+                running: false,
+            },
+        );
+        id
+    }
+
+    fn enqueue(&mut self, mut job: Job) -> JobId {
+        job.id = JobId(self.next_job);
+        self.next_job += 1;
+        let id = job.id;
+        self.queue.push_back(job);
+        id
+    }
+
+    fn start_next_job(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        let Some(mut job) = self.queue.pop_front() else {
+            return;
+        };
+        let id = job.id;
+        let key = (job.storage_key.clone(), scope_key(&job.scope));
+        let fetched = match &job.kind {
+            JobKind::Register {
+                script_url,
+                worker_type,
+                update_via_cache,
+                ..
+            }
+            | JobKind::Update {
+                script_url,
+                worker_type,
+                update_via_cache,
+            } => {
+                let worker =
+                    self.allocate_worker(script_url.clone(), *worker_type, WorkerState::Parsed);
+                let action = Action::FetchScript {
+                    job: id,
+                    worker,
+                    script_url: script_url.clone(),
+                    scope: key.1.clone(),
+                    worker_type: *worker_type,
+                    update_via_cache: *update_via_cache,
+                };
+                Some((worker, action))
+            }
+            JobKind::Unregister => None,
+        };
+        if let Some((worker, action)) = fetched {
+            job.worker = Some(worker);
+            self.running = Some(job);
+            self.actions.push_back(action);
+            return;
+        }
+        let workers: Vec<u64> = self
+            .registrations
+            .get(&key)
+            .map_or_else(Vec::new, |registration| registration.workers().collect());
+        let removed = self.registrations.remove(&key).is_some();
+        for worker in workers {
+            self.actions.push_back(Action::Terminate { worker });
+        }
+        self.actions
+            .push_back(Action::Unregistered { job: id, removed });
+        if removed {
+            self.actions.push_back(Action::Gone {
+                storage_key: key.0.clone(),
+                scope: key.1.clone(),
+            });
+        }
+        self.finish(id);
+    }
+
+    fn finish(&mut self, job: JobId) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.id == job)
+        {
+            self.running = None;
+        }
+    }
+
+    fn take_running_worker(&mut self, worker: u64) -> Option<Job> {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.worker == Some(worker))
+        {
+            self.running.take()
+        } else {
+            None
+        }
+    }
+
+    fn take_running(&mut self, job: JobId) -> Option<Job> {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.id == job)
+        {
+            self.running.take()
+        } else {
+            None
+        }
+    }
+
+    fn registration_snapshot(&self, registration: &Registration) -> RegistrationSnapshot {
+        let worker = |id: Option<u64>| {
+            id.and_then(|id| self.workers.get(&id))
+                .map(|worker| WorkerSnapshot {
+                    id: worker.id,
+                    script_url: worker.script_url.to_string(),
+                    worker_type: worker.kind,
+                    state: worker.state,
+                })
+        };
+        RegistrationSnapshot {
+            scope: scope_key(&registration.scope),
+            script_url: registration.script_url.to_string(),
+            update_via_cache: registration.update_via_cache,
+            installing: worker(registration.installing),
+            waiting: worker(registration.waiting),
+            active: worker(registration.active),
+        }
+    }
+}
+
+// https://w3c.github.io/ServiceWorker/#validate-and-normalize-a-service-worker-url-algorithm
+// https://w3c.github.io/ServiceWorker/#path-restriction — the scope's path must continue the script's directory with a separator, so the directory without its trailing slash does not match.
+fn scope_within_directory(script_path: &str, scope_path: &str) -> bool {
+    let Some((directory, _)) = script_path.rsplit_once('/') else {
+        return false;
+    };
+    if directory.is_empty() {
+        return scope_path.starts_with('/');
+    }
+    scope_path
+        .strip_prefix(directory)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn validate_url(url: &Url) -> Option<Url> {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = url.path().to_ascii_lowercase();
+    if path.contains("%2f") || path.contains("%5c") {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    Some(url)
+}
+
+// https://w3c.github.io/ServiceWorker/#dfn-scope-url
+fn scope_key(scope: &Url) -> String {
+    let mut scope = scope.clone();
+    scope.set_fragment(None);
+    scope.to_string()
+}
+
+// https://w3c.github.io/webappsec-secure-contexts/#potentially-trustworthy-origin
+fn trustworthy(url: &Url) -> bool {
+    match url.origin() {
+        url::Origin::Tuple(scheme, host, _) => {
+            matches!(scheme.as_str(), "https" | "wss")
+                || match host {
+                    url::Host::Domain(host) => {
+                        let host = host.trim_end_matches('.').to_ascii_lowercase();
+                        host == "localhost" || host.ends_with(".localhost")
+                    }
+                    url::Host::Ipv4(address) => address.is_loopback(),
+                    url::Host::Ipv6(address) => address.is_loopback(),
+                }
+        }
+        url::Origin::Opaque(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+// https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceWorkerClient {
+    pub id: String,
+    pub url: String,
+}
+
+// https://w3c.github.io/ServiceWorker/#extendableevent-interface — the browser sends every renderer and worker event through this one type.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ServiceWorkerEvent {
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    Start {
+        worker: u64,
+        frame: u64,
+        script_url: String,
+        scope: String,
+        worker_type: WorkerType,
+    },
+    // https://w3c.github.io/ServiceWorker/#installation-algorithm — step 10
+    Install {
+        worker: u64,
+        registration: RegistrationSnapshot,
+    },
+    // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 9
+    Activate {
+        worker: u64,
+        registration: RegistrationSnapshot,
+    },
+    // https://w3c.github.io/ServiceWorker/#post-message-steps
+    Message {
+        worker: u64,
+        data: String,
+        client: ServiceWorkerClient,
+    },
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    Terminate {
+        worker: u64,
+    },
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm
+    Changed {
+        registration: RegistrationSnapshot,
+    },
+    // https://w3c.github.io/ServiceWorker/#clear-registration-algorithm
+    Gone {
+        scope: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#resolve-job-promise-algorithm
+    Resolved {
+        job: u64,
+        registration: RegistrationSnapshot,
+    },
+    // https://w3c.github.io/ServiceWorker/#reject-job-promise-algorithm
+    Rejected {
+        job: u64,
+        error: JobError,
+    },
+    // https://w3c.github.io/ServiceWorker/#unregister-algorithm
+    Unregistered {
+        job: u64,
+        removed: bool,
+    },
+    // https://w3c.github.io/ServiceWorker/#client-postmessage
+    ClientMessage {
+        client: String,
+        data: String,
+        worker: WorkerSnapshot,
+    },
+}
