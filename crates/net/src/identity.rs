@@ -16,7 +16,7 @@ const DEFAULT_USER_AGENT: &str = concat!(
 
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
 
-const CHROME_FULL_VERSION: &str = "152.0.7977.82";
+pub const CHROME_FULL_VERSION: &str = "152.0.7977.82";
 
 const DEFAULT_LANGUAGES: [&str; 2] = ["en-US", "en"];
 

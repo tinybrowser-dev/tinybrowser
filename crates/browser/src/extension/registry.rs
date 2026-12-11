@@ -17,8 +17,8 @@ use super::source::ExtensionInstallSource;
 use super::store::{ExtensionState, InstallLifetime, StoredExtension};
 use crate::profile::store::ProfileStorage;
 
-// https://developer.chrome.com/docs/webstore/using_webstore_api — the update service rejects a product version that is not dotted numeric; ours is the browser's own release
-const WEB_STORE_PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
+// https://source.chromium.org/chromium/chromium/src/+/main:components/update_client/protocol_serializer.cc — `prodversion` is the Chrome version the package must support; the update service answers 204 with no package for a version it does not recognize as Chrome
+const WEB_STORE_PRODUCT_VERSION: &str = net::CHROME_FULL_VERSION;
 
 // https://source.chromium.org/chromium/chromium/src/+/main:components/crx_file/crx_verifier.cc — the service hands back one package; a larger body is not a package this browser holds in memory
 const MAX_EXTENSION_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -694,6 +694,13 @@ mod tests {
                 .starts_with("https://clients2.google.com/service/update2/crx?")
         );
         assert!(seen[0].as_str().contains(&test_id().to_string()));
+        assert!(
+            seen[0]
+                .query_pairs()
+                .any(|(key, value)| key == "prodversion" && value == net::CHROME_FULL_VERSION),
+            "the update service only serves packages for a Chrome product version: {}",
+            seen[0]
+        );
         assert_eq!(seen[1].as_str(), "https://redirected.example/extension.crx");
         assert_eq!(registry.installed(), Vec::new());
     }
