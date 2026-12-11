@@ -263,7 +263,7 @@ fn spawn_transport(options: &ProcessCarrierOptions) -> io::Result<SpawnedRendere
     let job = match child
         .raw_handle()
         .ok_or_else(|| io::Error::other("renderer process handle missing"))
-        .and_then(|handle| crate::child::sandbox::ProcessJob::assign(handle, sandbox))
+        .and_then(|handle| crate::child::sandbox::ProcessJob::assign(handle, options.sandbox))
     {
         Ok(job) => Some(job),
         Err(error) => {

@@ -11,7 +11,9 @@ pub use store::InstallLifetime;
 
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
 pub(crate) use registry::{ExtensionRegistry, ExtensionRequester};
-pub(crate) use store::{ExtensionState, PersistentExtension, StoredExtension};
+pub(crate) use store::ExtensionState;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use store::{PersistentExtension, StoredExtension};
 
 #[cfg(test)]
 pub(crate) mod test_support {

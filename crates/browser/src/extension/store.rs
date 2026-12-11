@@ -20,6 +20,7 @@ pub(crate) struct StoredExtension {
     pub(crate) lifetime: InstallLifetime,
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone)]
 pub(crate) struct PersistentExtension {
     pub(crate) id: ExtensionId,
@@ -80,6 +81,7 @@ impl ExtensionState {
             .collect()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn persistent(&self) -> Vec<PersistentExtension> {
         self.records
             .read()
@@ -94,6 +96,7 @@ impl ExtensionState {
             .collect()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
     }

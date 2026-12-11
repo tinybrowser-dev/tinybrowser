@@ -2,11 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browser::{
-    AgentOptions, Browser, BrowserOptions, ExtensionInstallSource, GrantedPermissions,
-    InstallLifetime, NativeOptions, ProcessCarrier, Profile, ProfilePersistence,
-    RendererCallPolicy, RendererSandbox, TransportConfig,
+    Browser, BrowserConfig, BrowserOptions, ExtensionInstallSource, FontConfig, GrantedPermissions,
+    InstallLifetime, NativeOptions, ProcessCarrier, ProcessCarrierOptions, Profile,
+    ProfilePersistence, RendererSandbox, TransportConfig,
 };
 use extensions::{ExtensionId, FileMap, PackagePath, UnpackedRootPath};
+use logging::Level;
 use serde_json::json;
 
 use crate::fixture::{Fixture, TestServer, evaluate, load_page, ok};
@@ -52,14 +53,21 @@ fn install(fixture: &Fixture) -> ExtensionId {
         .expect("runtime");
     let id = runtime.block_on(async {
         let browser = Browser::new(BrowserOptions {
-            profile: Profile::default_named(),
-            persistence: ProfilePersistence::File {
-                data_home: Some(fixture.data().to_path_buf()),
+            config: BrowserConfig {
+                profile: Profile::default_named(),
+                ..BrowserConfig::default()
             },
-            network: AgentOptions::default(),
+            persistence: ProfilePersistence::File {
+                data_home: fixture.data().to_path_buf(),
+            },
             transport: TransportConfig::Native(NativeOptions::default()),
-            carrier: Arc::new(ProcessCarrier::new(RendererSandbox::Disabled)),
-            renderer_call_policy: RendererCallPolicy::default(),
+            carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {
+                sandbox: RendererSandbox::Disabled,
+                process_limit: 1,
+                fonts: FontConfig::default(),
+                env: Vec::new(),
+                log_level: Level::Info,
+            })),
         })
         .expect("browser");
         let source = ExtensionInstallSource::UnpackedFiles {
