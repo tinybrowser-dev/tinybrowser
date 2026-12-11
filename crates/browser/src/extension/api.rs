@@ -854,10 +854,6 @@ impl ExtensionApi {
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/action — the badge, icon, title, popup and enabled state are per-tab values layered over global values.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one match over the action namespace keeps the per-tab and global rules together"
-    )]
     fn action(&self, caller: &ExtensionCaller, call: ActionApiCall) -> ExtensionApiReply {
         let extension = caller.extension;
         let Some(package) = self.registry.package(extension) else {
@@ -874,28 +870,13 @@ impl ExtensionApi {
             |tab_id: Option<i64>| tab_id.and_then(|id| u64::try_from(id).ok()).map(TabId::new);
         match call {
             ActionApiCall::SetBadgeText { tab_id, text } => {
-                let text = text.unwrap_or_default();
-                let size = text.len();
-                if size > 100 {
-                    return ExtensionApiReply::Error {
-                        message: format!(
-                            "Badge text size is {size} bytes which exceeds the limit of 100 bytes."
-                        ),
-                    };
-                }
-                self.actions.set_badge_text(extension, tab_of(tab_id), text);
-                ExtensionApiReply::Value(StructuredValue::Null)
+                self.set_action_badge_text(extension, tab_of(tab_id), text)
             }
             ActionApiCall::GetBadgeText { tab_id } => ExtensionApiReply::Value(
                 StructuredValue::String(self.action_view(extension, tab_of(tab_id)).badge_text),
             ),
             ActionApiCall::SetBadgeBackgroundColor { tab_id, color } => {
-                let Some(color) = action_color(color) else {
-                    return invalid_color();
-                };
-                self.actions
-                    .set_badge_background_color(extension, tab_of(tab_id), color);
-                ExtensionApiReply::Value(StructuredValue::Null)
+                self.set_action_color(extension, tab_of(tab_id), color, false)
             }
             ActionApiCall::GetBadgeBackgroundColor { tab_id } => {
                 let color = self
@@ -905,15 +886,7 @@ impl ExtensionApi {
                 ExtensionApiReply::Value(color_value(color))
             }
             ActionApiCall::SetBadgeTextColor { tab_id, color } => {
-                let Some(color) = action_color(color) else {
-                    return invalid_color();
-                };
-                if color[3] == 0 {
-                    return invalid_color();
-                }
-                self.actions
-                    .set_badge_text_color(extension, tab_of(tab_id), color);
-                ExtensionApiReply::Value(StructuredValue::Null)
+                self.set_action_color(extension, tab_of(tab_id), color, true)
             }
             ActionApiCall::GetBadgeTextColor { tab_id } => {
                 let color = self
@@ -938,22 +911,7 @@ impl ExtensionApi {
                 ))
             }
             ActionApiCall::SetPopup { tab_id, popup } => {
-                let popup = if popup.is_empty() {
-                    String::new()
-                } else {
-                    let resolved = extension_url(extension, &popup);
-                    let Ok(url) = Url::parse(&resolved) else {
-                        return invalid_popup();
-                    };
-                    if url.scheme() != "chrome-extension"
-                        || url.host_str() != Some(extension.host().as_str())
-                    {
-                        return invalid_popup();
-                    }
-                    resolved
-                };
-                self.actions.set_popup(extension, tab_of(tab_id), popup);
-                ExtensionApiReply::Value(StructuredValue::Null)
+                self.set_action_popup(extension, tab_of(tab_id), popup)
             }
             ActionApiCall::GetPopup { tab_id } => {
                 ExtensionApiReply::Value(StructuredValue::String(
@@ -983,6 +941,71 @@ impl ExtensionApi {
                 message: "Could not find an active browser window.".to_owned(),
             },
         }
+    }
+
+    fn set_action_badge_text(
+        &self,
+        extension: ExtensionId,
+        tab: Option<TabId>,
+        text: Option<String>,
+    ) -> ExtensionApiReply {
+        let text = text.unwrap_or_default();
+        let size = text.len();
+        if size > 100 {
+            return ExtensionApiReply::Error {
+                message: format!(
+                    "Badge text size is {size} bytes which exceeds the limit of 100 bytes."
+                ),
+            };
+        }
+        self.actions.set_badge_text(extension, tab, text);
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    fn set_action_color(
+        &self,
+        extension: ExtensionId,
+        tab: Option<TabId>,
+        color: ActionColor,
+        text_color: bool,
+    ) -> ExtensionApiReply {
+        let Some(color) = action_color(color) else {
+            return invalid_color();
+        };
+        if text_color {
+            if color[3] == 0 {
+                return invalid_color();
+            }
+            self.actions.set_badge_text_color(extension, tab, color);
+        } else {
+            self.actions
+                .set_badge_background_color(extension, tab, color);
+        }
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    fn set_action_popup(
+        &self,
+        extension: ExtensionId,
+        tab: Option<TabId>,
+        popup: String,
+    ) -> ExtensionApiReply {
+        let popup = if popup.is_empty() {
+            String::new()
+        } else {
+            let resolved = extension_url(extension, &popup);
+            let Ok(url) = Url::parse(&resolved) else {
+                return invalid_popup();
+            };
+            if url.scheme() != "chrome-extension"
+                || url.host_str() != Some(extension.host().as_str())
+            {
+                return invalid_popup();
+            }
+            resolved
+        };
+        self.actions.set_popup(extension, tab, popup);
+        ExtensionApiReply::Value(StructuredValue::Null)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — the namespace exists only when the manifest grants one of the two DNR permissions, but the browser checks the grant on every call
