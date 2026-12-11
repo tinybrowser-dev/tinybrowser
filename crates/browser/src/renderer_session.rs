@@ -561,6 +561,13 @@ impl ExtensionHost for HostServices {
 }
 
 impl ServiceWorkerHost for HostServices {
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the task reached the worker, so the browser can restart its idle timer
+    fn service_worker_extension_dispatched(&self, worker: u64) {
+        let _reply = self.call(ServiceCall::ServiceWorker(
+            ServiceWorkerCall::ExtensionEventDispatched { worker },
+        ));
+    }
+
     fn register_service_worker(
         &self,
         frame: FrameId,
@@ -1147,8 +1154,11 @@ impl Session {
     }
 
     fn queue_extension_event(&mut self, target: RendererAssignmentId, event: &ExtensionApiEvent) {
-        if let Some(engine) = self.engines.get_mut(&target) {
-            engine.receive_extension_event(event);
+        let Some(engine) = self.engines.get_mut(&target) else {
+            return;
+        };
+        for worker in engine.receive_extension_event(event) {
+            engine.service_worker_extension_dispatched(worker);
         }
     }
 }

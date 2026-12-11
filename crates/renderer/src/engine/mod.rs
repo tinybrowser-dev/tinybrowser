@@ -2084,20 +2084,35 @@ impl Engine {
         }
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state and pushes typed events back to every context of the extension.
-    pub fn receive_extension_event(&mut self, event: &crate::ExtensionApiEvent) {
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a dispatched extension task restarts the browser's idle timer
+    pub fn service_worker_extension_dispatched(&self, worker: u64) {
+        self.runtime
+            .services
+            .service_worker_extension_dispatched(worker);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state and pushes typed events back to every context of the extension; the service workers that accepted the event are reported so the browser can restart the idle timer.
+    pub fn receive_extension_event(&mut self, event: &crate::ExtensionApiEvent) -> Vec<u64> {
         for document in self.frames.values_mut() {
             document.push_extension_event(event.clone());
         }
         // https://developer.chrome.com/docs/extensions/reference/api — a service worker assignment hosts only its own worker, so the typed event reaches that global alone.
-        let workers: Vec<crate::worker::WorkerId> =
-            self.service_workers.values().copied().collect();
-        for worker in workers {
-            self.runtime.worker_dir.send(
-                worker,
+        let workers: Vec<(u64, crate::worker::WorkerId)> = self
+            .service_workers
+            .iter()
+            .map(|(worker, local)| (*worker, *local))
+            .collect();
+        let mut dispatched = Vec::new();
+        for (worker, local) in workers {
+            let sent = self.runtime.worker_dir.send(
+                local,
                 crate::worker::WorkerCommand::ExtensionEvent(Box::new(event.clone())),
             );
+            if sent {
+                dispatched.push(worker);
+            }
         }
+        dispatched
     }
 
     fn drain_storage_events(&mut self) {

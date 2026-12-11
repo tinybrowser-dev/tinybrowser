@@ -11,7 +11,7 @@ use ::extensions::{
     PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
     RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
     StorageValueChange, StructuredValue, TestApiCall, TestApiEvent, TestMatchRequest,
-    UpdateRuleOptions,
+    UpdateRuleOptions, WakeableEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -56,12 +56,20 @@ pub struct PermissionRequest {
 
 pub type PermissionRequestHandler = dyn Fn(PermissionRequest) -> bool + Send + Sync;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionContextKind {
+    Document,
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — AddLazyListener accepts a service-worker listener from that extension's own worker only
+    ServiceWorker,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ExtensionCaller {
     pub(crate) extension: ExtensionId,
     pub(crate) assignment: RendererAssignmentId,
     pub(crate) tab: Option<u64>,
     pub(crate) url: Option<String>,
+    pub(crate) kind: ExtensionContextKind,
 }
 
 struct PendingMessage {
@@ -212,7 +220,7 @@ impl ExtensionApi {
     pub(crate) fn set_service_worker_listener(
         &self,
         extension: ExtensionId,
-        event: &str,
+        event: WakeableEvent,
         added: bool,
     ) {
         let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -237,14 +245,11 @@ impl ExtensionApi {
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DeactivateExtension forgets the worker's registration and listeners
     pub(crate) fn forget_extension(&self, extension: ExtensionId) {
-        let changed = self
-            .prefs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear(extension);
-        if changed {
-            let prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Err(error) = self.profile.save_extension_prefs(&prefs) {
+        {
+            let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+            if prefs.clear(extension)
+                && let Err(error) = self.profile.save_extension_prefs(&prefs)
+            {
                 logging::warn!(
                     target: "browser::extension",
                     "could not persist the service worker listeners: {error}"
@@ -268,7 +273,7 @@ impl ExtensionApi {
             .unwrap_or_else(PoisonError::into_inner)
             .service_worker_listeners
             .iter()
-            .filter(|(_, listeners)| listeners.contains("runtime.onStartup"))
+            .filter(|(_, listeners)| listeners.contains(&WakeableEvent::RuntimeStartup))
             .map(|(extension, _)| *extension)
             .collect();
         for extension in extensions {
@@ -736,7 +741,7 @@ impl ExtensionApi {
                 ExtensionApiReply::Value(StructuredValue::Null)
             }
             RuntimeApiCall::TakeStartupEvents => {
-                let events = self.take_startup_events(caller.extension);
+                let events = self.startup_events_for(caller);
                 ExtensionApiReply::Value(StructuredValue::Array(
                     events
                         .iter()
@@ -746,7 +751,13 @@ impl ExtensionApi {
             }
             // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — the binding reports a top-level listener so the profile can wake the worker for it later
             RuntimeApiCall::ListenerRegistered { event, added } => {
-                self.set_service_worker_listener(caller.extension, &event, added);
+                if caller.kind != ExtensionContextKind::ServiceWorker {
+                    return ExtensionApiReply::Error {
+                        message: "Listener registration is only available in the extension's service worker."
+                            .to_owned(),
+                    };
+                }
+                self.set_service_worker_listener(caller.extension, event, added);
                 ExtensionApiReply::Value(StructuredValue::Null)
             }
             RuntimeApiCall::OpenOptionsPage => ExtensionApiReply::Error {
@@ -1541,6 +1552,17 @@ impl ExtensionApi {
             .unwrap_or_default()
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup — the worker that registered onStartup owns the startup event, so a document that loads while the worker starts cannot take it first.
+    pub(crate) fn startup_events_for(&self, caller: &ExtensionCaller) -> Vec<ExtensionApiEvent> {
+        let startup = ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup);
+        if caller.kind != ExtensionContextKind::ServiceWorker
+            && self.worker_listens(caller.extension, &startup)
+        {
+            return Vec::new();
+        }
+        self.take_startup_events(caller.extension)
+    }
+
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onInstalled — every running context of the extension hears the install or update.
     pub(crate) fn installed(
         &self,
@@ -1898,10 +1920,12 @@ mod tests {
         InstallReason, Method, PackagePath, PermissionsApiCall, PermissionsSet, RegexOptions,
         ResourceType, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageAreaName,
         StorageQuery, StructuredValue, TabActionCountUpdate, TestMatchRequest, UnpackedRootPath,
-        UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
+        UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
     };
 
-    use super::{ExtensionApi, ExtensionCaller, PermissionRequestHandler, StorageData};
+    use super::{
+        ExtensionApi, ExtensionCaller, ExtensionContextKind, PermissionRequestHandler, StorageData,
+    };
     use crate::extension::grant::GrantedPermissions;
     use crate::extension::registry::ExtensionRegistry;
     use crate::extension::source::ExtensionInstallSource;
@@ -2010,6 +2034,7 @@ mod tests {
             assignment: RendererAssignmentId::new(assignment),
             tab: Some(assignment + 10),
             url: Some(format!("{}/page.html", extension.host())),
+            kind: ExtensionContextKind::Document,
         }
     }
 
@@ -2145,6 +2170,70 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), value.clone()))
                 .collect(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_document_cannot_register_a_service_worker_wake_listener() {
+        let (api, id) = api().await;
+        let reply = api.dispatch(
+            &caller(id, 1),
+            ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
+                event: WakeableEvent::RuntimeStartup,
+                added: true,
+            }),
+        );
+        assert!(
+            matches!(reply, ExtensionApiReply::Error { .. }),
+            "{reply:?}"
+        );
+        assert!(!api.worker_listens(id, &ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup)));
+    }
+
+    #[tokio::test]
+    async fn a_service_worker_registers_a_wake_listener() {
+        let (api, id) = api().await;
+        let mut worker = caller(id, 1);
+        worker.kind = ExtensionContextKind::ServiceWorker;
+        value(api.dispatch(
+            &worker,
+            ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
+                event: WakeableEvent::RuntimeStartup,
+                added: true,
+            }),
+        ));
+        assert!(api.worker_listens(id, &ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup)));
+        value(api.dispatch(
+            &worker,
+            ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
+                event: WakeableEvent::RuntimeStartup,
+                added: false,
+            }),
+        ));
+        assert!(!api.worker_listens(id, &ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup)));
+    }
+
+    #[tokio::test]
+    async fn a_document_does_not_take_a_worker_startup_event() {
+        let (api, id) = api().await;
+        let mut worker = caller(id, 1);
+        worker.kind = ExtensionContextKind::ServiceWorker;
+        value(api.dispatch(
+            &worker,
+            ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
+                event: WakeableEvent::RuntimeStartup,
+                added: true,
+            }),
+        ));
+        api.mark_startup();
+        assert!(matches!(
+            api.startup_events_for(&caller(id, 2)).as_slice(),
+            []
+        ));
+        assert!(matches!(
+            api.startup_events_for(&worker).as_slice(),
+            [ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup)]
+        ));
+        assert!(matches!(api.startup_events_for(&worker).as_slice(), []));
     }
 
     #[tokio::test]

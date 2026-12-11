@@ -1932,6 +1932,9 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
 
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
     fn service_worker_worker_stopped(&self, worker: u64);
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the renderer reports a queued extension task reached the worker
+    fn service_worker_extension_dispatched(&self, worker: u64);
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps

@@ -14,7 +14,7 @@ use crate::browser::TabRegistry;
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
-use crate::extension::{ExtensionCaller, extension_url};
+use crate::extension::{ExtensionCaller, ExtensionContextKind, extension_url};
 use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
 use crate::site::Site;
@@ -2449,6 +2449,15 @@ impl ServiceContext {
             };
         };
         let tab = assignment.tab();
+        let kind = if assignment
+            .partition
+            .service_workers
+            .is_extension_worker(extension, assignment.id())
+        {
+            ExtensionContextKind::ServiceWorker
+        } else {
+            ExtensionContextKind::Document
+        };
         let caller = ExtensionCaller {
             extension,
             assignment: assignment.id(),
@@ -2457,6 +2466,7 @@ impl ServiceContext {
                 || Some(extension_url(extension, "/")),
                 |tab| self.tabs.frame_url(tab, FrameId::MAIN),
             ),
+            kind,
         };
         let reply = match call {
             ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage) => {
@@ -3104,6 +3114,11 @@ fn route_service_worker_call(
         }
         ServiceWorkerCall::WorkerStopped { worker } => {
             broker.worker_stopped(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DidDispatchEvent resets the idle timer once the task has reached the worker
+        ServiceWorkerCall::ExtensionEventDispatched { worker } => {
+            broker.extension_event_dispatched(worker, context.renderer);
             Ok(ServiceWorkerReply::Unit)
         }
     }

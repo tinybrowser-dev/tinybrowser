@@ -321,6 +321,8 @@ pub(crate) struct BrowserContext {
     sessions: Arc<SessionStorage>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
     emulation: Arc<RwLock<EmulationConfig>>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — every user context of this browser shares the configured idle limit
+    service_worker_idle_timeout: std::time::Duration,
 }
 
 impl BrowserContext {
@@ -409,6 +411,7 @@ impl BrowserContext {
             next_user_context: AtomicU64::new(1),
             sessions: Arc::new(SessionStorage::default()),
             emulation: config,
+            service_worker_idle_timeout,
         })
     }
 
@@ -487,7 +490,11 @@ impl BrowserContext {
                         init_scripts: Arc::new(ContextInitScripts::default()),
                         emulation,
                         extensions: Arc::clone(&self.extension_api),
-                        service_workers: Arc::new(crate::service_worker::ServiceWorkerBroker::new()),
+                        service_workers: Arc::new(
+                            crate::service_worker::ServiceWorkerBroker::with_idle_timeout(
+                                self.service_worker_idle_timeout,
+                            ),
+                        ),
                     },
                 }),
             );

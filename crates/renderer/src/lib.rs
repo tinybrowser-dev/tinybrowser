@@ -750,6 +750,7 @@ pub use extensions::{
     RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
     StorageValueChange, StructuredValue, TabActionCountUpdate, TestApiCall, TestApiEvent,
     TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
+    WakeableEvent,
 };
 pub use js::{Stop, TURN_SCRIPT_BUDGET};
 pub use protocol::{
