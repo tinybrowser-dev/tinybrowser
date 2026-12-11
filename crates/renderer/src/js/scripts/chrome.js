@@ -477,11 +477,15 @@
       return invoke('tabs', 'get', [tabId], callback);
     },
     getCurrent(callback) {
-      const result = invoke('tabs', 'getCurrent', [], callback);
       if (callback === undefined) {
-        return result.then(value => value === null ? undefined : value);
+        return invoke('tabs', 'getCurrent', [])
+            .then(value => value === null ? undefined : value);
       }
-      return result;
+      if (typeof callback !== 'function') {
+        throw new TypeError('callback must be a function');
+      }
+      return invoke('tabs', 'getCurrent', [],
+                    value => callback(value === null ? undefined : value));
     },
     query(queryInfo, callback) {
       if (typeof queryInfo === 'function') {
