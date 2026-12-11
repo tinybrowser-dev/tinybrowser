@@ -23,6 +23,8 @@ pub(crate) fn host_prompt(request: &PromptRequest) -> PromptOutcome {
         PromptKind::Alert => WitPromptKind::Alert,
         PromptKind::Confirm => WitPromptKind::Confirm,
         PromptKind::Prompt => WitPromptKind::Prompt,
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+        PromptKind::BeforeUnload => return PromptOutcome::Accepted { text: None },
     };
     match host::user_prompt(
         request.frame.get(),

@@ -1122,6 +1122,19 @@ pub(crate) fn fire_trusted_hashchange(ctx: &Ctx<'_>, old_url: &str, new_url: &st
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+pub(crate) fn fire_trusted_beforeunload(ctx: &Ctx<'_>) -> Result<bool> {
+    let event = realm_event(ctx, JsEvent::trusted("beforeunload", false, true))?;
+    set_exposed_event_prototype(ctx, &event, "BeforeUnloadEvent")?;
+    let event_value = Class::into_value(event.clone());
+    let not_canceled = dispatch(ctx, EventTargetKey::Window, &event, None)?;
+    let return_value: String = event_value
+        .as_object()
+        .and_then(|object| object.get("returnValue").ok())
+        .unwrap_or_default();
+    Ok(!not_canceled || !return_value.is_empty())
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#the-pagetransitionevent-interface
 pub(crate) fn fire_trusted_pagehide(ctx: &Ctx<'_>) -> Result<()> {
     let event = realm_event(ctx, JsEvent::trusted("pagehide", false, false))?;

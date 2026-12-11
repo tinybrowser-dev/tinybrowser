@@ -823,7 +823,9 @@ mod tests {
                             renderer::PromptKind::Confirm => {
                                 renderer::PromptOutcome::Accepted { text: None }
                             }
-                            renderer::PromptKind::Alert => renderer::PromptOutcome::Dismissed,
+                            renderer::PromptKind::Alert | renderer::PromptKind::BeforeUnload => {
+                                renderer::PromptOutcome::Dismissed
+                            }
                         };
                         seen.lock().expect("prompt log").push(request);
                         answer

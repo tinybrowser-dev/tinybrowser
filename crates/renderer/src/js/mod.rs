@@ -1434,6 +1434,21 @@ impl JsRealm {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub(crate) fn fire_beforeunload(&self) -> Result<bool, JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                Ok(match events::fire_trusted_beforeunload(&ctx) {
+                    Ok(canceled) => canceled,
+                    Err(error) => {
+                        bindings::host::report_callback_error(&ctx, &error);
+                        false
+                    }
+                })
+            })
+        })
+    }
+
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pub(crate) fn fire_dom_content_loaded(&self) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
@@ -3093,7 +3108,9 @@ struct PromptJsAnswer {
 impl<'js> rquickjs::IntoJs<'js> for PromptJsAnswer {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         match (self.kind, self.outcome) {
-            (crate::protocol::PromptKind::Alert, _) => Ok(Value::new_undefined(ctx.clone())),
+            (crate::protocol::PromptKind::Alert | crate::protocol::PromptKind::BeforeUnload, _) => {
+                Ok(Value::new_undefined(ctx.clone()))
+            }
             (
                 crate::protocol::PromptKind::Confirm,
                 crate::protocol::PromptOutcome::Accepted { .. },

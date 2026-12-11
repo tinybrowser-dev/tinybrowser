@@ -91,6 +91,10 @@ pub enum Command {
     StopLoading {
         frame: FrameId,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    PromptToUnload {
+        frame: FrameId,
+    },
     AddInitScript {
         id: u64,
         source: Box<renderer::ScriptSource>,

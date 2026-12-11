@@ -1006,7 +1006,8 @@ fn script_error(err: &TabError) -> (u16, Value) {
         TabError::RequestTimedOut { .. } => error(500, "timeout", &err.to_string()),
         TabError::ActorStopped
         | TabError::RendererCrashed
-        | TabError::RendererUnavailable { .. } => error(500, "unknown error", &err.to_string()),
+        | TabError::RendererUnavailable { .. }
+        | TabError::NavigationCanceled => error(500, "unknown error", &err.to_string()),
         TabError::Script(
             ScriptFailure::Engine { .. } | ScriptFailure::BadTimerId | ScriptFailure::HostMissing,
         )

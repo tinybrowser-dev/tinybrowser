@@ -239,6 +239,8 @@ impl fmt::Display for TabId {
 struct GotoRequest {
     url: String,
     initiator: Option<NavigationInitiator>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    unload_checked: bool,
 }
 
 enum Command {
@@ -428,6 +430,10 @@ enum InspectionCommand {
     LastNavigationFailed {
         reply: ReplySender<bool>,
     },
+    PromptToUnload {
+        frame: FrameId,
+        reply: ReplySender<bool>,
+    },
 }
 
 impl InspectionCommand {
@@ -443,7 +449,9 @@ impl InspectionCommand {
             Self::Frames { reply } => reply.is_closed(),
             Self::Opener { reply } => reply.is_closed(),
             Self::History { reply } => reply.is_closed(),
-            Self::IsCrashed { reply } | Self::LastNavigationFailed { reply } => reply.is_closed(),
+            Self::IsCrashed { reply }
+            | Self::LastNavigationFailed { reply }
+            | Self::PromptToUnload { reply, .. } => reply.is_closed(),
         }
     }
 }
@@ -595,6 +603,7 @@ impl TabHandle {
             request: GotoRequest {
                 url: url.to_owned(),
                 initiator,
+                unload_checked: false,
             },
             reply,
         })
@@ -611,6 +620,7 @@ impl TabHandle {
             request: GotoRequest {
                 url: url.to_owned(),
                 initiator: Some(initiator),
+                unload_checked: true,
             },
             reply,
         })
@@ -883,6 +893,12 @@ impl TabHandle {
 
     pub async fn reload(&self) -> Result<(), TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::Reload { reply }))
+            .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub async fn prompt_to_unload(&self, frame: FrameId) -> Result<bool, TabError> {
+        self.ask(|reply| Command::Inspect(InspectionCommand::PromptToUnload { frame, reply }))
             .await
     }
 
@@ -1508,14 +1524,23 @@ impl Tab {
     }
 
     fn begin_navigation(&mut self, url: NavigableUrl, initiator: Option<NavigationInitiator>) {
-        self.traversal = None;
-        self.nav_epoch = self.nav_epoch.saturating_add(1);
-        let epoch = self.nav_epoch;
-        self.navigation_failed = false;
         let began = initiator.is_some()
             && self
                 .main_navigation_reports
                 .page_navigation_began(url.as_str());
+        self.begin_reported_navigation(url, initiator, began);
+    }
+
+    fn begin_reported_navigation(
+        &mut self,
+        url: NavigableUrl,
+        initiator: Option<NavigationInitiator>,
+        began: bool,
+    ) {
+        self.traversal = None;
+        self.nav_epoch = self.nav_epoch.saturating_add(1);
+        let epoch = self.nav_epoch;
+        self.navigation_failed = false;
         self.nav = Some(ActiveNavigation {
             url,
             initiator,
@@ -1555,8 +1580,41 @@ impl Tab {
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
         }
+        if self.renderer.is_some() && !self.crashed {
+            let reported = request.initiator.is_some()
+                && self
+                    .main_navigation_reports
+                    .page_navigation_began(url.as_str());
+            if !reported {
+                self.record_event(TabEvent::NavigationBegan {
+                    frame: FrameId::MAIN,
+                    url: url.to_string(),
+                })
+                .await;
+            }
+            if !request.unload_checked && !self.prompt_to_unload(FrameId::MAIN).await {
+                self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                    .await;
+                return Err(TabError::NavigationCanceled);
+            }
+            self.begin_reported_navigation(url, request.initiator, true);
+            return Ok(GotoOutcome::CrossDocument);
+        }
         self.begin_navigation(url, request.initiator);
         Ok(GotoOutcome::CrossDocument)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    async fn prompt_to_unload(&mut self, frame: FrameId) -> bool {
+        if self.renderer.is_none() || self.crashed || self.prompts.active_prompt(self.id).is_some()
+        {
+            return true;
+        }
+        !matches!(
+            self.renderer_request(RendererCommand::PromptToUnload { frame })
+                .await,
+            Ok(Reply::Value(Ok(RemoteValue::Bool(false))))
+        )
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -3096,6 +3154,9 @@ impl Tab {
                 };
                 return self.mount_local(None, url, html, tab).await;
             }
+            if !self.prompt_to_unload(FrameId::MAIN).await {
+                return Err(TabError::NavigationCanceled);
+            }
             self.begin_navigation(url, None);
             self.traversal = Some(entry);
             return Ok(());
@@ -3536,6 +3597,10 @@ impl InspectionCommand {
             Self::Reload { reply } => {
                 let result = tab.reload_frame(FrameId::MAIN).await;
                 let _result = reply.send(result);
+            }
+            Self::PromptToUnload { frame, reply } => {
+                let proceed = tab.prompt_to_unload(frame).await;
+                let _result = reply.send(Ok(proceed));
             }
             Self::StopLoading { reply } => {
                 tab.cancel_dial();

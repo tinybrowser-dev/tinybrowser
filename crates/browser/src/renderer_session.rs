@@ -762,7 +762,7 @@ impl Session {
     ) -> bool {
         let Some(engine) = self.engines.get_mut(&assignment) else {
             let reply = match command {
-                Command::ExecuteScript { .. } => {
+                Command::ExecuteScript { .. } | Command::PromptToUnload { .. } => {
                     Reply::Value(Err(stream_error("unknown assignment")))
                 }
                 Command::Evaluate { .. } => Reply::Text(Err(stream_error("unknown assignment"))),
@@ -1167,6 +1167,10 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
         Command::StopLoading { frame } => Handled::Reply(Reply::Unit(engine.stop_loading(frame))),
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+        Command::PromptToUnload { frame } => Handled::Reply(Reply::Value(Ok(
+            renderer::RemoteValue::Bool(engine.prompt_to_unload(frame)),
+        ))),
         // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
         Command::CancelFilePicker { frame, picker } => {
             Handled::Reply(Reply::Unit(engine.cancel_file_picker(frame, picker)))

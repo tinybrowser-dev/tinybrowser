@@ -1268,6 +1268,16 @@ pub(crate) struct EventTargetState {
 }
 
 impl EventTargetState {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    fn window_listens_to(&self, typ: &str) -> bool {
+        self.listeners
+            .get(&EventTargetKey::Window)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|listener| listener.typ == typ && !listener.removed.get())
+            })
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
     fn reset_for_navigation(&mut self) {
         self.listeners.clear();
@@ -4058,6 +4068,11 @@ impl World {
             .borrow()
             .transient_activation
             .is_some_and(|expires| Instant::now() < expires)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub(crate) fn listens_for_beforeunload(&self) -> bool {
+        self.win.borrow().events.window_listens_to("beforeunload")
     }
 
     pub(crate) fn user_activation_sticky(&self) -> bool {

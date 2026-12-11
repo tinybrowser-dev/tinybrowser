@@ -4,7 +4,7 @@ mod rendering;
 use self::history::FrameHistoryEntry;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use crate::js::world::same_document_url;
 pub const DEFAULT_VIEWPORT: Viewport = Viewport::DEFAULT;
 
 const MAX_DRAIN_STEPS: usize = 10_000;
+const UNLOAD_CHECK_DELAY: Duration = Duration::from_millis(10);
 
 use crate::documents::DocumentStore;
 use crate::js::{
@@ -107,6 +108,9 @@ pub struct Engine {
     bindings: Rc<RefCell<Vec<String>>>,
     entry_cache: HashMap<EntryId, FrameHistoryEntry>,
     pending_entries: HashMap<FrameId, (EntryId, FrameHistoryEntry)>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    unload_checked: HashSet<FrameId>,
+    unload_deferred: Vec<(Instant, FrameId, FrameId, FrameNavigation)>,
     next_history_entry: u64,
     pending_events: Vec<(FrameId, BrowserEvent)>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
@@ -217,6 +221,8 @@ impl Engine {
             bindings,
             entry_cache: HashMap::new(),
             pending_entries: HashMap::new(),
+            unload_checked: HashSet::new(),
+            unload_deferred: Vec::new(),
             next_history_entry: 1,
             pending_events: Vec::new(),
             deferred_events: Vec::new(),
@@ -321,6 +327,8 @@ impl Engine {
             bindings,
             entry_cache: HashMap::new(),
             pending_entries: HashMap::new(),
+            unload_checked: HashSet::new(),
+            unload_deferred: Vec::new(),
             next_history_entry: 1,
             pending_events: Vec::new(),
             deferred_events: Vec::new(),
@@ -1240,6 +1248,52 @@ impl Engine {
         Ok(())
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub fn prompt_to_unload(&mut self, frame: FrameId) -> bool {
+        let proceed = self.check_unload(frame);
+        if proceed && frame != FrameId::MAIN {
+            self.unload_checked.insert(frame);
+        }
+        proceed
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    fn check_unload(&mut self, frame: FrameId) -> bool {
+        let navigables = {
+            let shared = self.runtime.shared.lock();
+            let mut order = Vec::new();
+            let mut pending = vec![frame];
+            while let Some(next) = pending.pop() {
+                order.push(next);
+                pending.extend(shared.tree.children(next).iter().rev().copied());
+            }
+            order
+        };
+        let mut proceed = true;
+        let mut prompted = false;
+        for navigable in navigables {
+            let Some(document) = self.frames.get_mut(&navigable) else {
+                continue;
+            };
+            if !document.fire_beforeunload() || prompted {
+                continue;
+            }
+            prompted = true;
+            let outcome = self.runtime.services.user_prompt(
+                navigable,
+                crate::protocol::PromptKind::BeforeUnload,
+                "",
+                None,
+            );
+            if outcome == crate::protocol::PromptOutcome::Dismissed {
+                proceed = false;
+                break;
+            }
+        }
+        self.reconcile_frames();
+        proceed
+    }
+
     #[must_use]
     pub fn frame_ids(&self) -> Vec<FrameId> {
         self.frames.keys().copied().collect()
@@ -1695,6 +1749,7 @@ impl Engine {
         let _turn = self.runtime.open_turn(script_deadline);
         self.expire_worker_scripts();
         self.reconcile_frames();
+        self.run_deferred_unload_checks();
         let mut steps = 0_usize;
         loop {
             if self.runtime.stop.is_set() {
@@ -1756,7 +1811,33 @@ impl Engine {
     #[must_use]
     pub fn has_ready_work(&self) -> bool {
         // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
-        self.rendering_due(self.runtime.now()) || self.has_ready_task_work()
+        self.rendering_due(self.runtime.now())
+            || self.has_ready_task_work()
+            || self
+                .unload_deferred_due()
+                .is_some_and(|due| due <= self.runtime.now())
+    }
+
+    fn unload_deferred_due(&self) -> Option<Instant> {
+        self.unload_deferred.iter().map(|(due, ..)| *due).min()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    fn run_deferred_unload_checks(&mut self) {
+        let now = self.runtime.now();
+        let (deferred, waiting) = std::mem::take(&mut self.unload_deferred)
+            .into_iter()
+            .partition(|(due, ..)| *due <= now);
+        self.unload_deferred = waiting;
+        for (_, queued_on, chosen, navigation) in deferred {
+            if !self.frames.contains_key(&chosen) || !self.check_unload(chosen) {
+                continue;
+            }
+            self.unload_checked.insert(chosen);
+            self.apply_navigations(vec![(queued_on, navigation)]);
+            self.unload_checked.remove(&chosen);
+            self.reconcile_frames();
+        }
     }
 
     #[must_use]
@@ -1945,6 +2026,7 @@ impl Engine {
         self.next_task_deadline()
             .into_iter()
             .chain(self.frame_deadline())
+            .chain(self.unload_deferred_due())
             .min()
     }
 
@@ -2840,6 +2922,20 @@ impl Engine {
                 .frames
                 .get(&chosen)
                 .is_some_and(Document::is_initial_blank);
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
+            self.unload_deferred
+                .retain(|(_, _, waiting, _)| *waiting != chosen);
+            if !self.unload_checked.remove(&chosen)
+                && self.unloads_document(chosen, initiator, &navigation)
+                && self.subtree_listens_for_beforeunload(chosen)
+            {
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the unload check runs in parallel, after the script that started the navigation has returned.
+                let due = self.runtime.now() + UNLOAD_CHECK_DELAY;
+                self.unload_deferred
+                    .push((due, queued_on, chosen, navigation));
+                continue;
+            }
             if self.navigate_frame(chosen, initiator, &navigation) == NavOutcome::Loaded {
                 self.record_navigation(chosen, initiator, &navigation, replace);
             }
@@ -2847,6 +2943,53 @@ impl Engine {
                 self.publish_frame_document(container, chosen);
             }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a subtree with no beforeunload listener can never cancel, so its navigation is not deferred.
+    fn subtree_listens_for_beforeunload(&self, frame: FrameId) -> bool {
+        let shared = self.runtime.shared.lock();
+        let mut pending = vec![frame];
+        while let Some(next) = pending.pop() {
+            if self
+                .frames
+                .get(&next)
+                .is_some_and(|document| document.world().borrow().listens_for_beforeunload())
+            {
+                return true;
+            }
+            pending.extend(shared.tree.children(next).iter().copied());
+        }
+        false
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    fn unloads_document(
+        &self,
+        chosen: FrameId,
+        initiator: FrameId,
+        navigation: &FrameNavigation,
+    ) -> bool {
+        if navigation.srcdoc.is_some() || navigation.spec.is_empty() {
+            return false;
+        }
+        let Some(target) = self.frames.get(&chosen) else {
+            return false;
+        };
+        if target.is_initial_blank() {
+            return false;
+        }
+        let Some(url) = self
+            .frames
+            .get(&initiator)
+            .and_then(|document| document.resolve_frame_url(&navigation.spec))
+        else {
+            return false;
+        };
+        if url.scheme() == "javascript" {
+            return false;
+        }
+        !(url.fragment().is_some()
+            && same_document_url(&target.world().borrow().doc().document_url, &url))
     }
 
     fn publish_streams(&mut self, streams: Vec<(FrameId, bool)>) {

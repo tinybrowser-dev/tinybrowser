@@ -60,6 +60,7 @@ impl From<PromptKind> for PromptType {
             PromptKind::Alert => Self::Alert,
             PromptKind::Confirm => Self::Confirm,
             PromptKind::Prompt => Self::Prompt,
+            PromptKind::BeforeUnload => Self::BeforeUnload,
         }
     }
 }
@@ -445,7 +446,14 @@ impl PromptBroker {
         let (behavior, hold) = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             match state.resolve_for(tab, user_context, kind.into()) {
+                // https://w3c.github.io/webdriver/#dfn-user-prompt-handler — classic sessions always accept beforeunload prompts.
+                Some((_, true)) if kind == PromptKind::BeforeUnload => {
+                    (PromptBehavior::Accept, false)
+                }
                 Some((behavior, hold)) => (behavior, hold),
+                None if kind == PromptKind::BeforeUnload => {
+                    return PromptOutcome::Accepted { text: None };
+                }
                 None if self.events.receiver_count() > 0 => (PromptBehavior::Ignore, false),
                 None => return PromptOutcome::Dismissed,
             }
@@ -585,6 +593,72 @@ mod tests {
         assert_eq!(
             PromptBehaviorMap::uniform(PromptBehavior::Accept).resolve_type(PromptType::File),
             PromptBehavior::Accept
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn beforeunload_prompts_are_accepted_without_a_bidi_handler() {
+        let broker = PromptBroker::new();
+        let tab = TabId::new(3);
+        let context = UserContextId::default_context();
+        let _events = broker.subscribe();
+        assert_eq!(
+            broker
+                .open_prompt(
+                    tab,
+                    &context,
+                    FrameId::MAIN,
+                    PromptKind::BeforeUnload,
+                    String::new(),
+                    None
+                )
+                .await,
+            PromptOutcome::Accepted { text: None },
+            "no session"
+        );
+        broker.set_default_behavior(
+            AutomationSessionId::new(1),
+            Some(PromptBehaviorMap {
+                before_unload: Some(PromptBehavior::Dismiss),
+                ..PromptBehaviorMap::default()
+            }),
+            true,
+        );
+        assert_eq!(
+            broker
+                .open_prompt(
+                    tab,
+                    &context,
+                    FrameId::MAIN,
+                    PromptKind::BeforeUnload,
+                    String::new(),
+                    None
+                )
+                .await,
+            PromptOutcome::Accepted { text: None },
+            "a classic session"
+        );
+        broker.set_default_behavior(
+            AutomationSessionId::new(1),
+            Some(PromptBehaviorMap {
+                before_unload: Some(PromptBehavior::Dismiss),
+                ..PromptBehaviorMap::default()
+            }),
+            false,
+        );
+        assert_eq!(
+            broker
+                .open_prompt(
+                    tab,
+                    &context,
+                    FrameId::MAIN,
+                    PromptKind::BeforeUnload,
+                    String::new(),
+                    None
+                )
+                .await,
+            PromptOutcome::Dismissed,
+            "a BiDi session"
         );
     }
 

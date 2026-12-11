@@ -2352,6 +2352,10 @@ impl ServiceContext {
                 message,
                 default_value,
             }),
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+            None if kind == renderer::PromptKind::BeforeUnload => {
+                renderer::PromptOutcome::Accepted { text: None }
+            }
             None => renderer::PromptOutcome::Dismissed,
         })
     }

@@ -2366,6 +2366,18 @@ impl Document {
         self.record_event(RendererEvent::Browser(BrowserEvent::LoadStopped));
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub(crate) fn fire_beforeunload(&mut self) -> bool {
+        let canceled = self.fire_js_bool(crate::js::JsRealm::fire_beforeunload);
+        let world = self.world.borrow();
+        canceled
+            && world.user_activation_sticky()
+            && !world
+                .doc()
+                .sandbox
+                .contains(crate::protocol::SandboxFlag::Modals)
+    }
+
     // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
     pub(crate) fn cancel_file_picker(&self, picker: u64) {
         let Some(node) = self.world.borrow().file_picker_node(picker) else {

@@ -95,12 +95,16 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
 pub(crate) async fn close(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let ctx = require_str(map, "context")?;
-    let _prompt_unload = optional_bool(map, "promptUnload")?;
+    let prompt_unload = optional_bool(map, "promptUnload")?.unwrap_or(false);
     let (tab, frame) = resolve_context(state, ctx).await?;
     if frame != FrameId::MAIN {
         return Err(BidiError::invalid_argument(
             "cannot close a non-top-level browsing context",
         ));
+    }
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+    if prompt_unload && !tab.prompt_to_unload(FrameId::MAIN).await.unwrap_or(true) {
+        return Ok(json!({}));
     }
     state
         .browser
@@ -252,10 +256,20 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
                 .await
                 .map(|outcome| outcome == GotoOutcome::Fragment)
                 .map_err(|err| match err {
-                    TabError::InvalidUrl { spec } => BidiError::unknown_error(spec),
-                    other => BidiError::unknown_error(other.to_string()),
+                    TabError::InvalidUrl { spec } => (BidiError::unknown_error(spec), false),
+                    TabError::NavigationCanceled => {
+                        (BidiError::unknown_error(err.to_string()), true)
+                    }
+                    other => (BidiError::unknown_error(other.to_string()), false),
                 })
         } else {
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+            if !tab.prompt_to_unload(frame).await.unwrap_or(true) {
+                return Err((
+                    BidiError::unknown_error(TabError::NavigationCanceled.to_string()),
+                    false,
+                ));
+            }
             let script = format!("window.location.href = {}", json!(resolved.as_str()));
             tab.execute_script(browser::ExecuteScriptOptions {
                 frame,
@@ -264,13 +278,17 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
             })
             .await
             .map(|_| false)
-            .map_err(|err| BidiError::unknown_error(err.to_string()))
+            .map_err(|err| (BidiError::unknown_error(err.to_string()), false))
         }
     }
     .await;
     let fragment = match begun {
         Ok(fragment) => fragment,
-        Err(err) => {
+        Err((err, canceled)) => {
+            if canceled {
+                // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+                let _ = rt::timeout(Duration::from_secs(5), ended).await;
+            }
             state.navigations.lock().await.forget_request(&nav_id);
             return Err(err);
         }
@@ -412,6 +430,12 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
                 .await
                 .map_err(|err| BidiError::unknown_error(err.to_string()))
         } else {
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+            if !tab.prompt_to_unload(frame).await.unwrap_or(true) {
+                return Err(BidiError::unknown_error(
+                    TabError::NavigationCanceled.to_string(),
+                ));
+            }
             tab.execute_script(browser::ExecuteScriptOptions {
                 frame,
                 source: browser::ScriptSource::BrowserStrict("window.location.reload()"),
