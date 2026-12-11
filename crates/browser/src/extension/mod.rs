@@ -32,6 +32,7 @@ pub use store::InstallLifetime;
 
 pub(crate) use action::ExtensionActionState;
 pub(crate) use api::{ExtensionApi, ExtensionCaller, StorageData, extension_url};
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use dnr::ExtensionDnr;
 pub(crate) use events::ExtensionEventSubscription;
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
