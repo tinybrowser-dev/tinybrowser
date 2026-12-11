@@ -17,7 +17,7 @@ import type {
 } from "../src/index";
 import {
   createMockModule,
-  MockContext,
+  MockUserContext,
   MockTab,
   unusedModuleLoader,
 } from "./mock-engine";
@@ -112,15 +112,89 @@ async function createBrowser(
   return { browser, module };
 }
 
+describe("browser options", () => {
+  test("passes explicit options to the browser resource", async () => {
+    const module = createMockModule();
+    const browser = await createTinyBrowser({
+      instantiate: module.instantiate,
+      module: unusedModuleLoader,
+      transport: immediateTransport(),
+      profile: "work",
+      userAgent: "test-agent/1.0",
+      resolve: ["example.test=127.0.0.1"],
+      rendererRequestTimeoutMs: 2_500,
+    });
+    expect(module.state.browserOptions).toEqual([
+      {
+        profile: "work",
+        userAgent: "test-agent/1.0",
+        resolve: ["example.test=127.0.0.1"],
+        tlsCa: [],
+        logLevel: "info",
+        rendererRequestTimeoutMs: 2_500n,
+      },
+    ]);
+    browser.dispose();
+  });
+
+  test("defaults the profile and log level", async () => {
+    const module = createMockModule();
+    const browser = await createTinyBrowser({
+      instantiate: module.instantiate,
+      module: unusedModuleLoader,
+      transport: immediateTransport(),
+    });
+    expect(module.state.browserOptions).toEqual([
+      {
+        profile: "default",
+        resolve: [],
+        tlsCa: [],
+        logLevel: "info",
+      },
+    ]);
+    browser.dispose();
+  });
+
+  test("rejects an identity together with a user agent before instantiation", async () => {
+    let instantiated = false;
+    await expect(
+      createTinyBrowser({
+        instantiate: async () => {
+          instantiated = true;
+          throw new Error("must not instantiate");
+        },
+        module: unusedModuleLoader,
+        transport: immediateTransport(),
+        identity: "chrome",
+        userAgent: "test-agent/1.0",
+      }),
+    ).rejects.toThrow("identity and userAgent cannot be used together");
+    expect(instantiated).toBe(false);
+  });
+
+  test("rejects a non-positive renderer timeout before instantiation", async () => {
+    await expect(
+      createTinyBrowser({
+        instantiate: async () => {
+          throw new Error("must not instantiate");
+        },
+        module: unusedModuleLoader,
+        transport: immediateTransport(),
+        rendererRequestTimeoutMs: 0,
+      }),
+    ).rejects.toThrow("rendererRequestTimeoutMs must be a positive safe integer");
+  });
+});
+
 describe("driver navigation", () => {
   test("pumps a new tab until load", async () => {
     const { browser, module } = await createBrowser();
-    const context = browser.createContext({
+    const context = browser.createUserContext({
       identity: { userAgent: "test-agent" },
     });
-    const tab = context.openTab("http://tinybrowser.invalid/", "");
+    const tab = context.createTab();
 
-    const result = await tab.goto("https://example.com/");
+    const result = await tab.navigate("https://example.com/");
 
     expect(result.ok).toBe(true);
     expect(result.reason).toBe("load");
@@ -135,14 +209,14 @@ describe("driver navigation", () => {
   test("settles a fragment navigation and delivers its queued events", async () => {
     const { browser } = await createBrowser({ gotoFragment: true });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
     const tags: string[] = [];
     tab.setEventListener((event) => {
       tags.push(event.event.tag);
     });
 
-    const result = await tab.goto("https://example.com/page#fragment");
+    const result = await tab.navigate("https://example.com/page#fragment");
 
     expect(result.ok).toBe(true);
     expect(result.reason).toBe("fragment");
@@ -156,10 +230,10 @@ describe("driver navigation", () => {
   test("drains stale document events before a fresh navigation", async () => {
     const { browser, module } = await createBrowser({ staleEvents: true });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    await tab.goto("https://example.com/");
+    await tab.navigate("https://example.com/");
 
     expect(module.state.gotoSawPendingEvents).toBe(false);
     browser.dispose();
@@ -174,12 +248,12 @@ describe("driver navigation", () => {
       response: { status: 201, headers },
     });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
     expect(tab.lastResponse()).toBeNull();
 
-    const result = await tab.goto("https://example.com/");
+    const result = await tab.navigate("https://example.com/");
 
     expect(result.ok).toBe(true);
     expect(result.status).toBe(201);
@@ -190,7 +264,7 @@ describe("driver navigation", () => {
       headers,
     });
 
-    const mounted = await tab.mount("https://example.com/local", "<p>local</p>");
+    const mounted = await tab.setContent("<p>local</p>", "https://example.com/local");
 
     expect(mounted.ok).toBe(true);
     expect(mounted.status).toBeUndefined();
@@ -202,10 +276,10 @@ describe("driver navigation", () => {
   test("can stop at DOMContentLoaded", async () => {
     const { browser } = await createBrowser();
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/", {
+    const result = await tab.navigate("https://example.com/", {
       waitUntil: "domcontentloaded",
     });
 
@@ -217,10 +291,10 @@ describe("driver navigation", () => {
   test("waits for an in-flight fetch before load settles", async () => {
     const { browser, module } = await createBrowser({ network: true });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/");
+    const result = await tab.navigate("https://example.com/");
 
     expect(result.reason).toBe("load");
     expect(module.state.startFetchCalls).toHaveLength(1);
@@ -232,9 +306,9 @@ describe("driver navigation", () => {
   test("reports networkidle after a quiet network window", async () => {
     const { browser } = await createBrowser({ network: true });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
-    await tab.goto("https://example.com/");
+      .createUserContext()
+      .createTab();
+    await tab.navigate("https://example.com/");
 
     const idle = await tab.waitForIdle({
       waitUntil: "networkidle",
@@ -249,9 +323,9 @@ describe("driver navigation", () => {
   test("reports quiet when load happened before the idle pump", async () => {
     const { browser } = await createBrowser();
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
-    await tab.goto("https://example.com/");
+      .createUserContext()
+      .createTab();
+    await tab.navigate("https://example.com/");
 
     const idle = await tab.waitForIdle({ timeoutMs: 2_000 });
 
@@ -267,11 +341,11 @@ describe("driver navigation", () => {
       { transport: hangingTransport(() => { aborted = true; }) },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
     const owner = tab.owner();
 
-    const result = await tab.goto("https://example.com/", { timeoutMs: 25 });
+    const result = await tab.navigate("https://example.com/", { timeoutMs: 25 });
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("timeout");
@@ -291,11 +365,11 @@ describe("driver navigation", () => {
       { transport: hangingTransport(() => { aborted = true; }) },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
     const owner = tab.owner();
     const controller = new AbortController();
-    const pending = tab.goto("https://example.com/", {
+    const pending = tab.navigate("https://example.com/", {
       signal: controller.signal,
       timeoutMs: 1_000,
     });
@@ -319,9 +393,8 @@ describe("driver navigation", () => {
       {},
       { transport: abortableDelayedTransport(30, () => { aborts += 1; }) },
     );
-    const tab = browser
-      .createContext()
-      .openTab("https://example.com/", "<p>ready</p>");
+    const tab = browser.createUserContext().createTab();
+    await tab.setContent("<p>ready</p>", "https://example.com/");
     const mockTab = module.state.tabs[0];
     if (mockTab === undefined) throw new Error("mock tab missing");
     await tab.waitForIdle({ timeoutMs: 2_000 });
@@ -357,9 +430,8 @@ describe("driver navigation", () => {
       {},
       { transport: abortableDelayedTransport(30, () => { aborts += 1; }) },
     );
-    const tab = browser
-      .createContext()
-      .openTab("https://example.com/", "<p>ready</p>");
+    const tab = browser.createUserContext().createTab();
+    await tab.setContent("<p>ready</p>", "https://example.com/");
     const mockTab = module.state.tabs[0];
     if (mockTab === undefined) throw new Error("mock tab missing");
     await tab.waitForIdle({ timeoutMs: 2_000 });
@@ -391,10 +463,10 @@ describe("driver navigation", () => {
       htmlText: "",
     });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/", { maxSteps: 5 });
+    const result = await tab.navigate("https://example.com/", { maxSteps: 5 });
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("step-cap");
@@ -408,10 +480,10 @@ describe("driver navigation", () => {
       stepDelay: 0n,
     });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/", {
+    const result = await tab.navigate("https://example.com/", {
       maxIdleSteps: 3,
     });
 
@@ -424,9 +496,9 @@ describe("driver navigation", () => {
   test("settles networkidle without exhausting maxIdleSteps", async () => {
     const { browser } = await createBrowser({ network: true });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
-    await tab.goto("https://example.com/");
+      .createUserContext()
+      .createTab();
+    await tab.navigate("https://example.com/");
 
     const result = await tab.waitForIdle({
       waitUntil: "networkidle",
@@ -446,10 +518,10 @@ describe("driver navigation", () => {
       stepDelay: 0n,
     });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/", {
+    const result = await tab.navigate("https://example.com/", {
       waitUntil: "networkidle",
       maxIdleSteps: 3,
       timeoutMs: 5_000,
@@ -468,10 +540,10 @@ describe("driver navigation", () => {
       htmlText: "content",
     });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/", {
+    const result = await tab.navigate("https://example.com/", {
       maxIdleSteps: 3,
       timeoutMs: 2_000,
     });
@@ -487,10 +559,10 @@ describe("driver navigation", () => {
       { transport: hangingTransport(() => {}) },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/", {
+    const result = await tab.navigate("https://example.com/", {
       maxSteps: 100,
       timeoutMs: 200,
     });
@@ -507,10 +579,10 @@ describe("driver navigation", () => {
       { transport: delayedTransport(30) },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/", {
+    const result = await tab.navigate("https://example.com/", {
       timeoutMs: 5_000,
     });
 
@@ -526,10 +598,10 @@ describe("driver navigation", () => {
       { transport: delayedTransport(400) },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/", {
+    const result = await tab.navigate("https://example.com/", {
       waitUntil: "networkidle",
       timeoutMs: 5_000,
     });
@@ -543,10 +615,10 @@ describe("driver navigation", () => {
   test("surfaces navigation-failed events", async () => {
     const { browser } = await createBrowser({ navigationError: "boom" });
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.goto("https://example.com/");
+    const result = await tab.navigate("https://example.com/");
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("navigation-failed");
@@ -557,10 +629,10 @@ describe("driver navigation", () => {
   test("reports a missing history entry from back", async () => {
     const { browser } = await createBrowser();
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
-    const result = await tab.back();
+    const result = await tab.traverseHistory(-1);
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("navigation-failed");
@@ -577,16 +649,16 @@ describe("driver lifecycle", () => {
       { transport: hangingTransport(() => { aborts += 1; }) },
     );
     const first = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
     const second = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
     const firstOwner = first.owner();
     const secondOwner = second.owner();
 
-    first.raw.goto("https://one.example/");
-    second.raw.goto("https://two.example/");
+    first.raw.navigate("https://one.example/");
+    second.raw.navigate("https://two.example/");
 
     expect(browser.bridge.inFlightFor(firstOwner)).toBe(1);
     expect(browser.bridge.inFlightFor(secondOwner)).toBe(1);
@@ -615,8 +687,8 @@ describe("driver lifecycle", () => {
       },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
     expect(module.state.fonts).toHaveLength(1);
 
@@ -645,12 +717,12 @@ describe("driver lifecycle", () => {
       },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
 
     expect(module.state.fonts).toHaveLength(0);
 
-    await tab.screenshot({ width: 2, height: 2 });
+    await tab.captureScreenshot({ width: 2, height: 2 });
 
     expect(loads).toBe(1);
     expect(module.state.fonts).toHaveLength(1);
@@ -665,26 +737,26 @@ describe("driver lifecycle", () => {
       { transport: hangingTransport(() => { aborted = true; }) },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
     const owner = tab.owner();
-    tab.raw.goto("https://example.com/");
+    tab.raw.navigate("https://example.com/");
 
     browser.dispose();
 
     expect(aborted).toBe(true);
     expect(browser.bridge.inFlightFor(owner)).toBe(0);
     expect(module.state.stopCalls).toBe(1);
-    expect(() => browser.createContext()).toThrow(BrowserDisposedError);
+    expect(() => browser.createUserContext()).toThrow(BrowserDisposedError);
     expect(() => tab.url()).toThrow(BrowserDisposedError);
   });
 
   test("tracks disposal on the browser, context, and tab", async () => {
     const { browser } = await createBrowser();
-    const firstContext = browser.createContext();
-    const firstTab = firstContext.openTab();
-    const secondContext = browser.createContext();
-    const secondTab = secondContext.openTab();
+    const firstContext = browser.createUserContext();
+    const firstTab = firstContext.createTab();
+    const secondContext = browser.createUserContext();
+    const secondTab = secondContext.createTab();
 
     expect(browser.isDisposed()).toBe(false);
     expect(firstContext.isDisposed()).toBe(false);
@@ -710,19 +782,19 @@ describe("driver lifecycle", () => {
 
   test("forwards init scripts to the raw context and tab", async () => {
     const { browser, module } = await createBrowser();
-    const context = browser.createContext();
-    const tab = context.openTab();
+    const context = browser.createUserContext();
+    const tab = context.createTab();
 
-    context.addInitScript("window.context = 1;");
-    tab.addInitScript("window.tab = 1;");
+    context.addPreloadScript("window.context = 1;");
+    tab.addPreloadScript("window.tab = 1;");
 
     expect(module.state.contextInitScripts).toEqual(["window.context = 1;"]);
     expect(module.state.tabInitScripts).toEqual(["window.tab = 1;"]);
 
     browser.dispose();
 
-    expect(() => context.addInitScript("late")).toThrow(BrowserDisposedError);
-    expect(() => tab.addInitScript("late")).toThrow(BrowserDisposedError);
+    expect(() => context.addPreloadScript("late")).toThrow(BrowserDisposedError);
+    expect(() => tab.addPreloadScript("late")).toThrow(BrowserDisposedError);
   });
 
   test("waitForWake resolves early when the tab's fetch settles", async () => {
@@ -731,9 +803,9 @@ describe("driver lifecycle", () => {
       { transport: delayedTransport(30) },
     );
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
-    tab.raw.goto("https://example.com/");
+      .createUserContext()
+      .createTab();
+    tab.raw.navigate("https://example.com/");
 
     const startedAt = performance.now();
     await tab.waitForWake(5_000);
@@ -746,7 +818,7 @@ describe("driver lifecycle", () => {
 
   test("dispatches double-click input events", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createContext().openTab();
+    const tab = browser.createUserContext().createTab();
     const event = {
       tag: "double-click" as const,
       val: { x: 4, y: 5, button: 0 },
@@ -785,13 +857,13 @@ describe("driver lifecycle", () => {
       indexedDB: [],
     };
 
-    const context = browser.createContext({ storageState: state });
+    const context = browser.createUserContext({ storageState: state });
 
     expect(module.state.importedStorageStates).toEqual([
       storageStateToWit(state),
     ]);
     expect(context.exportStorageState()).toEqual(state);
-    expect(context.cookies()).toEqual(state.cookies);
+    expect(context.getCookies()).toEqual(state.cookies);
     expect(context.localStorage("https://example.com")).toEqual([
       { key: "theme", value: "dark" },
     ]);
@@ -802,7 +874,7 @@ describe("driver lifecycle", () => {
     const { browser, module } = await createBrowser();
     const localKey = 'k"\n\uD800';
     const localValue = 'v"\n\uDC00';
-    const context = browser.createContext({
+    const context = browser.createUserContext({
       storageState: {
         cookies: [],
         origins: [
@@ -829,7 +901,7 @@ describe("driver lifecycle", () => {
 
     const sessionKey = 's"\n\uD800';
     const sessionValue = 't"\n\uDC00';
-    const tab = context.openTab("http://tinybrowser.invalid/", "");
+    const tab = context.createTab();
     tab.importTabState({
       url: "https://example.com/",
       history: [{ tag: "remote", val: "https://example.com/" }],
@@ -854,11 +926,11 @@ describe("driver lifecycle", () => {
     browser.dispose();
   });
 
-  test("maps evalBounded and tab state through the public types", async () => {
+  test("maps evaluate and tab state through the public types", async () => {
     const { browser, module } = await createBrowser();
     const tab = browser
-      .createContext()
-      .openTab("http://tinybrowser.invalid/", "");
+      .createUserContext()
+      .createTab();
     const state: TabState = {
       url: "https://example.com/next",
       history: [
@@ -874,8 +946,8 @@ describe("driver lifecycle", () => {
       ],
     };
 
-    expect(tab.evalBounded("1 + 1", 250)).toBe("1 + 1");
-    expect(module.state.evalBoundedCalls).toEqual([
+    expect(tab.evaluate("1 + 1", { timeoutMs: 250 })).toBe("1 + 1");
+    expect(module.state.evaluateCalls).toEqual([
       { source: "1 + 1", timeoutMs: 250n },
     ]);
 
@@ -892,9 +964,9 @@ describe("driver lifecycle", () => {
     browser.dispose();
   });
 
-  test("openTab defaults to a blank document", async () => {
+  test("createTab starts at a blank document", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createContext().openTab();
+    const tab = browser.createUserContext().createTab();
 
     expect(module.state.tabs).toHaveLength(1);
     expect(tab.url()).toBe("about:blank");
@@ -907,9 +979,37 @@ describe("driver lifecycle", () => {
     browser.dispose();
   });
 
+  test("evaluate rejects an invalid timeout or frame before touching the engine", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createUserContext().createTab();
+
+    expect(() => tab.evaluate("1", { timeoutMs: 0 })).toThrow(
+      "evaluate timeoutMs must be a positive safe integer",
+    );
+    expect(() => tab.evaluate("1", { timeoutMs: 1.5 })).toThrow(
+      "evaluate timeoutMs must be a positive safe integer",
+    );
+    expect(() => tab.evaluate("1", { frame: -1 })).toThrow(
+      "frame must be a non-negative safe integer",
+    );
+    expect(module.state.evaluateCalls).toEqual([]);
+    browser.dispose();
+  });
+
+  test("traverseHistory rejects a non-integer delta before touching the engine", async () => {
+    const { browser, module } = await createBrowser();
+    const tab = browser.createUserContext().createTab();
+
+    expect(() => tab.traverseHistory(1.5)).toThrow(
+      "traverseHistory delta must be a safe integer",
+    );
+    expect(module.state.traverseHistoryCalls).toEqual([]);
+    browser.dispose();
+  });
+
   test("reload pumps a fresh navigation without touching history", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createContext().openTab();
+    const tab = browser.createUserContext().createTab();
 
     const result = await tab.reload({ waitUntil: "load" });
 
@@ -927,8 +1027,8 @@ describe("driver lifecycle", () => {
 describe("driver time zone", () => {
   test("defaults the context time zone to the host's", async () => {
     const { browser } = await createBrowser();
-    const context = browser.createContext();
-    expect((context.raw as MockContext).timeZone).toBe(
+    const context = browser.createUserContext();
+    expect((context.raw as MockUserContext).timeZone).toBe(
       Intl.DateTimeFormat().resolvedOptions().timeZone,
     );
     browser.dispose();
@@ -936,8 +1036,8 @@ describe("driver time zone", () => {
 
   test("forwards an explicit context time zone", async () => {
     const { browser } = await createBrowser();
-    const context = browser.createContext({ timeZone: "Asia/Jakarta" });
-    expect((context.raw as MockContext).timeZone).toBe("Asia/Jakarta");
+    const context = browser.createUserContext({ timeZone: "Asia/Jakarta" });
+    expect((context.raw as MockUserContext).timeZone).toBe("Asia/Jakarta");
     browser.dispose();
   });
 });
@@ -980,10 +1080,10 @@ describe("driver 0.9.0 surface", () => {
         return { tag: "accepted", val: "global-answer" };
       },
     });
-    const context = browser.createContext();
-    const tab = context.openTab();
+    const context = browser.createUserContext();
+    const tab = context.createTab();
 
-    expect(tab.eval("prompt()")).toBe(
+    expect(tab.evaluate("prompt()")).toBe(
       JSON.stringify({ tag: "accepted", val: "global-answer" }),
     );
 
@@ -991,7 +1091,7 @@ describe("driver 0.9.0 surface", () => {
       seen.push("context");
       return { tag: "accepted", val: "context-answer" };
     });
-    expect(tab.eval("prompt()")).toBe(
+    expect(tab.evaluate("prompt()")).toBe(
       JSON.stringify({ tag: "accepted", val: "context-answer" }),
     );
 
@@ -999,12 +1099,12 @@ describe("driver 0.9.0 surface", () => {
       seen.push("tab");
       return { tag: "dismissed" };
     });
-    expect(tab.eval("prompt()")).toBe(
+    expect(tab.evaluate("prompt()")).toBe(
       JSON.stringify({ tag: "dismissed" }),
     );
 
     tab.setPromptHandler(null);
-    expect(tab.eval("prompt()")).toBe(
+    expect(tab.evaluate("prompt()")).toBe(
       JSON.stringify({ tag: "accepted", val: "context-answer" }),
     );
     expect(seen).toEqual(["global", "context", "tab", "context"]);
@@ -1016,9 +1116,9 @@ describe("driver 0.9.0 surface", () => {
     const { browser, module } = await createBrowser({
       prompt: { kind: "alert", message: "Hi" },
     });
-    const tab = browser.createContext().openTab();
+    const tab = browser.createUserContext().createTab();
 
-    expect(tab.eval("alert()")).toBe(JSON.stringify({ tag: "dismissed" }));
+    expect(tab.evaluate("alert()")).toBe(JSON.stringify({ tag: "dismissed" }));
     expect(module.state.promptCalls).toEqual([
       {
         frame: 0n,
@@ -1032,18 +1132,18 @@ describe("driver 0.9.0 surface", () => {
 
   test("wires init scripts, bindings, cache, and tab draining", async () => {
     const { browser, module } = await createBrowser();
-    const context = browser.createContext();
-    const tab = context.openTab("http://tinybrowser.invalid/", "");
+    const context = browser.createUserContext();
+    const tab = context.createTab();
 
-    const contextScript = context.addInitScript("window.context = 1;");
+    const contextScript = context.addPreloadScript("window.context = 1;");
     expect(contextScript).toBe(1n);
-    const tabScript = tab.addInitScript("window.tab = 1;");
+    const tabScript = tab.addPreloadScript("window.tab = 1;");
     expect(tabScript).toBe(2n);
     expect(module.state.contextInitScripts).toEqual(["window.context = 1;"]);
     expect(module.state.tabInitScripts).toEqual(["window.tab = 1;"]);
 
-    context.removeInitScript(contextScript);
-    tab.removeInitScript(tabScript);
+    context.removePreloadScript(contextScript);
+    tab.removePreloadScript(tabScript);
     expect(module.state.contextInitScripts).toEqual([]);
     expect(module.state.tabInitScripts).toEqual([]);
 
@@ -1075,7 +1175,7 @@ describe("driver 0.9.0 surface", () => {
 
   test("forwards frame, DOM, input, and resource operations", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createContext().openTab("https://dom.test/", "");
+    const tab = browser.createUserContext().createTab();
     module.state.framesValue = [
       { id: 0n, url: "https://dom.test/" },
       { id: 3n, parent: 0n, url: "https://child.test/" },
@@ -1090,7 +1190,7 @@ describe("driver 0.9.0 surface", () => {
     module.state.querySelectorValue = handle;
     module.state.querySelectorAllValue = [handle];
     module.state.focusNodeValue = handle;
-    module.state.axTreeValue = {
+    module.state.fullAXTreeValue = {
       root: handle,
       nodes: [],
       truncated: true,
@@ -1103,19 +1203,19 @@ describe("driver 0.9.0 surface", () => {
     ]);
     expect(tab.contentSize()).toEqual({ width: 640, height: 480 });
     expect(tab.documentGeneration(3)).toBe(12n);
-    expect(tab.evalIn(3, "document.title")).toBe("document.title");
+    expect(tab.evaluate("document.title", { frame: 3 })).toBe("document.title");
     expect(module.state.evalInCalls).toEqual([
       { frame: 3n, source: "document.title" },
     ]);
-    expect(tab.evalBoundedIn(3, "1 + 1", 25)).toBe("1 + 1");
-    expect(module.state.evalBoundedInCalls).toEqual([
+    expect(tab.evaluate("1 + 1", { frame: 3, timeoutMs: Number(25) })).toBe("1 + 1");
+    expect(module.state.evaluateInCalls).toEqual([
       { frame: 3n, source: "1 + 1", timeoutMs: 25n },
     ]);
 
-    expect(tab.axTree()).toMatchObject({ root: handle, truncated: true });
-    expect(module.state.axTreeCalls).toEqual([undefined]);
-    tab.axTree({ maxNodes: 5, root: handle });
-    expect(module.state.axTreeCalls[1]).toEqual({
+    expect(tab.getFullAXTree()).toMatchObject({ root: handle, truncated: true });
+    expect(module.state.fullAXTreeCalls).toEqual([undefined]);
+    tab.getFullAXTree({ maxNodes: 5, root: handle });
+    expect(module.state.fullAXTreeCalls[1]).toEqual({
       root: handle,
       includeIgnored: true,
       includeText: true,
@@ -1143,7 +1243,7 @@ describe("driver 0.9.0 surface", () => {
     tab.scrollIntoView(handle);
     expect(module.state.scrollCalls).toEqual([handle]);
 
-    tab.setFileInput(
+    tab.setFileInputFiles(
       "#upload",
       [
         {
@@ -1158,8 +1258,8 @@ describe("driver 0.9.0 surface", () => {
     expect(module.state.fileInputs).toHaveLength(1);
     expect(module.state.fileInputs[0]?.append).toBe(true);
 
-    tab.setExtraHeaders([{ name: "x-probe", value: "on" }]);
-    tab.setBlockedUrls(["https://blocked.test/*"]);
+    tab.setExtraHTTPHeaders([{ name: "x-probe", value: "on" }]);
+    tab.setBlockedURLs(["https://blocked.test/*"]);
     tab.stopLoading();
     expect(module.state.extraHeaders).toEqual([{ name: "x-probe", value: "on" }]);
     expect(module.state.blockedUrls).toEqual(["https://blocked.test/*"]);
@@ -1174,7 +1274,7 @@ describe("driver 0.9.0 surface", () => {
 
   test("translates DOM error payloads into DomNodeError", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createContext().openTab();
+    const tab = browser.createUserContext().createTab();
     module.state.domError = { tag: "stale" };
 
     expect(() => tab.nodeBox(handle)).toThrow(DomNodeError);
@@ -1195,7 +1295,7 @@ describe("driver 0.9.0 surface", () => {
 
   test("converts ergonomic input into the WIT event shape", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createContext().openTab();
+    const tab = browser.createUserContext().createTab();
 
     tab.dispatchInput({ tag: "key-down", val: "A" });
     tab.dispatchInput({ tag: "key-up", val: { key: "A", modifiers: 8 } });
@@ -1234,9 +1334,9 @@ describe("driver 0.9.0 surface", () => {
 
   test("converts screenshot defaults and rejects bad quality", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createContext().openTab();
+    const tab = browser.createUserContext().createTab();
 
-    const bytes = await tab.screenshot({ width: 10, height: 20 });
+    const bytes = await tab.captureScreenshot({ width: 10, height: 20 });
     expect(bytes).toBe(module.state.screenshotResult);
     expect(module.state.screenshotRequests[0]).toEqual({
       frame: 0n,
@@ -1246,7 +1346,7 @@ describe("driver 0.9.0 surface", () => {
       omitBackground: false,
     });
 
-    await tab.screenshot({
+    await tab.captureScreenshot({
       frame: 2,
       width: 30,
       height: 40,
@@ -1264,7 +1364,7 @@ describe("driver 0.9.0 surface", () => {
     });
 
     await expect(
-      tab.screenshot({
+      tab.captureScreenshot({
         width: 10,
         height: 10,
         format: { tag: "jpeg", quality: 101 },

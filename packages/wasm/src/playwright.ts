@@ -1,7 +1,7 @@
 import type {
-  BrowserContext,
+  UserContext,
   BrowserTab,
-  CreateContextOptions,
+  CreateUserContextOptions,
   IdleOptions,
   NavigationOptions,
   TinyBrowser,
@@ -906,7 +906,7 @@ function roleHandles(
   scope: NodeHandle | undefined,
   step: { role: string; options?: RoleStepOptions },
 ): NodeHandle[] {
-  const tree = tab.axTree({
+  const tree = tab.getFullAXTree({
     ...(scope === undefined ? {} : { root: scope }),
     includeIgnored: step.options?.includeHidden ?? false,
     includeText: false,
@@ -956,7 +956,7 @@ function textHandles(
   scope: NodeHandle | undefined,
   spec: TextMatchSpec,
 ): NodeHandle[] {
-  const tree = tab.axTree({
+  const tree = tab.getFullAXTree({
     ...(scope === undefined ? {} : { root: scope }),
     includeIgnored: false,
     includeText: true,
@@ -993,7 +993,7 @@ function labelHandles(
   scope: NodeHandle | undefined,
   spec: TextMatchSpec,
 ): NodeHandle[] {
-  const tree = tab.axTree({
+  const tree = tab.getFullAXTree({
     ...(scope === undefined ? {} : { root: scope }),
     includeIgnored: false,
     includeText: false,
@@ -1018,7 +1018,7 @@ function labelHandles(
 }
 
 function subtreeText(tab: BrowserTab, handle: NodeHandle): string {
-  const tree = tab.axTree({
+  const tree = tab.getFullAXTree({
     root: handle,
     includeIgnored: true,
     includeText: true,
@@ -1407,13 +1407,13 @@ export class PlaywrightBrowser {
   async newContext(
     options: PlaywrightContextOptions = {},
   ): Promise<PlaywrightContext> {
-    return this.#createContext(options, false);
+    return this.#newContext(options, false);
   }
 
   async newPage(
     options: PlaywrightContextOptions = {},
   ): Promise<PlaywrightPage> {
-    return this.#createContext(options, true).newPage();
+    return this.#newContext(options, true).newPage();
   }
 
   contexts(): PlaywrightContext[] {
@@ -1432,12 +1432,12 @@ export class PlaywrightBrowser {
     this.raw.dispose();
   }
 
-  #createContext(
+  #newContext(
     options: PlaywrightContextOptions,
     closeWhenEmpty: boolean,
   ): PlaywrightContext {
     if (this.isClosed()) throw new PlaywrightError("browser is closed");
-    const createOptions: CreateContextOptions = {};
+    const createOptions: CreateUserContextOptions = {};
     if (options.userAgent !== undefined) {
       createOptions.identity = { userAgent: options.userAgent };
     }
@@ -1460,7 +1460,7 @@ export class PlaywrightBrowser {
         ? DEFAULT_DEVICE_SCALE_FACTOR
         : validateDeviceScaleFactor(options.deviceScaleFactor);
     let context: PlaywrightContext;
-    context = new PlaywrightContext(this.raw.createContext(createOptions), {
+    context = new PlaywrightContext(this.raw.createUserContext(createOptions), {
       defaultTimeoutMs: this.#defaultTimeoutMs,
       defaultNavigationTimeoutMs: this.#defaultNavigationTimeoutMs,
       testIdAttribute: this.#testIdAttribute,
@@ -1490,7 +1490,7 @@ export interface ContextEventMap {
 }
 
 export class PlaywrightContext extends Emitter<ContextEventMap> {
-  readonly raw: BrowserContext;
+  readonly raw: UserContext;
   readonly #defaultTimeoutMs: number;
   readonly #defaultNavigationTimeoutMs: number;
   readonly #testIdAttribute: string;
@@ -1505,7 +1505,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
   #closed = false;
 
   constructor(
-    raw: BrowserContext,
+    raw: UserContext,
     init: {
       defaultTimeoutMs: number;
       defaultNavigationTimeoutMs: number;
@@ -1531,7 +1531,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
 
   async newPage(): Promise<PlaywrightPage> {
     this.#assertOpen();
-    const rawTab = this.raw.openTab("about:blank", "");
+    const rawTab = this.raw.createTab();
     return this.#createPage(rawTab, null);
   }
 
@@ -1545,7 +1545,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
     this.#assertOpen();
     this.#extraHeaders = toFetchHeaders(headers);
     for (const page of this.#pages) {
-      page.raw.setExtraHeaders(this.#extraHeaders);
+      page.raw.setExtraHTTPHeaders(this.#extraHeaders);
     }
   }
 
@@ -1604,7 +1604,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
 
   async cookies(urls?: string | readonly string[]): Promise<StorageCookie[]> {
     this.#assertOpen();
-    const cookies = this.raw.cookies();
+    const cookies = this.raw.getCookies();
     if (urls === undefined) return cookies;
     const targets = typeof urls === "string" ? [urls] : urls;
     if (targets.length === 0) return [];
@@ -1634,7 +1634,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
 
   async clearCookies(): Promise<void> {
     this.#assertOpen();
-    this.raw.clearCookies();
+    this.raw.deleteCookies();
   }
 
   async storageState(): Promise<StorageState> {
@@ -1648,10 +1648,10 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
   ): Promise<PlaywrightDisposable> {
     this.#assertOpen();
     const source = await initScriptSource(script, arg, this.#readFile);
-    const id = this.raw.addInitScript(source);
+    const id = this.raw.addPreloadScript(source);
     return {
       dispose: async (): Promise<void> => {
-        if (!this.isClosed()) this.raw.removeInitScript(id);
+        if (!this.isClosed()) this.raw.removePreloadScript(id);
       },
     };
   }
@@ -1724,7 +1724,7 @@ export class PlaywrightContext extends Emitter<ContextEventMap> {
       rawTab.setViewport(this.#viewport.width, this.#viewport.height);
     }
     if (this.#extraHeaders.length > 0) {
-      rawTab.setExtraHeaders(this.#extraHeaders);
+      rawTab.setExtraHTTPHeaders(this.#extraHeaders);
     }
     const page = new PlaywrightPage(rawTab, {
       context: this,
@@ -1976,10 +1976,10 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
   ): Promise<PlaywrightDisposable> {
     this.#assertOpen();
     const source = await initScriptSource(script, arg, this.#readFile);
-    const id = this.raw.addInitScript(source);
+    const id = this.raw.addPreloadScript(source);
     return {
       dispose: async (): Promise<void> => {
-        if (!this.isClosed()) this.raw.removeInitScript(id);
+        if (!this.isClosed()) this.raw.removePreloadScript(id);
       },
     };
   }
@@ -2016,7 +2016,7 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
       this.#defaultNavigationTimeoutMs,
     );
     if (url === "about:blank") {
-      const blank = await this.raw.mount("about:blank", "", navigation);
+      const blank = await this.raw.setContent("", "about:blank", navigation);
       if (!blank.ok) {
         throw new PlaywrightNavigationError(
           `goto ${JSON.stringify(url)} failed: ${blank.reason}`,
@@ -2025,7 +2025,7 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
       }
       return null;
     }
-    const result = await this.raw.goto(url, navigation);
+    const result = await this.raw.navigate(url, navigation);
     if (!result.ok) {
       throw new PlaywrightNavigationError(
         `goto ${JSON.stringify(url)} failed: ${result.reason}`,
@@ -2040,9 +2040,9 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
     options?: PlaywrightGotoOptions,
   ): Promise<void> {
     this.#assertOpen();
-    const result = await this.raw.mount(
-      "about:blank",
+    const result = await this.raw.setContent(
       html,
+      "about:blank",
       this.#navigationOptions(options, this.#defaultNavigationTimeoutMs),
     );
     if (!result.ok) {
@@ -2074,7 +2074,8 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
   ): Promise<PlaywrightResponse | null> {
     this.#assertOpen();
     if (!this.raw.canGoBack()) return null;
-    const result = await this.raw.back(
+    const result = await this.raw.traverseHistory(
+      -1,
       this.#navigationOptions(options, this.#defaultNavigationTimeoutMs),
     );
     if (!result.ok) {
@@ -2091,7 +2092,8 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
   ): Promise<PlaywrightResponse | null> {
     this.#assertOpen();
     if (!this.raw.canGoForward()) return null;
-    const result = await this.raw.forward(
+    const result = await this.raw.traverseHistory(
+      1,
       this.#navigationOptions(options, this.#defaultNavigationTimeoutMs),
     );
     if (!result.ok) {
@@ -2319,12 +2321,12 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
       omitBackground: options?.omitBackground ?? false,
     };
     if (options?.clip !== undefined) request.clip = options.clip;
-    return await this.raw.screenshot(request);
+    return await this.raw.captureScreenshot(request);
   }
 
   async ariaSnapshot(): Promise<string> {
     this.#assertOpen();
-    const tree = this.raw.axTree({
+    const tree = this.raw.getFullAXTree({
       includeIgnored: false,
       includeText: true,
       includeFrames: false,
@@ -2340,7 +2342,7 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
   ): Promise<void> {
     this.#assertOpen();
     void options;
-    this.raw.setFileInput(selector, toUploadFiles(files), false);
+    this.raw.setFileInputFiles(selector, toUploadFiles(files), false);
     this.raw.step();
   }
 
@@ -2621,9 +2623,9 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
     });
   };
 })();`;
-    this.raw.addInitScript(script);
+    this.raw.addPreloadScript(script);
     try {
-      this.raw.eval(script);
+      this.raw.evaluate(script);
     } catch {
     }
   }
@@ -2668,13 +2670,13 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
   #evalBinding(frame: bigint, body: string): void {
     if (this.isClosed()) return;
     try {
-      this.raw.evalIn(
-        frame,
+      this.raw.evaluate(
         `(function () {
   const slots = globalThis.__tbBindings;
   if (!slots) return;
   try { ${body} } catch (error) { void error; }
 })();`,
+        { frame },
       );
     } catch {
     }
@@ -2784,7 +2786,7 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
     const script = buildEvaluateScript(call, argLiteral, id);
     const budgetMs = Math.max(1, Math.ceil(timeoutMs));
     const first = parseEvaluateOutcome(
-      this.raw.evalBoundedIn(frameId, script, budgetMs),
+      this.raw.evaluate(script, { frame: frameId, timeoutMs: budgetMs }),
     );
     if (first.state === "done") return first.value as R;
     if (first.state === "error") throw evaluatePageError(first);
@@ -2793,7 +2795,7 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
     try {
       for (;;) {
         const check = parseEvaluateOutcome(
-          this.raw.evalBoundedIn(frameId, pollScript, budgetMs),
+          this.raw.evaluate(pollScript, { frame: frameId, timeoutMs: budgetMs }),
         );
         if (check.state === "done") return check.value as R;
         if (check.state === "error") throw evaluatePageError(check);
@@ -2810,7 +2812,7 @@ export class PlaywrightPage extends Emitter<PageEventMap> {
       }
     } finally {
       if (!this.isClosed()) {
-        this.raw.evalBoundedIn(frameId, pollScript, 1_000);
+        this.raw.evaluate(pollScript, { frame: frameId, timeoutMs: 1_000 });
       }
     }
   }
@@ -3075,7 +3077,7 @@ export class PlaywrightLocator {
     }
   }
 })();`;
-      this.#page.raw.evalBoundedIn(handle.frame, selectAll, 1_000);
+      this.#page.raw.evaluate(selectAll, { frame: handle.frame, timeoutMs: 1_000 });
       if (value === "") {
         this.#page.raw.dispatchInput({ tag: "key-down", val: "\uE003" });
         this.#page.raw.dispatchInput({ tag: "key-up", val: "\uE003" });
@@ -3263,7 +3265,7 @@ export class PlaywrightLocator {
   element.dispatchEvent(new Event("change", { bubbles: true }));
   return JSON.stringify(result);
 })(${JSON.stringify(matchers)})`;
-      const result = this.#page.raw.evalBoundedIn(handle.frame, script, 2_000);
+      const result = this.#page.raw.evaluate(script, { frame: handle.frame, timeoutMs: 2_000 });
       await this.#pump();
       return stringArray(JSON.parse(result));
     }
@@ -3616,7 +3618,7 @@ export class PlaywrightLocator {
             this.#singleHandle(false, false, false),
           )
         : this.#singleCssHandle();
-    const tree = this.#page.raw.axTree({
+    const tree = this.#page.raw.getFullAXTree({
       root: handle,
       includeIgnored: false,
       includeText: true,
@@ -3841,13 +3843,12 @@ export class PlaywrightLocator {
 
   #dispatchChange(frame: bigint): void {
     try {
-      this.#page.raw.evalBoundedIn(
-        frame,
+      this.#page.raw.evaluate(
         `(function () {
   const element = document.activeElement;
   if (element) element.dispatchEvent(new Event("change", { bubbles: true }));
 })();`,
-        1_000,
+        { frame, timeoutMs: 1_000 },
       );
     } catch {
     }
@@ -3935,11 +3936,10 @@ export class PlaywrightLocator {
 
   #run(operation: LocatorOperation): LocatorOutcome {
     const source = compileLocatorScript(this.#steps, operation);
-    const raw = this.#page.raw.evalBoundedIn(
-      this.#frameId,
-      source,
-      Math.max(1, Math.ceil(this.#page.defaultTimeoutMs())),
-    );
+    const raw = this.#page.raw.evaluate(source, {
+      frame: this.#frameId,
+      timeoutMs: Math.max(1, Math.ceil(this.#page.defaultTimeoutMs())),
+    });
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);

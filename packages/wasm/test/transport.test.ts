@@ -77,7 +77,14 @@ async function boundBridge(
     },
   });
   module.state.completeFetchResult = true;
-  bridge.bind(module.engine);
+  bridge.bind(
+    new module.engine.Browser({
+      profile: "default",
+      resolve: [],
+      tlsCa: [],
+      logLevel: "info",
+    }),
+  );
   return { bridge, module };
 }
 

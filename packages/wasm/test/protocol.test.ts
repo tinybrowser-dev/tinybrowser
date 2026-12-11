@@ -12,7 +12,7 @@ import {
   type RawWebDriverOutbound,
   type Transport,
 } from "../src/index";
-import { createMockEngine, createMockState } from "./mock-engine";
+import { createMockEngine, createMockState, MockBrowser } from "./mock-engine";
 import { resourceDispose } from "../src/types";
 
 interface ProtocolState {
@@ -155,44 +155,60 @@ function createProtocolState(): ProtocolState {
 }
 
 function createProtocolEngine(state: ProtocolState): RawEngine {
-  const engine: RawEngine = {
-    ...createMockEngine(createMockState()),
-    step: () => {
-      state.steps += 1;
-      return 7n;
-    },
-    cdpVersion: (wsHost) =>
-      JSON.stringify({
-        Browser: "TinyBrowser/Test",
-        "Protocol-Version": "1.3",
-        webSocketDebuggerUrl: `ws://${wsHost}/devtools/browser`,
-      }),
-    cdpList: (wsHost) =>
-      JSON.stringify([
-        {
-          id: "1",
-          type: "page",
-          url: "about:blank",
-          webSocketDebuggerUrl: `ws://${wsHost}/devtools/page/1`,
-        },
-      ]),
-    cdpProtocol: () => JSON.stringify({ version: { major: "1", minor: "3" } }),
-    CdpSession: class extends FakeCdpSession {
-      constructor(targetTab?: bigint) {
-        super(state, targetTab);
-        state.cdpTargets.push(targetTab);
-        state.cdpSessions.push(this);
+  return {
+    Browser: class extends MockBrowser {
+      constructor() {
+        super(createMockState(), {
+          profile: "default",
+          resolve: [],
+          tlsCa: [],
+          logLevel: "info",
+        });
       }
-    },
-    WebdriverCore: class extends FakeWebDriverCore {
-      constructor(wsBaseUrl?: string) {
-        super(state, wsBaseUrl);
+
+      override step(): bigint | undefined {
+        state.steps += 1;
+        return 7n;
+      }
+
+      override cdpJsonVersion(wsHost: string): string {
+        return JSON.stringify({
+          Browser: "TinyBrowser/Test",
+          "Protocol-Version": "1.3",
+          webSocketDebuggerUrl: `ws://${wsHost}/devtools/browser`,
+        });
+      }
+
+      override cdpJsonList(wsHost: string): string {
+        return JSON.stringify([
+          {
+            id: "1",
+            type: "page",
+            url: "about:blank",
+            webSocketDebuggerUrl: `ws://${wsHost}/devtools/page/1`,
+          },
+        ]);
+      }
+
+      override cdpJsonProtocol(): string {
+        return JSON.stringify({ version: { major: "1", minor: "3" } });
+      }
+
+      override createCdpSession(targetTab?: bigint): RawCdpSession {
+        const session = new FakeCdpSession(state, targetTab);
+        state.cdpTargets.push(targetTab);
+        state.cdpSessions.push(session);
+        return session;
+      }
+
+      override createWebdriverCore(wsBaseUrl?: string): RawWebDriverCore {
+        const core = new FakeWebDriverCore(state, wsBaseUrl);
         state.webDriverBaseUrls.push(wsBaseUrl);
-        state.webDriverCores.push(this);
+        state.webDriverCores.push(core);
+        return core;
       }
     },
   };
-  return engine;
 }
 
 async function createProtocolBrowser(): Promise<{
@@ -214,11 +230,11 @@ describe("transport-free CDP adapter", () => {
     const { browser } = await createProtocolBrowser();
     try {
       expect(browser.step()).toBe(7n);
-      expect(JSON.parse(browser.cdpVersion("127.0.0.1:1"))).toMatchObject({
+      expect(JSON.parse(browser.cdpJsonVersion("127.0.0.1:1"))).toMatchObject({
         webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/browser",
       });
-      expect(JSON.parse(browser.cdpList("127.0.0.1:1"))).toHaveLength(1);
-      expect(JSON.parse(browser.cdpProtocol())).toEqual({
+      expect(JSON.parse(browser.cdpJsonList("127.0.0.1:1"))).toHaveLength(1);
+      expect(JSON.parse(browser.cdpJsonProtocol())).toEqual({
         version: { major: "1", minor: "3" },
       });
     } finally {
@@ -382,21 +398,26 @@ describe("transport-free WebDriver adapter", () => {
 });
 
 describe("protocol surface guard", () => {
-  test("reports a component without the protocol exports", async () => {
+  test("reports a browser resource without the protocol methods", async () => {
+    const incomplete: RawEngine = {
+      Browser: class {
+        constructor(_options: unknown) {}
+      } as unknown as RawEngine["Browser"],
+    };
     const browser = await createTinyBrowser({
-      instantiate: async () => ({ engine: createMockEngine(createMockState()) }),
+      instantiate: async () => ({ engine: incomplete }),
       module: idleModuleLoader,
       transport: idleTransport(),
     });
     try {
       expect(() => browser.step()).toThrow(
-        "does not expose the CDP and WebDriver protocol surface",
+        "does not expose createCdpSession on its browser resource",
       );
-      expect(() => browser.openCdpSession()).toThrow(
-        "does not expose the CDP and WebDriver protocol surface",
+      expect(() => browser.createCdpSession()).toThrow(
+        "does not expose createCdpSession on its browser resource",
       );
-      expect(() => browser.cdpVersion("h")).toThrow(
-        "does not expose the CDP and WebDriver protocol surface",
+      expect(() => browser.cdpJsonVersion("h")).toThrow(
+        "does not expose createCdpSession on its browser resource",
       );
     } finally {
       browser.dispose();
@@ -405,13 +426,13 @@ describe("protocol surface guard", () => {
 
   test("public session and core wrappers reject use after dispose", async () => {
     const { browser } = await createProtocolBrowser();
-    const session = browser.openCdpSession(3n);
+    const session = browser.createCdpSession(3n);
     expect(session.step()).toBeNull();
     session.dispose();
     expect(session.isDisposed()).toBe(true);
     expect(() => session.takeOutbound()).toThrow("CdpSession is disposed");
 
-    const core = browser.openWebDriver("ws://h");
+    const core = browser.createWebDriverSession("ws://h");
     expect(core.hasSession("s1")).toBe(true);
     core.dispose();
     expect(core.isDisposed()).toBe(true);

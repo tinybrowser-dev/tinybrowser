@@ -5,7 +5,7 @@ import type {
   FetchOutcome,
   FetchRequest,
   FetchResponse,
-  RawEngine,
+  RawBrowser,
 } from "./types.js";
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -556,7 +556,7 @@ export class HostBridge {
   readonly #onError: (error: unknown) => void;
   readonly #exchanges = new Map<bigint, Exchange>();
   readonly #inFlight = new Map<bigint, number>();
-  #engine: RawEngine | undefined;
+  #engine: RawBrowser | undefined;
 
   constructor(options: HostBridgeOptions) {
     this.#transport = options.transport;
@@ -568,7 +568,7 @@ export class HostBridge {
       });
   }
 
-  bind(engine: RawEngine): void {
+  bind(engine: RawBrowser): void {
     if (this.#engine !== undefined) {
       throw new Error("HostBridge is already bound to an engine");
     }

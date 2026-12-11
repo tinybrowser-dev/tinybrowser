@@ -73,12 +73,13 @@ async function renderSample(
   browser: TinyBrowser,
   text: string,
 ): Promise<number> {
-  const context = browser.createContext();
-  const tab = context.openTab(
-    "http://tinybrowser.invalid/",
+  const context = browser.createUserContext();
+  const tab = context.createTab();
+  await tab.setContent(
     '<!doctype html><html><body style="margin:0;background:#ffffff;color:#000000;font-size:48px">' +
       text +
       "</body></html>",
+    "http://tinybrowser.invalid/",
   );
   try {
     settle(tab);

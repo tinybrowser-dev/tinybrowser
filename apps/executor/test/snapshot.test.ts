@@ -312,7 +312,8 @@ describe("snapshot", () => {
   test("collects scroll metrics with one bounded evaluation", () => {
     const calls: Array<{ source: string; timeoutMs: number }> = [];
     const tab = {
-      evalBounded(source: string, timeoutMs: number): string {
+      evaluate(source: string, options?: { timeoutMs?: number }): string {
+        const timeoutMs = options?.timeoutMs ?? 0;
         calls.push({ source, timeoutMs });
         return JSON.stringify({
           x: 0,
@@ -340,7 +341,7 @@ describe("snapshot", () => {
 
   test("rejects invalid scroll metric payloads", () => {
     const tab = {
-      evalBounded(): string {
+      evaluate(): string {
         return JSON.stringify({
           x: 0,
           y: "nope",
@@ -354,7 +355,7 @@ describe("snapshot", () => {
     expect(() => collectScrollMetrics(tab)).toThrow(/invalid y/);
 
     const broken = {
-      evalBounded(): string {
+      evaluate(): string {
         return "not json";
       },
     } as unknown as BrowserTab;

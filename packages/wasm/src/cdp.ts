@@ -87,7 +87,7 @@ export class CdpAdapter implements CdpCoreAdapter {
     }
     let raw: RawCdpSession;
     try {
-      raw = new this.#engine.CdpSession(targetTab);
+      raw = this.#engine.createCdpSession(targetTab);
     } catch {
       return null;
     }
@@ -144,17 +144,17 @@ export class CdpAdapter implements CdpCoreAdapter {
 
   httpVersion(webSocketHost: string): unknown {
     this.#assertLive();
-    return JSON.parse(this.#engine.cdpVersion(webSocketHost));
+    return JSON.parse(this.#engine.cdpJsonVersion(webSocketHost));
   }
 
   httpList(webSocketHost: string): readonly unknown[] {
     this.#assertLive();
-    return JSON.parse(this.#engine.cdpList(webSocketHost));
+    return JSON.parse(this.#engine.cdpJsonList(webSocketHost));
   }
 
   httpProtocol(): unknown {
     this.#assertLive();
-    return JSON.parse(this.#engine.cdpProtocol());
+    return JSON.parse(this.#engine.cdpJsonProtocol());
   }
 
   onWake(listener: () => void): () => void {

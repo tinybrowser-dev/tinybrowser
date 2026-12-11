@@ -104,7 +104,7 @@ export function pageOutput(
 const DEFAULT_EVAL_TIMEOUT_MS = 5000;
 
 export interface EvalTarget {
-  evalBounded(source: string, timeoutMs: number): string;
+  evaluate(expression: string, options?: { readonly timeoutMs?: number }): string;
 }
 
 export interface BrowseEvalInput {
@@ -141,10 +141,9 @@ export function evalPage(
   const result =
     navigation !== undefined && !navigation.ok
       ? undefined
-      : target.evalBounded(
-          input.script,
-          input.evalTimeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
-        );
+      : target.evaluate(input.script, {
+          timeoutMs: input.evalTimeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
+        });
   return {
     ...(result === undefined ? {} : { result }),
     ...(navigation === undefined

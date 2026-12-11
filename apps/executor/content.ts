@@ -554,7 +554,7 @@ export function extractMarkdown(
     options.maxChars === undefined
       ? DEFAULT_MARKDOWN_CHARS
       : Math.max(Math.trunc(options.maxChars), MIN_MARKDOWN_CHARS);
-  const raw = tab.evalBounded(markdownScript(onlyMainContent), MARKDOWN_TIMEOUT_MS);
+  const raw = tab.evaluate(markdownScript(onlyMainContent), { timeoutMs: MARKDOWN_TIMEOUT_MS });
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -836,7 +836,7 @@ function parseStructuredTable(value: unknown): StructuredTable | undefined {
 }
 
 export function extractStructured(tab: BrowserTab): StructuredExtract {
-  const raw = tab.evalBounded(structuredScript(), STRUCTURED_TIMEOUT_MS);
+  const raw = tab.evaluate(structuredScript(), { timeoutMs: STRUCTURED_TIMEOUT_MS });
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
