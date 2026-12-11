@@ -1126,6 +1126,7 @@ mod tests {
             })),
             carrier: Arc::new(EmbeddedCarrier::new()),
             permission_request: None,
+            extension_test: false,
         })
         .expect("browser opens");
         (browser, counter)

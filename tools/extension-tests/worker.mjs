@@ -1,8 +1,13 @@
 import { pathToFileURL } from "node:url";
 
-import { ProtocolConnection } from "../cdp-tests/protocol.mjs";
+import { BidiConnection } from "./bidi.mjs";
 import { startDaemon } from "./daemon.mjs";
 import { startTestServer } from "./server.mjs";
+
+const RESULT = "tinybrowser:extensionTest.result";
+const MESSAGE = "tinybrowser:extensionTest.message";
+const LOG = "tinybrowser:extensionTest.log";
+const FINISHED = "tinybrowser:extensionTest.finished";
 
 function input() {
   const raw = process.env.TINYBROWSER_EXTENSION_TEST_INPUT;
@@ -12,23 +17,6 @@ function input() {
     throw new Error("invalid extension test worker input");
   }
   return parsed;
-}
-
-async function browserWebSocket(origin) {
-  const response = await fetch(`${origin}/json/version`);
-  if (!response.ok) throw new Error(`CDP discovery returned ${response.status}`);
-  const body = await response.json();
-  if (typeof body.webSocketDebuggerUrl !== "string") {
-    throw new Error("CDP discovery omitted webSocketDebuggerUrl");
-  }
-  return body.webSocketDebuggerUrl;
-}
-
-function command(message, method) {
-  if (message.error) {
-    throw new Error(`${method}: ${JSON.stringify(message.error)}`);
-  }
-  return message.result;
 }
 
 function extensionPageUrl(id, path) {
@@ -41,13 +29,11 @@ async function execute(worker) {
   let connection;
   const logs = [];
   const events = [];
+  let failedTest = null;
   try {
     server = await startTestServer(worker.testRoot);
-    daemon = await startDaemon(worker.binary);
-    connection = await ProtocolConnection.connect(
-      await browserWebSocket(daemon.origin),
-      worker.protocolTimeout,
-    );
+    daemon = await startDaemon(worker.binary, worker.resolve);
+    connection = await BidiConnection.connect(daemon.origin, worker.protocolTimeout);
 
     let finished = false;
     let resolveResult;
@@ -61,54 +47,52 @@ async function execute(worker) {
     };
 
     connection.listen((message) => {
-      if (message.method?.startsWith("Tinybrowser.test") !== true) return;
+      if (typeof message.method !== "string" || !message.method.startsWith("tinybrowser:extensionTest.")) {
+        return;
+      }
       events.push({ method: message.method, params: message.params });
-      if (message.method === "Tinybrowser.testResult") {
+      if (message.method === RESULT) {
         finish({
           id: worker.id,
           message: message.params.message ?? undefined,
           status: message.params.passed ? "PASS" : "FAIL",
         });
-      } else if (message.method === "Tinybrowser.testMessage") {
+      } else if (message.method === MESSAGE) {
         connection
-          .send("Tinybrowser.replyExtensionTestMessage", {
+          .send("tinybrowser:extensionTest.replyMessage", {
             id: message.params.id,
             response: worker.responses[message.params.message] ?? "",
           })
           .catch(() => {});
-      } else if (message.method === "Tinybrowser.testLog") {
+      } else if (message.method === LOG) {
         logs.push(message.params.message);
+      } else if (message.method === FINISHED && message.params.passed === false) {
+        failedTest ??= message.params.message ?? message.params.assertionDescription ?? null;
       }
     });
     connection.closed.then(() => {
       finish({ id: worker.id, message: "the browser connection closed", status: "CRASH" });
     });
 
-    command(
-      await connection.send("Tinybrowser.configureExtensionTest", {
-        ...(worker.customArg === null ? {} : { customArg: worker.customArg }),
-        testServerPort: server.port,
-        testDataDirectory: pathToFileURL(worker.testDataRoot).href,
-      }),
-      "Tinybrowser.configureExtensionTest",
-    );
+    await connection.send("session.new", { capabilities: {} });
+    await connection.send("session.subscribe", { events: ["tinybrowser:extensionTest"] });
+    await connection.send("tinybrowser:extensionTest.configure", {
+      ...(worker.customArg === null ? {} : { customArg: worker.customArg }),
+      testServerPort: server.port,
+      testDataDirectory: pathToFileURL(worker.testDataRoot).href,
+    });
 
-    const installed = command(
-      await connection.send("Tinybrowser.installExtension", {
-        source: { type: "path", path: worker.extensionRoot },
-        grant: { type: "declared" },
-        lifetime: "session",
-      }),
-      "Tinybrowser.installExtension",
-    );
+    const installed = await connection.send("webExtension.install", {
+      extensionData: { type: "path", path: worker.extensionRoot },
+    });
 
     if (worker.extensionUrl !== null) {
-      command(
-        await connection.send("Target.createTarget", {
-          url: extensionPageUrl(installed.id, worker.extensionUrl),
-        }),
-        "Target.createTarget",
-      );
+      const created = await connection.send("browsingContext.create", { type: "tab" });
+      await connection.send("browsingContext.navigate", {
+        context: created.context,
+        url: extensionPageUrl(installed.extension, worker.extensionUrl),
+        wait: "none",
+      });
     }
 
     const timer = setTimeout(() => {
@@ -120,14 +104,19 @@ async function execute(worker) {
     }, worker.timeoutMs);
     const outcome = await result;
     clearTimeout(timer);
-    return { ...outcome, events: events.slice(-40), log: logs.slice(-20) };
+    return {
+      ...outcome,
+      detail: failedTest,
+      events: events.slice(-40),
+      log: logs.slice(-20),
+    };
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     return { id: worker.id, message: text, status: "FAIL", events, log: logs.slice(-20) };
   } finally {
     if (connection) {
       try {
-        await connection.drain();
+        await connection.send("session.end", {});
       } catch {}
       connection.close();
     }

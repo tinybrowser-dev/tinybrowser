@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export async function startDaemon(binary) {
+export async function startDaemon(binary, resolve = []) {
   const root = mkdtempSync(join(tmpdir(), "tinybrowser-extension-test-"));
   const runtime = join(root, "run");
   const data = join(root, "data");
@@ -12,7 +12,13 @@ export async function startDaemon(binary) {
 
   const child = spawn(
     binary,
-    ["daemon", "serve", "--profile=default", "--extension-test-api"],
+    [
+      "daemon",
+      "serve",
+      "--profile=default",
+      "--extension-test-api",
+      ...resolve.map((rule) => `--resolve=${rule}`),
+    ],
     {
       env: {
         ...globalThis.process.env,

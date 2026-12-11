@@ -3,6 +3,7 @@
 pub(crate) mod browser_mod;
 pub(crate) mod browsing_context;
 pub(crate) mod emulation;
+pub(crate) mod extension_test;
 pub(crate) mod input;
 pub(crate) mod log;
 pub(crate) mod network;
@@ -194,6 +195,14 @@ impl SubscriptionSet {
 pub(crate) fn expand_events(events: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for name in events {
+        if name == extension_test::MODULE {
+            out.extend(
+                extension_test::EVENTS
+                    .iter()
+                    .map(|event| (*event).to_owned()),
+            );
+            continue;
+        }
         match name.as_str() {
             "browsingContext" => {
                 for ev in [
@@ -242,38 +251,40 @@ pub(crate) fn expand_events(events: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn is_known_event_or_module(name: &str) -> bool {
-    matches!(
-        name,
-        "browsingContext"
-            | "browsingContext.contextCreated"
-            | "browsingContext.contextDestroyed"
-            | "browsingContext.navigationStarted"
-            | "browsingContext.fragmentNavigated"
-            | "browsingContext.domContentLoaded"
-            | "browsingContext.load"
-            | "browsingContext.navigationAborted"
-            | "browsingContext.navigationFailed"
-            | "browsingContext.navigationCommitted"
-            | "browsingContext.userPromptOpened"
-            | "browsingContext.userPromptClosed"
-            | "browsingContext.historyUpdated"
-            | "browsingContext.downloadWillBegin"
-            | "browsingContext.downloadEnd"
-            | "network"
-            | "network.beforeRequestSent"
-            | "network.responseStarted"
-            | "network.responseCompleted"
-            | "network.fetchError"
-            | "network.authRequired"
-            | "log"
-            | "log.entryAdded"
-            | "script"
-            | "script.message"
-            | "script.realmCreated"
-            | "script.realmDestroyed"
-            | "input"
-            | "input.fileDialogOpened"
-    )
+    name == extension_test::MODULE
+        || extension_test::EVENTS.contains(&name)
+        || matches!(
+            name,
+            "browsingContext"
+                | "browsingContext.contextCreated"
+                | "browsingContext.contextDestroyed"
+                | "browsingContext.navigationStarted"
+                | "browsingContext.fragmentNavigated"
+                | "browsingContext.domContentLoaded"
+                | "browsingContext.load"
+                | "browsingContext.navigationAborted"
+                | "browsingContext.navigationFailed"
+                | "browsingContext.navigationCommitted"
+                | "browsingContext.userPromptOpened"
+                | "browsingContext.userPromptClosed"
+                | "browsingContext.historyUpdated"
+                | "browsingContext.downloadWillBegin"
+                | "browsingContext.downloadEnd"
+                | "network"
+                | "network.beforeRequestSent"
+                | "network.responseStarted"
+                | "network.responseCompleted"
+                | "network.fetchError"
+                | "network.authRequired"
+                | "log"
+                | "log.entryAdded"
+                | "script"
+                | "script.message"
+                | "script.realmCreated"
+                | "script.realmDestroyed"
+                | "input"
+                | "input.fileDialogOpened"
+        )
 }
 
 pub(crate) enum CollectorScope {
@@ -885,6 +896,7 @@ impl Connection {
         let lifecycle_rx = automation.subscribe_lifecycle();
         let network_rx = automation.subscribe_network();
         let prompt_rx = automation.subscribe_prompts();
+        let extension_test_rx = browser.subscribe_extension_test_events();
         let standalone = initial_session.is_none();
         let state = Arc::new(BidiState {
             sessions,
@@ -908,6 +920,10 @@ impl Connection {
             lifecycle_task(Arc::clone(&state), lifecycle_rx),
             network_task(Arc::clone(&state), network_rx),
             prompt_task(Arc::clone(&state), prompt_rx),
+            Box::pin(extension_test::forward(
+                Arc::clone(&state),
+                extension_test_rx,
+            )),
         ];
         tasks.append(&mut *lock(&state.pending_tasks));
         Self {
@@ -1091,6 +1107,11 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         // https://w3c.github.io/webdriver-bidi/#module-webExtension
         "webExtension.install" => web_extension::install(state, params).await,
         "webExtension.uninstall" => web_extension::uninstall(state, params),
+
+        // https://w3c.github.io/webdriver-bidi/#protocol-modules
+        "tinybrowser:extensionTest.configure" => extension_test::configure(state, params),
+        "tinybrowser:extensionTest.replyMessage" => extension_test::reply_message(state, params),
+        "tinybrowser:extensionTest.sendMessage" => extension_test::send_message(state, params),
 
         // https://w3c.github.io/webdriver-bidi/#module-input
         "input.performActions" => input::perform_actions(state, params).await,
