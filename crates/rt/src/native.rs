@@ -75,6 +75,27 @@ pub fn available() -> bool {
     tokio::runtime::Handle::try_current().is_ok()
 }
 
+// https://docs.rs/tokio/latest/tokio/runtime/struct.Handle.html — a thread that is not part of a runtime (a renderer thread) still schedules work onto the runtime that owns the browser.
+#[derive(Clone)]
+pub struct Spawner(tokio::runtime::Handle);
+
+impl Spawner {
+    #[must_use]
+    pub fn capture() -> Option<Self> {
+        tokio::runtime::Handle::try_current().ok().map(Self)
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        JoinHandle {
+            inner: self.0.spawn(future),
+        }
+    }
+}
+
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,

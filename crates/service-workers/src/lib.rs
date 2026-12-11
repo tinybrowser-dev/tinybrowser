@@ -16,6 +16,20 @@ impl StorageKey {
         Self(raw.into())
     }
 
+    // https://storage.spec.whatwg.org/#storage-key — a storage key is an origin, and an extension origin is opaque to the URL parser, so its scheme and host spell it.
+    #[must_use]
+    pub fn parse(spec: &str) -> Option<Self> {
+        let url = Url::parse(spec).ok()?;
+        let key = match extension_origin(&url) {
+            Some((scheme, host)) => format!("{scheme}://{host}"),
+            None => match url.origin() {
+                url::Origin::Tuple(..) => url.origin().ascii_serialization(),
+                url::Origin::Opaque(_) => return None,
+            },
+        };
+        Some(Self(key))
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -102,13 +116,13 @@ impl JobId {
     }
 }
 
+// https://w3c.github.io/ServiceWorker/#navigator-service-worker-register — the registering client supplies its own URL for the same-origin checks; a browser-owned registration supplies the script URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterInput {
     pub script_url: Url,
     pub scope: Option<Url>,
     pub worker_type: WorkerType,
     pub update_via_cache: UpdateViaCache,
-    pub referrer: Url,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +343,7 @@ impl Registry {
     pub fn start_register(
         &mut self,
         storage_key: &StorageKey,
+        referrer: &Url,
         input: RegisterInput,
     ) -> Result<RegisterOutcome, RegisterError> {
         let script_url = validate_url(&input.script_url).ok_or(RegisterError::InvalidUrl)?;
@@ -343,8 +358,8 @@ impl Registry {
         };
         // https://w3c.github.io/ServiceWorker/#register-algorithm — potentially trustworthy and same-origin checks.
         if !trustworthy(&script_url)
-            || script_url.origin() != input.referrer.origin()
-            || scope.origin() != input.referrer.origin()
+            || !same_origin(&script_url, referrer)
+            || !same_origin(&scope, referrer)
         {
             return Err(RegisterError::Security);
         }
@@ -885,7 +900,11 @@ fn scope_within_directory(script_path: &str, scope_path: &str) -> bool {
 fn validate_url(url: &Url) -> Option<Url> {
     let mut url = url.clone();
     url.set_fragment(None);
-    if !matches!(url.scheme(), "http" | "https") {
+    // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers — an extension origin is a secure context with its own scheme.
+    if !matches!(
+        url.scheme(),
+        "http" | "https" | "chrome-extension" | "moz-extension"
+    ) {
         return None;
     }
     let path = url.path().to_ascii_lowercase();
@@ -905,31 +924,67 @@ fn scope_key(scope: &Url) -> String {
     scope.to_string()
 }
 
+// https://url.spec.whatwg.org/#origin — the URL parser leaves a non-special scheme's origin opaque, so an extension URL compares by scheme and host.
+fn same_origin(left: &Url, right: &Url) -> bool {
+    if let Some(key) = extension_origin(left) {
+        return extension_origin(right) == Some(key);
+    }
+    left.origin() == right.origin()
+}
+
+fn extension_origin(url: &Url) -> Option<(String, String)> {
+    if !matches!(url.scheme(), "chrome-extension" | "moz-extension") {
+        return None;
+    }
+    url.host_str()
+        .map(|host| (url.scheme().to_owned(), host.to_owned()))
+}
+
 // https://w3c.github.io/webappsec-secure-contexts/#potentially-trustworthy-origin
 fn trustworthy(url: &Url) -> bool {
-    match url.origin() {
-        url::Origin::Tuple(scheme, host, _) => {
-            matches!(scheme.as_str(), "https" | "wss")
-                || match host {
-                    url::Host::Domain(host) => {
-                        let host = host.trim_end_matches('.').to_ascii_lowercase();
-                        host == "localhost" || host.ends_with(".localhost")
-                    }
-                    url::Host::Ipv4(address) => address.is_loopback(),
-                    url::Host::Ipv6(address) => address.is_loopback(),
-                }
+    if matches!(url.scheme(), "chrome-extension" | "moz-extension") {
+        return true;
+    }
+    let url::Origin::Tuple(scheme, host, _) = url.origin() else {
+        return false;
+    };
+    if matches!(scheme.as_str(), "https" | "wss") {
+        return true;
+    }
+    match host {
+        url::Host::Domain(host) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost")
         }
-        url::Origin::Opaque(_) => false,
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
     }
 }
 
 #[cfg(test)]
 mod tests;
 
+// https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a client is one document; the manager mints an opaque id and keeps the renderer, assignment and frame behind it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClientId(String);
+
+impl ClientId {
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceWorkerClient {
-    pub id: String,
+    pub id: ClientId,
     pub url: String,
 }
 
@@ -939,7 +994,6 @@ pub enum ServiceWorkerEvent {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
     Start {
         worker: u64,
-        frame: u64,
         script_url: String,
         scope: String,
         worker_type: WorkerType,
@@ -989,7 +1043,7 @@ pub enum ServiceWorkerEvent {
     },
     // https://w3c.github.io/ServiceWorker/#client-postmessage
     ClientMessage {
-        client: String,
+        client: ServiceWorkerClient,
         data: String,
         worker: WorkerSnapshot,
     },

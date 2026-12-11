@@ -637,11 +637,11 @@
     Object.setPrototypeOf(globalThis, ServiceWorkerGlobalScope.prototype);
     globalThis.self = globalThis;
 
-    // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface — the realm's global object is not a constructed `EventTarget`, so the scope's events are dispatched on one it owns.
+    // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface — the realm installs its own listeners on the global object, so the scope's events are dispatched on a target it owns.
     const target = new EventTarget();
     for (const method of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
       const dispatch = EventTarget.prototype[method];
-      Object.defineProperty(ServiceWorkerGlobalScope.prototype, method, {
+      Object.defineProperty(globalThis, method, {
         value: function(...args) { return dispatch.apply(target, args); },
         writable: true, enumerable: true, configurable: true,
       });

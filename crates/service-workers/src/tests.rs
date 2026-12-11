@@ -19,7 +19,6 @@ fn input(script: &str, scope: &str) -> RegisterInput {
         scope: Some(url(scope)),
         worker_type: WorkerType::Classic,
         update_via_cache: UpdateViaCache::Imports,
-        referrer: url("https://example.test/page.html"),
     }
 }
 
@@ -39,7 +38,11 @@ fn snapshot(registry: &Registry) -> RegistrationSnapshot {
 
 fn installed(registry: &mut Registry, script: &str, scope: &str) -> u64 {
     let RegisterOutcome::Queued(job) = registry
-        .start_register(&key(), input(script, scope))
+        .start_register(
+            &key(),
+            &url("https://example.test/page.html"),
+            input(script, scope),
+        )
         .expect("register")
     else {
         panic!("a new registration queues a job");
@@ -71,6 +74,7 @@ fn a_new_registration_installs_and_activates_in_algorithm_order() {
     let RegisterOutcome::Queued(job) = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input(
                 "https://example.test/app/sw.js",
                 "https://example.test/app/",
@@ -151,6 +155,7 @@ fn a_failed_install_removes_a_first_registration_and_rejects_the_job() {
     let RegisterOutcome::Queued(job) = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input(
                 "https://example.test/app/sw.js",
                 "https://example.test/app/",
@@ -185,6 +190,7 @@ fn a_failed_install_of_an_update_keeps_the_active_worker() {
     let RegisterOutcome::Queued(job) = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input(
                 "https://example.test/app/sw-v2.js",
                 "https://example.test/app/",
@@ -213,18 +219,76 @@ fn a_failed_install_of_an_update_keeps_the_active_worker() {
     );
 }
 
+// https://storage.spec.whatwg.org/#storage-key
+#[test]
+fn a_storage_key_is_an_origin() {
+    assert_eq!(
+        StorageKey::parse("https://example.test/path?q#f"),
+        Some(StorageKey::new("https://example.test"))
+    );
+    assert_eq!(
+        StorageKey::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/sw.js"),
+        Some(StorageKey::new(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+        ))
+    );
+    assert_eq!(StorageKey::parse("data:text/plain,hello"), None);
+    assert_eq!(StorageKey::parse("not a url"), None);
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/service-workers
+#[test]
+fn registering_an_extension_worker_uses_its_scheme_and_host_origin() {
+    let mut registry = Registry::new();
+    let extension = StorageKey::new("chrome-extension://abcdefghijklmnopabcdefghijklmnop");
+    let register = |registry: &mut Registry| {
+        registry.start_register(
+            &extension,
+            &url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/manifest.json"),
+            RegisterInput {
+                script_url: url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/sw.js"),
+                scope: None,
+                worker_type: WorkerType::Classic,
+                update_via_cache: UpdateViaCache::Imports,
+            },
+        )
+    };
+    let RegisterOutcome::Queued(job) = register(&mut registry).expect("register") else {
+        panic!("a new registration queues a job");
+    };
+    let Action::FetchScript { worker, .. } = registry.next_action().expect("fetch") else {
+        panic!("fetch");
+    };
+    registry.script_loaded(job, true);
+    let actions = drain(&mut registry);
+    assert!(
+        actions.iter().any(
+            |action| matches!(action, Action::Resolved { registration, .. }
+            if registration.scope == "chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
+        ),
+        "the extension worker registers: {actions:?}"
+    );
+    registry.install_finished(worker, true);
+    drain(&mut registry);
+    registry.activate_finished(worker);
+    assert!(
+        !drain(&mut registry).is_empty(),
+        "the extension worker activates"
+    );
+}
+
 #[test]
 fn registering_without_a_scope_uses_the_script_directory() {
     let mut registry = Registry::new();
     let RegisterOutcome::Queued(job) = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             RegisterInput {
                 script_url: url("https://example.test/app/sw.js"),
                 scope: None,
                 worker_type: WorkerType::Classic,
                 update_via_cache: UpdateViaCache::Imports,
-                referrer: url("https://example.test/page.html"),
             },
         )
         .expect("register")
@@ -254,6 +318,7 @@ fn registering_the_same_script_and_scope_resolves_without_a_job() {
     let outcome = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input(
                 "https://example.test/app/sw.js",
                 "https://example.test/app/",
@@ -278,6 +343,7 @@ fn an_update_waits_for_skip_waiting_and_then_replaces_the_active_worker() {
     let RegisterOutcome::Queued(job) = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input(
                 "https://example.test/app/sw-v2.js",
                 "https://example.test/app/",
@@ -333,6 +399,7 @@ fn skip_waiting_from_an_installing_worker_activates_after_install() {
     let RegisterOutcome::Queued(job) = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input(
                 "https://example.test/app/sw.js",
                 "https://example.test/app/",
@@ -459,6 +526,7 @@ fn registration_urls_are_validated_and_normalized() {
     assert_eq!(
         registry.start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input(
                 "https://example.test/app/sw.js",
                 "https://example.test/app%2Fsw/"
@@ -469,6 +537,7 @@ fn registration_urls_are_validated_and_normalized() {
     assert_eq!(
         registry.start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input("https://example.test/app/sw.js", "data:text/html,")
         ),
         Err(RegisterError::InvalidUrl)
@@ -476,6 +545,7 @@ fn registration_urls_are_validated_and_normalized() {
     assert_eq!(
         registry.start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input(
                 "https://example.test/app/sw.js",
                 "https://example.test/other/"
@@ -486,6 +556,7 @@ fn registration_urls_are_validated_and_normalized() {
     assert_eq!(
         registry.start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input("https://example.test/app/sw.js", "https://example.test/app")
         ),
         Err(RegisterError::Security)
@@ -494,6 +565,7 @@ fn registration_urls_are_validated_and_normalized() {
         registry
             .start_register(
                 &key(),
+                &url("https://example.test/page.html"),
                 input(
                     "https://example.test/app/sw.js",
                     "https://example.test/app/"
@@ -505,12 +577,12 @@ fn registration_urls_are_validated_and_normalized() {
     assert_eq!(
         registry.start_register(
             &key(),
+            &url("https://other.test/page.html"),
             RegisterInput {
                 script_url: url("https://example.test/app/sw.js"),
                 scope: Some(url("https://example.test/app/")),
                 worker_type: WorkerType::Classic,
                 update_via_cache: UpdateViaCache::Imports,
-                referrer: url("https://other.test/page.html"),
             }
         ),
         Err(RegisterError::Security)
@@ -523,6 +595,7 @@ fn a_later_register_waits_for_the_running_job() {
     let RegisterOutcome::Queued(first) = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input("https://example.test/a/sw.js", "https://example.test/a/"),
         )
         .expect("register a")
@@ -532,6 +605,7 @@ fn a_later_register_waits_for_the_running_job() {
     let RegisterOutcome::Queued(second) = registry
         .start_register(
             &key(),
+            &url("https://example.test/page.html"),
             input("https://example.test/b/sw.js", "https://example.test/b/"),
         )
         .expect("register b")

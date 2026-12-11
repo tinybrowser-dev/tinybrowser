@@ -25,6 +25,7 @@ use super::{HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use crate::AddressSpace;
 use crate::config::{Proxy, ProxyRules, SocksProxy, SocksVersion, Target, TrustedCa};
 use crate::error::{NetError, TimeoutKind, TransportError};
+use crate::fetch::{classify_ip, unwrap_embedded_ipv4};
 use crate::protocol::HeaderMap;
 use crate::resolve::{HostMap, ResolveFailure};
 
@@ -65,71 +66,12 @@ impl<V> BoundedHostMap<V> {
     }
 }
 
-fn unwrap_embedded_ipv4(ip: IpAddr) -> IpAddr {
-    let IpAddr::V6(v6) = ip else {
-        return ip;
-    };
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return IpAddr::V4(v4);
-    }
-    let s = v6.segments();
-    // https://www.rfc-editor.org/rfc/rfc6052#section-2.1
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-        return IpAddr::V4(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])));
-    }
-    // https://www.rfc-editor.org/rfc/rfc3056#section-2
-    if s[0] == 0x2002 {
-        return IpAddr::V4(Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])));
-    }
-    // https://www.rfc-editor.org/rfc/rfc4380#section-4
-    if s[0] == 0x2001 && s[1] == 0x0000 {
-        let inverted = ((u32::from(s[6]) << 16) | u32::from(s[7])) ^ 0xffff_ffff;
-        return IpAddr::V4(Ipv4Addr::from(inverted));
-    }
-    IpAddr::V6(v6)
-}
-
 // https://url.spec.whatwg.org/#host-parsing
 fn literal_host(url: &Url) -> Option<IpAddr> {
     match url.host()? {
         url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
         url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
         url::Host::Domain(_) => None,
-    }
-}
-
-// https://wicg.github.io/private-network-access/#ip-address-space
-pub(crate) fn classify_ip(ip: IpAddr) -> AddressSpace {
-    match unwrap_embedded_ipv4(ip) {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            if v4.is_loopback() || octets[0] == 0 {
-                AddressSpace::Local
-            } else if v4.is_private()
-                || v4.is_link_local()
-                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-            {
-                AddressSpace::Private
-            } else {
-                AddressSpace::Public
-            }
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if v6.is_loopback() || v6.is_unspecified() {
-                AddressSpace::Local
-            } else if (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] == 0x2001 && s[1] == 0x0db8)
-                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
-            {
-                AddressSpace::Private
-            } else {
-                AddressSpace::Public
-            }
-        }
     }
 }
 

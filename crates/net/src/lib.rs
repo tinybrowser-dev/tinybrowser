@@ -41,7 +41,7 @@ pub use fetch::{
     AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
     DialOutcome, DialRequest, FrameId, MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest,
     RequestCache, RequestPolicy, RequestTimeout, ResponseBody, SandboxFlag, SandboxFlags,
-    SerializedOrigin, StreamId, cross_origin_credentials,
+    SerializedOrigin, StreamId, classify_ip, cross_origin_credentials,
 };
 pub use identity::{
     Brand, CHROME_FULL_VERSION, ClientHints, Identity, IdentitySpec, InvalidIdentity, LanguageTag,

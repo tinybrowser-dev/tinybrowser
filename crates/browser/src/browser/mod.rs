@@ -355,6 +355,27 @@ impl BrowserHandle {
         self.context.extensions().installed()
     }
 
+    // https://w3c.github.io/ServiceWorker/#start-register-algorithm — a browser-owned registration has no client document, so the caller waits for the job instead of a page promise.
+    pub async fn register_service_worker(
+        &self,
+        user_context: &UserContextId,
+        storage_key: &str,
+        input: service_workers::RegisterInput,
+    ) -> Result<service_workers::RegistrationSnapshot, BrowserError> {
+        self.ensure_open()?;
+        let key =
+            service_workers::StorageKey::parse(storage_key).ok_or(BrowserError::InvalidOrigin)?;
+        let partition = self
+            .context
+            .partition_services(user_context)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        let broker = Arc::clone(&partition.service_workers);
+        broker
+            .register_clientless(&key, input)
+            .await
+            .map_err(BrowserError::ServiceWorker)
+    }
+
     #[must_use]
     pub(crate) fn extension_api(&self) -> &Arc<crate::extension::ExtensionApi> {
         self.context.extension_api()
@@ -974,6 +995,7 @@ pub enum BrowserError {
     InvalidTimeZone,
     UnsupportedUserContextOption,
     Stopped,
+    ServiceWorker(service_workers::JobError),
 }
 
 impl fmt::Display for BrowserError {
@@ -991,6 +1013,7 @@ impl fmt::Display for BrowserError {
                 formatter.write_str("user context option is not supported by the transport")
             }
             Self::Stopped => formatter.write_str("browser stopped"),
+            Self::ServiceWorker(error) => write!(formatter, "service worker rejected: {error:?}"),
         }
     }
 }

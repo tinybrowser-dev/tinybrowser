@@ -639,6 +639,33 @@ impl BrowserContext {
             .map(|partition| partition.services.clone())
     }
 
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker's renderer needs the partition's network and storage services, not a tab's.
+    pub(crate) fn service_worker_partition(
+        &self,
+        context: &UserContextId,
+    ) -> Option<(crate::network::TabNetworkHandle, PartitionServices)> {
+        self.partition(context)
+            .map(|partition| (partition.network.tab_handle(), partition.services.clone()))
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser, not a client renderer, assigns the renderer that hosts a worker.
+    pub(crate) fn install_service_worker_hosts(
+        self: &Arc<Self>,
+        context: &UserContextId,
+        renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+    ) {
+        let Some(partition) = self.partition(context) else {
+            return;
+        };
+        partition.services.service_workers.attach_hosts(Arc::new(
+            crate::service_worker::BrowserRendererHosts::new(
+                Arc::downgrade(self),
+                renderers,
+                context.clone(),
+            ),
+        ));
+    }
+
     #[must_use]
     pub(crate) fn session_storage(&self) -> Arc<SessionStorage> {
         Arc::clone(&self.sessions)

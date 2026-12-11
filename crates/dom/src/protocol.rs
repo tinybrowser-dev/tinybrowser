@@ -16,7 +16,7 @@ pub use webstorage::{
 };
 
 use net::cors::CrossOrigin;
-pub use service_workers::ServiceWorkerClient;
+pub use service_workers::{ClientId, ServiceWorkerClient};
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 
 // https://websockets.spec.whatwg.org/#the-websocket-interface
@@ -1873,7 +1873,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
         scope: Option<&str>,
         worker_type: WorkerType,
         update_via_cache: UpdateViaCache,
-        client: &ServiceWorkerClient,
+        client_url: &str,
     ) -> Result<ServiceWorkerOutcome, JobError>;
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
@@ -1912,14 +1912,14 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
         frame: FrameId,
         scope: &str,
         data: &str,
-        client: &ServiceWorkerClient,
+        client_url: &str,
     ) -> bool;
 
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
     fn skip_service_worker_waiting(&self, worker: u64);
 
     // https://w3c.github.io/ServiceWorker/#client-postmessage
-    fn post_client_message(&self, worker: u64, client: &str, data: &str);
+    fn post_client_message(&self, worker: u64, client: &ClientId, data: &str);
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
     fn service_worker_script_loaded(&self, worker: u64, loaded: bool);
@@ -1992,12 +1992,7 @@ pub struct PostedMessage {
 }
 
 pub trait BrowserServices:
-    NetworkHost
-    + StorageHost
-    + BrowsingContextHost
-    + MessagingHost
-    + ExtensionHost
-    + ServiceWorkerHost
+    NetworkHost + StorageHost + BrowsingContextHost + MessagingHost + ExtensionHost + ServiceWorkerHost
 {
 }
 

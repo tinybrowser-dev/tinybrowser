@@ -270,6 +270,25 @@ pub const fn available() -> bool {
     true
 }
 
+// https://docs.rs/tokio/latest/tokio/runtime/struct.Handle.html — the embedded executor lives on one thread, so a captured spawner is stateless.
+#[derive(Clone, Copy, Default)]
+pub struct Spawner;
+
+impl Spawner {
+    #[must_use]
+    pub fn capture() -> Option<Self> {
+        Some(Self)
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        spawn(future)
+    }
+}
+
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + 'static,

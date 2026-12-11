@@ -307,10 +307,13 @@ impl Drive {
             let mut alive = true;
             while alive {
                 match poll_frame(&mut inbox, &mut kill).await {
-                    Polled::Frame(Some(frame)) => {
-                        alive = route(frame, &mut session, &client, &mut out);
-                    }
-                    Polled::Frame(None) | Polled::Killed => alive = false,
+                    Polled::Frame(frame) => match *frame {
+                        Some(frame) => {
+                            alive = route(frame, &mut session, &client, &mut out);
+                        }
+                        None => alive = false,
+                    },
+                    Polled::Killed => alive = false,
                     Polled::Empty => break,
                 }
             }
@@ -370,7 +373,7 @@ fn route(
 }
 
 enum Polled {
-    Frame(Option<ToRenderer>),
+    Frame(Box<Option<ToRenderer>>),
     Empty,
     Killed,
 }
@@ -382,7 +385,7 @@ async fn poll_frame(
     tokio::select! {
         biased;
         () = wait_signal(kill) => Polled::Killed,
-        received = inbox.recv() => Polled::Frame(received),
+        received = inbox.recv() => Polled::Frame(Box::new(received)),
         () = std::future::ready(()) => Polled::Empty,
     }
 }
@@ -1046,5 +1049,213 @@ mod tests {
         )
         .await;
         assert!(completed.is_ok(), "the reload hung");
+    }
+
+    // https://w3c.github.io/ServiceWorker/#dom-serviceworker-postmessage — the worker answers the client that posted.
+    struct ServiceWorkerTransport {
+        script_fetches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl net::Transport for ServiceWorkerTransport {
+        fn exchange(
+            &self,
+            request: net::WireRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireResponse, net::NetError>> + Send + '_>>
+        {
+            if request.url.path() == "/sw.js" {
+                self.script_fetches
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                let (body, content_type) = match request.url.path() {
+                    "/sw.js" => (
+                        "self.addEventListener('message', (event) => { event.source.postMessage('reply:' + event.data); });",
+                        "text/javascript; charset=utf-8",
+                    ),
+                    _ => (
+                        "<!doctype html><title>page</title>",
+                        "text/html; charset=utf-8",
+                    ),
+                };
+                let mut headers = net::HeaderMap::new();
+                headers
+                    .append("content-type", content_type)
+                    .expect("a valid content type");
+                Ok(net::WireResponse {
+                    status: 200,
+                    headers,
+                    body: net::buffered_body(bytes::Bytes::from_static(body.as_bytes())),
+                    http2: false,
+                    address_space: net::AddressSpace::Public,
+                })
+            })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(net::NetError::Transport(net::TransportError::Connect(
+                    "the test transport has no sockets".into(),
+                )))
+            })
+        }
+    }
+
+    fn open_service_workers() -> (Browser, Arc<std::sync::atomic::AtomicUsize>) {
+        let script_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&script_fetches);
+        let browser = Browser::new(BrowserOptions {
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
+            persistence: ProfilePersistence::Memory,
+            transport: TransportConfig::Custom(Arc::new(move || {
+                Arc::new(ServiceWorkerTransport {
+                    script_fetches: Arc::clone(&script_fetches),
+                }) as Arc<dyn net::Transport>
+            })),
+            carrier: Arc::new(EmbeddedCarrier::new()),
+            permission_request: None,
+        })
+        .expect("browser opens");
+        (browser, counter)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_service_worker_answers_a_message_after_its_page_closes() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(60),
+            local.run_until(async {
+                let (browser, script_fetches) = open_service_workers();
+                let handle = browser.handle();
+                let first = handle
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("first tab");
+                first
+                    .goto("https://example.test/page")
+                    .await
+                    .expect("first page");
+                first
+                    .execute_script(page(
+                        "window.ready = false; navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => { window.ready = true; });",
+                    ))
+                    .await
+                    .expect("registration starts");
+                assert!(
+                    first
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.ready === true"),
+                            timeout: Some(Duration::from_secs(30)),
+                        })
+                        .await
+                        .expect("the worker activates"),
+                    "the registration reaches an active worker"
+                );
+                first
+                    .execute_script(page(
+                        "window.reply = null; navigator.serviceWorker.addEventListener('message', (event) => { window.reply = event.data; }); navigator.serviceWorker.getRegistration().then((registration) => registration.active.postMessage('before'));",
+                    ))
+                    .await
+                    .expect("first message posts");
+                assert!(
+                    first
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.reply === 'reply:before'"),
+                            timeout: Some(Duration::from_secs(10)),
+                        })
+                        .await
+                        .expect("first worker answers"),
+                    "an open page receives the worker reply"
+                );
+                handle.close_tab(first.id()).await.expect("first tab closes");
+                rt::sleep(Duration::from_millis(500)).await;
+
+                let second = handle
+                    .create_tab(&UserContextId::default_context())
+                    .await
+                    .expect("second tab");
+                second
+                    .goto("https://example.test/page")
+                    .await
+                    .expect("second page");
+                second
+                    .execute_script(page(
+                        "window.reply = null; navigator.serviceWorker.addEventListener('message', (event) => { window.reply = event.data; }); navigator.serviceWorker.getRegistration().then((registration) => registration.active.postMessage('ping'));",
+                    ))
+                    .await
+                    .expect("the message posts");
+                assert!(
+                    second
+                        .run_until_js_true(RunUntilJsTrueOptions {
+                            frame: FrameId::MAIN,
+                            source: ScriptSource::Page("window.reply === 'reply:ping'"),
+                            timeout: Some(Duration::from_secs(30)),
+                        })
+                        .await
+                        .expect("the worker answers"),
+                    "a worker registered by a closed page answers a new page"
+                );
+                assert_eq!(
+                    script_fetches.load(std::sync::atomic::Ordering::SeqCst),
+                    2,
+                    "the idle worker restarted from its script for the new message"
+                );
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(completed.is_ok(), "the service worker message hung");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_browser_registration_without_a_client_observes_activation() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(60),
+            local.run_until(async {
+                let (browser, script_fetches) = open_service_workers();
+                let registration = browser
+                    .handle()
+                    .register_service_worker(
+                        &UserContextId::default_context(),
+                        "https://example.test",
+                        service_workers::RegisterInput {
+                            script_url: url::Url::parse("https://example.test/sw.js")
+                                .expect("a valid script URL"),
+                            scope: None,
+                            worker_type: service_workers::WorkerType::Classic,
+                            update_via_cache: service_workers::UpdateViaCache::Imports,
+                        },
+                    )
+                    .await
+                    .expect("the browser registers the worker");
+                assert!(
+                    registration.active.is_some(),
+                    "a browser-owned registration reaches an active worker"
+                );
+                assert_eq!(
+                    script_fetches.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "the browser starts the worker once"
+                );
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(completed.is_ok(), "the browser-owned registration hung");
     }
 }

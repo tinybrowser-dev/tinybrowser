@@ -1,113 +1,323 @@
 // https://w3c.github.io/ServiceWorker/
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use service_workers::{
-    JobError, JobId, RegisterError, RegisterInput, RegisterOutcome, Registry, ServiceWorkerClient,
-    ServiceWorkerEvent, WorkerType,
+    ClientId, JobError, JobId, RegisterError, RegisterInput, RegisterOutcome, RegistrationSnapshot,
+    Registry, ServiceWorkerClient, ServiceWorkerEvent, StorageKey, WorkerType,
 };
 use url::Url;
 
+use tokio::sync::oneshot;
+
+use crate::assignment::Assignment;
 use crate::manager::RendererId;
+use crate::site::Site;
 use crate::wire::{RendererAssignmentId, ServiceWorkerReply};
 
 // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a user agent terminates a worker with no event to handle; a functional event starts it again.
+#[cfg(not(test))]
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const IDLE_TIMEOUT: Duration = Duration::from_millis(100);
+
+// https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser picks the process a worker runs in, exactly as a navigation picks one for its site.
+pub(crate) trait RendererHosts: Send + Sync {
+    fn assign(
+        &self,
+        script_url: Url,
+        space: net::AddressSpace,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Arc<Assignment>>> + Send>>;
+}
+
+// https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker is hosted by a renderer the browser chooses, never by a client's renderer.
+pub(crate) struct BrowserRendererHosts {
+    browser: std::sync::Weak<crate::context::BrowserContext>,
+    renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+    user_context: crate::context::UserContextId,
+}
+
+impl BrowserRendererHosts {
+    pub(crate) fn new(
+        browser: std::sync::Weak<crate::context::BrowserContext>,
+        renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+        user_context: crate::context::UserContextId,
+    ) -> Self {
+        Self {
+            browser,
+            renderers,
+            user_context,
+        }
+    }
+}
+
+impl RendererHosts for BrowserRendererHosts {
+    fn assign(
+        &self,
+        script_url: Url,
+        space: net::AddressSpace,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Arc<Assignment>>> + Send>> {
+        let browser = self.browser.clone();
+        let renderers = self.renderers.clone();
+        let user_context = self.user_context.clone();
+        Box::pin(async move {
+            let Some(site) = Site::for_url(&script_url) else {
+                return Err(io::Error::other("the worker origin has no site"));
+            };
+            let browser = browser
+                .upgrade()
+                .ok_or_else(|| io::Error::other("browser is closed"))?;
+            let renderers = renderers
+                .upgrade()
+                .ok_or_else(|| io::Error::other("renderer manager is stopped"))?;
+            let (network, partition) = browser
+                .service_worker_partition(&user_context)
+                .ok_or_else(|| io::Error::other("user context is closed"))?;
+            renderers
+                .acquire(
+                    crate::assignment::AssignmentClient::ServiceWorker { space },
+                    user_context,
+                    site,
+                    network,
+                    partition,
+                )
+                .await
+        })
+    }
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a renderer link is the delivery path for the workers and documents it hosts.
+pub(crate) trait ServiceWorkerPort: Send + Sync {
+    fn worker_event(
+        &self,
+        assignment: RendererAssignmentId,
+        frame: Option<renderer::FrameId>,
+        event: ServiceWorkerEvent,
+    ) -> bool;
+
+    // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm — a registration change reaches every document of its storage key.
+    fn registration_event(&self, event: ServiceWorkerEvent) -> bool;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Owner {
+pub(crate) struct ClientRef {
     pub(crate) renderer: RendererId,
     pub(crate) assignment: RendererAssignmentId,
     pub(crate) frame: renderer::FrameId,
+    // https://wicg.github.io/private-network-access/#integration-with-service-workers — a worker script fetched for a same-origin client inherits that client's address space.
+    pub(crate) space: net::AddressSpace,
 }
 
-type Sink = Arc<dyn Fn(RendererAssignmentId, ServiceWorkerEvent) -> bool + Send + Sync>;
+struct ClientEntry {
+    reference: ClientRef,
+    url: String,
+}
+
+struct Host {
+    assignment: Arc<Assignment>,
+}
+
+struct PendingStart {
+    worker: u64,
+    script_url: Url,
+    scope: String,
+    worker_type: WorkerType,
+    space: net::AddressSpace,
+}
+
+type SnapshotResult = Result<RegistrationSnapshot, JobError>;
+
+enum JobOutcome {
+    Resolved(RegistrationSnapshot),
+    Rejected(JobError),
+    Unregistered(bool),
+}
 
 struct PendingMessage {
-    client: ServiceWorkerClient,
+    client: ClientId,
     data: String,
 }
 
 #[derive(Default)]
 struct State {
     registry: Registry,
-    jobs: HashMap<u64, Owner>,
+    jobs: HashMap<u64, ClientRef>,
     job_workers: HashMap<u64, u64>,
-    workers: HashMap<u64, Owner>,
+    hosts: HashMap<u64, Host>,
+    starting: VecDeque<PendingStart>,
+    starting_ids: HashSet<u64>,
+    held: HashMap<u64, VecDeque<ServiceWorkerEvent>>,
     pending: HashMap<u64, Vec<PendingMessage>>,
-    clients: HashMap<String, Owner>,
+    clients: HashMap<ClientId, ClientEntry>,
     idle: HashMap<u64, Arc<AtomicU64>>,
-    sinks: HashMap<RendererId, Sink>,
+    spaces: HashMap<u64, net::AddressSpace>,
+    ports: HashMap<RendererId, Arc<dyn ServiceWorkerPort>>,
+    waiters: HashMap<u64, oneshot::Sender<SnapshotResult>>,
+    job_storage: HashMap<u64, StorageKey>,
+    activation: HashMap<(StorageKey, String), Vec<oneshot::Sender<SnapshotResult>>>,
+    next_client: u64,
 }
 
 impl State {
-    fn deliver(&mut self, owner: Owner, event: ServiceWorkerEvent) {
-        logging::trace!(
-            target: "browser::service_worker",
-            "send {:?} to {:?}",
-            event,
-            owner.renderer
-        );
-        let Some(sink) = self.sinks.get(&owner.renderer).cloned() else {
-            logging::trace!(target: "browser::service_worker", "no sink for {:?}", owner.renderer);
+    fn deliver_to(
+        &mut self,
+        renderer: RendererId,
+        assignment: RendererAssignmentId,
+        frame: Option<renderer::FrameId>,
+        event: ServiceWorkerEvent,
+    ) {
+        let Some(port) = self.ports.get(&renderer).cloned() else {
+            logging::trace!(target: "browser::service_worker", "no port for {renderer:?}");
             return;
         };
-        if !sink(owner.assignment, event) {
-            // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a renderer that cannot receive its workers' events owns no registration.
-            self.sinks.remove(&owner.renderer);
+        if !port.worker_event(assignment, frame, event) {
+            // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a renderer that cannot receive its workers' events owns no worker.
+            self.ports.remove(&renderer);
+        }
+    }
+
+    fn broadcast(&mut self, event: &ServiceWorkerEvent) {
+        let ports: Vec<(RendererId, Arc<dyn ServiceWorkerPort>)> = self
+            .ports
+            .iter()
+            .map(|(renderer, port)| (*renderer, Arc::clone(port)))
+            .collect();
+        let mut dead = Vec::new();
+        for (renderer, port) in ports {
+            if !port.registration_event(event.clone()) {
+                dead.push(renderer);
+            }
+        }
+        for renderer in dead {
+            self.ports.remove(&renderer);
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    fn deliver_worker(&mut self, worker: u64, event: ServiceWorkerEvent) {
+        if let Some(host) = self.hosts.get(&worker) {
+            let renderer = host.assignment.renderer();
+            let assignment = host.assignment.id();
+            self.deliver_to(renderer, assignment, None, event);
+        } else {
+            self.held.entry(worker).or_default().push_back(event);
         }
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-postmessage — a worker that terminated before it handled its messages starts again and receives them once its script loads.
-    fn flush_pending(&mut self, owner: Owner, worker: u64) {
+    fn flush_pending(&mut self, worker: u64) {
         let Some(pending) = self.pending.remove(&worker) else {
             return;
         };
         for message in pending {
-            self.deliver(
-                owner,
+            let client = self.client_object(&message.client);
+            self.deliver_worker(
+                worker,
                 ServiceWorkerEvent::Message {
                     worker,
                     data: message.data,
-                    client: message.client,
+                    client,
                 },
             );
         }
     }
 
-    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
-    fn start_worker(
-        &mut self,
-        owner: Owner,
-        worker: u64,
-        registration: &service_workers::RegistrationSnapshot,
-    ) {
-        let worker_type = registration
-            .active
-            .as_ref()
-            .map_or(WorkerType::Classic, |worker| worker.worker_type);
-        self.deliver(
-            owner,
-            ServiceWorkerEvent::Start {
-                worker,
-                frame: owner.frame.get(),
-                script_url: registration.script_url.clone(),
-                scope: registration.scope.clone(),
-                worker_type,
-            },
-        );
-    }
-
-    fn drain(&mut self, owner: Owner) {
-        while let Some(action) = self.registry.next_action() {
-            self.dispatch(owner, action);
+    fn flush_held(&mut self, worker: u64) {
+        let Some(mut held) = self.held.remove(&worker) else {
+            return;
+        };
+        while let Some(event) = held.pop_front() {
+            self.deliver_worker(worker, event);
         }
     }
 
-    fn dispatch(&mut self, owner: Owner, action: service_workers::Action) {
+    fn client_object(&self, id: &ClientId) -> ServiceWorkerClient {
+        ServiceWorkerClient {
+            id: id.clone(),
+            url: self
+                .clients
+                .get(id)
+                .map_or_else(String::new, |entry| entry.url.clone()),
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    fn new_client(&mut self, reference: ClientRef, url: &str) -> ClientId {
+        self.next_client = self.next_client.saturating_add(1);
+        let id = ClientId::new(format!("service-worker-client-{}", self.next_client));
+        self.clients.insert(
+            id.clone(),
+            ClientEntry {
+                reference,
+                url: url.to_owned(),
+            },
+        );
+        id
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the worker stays in the registry until it terminates; a redundant one never starts again.
+    fn wanted(&self, worker: u64) -> bool {
+        self.registry
+            .worker(worker)
+            .is_some_and(|snapshot| snapshot.state != service_workers::WorkerState::Redundant)
+    }
+
+    fn request_start(
+        &mut self,
+        worker: u64,
+        script_url: Url,
+        scope: String,
+        worker_type: WorkerType,
+        space: Option<net::AddressSpace>,
+    ) {
+        if self.hosts.contains_key(&worker) || !self.starting_ids.insert(worker) {
+            return;
+        }
+        if Site::for_url(&script_url).is_none() {
+            self.starting_ids.remove(&worker);
+            self.script_unavailable(worker);
+            return;
+        }
+        // https://wicg.github.io/private-network-access/#integration-with-service-workers — a restart keeps the address space the script fetch first learned.
+        let space = space
+            .or_else(|| self.spaces.get(&worker).copied())
+            .unwrap_or_else(|| crate::site::address_space_for_origin(&script_url.origin()));
+        self.spaces.insert(worker, space);
+        self.starting.push_back(PendingStart {
+            worker,
+            script_url,
+            scope,
+            worker_type,
+            space,
+        });
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8.2
+    fn script_unavailable(&mut self, worker: u64) {
+        if let Some(job) = self
+            .job_workers
+            .iter()
+            .find_map(|(job, local)| (*local == worker).then_some(*job))
+        {
+            self.registry.script_loaded(JobId::new(job), false);
+        }
+        self.held.remove(&worker);
+        self.pending.remove(&worker);
+    }
+
+    fn drain(&mut self) {
+        while let Some(action) = self.registry.next_action() {
+            self.dispatch(action);
+        }
+    }
+
+    fn dispatch(&mut self, action: service_workers::Action) {
         match action {
             service_workers::Action::FetchScript {
                 job,
@@ -117,26 +327,16 @@ impl State {
                 worker_type,
                 ..
             } => {
-                self.workers.entry(worker).or_insert(owner);
                 self.job_workers.insert(job.get(), worker);
-                self.deliver(
-                    owner,
-                    ServiceWorkerEvent::Start {
-                        worker,
-                        frame: owner.frame.get(),
-                        script_url: script_url.to_string(),
-                        scope,
-                        worker_type,
-                    },
-                );
+                let space = self.jobs.get(&job.get()).map(|client| client.space);
+                self.request_start(worker, script_url, scope, worker_type, space);
             }
             service_workers::Action::Install {
                 worker,
                 registration,
             } => {
-                self.workers.entry(worker).or_insert(owner);
-                self.deliver(
-                    owner,
+                self.deliver_worker(
+                    worker,
                     ServiceWorkerEvent::Install {
                         worker,
                         registration,
@@ -148,66 +348,144 @@ impl State {
                 worker,
                 registration,
             } => {
-                self.workers.entry(worker).or_insert(owner);
-                if !self.registry.is_running(worker) {
-                    self.start_worker(owner, worker, &registration);
+                if !self.registry.is_running(worker)
+                    && let Ok(script_url) = Url::parse(&registration.script_url)
+                {
+                    let worker_type = registration
+                        .active
+                        .as_ref()
+                        .map_or(WorkerType::Classic, |active| active.worker_type);
+                    self.request_start(
+                        worker,
+                        script_url,
+                        registration.scope.clone(),
+                        worker_type,
+                        None,
+                    );
                 }
-                self.deliver(
-                    owner,
+                self.deliver_worker(
+                    worker,
                     ServiceWorkerEvent::Activate {
                         worker,
                         registration,
                     },
                 );
             }
-            service_workers::Action::Terminate { worker } => {
-                self.workers.remove(&worker);
-                self.deliver(owner, ServiceWorkerEvent::Terminate { worker });
+            service_workers::Action::Terminate { worker } => self.terminate(worker),
+            service_workers::Action::Changed {
+                storage_key,
+                registration,
+            } => {
+                if registration.active.is_some()
+                    && let Some(waiters) = self
+                        .activation
+                        .remove(&(storage_key, registration.scope.clone()))
+                {
+                    for waiter in waiters {
+                        let _sent = waiter.send(Ok(registration.clone()));
+                    }
+                }
+                self.broadcast(&ServiceWorkerEvent::Changed { registration });
             }
-            service_workers::Action::Changed { registration, .. } => {
-                self.deliver(owner, ServiceWorkerEvent::Changed { registration });
-            }
-            service_workers::Action::Gone { scope, .. } => {
-                self.deliver(owner, ServiceWorkerEvent::Gone { scope });
+            service_workers::Action::Gone { storage_key, scope } => {
+                // https://w3c.github.io/ServiceWorker/#clear-registration-algorithm — a registration that left the map never reaches an active worker.
+                if let Some(waiters) = self.activation.remove(&(storage_key, scope.clone())) {
+                    for waiter in waiters {
+                        let _sent = waiter.send(Err(JobError::NotFound));
+                    }
+                }
+                self.broadcast(&ServiceWorkerEvent::Gone { scope });
             }
             service_workers::Action::Resolved { job, registration } => {
-                self.job_workers.remove(&job.get());
-                let owner = self.jobs.remove(&job.get()).unwrap_or(owner);
-                self.deliver(
-                    owner,
-                    ServiceWorkerEvent::Resolved {
-                        job: job.get(),
-                        registration,
-                    },
-                );
+                self.finish_job(job.get(), JobOutcome::Resolved(registration));
             }
             service_workers::Action::Rejected { job, error } => {
-                self.job_workers.remove(&job.get());
-                let owner = self.jobs.remove(&job.get()).unwrap_or(owner);
-                self.deliver(
-                    owner,
-                    ServiceWorkerEvent::Rejected {
-                        job: job.get(),
-                        error,
-                    },
-                );
+                self.finish_job(job.get(), JobOutcome::Rejected(error));
             }
             service_workers::Action::Unregistered { job, removed } => {
-                let owner = self.jobs.remove(&job.get()).unwrap_or(owner);
-                self.deliver(
-                    owner,
-                    ServiceWorkerEvent::Unregistered {
-                        job: job.get(),
-                        removed,
-                    },
-                );
+                self.finish_job(job.get(), JobOutcome::Unregistered(removed));
             }
         }
+    }
+
+    fn finish_job(&mut self, job: u64, outcome: JobOutcome) {
+        self.job_workers.remove(&job);
+        let Some(client) = self.jobs.remove(&job) else {
+            self.finish_waiter(job, outcome);
+            return;
+        };
+        let event = match outcome {
+            JobOutcome::Resolved(registration) => {
+                ServiceWorkerEvent::Resolved { job, registration }
+            }
+            JobOutcome::Rejected(error) => ServiceWorkerEvent::Rejected { job, error },
+            JobOutcome::Unregistered(removed) => ServiceWorkerEvent::Unregistered { job, removed },
+        };
+        self.deliver_to(
+            client.renderer,
+            client.assignment,
+            Some(client.frame),
+            event,
+        );
+    }
+
+    // https://w3c.github.io/ServiceWorker/#start-register-algorithm — a browser-owned registration resolves only once an active worker serves its scope.
+    fn finish_waiter(&mut self, job: u64, outcome: JobOutcome) {
+        let Some(waiter) = self.waiters.remove(&job) else {
+            return;
+        };
+        match outcome {
+            JobOutcome::Resolved(registration) if registration.active.is_some() => {
+                let _sent = waiter.send(Ok(registration));
+            }
+            JobOutcome::Resolved(registration) => {
+                if let Some(storage_key) = self.job_storage.remove(&job) {
+                    self.activation
+                        .entry((storage_key, registration.scope))
+                        .or_default()
+                        .push(waiter);
+                }
+            }
+            JobOutcome::Rejected(error) => {
+                self.job_storage.remove(&job);
+                let _sent = waiter.send(Err(error));
+            }
+            JobOutcome::Unregistered(_) => {
+                self.job_storage.remove(&job);
+                let _sent = waiter.send(Err(JobError::NotFound));
+            }
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    fn terminate(&mut self, worker: u64) {
+        if let Some(host) = self.hosts.remove(&worker) {
+            let renderer = host.assignment.renderer();
+            let assignment = host.assignment.id();
+            self.deliver_to(
+                renderer,
+                assignment,
+                None,
+                ServiceWorkerEvent::Terminate { worker },
+            );
+        }
+        self.registry.worker_stopped(worker);
+        self.held.remove(&worker);
+        self.pending.remove(&worker);
+        self.idle.remove(&worker);
+        self.starting_ids.remove(&worker);
+        self.job_workers.retain(|_, local| *local != worker);
+    }
+
+    fn take_starts(&mut self) -> Vec<PendingStart> {
+        self.starting.drain(..).collect()
     }
 }
 
 pub(crate) struct ServiceWorkerBroker {
     state: Mutex<State>,
+    hosts: std::sync::OnceLock<Arc<dyn RendererHosts>>,
+    spawner: Option<rt::Spawner>,
 }
 
 impl Default for ServiceWorkerBroker {
@@ -221,6 +499,8 @@ impl ServiceWorkerBroker {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            hosts: std::sync::OnceLock::new(),
+            spawner: rt::Spawner::capture(),
         }
     }
 
@@ -228,185 +508,318 @@ impl ServiceWorkerBroker {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    pub(crate) fn attach_hosts(&self, hosts: Arc<dyn RendererHosts>) {
+        let _previous = self.hosts.set(hosts);
+    }
+
     // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a renderer link is the delivery path for its workers.
-    pub(crate) fn attach(&self, renderer: RendererId, sink: Sink) {
-        self.lock().sinks.insert(renderer, sink);
+    pub(crate) fn attach(&self, renderer: RendererId, port: Arc<dyn ServiceWorkerPort>) {
+        self.lock().ports.insert(renderer, port);
     }
 
     pub(crate) fn detach(&self, renderer: RendererId) {
         let mut state = self.lock();
-        state.sinks.remove(&renderer);
-        state.clients.retain(|_, owner| owner.renderer != renderer);
-        state.jobs.retain(|_, owner| owner.renderer != renderer);
+        state.ports.remove(&renderer);
+        state
+            .clients
+            .retain(|_, entry| entry.reference.renderer != renderer);
+        state.jobs.retain(|_, client| client.renderer != renderer);
         let workers: Vec<u64> = state
-            .workers
+            .hosts
             .iter()
-            .filter(|(_, owner)| owner.renderer == renderer)
+            .filter(|(_, host)| host.assignment.renderer() == renderer)
             .map(|(worker, _)| *worker)
             .collect();
         for worker in workers {
-            state.workers.remove(&worker);
-            state.job_workers.retain(|_, id| *id != worker);
-            state.pending.remove(&worker);
-            state.idle.remove(&worker);
-            state.registry.worker_stopped(worker);
+            state.terminate(worker);
         }
+        state.waiters.retain(|_, waiter| !waiter.is_closed());
+    }
+
+    fn enter(self: &Arc<Self>, change: impl FnOnce(&mut State)) {
+        let starts = {
+            let mut state = self.lock();
+            change(&mut state);
+            state.drain();
+            state.take_starts()
+        };
+        for start in starts {
+            self.begin_start(start);
+        }
+    }
+
+    fn begin_start(self: &Arc<Self>, start: PendingStart) {
+        let Some(hosts) = self.hosts.get().cloned() else {
+            self.enter(|state| {
+                state.starting_ids.remove(&start.worker);
+                state.script_unavailable(start.worker);
+            });
+            return;
+        };
+        let Some(spawner) = &self.spawner else {
+            self.enter(|state| {
+                state.starting_ids.remove(&start.worker);
+                state.script_unavailable(start.worker);
+            });
+            return;
+        };
+        let script_url = start.script_url.clone();
+        let broker = Arc::downgrade(self);
+        let task = async move {
+            let result = hosts.assign(script_url, start.space).await;
+            if let Some(broker) = broker.upgrade() {
+                broker.host_resolved(start, result);
+            }
+        };
+        spawner.spawn(task);
+    }
+
+    fn host_resolved(self: &Arc<Self>, start: PendingStart, result: io::Result<Arc<Assignment>>) {
+        self.enter(|state| {
+            state.starting_ids.remove(&start.worker);
+            match result {
+                Ok(assignment) if state.wanted(start.worker) => {
+                    state.hosts.insert(
+                        start.worker,
+                        Host {
+                            assignment: Arc::clone(&assignment),
+                        },
+                    );
+                    state.deliver_worker(
+                        start.worker,
+                        ServiceWorkerEvent::Start {
+                            worker: start.worker,
+                            script_url: start.script_url.to_string(),
+                            scope: start.scope,
+                            worker_type: start.worker_type,
+                        },
+                    );
+                    state.flush_held(start.worker);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    logging::debug!(
+                        target: "browser::service_worker",
+                        "worker {} has no renderer: {error}",
+                        start.worker
+                    );
+                    state.script_unavailable(start.worker);
+                }
+            }
+        });
     }
 
     // https://w3c.github.io/ServiceWorker/#start-register-algorithm
     pub(crate) fn register(
         self: &Arc<Self>,
-        storage_key: &service_workers::StorageKey,
+        storage_key: &StorageKey,
+        client_url: &str,
         input: RegisterInput,
-        client: ServiceWorkerClient,
-        owner: Owner,
+        client: ClientRef,
     ) -> Result<ServiceWorkerReply, JobError> {
-        let mut state = self.lock();
-        logging::trace!(
-            target: "browser::service_worker",
-            "register {:?}",
-            input
-        );
-        let outcome = state
-            .registry
-            .start_register(storage_key, input)
-            .map_err(register_error)?;
-        state.clients.insert(client.id, owner);
-        let reply = match outcome {
-            RegisterOutcome::Resolved(registration) => ServiceWorkerReply::Resolved(registration),
-            RegisterOutcome::Queued(job) => {
-                state.jobs.insert(job.get(), owner);
-                ServiceWorkerReply::Queued { job: job.get() }
-            }
+        let mut reply = None;
+        self.enter(|state| {
+            let Ok(referrer) = Url::parse(client_url) else {
+                reply = Some(Err(JobError::Type));
+                return;
+            };
+            let outcome = match state.registry.start_register(storage_key, &referrer, input) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    reply = Some(Err(register_error(error)));
+                    return;
+                }
+            };
+            reply = Some(Ok(match outcome {
+                RegisterOutcome::Resolved(registration) => {
+                    ServiceWorkerReply::Resolved(registration)
+                }
+                RegisterOutcome::Queued(job) => {
+                    state.jobs.insert(job.get(), client);
+                    ServiceWorkerReply::Queued { job: job.get() }
+                }
+            }));
+        });
+        reply.unwrap_or(Err(JobError::NotFound))
+    }
+
+    // https://w3c.github.io/ServiceWorker/#start-register-algorithm — a browser-owned registration has no client, so the caller waits for the job instead of a promise.
+    pub(crate) async fn register_clientless(
+        self: &Arc<Self>,
+        storage_key: &StorageKey,
+        input: RegisterInput,
+    ) -> Result<RegistrationSnapshot, JobError> {
+        let Ok(referrer) = Url::parse(storage_key.as_str()) else {
+            return Err(JobError::Type);
         };
-        state.drain(owner);
-        Ok(reply)
+        let (sender, receiver) = oneshot::channel();
+        let starts = {
+            let mut state = self.lock();
+            match state.registry.start_register(storage_key, &referrer, input) {
+                Ok(RegisterOutcome::Resolved(snapshot)) if snapshot.active.is_some() => {
+                    return Ok(snapshot);
+                }
+                Ok(RegisterOutcome::Resolved(snapshot)) => {
+                    state
+                        .activation
+                        .entry((storage_key.clone(), snapshot.scope))
+                        .or_default()
+                        .push(sender);
+                }
+                Err(error) => return Err(register_error(error)),
+                Ok(RegisterOutcome::Queued(job)) => {
+                    state.waiters.insert(job.get(), sender);
+                    state.job_storage.insert(job.get(), storage_key.clone());
+                }
+            }
+            state.drain();
+            state.take_starts()
+        };
+        for start in starts {
+            self.begin_start(start);
+        }
+        receiver.await.unwrap_or(Err(JobError::NotFound))
     }
 
     // https://w3c.github.io/ServiceWorker/#get-registration-algorithm
     pub(crate) fn registration(
         &self,
-        storage_key: &service_workers::StorageKey,
+        storage_key: &StorageKey,
         client_url: &str,
-    ) -> Option<service_workers::RegistrationSnapshot> {
+    ) -> Option<RegistrationSnapshot> {
         let url = Url::parse(client_url).ok()?;
         self.lock().registry.matching(storage_key, &url)
     }
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
-    pub(crate) fn registrations(
-        &self,
-        storage_key: &service_workers::StorageKey,
-    ) -> Vec<service_workers::RegistrationSnapshot> {
+    pub(crate) fn registrations(&self, storage_key: &StorageKey) -> Vec<RegistrationSnapshot> {
         self.lock().registry.registrations(storage_key)
     }
 
     // https://w3c.github.io/ServiceWorker/#soft-update-algorithm
     pub(crate) fn update(
         self: &Arc<Self>,
-        storage_key: &service_workers::StorageKey,
+        storage_key: &StorageKey,
         scope: &Url,
-        owner: Owner,
+        client: ClientRef,
     ) -> Result<u64, JobError> {
-        let mut state = self.lock();
-        let job = state.registry.update(storage_key, scope)?;
-        state.jobs.insert(job.get(), owner);
-        state.drain(owner);
-        Ok(job.get())
+        let mut result = None;
+        self.enter(|state| match state.registry.update(storage_key, scope) {
+            Ok(job) => {
+                state.jobs.insert(job.get(), client);
+                result = Some(Ok(job.get()));
+            }
+            Err(error) => result = Some(Err(error)),
+        });
+        result.unwrap_or(Err(JobError::NotFound))
     }
 
     // https://w3c.github.io/ServiceWorker/#unregister-algorithm
     pub(crate) fn unregister(
         self: &Arc<Self>,
-        storage_key: &service_workers::StorageKey,
+        storage_key: &StorageKey,
         scope: &Url,
-        owner: Owner,
+        client: ClientRef,
     ) -> u64 {
-        let mut state = self.lock();
-        let job = state.registry.unregister(storage_key, scope);
-        state.jobs.insert(job.get(), owner);
-        state.drain(owner);
-        job.get()
+        let mut job = 0;
+        self.enter(|state| {
+            let queued = state.registry.unregister(storage_key, scope);
+            state.jobs.insert(queued.get(), client);
+            job = queued.get();
+        });
+        job
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
     pub(crate) fn post_message(
         self: &Arc<Self>,
-        storage_key: &service_workers::StorageKey,
+        storage_key: &StorageKey,
         scope: &Url,
-        client: ServiceWorkerClient,
+        client_url: &str,
         data: String,
-        owner: Owner,
+        client: ClientRef,
     ) -> bool {
-        let mut state = self.lock();
-        state.clients.insert(client.id.clone(), owner);
-        let Some(registration) = state.registry.registration(storage_key, scope) else {
-            return false;
-        };
-        let Some(worker) = registration.active.as_ref() else {
-            return false;
-        };
-        state.workers.entry(worker.id).or_insert(owner);
-        if state.registry.is_running(worker.id) {
-            state.deliver(
-                owner,
-                ServiceWorkerEvent::Message {
-                    worker: worker.id,
-                    data,
-                    client,
-                },
-            );
-            self.touch(&mut state, worker.id);
-        } else {
-            state
-                .pending
-                .entry(worker.id)
-                .or_default()
-                .push(PendingMessage { client, data });
-            state.start_worker(owner, worker.id, &registration);
-        }
-        true
+        let mut posted = false;
+        self.enter(|state| {
+            let id = state.new_client(client, client_url);
+            let Some(registration) = state.registry.registration(storage_key, scope) else {
+                state.clients.remove(&id);
+                return;
+            };
+            let Some(worker) = registration.active.as_ref() else {
+                state.clients.remove(&id);
+                return;
+            };
+            if state.registry.is_running(worker.id) {
+                let client = state.client_object(&id);
+                state.deliver_worker(
+                    worker.id,
+                    ServiceWorkerEvent::Message {
+                        worker: worker.id,
+                        data,
+                        client,
+                    },
+                );
+                Self::touch(self, state, worker.id);
+            } else {
+                state
+                    .pending
+                    .entry(worker.id)
+                    .or_default()
+                    .push(PendingMessage { client: id, data });
+                if let Ok(script_url) = Url::parse(&registration.script_url) {
+                    state.request_start(
+                        worker.id,
+                        script_url,
+                        registration.scope.clone(),
+                        worker.worker_type,
+                        None,
+                    );
+                }
+            }
+            posted = true;
+        });
+        posted
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
     pub(crate) fn skip_waiting(self: &Arc<Self>, worker: u64, caller: RendererId) {
-        let mut state = self.lock();
-        let Some(owner) = state
-            .workers
-            .get(&worker)
-            .filter(|owner| owner.renderer == caller)
-            .copied()
-        else {
-            return;
-        };
-        state.registry.skip_waiting(worker);
-        state.drain(owner);
+        self.enter(|state| {
+            if state
+                .hosts
+                .get(&worker)
+                .is_none_or(|host| host.assignment.renderer() != caller)
+            {
+                return;
+            }
+            state.registry.skip_waiting(worker);
+        });
     }
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
     pub(crate) fn script_loaded(self: &Arc<Self>, worker: u64, loaded: bool, caller: RendererId) {
-        let mut state = self.lock();
-        let Some(owner) = state
-            .workers
-            .get(&worker)
-            .copied()
-            .filter(|owner| owner.renderer == caller)
-        else {
-            return;
-        };
-        if let Some(job) = state
-            .job_workers
-            .iter()
-            .find_map(|(job, local)| (*local == worker).then_some(*job))
-        {
-            state.registry.script_loaded(JobId::new(job), loaded);
-        }
-        if loaded {
-            state.registry.worker_started(worker);
-            state.flush_pending(owner, worker);
-            self.touch(&mut state, worker);
-        }
-        state.drain(owner);
+        self.enter(|state| {
+            if state
+                .hosts
+                .get(&worker)
+                .is_none_or(|host| host.assignment.renderer() != caller)
+            {
+                return;
+            }
+            if let Some(job) = state
+                .job_workers
+                .iter()
+                .find_map(|(job, local)| (*local == worker).then_some(*job))
+            {
+                state.registry.script_loaded(JobId::new(job), loaded);
+            }
+            if loaded {
+                state.registry.worker_started(worker);
+                state.flush_pending(worker);
+                Self::touch(self, state, worker);
+            }
+        });
     }
 
     // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21
@@ -416,59 +829,63 @@ impl ServiceWorkerBroker {
         success: bool,
         caller: RendererId,
     ) {
-        let mut state = self.lock();
-        let Some(owner) = state
-            .workers
-            .get(&worker)
-            .copied()
-            .filter(|owner| owner.renderer == caller)
-        else {
-            return;
-        };
-        state.registry.install_finished(worker, success);
-        state.drain(owner);
+        self.enter(|state| {
+            if state
+                .hosts
+                .get(&worker)
+                .is_none_or(|host| host.assignment.renderer() != caller)
+            {
+                return;
+            }
+            state.registry.install_finished(worker, success);
+        });
     }
 
     // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 11
     pub(crate) fn activate_finished(self: &Arc<Self>, worker: u64, caller: RendererId) {
-        let mut state = self.lock();
-        let Some(owner) = state
-            .workers
-            .get(&worker)
-            .filter(|owner| owner.renderer == caller)
-            .copied()
-        else {
-            return;
-        };
-        state.registry.activate_finished(worker);
-        state.drain(owner);
-        self.touch(&mut state, worker);
+        self.enter(|state| {
+            if state
+                .hosts
+                .get(&worker)
+                .is_none_or(|host| host.assignment.renderer() != caller)
+            {
+                return;
+            }
+            state.registry.activate_finished(worker);
+            Self::touch(self, state, worker);
+        });
     }
 
     // https://w3c.github.io/ServiceWorker/#client-postmessage
     pub(crate) fn client_message(
         self: &Arc<Self>,
         worker: u64,
-        client: &str,
+        client: &ClientId,
         data: String,
         caller: RendererId,
     ) {
         let mut state = self.lock();
-        let Some(owner) = state
-            .workers
+        if state
+            .hosts
             .get(&worker)
-            .filter(|owner| owner.renderer == caller)
-            .copied()
-        else {
+            .is_none_or(|host| host.assignment.renderer() != caller)
+        {
             return;
-        };
+        }
         let Some(snapshot) = state.registry.worker(worker) else {
             return;
         };
-        state.deliver(
-            owner,
+        let Some(entry) = state.clients.get(client) else {
+            return;
+        };
+        let reference = entry.reference;
+        let client = state.client_object(client);
+        state.deliver_to(
+            reference.renderer,
+            reference.assignment,
+            Some(reference.frame),
             ServiceWorkerEvent::ClientMessage {
-                client: client.to_owned(),
+                client,
                 data,
                 worker: snapshot,
             },
@@ -477,23 +894,23 @@ impl ServiceWorkerBroker {
 
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
     pub(crate) fn worker_stopped(self: &Arc<Self>, worker: u64, caller: RendererId) {
-        let mut state = self.lock();
-        if !state
-            .workers
-            .get(&worker)
-            .is_some_and(|owner| owner.renderer == caller)
-        {
-            return;
-        }
-        state.registry.worker_stopped(worker);
-        state.workers.remove(&worker);
-        state.job_workers.retain(|_, id| *id != worker);
-        state.pending.remove(&worker);
-        state.idle.remove(&worker);
+        self.enter(|state| {
+            if state
+                .hosts
+                .get(&worker)
+                .is_none_or(|host| host.assignment.renderer() != caller)
+            {
+                return;
+            }
+            state.terminate(worker);
+        });
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-lifetime
     fn touch(self: &Arc<Self>, state: &mut State, worker: u64) {
+        let Some(spawner) = &self.spawner else {
+            return;
+        };
         let generation = Arc::clone(state.idle.entry(worker).or_default());
         let next = generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let broker = Arc::downgrade(self);
@@ -505,22 +922,16 @@ impl ServiceWorkerBroker {
                 broker.expire(worker);
             }
         };
-        rt::spawn(task);
+        spawner.spawn(task);
     }
 
     fn expire(self: &Arc<Self>, worker: u64) {
-        let mut state = self.lock();
-        if !state.registry.is_running(worker) {
-            return;
-        }
-        state.registry.worker_stopped(worker);
-        if let Some(owner) = state.workers.get(&worker).copied() {
-            state.deliver(owner, ServiceWorkerEvent::Terminate { worker });
-        }
-        state.pending.remove(&worker);
-        state.idle.remove(&worker);
-        state.job_workers.retain(|_, id| *id != worker);
-        state.workers.remove(&worker);
+        self.enter(|state| {
+            if !state.registry.is_running(worker) {
+                return;
+            }
+            state.terminate(worker);
+        });
     }
 }
 

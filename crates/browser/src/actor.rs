@@ -1585,7 +1585,7 @@ impl Tab {
         let handle = self
             .renderers
             .acquire(
-                self.id,
+                crate::assignment::AssignmentClient::Tab(self.id),
                 self.user_context.clone(),
                 site.clone(),
                 self.network.clone(),

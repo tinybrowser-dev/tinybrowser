@@ -60,6 +60,7 @@ impl WorkerId {
 pub(crate) enum WorkerCreator {
     Document,
     Worker,
+    ServiceWorker,
 }
 
 impl WorkerCreator {
@@ -76,6 +77,7 @@ pub(crate) struct ServiceWorkerContext {
 }
 
 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
+#[derive(Clone)]
 pub(crate) struct CreatedWorker {
     pub(crate) id: WorkerId,
     pub(crate) parent: FrameId,
@@ -135,6 +137,51 @@ impl CreatedWorkerOptions {
 }
 
 impl CreatedWorker {
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a service worker has no creator document, so the browser starts it from its script URL alone.
+    pub(crate) fn service_worker(
+        id: WorkerId,
+        worker: u64,
+        url: &Url,
+        scope: String,
+        module: bool,
+    ) -> Self {
+        let origin = if matches!(url.scheme(), "data" | "blob") {
+            url::Origin::new_opaque()
+        } else {
+            url.origin()
+        };
+        let policy = PolicyContainer {
+            secure_context: secure_context::is_secure_environment(
+                url,
+                secure_context::CreatorContext::None,
+            ),
+            ..PolicyContainer::default()
+        };
+        Self {
+            id,
+            parent: FrameId::MAIN,
+            url: url.clone(),
+            name: String::new(),
+            module,
+            shared: false,
+            // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8.3
+            credentials: net::cors::CredentialsMode::SameOrigin,
+            extended_lifetime: false,
+            same_site_cookies: net::SameSiteCookiePolicy::All,
+            origin: origin.clone(),
+            worker_origin: origin.clone(),
+            top_level: origin.clone(),
+            partition_key: net::site_for_origin(&origin).map(|site| site.to_string()),
+            policy,
+            sandbox: SandboxFlags::default(),
+            referrer_url: url.clone(),
+            local_script: None,
+            creator: WorkerCreator::ServiceWorker,
+            csp: CspEnforcement::Enforced,
+            service_worker: Some(ServiceWorkerContext { worker, scope }),
+        }
+    }
+
     pub(crate) fn from_creator(
         world: &World,
         id: WorkerId,
@@ -531,11 +578,20 @@ impl WorkerDirectory {
         }
     }
 
-    fn report_spawn_failure(&self, id: WorkerId, parent: FrameId, shared: bool) {
-        let request = if shared {
-            WorkerRequest::SharedLoadFailed { worker: id }
+    fn report_spawn_failure(&self, created: &CreatedWorker) {
+        if let Some(service_worker) = &created.service_worker {
+            self.runtime
+                .services
+                .service_worker_script_loaded(service_worker.worker, false);
+            return;
+        }
+        let request = if created.shared {
+            WorkerRequest::SharedLoadFailed { worker: created.id }
         } else {
-            WorkerRequest::LoadFailed { worker: id, parent }
+            WorkerRequest::LoadFailed {
+                worker: created.id,
+                parent: created.parent,
+            }
         };
         self.runtime.push_worker_request_waking(request);
     }
@@ -546,8 +602,6 @@ impl WorkerDirectory {
         // https://html.spec.whatwg.org/multipage/workers.html#dom-worker — UA cap matching Firefox dom.workers.maxPerDomain
         const MAX_WORKERS: usize = 512;
         let id = created.id;
-        let parent = created.parent;
-        let shared = created.shared;
         let (commands, received) = std::sync::mpsc::channel();
         let commands_tx = commands.clone();
         let state = WorkerThreadState {
@@ -574,7 +628,7 @@ impl WorkerDirectory {
             workers.retain(|_, worker| !worker.is_closed());
             if workers.len() >= MAX_WORKERS {
                 state.closed.store(true, Ordering::Release);
-                self.report_spawn_failure(id, parent, shared);
+                self.report_spawn_failure(&created);
                 return id;
             }
             workers.insert(id, handle);
@@ -583,6 +637,7 @@ impl WorkerDirectory {
         let directory = Arc::clone(self);
         let thread_state = state.clone_shared();
         let startup_guard = BusyGuard::acquire(&state.active, &state.wake);
+        let failure = created.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("tinybrowser-worker-{}", id.get()))
             .spawn(move || {
@@ -598,7 +653,7 @@ impl WorkerDirectory {
         if spawned.is_err() {
             // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
             state.closed.store(true, Ordering::Release);
-            self.report_spawn_failure(id, parent, shared);
+            self.report_spawn_failure(&failure);
         }
         id
     }
@@ -892,11 +947,6 @@ fn run_worker(
         .service_worker
         .as_ref()
         .map(|service_worker| service_worker.worker);
-    eprintln!(
-        "worker run {} service_worker={:?}",
-        created.id.get(),
-        service_worker
-    );
     let (loaded, deferred, startup_guard) = match prepare_worker_script(created) {
         InitialScript::Ready(loaded) => (loaded, Vec::new(), startup_guard),
         InitialScript::Dial(dial) => {

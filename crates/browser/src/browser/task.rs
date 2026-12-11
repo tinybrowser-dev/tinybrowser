@@ -546,15 +546,6 @@ impl TabRegistry {
         sites
     }
 
-    pub(crate) fn storage_key(
-        &self,
-        tab: TabId,
-        main: &crate::site::Site,
-        claim: &renderer::SerializedOrigin,
-    ) -> Option<renderer::StorageKey> {
-        renderer::StorageKey::from_origin(&self.authorize_origin(tab, main, claim)?)
-    }
-
     pub(crate) fn allows_message_origin(
         &self,
         tab: TabId,
@@ -754,7 +745,7 @@ impl BrowserTask {
         network_broker: Arc<NetworkBroker>,
         prompt_broker: Arc<PromptBroker>,
     ) -> Self {
-        Self {
+        let task = Self {
             commands,
             closed,
             context,
@@ -764,7 +755,15 @@ impl BrowserTask {
             network_broker,
             prompt_broker,
             next_tab: Some(1),
-        }
+        };
+        task.install_service_worker_hosts(&UserContextId::default_context());
+        task
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    fn install_service_worker_hosts(&self, context: &UserContextId) {
+        self.context
+            .install_service_worker_hosts(context, Arc::downgrade(&self.renderers));
     }
 
     pub(super) async fn run(mut self) {
@@ -782,6 +781,7 @@ impl BrowserTask {
                 Command::CreateUserContext { options, reply } => {
                     let prompt_behavior = options.prompt_behavior;
                     let id = self.context.create_user_context(*options);
+                    self.install_service_worker_hosts(&id);
                     // https://w3c.github.io/webdriver-bidi/#unhandled-prompt-behavior-overrides-map
                     if prompt_behavior.is_some() {
                         self.prompt_broker
@@ -993,7 +993,7 @@ impl BrowserTask {
         let partition = self.context.partition_services(handle.user_context())?;
         let assignment = self.renderers.registry().reserve(
             Arc::clone(opener.process()),
-            id,
+            crate::assignment::AssignmentClient::Tab(id),
             opener.site.clone(),
             network,
             partition,
@@ -1475,7 +1475,7 @@ mod tests {
         .expect("a fixture tab commits a main document");
 
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
+            tabs.address_space_for(tab, &page.origin()),
             net::AddressSpace::Public,
             "a public document cannot be dialed as local, whatever the request claims"
         );
@@ -1487,7 +1487,7 @@ mod tests {
         )
         .expect("a fixture tab commits a main document");
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &page.origin()),
+            tabs.address_space_for(tab, &page.origin()),
             net::AddressSpace::Local,
             "the space the browser committed is the one the dial is stamped with"
         );
@@ -1516,7 +1516,7 @@ mod tests {
         )
         .expect("a fixture tab commits a main document");
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &rejected.origin()),
+            tabs.address_space_for(tab, &rejected.origin()),
             net::AddressSpace::Public
         );
 
@@ -1528,7 +1528,7 @@ mod tests {
             "an aborted commit restores the origin and the space together"
         );
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &previous.origin()),
+            tabs.address_space_for(tab, &previous.origin()),
             net::AddressSpace::Local,
             "the document that was never replaced keeps dialing as local"
         );
@@ -1578,12 +1578,12 @@ mod tests {
             "a committed response replaces the inherited space"
         );
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &public.origin()),
+            tabs.address_space_for(tab, &public.origin()),
             net::AddressSpace::Public,
             "the public child dials as public"
         );
         assert_eq!(
-            crate::link::dial_initiator_space(&tabs, tab, &local.origin()),
+            tabs.address_space_for(tab, &local.origin()),
             net::AddressSpace::Local,
             "the document that loaded the child keeps its own space"
         );

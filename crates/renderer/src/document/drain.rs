@@ -7,7 +7,7 @@ use super::{CompletedDial, DialContext, Document, MAX_PENDING_JS_FETCHES, Queued
 use crate::document::dials::AdoptedDials;
 use crate::dom::tree::NodeId;
 use crate::js::{JsFetchId, RealmRequest};
-use crate::protocol::{BrowserEvent, RendererEvent, TimerId};
+use crate::protocol::{BrowserEvent, RendererEvent, TimerId, WebSocketEvent, WebSocketId};
 use crate::task_queue::{RealmId, TaskSource};
 
 const MAX_REALM_REQUESTS_PER_TURN: usize = 1024;
@@ -213,10 +213,7 @@ impl Document {
             Task::WindowMessage(message) => self.deliver_window_message(&message),
             Task::StorageEvent(event) => self.deliver_storage_event(&event),
             Task::RemoteMessage(message) => self.deliver_remote_message(&message),
-            Task::ServiceWorkerNotice(notice) => {
-                self.fire_js(|js| js.deliver_service_worker_notice(&notice));
-                self.adopt_js_work();
-            }
+            Task::ServiceWorkerNotice(notice) => self.run_service_worker_notice(&notice),
             Task::BroadcastMessage {
                 origin,
                 name,
@@ -280,10 +277,21 @@ impl Document {
                 self.adopt_js_work();
             }
             Task::WebSocketEvent { realm, id, event } => {
-                self.fire_realm(realm, |js| js.fire_websocket_event(id, &event));
-                self.adopt_js_work();
+                self.run_websocket_event(realm, id, &event);
             }
         }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
+    fn run_service_worker_notice(&mut self, notice: &str) {
+        self.fire_js(|js| js.deliver_service_worker_notice(notice));
+        self.adopt_js_work();
+    }
+
+    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+    fn run_websocket_event(&mut self, realm: RealmId, id: WebSocketId, event: &WebSocketEvent) {
+        self.fire_realm(realm, |js| js.fire_websocket_event(id, event));
+        self.adopt_js_work();
     }
 
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
