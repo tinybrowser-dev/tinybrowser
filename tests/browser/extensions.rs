@@ -893,6 +893,229 @@ fn declarative_rules_block_redirect_and_strip_headers_before_the_network() {
     );
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
+#[test]
+fn declarative_net_request_api_updates_rulesets_and_the_namespace_needs_the_permission() {
+    let mut fixture = Fixture::new("tinybrowser-extension-dnr-api");
+    let server = TestServer::start(
+        vec![
+            (
+                "/page",
+                ok(
+                    "text/html",
+                    b"<!doctype html><title>DNR API</title><img src=\"/static-blocked.png\"><img src=\"/dynamic-blocked.png\">",
+                ),
+            ),
+            ("/static-blocked.png", ok("image/png", PIXEL)),
+            ("/dynamic-blocked.png", ok("image/png", PIXEL)),
+        ],
+        None,
+    );
+    let dnr_root = fixture.data().join("dnr-api-extension");
+    write_dnr_api_extension(&dnr_root);
+    let plain_root = fixture.data().join("plain-extension");
+    write_popup_extension(&plain_root);
+    fixture.spawn_daemon_args(
+        &[
+            "--extension",
+            dnr_root.to_str().expect("utf8 path"),
+            "--extension",
+            plain_root.to_str().expect("utf8 path"),
+            "--extension-grant-declared",
+        ],
+        &[],
+    );
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let mut dnr_popup = None;
+    let mut plain_popup = None;
+    for id in extension_ids(&mut client) {
+        let url = format!("chrome-extension://{id}/popup.html");
+        let session = load_page(&mut client, &url, Duration::from_secs(10));
+        let name = evaluate(&mut client, &session, "chrome.runtime.getManifest().name");
+        match name.as_str() {
+            Some("DNR API Extension") => dnr_popup = Some(session),
+            Some("Popup Extension") => plain_popup = Some(session),
+            _ => panic!("unexpected extension name: {name}"),
+        }
+    }
+    let dnr_popup = dnr_popup.expect("the DNR extension popup");
+    let plain_popup = plain_popup.expect("the plain extension popup");
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &plain_popup,
+            "typeof chrome.declarativeNetRequest",
+        ),
+        json!("undefined"),
+        "a manifest without a DNR permission has no namespace"
+    );
+
+    let page = format!("http://{}/page", server.address());
+    let _ = load_page(&mut client, &page, Duration::from_secs(10));
+    let _ = server.wait_count("/dynamic-blocked.png", 1);
+    assert!(
+        !server.requested("/static-blocked.png"),
+        "the enabled static ruleset blocks the image"
+    );
+
+    let state = evaluate(&mut client, &dnr_popup, DNR_API_SCRIPT);
+    assert_dnr_api_state(&state);
+
+    let _ = load_page(&mut client, &page, Duration::from_secs(10));
+    let _ = server.wait_count("/static-blocked.png", 1);
+    assert_eq!(
+        server.history("/dynamic-blocked.png").len(),
+        1,
+        "the dynamic rule blocks the image on the next load"
+    );
+}
+
+fn assert_dnr_api_state(state: &serde_json::Value) {
+    assert_eq!(state["present"], json!(true));
+    assert_eq!(
+        state["constants"],
+        json!([30000, 5000, 5000, 5000, 1000, 30000, 100, 50])
+    );
+    assert_eq!(
+        state["dynamicRules"],
+        json!([{
+            "id": 1,
+            "action": {"type": "block"},
+            "condition": {"urlFilter": "/dynamic-blocked", "resourceTypes": ["image"]},
+        }]),
+        "dynamic rules read back in the normalized form"
+    );
+    assert_eq!(state["filtered"], state["dynamicRules"]);
+    assert_eq!(state["emptyFilter"], json!([]));
+    assert_eq!(state["disabled"], json!([1]));
+    assert_eq!(
+        state["unknownRuleset"],
+        json!("Invalid ruleset id: missing.")
+    );
+    assert_eq!(state["enabled"], json!([]));
+    assert_eq!(state["available"], json!(330_000));
+    assert_eq!(state["supported"], json!({"isSupported": true}));
+    assert_eq!(
+        state["syntax"],
+        json!({"isSupported": false, "reason": "syntaxError"})
+    );
+    assert_eq!(
+        state["memory"],
+        json!({"isSupported": false, "reason": "memoryLimitExceeded"})
+    );
+    assert_eq!(
+        state["matched"],
+        json!({"matchedRules": [{"ruleId": 1, "rulesetId": "_dynamic"}]})
+    );
+    assert_eq!(state["invalidUrl"], json!("Invalid test request URL."));
+    assert_eq!(
+        state["tabUpdate"],
+        json!("Cannot increment action count unless displaying action count as badge text.")
+    );
+    assert_eq!(state["limit"], json!("Dynamic unsafe rule count exceeded."));
+}
+
+fn write_dnr_api_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "DNR API Extension", "version": "1.0",
+            "permissions": ["declarativeNetRequest"],
+            "host_permissions": ["<all_urls>"],
+            "action": {"default_popup": "popup.html"},
+            "declarative_net_request": {"rule_resources": [
+                {"id": "main", "enabled": true, "path": "rules.json"}]}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("rules.json"),
+        br#"[{"id": 1, "priority": 1, "action": {"type": "block"},
+             "condition": {"urlFilter": "/static-blocked", "resourceTypes": ["image"]}}]"#,
+    )
+    .expect("rules");
+    std::fs::write(
+        root.join("popup.html"),
+        b"<!doctype html><title>DNR popup</title>",
+    )
+    .expect("popup");
+}
+
+const DNR_API_SCRIPT: &str = r"(async () => {
+  const dnr = chrome.declarativeNetRequest;
+  const present = typeof dnr === 'object' && dnr !== null;
+  if (!present) {
+    return {present};
+  }
+  const constants = [
+    dnr.MAX_NUMBER_OF_DYNAMIC_RULES,
+    dnr.MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES,
+    dnr.MAX_NUMBER_OF_SESSION_RULES,
+    dnr.MAX_NUMBER_OF_UNSAFE_SESSION_RULES,
+    dnr.MAX_NUMBER_OF_REGEX_RULES,
+    dnr.GUARANTEED_MINIMUM_STATIC_RULES,
+    dnr.MAX_NUMBER_OF_STATIC_RULESETS,
+    dnr.MAX_NUMBER_OF_ENABLED_STATIC_RULESETS,
+  ];
+  await dnr.updateDynamicRules({addRules: [{
+    id: 1,
+    priority: 1,
+    action: {type: 'block'},
+    condition: {urlFilter: '/dynamic-blocked', resourceTypes: ['image']},
+  }]});
+  const dynamicRules = await dnr.getDynamicRules();
+  const filtered = await dnr.getDynamicRules({ruleIds: [1]});
+  const emptyFilter = await dnr.getDynamicRules({ruleIds: []});
+  await dnr.updateStaticRules({rulesetId: 'main', disableRuleIds: [1]});
+  const disabled = await dnr.getDisabledRuleIds({rulesetId: 'main'});
+  const unknownRuleset = await dnr.getDisabledRuleIds({rulesetId: 'missing'})
+      .then(() => null, error => error.message);
+  await dnr.updateEnabledRulesets({disableRulesetIds: ['main']});
+  const enabled = await dnr.getEnabledRulesets();
+  const available = await dnr.getAvailableStaticRuleCount();
+  const supported = await dnr.isRegexSupported({regex: '[0-9]+'});
+  const syntax = await dnr.isRegexSupported({regex: '[a-9]+'});
+  const memory = await dnr.isRegexSupported({regex: '[0-9]+'.repeat(1000)});
+  const matched = await dnr.testMatchOutcome({
+    url: 'https://dynamic-blocked.example/path',
+    type: 'image',
+    method: 'get',
+  });
+  const invalidUrl = await dnr.testMatchOutcome({url: 'http:://x.example', type: 'image'})
+      .then(() => null, error => error.message);
+  await dnr.setExtensionActionOptions({displayActionCountAsBadgeText: true});
+  const tabUpdate = await dnr.setExtensionActionOptions({
+    displayActionCountAsBadgeText: true,
+    tabUpdate: {tabId: 1, increment: 1},
+  }).then(() => null, error => error.message);
+  const unsafe = Array.from({length: 5001}, (_, index) => ({
+    id: index + 2,
+    action: {type: 'redirect', redirect: {url: 'https://example.test/'}},
+    condition: {urlFilter: 'x'},
+  }));
+  const limit = await dnr.updateDynamicRules({addRules: unsafe})
+      .then(() => null, error => error.message);
+  return {
+    present,
+    constants,
+    dynamicRules,
+    filtered,
+    emptyFilter,
+    disabled,
+    unknownRuleset,
+    enabled,
+    available,
+    supported,
+    syntax,
+    memory,
+    matched,
+    invalidUrl,
+    tabUpdate,
+    limit,
+  };
+})()";
+
 fn bidi_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
