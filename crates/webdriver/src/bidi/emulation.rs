@@ -206,7 +206,7 @@ pub(crate) async fn store_configuration(
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — each connection owns its session, so a global value is cleared by the session that stored it
 async fn record_global_configuration(state: &Arc<BidiState>, configuration: &Configuration) {
-    let Some(sid) = state.session_id.lock().await.clone() else {
+    let Some(sid) = state.session_id().await else {
         return;
     };
     let mut guard = state.sessions.lock().await;
@@ -225,7 +225,7 @@ async fn record_global_configuration(state: &Arc<BidiState>, configuration: &Con
 }
 
 async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[UserContextId]) {
-    let Some(sid) = state.session_id.lock().await.clone() else {
+    let Some(sid) = state.session_id().await else {
         return;
     };
     let mut guard = state.sessions.lock().await;
@@ -237,7 +237,7 @@ async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[
 }
 
 async fn record_emulated_tabs(state: &Arc<BidiState>, tabs: &[TabHandle]) {
-    let Some(sid) = state.session_id.lock().await.clone() else {
+    let Some(sid) = state.session_id().await else {
         return;
     };
     let mut guard = state.sessions.lock().await;
@@ -555,7 +555,7 @@ pub(crate) async fn set_permission(state: &Arc<BidiState>, params: &Value) -> Bi
             return Err(BidiError::no_such_user_context(raw));
         }
     }
-    let sid = state.session_id.lock().await.clone();
+    let sid = state.session_id().await;
     if let Some(sid) = sid {
         let mut guard = state.sessions.lock().await;
         if let Some(session) = guard.open.get_mut(&sid) {

@@ -22,6 +22,11 @@ impl BidiError {
         Self::new("invalid argument", message)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message
+    pub(crate) fn invalid_session_id() -> Self {
+        Self::new("invalid session id", "no active session")
+    }
+
     pub(crate) fn no_such_frame(message: impl Into<String>) -> Self {
         Self::new("no such frame", message)
     }

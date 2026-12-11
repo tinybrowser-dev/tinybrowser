@@ -1119,6 +1119,61 @@ fn bidi_session_roundtrip() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message
+// https://w3c.github.io/webdriver-bidi/#command-session-status
+// https://w3c.github.io/webdriver-bidi/#command-session-new
+#[test]
+fn bidi_sessionless_commands_are_static_or_rejected() {
+    let (addr, _fixture) = start(Vec::new());
+    let ready = request(&addr, "GET", "/status", None);
+    assert_eq!(ready["value"]["ready"], json!(true), "{ready}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut socket, _response) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/session"))
+                .await
+                .expect("bidi websocket");
+        let mut next_id = 1_u64;
+
+        let status = bidi_call(&mut socket, &mut next_id, "session.status", json!({})).await;
+        assert_eq!(status["result"]["ready"], json!(true), "{status}");
+
+        for method in [
+            "browser.close",
+            "browsingContext.getTree",
+            "tinybrowser:webExtension.getExtensions",
+        ] {
+            let reply = bidi_call(&mut socket, &mut next_id, method, json!({})).await;
+            assert_eq!(
+                reply["error"],
+                json!("invalid session id"),
+                "{method}: {reply}"
+            );
+        }
+
+        let created = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "session.new",
+            json!({"capabilities": {}}),
+        )
+        .await;
+        assert!(created["result"]["sessionId"].is_string(), "{created}");
+
+        let tree = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.getTree",
+            json!({}),
+        )
+        .await;
+        assert!(tree["result"]["contexts"].is_array(), "{tree}");
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
 // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
 #[test]
