@@ -81,6 +81,11 @@ Maximize web spec conformance per byte.
   record the reason in the commit message or a GitHub issue.
 - A test names the mutation that makes it fail, and the commit says it was
   checked.
+- Build each capability as a transport-free core (`crates/cdp` is the model)
+  that the native CLI and `@tinybrowser/wasm` drive through one shared,
+  validated option type, with no hidden behavior: environment variables are
+  read only at the CLI, and there are no silent fallbacks, globals, or `auto`
+  modes.
 
 ## Pointers
 
@@ -91,7 +96,7 @@ Maximize web spec conformance per byte.
   changed paths reach the engine. `tools/check` uses `nix develop` when
   available and the installed toolchain otherwise, so the same script runs in
   CI.
-- **Architecture decisions**: Read `docs/adr/` for hard-to-reverse architectural invariants (IPC boundary, realm-free DOM layer, Rust and JS state ownership, WebIDL codegen funnels, OS-thread dedicated workers, abort-on-panic release profile, one manager with process and embedded carriers).
+- **Architecture decisions**: Read `docs/adr/` for hard-to-reverse architectural invariants (IPC boundary, realm-free DOM layer, Rust and JS state ownership, WebIDL codegen funnels, OS-thread dedicated workers, abort-on-panic release profile, one manager with process and embedded carriers, MV3 extensions).
 - **Engine forks and submodules**: Read `third_party/README.md` for submodule maintenance, fork branches, and update workflows.
 - **Linked worktrees**: Run `tools/worktree-init` after `git worktree add`. It shares submodule objects with the canonical checkout and leaves WPT to the harness's canonical-checkout fallback. See `third_party/README.md`. Do not initialize a linked worktree with a bare `git submodule update --init --recursive`, because it clones object stores and unused upstream test fixtures again.
 - **WPT and conformance harness**: Read `tools/wpt/README.md` for test runners, scoring, and failure diffing. Check `.github/workflows/wpt.yml` runs (`gh run list --workflow=wpt.yml`) for regressions.
