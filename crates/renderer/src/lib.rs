@@ -744,9 +744,9 @@ impl Fonts {
 
 pub use extensions::{
     Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall,
-    DnrRequestMethod, DnrResourceType, ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent,
-    ExtensionApiReply, I18nApiCall, InstallReason, InstalledDetails, MessageSender,
-    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
+    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, I18nApiCall,
+    InstallReason, InstalledDetails, MessageSender, Method, PermissionsApiCall,
+    PermissionsApiEvent, PermissionsSet, RegexOptions, ResourceType, RuntimeApiCall,
     RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
     StorageValueChange, StructuredValue, TabActionCountUpdate, TestApiCall, TestApiEvent,
     TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,

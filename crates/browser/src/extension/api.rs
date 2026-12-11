@@ -6,12 +6,12 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use ::extensions::{
     Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall,
-    DnrRequestMethod, DnrResourceType, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
-    ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails, MatchPattern,
-    MessageSender, Permission, PermissionsApiCall, PermissionsApiEvent, PermissionsSet,
-    RegexOptions, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
-    StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, TestApiCall, TestApiEvent,
-    TestMatchRequest, UpdateRuleOptions,
+    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionId, ExtensionPackage,
+    I18nApiCall, InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
+    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
+    StorageValueChange, StructuredValue, TestApiCall, TestApiEvent, TestMatchRequest,
+    UpdateRuleOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -431,6 +431,12 @@ impl ExtensionApi {
         extension: ExtensionId,
         request: TestMatchRequest,
     ) -> ExtensionApiReply {
+        // https://chromium.googlesource.com/chromium/src/+/main/extensions/common/api/declarative_net_request.webidl — "non-http" is internal to the matcher and is not one of the API's RequestMethod values
+        if request.method == Method::NonHttp {
+            return ExtensionApiReply::Error {
+                message: "Invalid test request method.".to_owned(),
+            };
+        }
         let url = match Url::parse(&request.url) {
             Ok(url) if !url.cannot_be_a_base() => url,
             _ => {
@@ -467,11 +473,7 @@ impl ExtensionApi {
                 }
             },
         };
-        let mut dnr_request = dnr::Request::new(
-            url,
-            dnr_method(request.method),
-            dnr_resource_type(request.resource_type),
-        );
+        let mut dnr_request = dnr::Request::new(url, request.method, request.resource_type);
         if let Some(initiator) = initiator {
             dnr_request = dnr_request.initiator(initiator);
         }
@@ -1589,48 +1591,22 @@ fn normalize_integral_numbers(value: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Number(number) => {
+            const EXACT_INTEGER_LIMIT: f64 = 9_007_199_254_740_992.0;
             let Some(value) = number.as_f64() else {
                 return;
             };
-            if let Ok(integer) = value.to_string().parse::<i64>() {
+            // https://chromium.googlesource.com/chromium/src/+/main/extensions/common/api/declarative_net_request.webidl — Rule.id and Rule.priority are `long`s; a fractional number is rejected by the parser, never rounded
+            if value.fract() == 0.0 && (-EXACT_INTEGER_LIMIT..=EXACT_INTEGER_LIMIT).contains(&value)
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "fract() == 0 and the 2^53 bound make the cast exact"
+                )]
+                let integer = value as i64;
                 *number = serde_json::Number::from(integer);
             }
         }
         _ => {}
-    }
-}
-
-fn dnr_method(method: DnrRequestMethod) -> dnr::Method {
-    match method {
-        DnrRequestMethod::Connect => dnr::Method::Connect,
-        DnrRequestMethod::Delete => dnr::Method::Delete,
-        DnrRequestMethod::Get => dnr::Method::Get,
-        DnrRequestMethod::Head => dnr::Method::Head,
-        DnrRequestMethod::Options => dnr::Method::Options,
-        DnrRequestMethod::Patch => dnr::Method::Patch,
-        DnrRequestMethod::Post => dnr::Method::Post,
-        DnrRequestMethod::Put => dnr::Method::Put,
-        DnrRequestMethod::Other => dnr::Method::Other,
-    }
-}
-
-fn dnr_resource_type(resource: DnrResourceType) -> dnr::ResourceType {
-    match resource {
-        DnrResourceType::MainFrame => dnr::ResourceType::MainFrame,
-        DnrResourceType::SubFrame => dnr::ResourceType::SubFrame,
-        DnrResourceType::Stylesheet => dnr::ResourceType::Stylesheet,
-        DnrResourceType::Script => dnr::ResourceType::Script,
-        DnrResourceType::Image => dnr::ResourceType::Image,
-        DnrResourceType::Font => dnr::ResourceType::Font,
-        DnrResourceType::Object => dnr::ResourceType::Object,
-        DnrResourceType::XmlHttpRequest => dnr::ResourceType::XmlHttpRequest,
-        DnrResourceType::Ping => dnr::ResourceType::Ping,
-        DnrResourceType::CspReport => dnr::ResourceType::CspReport,
-        DnrResourceType::Media => dnr::ResourceType::Media,
-        DnrResourceType::WebSocket => dnr::ResourceType::WebSocket,
-        DnrResourceType::WebTransport => dnr::ResourceType::WebTransport,
-        DnrResourceType::WebBundle => dnr::ResourceType::WebBundle,
-        DnrResourceType::Other => dnr::ResourceType::Other,
     }
 }
 
@@ -1807,13 +1783,12 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use ::extensions::{
-        AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, DnrRequestMethod,
-        DnrResourceType, ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent,
-        ExtensionApiReply, ExtensionId, FileMap, I18nApiCall, InstallReason, PackagePath,
-        PermissionsApiCall, PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent,
-        StorageApiCall, StorageAreaName, StorageQuery, StructuredValue, TabActionCountUpdate,
-        TestMatchRequest, UnpackedRootPath, UpdateRuleOptions, UpdateRulesetOptions,
-        UpdateStaticRulesOptions,
+        AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, ExtensionActionOptions,
+        ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionId, FileMap, I18nApiCall,
+        InstallReason, Method, PackagePath, PermissionsApiCall, PermissionsSet, RegexOptions,
+        ResourceType, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageAreaName,
+        StorageQuery, StructuredValue, TabActionCountUpdate, TestMatchRequest, UnpackedRootPath,
+        UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
     };
 
     use super::{ExtensionApi, ExtensionCaller, PermissionRequestHandler, StorageData};
@@ -2635,6 +2610,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fractional_rule_id_is_rejected_instead_of_rounded() {
+        let (api, id) = api_with_dnr().await;
+        let caller = caller(id, 1);
+        let reply = api.dispatch(
+            &caller,
+            dnr(DeclarativeNetRequestApiCall::UpdateDynamicRules(
+                UpdateRuleOptions {
+                    remove_rule_ids: Vec::new(),
+                    add_rules: vec![rule(&serde_json::json!({
+                        "id": 1.5,
+                        "action": {"type": "block"},
+                        "condition": {"urlFilter": "blocked.example"}
+                    }))],
+                },
+            )),
+        );
+        assert!(matches!(
+            reply,
+            ExtensionApiReply::Error { ref message }
+                if message == "Rule with id 0 specifies an incorrect value for the \"id\" key."
+        ));
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                dnr(DeclarativeNetRequestApiCall::GetDynamicRules { rule_ids: None }),
+            )),
+            StructuredValue::Array(Vec::new()),
+            "a fractional id must not be stored"
+        );
+    }
+
+    #[tokio::test]
     async fn dynamic_rules_enforce_the_unsafe_rule_limit() {
         let (api, id) = api_with_dnr().await;
         let rules = (1..=5001)
@@ -2685,8 +2692,8 @@ mod tests {
                 TestMatchRequest {
                     url: "https://blocked.example/path".to_owned(),
                     initiator: None,
-                    method: DnrRequestMethod::Get,
-                    resource_type: DnrResourceType::Image,
+                    method: Method::Get,
+                    resource_type: ResourceType::Image,
                     tab_id: Some(31337),
                     top_url: None,
                     response_headers: None,
@@ -2705,8 +2712,8 @@ mod tests {
                 TestMatchRequest {
                     url: "https://blocked.example/path".to_owned(),
                     initiator: None,
-                    method: DnrRequestMethod::Get,
-                    resource_type: DnrResourceType::Image,
+                    method: Method::Get,
+                    resource_type: ResourceType::Image,
                     tab_id: Some(1),
                     top_url: None,
                     response_headers: None,
@@ -2721,8 +2728,8 @@ mod tests {
                     TestMatchRequest {
                         url: "http:://example.example".to_owned(),
                         initiator: None,
-                        method: DnrRequestMethod::Get,
-                        resource_type: DnrResourceType::SubFrame,
+                        method: Method::Get,
+                        resource_type: ResourceType::SubFrame,
                         tab_id: None,
                         top_url: None,
                         response_headers: None,
@@ -2757,6 +2764,29 @@ mod tests {
             )),
             rule(&serde_json::json!({"isSupported": false, "reason": "syntaxError"}))
         );
+    }
+
+    #[tokio::test]
+    async fn test_match_outcome_rejects_the_internal_non_http_method() {
+        let (api, id) = api_with_dnr().await;
+        assert!(matches!(
+            api.dispatch(
+                &caller(id, 1),
+                dnr(DeclarativeNetRequestApiCall::TestMatchOutcome(
+                    TestMatchRequest {
+                        url: "https://blocked.example/path".to_owned(),
+                        initiator: None,
+                        method: Method::NonHttp,
+                        resource_type: ResourceType::SubFrame,
+                        tab_id: None,
+                        top_url: None,
+                        response_headers: None,
+                    },
+                )),
+            ),
+            ExtensionApiReply::Error { ref message }
+                if message == "Invalid test request method."
+        ));
     }
 
     #[tokio::test]

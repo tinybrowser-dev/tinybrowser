@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use crate::js::World;
 use crate::js::bridge;
 use crate::{
-    AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, DnrRequestMethod,
-    DnrResourceType, ExtensionActionOptions, ExtensionApiCall, ExtensionApiReply, I18nApiCall,
-    PermissionsApiCall, PermissionsSet, RegexOptions, RuntimeApiCall, StorageApiCall,
-    StorageAreaName, StorageQuery, StructuredValue, TabActionCountUpdate, TestApiCall,
-    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
+    AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, ExtensionActionOptions,
+    ExtensionApiCall, ExtensionApiReply, I18nApiCall, Method, PermissionsApiCall, PermissionsSet,
+    RegexOptions, ResourceType, RuntimeApiCall, StorageApiCall, StorageAreaName, StorageQuery,
+    StructuredValue, TabActionCountUpdate, TestApiCall, TestMatchRequest, UpdateRuleOptions,
+    UpdateRulesetOptions, UpdateStaticRulesOptions,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -334,10 +334,10 @@ fn test_match_request(value: Option<&Value>) -> Option<TestMatchRequest> {
         url: object.get("url")?.as_str()?.to_owned(),
         initiator: optional_string(object.get("initiator")),
         method: match object.get("method") {
-            None | Some(Value::Null) => DnrRequestMethod::Get,
-            Some(value) => DnrRequestMethod::parse(value.as_str()?)?,
+            None | Some(Value::Null) => Method::Get,
+            Some(value) => Method::parse(value.as_str()?)?,
         },
-        resource_type: DnrResourceType::parse(object.get("type")?.as_str()?)?,
+        resource_type: ResourceType::parse(object.get("type")?.as_str()?)?,
         tab_id: match object.get("tabId") {
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_i64()?),

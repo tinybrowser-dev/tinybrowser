@@ -9,8 +9,34 @@ use crate::headers::{HeaderOperation, ValuePattern};
 use crate::regex::Regex;
 use crate::url_filter::UrlFilter;
 
+pub use extensions::{Method, ResourceType};
+
 pub(crate) type TypeMask = u16;
 pub(crate) type MethodMask = u16;
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ResourceType — the matcher keys resource types and request methods by one bit per spec value
+pub(crate) const RESOURCE_TYPE_ANY: TypeMask = (1 << ResourceType::ALL.len()) - 1;
+pub(crate) const METHOD_ANY: MethodMask = (1 << Method::ALL.len()) - 1;
+
+pub(crate) trait TypeBits {
+    fn bit(self) -> TypeMask;
+}
+
+impl TypeBits for ResourceType {
+    fn bit(self) -> TypeMask {
+        1 << (self as TypeMask)
+    }
+}
+
+pub(crate) trait MethodBits {
+    fn bit(self) -> MethodMask;
+}
+
+impl MethodBits for Method {
+    fn bit(self) -> MethodMask {
+        1 << (self as MethodMask)
+    }
+}
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/indexed_rule.cc;l=418
 const ACTION_RANK_ALLOW: u8 = 5;
@@ -39,184 +65,6 @@ impl RuleId {
 impl fmt::Display for RuleId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.0)
-    }
-}
-
-// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ResourceType
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u16)]
-pub enum ResourceType {
-    MainFrame = 0,
-    SubFrame = 1,
-    Stylesheet = 2,
-    Script = 3,
-    Image = 4,
-    Font = 5,
-    Object = 6,
-    XmlHttpRequest = 7,
-    Ping = 8,
-    CspReport = 9,
-    Media = 10,
-    WebSocket = 11,
-    WebTransport = 12,
-    WebBundle = 13,
-    Other = 14,
-}
-
-impl ResourceType {
-    pub const ALL: [Self; 15] = [
-        Self::MainFrame,
-        Self::SubFrame,
-        Self::Stylesheet,
-        Self::Script,
-        Self::Image,
-        Self::Font,
-        Self::Object,
-        Self::XmlHttpRequest,
-        Self::Ping,
-        Self::CspReport,
-        Self::Media,
-        Self::WebSocket,
-        Self::WebTransport,
-        Self::WebBundle,
-        Self::Other,
-    ];
-
-    pub(crate) const fn bit(self) -> TypeMask {
-        1 << (self as TypeMask)
-    }
-
-    pub(crate) const fn any() -> TypeMask {
-        (1 << Self::ALL.len()) - 1
-    }
-
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "main_frame" => Self::MainFrame,
-            "sub_frame" => Self::SubFrame,
-            "stylesheet" => Self::Stylesheet,
-            "script" => Self::Script,
-            "image" => Self::Image,
-            "font" => Self::Font,
-            "object" => Self::Object,
-            "xmlhttprequest" => Self::XmlHttpRequest,
-            "ping" => Self::Ping,
-            "csp_report" => Self::CspReport,
-            "media" => Self::Media,
-            "websocket" => Self::WebSocket,
-            "webtransport" => Self::WebTransport,
-            "webbundle" => Self::WebBundle,
-            "other" => Self::Other,
-            _ => return None,
-        })
-    }
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::MainFrame => "main_frame",
-            Self::SubFrame => "sub_frame",
-            Self::Stylesheet => "stylesheet",
-            Self::Script => "script",
-            Self::Image => "image",
-            Self::Font => "font",
-            Self::Object => "object",
-            Self::XmlHttpRequest => "xmlhttprequest",
-            Self::Ping => "ping",
-            Self::CspReport => "csp_report",
-            Self::Media => "media",
-            Self::WebSocket => "websocket",
-            Self::WebTransport => "webtransport",
-            Self::WebBundle => "webbundle",
-            Self::Other => "other",
-        }
-    }
-}
-
-// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-RequestMethod
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u16)]
-pub enum Method {
-    NonHttp = 0,
-    Connect = 1,
-    Delete = 2,
-    Get = 3,
-    Head = 4,
-    Options = 5,
-    Patch = 6,
-    Post = 7,
-    Put = 8,
-    Other = 9,
-}
-
-impl Method {
-    pub const ALL: [Self; 10] = [
-        Self::NonHttp,
-        Self::Connect,
-        Self::Delete,
-        Self::Get,
-        Self::Head,
-        Self::Options,
-        Self::Patch,
-        Self::Post,
-        Self::Put,
-        Self::Other,
-    ];
-
-    pub(crate) const fn bit(self) -> MethodMask {
-        1 << (self as MethodMask)
-    }
-
-    pub(crate) const fn any() -> MethodMask {
-        (1 << 10) - 1
-    }
-
-    #[must_use]
-    pub fn from_http_name(name: &str) -> Self {
-        match name.to_ascii_uppercase().as_str() {
-            "CONNECT" => Self::Connect,
-            "DELETE" => Self::Delete,
-            "GET" => Self::Get,
-            "HEAD" => Self::Head,
-            "OPTIONS" => Self::Options,
-            "PATCH" => Self::Patch,
-            "POST" => Self::Post,
-            "PUT" => Self::Put,
-            _ => Self::Other,
-        }
-    }
-
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "connect" => Self::Connect,
-            "delete" => Self::Delete,
-            "get" => Self::Get,
-            "head" => Self::Head,
-            "options" => Self::Options,
-            "patch" => Self::Patch,
-            "post" => Self::Post,
-            "put" => Self::Put,
-            "other" => Self::Other,
-            _ => return None,
-        })
-    }
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NonHttp => "non-http",
-            Self::Connect => "connect",
-            Self::Delete => "delete",
-            Self::Get => "get",
-            Self::Head => "head",
-            Self::Options => "options",
-            Self::Patch => "patch",
-            Self::Post => "post",
-            Self::Put => "put",
-            Self::Other => "other",
-        }
     }
 }
 

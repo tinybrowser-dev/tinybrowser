@@ -5,6 +5,7 @@ mod i18n;
 mod id;
 mod manifest;
 mod match_pattern;
+mod net_request;
 mod package;
 mod permission;
 mod source;
@@ -16,12 +17,12 @@ mod fixture;
 
 pub use api::{
     Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall,
-    DnrRequestMethod, DnrResourceType, ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent,
-    ExtensionApiReply, I18nApiCall, InstallReason, InstalledDetails, MessageSender,
-    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
-    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
-    StorageValueChange, StructuredValue, TabActionCountUpdate, TestApiCall, TestApiEvent,
-    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
+    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, I18nApiCall,
+    InstallReason, InstalledDetails, MessageSender, PermissionsApiCall, PermissionsApiEvent,
+    PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
+    StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, TabActionCountUpdate,
+    TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions,
+    UpdateStaticRulesOptions,
 };
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};
 pub use error::{
@@ -36,6 +37,7 @@ pub use manifest::{
     OptionsUi, PermissionSet, RuleResource, RunAt, SuggestedKey, WebAccessibleResource, World,
 };
 pub use match_pattern::MatchPattern;
+pub use net_request::{Method, ResourceType};
 pub use package::{ExtensionPackage, FileMap, PackagePath};
 pub use permission::{ALL_PERMISSIONS, Permission};
 pub use source::{ExtensionSource, UnpackedRootPath, WebStoreExtensionId, web_store_download_url};
