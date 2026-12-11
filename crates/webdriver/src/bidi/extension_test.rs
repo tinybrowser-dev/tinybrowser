@@ -13,17 +13,17 @@ use crate::bidi::protocol::{BidiError, BidiResult};
 
 pub(crate) const MODULE: &str = "tinybrowser:extensionTest";
 
-pub(crate) const EVENTS: [&str; 6] = [
-    "tinybrowser:extensionTest.result",
-    "tinybrowser:extensionTest.message",
-    "tinybrowser:extensionTest.scriptResult",
-    "tinybrowser:extensionTest.log",
-    "tinybrowser:extensionTest.started",
-    "tinybrowser:extensionTest.finished",
-];
+const RESULT: &str = "tinybrowser:extensionTest.result";
+const MESSAGE: &str = "tinybrowser:extensionTest.message";
+const SCRIPT_RESULT: &str = "tinybrowser:extensionTest.scriptResult";
+const LOG: &str = "tinybrowser:extensionTest.log";
+const STARTED: &str = "tinybrowser:extensionTest.started";
+const FINISHED: &str = "tinybrowser:extensionTest.finished";
+
+pub(crate) const EVENTS: [&str; 6] = [RESULT, MESSAGE, SCRIPT_RESULT, LOG, STARTED, FINISHED];
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Configure {
     #[serde(default)]
     custom_arg: Option<String>,
@@ -34,7 +34,7 @@ struct Configure {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReplyMessage {
     id: u64,
     #[serde(default)]
@@ -44,12 +44,11 @@ struct ReplyMessage {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendMessage {
     extension: String,
     message: String,
-    #[serde(default)]
-    last_message: Option<bool>,
+    last_message: bool,
 }
 
 pub(crate) fn configure(state: &Arc<BidiState>, params: &Value) -> BidiResult {
@@ -66,6 +65,11 @@ pub(crate) fn configure(state: &Arc<BidiState>, params: &Value) -> BidiResult {
 pub(crate) fn reply_message(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     require_enabled(state)?;
     let params: ReplyMessage = parse(params)?;
+    if params.response.is_some() && params.error.is_some() {
+        return Err(BidiError::invalid_argument(
+            "a reply carries a response or an error, not both",
+        ));
+    }
     if state
         .browser
         .reply_extension_test_message(params.id, params.response, params.error)
@@ -90,11 +94,10 @@ pub(crate) fn send_message(state: &Arc<BidiState>, params: &Value) -> BidiResult
             params.extension
         )));
     }
-    if state.browser.send_extension_test_message(
-        id,
-        params.message,
-        params.last_message.unwrap_or(true),
-    ) {
+    if state
+        .browser
+        .send_extension_test_message(id, params.message, params.last_message)
+    {
         Ok(json!({}))
     } else {
         Err(BidiError::invalid_argument(
@@ -142,17 +145,17 @@ fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, BidiError>
 fn event_json(event: ExtensionTestEvent) -> (&'static str, Value) {
     match event {
         ExtensionTestEvent::Result { passed, message } => {
-            (EVENTS[0], json!({ "passed": passed, "message": message }))
+            (RESULT, json!({ "passed": passed, "message": message }))
         }
         ExtensionTestEvent::Message { id, message } => {
-            (EVENTS[1], json!({ "id": id, "message": message }))
+            (MESSAGE, json!({ "id": id, "message": message }))
         }
         ExtensionTestEvent::ScriptResult { result } => {
-            (EVENTS[2], json!({ "result": result.to_json() }))
+            (SCRIPT_RESULT, json!({ "result": result.to_json() }))
         }
-        ExtensionTestEvent::Log { message } => (EVENTS[3], json!({ "message": message })),
+        ExtensionTestEvent::Log { message } => (LOG, json!({ "message": message })),
         ExtensionTestEvent::TestStarted { test_name } => {
-            (EVENTS[4], json!({ "testName": test_name }))
+            (STARTED, json!({ "testName": test_name }))
         }
         ExtensionTestEvent::TestFinished {
             test_name,
@@ -161,7 +164,7 @@ fn event_json(event: ExtensionTestEvent) -> (&'static str, Value) {
             assertion_description,
             message,
         } => (
-            EVENTS[5],
+            FINISHED,
             json!({
                 "testName": test_name,
                 "passed": passed,
