@@ -111,14 +111,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-evaluate.spec.ts::should not throw an error when evaluation does a synchronous navigation and returns an object": {
-    "expected": "FAIL",
-    "reason": "Test timeout of 3000ms exceeded."
-  },
-  "page-evaluate.spec.ts::should not throw an error when evaluation does a synchronous navigation and returns undefined": {
-    "expected": "FAIL",
-    "reason": "Test timeout of 3000ms exceeded."
-  },
   "page-evaluate.spec.ts::should properly serialize window.performance object": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
