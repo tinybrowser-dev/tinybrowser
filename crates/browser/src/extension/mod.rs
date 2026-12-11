@@ -10,9 +10,13 @@ mod protocol;
 mod registry;
 mod source;
 mod store;
+mod tabs;
 mod test;
 
-pub use action::{ExtensionActionClick, ExtensionActionResult, ExtensionTriggerError};
+pub use action::{
+    ExtensionActionChange, ExtensionActionClick, ExtensionActionResult, ExtensionActionView,
+    ExtensionTriggerError,
+};
 pub use api::{PermissionRequest, PermissionRequestHandler};
 pub use dnr::{
     DYNAMIC_RULESET_ID, DnrApiError, GUARANTEED_MINIMUM_STATIC_RULES, MAX_NUMBER_OF_DYNAMIC_RULES,
@@ -33,7 +37,6 @@ pub use source::{ExtensionInstallSource, ExtensionSourceKind, UnpackedExtensionE
 pub use store::InstallLifetime;
 pub use test::{ExtensionTestConfig, ExtensionTestEvent};
 
-pub(crate) use action::ExtensionActionState;
 pub(crate) use api::{
     ExtensionApi, ExtensionCaller, ExtensionContextKind, StorageData, extension_url,
 };
@@ -48,6 +51,7 @@ pub use source::read_unpacked_extension;
 pub(crate) use store::ExtensionState;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use store::{PersistentExtension, StoredExtension};
+pub(crate) use tabs::TabsService;
 
 #[cfg(test)]
 pub(crate) mod test_support {

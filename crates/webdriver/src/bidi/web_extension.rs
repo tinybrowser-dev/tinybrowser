@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     ExtensionId, ExtensionTriggerError, FrameId, GrantedPermissions, InstallLifetime, MatchPattern,
-    Permission,
+    Permission, TabId,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -51,6 +51,13 @@ struct ListedGrant {
 struct VendorTrigger {
     extension: String,
     context: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct VendorActionState {
+    extension: String,
+    tab: Option<u64>,
 }
 
 fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, BidiError> {
@@ -255,6 +262,45 @@ pub(crate) async fn vendor_trigger_action(state: &Arc<BidiState>, params: &Value
         }
         Err(error) => Err(BidiError::unknown_error(error.to_string())),
     }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/action — the embedder (a WebDriver client) reads the effective state it should draw.
+pub(crate) fn vendor_action_state(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    let params: VendorActionState = parse_params(params)?;
+    let id = ExtensionId::parse(&params.extension)
+        .map_err(|error| BidiError::invalid_argument(error.to_string()))?;
+    if state
+        .browser
+        .extensions()
+        .iter()
+        .all(|extension| extension.id != id)
+    {
+        return Err(BidiError::no_such_web_extension(format!(
+            "no extension {} is installed",
+            params.extension
+        )));
+    }
+    if let Some(tab) = params.tab
+        && !state
+            .browser
+            .all_tabs()
+            .is_ok_and(|tabs| tabs.into_iter().any(|known| known == TabId::new(tab)))
+    {
+        return Err(BidiError::no_such_frame(format!("no tab with id: {tab}")));
+    }
+    let view = state
+        .browser
+        .extension_action_view(id, params.tab.map(TabId::new));
+    Ok(json!({
+        "extension": view.extension.to_string(),
+        "tab": params.tab,
+        "badgeText": view.badge_text,
+        "badgeBackgroundColor": view.badge_background_color,
+        "badgeTextColor": view.badge_text_color,
+        "title": view.title,
+        "popup": view.popup,
+        "enabled": view.enabled,
+    }))
 }
 
 fn install_error(error: &browser::ExtensionInstallError) -> BidiError {

@@ -442,9 +442,318 @@
     },
   };
 
+  // https://developer.chrome.com/docs/extensions/reference/api/tabs
+  function actionDetails(value, method) {
+    if (value === undefined || value === null) {
+      return {};
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      throw kNoSignature('action', method);
+    }
+    return value;
+  }
+
+  function actionTab(details) {
+    if (details.tabId === undefined || details.tabId === null) {
+      return null;
+    }
+    if (typeof details.tabId !== 'number') {
+      throw kNoSignature('action', 'tabId');
+    }
+    return details.tabId;
+  }
+
+  const tabs = {
+    TAB_ID_NONE: -1,
+    onCreated: new ChromeEvent('tabs.onCreated'),
+    onUpdated: new ChromeEvent('tabs.onUpdated'),
+    onRemoved: new ChromeEvent('tabs.onRemoved'),
+    onActivated: new ChromeEvent('tabs.onActivated'),
+    onReplaced: new ChromeEvent('tabs.onReplaced'),
+    get(tabId, callback) {
+      if (typeof tabId !== 'number') {
+        throw kNoSignature('tabs', 'get');
+      }
+      return invoke('tabs', 'get', [tabId], callback);
+    },
+    getCurrent(callback) {
+      const result = invoke('tabs', 'getCurrent', [], callback);
+      if (callback === undefined) {
+        return result.then(value => value === null ? undefined : value);
+      }
+      return result;
+    },
+    query(queryInfo, callback) {
+      if (typeof queryInfo === 'function') {
+        callback = queryInfo;
+        queryInfo = {};
+      }
+      if (queryInfo === undefined || queryInfo === null) {
+        queryInfo = {};
+      }
+      if (typeof queryInfo !== 'object' || Array.isArray(queryInfo)) {
+        throw kNoSignature('tabs', 'query');
+      }
+      return invoke('tabs', 'query', [queryInfo], callback);
+    },
+    create(createProperties, callback) {
+      if (typeof createProperties === 'function') {
+        callback = createProperties;
+        createProperties = {};
+      }
+      if (createProperties === undefined || createProperties === null) {
+        createProperties = {};
+      }
+      if (typeof createProperties !== 'object' || Array.isArray(createProperties)) {
+        throw kNoSignature('tabs', 'create');
+      }
+      return invoke('tabs', 'create', [createProperties], callback);
+    },
+    update(...args) {
+      let callback;
+      if (typeof args[args.length - 1] === 'function') {
+        callback = args.pop();
+      }
+      let tabId = null;
+      let updateProperties = args[0];
+      if (typeof args[0] === 'number') {
+        tabId = args.shift();
+        updateProperties = args[0];
+      }
+      if (updateProperties === undefined || updateProperties === null) {
+        updateProperties = {};
+      }
+      if (typeof updateProperties !== 'object' || Array.isArray(updateProperties)) {
+        throw kNoSignature('tabs', 'update');
+      }
+      return invoke('tabs', 'update', [tabId, updateProperties], callback);
+    },
+    remove(tabIds, callback) {
+      const ids = typeof tabIds === 'number' ? [tabIds] : tabIds;
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== 'number')) {
+        throw kNoSignature('tabs', 'remove');
+      }
+      return invoke('tabs', 'remove', [ids], callback);
+    },
+    reload(...args) {
+      let callback;
+      if (typeof args[args.length - 1] === 'function') {
+        callback = args.pop();
+      }
+      let tabId = null;
+      let reloadProperties = {};
+      if (typeof args[0] === 'number') {
+        tabId = args[0];
+        reloadProperties = args[1] === undefined || args[1] === null ? {} : args[1];
+      } else {
+        reloadProperties = args[0] === undefined || args[0] === null ? {} : args[0];
+      }
+      if (typeof reloadProperties !== 'object' || Array.isArray(reloadProperties)) {
+        throw kNoSignature('tabs', 'reload');
+      }
+      return invoke('tabs', 'reload', [tabId, reloadProperties.bypassCache === true], callback);
+    },
+    sendMessage(tabId, message, options, callback) {
+      if (typeof options === 'function') {
+        callback = options;
+        options = undefined;
+      }
+      if (typeof tabId !== 'number') {
+        throw kNoSignature('tabs', 'sendMessage');
+      }
+      if (message === undefined) {
+        throw kNoSignature('tabs', 'sendMessage');
+      }
+      if (options !== undefined && options !== null &&
+          (typeof options !== 'object' || Array.isArray(options))) {
+        throw kNoSignature('tabs', 'sendMessage');
+      }
+      return invoke('tabs', 'sendMessage', [tabId, message, options === undefined ? null : options], callback);
+    },
+    connect(tabId, connectInfo) {
+      if (typeof tabId !== 'number') {
+        throw kNoSignature('tabs', 'connect');
+      }
+      const info = connectInfo === undefined || connectInfo === null ? {} : connectInfo;
+      if (typeof info !== 'object' || Array.isArray(info)) {
+        throw kNoSignature('tabs', 'connect');
+      }
+      const name = info.name === undefined ? null : info.name;
+      const frameId = info.frameId === undefined ? null : info.frameId;
+      const documentId = info.documentId === undefined ? null : info.documentId;
+      const port = new Port(0, name, undefined);
+      const result = call('tabs', 'connect', [tabId, name, frameId, documentId]);
+      if (result.status === 'error') {
+        port._disconnect(result.message);
+        return port;
+      }
+      port._attach(result.value);
+      return port;
+    },
+    captureVisibleTab(...args) {
+      let callback;
+      if (typeof args[args.length - 1] === 'function') {
+        callback = args.pop();
+      }
+      let windowId = null;
+      if (typeof args[0] === 'number') {
+        windowId = args.shift();
+      }
+      let options = args[0];
+      let format = 'png';
+      let quality = null;
+      if (typeof options === 'string') {
+        format = options;
+      } else if (options !== undefined && options !== null) {
+        if (typeof options !== 'object' || Array.isArray(options)) {
+          throw kNoSignature('tabs', 'captureVisibleTab');
+        }
+        if (options.format !== undefined) {
+          format = options.format;
+        }
+        if (options.quality !== undefined) {
+          quality = options.quality;
+        }
+      }
+      if (format !== 'png' && format !== 'jpeg') {
+        throw kNoSignature('tabs', 'captureVisibleTab');
+      }
+      return invoke('tabs', 'captureVisibleTab', [windowId, format, quality], callback);
+    },
+  };
+
+  // https://developer.chrome.com/docs/extensions/reference/api/action
+  const action = {
+    onClicked: new ChromeEvent('action.onClicked'),
+    setBadgeText(details, callback) {
+      const value = actionDetails(details, 'setBadgeText');
+      if (value.text !== undefined && typeof value.text !== 'string') {
+        throw kNoSignature('action', 'setBadgeText');
+      }
+      return invoke('action', 'setBadgeText', [actionTab(value), value.text === undefined ? null : value.text], callback);
+    },
+    getBadgeText(details, callback) {
+      if (typeof details === 'function') {
+        callback = details;
+        details = {};
+      }
+      return invoke('action', 'getBadgeText', [actionTab(actionDetails(details, 'getBadgeText'))], callback);
+    },
+    setBadgeBackgroundColor(details, callback) {
+      const value = actionDetails(details, 'setBadgeBackgroundColor');
+      if (value.color === undefined) {
+        throw kNoSignature('action', 'setBadgeBackgroundColor');
+      }
+      return invoke('action', 'setBadgeBackgroundColor', [actionTab(value), value.color], callback);
+    },
+    getBadgeBackgroundColor(details, callback) {
+      if (typeof details === 'function') {
+        callback = details;
+        details = {};
+      }
+      return invoke('action', 'getBadgeBackgroundColor', [actionTab(actionDetails(details, 'getBadgeBackgroundColor'))], callback);
+    },
+    setBadgeTextColor(details, callback) {
+      const value = actionDetails(details, 'setBadgeTextColor');
+      if (value.color === undefined) {
+        throw kNoSignature('action', 'setBadgeTextColor');
+      }
+      return invoke('action', 'setBadgeTextColor', [actionTab(value), value.color], callback);
+    },
+    getBadgeTextColor(details, callback) {
+      if (typeof details === 'function') {
+        callback = details;
+        details = {};
+      }
+      return invoke('action', 'getBadgeTextColor', [actionTab(actionDetails(details, 'getBadgeTextColor'))], callback);
+    },
+    setIcon(details, callback) {
+      const value = actionDetails(details, 'setIcon');
+      return invoke('action', 'setIcon', [actionTab(value), {
+        path: value.path === undefined ? null : value.path,
+        imageData: value.imageData === undefined ? null : value.imageData,
+      }], callback);
+    },
+    setTitle(details, callback) {
+      const value = actionDetails(details, 'setTitle');
+      if (typeof value.title !== 'string') {
+        throw kNoSignature('action', 'setTitle');
+      }
+      return invoke('action', 'setTitle', [actionTab(value), value.title], callback);
+    },
+    getTitle(details, callback) {
+      if (typeof details === 'function') {
+        callback = details;
+        details = {};
+      }
+      return invoke('action', 'getTitle', [actionTab(actionDetails(details, 'getTitle'))], callback);
+    },
+    setPopup(details, callback) {
+      const value = actionDetails(details, 'setPopup');
+      if (typeof value.popup !== 'string') {
+        throw kNoSignature('action', 'setPopup');
+      }
+      return invoke('action', 'setPopup', [actionTab(value), value.popup], callback);
+    },
+    getPopup(details, callback) {
+      if (typeof details === 'function') {
+        callback = details;
+        details = {};
+      }
+      return invoke('action', 'getPopup', [actionTab(actionDetails(details, 'getPopup'))], callback);
+    },
+    enable(tabId, callback) {
+      if (typeof tabId === 'function') {
+        callback = tabId;
+        tabId = null;
+      }
+      if (tabId !== undefined && tabId !== null && typeof tabId !== 'number') {
+        throw kNoSignature('action', 'enable');
+      }
+      return invoke('action', 'enable', [tabId === undefined ? null : tabId], callback);
+    },
+    disable(tabId, callback) {
+      if (typeof tabId === 'function') {
+        callback = tabId;
+        tabId = null;
+      }
+      if (tabId !== undefined && tabId !== null && typeof tabId !== 'number') {
+        throw kNoSignature('action', 'disable');
+      }
+      return invoke('action', 'disable', [tabId === undefined ? null : tabId], callback);
+    },
+    isEnabled(tabId, callback) {
+      if (typeof tabId === 'function') {
+        callback = tabId;
+        tabId = null;
+      }
+      if (tabId !== undefined && tabId !== null && typeof tabId !== 'number') {
+        throw kNoSignature('action', 'isEnabled');
+      }
+      return invoke('action', 'isEnabled', [tabId === undefined ? null : tabId], callback);
+    },
+    getUserSettings(callback) {
+      return invoke('action', 'getUserSettings', [], callback);
+    },
+    openPopup(options, callback) {
+      if (typeof options === 'function') {
+        callback = options;
+        options = {};
+      }
+      if (options !== undefined && options !== null &&
+          (typeof options !== 'object' || Array.isArray(options))) {
+        throw kNoSignature('action', 'openPopup');
+      }
+      const windowId = options !== undefined && options !== null && typeof options.windowId === 'number'
+        ? options.windowId
+        : null;
+      return invoke('action', 'openPopup', [windowId], callback);
+    },
+  };
+
   const chrome = contentScript
     ? { runtime, storage, i18n }
-    : { runtime, storage, i18n, alarms, permissions };
+    : { runtime, storage, i18n, alarms, permissions, tabs };
 
   if (contentScript) {
     for (const name of [
@@ -555,6 +864,14 @@
       (declaredPermissions.indexOf('declarativeNetRequest') !== -1 ||
        declaredPermissions.indexOf('declarativeNetRequestWithHostAccess') !== -1)) {
     chrome.declarativeNetRequest = declarativeNetRequest;
+  }
+
+  // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/api/_api_features.json — the action namespace exists only for an extension whose manifest declares an action.
+  if (!contentScript &&
+      manifest.status === 'value' &&
+      manifest.value.action !== undefined &&
+      manifest.value.action !== null) {
+    chrome.action = action;
   }
 
   function testApiEnabled() {
@@ -1055,6 +1372,33 @@
         return;
       case 'permissions.removed':
         dispatch(permissions.onRemoved, [event.permissions]);
+        return;
+      case 'runtime.apiResponse':
+        resolvePending(event.requestId, event.error, event.response);
+        return;
+      // https://developer.chrome.com/docs/extensions/reference/api/tabs#events — the browser redacts each event per extension; a content script has no tabs namespace.
+      case 'tabs.created':
+        if (chrome.tabs !== undefined) dispatch(tabs.onCreated, [event.tab]);
+        return;
+      case 'tabs.updated':
+        if (chrome.tabs !== undefined) dispatch(tabs.onUpdated, [event.tabId, event.changeInfo, event.tab]);
+        return;
+      case 'tabs.removed':
+        if (chrome.tabs !== undefined) dispatch(tabs.onRemoved, [event.tabId, event.removeInfo]);
+        return;
+      case 'tabs.activated':
+        if (chrome.tabs !== undefined) {
+          dispatch(tabs.onActivated, [{
+            tabId: event.tabId,
+            windowId: event.windowId,
+          }]);
+        }
+        return;
+      case 'tabs.replaced':
+        if (chrome.tabs !== undefined) dispatch(tabs.onReplaced, [event.addedTabId, event.removedTabId]);
+        return;
+      case 'action.clicked':
+        if (chrome.action !== undefined) dispatch(action.onClicked, [event.tab]);
         return;
       case 'test.message':
         if (testApi !== null) {

@@ -120,6 +120,18 @@ interface types {
         lifetime: install-lifetime,
         source: string,
     }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action — the effective per-tab state layered over the global state, with the manifest defaults already applied.
+    record extension-action {
+        extension: string,
+        tab: option<u64>,
+        badge-text: string,
+        badge-background-color: option<list<u8>>,
+        badge-text-color: option<list<u8>>,
+        title: option<string>,
+        popup: option<string>,
+        enabled: bool,
+    }
 }
 
 interface host {
@@ -148,6 +160,7 @@ interface host {
 
 interface engine {
     use types.{
+        extension-action,
         extension-grant,
         extension-install-error,
         extension-missing-permissions,
@@ -576,6 +589,8 @@ interface engine {
         extensions: func() -> list<installed-extension>;
         /// https://developer.chrome.com/docs/extensions/reference/api/action
         trigger-extension-action: func(id: string, tab: u64) -> result<option<tab>, string>;
+        /// https://developer.chrome.com/docs/extensions/reference/api/action — the state the embedder draws, per tab when given one.
+        extension-action-view: func(id: string, tab: option<u64>) -> result<extension-action, string>;
         register-font: func(data: list<u8>) -> u32;
         complete-fetch: func(id: u64, outcome: result<fetch-response, fetch-error>) -> bool;
 

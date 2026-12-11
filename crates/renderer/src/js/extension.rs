@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 use crate::js::World;
 use crate::js::bridge;
 use crate::{
-    AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, ExtensionActionOptions,
-    ExtensionApiCall, ExtensionApiReply, ExtensionContext, I18nApiCall, Method, PermissionsApiCall,
-    PermissionsSet, RegexOptions, ResourceType, RuntimeApiCall, StorageApiCall, StorageAreaName,
-    StorageQuery, StructuredValue, TabActionCountUpdate, TestApiCall, TestMatchRequest,
-    UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
+    ActionApiCall, ActionColor, ActionIcon, ActionIconPath, AlarmCreateInfo, AlarmsApiCall,
+    DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall, ExtensionApiReply,
+    ExtensionContext, I18nApiCall, ImageFormat, Method, PermissionsApiCall, PermissionsSet,
+    RegexOptions, ResourceType, RuntimeApiCall, StorageApiCall, StorageAreaName, StorageQuery,
+    StructuredValue, TabActionCountUpdate, TabCreateProperties, TabMessageOptions, TabQuery,
+    TabStatus, TabUpdateProperties, TabsApiCall, TestApiCall, TestMatchRequest, UpdateRuleOptions,
+    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -73,6 +75,8 @@ fn parse_call(
         "alarms" => parse_alarms(ctx, method, args),
         "permissions" => parse_permissions(ctx, method, args),
         "declarativeNetRequest" => parse_declarative_net_request(ctx, method, args),
+        "tabs" => parse_tabs(ctx, method, args),
+        "action" => parse_action(ctx, method, args),
         "test" => parse_test(ctx, method, args),
         _ => Err(no_signature(ctx, namespace, method)),
     }
@@ -284,6 +288,306 @@ fn update_rule_options(value: Option<&Value>) -> Option<UpdateRuleOptions> {
             Some(Value::Array(values)) => values.iter().map(StructuredValue::from_json).collect(),
             Some(_) => return None,
         },
+    })
+}
+
+fn parse_tabs(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "tabs", method);
+    let call = match method {
+        "get" => TabsApiCall::Get {
+            tab_id: i64_arg(args, 0).ok_or_else(invalid)?,
+        },
+        "getCurrent" => TabsApiCall::GetCurrent,
+        "query" => TabsApiCall::Query {
+            query: tab_query(args.first()).ok_or_else(invalid)?,
+        },
+        "create" => TabsApiCall::Create {
+            properties: tab_create_properties(args.first()).ok_or_else(invalid)?,
+        },
+        "update" => TabsApiCall::Update {
+            tab_id: optional_i64(args.first()),
+            properties: tab_update_properties(args.get(1)).ok_or_else(invalid)?,
+        },
+        "remove" => TabsApiCall::Remove {
+            tab_ids: i64_list(args.first()).ok_or_else(invalid)?,
+        },
+        "reload" => TabsApiCall::Reload {
+            tab_id: optional_i64(args.first()),
+            bypass_cache: args.get(1).and_then(Value::as_bool).unwrap_or(false),
+        },
+        "sendMessage" => TabsApiCall::SendMessage {
+            tab_id: i64_arg(args, 0).ok_or_else(invalid)?,
+            message: structured(args.get(1).ok_or_else(invalid)?),
+            options: tab_message_options(args.get(2)).ok_or_else(invalid)?,
+        },
+        "connect" => TabsApiCall::Connect {
+            tab_id: i64_arg(args, 0).ok_or_else(invalid)?,
+            name: optional_string(args.get(1)),
+            frame_id: args.get(2).and_then(Value::as_f64).map(js_u64),
+            document_id: optional_string(args.get(3)),
+        },
+        "captureVisibleTab" => TabsApiCall::CaptureVisibleTab {
+            window_id: optional_i64(args.first()),
+            format: image_format(args.get(1)).ok_or_else(invalid)?,
+            quality: args
+                .get(2)
+                .and_then(Value::as_f64)
+                .map(|value| js_u8(value.clamp(0.0, 100.0))),
+        },
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::Tabs(call))
+}
+
+fn parse_action(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "action", method);
+    let call = match method {
+        "setBadgeText" => ActionApiCall::SetBadgeText {
+            tab_id: optional_i64(args.first()),
+            text: args.get(1).and_then(Value::as_str).map(str::to_owned),
+        },
+        "getBadgeText" => ActionApiCall::GetBadgeText {
+            tab_id: optional_i64(args.first()),
+        },
+        "setBadgeBackgroundColor" => ActionApiCall::SetBadgeBackgroundColor {
+            tab_id: optional_i64(args.first()),
+            color: action_color(args.get(1)).ok_or_else(invalid)?,
+        },
+        "getBadgeBackgroundColor" => ActionApiCall::GetBadgeBackgroundColor {
+            tab_id: optional_i64(args.first()),
+        },
+        "setBadgeTextColor" => ActionApiCall::SetBadgeTextColor {
+            tab_id: optional_i64(args.first()),
+            color: action_color(args.get(1)).ok_or_else(invalid)?,
+        },
+        "getBadgeTextColor" => ActionApiCall::GetBadgeTextColor {
+            tab_id: optional_i64(args.first()),
+        },
+        "setIcon" => ActionApiCall::SetIcon {
+            tab_id: optional_i64(args.first()),
+            icon: action_icon(args.get(1)).ok_or_else(invalid)?,
+        },
+        "setTitle" => ActionApiCall::SetTitle {
+            tab_id: optional_i64(args.first()),
+            title: string_arg(args, 1).ok_or_else(invalid)?,
+        },
+        "getTitle" => ActionApiCall::GetTitle {
+            tab_id: optional_i64(args.first()),
+        },
+        "setPopup" => ActionApiCall::SetPopup {
+            tab_id: optional_i64(args.first()),
+            popup: optional_string(args.get(1)).unwrap_or_default(),
+        },
+        "getPopup" => ActionApiCall::GetPopup {
+            tab_id: optional_i64(args.first()),
+        },
+        "enable" => ActionApiCall::Enable {
+            tab_id: optional_i64(args.first()),
+        },
+        "disable" => ActionApiCall::Disable {
+            tab_id: optional_i64(args.first()),
+        },
+        "isEnabled" => ActionApiCall::IsEnabled {
+            tab_id: optional_i64(args.first()),
+        },
+        "getUserSettings" => ActionApiCall::GetUserSettings,
+        "openPopup" => ActionApiCall::OpenPopup {
+            window_id: optional_i64(args.first()),
+        },
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::Action(call))
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs — a tab, window or frame id is a non-negative integral JavaScript number.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the binding validated the argument as a non-negative integral JavaScript number"
+)]
+fn js_u64(value: f64) -> u64 {
+    value as u64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the binding validated the argument as an integral JavaScript number"
+)]
+fn js_i64(value: f64) -> i64 {
+    value as i64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the binding clamped the channel to 0..=255 before converting"
+)]
+fn js_u8(value: f64) -> u8 {
+    value as u8
+}
+
+fn i64_arg(args: &[Value], index: usize) -> Option<i64> {
+    args.get(index).and_then(Value::as_f64).map(js_i64)
+}
+
+fn optional_i64(value: Option<&Value>) -> Option<i64> {
+    value.and_then(Value::as_f64).map(js_i64)
+}
+
+fn i64_list(value: Option<&Value>) -> Option<Vec<i64>> {
+    match value {
+        Some(Value::Number(number)) => Some(vec![js_i64(number.as_f64()?)]),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_f64().map(js_i64))
+            .collect(),
+        None | Some(_) => None,
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "an invalid filter and an absent filter are different answers"
+)]
+fn tab_status(value: Option<&Value>) -> Option<Option<TabStatus>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(name)) => TabStatus::parse(name).map(Some),
+        Some(_) => None,
+    }
+}
+
+fn tab_query(value: Option<&Value>) -> Option<TabQuery> {
+    let object = match value {
+        None | Some(Value::Null) => return Some(TabQuery::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return None,
+    };
+    Some(TabQuery {
+        active: optional_bool(object.get("active")),
+        pinned: optional_bool(object.get("pinned")),
+        audible: optional_bool(object.get("audible")),
+        muted: optional_bool(object.get("muted")),
+        highlighted: optional_bool(object.get("highlighted")),
+        frozen: optional_bool(object.get("frozen")),
+        discarded: optional_bool(object.get("discarded")),
+        auto_discardable: optional_bool(object.get("autoDiscardable")),
+        current_window: optional_bool(object.get("currentWindow")),
+        last_focused_window: optional_bool(object.get("lastFocusedWindow")),
+        status: tab_status(object.get("status"))?,
+        title: optional_string(object.get("title")),
+        url: match object.get("url") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(url)) => vec![url.clone()],
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?,
+            Some(_) => return None,
+        },
+        group_id: optional_i64(object.get("groupId")),
+        split_view_id: optional_i64(object.get("splitViewId")),
+        window_id: optional_i64(object.get("windowId")),
+        window_type: optional_string(object.get("windowType")),
+        index: optional_i64(object.get("index")),
+    })
+}
+
+fn tab_create_properties(value: Option<&Value>) -> Option<TabCreateProperties> {
+    let object = match value {
+        None | Some(Value::Null) => return Some(TabCreateProperties::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return None,
+    };
+    Some(TabCreateProperties {
+        window_id: optional_i64(object.get("windowId")),
+        index: optional_i64(object.get("index")),
+        url: optional_string(object.get("url")),
+        active: optional_bool(object.get("active")),
+        pinned: optional_bool(object.get("pinned")),
+        opener_tab_id: optional_i64(object.get("openerTabId")),
+    })
+}
+
+fn tab_update_properties(value: Option<&Value>) -> Option<TabUpdateProperties> {
+    let object = match value {
+        None | Some(Value::Null) => return Some(TabUpdateProperties::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return None,
+    };
+    Some(TabUpdateProperties {
+        url: optional_string(object.get("url")),
+        active: optional_bool(object.get("active")),
+        highlighted: optional_bool(object.get("highlighted")),
+        pinned: optional_bool(object.get("pinned")),
+        muted: optional_bool(object.get("muted")),
+        opener_tab_id: optional_i64(object.get("openerTabId")),
+        auto_discardable: optional_bool(object.get("autoDiscardable")),
+    })
+}
+
+fn tab_message_options(value: Option<&Value>) -> Option<TabMessageOptions> {
+    match value {
+        None | Some(Value::Null) => Some(TabMessageOptions::default()),
+        Some(Value::Object(object)) => Some(TabMessageOptions {
+            frame_id: object.get("frameId").and_then(Value::as_f64).map(js_u64),
+            document_id: optional_string(object.get("documentId")),
+        }),
+        Some(_) => None,
+    }
+}
+
+fn image_format(value: Option<&Value>) -> Option<ImageFormat> {
+    match value {
+        None | Some(Value::Null) => Some(ImageFormat::Png),
+        Some(Value::String(format)) => match format.as_str() {
+            "png" => Some(ImageFormat::Png),
+            "jpeg" => Some(ImageFormat::Jpeg),
+            _ => None,
+        },
+        Some(_) => None,
+    }
+}
+
+fn action_color(value: Option<&Value>) -> Option<ActionColor> {
+    match value {
+        Some(Value::Array(values)) => {
+            let channels: Vec<u8> = values
+                .iter()
+                .map(|value| value.as_f64().map(|number| js_u8(number.clamp(0.0, 255.0))))
+                .collect::<Option<Vec<_>>>()?;
+            match channels.as_slice() {
+                [red, green, blue] => Some(ActionColor::Rgba([*red, *green, *blue, 255])),
+                [red, green, blue, alpha] => Some(ActionColor::Rgba([*red, *green, *blue, *alpha])),
+                _ => None,
+            }
+        }
+        Some(Value::String(color)) => Some(ActionColor::Css(color.clone())),
+        None | Some(_) => None,
+    }
+}
+
+fn action_icon(value: Option<&Value>) -> Option<ActionIcon> {
+    let Some(Value::Object(object)) = value else {
+        return None;
+    };
+    let path = match object.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) => Some(ActionIconPath::Single(path.clone())),
+        Some(Value::Object(paths)) => Some(ActionIconPath::Sized(
+            paths
+                .iter()
+                .map(|(size, path)| Some((size.clone(), path.as_str()?.to_owned())))
+                .collect::<Option<BTreeMap<_, _>>>()?,
+        )),
+        Some(_) => return None,
+    };
+    Some(ActionIcon {
+        path,
+        image_data: object
+            .get("imageData")
+            .filter(|value| !value.is_null())
+            .map(structured),
     })
 }
 

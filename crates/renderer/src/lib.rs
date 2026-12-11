@@ -743,13 +743,15 @@ impl Fonts {
 }
 
 pub use extensions::{
-    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ContentScriptInjection,
-    ContentScriptRequest, DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall,
-    ExtensionApiEvent, ExtensionApiReply, ExtensionContext, I18nApiCall, InstallReason,
-    InstalledDetails, MessageSender, Method, PermissionsApiCall, PermissionsApiEvent,
-    PermissionsSet, RegexOptions, ResourceType, RuntimeApiCall, RuntimeApiEvent, StorageApiCall,
-    StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange, StructuredValue,
-    TabActionCountUpdate, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions,
+    ActionApiCall, ActionColor, ActionIcon, ActionIconPath, Alarm, AlarmCreateInfo, AlarmsApiCall,
+    AlarmsApiEvent, ContentScriptInjection, ContentScriptRequest, DeclarativeNetRequestApiCall,
+    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+    ExtensionContext, I18nApiCall, ImageFormat, InstallReason, InstalledDetails, MessageSender,
+    Method, PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, ResourceType,
+    RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName,
+    StorageQuery, StorageValueChange, StructuredValue, Tab, TabActionCountUpdate, TabChangeInfo,
+    TabCreateProperties, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
+    TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions,
     UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
 };
 pub use js::{Stop, TURN_SCRIPT_BUDGET};

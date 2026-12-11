@@ -870,9 +870,10 @@ impl Session {
             HostNotice::ExtensionEvent {
                 extension,
                 target,
+                frame,
                 event,
             } => {
-                self.queue_extension_event(&extension, target, &event);
+                self.queue_extension_event(&extension, target, frame, &event);
                 true
             }
             HostNotice::RegisterFont { bytes } => {
@@ -1181,12 +1182,13 @@ impl Session {
         &mut self,
         extension: &::extensions::ExtensionId,
         target: RendererAssignmentId,
+        frame: Option<FrameId>,
         event: &ExtensionApiEvent,
     ) {
         let Some(engine) = self.engines.get_mut(&target) else {
             return;
         };
-        for worker in engine.receive_extension_event(extension, event) {
+        for worker in engine.receive_extension_event(extension, frame, event) {
             engine.service_worker_extension_dispatched(worker);
         }
     }

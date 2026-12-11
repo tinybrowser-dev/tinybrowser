@@ -14,7 +14,7 @@ use crate::browser::TabRegistry;
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
-use crate::extension::{ExtensionCaller, ExtensionContextKind, extension_url};
+use crate::extension::{ExtensionCaller, ExtensionContextKind, TabsService, extension_url};
 use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
 use crate::site::Site;
@@ -26,7 +26,9 @@ use crate::wire::{
     ServiceWorkerNotice, ServiceWorkerReply, ServiceWorkerTarget, StorageCall, WebSocketCall,
     WebSocketOpen,
 };
-use ::extensions::{ExtensionApiCall, ExtensionApiReply, ExtensionContext, RuntimeApiCall};
+use ::extensions::{
+    ActionApiCall, ExtensionApiCall, ExtensionApiReply, ExtensionContext, RuntimeApiCall,
+};
 use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
 use rt::JoinHandle;
 use rt::timeout;
@@ -2501,6 +2503,10 @@ impl ServiceContext {
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api — the browser names the caller from the assignment's site and the frame it committed, never from a value the renderer supplies.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one dispatch point keeps the caller derivation and every extension API surface visible together"
+    )]
     fn extension_call(
         &self,
         assignment: &Arc<Assignment>,
@@ -2588,6 +2594,23 @@ impl ServiceContext {
             kind,
         };
         let reply = match call {
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never sees the browser's tab or action surface.
+            ExtensionApiCall::Tabs(_) | ExtensionApiCall::Action(_)
+                if kind == ExtensionContextKind::ContentScript =>
+            {
+                ExtensionApiReply::Error {
+                    message: "This API is not available to content scripts.".to_owned(),
+                }
+            }
+            ExtensionApiCall::Tabs(call) => TabsService {
+                registry: &self.tabs,
+                browser: &self.browser,
+                api: &self.extension_api,
+            }
+            .call(&caller, call),
+            ExtensionApiCall::Action(ActionApiCall::OpenPopup { window_id }) => {
+                self.open_action_popup(&caller, window_id)
+            }
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never opens the options page or reloads the extension.
             ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage)
                 if kind != ExtensionContextKind::ContentScript =>
@@ -2683,6 +2706,57 @@ impl ServiceContext {
             parent = self.tabs.frame_parent(tab, current);
         }
         None
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action#method-openPopup — the popup opens as a normal page tied to the active tab of the named window.
+    fn open_action_popup(
+        &self,
+        caller: &ExtensionCaller,
+        window_id: Option<i64>,
+    ) -> ExtensionApiReply {
+        let context = match window_id {
+            Some(window_id) => match self.tabs.window_context(window_id) {
+                Some(context) => context,
+                None => {
+                    return ExtensionApiReply::Error {
+                        message: format!("No window with id: {window_id}."),
+                    };
+                }
+            },
+            None => caller
+                .tab
+                .map_or_default(|tab| self.tabs.user_context(TabId::new(tab))),
+        };
+        let Some(tab) = self.tabs.active_tab(&context) else {
+            return ExtensionApiReply::Error {
+                message: "Could not find an active browser window.".to_owned(),
+            };
+        };
+        if self
+            .extension_api
+            .action_view(caller.extension, Some(tab))
+            .popup
+            .is_none()
+        {
+            return ExtensionApiReply::Error {
+                message: "Extension does not have a popup on the active tab.".to_owned(),
+            };
+        }
+        let browser = self.browser.clone();
+        let api = std::sync::Arc::clone(&self.extension_api);
+        let extension = caller.extension;
+        let assignment = caller.assignment;
+        let request_id = api.next_id();
+        rt::spawn(async move {
+            let reply = match browser.trigger_extension_action(extension, tab).await {
+                Ok(_) => ExtensionApiReply::Value(::extensions::StructuredValue::Null),
+                Err(error) => ExtensionApiReply::Error {
+                    message: error.to_string(),
+                },
+            };
+            api.respond(extension, assignment, request_id, reply);
+        });
+        ExtensionApiReply::Pending(request_id)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-openOptionsPage
@@ -3125,6 +3199,7 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
                 HostNotice::ExtensionEvent {
                     extension,
                     target: assignment,
+                    frame: None,
                     event,
                 },
                 Queue::Data,

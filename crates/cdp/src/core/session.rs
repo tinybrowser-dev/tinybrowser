@@ -113,7 +113,7 @@ struct DeferredReply {
 
 enum EventJob {
     Tab {
-        tab: TabHandle,
+        tab: Box<TabHandle>,
         session: Option<String>,
         event: TabEvent,
         timestamp: f64,
@@ -514,7 +514,7 @@ impl Session {
             Vec::new()
         };
         self.jobs.push_back(EventJob::Tab {
-            tab,
+            tab: Box::new(tab),
             session,
             event,
             timestamp,
@@ -722,7 +722,7 @@ impl Session {
                 event,
                 timestamp,
                 evaluations,
-            } => self.start_tab_job(tab, session, event, timestamp, evaluations),
+            } => self.start_tab_job(*tab, session, event, timestamp, evaluations),
             EventJob::Lifecycle(event) => self.start_lifecycle_job(event),
             EventJob::Prompt(event) => self.start_prompt_job(event),
         }

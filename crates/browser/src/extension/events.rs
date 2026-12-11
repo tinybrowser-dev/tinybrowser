@@ -4,9 +4,11 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ::extensions::{ExtensionApiEvent, ExtensionId};
 
+use crate::actor::TabId;
 use crate::wire::RendererAssignmentId;
 
-pub(crate) type ExtensionEventSink = Box<dyn Fn(&ExtensionApiEvent) -> bool + Send + Sync>;
+pub(crate) type ExtensionEventSink =
+    Box<dyn Fn(&ExtensionApiEvent, Option<renderer::FrameId>) -> bool + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct ExtensionEventHub {
@@ -17,6 +19,8 @@ pub(crate) struct ExtensionEventHub {
 struct Listener {
     extension: ExtensionId,
     assignment: RendererAssignmentId,
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a content-script listener belongs to the tab its assignment hosts, so the browser addresses one tab.
+    tab: Option<TabId>,
     sink: ExtensionEventSink,
 }
 
@@ -40,6 +44,7 @@ impl ExtensionEventHub {
         self: &Arc<Self>,
         extension: ExtensionId,
         assignment: RendererAssignmentId,
+        tab: Option<TabId>,
         sink: ExtensionEventSink,
     ) -> ExtensionEventSubscription {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -51,6 +56,7 @@ impl ExtensionEventHub {
                 Listener {
                     extension,
                     assignment,
+                    tab,
                     sink,
                 },
             );
@@ -74,6 +80,45 @@ impl ExtensionEventHub {
         source: Option<RendererAssignmentId>,
         event: &ExtensionApiEvent,
     ) -> usize {
+        self.deliver_filtered(extension, source, None, None, event)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — the event reaches only the contexts of the tab addressed, and only the frame the caller named.
+    pub(crate) fn broadcast_in_tab(
+        &self,
+        extension: ExtensionId,
+        tab: TabId,
+        frame: Option<renderer::FrameId>,
+        event: &ExtensionApiEvent,
+    ) -> usize {
+        self.deliver_filtered(extension, None, Some(tab), frame, event)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api — an API reply settles the exact context that awaited it.
+    pub(crate) fn deliver_to(
+        &self,
+        extension: ExtensionId,
+        assignment: RendererAssignmentId,
+        event: &ExtensionApiEvent,
+    ) -> bool {
+        let listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        listeners
+            .values()
+            .filter(|listener| listener.extension == extension && listener.assignment == assignment)
+            .any(|listener| (listener.sink)(event, None))
+    }
+
+    fn deliver_filtered(
+        &self,
+        extension: ExtensionId,
+        source: Option<RendererAssignmentId>,
+        tab: Option<TabId>,
+        frame: Option<renderer::FrameId>,
+        event: &ExtensionApiEvent,
+    ) -> usize {
         let mut saturated = Vec::new();
         let mut delivered = 0;
         {
@@ -88,8 +133,11 @@ impl ExtensionEventHub {
                 if Some(listener.assignment) == source {
                     continue;
                 }
+                if tab.is_some() && listener.tab != tab {
+                    continue;
+                }
                 delivered += 1;
-                if !(listener.sink)(event) {
+                if !(listener.sink)(event, frame) {
                     saturated.push(*id);
                 }
             }

@@ -1140,6 +1140,9 @@ impl MainNavigationReports {
 }
 
 pub(crate) struct NewTab {
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-create
+    pub(crate) active: bool,
+    pub(crate) index: Option<i64>,
     pub(crate) user_context: UserContextId,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-name
     pub(crate) name: Option<renderer::ContextName>,
@@ -1164,6 +1167,8 @@ pub(crate) struct NewTab {
 impl NewTab {
     pub(crate) fn browser_created(user_context: UserContextId) -> Self {
         Self {
+            active: true,
+            index: None,
             user_context,
             name: None,
             opener: None,
@@ -1365,6 +1370,7 @@ impl Tab {
             self.record_event(TabEvent::DomContentLoaded).await;
             self.record_event(TabEvent::Load).await;
             self.history.set_current_title(String::new());
+            let _ = self.tabs.set_title(self.id, String::new());
             return Ok(());
         }
         let previous_main = self.tabs.main_document(self.id);
@@ -1384,7 +1390,8 @@ impl Tab {
             return Err(error);
         }
         let title = self.document_title(FrameId::MAIN).await;
-        self.history.set_current_title(title);
+        self.history.set_current_title(title.clone());
+        let _ = self.tabs.set_title(self.id, title);
         Ok(())
     }
 
@@ -1513,7 +1520,8 @@ impl Tab {
         }
         self.advance_document_url(url.into_url())?;
         let title = self.document_title(FrameId::MAIN).await;
-        self.history.set_current_title(title);
+        self.history.set_current_title(title.clone());
+        let _ = self.tabs.set_title(self.id, title);
         self.record_event(TabEvent::Navigated).await;
         Ok(())
     }
@@ -2144,7 +2152,8 @@ impl Tab {
         }
         self.navigation_failed = false;
         let title = self.document_title(FrameId::MAIN).await;
-        self.history.set_current_title(title);
+        self.history.set_current_title(title.clone());
+        let _ = self.tabs.set_title(self.id, title);
         true
     }
 
@@ -2527,7 +2536,8 @@ impl Tab {
             return None;
         }
         let title = self.document_title(FrameId::MAIN).await;
-        self.history.set_current_title(title);
+        self.history.set_current_title(title.clone());
+        let _ = self.tabs.set_title(self.id, title);
         Some(body)
     }
 
@@ -3202,7 +3212,31 @@ impl Tab {
     }
 
     async fn record_event(&self, event: TabEvent) {
+        self.note_tab_change(&event);
         let _result = self.events.notify(event, Queue::Data).await;
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onUpdated — main-frame navigation and load drive the tab's status and URL.
+    fn note_tab_change(&self, event: &TabEvent) {
+        match event {
+            TabEvent::NavigationBegan {
+                frame: FrameId::MAIN,
+                url,
+            } => {
+                let _ = self.tabs.begin_navigation(self.id, url);
+            }
+            TabEvent::SameDocumentNavigation {
+                frame: FrameId::MAIN,
+                url,
+                ..
+            } => {
+                let _ = self.tabs.set_main_url(self.id, url.clone());
+            }
+            TabEvent::Load | TabEvent::LoadStopped | TabEvent::NavigationFailed(_) => {
+                let _ = self.tabs.finish_navigation(self.id);
+            }
+            _ => {}
+        }
     }
 
     fn waiting_for_load(&self) -> bool {

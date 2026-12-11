@@ -185,13 +185,16 @@ impl Assignment {
         }
         let process = Arc::clone(&self.process);
         let id = self.id;
+        let tab = self.tab();
         let subscription = self.partition.extensions.hub().subscribe(
             extension,
             id,
-            Box::new(move |event| {
+            tab,
+            Box::new(move |event, frame| {
                 process.notify_lossy(HostNotice::ExtensionEvent {
                     extension,
                     target: id,
+                    frame,
                     event: event.clone(),
                 })
             }),
@@ -425,10 +428,12 @@ impl AssignmentRegistry {
                         partition.extensions.hub().subscribe(
                             extension,
                             id,
-                            Box::new(move |event| {
+                            None,
+                            Box::new(move |event, frame| {
                                 process.notify_lossy(HostNotice::ExtensionEvent {
                                     extension,
                                     target: id,
+                                    frame,
                                     event: event.clone(),
                                 })
                             }),
