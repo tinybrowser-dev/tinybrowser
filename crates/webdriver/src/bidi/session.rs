@@ -21,6 +21,11 @@ pub(crate) async fn status(state: &Arc<BidiState>) -> BidiResult {
 
 // https://w3c.github.io/webdriver-bidi/#command-session-new
 pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    if state.has_session().await {
+        return Err(BidiError::session_not_created(
+            "this connection already has a session",
+        ));
+    }
     let matched = match process_capabilities(params) {
         Ok(caps) => caps,
         Err(CapabilityError::InvalidArgument(msg)) => return Err(BidiError::invalid_argument(msg)),
