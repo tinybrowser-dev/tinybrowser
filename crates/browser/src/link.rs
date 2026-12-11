@@ -627,8 +627,8 @@ struct DialTask {
 impl DialTask {
     async fn race(&mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
         let top_frame = self
-            .tabs
-            .frame_url(self.tab_id, FrameId::MAIN)
+            .tab_id
+            .and_then(|tab_id| self.tabs.frame_url(tab_id, FrameId::MAIN))
             .and_then(|url| Url::parse(&url).ok());
         tokio::select! {
             biased;
@@ -734,7 +734,7 @@ impl DialTask {
                     let initiator = crate::network::origin_url(&self.initiator);
                     let top_frame = self
                         .tabs
-                        .frame_url(self.tab_id, FrameId::MAIN)
+                        .frame_url(tab_id, FrameId::MAIN)
                         .and_then(|url| Url::parse(&url).ok());
                     let resource_type = if frame == FrameId::MAIN {
                         dnr::ResourceType::MainFrame
@@ -749,7 +749,7 @@ impl DialTask {
                         top_frame.as_ref(),
                         Some(frame),
                     );
-                    let parent = self.tabs.parent_of(self.tab_id, frame);
+                    let parent = self.tabs.parent_of(tab_id, frame);
                     self.network.dnr_record_document(
                         frame,
                         parent,
