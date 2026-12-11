@@ -1,3 +1,4 @@
+use ::extensions::ExtensionId;
 use renderer::SerializedOrigin;
 use url::Url;
 
@@ -6,12 +7,17 @@ use crate::actor::TabId;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Site {
     Tuple(net::Site),
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — every installed extension is its own site
+    Extension(ExtensionId),
     Opaque(TabId),
 }
 
 impl Site {
     #[must_use]
     pub(crate) fn for_url(url: &Url) -> Option<Self> {
+        if url.scheme() == crate::extension::EXTENSION_SCHEME {
+            return crate::extension::parse_extension_url(url).map(|url| Self::Extension(url.id));
+        }
         if url.scheme() == "http" || url.scheme() == "https" {
             net::site(url).map(Self::Tuple)
         } else {
@@ -21,7 +27,9 @@ impl Site {
 
     #[must_use]
     pub(crate) fn for_origin(origin: &url::Origin) -> Option<Self> {
-        net::site_for_origin(origin).map(Self::Tuple)
+        crate::extension::extension_id_of_origin(origin)
+            .map(Self::Extension)
+            .or_else(|| net::site_for_origin(origin).map(Self::Tuple))
     }
 
     #[must_use]
@@ -33,7 +41,7 @@ impl Site {
     pub(crate) fn as_partition_key(&self) -> Option<String> {
         match self {
             Self::Tuple(site) => Some(site.to_string()),
-            Self::Opaque(_) => None,
+            Self::Extension(_) | Self::Opaque(_) => None,
         }
     }
 
@@ -41,7 +49,11 @@ impl Site {
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
     #[must_use]
     pub(crate) fn allows_url(&self, url: &Url) -> bool {
-        match url.origin() {
+        if url.scheme() == crate::extension::EXTENSION_SCHEME {
+            return crate::extension::parse_extension_url(url)
+                .is_some_and(|parsed| self.allows_extension(parsed.id));
+        }
+        match web_origin::from_url(url) {
             origin @ url::Origin::Tuple(..) => self.allows_origin(&origin),
             url::Origin::Opaque(_) => {
                 matches!(self, Self::Opaque(_)) && matches!(url.scheme(), "about" | "blob" | "data")
@@ -68,10 +80,15 @@ impl Site {
 
     #[must_use]
     pub(crate) fn allows_origin(&self, origin: &url::Origin) -> bool {
-        let Self::Tuple(locked) = self else {
-            return false;
-        };
-        net::site_for_origin(origin).is_some_and(|site| site == *locked)
+        match self {
+            Self::Tuple(locked) => net::site_for_origin(origin).is_some_and(|site| site == *locked),
+            Self::Extension(id) => crate::extension::extension_id_of_origin(origin) == Some(*id),
+            Self::Opaque(_) => false,
+        }
+    }
+
+    fn allows_extension(&self, id: ExtensionId) -> bool {
+        matches!(self, Self::Extension(locked) if *locked == id)
     }
 }
 
@@ -205,5 +222,37 @@ mod tests {
 
     fn claim(spec: &str) -> SerializedOrigin {
         SerializedOrigin::parse(spec).expect("a serialized origin")
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+    #[test]
+    fn an_extension_is_its_own_site() {
+        let id = ::extensions::ExtensionId::parse("abcdefghijklmnopabcdefghijklmnop").expect("id");
+        let url = Url::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html")
+            .expect("url");
+        let site = Site::for_url(&url).expect("site");
+        assert_eq!(site, Site::Extension(id));
+        assert_eq!(site.as_partition_key(), None);
+        assert!(
+            site.allows_url(
+                &Url::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/other.js")
+                    .expect("url")
+            )
+        );
+        assert!(
+            !site.allows_url(
+                &Url::parse("chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba/other.js")
+                    .expect("url")
+            ),
+            "an installed extension cannot be reached by another extension's process"
+        );
+        assert!(!site.allows_url(&Url::parse("https://a.example.test/").expect("url")));
+
+        let origin = web_origin::from_url(&url);
+        assert_eq!(Site::for_origin(&origin), Some(Site::Extension(id)));
+        assert_eq!(
+            site.authorize_origin(&claim(&web_origin::serialize(&origin))),
+            Some(origin)
+        );
     }
 }

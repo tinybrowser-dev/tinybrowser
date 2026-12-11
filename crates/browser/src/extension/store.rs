@@ -1,0 +1,158 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use ::extensions::{ExtensionId, ExtensionPackage};
+
+use super::grant::GrantedPermissions;
+
+// https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world — an unpacked install lasts the session; a profile install reloads on start
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallLifetime {
+    Persistent,
+    Session,
+}
+
+#[derive(Clone)]
+pub(crate) struct StoredExtension {
+    pub(crate) package: Arc<ExtensionPackage>,
+    pub(crate) granted: GrantedPermissions,
+    pub(crate) lifetime: InstallLifetime,
+}
+
+#[derive(Clone)]
+pub(crate) struct PersistentExtension {
+    pub(crate) id: ExtensionId,
+    pub(crate) package: Arc<ExtensionPackage>,
+    pub(crate) granted: GrantedPermissions,
+}
+
+#[derive(Default)]
+pub(crate) struct ExtensionState {
+    records: RwLock<BTreeMap<ExtensionId, StoredExtension>>,
+    dirty: AtomicBool,
+}
+
+impl ExtensionState {
+    pub(crate) fn insert(&self, stored: StoredExtension) -> Option<StoredExtension> {
+        let id = stored.package.id();
+        self.mark_dirty();
+        self.records
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, stored)
+    }
+
+    pub(crate) fn insert_loaded(&self, stored: StoredExtension) {
+        let id = stored.package.id();
+        self.records
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, stored);
+    }
+
+    pub(crate) fn remove(&self, id: ExtensionId) -> Option<StoredExtension> {
+        let removed = self
+            .records
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        if removed.is_some() {
+            self.mark_dirty();
+        }
+        removed
+    }
+
+    pub(crate) fn get(&self, id: ExtensionId) -> Option<StoredExtension> {
+        self.records
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+    }
+
+    pub(crate) fn installed(&self) -> Vec<StoredExtension> {
+        self.records
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn persistent(&self) -> Vec<PersistentExtension> {
+        self.records
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, stored)| stored.lifetime == InstallLifetime::Persistent)
+            .map(|(id, stored)| PersistentExtension {
+                id: *id,
+                package: Arc::clone(&stored.package),
+                granted: stored.granted.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_clean(&self) {
+        self.dirty.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{ExtensionState, InstallLifetime, StoredExtension};
+    use crate::extension::grant::GrantedPermissions;
+    use crate::extension::test_support::{package, test_id};
+
+    fn stored(lifetime: InstallLifetime) -> StoredExtension {
+        StoredExtension {
+            package: Arc::new(package()),
+            granted: GrantedPermissions::none(),
+            lifetime,
+        }
+    }
+
+    #[test]
+    fn a_session_install_is_visible_but_not_persistent() {
+        let state = ExtensionState::default();
+        state.insert(stored(InstallLifetime::Session));
+        state.mark_clean();
+        assert_eq!(state.installed().len(), 1);
+        assert!(state.persistent().is_empty());
+    }
+
+    #[test]
+    fn install_and_removal_ask_for_a_profile_write() {
+        let state = ExtensionState::default();
+        state.mark_clean();
+        state.insert(stored(InstallLifetime::Persistent));
+        assert!(state.is_dirty());
+        state.mark_clean();
+        assert!(state.remove(test_id()).is_some());
+        assert!(
+            state.is_dirty(),
+            "removing an extension rewrites the profile"
+        );
+        assert!(state.get(test_id()).is_none());
+    }
+
+    #[test]
+    fn a_reload_insert_does_not_ask_for_a_write() {
+        let state = ExtensionState::default();
+        state.mark_clean();
+        state.insert_loaded(stored(InstallLifetime::Persistent));
+        assert!(!state.is_dirty());
+        assert_eq!(state.persistent().len(), 1);
+    }
+}

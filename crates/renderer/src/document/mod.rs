@@ -1559,7 +1559,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     fn commit_document_url(&mut self, url: Url, origin: Option<url::Origin>) {
-        let new_origin = origin.clone().unwrap_or_else(|| url.origin());
+        let new_origin = origin.clone().unwrap_or_else(|| web_origin::from_url(&url));
         let frame = self.frame;
         let previous = self.world.borrow().doc().origin.clone();
         let first_document = !self.committed;
@@ -3504,7 +3504,10 @@ impl Document {
             .resolve_frame_url(spec)
             .ok_or_else(|| TabError::InvalidUrl { spec: spec.into() })?;
         // https://fetch.spec.whatwg.org/#scheme-fetch
-        if url.scheme() != "http" && url.scheme() != "https" && url.scheme() != "data" {
+        if !matches!(
+            url.scheme(),
+            "http" | "https" | "data" | web_origin::EXTENSION_SCHEME
+        ) {
             return Err(TabError::InvalidUrl { spec: spec.into() });
         }
         Ok(url)
@@ -3541,7 +3544,7 @@ impl Document {
         if !outcome.crossed_origin {
             return true;
         }
-        let origin = self.world.borrow().doc().origin.ascii_serialization();
+        let origin = web_origin::serialize(&self.world.borrow().doc().origin);
         outcome.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("timing-allow-origin")
                 && value.split(',').any(|part| {
@@ -3629,7 +3632,10 @@ impl Document {
         let url = Url::parse(spec)
             .or_else(|_| base.join(spec))
             .map_err(|_| TabError::InvalidUrl { spec: spec.into() })?;
-        if !matches!(url.scheme(), "http" | "https" | "data") {
+        if !matches!(
+            url.scheme(),
+            "http" | "https" | "data" | web_origin::EXTENSION_SCHEME
+        ) {
             return Err(TabError::InvalidUrl { spec: spec.into() });
         }
         Ok(url)

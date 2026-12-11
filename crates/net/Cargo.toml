@@ -48,6 +48,7 @@ tokio = { version = "1.53", default-features = false, features = ["io-util"] }
 tower-service = { version = "0.3", optional = true }
 async-compression = { version = "0.4", features = ["tokio", "gzip", "deflate", "zlib", "brotli"] }
 cookies = { workspace = true }
+web-origin = { workspace = true }
 enumerated = { workspace = true }
 rt = { workspace = true }
 secure-context = { workspace = true }

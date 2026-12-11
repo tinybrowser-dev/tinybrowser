@@ -117,7 +117,7 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
         let id = object_url_id().ok_or(ObjectUrlError::EntropyUnavailable)?;
         let (serialized, stored_origin) = match origin {
             Some(origin @ url::Origin::Tuple(..)) => {
-                (origin.ascii_serialization(), BlobOrigin::Tuple(origin))
+                (web_origin::serialize(&origin), BlobOrigin::Tuple(origin))
             }
             Some(url::Origin::Opaque(_)) | None => {
                 ("null".to_owned(), BlobOrigin::Opaque { owner, scope })

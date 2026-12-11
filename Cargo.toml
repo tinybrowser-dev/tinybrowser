@@ -20,6 +20,7 @@ members = [
     "crates/rt",
     "crates/secure-context",
     "crates/server",
+    "crates/web-origin",
     "crates/webstorage",
     "crates/wasm",
     "crates/webdriver",
@@ -44,6 +45,7 @@ cookies = { path = "crates/cookies" }
 dial = { path = "crates/dial" }
 dom = { path = "crates/dom" }
 enumerated = { path = "crates/enumerated" }
+extensions = { path = "crates/extensions" }
 logging = { path = "crates/logging" }
 # The fetch core. `native` adds the hyper/native-tls socket transport; only a
 # host with sockets enables it, so the core alone builds for wasm.
@@ -54,6 +56,7 @@ wpt-report = { path = "tools/wpt-report" }
 secure-context = { path = "crates/secure-context" }
 server = { path = "crates/server" }
 webdriver = { path = "crates/webdriver" }
+web-origin = { path = "crates/web-origin" }
 webstorage = { path = "crates/webstorage" }
 # `[patch.crates-io]` supplies the fork path.
 html5ever = "0.40"
@@ -117,6 +120,7 @@ rustix = { version = "1.1", features = ["process"] }
 # The process-level tests read the built-in identity so a version bump does not
 # leave an assertion naming the old build.
 net = { workspace = true, features = ["native"] }
+extensions = { workspace = true }
 # The TLS tests serve a real certificate, so `--tls-ca` has something to trust.
 native-tls = "0.2"
 # The BiDi smoke test speaks the same websocket protocol clients use.

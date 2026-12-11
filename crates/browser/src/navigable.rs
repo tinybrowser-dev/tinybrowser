@@ -58,8 +58,10 @@ impl fmt::Display for NavigableUrl {
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — UA-defined navigable scheme set
 fn supported_navigation_scheme(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https" | "data" | "blob")
-        || (url.scheme() == "about" && url.path() == "blank")
+    matches!(
+        url.scheme(),
+        "http" | "https" | "data" | "blob" | web_origin::EXTENSION_SCHEME
+    ) || (url.scheme() == "about" && url.path() == "blank")
 }
 
 #[cfg(test)]

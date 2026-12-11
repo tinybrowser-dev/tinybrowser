@@ -219,6 +219,7 @@ pub(crate) struct NetworkContext {
     broker: Arc<NetworkBroker>,
     user_context: crate::context::UserContextId,
     emulation: Arc<crate::context::ContextEmulation>,
+    extensions: Arc<crate::extension::ExtensionRegistry>,
 }
 
 impl NetworkContext {
@@ -228,6 +229,7 @@ impl NetworkContext {
         broker: Arc<NetworkBroker>,
         user_context: crate::context::UserContextId,
         emulation: Arc<crate::context::ContextEmulation>,
+        extensions: Arc<crate::extension::ExtensionRegistry>,
     ) -> Self {
         if options.timeout_per_call.is_none() {
             options.timeout_per_call = Some(dial::PAGE_FETCH_TIMEOUT);
@@ -242,6 +244,7 @@ impl NetworkContext {
             broker,
             user_context,
             emulation,
+            extensions,
         }
     }
 
@@ -259,6 +262,7 @@ impl NetworkContext {
             tab_id: None,
             overrides: Arc::new(Mutex::new(net::RequestOverrides::default())),
             emulation: Arc::clone(&self.emulation),
+            extensions: Arc::clone(&self.extensions),
         }
     }
 
@@ -307,6 +311,7 @@ pub(crate) struct TabNetworkHandle {
     tab_id: Option<TabId>,
     overrides: Arc<Mutex<net::RequestOverrides>>,
     emulation: Arc<crate::context::ContextEmulation>,
+    extensions: Arc<crate::extension::ExtensionRegistry>,
 }
 
 impl TabNetworkHandle {
@@ -455,6 +460,9 @@ impl TabNetworkHandle {
                     .fetch_error(meta, url, "net::ERR_BLOCKED_BY_CLIENT");
             }
             return Err(DialFailure::Cancelled);
+        }
+        if url.scheme() == crate::extension::EXTENSION_SCHEME {
+            return self.extension_navigation(url, source, request_meta);
         }
         let mut prepared = match self
             .intercept_before_nav(request_meta.as_mut(), url, source, deadline)
@@ -762,6 +770,118 @@ impl TabNetworkHandle {
         }
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — the browser answers a chrome-extension navigation from the installed package
+    fn extension_navigation(
+        &self,
+        url: &Url,
+        source: Option<&NavigationInitiator>,
+        request_meta: Option<RequestMeta>,
+    ) -> Result<NavOutcome, DialFailure> {
+        let requester = crate::extension::ExtensionRequester::from_initiator(
+            source.map(|source| &source.origin),
+        );
+        let served = match self.extensions.serve(url, &requester) {
+            Ok(served) => served,
+            Err(error) => {
+                if let Some(ref meta) = request_meta {
+                    self.broker.emit_before_request_unblocked(meta);
+                    self.broker.fetch_error(meta, url, error.net_error());
+                }
+                logging::debug!(
+                    target: "browser::net",
+                    "extension navigation failed for {}: {error}",
+                    crate::actor::log_url(url)
+                );
+                return Err(DialFailure::Cancelled);
+            }
+        };
+        if let Some(ref meta) = request_meta {
+            self.emit_extension_response(meta, url, &served.headers, &served.body);
+        }
+        let head = renderer::ResponseHead::http(
+            200,
+            url.clone(),
+            Some(served.content_type),
+            &served.headers,
+            net::AddressSpace::Local,
+        );
+        Ok(NavOutcome {
+            head,
+            body: NavBody::Bytes(served.body),
+            status: 200,
+            status_text: "OK".to_owned(),
+            final_url: url.clone(),
+            headers: served.headers,
+            request_meta,
+            _permit: None,
+        })
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — the browser answers a chrome-extension subresource from the installed package
+    fn extension_dial(
+        &self,
+        request: &DialRequest,
+        initiator: &url::Origin,
+        request_meta: Option<&RequestMeta>,
+    ) -> Result<DialOutcome, DialFailure> {
+        let requester = crate::extension::ExtensionRequester::from_initiator(Some(initiator));
+        let served = match self.extensions.serve(&request.url, &requester) {
+            Ok(served) => served,
+            Err(error) => {
+                if let Some(meta) = request_meta {
+                    self.broker.emit_before_request_unblocked(meta);
+                    self.broker
+                        .fetch_error(meta, &request.url, error.net_error());
+                }
+                logging::debug!(
+                    target: "browser::net",
+                    "extension request failed for {}: {error}",
+                    crate::actor::log_url(&request.url)
+                );
+                return Err(DialFailure::Cancelled);
+            }
+        };
+        if let Some(meta) = request_meta {
+            self.emit_extension_response(meta, &request.url, &served.headers, &served.body);
+        }
+        Ok(DialOutcome {
+            status: 200,
+            status_text: "OK".to_owned(),
+            final_url: request.url.clone(),
+            final_method: request.method.clone(),
+            content_type: Some(served.content_type),
+            headers: served.headers,
+            body: ResponseBody::Bytes(served.body),
+            response_type: net::cors::ResponseType::Basic,
+            crossed_origin: served.crossed_origin,
+            redirect_count: 0,
+            cookies_stored: false,
+            referrer: None,
+            address_space: net::AddressSpace::Local,
+        })
+    }
+
+    fn emit_extension_response(
+        &self,
+        meta: &RequestMeta,
+        url: &Url,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) {
+        let response = ResponseMeta {
+            url: url.clone(),
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: headers.to_vec(),
+            mime_type: mime_from_headers(headers),
+            from_cache: false,
+        };
+        self.broker.emit_before_request_unblocked(meta);
+        self.broker.emit_response_started_unblocked(meta, &response);
+        self.broker.record_body(meta.request_id, meta.tab, body);
+        self.broker.response_completed(meta, &response, body.len());
+    }
+
     fn synthetic_nav_outcome(
         &self,
         request: &net::Request,
@@ -847,6 +967,9 @@ impl TabNetworkHandle {
     ) -> Result<DialOutcome, DialFailure> {
         let started = Instant::now();
         let (mut request_meta, _keepalive) = self.begin_dial(request)?;
+        if request.url.scheme() == crate::extension::EXTENSION_SCHEME {
+            return self.extension_dial(request, initiator, request_meta.as_ref());
+        }
         let dial_initiator = dial::Initiator {
             origin: initiator,
             space: initiator_space,
@@ -1815,12 +1938,20 @@ mod tests {
     fn context() -> NetworkContext {
         let options = AgentOptions::default();
         let transport = net::native_transport(&net::NativeOptions::default());
+        let extensions = Arc::new(
+            crate::extension::ExtensionRegistry::open(
+                Arc::new(crate::profile::store::MemoryProfileStorage),
+                net::Agent::with_transport(options.clone(), Arc::clone(&transport)),
+            )
+            .expect("extension registry"),
+        );
         NetworkContext::new(
             options,
             transport,
             Arc::new(NetworkBroker::new()),
             crate::context::UserContextId::default_context(),
             Arc::new(crate::context::ContextEmulation::default()),
+            extensions,
         )
     }
 

@@ -300,6 +300,32 @@ impl BrowserHandle {
         Ok(())
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    pub async fn install_extension(
+        &self,
+        source: crate::extension::ExtensionInstallSource,
+        granted: crate::extension::GrantedPermissions,
+        lifetime: crate::extension::InstallLifetime,
+    ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
+        self.context
+            .extensions()
+            .install(source, granted, lifetime)
+            .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+    pub fn uninstall_extension(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<(), crate::extension::ExtensionUninstallError> {
+        self.context.extensions().uninstall(id)
+    }
+
+    #[must_use]
+    pub fn extensions(&self) -> Vec<crate::extension::InstalledExtension> {
+        self.context.extensions().installed()
+    }
+
     #[must_use]
     pub fn open_automation_session(&self) -> AutomationSession {
         let raw = self.next_automation_session.fetch_add(1, Ordering::Relaxed);

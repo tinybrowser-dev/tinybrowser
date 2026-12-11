@@ -352,7 +352,10 @@ impl Document {
         root_checked: bool,
     ) -> Result<(), ()> {
         let url = &key.url;
-        if url.scheme() != "http" && url.scheme() != "https" {
+        if !matches!(
+            url.scheme(),
+            "http" | "https" | web_origin::EXTENSION_SCHEME
+        ) {
             return Err(());
         }
         let (inputs, delays_load) = {

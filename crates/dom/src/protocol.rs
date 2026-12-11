@@ -1794,7 +1794,7 @@ impl Serialize for TargetOrigin {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Any => serializer.serialize_str("*"),
-            Self::Exact(origin) => serializer.serialize_str(&origin.ascii_serialization()),
+            Self::Exact(origin) => serializer.serialize_str(&net::serialize_origin(origin)),
         }
     }
 }

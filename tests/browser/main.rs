@@ -5,6 +5,7 @@ mod crossorigin;
 mod csp;
 mod cssom_style;
 mod daemon;
+mod extensions;
 mod fixture;
 mod fonts;
 mod forms;

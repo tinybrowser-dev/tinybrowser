@@ -10,6 +10,7 @@ use url::Url;
 use crate::actor::TabId;
 use crate::broadcast::RendererEventHub;
 use crate::emulation::{EmulationConfig, EmulationUpdate, Target};
+use crate::extension::ExtensionRegistry;
 use crate::intercept::NetworkBroker;
 use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
 use crate::profile::store::ProfileStorage;
@@ -315,6 +316,7 @@ pub(crate) struct BrowserContext {
     base_network: net::AgentOptions,
     transport: TransportConfig,
     broker: Arc<NetworkBroker>,
+    extensions: Arc<ExtensionRegistry>,
     default_partition: Arc<StoragePartition>,
     ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
     next_user_context: AtomicU64,
@@ -335,6 +337,17 @@ impl BrowserContext {
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
         let default_transport = transport.build();
+        let extensions = Arc::new(ExtensionRegistry::open(
+            Arc::clone(&store),
+            net::Agent::with_transport(
+                {
+                    let mut options = network_options.clone();
+                    options.cookie_jar = None;
+                    options
+                },
+                transport.build(),
+            ),
+        )?);
         let config = Arc::new(RwLock::new(EmulationConfig::default()));
         let emulation = Arc::new(ContextEmulation::new(
             UserContextId::default_context(),
@@ -347,6 +360,7 @@ impl BrowserContext {
             Arc::clone(&broker),
             UserContextId::default_context(),
             Arc::clone(&emulation),
+            Arc::clone(&extensions),
         );
         let identity = network.identity();
         let local_storage = Arc::new(StorageAreas::default());
@@ -358,6 +372,7 @@ impl BrowserContext {
             base_network: network_options,
             transport,
             broker,
+            extensions,
             default_partition: Arc::new(StoragePartition {
                 network,
                 identity,
@@ -426,6 +441,7 @@ impl BrowserContext {
             Arc::clone(&self.broker),
             id.clone(),
             Arc::clone(&emulation),
+            Arc::clone(&self.extensions),
         );
         self.ephemeral
             .write()
@@ -636,6 +652,11 @@ impl BrowserContext {
         let local_storage = Arc::clone(&self.default_partition.services.local_storage);
         let indexed_db = Arc::clone(&self.default_partition.services.indexed_db);
         crate::profile::save::persist(store, cookies, local_storage, indexed_db).await
+    }
+
+    #[must_use]
+    pub(crate) fn extensions(&self) -> &Arc<ExtensionRegistry> {
+        &self.extensions
     }
 
     #[must_use]

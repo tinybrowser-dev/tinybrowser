@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 // https://html.spec.whatwg.org/multipage/webstorage.html#disk-space-2 — spec leaves quota to the user agent; tinybrowser uses 5 MiB per origin, 64 MiB aggregate, 16 MiB per tab session.
 pub const STORAGE_QUOTA_BYTES: usize = 5 * 1024 * 1024;
@@ -65,8 +64,7 @@ impl StorageKey {
         if spec == "null" {
             return None;
         }
-        let parsed = Url::parse(spec).ok()?;
-        Self::from_origin(&parsed.origin())
+        Self::from_origin(&web_origin::parse(spec)?)
     }
 
     #[must_use]
@@ -77,7 +75,7 @@ impl StorageKey {
 
 impl fmt::Display for StorageKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0.ascii_serialization())
+        formatter.write_str(&web_origin::serialize(&self.0))
     }
 }
 

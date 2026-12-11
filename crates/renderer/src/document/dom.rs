@@ -508,7 +508,7 @@ impl Document {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-getStorageKey
     fn dom_storage_key(&self) -> DomReply {
-        let key = self.world.borrow().doc().origin.ascii_serialization();
+        let key = web_origin::serialize(&self.world.borrow().doc().origin);
         DomReply::StorageKey { key }
     }
 

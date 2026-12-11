@@ -537,7 +537,7 @@ impl TabRegistry {
         main: &crate::site::Site,
     ) -> HashSet<crate::site::Site> {
         let mut sites = HashSet::new();
-        if matches!(main, crate::site::Site::Tuple(_)) {
+        if !matches!(main, crate::site::Site::Opaque(_)) {
             sites.insert(main.clone());
         }
         if let Some(record) = self.lock().get(&tab) {

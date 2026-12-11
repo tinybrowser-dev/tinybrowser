@@ -241,7 +241,7 @@ pub struct RequestCheck<'a> {
 // https://w3c.github.io/webappsec-csp/#violation-blocked-uri
 // https://crbug.com/633306
 fn blocked_uri(origin: &Origin, effective: Effective, url: &Url) -> String {
-    if effective == Effective::FrameSrc && url.origin() != *origin {
+    if effective == Effective::FrameSrc && crate::origin_from_url(url) != *origin {
         let port = url
             .port_or_known_default()
             .map_or_else(String::new, |port| format!(":{port}"));
@@ -1247,7 +1247,7 @@ fn self_matches(url: &Url, origin: &Origin, document_url: &Url) -> bool {
 
 fn same_origin(url: &Url, origin: &Origin, document_url: &Url) -> bool {
     match origin {
-        Origin::Tuple(..) => url.origin() == *origin,
+        Origin::Tuple(..) => crate::origin_from_url(url) == *origin,
         Origin::Opaque(_) => {
             let mut left = url.clone();
             left.set_fragment(None);

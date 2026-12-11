@@ -2376,7 +2376,10 @@ impl Engine {
         if self.runtime.shared.lock().tree.parent(child).is_none() {
             return false;
         }
-        if !matches!(url.scheme(), "http" | "https" | "data" | "blob") {
+        if !matches!(
+            url.scheme(),
+            "http" | "https" | "data" | "blob" | web_origin::EXTENSION_SCHEME
+        ) {
             return false;
         }
         let Some(document) = self.frames.get(&child) else {
@@ -2485,15 +2488,7 @@ impl Engine {
         {
             return false;
         }
-        let frame_gate = (check_frame_src && matches!(url.scheme(), "http" | "https"))
-            .then(|| {
-                embedder.and_then(|embedder| {
-                    self.frames
-                        .get(&embedder)
-                        .map(|document| document.redirect_gate(crate::csp::Destination::Frame))
-                })
-            })
-            .flatten();
+        let frame_gate = self.frame_redirect_gate(check_frame_src, url, embedder);
         match url.scheme() {
             "about" => {
                 self.install_sandbox(child, navigation);
@@ -2508,7 +2503,7 @@ impl Engine {
                 self.install_sandbox(child, navigation);
                 self.load_blob_frame(child, initiator, url, navigation);
             }
-            "http" | "https" => {
+            "http" | "https" | web_origin::EXTENSION_SCHEME => {
                 // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
                 let top_level_navigation = {
                     let shared = self.runtime.shared.lock();
@@ -2523,7 +2518,7 @@ impl Engine {
                 let origin = self
                     .frames
                     .get(&initiator)
-                    .map_or_else(|| url.origin(), Document::dial_initiator);
+                    .map_or_else(|| web_origin::from_url(url), Document::dial_initiator);
                 // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
                 let (referrer, referrer_policy) = self.navigation_referrer(initiator, navigation);
                 // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
@@ -2583,6 +2578,27 @@ impl Engine {
         true
     }
 
+    fn frame_redirect_gate(
+        &self,
+        check_frame_src: bool,
+        url: &Url,
+        embedder: Option<FrameId>,
+    ) -> Option<crate::RedirectGate> {
+        if !check_frame_src
+            || !matches!(
+                url.scheme(),
+                "http" | "https" | web_origin::EXTENSION_SCHEME
+            )
+        {
+            return None;
+        }
+        Some(
+            self.frames
+                .get(&embedder?)?
+                .redirect_gate(crate::csp::Destination::Frame),
+        )
+    }
+
     fn delegate_cross_site_navigation(
         &self,
         child: FrameId,
@@ -2593,12 +2609,11 @@ impl Engine {
         if navigation.method != net::Method::GET || !navigation.body.is_empty() {
             return false;
         }
-        if self
-            .frames
-            .get(&child)
-            .and_then(|document| net::site(document.url()))
-            == net::site(url)
-        {
+        let same_site = match self.frames.get(&child) {
+            Some(document) => same_site(document.url(), url),
+            None => net::site(url).is_none(),
+        };
+        if same_site {
             return false;
         }
         let (_, referrer_policy) = self.navigation_referrer(initiator, navigation);
@@ -3057,6 +3072,16 @@ pub fn decode_data_url_bounded(raw: &str) -> Option<(String, Vec<u8>)> {
         return None;
     }
     Some((content_type, body))
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+fn same_site(left: &Url, right: &Url) -> bool {
+    if left.scheme() == web_origin::EXTENSION_SCHEME
+        || right.scheme() == web_origin::EXTENSION_SCHEME
+    {
+        return web_origin::from_url(left) == web_origin::from_url(right);
+    }
+    net::site(left) == net::site(right)
 }
 
 fn percent_decode(source: &str) -> String {
