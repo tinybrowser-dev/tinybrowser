@@ -393,6 +393,7 @@ fn navigate_to_history_entry_takes_the_entry_id() {
         )
         .expect("traverse to the first entry");
     server.wait_count("/one", 2);
+    crate::fixture::wait_for_load(&mut client, &session, Duration::from_secs(10));
     let after = client
         .call("Page.getNavigationHistory", &json!({}), Some(&session))
         .expect("history after");
