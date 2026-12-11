@@ -342,10 +342,10 @@ pub enum ServiceCall {
         frame: FrameId,
         call: ::extensions::ExtensionApiCall,
     },
-    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the renderer asks the browser which declared scripts a document runs.
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the renderer asks the browser which declared scripts a document runs, naming the URL it committed for a document the browser did not commit itself.
     ContentScripts {
         frame: FrameId,
-        request: ::extensions::ContentScriptRequest,
+        url: url::Url,
     },
     ServiceWorker(ServiceWorkerCall),
 }

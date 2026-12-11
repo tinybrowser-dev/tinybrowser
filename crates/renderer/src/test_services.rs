@@ -527,7 +527,7 @@ impl crate::protocol::ExtensionHost for NullServices {
     fn document_content_scripts(
         &self,
         _frame: FrameId,
-        _request: crate::ContentScriptRequest,
+        _url: &url::Url,
     ) -> Vec<crate::ContentScriptInjection> {
         Vec::new()
     }

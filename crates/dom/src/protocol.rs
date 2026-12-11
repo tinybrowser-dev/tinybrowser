@@ -1849,11 +1849,11 @@ pub trait ExtensionHost: Send + Sync + 'static {
         call: extensions::ExtensionApiCall,
     ) -> extensions::ExtensionApiReply;
 
-    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the declared scripts and returns the typed injections for one document.
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the declared scripts against its own committed URL and returns the typed injections for one document.
     fn document_content_scripts(
         &self,
         frame: FrameId,
-        request: extensions::ContentScriptRequest,
+        url: &url::Url,
     ) -> Vec<extensions::ContentScriptInjection>;
 }
 
@@ -1874,7 +1874,7 @@ impl ExtensionHost for NoExtensionHost {
     fn document_content_scripts(
         &self,
         _frame: FrameId,
-        _request: extensions::ContentScriptRequest,
+        _url: &url::Url,
     ) -> Vec<extensions::ContentScriptInjection> {
         Vec::new()
     }

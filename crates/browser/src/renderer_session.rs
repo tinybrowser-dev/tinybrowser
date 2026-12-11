@@ -572,9 +572,12 @@ impl ExtensionHost for HostServices {
     fn document_content_scripts(
         &self,
         frame: FrameId,
-        request: ::extensions::ContentScriptRequest,
+        url: &url::Url,
     ) -> Vec<::extensions::ContentScriptInjection> {
-        match self.call(ServiceCall::ContentScripts { frame, request }) {
+        match self.call(ServiceCall::ContentScripts {
+            frame,
+            url: url.clone(),
+        }) {
             Some(ServiceReply::ContentScripts(injections)) => injections,
             _ => Vec::new(),
         }

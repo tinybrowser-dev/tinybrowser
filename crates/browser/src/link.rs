@@ -719,8 +719,15 @@ impl DialTask {
             && let Ok(head) = &outcome
         {
             let mut cancel = |stream| self.network.cancel_stream(self.assignment, stream);
-            let committed =
-                commit_frame_load(&self.tabs, &self.site, tab_id, frame, head, &mut cancel);
+            let committed = commit_frame_load(
+                &self.tabs,
+                &self.site,
+                tab_id,
+                frame,
+                head,
+                self.assignment,
+                &mut cancel,
+            );
             if committed
                 && frame != FrameId::MAIN
                 && let Some(assignment) = self.registry.resolve(self.assignment)
@@ -861,8 +868,8 @@ async fn route_service_call(
             let reply = context.extension_call(&assignment, extension_context, frame, call);
             send_reply(&context.responder, id, ServiceReply::Extension(reply)).await?;
         }
-        ServiceCall::ContentScripts { frame, request } => {
-            let injections = context.document_content_scripts(&assignment, frame, &request);
+        ServiceCall::ContentScripts { frame, url } => {
+            let injections = context.document_content_scripts(&assignment, frame, &url);
             send_reply(
                 &context.responder,
                 id,
@@ -960,6 +967,34 @@ fn redirect_navigation_referrer(
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin — the browser records the URL of every response it served. Only a data:, blob:, about:blank or about:srcdoc document is committed inside the renderer, and its reported URL may only stand in for a frame the browser has not committed.
+fn content_script_url(recorded: &Url, reported: &Url, initiator: Option<&Url>) -> Option<Url> {
+    if recorded == reported {
+        return Some(recorded.clone());
+    }
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the committed document is the one that runs, so a renderer cannot rewrite it.
+    if recorded.as_str() != "about:blank" {
+        return Some(recorded.clone());
+    }
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin — a data: document has an opaque origin, so it makes no origin claim to check.
+    if reported.scheme() == "data" {
+        return Some(reported.clone());
+    }
+    if reported.scheme() == "about" && matches!(reported.path(), "blank" | "srcdoc") {
+        return Some(reported.clone());
+    }
+    // https://w3c.github.io/FileAPI/#blob-url-resolve — a blob: URL names the origin of the document that minted it, which must be the creator's site.
+    if reported.scheme() == "blob" {
+        let creator = initiator.and_then(Site::for_url);
+        let claimed = Site::for_origin(&reported.origin());
+        return match (creator, claimed) {
+            (Some(creator), Some(claimed)) if creator == claimed => Some(reported.clone()),
+            _ => None,
+        };
+    }
+    None
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
 // https://w3c.github.io/webappsec-csp/#sandbox
 // https://wicg.github.io/private-network-access/#integration-with-html
@@ -969,6 +1004,7 @@ fn commit_frame_load(
     tab: TabId,
     frame: FrameId,
     head: &renderer::DialOutcome,
+    host: RendererAssignmentId,
     cancel_stream: &mut dyn FnMut(renderer::StreamId),
 ) -> bool {
     if frame == FrameId::MAIN {
@@ -987,6 +1023,7 @@ fn commit_frame_load(
                 tab,
                 &head.final_url,
                 crate::frames::MainSpace::Set(head.address_space),
+                Some(host),
             )
             .is_err()
         {
@@ -1927,7 +1964,7 @@ async fn route_frame_created(
     };
     match context
         .tabs
-        .register_frame(tab, frame, parent, kind, sandbox)
+        .register_frame(tab, frame, parent, kind, sandbox, assignment.id())
     {
         Ok(false) => return Err(RendererViolation),
         Ok(true)
@@ -2404,8 +2441,8 @@ impl ServiceContext {
                 frame,
                 call,
             ))),
-            ServiceCall::ContentScripts { frame, request } => Some(ServiceReply::ContentScripts(
-                self.document_content_scripts(&authority, frame, &request),
+            ServiceCall::ContentScripts { frame, url } => Some(ServiceReply::ContentScripts(
+                self.document_content_scripts(&authority, frame, &url),
             )),
             ServiceCall::Network(NetworkCall::CancelStream { id }) => {
                 authority.network.cancel_stream(assignment, id);
@@ -2431,7 +2468,10 @@ impl ServiceContext {
     ) -> Option<ServiceReply> {
         // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context.
         let tab = assignment.tab()?;
-        match self.tabs.register_frame(tab, frame, parent, kind, sandbox) {
+        match self
+            .tabs
+            .register_frame(tab, frame, parent, kind, sandbox, assignment.id())
+        {
             Ok(true)
             | Err(
                 crate::browser::RegistryError::UnknownTab(_)
@@ -2460,7 +2500,7 @@ impl ServiceContext {
         }
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api — the browser names the caller from the assignment's site and the frame's recorded content scripts, never from a value the renderer supplies.
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser names the caller from the assignment's site and the frame it committed, never from a value the renderer supplies.
     fn extension_call(
         &self,
         assignment: &Arc<Assignment>,
@@ -2476,7 +2516,7 @@ impl ServiceContext {
                         message: "Extension context invalidated.".to_owned(),
                     };
                 };
-                // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker is not a document, and the browser knows which assignment it is.
+                // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker owns no frame, and the browser knows which assignment it is.
                 if assignment
                     .partition
                     .service_workers
@@ -2489,13 +2529,19 @@ impl ServiceContext {
                         None,
                     )
                 } else {
+                    let Some(tab) = tab else {
+                        return ExtensionApiReply::Error {
+                            message: "Extension context invalidated.".to_owned(),
+                        };
+                    };
+                    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
+                    let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
+                        return ExtensionApiReply::Error {
+                            message: "Extension context invalidated.".to_owned(),
+                        };
+                    };
                     // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a document sender names the tab, not a subframe.
-                    (
-                        extension,
-                        ExtensionContextKind::Document,
-                        tab.and_then(|tab| self.tabs.frame_url(tab, FrameId::MAIN)),
-                        None,
-                    )
+                    (extension, ExtensionContextKind::Document, hosted.url, None)
                 }
             }
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web-page renderer may only speak for an extension this frame actually hosts.
@@ -2505,12 +2551,16 @@ impl ServiceContext {
                         message: "Extension context invalidated.".to_owned(),
                     };
                 };
-                let hosted = self
-                    .tabs
-                    .content_scripts(tab, frame)
+                let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
+                    return ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    };
+                };
+                let hosted_here = hosted
+                    .content_scripts
                     .iter()
                     .any(|world| world.extension == extension);
-                if !hosted {
+                if !hosted_here {
                     return ExtensionApiReply::Error {
                         message: "Extension context invalidated.".to_owned(),
                     };
@@ -2519,7 +2569,7 @@ impl ServiceContext {
                 (
                     extension,
                     ExtensionContextKind::ContentScript,
-                    self.tabs.frame_url(tab, frame),
+                    hosted.url,
                     Some(frame.get()),
                 )
             }
@@ -2559,30 +2609,38 @@ impl ServiceContext {
         reply
     }
 
-    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the document against every installed declaration, and only then records the worlds a frame hosts.
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the document its own commit recorded against every installed declaration, and only then records the worlds a frame hosts.
     fn document_content_scripts(
         &self,
         assignment: &Arc<Assignment>,
         frame: FrameId,
-        request: &::extensions::ContentScriptRequest,
+        reported_url: &Url,
     ) -> Vec<::extensions::ContentScriptInjection> {
         let Some(tab) = assignment.tab() else {
             return Vec::new();
         };
-        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the renderer just committed this document, so the tab records its URL before the first script runs.
-        let document_url = request.url.to_string();
-        let recorded = if frame == FrameId::MAIN {
-            self.tabs.set_main_url(tab, document_url)
-        } else {
-            self.tabs.set_child_frame_url(tab, frame, document_url)
-        };
-        if recorded.is_err() {
+        // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
+        let Some(recorded) = self
+            .tabs
+            .hosted_frame(tab, assignment.id(), frame)
+            .and_then(|hosted| hosted.url)
+            .and_then(|url| Url::parse(&url).ok())
+        else {
             return Vec::new();
-        }
+        };
         let initiator = self.frame_initiator(tab, frame);
+        let Some(document_url) = content_script_url(&recorded, reported_url, initiator.as_ref())
+        else {
+            return Vec::new();
+        };
+        let request = ::extensions::ContentScriptRequest {
+            url: document_url,
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#inject-into-related-frames — only the tab's own document is the top frame, whatever the renderer names.
+            top_frame: frame == FrameId::MAIN,
+        };
         let injections = self
             .extension_api
-            .content_scripts(request, initiator.as_ref());
+            .content_scripts(&request, initiator.as_ref());
         let mut worlds: Vec<crate::frames::ContentScriptWorld> = Vec::new();
         for injection in &injections {
             assignment.subscribe_content_script(injection.extension);
@@ -3920,7 +3978,15 @@ mod tests {
         let mut cancelled = Vec::new();
         let allowed = {
             let mut cancel = |stream| cancelled.push(stream);
-            super::commit_frame_load(tabs, site, tab, FrameId::MAIN, head, &mut cancel)
+            super::commit_frame_load(
+                tabs,
+                site,
+                tab,
+                FrameId::MAIN,
+                head,
+                crate::wire::RendererAssignmentId::new(1),
+                &mut cancel,
+            )
         };
         (allowed, cancelled)
     }
@@ -3991,6 +4057,63 @@ mod tests {
             ),
             net::AddressSpace::Public,
             "a 204 never commits a main document"
+        );
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — a document the browser committed runs against the browser's URL.
+    #[test]
+    fn a_renderer_cannot_replace_the_committed_document_url() {
+        let recorded = Url::parse("https://site.example/page").expect("url");
+        let claimed = Url::parse("https://other.example/page").expect("url");
+        assert_eq!(
+            super::content_script_url(&recorded, &claimed, None),
+            Some(recorded.clone()),
+            "a claim from another site never becomes the match URL"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    #[test]
+    fn a_renderer_cannot_name_a_committed_url_for_an_uncommitted_frame() {
+        let recorded = Url::parse("about:blank").expect("url");
+        let claimed = Url::parse("https://other.example/page").expect("url");
+        assert_eq!(
+            super::content_script_url(&recorded, &claimed, None),
+            None,
+            "the browser has not committed an http document for this frame"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
+    // https://w3c.github.io/FileAPI/#blob-url-resolve
+    #[test]
+    fn a_local_document_may_name_its_inherited_or_opaque_origin() {
+        let recorded = Url::parse("about:blank").expect("url");
+        let creator = Url::parse("https://site.example/frame").expect("url");
+
+        let srcdoc = Url::parse("about:srcdoc").expect("url");
+        assert_eq!(
+            super::content_script_url(&recorded, &srcdoc, Some(&creator)),
+            Some(srcdoc)
+        );
+
+        let data = Url::parse("data:text/html,<p>").expect("url");
+        assert_eq!(
+            super::content_script_url(&recorded, &data, Some(&creator)),
+            Some(data)
+        );
+
+        let same_site_blob = Url::parse("blob:https://site.example/2f3a").expect("blob URL");
+        assert_eq!(
+            super::content_script_url(&recorded, &same_site_blob, Some(&creator)),
+            Some(same_site_blob)
+        );
+
+        let other_site_blob = Url::parse("blob:https://other.example/2f3a").expect("blob URL");
+        assert_eq!(
+            super::content_script_url(&recorded, &other_site_blob, Some(&creator)),
+            None,
+            "a blob: claim names the creator's site, so another site is refused"
         );
     }
 }
