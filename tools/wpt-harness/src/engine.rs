@@ -218,6 +218,7 @@ impl Session {
                     persistence: ProfilePersistence::Memory,
                     transport: browser::TransportConfig::Custom(factory),
                     carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
+                    permission_request: None,
                 })
                 .map_err(|error| Failure::Error(format!("browser: {error}")))
             }))?

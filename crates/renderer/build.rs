@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 const SINGLES: &[(&str, &str)] = &[
     ("intl.deflate", "src/js/scripts/intl.js"),
+    ("chrome_api.deflate", "src/js/scripts/chrome.js"),
     ("brands.deflate", "src/js/scripts/brands.js"),
     ("collections.deflate", "src/js/scripts/collections.js"),
     (

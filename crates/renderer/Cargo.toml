@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 dom = { workspace = true }
+extensions = { workspace = true }
 webstorage = { workspace = true }
 web-origin = { workspace = true }
 enumerated = { workspace = true }

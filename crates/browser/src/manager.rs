@@ -537,6 +537,7 @@ async fn spawn_slot(
                 tabs: inner.tabs.clone(),
                 carrier: Arc::clone(&inner.carrier),
                 policy: inner.policy,
+                extension_api: inner.browser.extension_api().clone(),
             },
             slot,
         )

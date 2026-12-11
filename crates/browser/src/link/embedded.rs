@@ -459,6 +459,7 @@ mod tests {
             persistence: ProfilePersistence::Memory,
             transport: transport(),
             carrier,
+            permission_request: None,
         })
         .expect("browser opens")
     }
@@ -557,6 +558,7 @@ mod tests {
                         persistence: ProfilePersistence::Memory,
                         transport,
                         carrier: Arc::new(EmbeddedCarrier::new()),
+                        permission_request: None,
                     })
                     .expect("browser opens");
                     let handle = browser.handle();

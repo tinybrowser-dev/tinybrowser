@@ -1938,6 +1938,13 @@ impl Engine {
         }
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state and pushes typed events back to every context of the extension.
+    pub fn receive_extension_event(&mut self, event: &crate::ExtensionApiEvent) {
+        for document in self.frames.values_mut() {
+            document.push_extension_event(event.clone());
+        }
+    }
+
     fn drain_storage_events(&mut self) {
         let pending: Vec<PendingStorageEvent> =
             std::mem::take(&mut *self.runtime.pending_storage.borrow_mut());

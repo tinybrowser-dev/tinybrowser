@@ -3759,6 +3759,7 @@ mod tests {
             },
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(browser::EmbeddedCarrier::new()),
+            permission_request: None,
         })
         .expect("test browser");
         (browser, data_home)

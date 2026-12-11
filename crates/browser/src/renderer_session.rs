@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use renderer::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
-    EntryId, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, Stop, StorageChange,
-    StorageError, StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
+    EntryId, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionHost, FrameId,
+    MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, Stop, StorageChange, StorageError,
+    StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
 };
 use tokio::sync::Notify;
 use url::Url;
@@ -547,6 +548,17 @@ impl MessagingHost for HostServices {
     }
 }
 
+impl ExtensionHost for HostServices {
+    fn extension_call(&self, call: ExtensionApiCall) -> ExtensionApiReply {
+        match self.call(ServiceCall::Extension(call)) {
+            Some(ServiceReply::Extension(reply)) => reply,
+            _ => ExtensionApiReply::Error {
+                message: "extension APIs are unavailable".to_owned(),
+            },
+        }
+    }
+}
+
 pub(crate) struct Session {
     group: EngineGroup,
     fonts: renderer::Fonts,
@@ -652,6 +664,14 @@ impl Session {
                 source,
             })) => {
                 self.queue_broadcast_message(&origin, &name, &payload, source);
+                true
+            }
+            Some(Frame::Notify(HostNotice::ExtensionEvent {
+                extension: _extension,
+                target,
+                event,
+            })) => {
+                self.queue_extension_event(target, &event);
                 true
             }
             Some(Frame::Notify(HostNotice::RegisterFont { bytes })) => {
@@ -931,6 +951,12 @@ impl Session {
                 (source_assignment == *assignment).then_some(frame)
             });
             engine.receive_storage_event(event);
+        }
+    }
+
+    fn queue_extension_event(&mut self, target: RendererAssignmentId, event: &ExtensionApiEvent) {
+        if let Some(engine) = self.engines.get_mut(&target) {
+            engine.receive_extension_event(event);
         }
     }
 }

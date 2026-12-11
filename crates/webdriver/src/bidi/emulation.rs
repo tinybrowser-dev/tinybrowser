@@ -754,6 +754,7 @@ mod tests {
             persistence: ProfilePersistence::Memory,
             transport: TransportConfig::Native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
+            permission_request: None,
         })
         .expect("test browser");
         let handle = browser.handle();
@@ -807,6 +808,7 @@ mod tests {
             persistence: ProfilePersistence::Memory,
             transport: TransportConfig::Native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
+            permission_request: None,
         })
         .expect("test browser");
         let handle = browser.handle();

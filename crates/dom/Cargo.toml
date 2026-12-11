@@ -22,6 +22,7 @@ blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = [
 blitz-html = "=0.3.0-beta.6"
 blitz-traits = "=0.3.0-beta.6"
 encoding_rs = "0.8"
+extensions = { workspace = true }
 html5ever = { workspace = true }
 # ECMA-262 local time is the host zone. WASI libc ships no tzdb, and minimal
 # native hosts may lack /usr/share/zoneinfo, so the engine carries the IANA

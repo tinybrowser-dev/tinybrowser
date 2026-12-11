@@ -212,6 +212,12 @@ pub enum HostNotice {
         url: String,
         source: Option<(RendererAssignmentId, FrameId)>,
     },
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state, so a chrome.* event arrives as a typed notice addressed to one context.
+    ExtensionEvent {
+        extension: ::extensions::ExtensionId,
+        target: RendererAssignmentId,
+        event: ::extensions::ExtensionApiEvent,
+    },
     BroadcastMessage {
         origin: StorageKey,
         name: String,
@@ -322,6 +328,7 @@ pub enum ServiceCall {
     BrowsingContext(BrowsingContextCall),
     Messaging(MessagingCall),
     WebSocket(WebSocketCall),
+    Extension(::extensions::ExtensionApiCall),
 }
 
 // https://websockets.spec.whatwg.org/#the-websocket-interface
@@ -533,6 +540,7 @@ pub enum ServiceReply {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     OpenedWindow(Option<renderer::OpenedWindow>),
     Prompt(renderer::PromptOutcome),
+    Extension(::extensions::ExtensionApiReply),
     Unit,
 }
 
@@ -593,6 +601,11 @@ impl ServiceReply {
             }
             ServiceCall::BrowsingContext(BrowsingContextCall::UserPrompt { .. }) => {
                 ServiceReply::Prompt(renderer::PromptOutcome::Dismissed)
+            }
+            ServiceCall::Extension(_) => {
+                ServiceReply::Extension(::extensions::ExtensionApiReply::Error {
+                    message: "extension APIs are unavailable".to_owned(),
+                })
             }
         }
     }

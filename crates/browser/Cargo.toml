@@ -26,6 +26,7 @@ secure-context = { workspace = true }
 # format is not self-describing: both ends are the same binary, so field names
 # and JSON string escaping buy nothing and cost ~100 KiB of derived impls.
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 tokio = { version = "1.53", default-features = false, features = ["rt", "sync", "time", "macros", "io-util"] }
 url = { version = "2", features = ["serde"] }

@@ -221,9 +221,11 @@ fn route_message(
             client.deliver(id, body);
             true
         }
-        Frame::Notify(HostNotice::StorageEvent { .. } | HostNotice::BroadcastMessage { .. }) => {
-            command_tx.try_send_lossy(message, Queue::Data).is_ok()
-        }
+        Frame::Notify(
+            HostNotice::StorageEvent { .. }
+            | HostNotice::BroadcastMessage { .. }
+            | HostNotice::ExtensionEvent { .. },
+        ) => command_tx.try_send_lossy(message, Queue::Data).is_ok(),
         _ => {
             let queue = message.queue();
             command_tx.try_send(message, queue).is_ok()

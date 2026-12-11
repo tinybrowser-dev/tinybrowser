@@ -1,0 +1,2008 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, UNIX_EPOCH};
+
+use ::extensions::{
+    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ExtensionApiCall, ExtensionApiEvent,
+    ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails,
+    MatchPattern, MessageSender, Permission, PermissionsApiCall, PermissionsApiEvent,
+    PermissionsSet, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent,
+    StorageAreaName, StorageQuery, StorageValueChange, StructuredValue,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use url::Url;
+
+use super::events::ExtensionEventHub;
+use super::grant::GrantedPermissions;
+use super::registry::ExtensionRegistry;
+use crate::profile::store::ProfileStorage;
+use crate::wire::RendererAssignmentId;
+
+// https://developer.chrome.com/docs/extensions/reference/api/storage#property-local-QUOTA_BYTES
+const LOCAL_QUOTA_BYTES: usize = 10 * 1024 * 1024;
+// https://developer.chrome.com/docs/extensions/reference/api/storage#property-sync-QUOTA_BYTES
+const SYNC_QUOTA_BYTES: usize = 102_400;
+// https://developer.chrome.com/docs/extensions/reference/api/storage#property-sync-QUOTA_BYTES_PER_ITEM
+const SYNC_QUOTA_BYTES_PER_ITEM: usize = 8192;
+// https://developer.chrome.com/docs/extensions/reference/api/storage#property-sync-MAX_ITEMS
+const SYNC_MAX_ITEMS: usize = 512;
+
+// https://developer.chrome.com/docs/extensions/reference/api/alarms — 30 seconds is the minimum the extension platform accepts, and Chrome clamps smaller periods.
+const MINIMUM_ALARM_MINUTES: f64 = 0.5;
+
+// https://developer.chrome.com/docs/extensions/reference/api/storage — only the local and sync areas follow the profile; session and managed stay in memory.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct StorageData {
+    #[serde(default)]
+    pub(crate) persisted:
+        BTreeMap<ExtensionId, BTreeMap<StorageAreaName, BTreeMap<String, StructuredValue>>>,
+    #[serde(skip)]
+    pub(crate) session: BTreeMap<ExtensionId, BTreeMap<String, StructuredValue>>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/permissions#type-Permissions
+pub struct PermissionRequest {
+    pub extension: ExtensionId,
+    pub permissions: PermissionsSet,
+}
+
+pub type PermissionRequestHandler = dyn Fn(PermissionRequest) -> bool + Send + Sync;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExtensionCaller {
+    pub(crate) extension: ExtensionId,
+    pub(crate) assignment: RendererAssignmentId,
+    pub(crate) tab: Option<u64>,
+    pub(crate) url: Option<String>,
+}
+
+struct PendingMessage {
+    extension: ExtensionId,
+    source: RendererAssignmentId,
+    remaining: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortRole {
+    Source,
+    Target,
+}
+
+#[derive(Clone, Debug)]
+struct PortEndpoint {
+    owner: RendererAssignmentId,
+    role: PortRole,
+    connection: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PortConnection {
+    extension: ExtensionId,
+    source: u64,
+    target: u64,
+}
+
+#[derive(Default)]
+struct PortState {
+    endpoints: BTreeMap<u64, PortEndpoint>,
+    connections: BTreeMap<u64, PortConnection>,
+}
+
+pub(crate) struct ExtensionApi {
+    registry: Arc<ExtensionRegistry>,
+    profile: Arc<dyn ProfileStorage>,
+    clock: rt::Clock,
+    languages: Vec<String>,
+    permission_request: Option<Arc<PermissionRequestHandler>>,
+    hub: Arc<ExtensionEventHub>,
+    storage: Mutex<StorageData>,
+    alarms: Mutex<BTreeMap<(ExtensionId, String), Alarm>>,
+    uninstall_urls: Mutex<BTreeMap<ExtensionId, String>>,
+    pending_startup: Mutex<BTreeMap<ExtensionId, Vec<ExtensionApiEvent>>>,
+    messages: Mutex<BTreeMap<u64, PendingMessage>>,
+    ports: Mutex<PortState>,
+    next_id: AtomicU64,
+    dirty: AtomicBool,
+    alarm_wake: Arc<Notify>,
+}
+
+impl ExtensionApi {
+    pub(crate) fn open(
+        registry: Arc<ExtensionRegistry>,
+        profile: Arc<dyn ProfileStorage>,
+        clock: rt::Clock,
+        languages: Vec<String>,
+        permission_request: Option<Arc<PermissionRequestHandler>>,
+    ) -> io::Result<Arc<Self>> {
+        let mut storage = StorageData::default();
+        profile.load_extension_storage(&mut storage)?;
+        let api = Arc::new(Self {
+            registry,
+            profile,
+            clock,
+            languages,
+            permission_request,
+            hub: Arc::new(ExtensionEventHub::default()),
+            storage: Mutex::new(storage),
+            alarms: Mutex::new(BTreeMap::new()),
+            uninstall_urls: Mutex::new(BTreeMap::new()),
+            pending_startup: Mutex::new(BTreeMap::new()),
+            messages: Mutex::new(BTreeMap::new()),
+            ports: Mutex::new(PortState::default()),
+            next_id: AtomicU64::new(1),
+            dirty: AtomicBool::new(false),
+            alarm_wake: Arc::new(Notify::new()),
+        });
+        api.spawn_alarm_loop();
+        Ok(api)
+    }
+
+    #[must_use]
+    pub(crate) fn hub(&self) -> &Arc<ExtensionEventHub> {
+        &self.hub
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-openOptionsPage
+    #[must_use]
+    pub(crate) fn options_page(&self, extension: ExtensionId) -> Option<String> {
+        let package = self.registry.package(extension)?;
+        let manifest = package.manifest();
+        manifest
+            .options_ui
+            .as_ref()
+            .map(|ui| ui.page.clone())
+            .or_else(|| manifest.options_page.clone())
+    }
+
+    #[must_use]
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime — a chrome.* call is answered from extension state the browser owns, never from a value the renderer names.
+    pub(crate) fn dispatch(
+        &self,
+        caller: &ExtensionCaller,
+        call: ExtensionApiCall,
+    ) -> ExtensionApiReply {
+        match call {
+            ExtensionApiCall::Runtime(call) => self.runtime(caller, call),
+            ExtensionApiCall::Storage(call) => self.storage(caller, call),
+            ExtensionApiCall::I18n(call) => self.i18n(caller, call),
+            ExtensionApiCall::Alarms(call) => self.alarms(caller, call),
+            ExtensionApiCall::Permissions(call) => self.permissions(caller, call),
+        }
+    }
+
+    fn runtime(&self, caller: &ExtensionCaller, call: RuntimeApiCall) -> ExtensionApiReply {
+        let Some(package) = self.registry.package(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        match call {
+            RuntimeApiCall::GetPlatformInfo => ExtensionApiReply::Value(platform_info()),
+            RuntimeApiCall::GetManifest => {
+                ExtensionApiReply::Value(StructuredValue::from_json(package.manifest_value()))
+            }
+            RuntimeApiCall::GetUrl { path } => ExtensionApiReply::Value(StructuredValue::String(
+                extension_url(caller.extension, &path),
+            )),
+            RuntimeApiCall::SetUninstallUrl { url } => {
+                self.set_uninstall_url(caller.extension, url)
+            }
+            RuntimeApiCall::SendMessage { message } => self.send_message(caller, message),
+            RuntimeApiCall::SendResponse {
+                request_id,
+                response,
+                handled,
+            } => self.send_response(caller, request_id, response, handled),
+            RuntimeApiCall::Connect { name } => self.connect(caller, name),
+            RuntimeApiCall::PostPortMessage { endpoint, message } => {
+                self.post_port_message(caller, endpoint, message)
+            }
+            RuntimeApiCall::DisconnectPort { endpoint } => {
+                self.disconnect_port(endpoint);
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            RuntimeApiCall::TakeStartupEvents => {
+                let events = self.take_startup_events(caller.extension);
+                ExtensionApiReply::Value(StructuredValue::Array(
+                    events
+                        .iter()
+                        .map(|event| StructuredValue::from_json(&event.to_json()))
+                        .collect(),
+                ))
+            }
+            RuntimeApiCall::OpenOptionsPage => ExtensionApiReply::Error {
+                message: "openOptionsPage is handled by the browser tab surface.".to_owned(),
+            },
+            RuntimeApiCall::Reload => ExtensionApiReply::Error {
+                message: "reload is handled by the browser tab surface.".to_owned(),
+            },
+        }
+    }
+
+    fn set_uninstall_url(&self, extension: ExtensionId, url: Option<String>) -> ExtensionApiReply {
+        let mut urls = self
+            .uninstall_urls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match url {
+            None => {
+                urls.remove(&extension);
+            }
+            Some(url) => {
+                if Url::parse(&url).is_err() {
+                    return ExtensionApiReply::Error {
+                        message: "Invalid value for argument 1. Property 'url': Invalid URL."
+                            .to_owned(),
+                    };
+                }
+                urls.insert(extension, url);
+            }
+        }
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — the browser assigns the request id and pushes the message to every other context of the extension.
+    fn send_message(
+        &self,
+        caller: &ExtensionCaller,
+        message: StructuredValue,
+    ) -> ExtensionApiReply {
+        let Some(package) = self.registry.package(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let request_id = self.next_id();
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::Message {
+            request_id,
+            message,
+            sender: Self::sender(caller, &package),
+        });
+        let delivered = self
+            .hub
+            .broadcast(caller.extension, Some(caller.assignment), &event);
+        if delivered == 0 {
+            return ExtensionApiReply::Error {
+                message: "Could not establish connection. Receiving end does not exist.".to_owned(),
+            };
+        }
+        self.messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                request_id,
+                PendingMessage {
+                    extension: caller.extension,
+                    source: caller.assignment,
+                    remaining: delivered,
+                },
+            );
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-onMessage — the first listener to answer settles the sender, and every listener that declines brings the port one step closer to closing.
+    fn send_response(
+        &self,
+        caller: &ExtensionCaller,
+        request_id: u64,
+        response: Option<StructuredValue>,
+        handled: bool,
+    ) -> ExtensionApiReply {
+        let mut messages = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pending) = messages.get_mut(&request_id) else {
+            return ExtensionApiReply::Value(StructuredValue::Null);
+        };
+        if pending.extension != caller.extension {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        }
+        if handled {
+            messages.remove(&request_id);
+            drop(messages);
+            let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
+                request_id,
+                response,
+                error: None,
+            });
+            let _delivered = self
+                .hub
+                .broadcast(caller.extension, Some(caller.assignment), &event);
+        } else {
+            pending.remaining = pending.remaining.saturating_sub(1);
+            if pending.remaining == 0 {
+                messages.remove(&request_id);
+                drop(messages);
+                let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
+                    request_id,
+                    response: None,
+                    error: Some(
+                        "The message port closed before a response was received.".to_owned(),
+                    ),
+                });
+                let _delivered =
+                    self.hub
+                        .broadcast(caller.extension, Some(caller.assignment), &event);
+            }
+        }
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-connect — the source port and one target port share a connection; the target endpoint reaches every context that has an onConnect listener.
+    fn connect(&self, caller: &ExtensionCaller, name: Option<String>) -> ExtensionApiReply {
+        let Some(package) = self.registry.package(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let source = self.next_id();
+        let target = self.next_id();
+        let connection = self.next_id();
+        {
+            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            ports.endpoints.insert(
+                source,
+                PortEndpoint {
+                    owner: caller.assignment,
+                    role: PortRole::Source,
+                    connection,
+                },
+            );
+            ports.endpoints.insert(
+                target,
+                PortEndpoint {
+                    owner: caller.assignment,
+                    role: PortRole::Target,
+                    connection,
+                },
+            );
+            ports.connections.insert(
+                connection,
+                PortConnection {
+                    extension: caller.extension,
+                    source,
+                    target,
+                },
+            );
+        }
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::PortConnect {
+            endpoint: target,
+            name,
+            sender: Self::sender(caller, &package),
+        });
+        let delivered = self
+            .hub
+            .broadcast(caller.extension, Some(caller.assignment), &event);
+        if delivered == 0 {
+            self.disconnect_port(source);
+        }
+        ExtensionApiReply::Value(StructuredValue::from(source))
+    }
+
+    fn post_port_message(
+        &self,
+        caller: &ExtensionCaller,
+        endpoint: u64,
+        message: StructuredValue,
+    ) -> ExtensionApiReply {
+        let (peer, extension) = {
+            let ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(endpoint) = ports.endpoints.get(&endpoint) else {
+                return ExtensionApiReply::Value(StructuredValue::Null);
+            };
+            if endpoint.owner != caller.assignment && endpoint.role == PortRole::Source {
+                return ExtensionApiReply::Error {
+                    message: "Extension context invalidated.".to_owned(),
+                };
+            }
+            let Some(connection) = ports.connections.get(&endpoint.connection) else {
+                return ExtensionApiReply::Value(StructuredValue::Null);
+            };
+            let peer = if endpoint.role == PortRole::Source {
+                connection.target
+            } else {
+                connection.source
+            };
+            (peer, connection.extension)
+        };
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::PortMessage {
+            endpoint: peer,
+            message,
+        });
+        let _delivered = self
+            .hub
+            .broadcast(extension, Some(caller.assignment), &event);
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    fn disconnect_port(&self, endpoint: u64) {
+        let (peer, extension) = {
+            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(endpoint) = ports.endpoints.remove(&endpoint) else {
+                return;
+            };
+            let Some(connection) = ports.connections.remove(&endpoint.connection) else {
+                return;
+            };
+            ports.endpoints.remove(&connection.source);
+            ports.endpoints.remove(&connection.target);
+            let peer = if endpoint.role == PortRole::Source {
+                connection.target
+            } else {
+                connection.source
+            };
+            (peer, connection.extension)
+        };
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::PortDisconnect {
+            endpoint: peer,
+            error: None,
+        });
+        let _delivered = self.hub.broadcast(extension, None, &event);
+    }
+
+    fn sender(caller: &ExtensionCaller, _package: &ExtensionPackage) -> MessageSender {
+        MessageSender {
+            id: caller.extension,
+            url: caller.url.clone(),
+            origin: caller
+                .url
+                .as_deref()
+                .and_then(|url| Url::parse(url).ok())
+                .map(|url| url.origin().ascii_serialization()),
+            tab: caller.tab,
+        }
+    }
+
+    fn storage(&self, caller: &ExtensionCaller, call: StorageApiCall) -> ExtensionApiReply {
+        if let Err(reply) = self.require(caller.extension, Permission::Storage) {
+            return reply;
+        }
+        let Some(package) = self.registry.package(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        if let StorageApiCall::Get { area, .. }
+        | StorageApiCall::Set { area, .. }
+        | StorageApiCall::Remove { area, .. }
+        | StorageApiCall::Clear { area }
+        | StorageApiCall::GetBytesInUse { area, .. }
+        | StorageApiCall::GetKeys { area } = &call
+            && *area == StorageAreaName::Managed
+        {
+            return match call {
+                StorageApiCall::Get { .. } => {
+                    ExtensionApiReply::Value(StructuredValue::Object(BTreeMap::new()))
+                }
+                StorageApiCall::GetKeys { .. } => {
+                    ExtensionApiReply::Value(StructuredValue::Array(Vec::new()))
+                }
+                StorageApiCall::GetBytesInUse { .. } => {
+                    ExtensionApiReply::Value(StructuredValue::Number(0.0))
+                }
+                StorageApiCall::Set { .. }
+                | StorageApiCall::Remove { .. }
+                | StorageApiCall::Clear { .. } => ExtensionApiReply::Error {
+                    message: "This is not allowed for the managed storage area.".to_owned(),
+                },
+            };
+        }
+        match call {
+            StorageApiCall::Get { area, query } => {
+                let data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+                ExtensionApiReply::Value(StructuredValue::Object(storage_get(
+                    &data,
+                    caller.extension,
+                    area,
+                    query,
+                )))
+            }
+            StorageApiCall::Set { area, items } => {
+                self.storage_write(caller.extension, area, items, package.manifest())
+            }
+            StorageApiCall::Remove { area, keys } => {
+                self.storage_remove(caller.extension, area, keys)
+            }
+            StorageApiCall::Clear { area } => self.storage_clear(caller.extension, area),
+            StorageApiCall::GetBytesInUse { area, keys } => {
+                let data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+                let bytes = storage_bytes(&data, caller.extension, area, keys.as_deref());
+                ExtensionApiReply::Value(StructuredValue::from(bytes))
+            }
+            StorageApiCall::GetKeys { area } => {
+                let data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+                ExtensionApiReply::Value(StructuredValue::Array(
+                    storage_keys(&data, caller.extension, area)
+                        .into_iter()
+                        .map(StructuredValue::String)
+                        .collect(),
+                ))
+            }
+        }
+    }
+
+    fn storage_write(
+        &self,
+        extension: ExtensionId,
+        area: StorageAreaName,
+        items: BTreeMap<String, StructuredValue>,
+        manifest: &::extensions::Manifest,
+    ) -> ExtensionApiReply {
+        let unlimited = manifest
+            .permissions
+            .api
+            .contains(&Permission::UnlimitedStorage);
+        let mut data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = area_map(&data, extension, area).clone();
+        let mut changes = BTreeMap::new();
+        {
+            let map = area_map_mut(&mut data, extension, area);
+            for (key, value) in items {
+                let old_value = map.insert(key.clone(), value.clone());
+                changes.insert(
+                    key,
+                    StorageValueChange {
+                        old_value,
+                        new_value: Some(value),
+                    },
+                );
+            }
+            if let Err(quota) = check_quota(area, map, unlimited) {
+                *area_map_mut(&mut data, extension, area) = before;
+                return ExtensionApiReply::Error { message: quota };
+            }
+        }
+        if let Err(error) = self.persist(&data) {
+            *area_map_mut(&mut data, extension, area) = before;
+            return ExtensionApiReply::Error {
+                message: error.to_string(),
+            };
+        }
+        drop(data);
+        self.emit_storage(extension, area, changes);
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    fn storage_remove(
+        &self,
+        extension: ExtensionId,
+        area: StorageAreaName,
+        keys: Vec<String>,
+    ) -> ExtensionApiReply {
+        let mut data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = area_map(&data, extension, area).clone();
+        let mut changes = BTreeMap::new();
+        {
+            let map = area_map_mut(&mut data, extension, area);
+            for key in keys {
+                if let Some(old_value) = map.remove(&key) {
+                    changes.insert(
+                        key,
+                        StorageValueChange {
+                            old_value: Some(old_value),
+                            new_value: None,
+                        },
+                    );
+                }
+            }
+        }
+        if let Err(error) = self.persist(&data) {
+            *area_map_mut(&mut data, extension, area) = before;
+            return ExtensionApiReply::Error {
+                message: error.to_string(),
+            };
+        }
+        drop(data);
+        self.emit_storage(extension, area, changes);
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    fn storage_clear(&self, extension: ExtensionId, area: StorageAreaName) -> ExtensionApiReply {
+        let mut data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = area_map(&data, extension, area).clone();
+        let mut changes = BTreeMap::new();
+        {
+            let map = area_map_mut(&mut data, extension, area);
+            for (key, value) in std::mem::take(map) {
+                changes.insert(
+                    key,
+                    StorageValueChange {
+                        old_value: Some(value),
+                        new_value: None,
+                    },
+                );
+            }
+        }
+        if let Err(error) = self.persist(&data) {
+            *area_map_mut(&mut data, extension, area) = before;
+            return ExtensionApiReply::Error {
+                message: error.to_string(),
+            };
+        }
+        drop(data);
+        self.emit_storage(extension, area, changes);
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    fn persist(&self, data: &StorageData) -> io::Result<()> {
+        self.profile.save_extension_storage(data)?;
+        self.dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn emit_storage(
+        &self,
+        extension: ExtensionId,
+        area: StorageAreaName,
+        changes: BTreeMap<String, StorageValueChange>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let event = ExtensionApiEvent::Storage(StorageApiEvent::Changed { area, changes });
+        let _delivered = self.hub.broadcast(extension, None, &event);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/i18n#method-getMessage — a message that does not exist answers with the empty string, never an error.
+    fn i18n(&self, caller: &ExtensionCaller, call: I18nApiCall) -> ExtensionApiReply {
+        let Some(package) = self.registry.package(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        match call {
+            I18nApiCall::GetMessage {
+                name,
+                substitutions,
+            } => ExtensionApiReply::Value(StructuredValue::String(
+                package
+                    .messages()
+                    .resolve(&name, &substitutions)
+                    .unwrap_or_default(),
+            )),
+            I18nApiCall::GetUILanguage => ExtensionApiReply::Value(StructuredValue::String(
+                self.languages
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "en-US".to_owned()),
+            )),
+            I18nApiCall::GetAcceptLanguages => ExtensionApiReply::Value(StructuredValue::Array(
+                self.languages
+                    .iter()
+                    .cloned()
+                    .map(StructuredValue::String)
+                    .collect(),
+            )),
+            // https://developer.chrome.com/docs/extensions/reference/api/i18n#method-detectLanguage — language detection is a network service in Chrome, so the browser reports an unreliable empty result.
+            I18nApiCall::DetectLanguage { .. } => {
+                let mut object = BTreeMap::new();
+                object.insert("isReliable".to_owned(), StructuredValue::Bool(false));
+                object.insert("languages".to_owned(), StructuredValue::Array(Vec::new()));
+                ExtensionApiReply::Value(StructuredValue::Object(object))
+            }
+        }
+    }
+
+    fn alarms(&self, caller: &ExtensionCaller, call: AlarmsApiCall) -> ExtensionApiReply {
+        if let Err(reply) = self.require(caller.extension, Permission::Alarms) {
+            return reply;
+        }
+        match call {
+            AlarmsApiCall::Create { name, info } => {
+                if let Err(message) = validate_alarm(&info) {
+                    return ExtensionApiReply::Error { message };
+                }
+                let alarm = self.build_alarm(name, &info);
+                self.alarms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((caller.extension, alarm.name.clone()), alarm);
+                self.alarm_wake.notify_one();
+                ExtensionApiReply::Value(StructuredValue::Null)
+            }
+            AlarmsApiCall::Get { name } => {
+                let alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+                ExtensionApiReply::Value(
+                    alarms
+                        .get(&(caller.extension, name))
+                        .map_or(StructuredValue::Null, renderer::Alarm::to_structured),
+                )
+            }
+            AlarmsApiCall::GetAll => {
+                let alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+                ExtensionApiReply::Value(StructuredValue::Array(
+                    alarms
+                        .iter()
+                        .filter(|((extension, _), _)| *extension == caller.extension)
+                        .map(|(_, alarm)| alarm.to_structured())
+                        .collect(),
+                ))
+            }
+            AlarmsApiCall::Clear { name } => {
+                let removed = self
+                    .alarms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&(caller.extension, name))
+                    .is_some();
+                ExtensionApiReply::Value(StructuredValue::Bool(removed))
+            }
+            AlarmsApiCall::ClearAll => {
+                let mut alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+                let before = alarms.len();
+                alarms.retain(|(extension, _), _| *extension != caller.extension);
+                let removed = alarms.len() != before;
+                ExtensionApiReply::Value(StructuredValue::Bool(removed))
+            }
+        }
+    }
+
+    fn build_alarm(&self, name: String, info: &AlarmCreateInfo) -> Alarm {
+        let now = now_millis(&self.clock);
+        let period = info
+            .period_in_minutes
+            .map(|period| period.max(MINIMUM_ALARM_MINUTES));
+        let scheduled_time = match (info.when, info.delay_in_minutes) {
+            (Some(when), _) => when,
+            (None, Some(delay)) => now + delay.max(0.0) * 60_000.0,
+            (None, None) => now + period.unwrap_or(0.0) * 60_000.0,
+        };
+        Alarm {
+            name,
+            scheduled_time,
+            period_in_minutes: period,
+        }
+    }
+
+    fn next_alarm_deadline(&self) -> Option<std::time::Instant> {
+        let alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+        let earliest = alarms
+            .values()
+            .map(|alarm| alarm.scheduled_time)
+            .min_by(f64::total_cmp)?;
+        let delta = (earliest - now_millis(&self.clock)).max(0.0);
+        Some(self.clock.monotonic() + Duration::from_secs_f64(delta / 1000.0))
+    }
+
+    fn fire_due(&self) {
+        let now = now_millis(&self.clock);
+        let mut due = Vec::new();
+        {
+            let mut alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<(ExtensionId, String)> = alarms
+                .iter()
+                .filter(|(_, alarm)| alarm.scheduled_time <= now)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                let Some(alarm) = alarms.get_mut(&key) else {
+                    continue;
+                };
+                due.push((key.clone(), alarm.clone()));
+                if let Some(period) = alarm.period_in_minutes {
+                    alarm.scheduled_time = now + period * 60_000.0;
+                } else {
+                    alarms.remove(&key);
+                }
+            }
+        }
+        for ((extension, _), alarm) in due {
+            let event = ExtensionApiEvent::Alarms(AlarmsApiEvent::Alarm { alarm });
+            let _delivered = self.hub.broadcast(extension, None, &event);
+        }
+    }
+
+    fn spawn_alarm_loop(self: &Arc<Self>) {
+        if self.clock.is_manual() || !rt::available() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let wake = Arc::clone(&self.alarm_wake);
+        rt::spawn(async move {
+            loop {
+                let Some(api) = weak.upgrade() else {
+                    return;
+                };
+                match api.next_alarm_deadline() {
+                    Some(deadline) => {
+                        tokio::select! {
+                            () = rt::sleep_until(deadline) => {}
+                            () = wake.notified() => {}
+                        }
+                    }
+                    None => wake.notified().await,
+                }
+                if let Some(api) = weak.upgrade() {
+                    api.fire_due();
+                } else {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn permissions(&self, caller: &ExtensionCaller, call: PermissionsApiCall) -> ExtensionApiReply {
+        let Some(stored) = self.registry.stored(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        match call {
+            PermissionsApiCall::Contains { requested } => ExtensionApiReply::Value(
+                StructuredValue::Bool(contains(&stored.granted, &requested)),
+            ),
+            PermissionsApiCall::GetAll => ExtensionApiReply::Value(granted_value(&stored.granted)),
+            PermissionsApiCall::Request {
+                requested,
+                user_gesture,
+            } => self.request_permissions(caller.extension, requested, user_gesture),
+            PermissionsApiCall::Remove { requested } => {
+                self.remove_permissions(caller.extension, &requested)
+            }
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/permissions#method-request — a page may only ask for what optional_permissions declares, and the embedder decides whether to grant it.
+    fn request_permissions(
+        &self,
+        extension: ExtensionId,
+        requested: PermissionsSet,
+        user_gesture: bool,
+    ) -> ExtensionApiReply {
+        if !user_gesture {
+            return ExtensionApiReply::Error {
+                message: "This function must be called during a user gesture.".to_owned(),
+            };
+        }
+        let Some(stored) = self.registry.stored(extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let manifest = stored.package.manifest();
+        let Some(api) = parse_api_permissions(&requested.permissions) else {
+            return ExtensionApiReply::Error {
+                message: "Unknown permission.".to_owned(),
+            };
+        };
+        let Some(origins) = parse_origins(&requested.origins) else {
+            return ExtensionApiReply::Error {
+                message: "Invalid origin pattern.".to_owned(),
+            };
+        };
+        if !api
+            .iter()
+            .all(|permission| manifest.optional_permissions.api.contains(permission))
+            || !origins.iter().all(|origin| {
+                manifest
+                    .optional_host_permissions
+                    .hosts
+                    .iter()
+                    .any(|declared| declared == origin)
+            })
+        {
+            return ExtensionApiReply::Error {
+                message: "Only permissions specified in the manifest may be requested.".to_owned(),
+            };
+        }
+        if api.is_empty() && origins.is_empty() {
+            return ExtensionApiReply::Value(StructuredValue::Bool(true));
+        }
+        let Some(handler) = &self.permission_request else {
+            return ExtensionApiReply::Value(StructuredValue::Bool(false));
+        };
+        if !handler(PermissionRequest {
+            extension,
+            permissions: requested,
+        }) {
+            return ExtensionApiReply::Value(StructuredValue::Bool(false));
+        }
+        if let Err(error) = self.registry.grant(extension, api, origins) {
+            return ExtensionApiReply::Error {
+                message: error.to_string(),
+            };
+        }
+        let granted = self.registry.stored(extension).map(|stored| stored.granted);
+        if let Some(granted) = granted {
+            let event = ExtensionApiEvent::Permissions(PermissionsApiEvent::Added {
+                permissions: granted_value_set(&granted),
+            });
+            let _delivered = self.hub.broadcast(extension, None, &event);
+        }
+        ExtensionApiReply::Value(StructuredValue::Bool(true))
+    }
+
+    fn remove_permissions(
+        &self,
+        extension: ExtensionId,
+        requested: &PermissionsSet,
+    ) -> ExtensionApiReply {
+        let Some(stored) = self.registry.stored(extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let Some(api) = parse_api_permissions(&requested.permissions) else {
+            return ExtensionApiReply::Error {
+                message: "Unknown permission.".to_owned(),
+            };
+        };
+        let Some(origins) = parse_origins(&requested.origins) else {
+            return ExtensionApiReply::Error {
+                message: "Invalid origin pattern.".to_owned(),
+            };
+        };
+        let required: BTreeSet<Permission> = stored
+            .package
+            .manifest()
+            .permissions
+            .api
+            .iter()
+            .copied()
+            .collect();
+        let removable: BTreeSet<Permission> = api.difference(&required).copied().collect();
+        let removable_origins: Vec<MatchPattern> = origins
+            .into_iter()
+            .filter(|origin| {
+                !stored
+                    .package
+                    .manifest()
+                    .host_permissions
+                    .hosts
+                    .iter()
+                    .any(|required| required == origin)
+            })
+            .collect();
+        if removable.is_empty() && removable_origins.is_empty() {
+            return ExtensionApiReply::Value(StructuredValue::Bool(false));
+        }
+        if let Err(error) = self
+            .registry
+            .revoke(extension, &removable, &removable_origins)
+        {
+            return ExtensionApiReply::Error {
+                message: error.to_string(),
+            };
+        }
+        let granted = self.registry.stored(extension).map(|stored| stored.granted);
+        if let Some(granted) = granted {
+            let event = ExtensionApiEvent::Permissions(PermissionsApiEvent::Removed {
+                permissions: granted_value_set(&granted),
+            });
+            let _delivered = self.hub.broadcast(extension, None, &event);
+        }
+        ExtensionApiReply::Value(StructuredValue::Bool(true))
+    }
+
+    fn require(
+        &self,
+        extension: ExtensionId,
+        permission: Permission,
+    ) -> Result<(), ExtensionApiReply> {
+        match self.registry.stored(extension) {
+            Some(stored) if stored.granted.allows_api(permission) => Ok(()),
+            Some(_) => Err(ExtensionApiReply::Error {
+                message: "You do not have permission to use this function.".to_owned(),
+            }),
+            None => Err(ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            }),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup — the first context of an extension to start receives the startup event once.
+    pub(crate) fn mark_startup(&self) {
+        let mut pending = self
+            .pending_startup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for installed in self.registry.installed() {
+            pending
+                .entry(installed.id)
+                .or_default()
+                .push(ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup));
+        }
+    }
+
+    pub(crate) fn take_startup_events(&self, extension: ExtensionId) -> Vec<ExtensionApiEvent> {
+        self.pending_startup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&extension)
+            .unwrap_or_default()
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onInstalled — every running context of the extension hears the install or update.
+    pub(crate) fn installed(
+        &self,
+        extension: ExtensionId,
+        reason: InstallReason,
+        previous_version: Option<String>,
+    ) {
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::Installed {
+            details: InstalledDetails {
+                reason,
+                previous_version,
+            },
+        });
+        let _delivered = self.hub.broadcast(extension, None, &event);
+    }
+
+    pub(crate) fn release_assignment(&self, assignment: RendererAssignmentId) {
+        {
+            let mut messages = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
+            messages.retain(|_, pending| pending.source != assignment);
+        }
+        let connections = {
+            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let closing: Vec<u64> = ports
+                .endpoints
+                .iter()
+                .filter(|(_, endpoint)| endpoint.owner == assignment)
+                .map(|(id, _)| *id)
+                .collect();
+            let mut events = Vec::new();
+            for endpoint in closing {
+                let Some(endpoint_state) = ports.endpoints.get(&endpoint) else {
+                    continue;
+                };
+                let connection_id = endpoint_state.connection;
+                let Some(connection) = ports.connections.get(&connection_id).cloned() else {
+                    continue;
+                };
+                let peer = if connection.source == endpoint {
+                    connection.target
+                } else {
+                    connection.source
+                };
+                ports.endpoints.remove(&connection.source);
+                ports.endpoints.remove(&connection.target);
+                ports.connections.remove(&connection_id);
+                events.push((connection.extension, peer));
+            }
+            events
+        };
+        for (extension, peer) in connections {
+            let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::PortDisconnect {
+                endpoint: peer,
+                error: None,
+            });
+            let _delivered = self.hub.broadcast(extension, None, &event);
+        }
+    }
+}
+
+pub(crate) fn extension_url(extension: ExtensionId, path: &str) -> String {
+    format!("{}/{}", extension.host(), path.trim_start_matches('/'))
+}
+
+fn platform_info() -> StructuredValue {
+    let os = match std::env::consts::OS {
+        "macos" => "mac",
+        "windows" => "win",
+        "android" => "android",
+        "linux" => "linux",
+        "openbsd" => "openbsd",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86" => "x86-32",
+        "x86_64" => "x86-64",
+        "aarch64" => "arm64",
+        "arm" => "arm",
+        other => other,
+    };
+    let mut object = BTreeMap::new();
+    object.insert("os".to_owned(), StructuredValue::String(os.to_owned()));
+    object.insert("arch".to_owned(), StructuredValue::String(arch.to_owned()));
+    StructuredValue::Object(object)
+}
+
+fn now_millis(clock: &rt::Clock) -> f64 {
+    clock
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.0
+}
+
+fn validate_alarm(info: &AlarmCreateInfo) -> Result<(), String> {
+    if info.delay_in_minutes.is_some_and(|delay| delay < 0.0) {
+        return Err("delayInMinutes cannot be negative.".to_owned());
+    }
+    if info.period_in_minutes.is_some_and(|period| period < 0.0) {
+        return Err("periodInMinutes cannot be negative.".to_owned());
+    }
+    Ok(())
+}
+
+fn contains(granted: &GrantedPermissions, requested: &PermissionsSet) -> bool {
+    let Some(api) = parse_api_permissions(&requested.permissions) else {
+        return false;
+    };
+    let Some(origins) = parse_origins(&requested.origins) else {
+        return false;
+    };
+    api.iter().all(|permission| granted.allows_api(*permission))
+        && origins.iter().all(|origin| granted.allows_host(origin))
+}
+
+fn parse_api_permissions(names: &[String]) -> Option<BTreeSet<Permission>> {
+    names
+        .iter()
+        .map(|name| Permission::from_name(name))
+        .collect()
+}
+
+fn parse_origins(names: &[String]) -> Option<Vec<MatchPattern>> {
+    names
+        .iter()
+        .map(|name| MatchPattern::parse(name).ok())
+        .collect()
+}
+
+fn granted_value(granted: &GrantedPermissions) -> StructuredValue {
+    granted_value_set(granted).to_structured()
+}
+
+fn granted_value_set(granted: &GrantedPermissions) -> PermissionsSet {
+    PermissionsSet {
+        permissions: granted
+            .api()
+            .map(|permission| permission.name().to_owned())
+            .collect(),
+        origins: granted.hosts().iter().map(ToString::to_string).collect(),
+    }
+}
+
+fn area_map(
+    data: &StorageData,
+    extension: ExtensionId,
+    area: StorageAreaName,
+) -> &BTreeMap<String, StructuredValue> {
+    static EMPTY: std::sync::OnceLock<BTreeMap<String, StructuredValue>> =
+        std::sync::OnceLock::new();
+    match area {
+        StorageAreaName::Session => data
+            .session
+            .get(&extension)
+            .unwrap_or_else(|| EMPTY.get_or_init(BTreeMap::new)),
+        StorageAreaName::Local | StorageAreaName::Sync | StorageAreaName::Managed => data
+            .persisted
+            .get(&extension)
+            .and_then(|areas| areas.get(&area))
+            .unwrap_or_else(|| EMPTY.get_or_init(BTreeMap::new)),
+    }
+}
+
+fn area_map_mut(
+    data: &mut StorageData,
+    extension: ExtensionId,
+    area: StorageAreaName,
+) -> &mut BTreeMap<String, StructuredValue> {
+    match area {
+        StorageAreaName::Session => data.session.entry(extension).or_default(),
+        StorageAreaName::Local | StorageAreaName::Sync | StorageAreaName::Managed => data
+            .persisted
+            .entry(extension)
+            .or_default()
+            .entry(area)
+            .or_default(),
+    }
+}
+
+fn storage_get(
+    data: &StorageData,
+    extension: ExtensionId,
+    area: StorageAreaName,
+    query: StorageQuery,
+) -> BTreeMap<String, StructuredValue> {
+    let map = area_map(data, extension, area);
+    match query {
+        StorageQuery::All => map.clone(),
+        StorageQuery::Keys(keys) => {
+            let mut out = BTreeMap::new();
+            for key in keys {
+                if let Some(value) = map.get(&key) {
+                    out.insert(key, value.clone());
+                }
+            }
+            out
+        }
+        StorageQuery::Defaults(defaults) => {
+            let mut out = defaults;
+            for (key, value) in map {
+                out.insert(key.clone(), value.clone());
+            }
+            out
+        }
+    }
+}
+
+fn storage_keys(data: &StorageData, extension: ExtensionId, area: StorageAreaName) -> Vec<String> {
+    area_map(data, extension, area).keys().cloned().collect()
+}
+
+fn storage_bytes(
+    data: &StorageData,
+    extension: ExtensionId,
+    area: StorageAreaName,
+    keys: Option<&[String]>,
+) -> usize {
+    let map = area_map(data, extension, area);
+    match keys {
+        None => map.iter().map(|(key, value)| item_bytes(key, value)).sum(),
+        Some(keys) => keys
+            .iter()
+            .filter_map(|key| map.get(key).map(|value| item_bytes(key, value)))
+            .sum(),
+    }
+}
+
+fn item_bytes(key: &str, value: &StructuredValue) -> usize {
+    key.len() + serde_json::to_vec(&value.to_json()).map_or(0, |bytes| bytes.len())
+}
+
+fn check_quota(
+    area: StorageAreaName,
+    map: &BTreeMap<String, StructuredValue>,
+    unlimited: bool,
+) -> Result<(), String> {
+    match area {
+        StorageAreaName::Local | StorageAreaName::Managed => {
+            if !unlimited {
+                let total: usize = map.iter().map(|(key, value)| item_bytes(key, value)).sum();
+                if total > LOCAL_QUOTA_BYTES {
+                    return Err("QUOTA_BYTES quota exceeded".to_owned());
+                }
+            }
+            Ok(())
+        }
+        StorageAreaName::Session => Ok(()),
+        StorageAreaName::Sync => {
+            if map.len() > SYNC_MAX_ITEMS {
+                return Err("MAX_ITEMS quota exceeded".to_owned());
+            }
+            let mut total = 0;
+            for (key, value) in map {
+                let bytes = item_bytes(key, value);
+                if bytes > SYNC_QUOTA_BYTES_PER_ITEM {
+                    return Err("QUOTA_BYTES_PER_ITEM quota exceeded".to_owned());
+                }
+                total += bytes;
+            }
+            if total > SYNC_QUOTA_BYTES {
+                return Err("QUOTA_BYTES quota exceeded".to_owned());
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, Instant, SystemTime};
+
+    use ::extensions::{
+        AlarmCreateInfo, AlarmsApiCall, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+        ExtensionId, FileMap, I18nApiCall, InstallReason, PackagePath, PermissionsApiCall,
+        PermissionsSet, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageAreaName,
+        StorageQuery, StructuredValue, UnpackedRootPath,
+    };
+
+    use super::{ExtensionApi, ExtensionCaller, PermissionRequestHandler, StorageData};
+    use crate::extension::grant::GrantedPermissions;
+    use crate::extension::registry::ExtensionRegistry;
+    use crate::extension::source::ExtensionInstallSource;
+    use crate::extension::store::InstallLifetime;
+    use crate::profile::store::MemoryProfileStorage;
+    use crate::wire::RendererAssignmentId;
+
+    const ROOT: &str = "/tmp/tinybrowser-extension-api-test";
+
+    struct Unreachable;
+
+    impl net::Transport for Unreachable {
+        fn exchange(
+            &self,
+            _request: net::WireRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireResponse, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async { Err(net::NetError::RejectedRequest) })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async { Err(net::NetError::RejectedRequest) })
+        }
+    }
+
+    struct ManualClock {
+        epoch: SystemTime,
+        base: Instant,
+        offset: AtomicU64,
+    }
+
+    impl ManualClock {
+        fn new() -> Self {
+            Self {
+                epoch: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                base: Instant::now(),
+                offset: AtomicU64::new(0),
+            }
+        }
+
+        fn advance(&self, millis: u64) {
+            self.offset.fetch_add(millis, Ordering::Relaxed);
+        }
+
+        fn elapsed(&self) -> Duration {
+            Duration::from_millis(self.offset.load(Ordering::Relaxed))
+        }
+    }
+
+    impl rt::ClockSource for ManualClock {
+        fn wall(&self) -> SystemTime {
+            self.epoch + self.elapsed()
+        }
+
+        fn monotonic(&self) -> Instant {
+            self.base + self.elapsed()
+        }
+
+        fn is_manual(&self) -> bool {
+            true
+        }
+    }
+
+    fn manifest() -> Vec<u8> {
+        br#"{"manifest_version": 3, "name": "Api", "version": "1.0",
+            "permissions": ["storage", "alarms"],
+            "optional_permissions": ["tabs"],
+            "optional_host_permissions": ["https://b.test/*"],
+            "options_page": "options.html"}"#
+            .to_vec()
+    }
+
+    fn files() -> FileMap {
+        let mut files = FileMap::new();
+        files
+            .insert(
+                PackagePath::parse("manifest.json").expect("path"),
+                manifest(),
+            )
+            .expect("unique");
+        files
+            .insert(
+                PackagePath::parse("options.html").expect("path"),
+                b"<!doctype html><title>Options</title>".to_vec(),
+            )
+            .expect("unique");
+        files
+    }
+
+    fn install_source() -> ExtensionInstallSource {
+        ExtensionInstallSource::UnpackedFiles {
+            root_path_for_id: UnpackedRootPath::new(ROOT.into()).expect("root"),
+            files: files(),
+        }
+    }
+
+    fn caller(extension: ExtensionId, assignment: u64) -> ExtensionCaller {
+        ExtensionCaller {
+            extension,
+            assignment: RendererAssignmentId::new(assignment),
+            tab: Some(assignment + 10),
+            url: Some(format!("{}/page.html", extension.host())),
+        }
+    }
+
+    struct Seen {
+        events: Arc<Mutex<Vec<ExtensionApiEvent>>>,
+        _subscription: crate::extension::ExtensionEventSubscription,
+    }
+
+    impl Seen {
+        fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ExtensionApiEvent>> {
+            self.events.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    fn events(api: &Arc<ExtensionApi>, extension: ExtensionId) -> Seen {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let subscription = api.hub().subscribe(
+            extension,
+            RendererAssignmentId::new(u64::MAX),
+            Box::new(move |event| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(event.clone());
+                true
+            }),
+        );
+        Seen {
+            events,
+            _subscription: subscription,
+        }
+    }
+
+    async fn api_with(
+        clock: rt::Clock,
+        permission_request: Option<Arc<PermissionRequestHandler>>,
+    ) -> (Arc<ExtensionApi>, ExtensionId) {
+        let registry = Arc::new(
+            ExtensionRegistry::open(
+                Arc::new(MemoryProfileStorage),
+                net::Agent::with_transport(
+                    net::AgentOptions {
+                        clock: clock.clone(),
+                        ..net::AgentOptions::default()
+                    },
+                    Arc::new(Unreachable),
+                ),
+            )
+            .expect("registry"),
+        );
+        let (id, _) = registry
+            .install(
+                install_source(),
+                GrantedPermissions::new(
+                    [
+                        ::extensions::Permission::Storage,
+                        ::extensions::Permission::Alarms,
+                    ],
+                    [],
+                ),
+                InstallLifetime::Session,
+            )
+            .await
+            .expect("install");
+        let api = ExtensionApi::open(
+            registry,
+            Arc::new(MemoryProfileStorage),
+            clock,
+            vec!["en-US".to_owned(), "en".to_owned()],
+            permission_request,
+        )
+        .expect("api");
+        (api, id)
+    }
+
+    async fn api() -> (Arc<ExtensionApi>, ExtensionId) {
+        api_with(rt::Clock::default(), None).await
+    }
+
+    fn value(reply: ExtensionApiReply) -> StructuredValue {
+        match reply {
+            ExtensionApiReply::Value(value) => value,
+            other => panic!("expected a value, got {other:?}"),
+        }
+    }
+
+    fn object(entries: &[(&str, StructuredValue)]) -> StructuredValue {
+        StructuredValue::Object(
+            entries
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn storage_round_trips_and_reports_changes() {
+        let (api, id) = api().await;
+        let caller = caller(id, 1);
+        let seen = events(&api, id);
+        let StructuredValue::Object(items) = object(&[
+            ("name", StructuredValue::String("tiny".to_owned())),
+            ("count", StructuredValue::Number(2.0)),
+        ]) else {
+            unreachable!()
+        };
+        value(api.dispatch(
+            &caller,
+            ExtensionApiCall::Storage(StorageApiCall::Set {
+                area: StorageAreaName::Local,
+                items,
+            }),
+        ));
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Storage(StorageApiCall::Get {
+                    area: StorageAreaName::Local,
+                    query: StorageQuery::Keys(vec!["name".to_owned()]),
+                }),
+            )),
+            object(&[("name", StructuredValue::String("tiny".to_owned()))])
+        );
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Storage(StorageApiCall::GetBytesInUse {
+                    area: StorageAreaName::Local,
+                    keys: None,
+                }),
+            )),
+            StructuredValue::Number(18.0)
+        );
+        value(api.dispatch(
+            &caller,
+            ExtensionApiCall::Storage(StorageApiCall::Remove {
+                area: StorageAreaName::Local,
+                keys: vec!["count".to_owned()],
+            }),
+        ));
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 2);
+        let ExtensionApiEvent::Storage(::extensions::StorageApiEvent::Changed { changes, .. }) =
+            &seen[0]
+        else {
+            panic!("expected a storage change");
+        };
+        assert_eq!(
+            changes["name"].new_value,
+            Some(StructuredValue::String("tiny".to_owned()))
+        );
+        assert_eq!(
+            changes["count"].new_value,
+            Some(StructuredValue::Number(2.0))
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_quotas_reject_oversized_values() {
+        let (api, id) = api().await;
+        let caller = caller(id, 1);
+        let huge = "x".repeat(9000);
+        let reply = api.dispatch(
+            &caller,
+            ExtensionApiCall::Storage(StorageApiCall::Set {
+                area: StorageAreaName::Sync,
+                items: [("big".to_owned(), StructuredValue::String(huge))].into(),
+            }),
+        );
+        assert!(matches!(
+            reply,
+            ExtensionApiReply::Error { ref message } if message == "QUOTA_BYTES_PER_ITEM quota exceeded"
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_managed_area_is_read_only() {
+        let (api, id) = api().await;
+        let caller = caller(id, 1);
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Storage(StorageApiCall::Get {
+                    area: StorageAreaName::Managed,
+                    query: StorageQuery::All,
+                }),
+            )),
+            StructuredValue::Object(BTreeMap::default())
+        );
+        assert!(matches!(
+            api.dispatch(
+                &caller,
+                ExtensionApiCall::Storage(StorageApiCall::Clear {
+                    area: StorageAreaName::Managed,
+                }),
+            ),
+            ExtensionApiReply::Error { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn alarms_fire_and_reschedule_on_the_manual_clock() {
+        let clock = Arc::new(ManualClock::new());
+        let (api, id) = api_with(rt::Clock::new(Arc::clone(&clock)), None).await;
+        let caller = caller(id, 1);
+        let seen = events(&api, id);
+        value(api.dispatch(
+            &caller,
+            ExtensionApiCall::Alarms(AlarmsApiCall::Create {
+                name: "tick".to_owned(),
+                info: AlarmCreateInfo {
+                    when: Some(1_700_000_001_000.0),
+                    delay_in_minutes: None,
+                    period_in_minutes: Some(1.0),
+                },
+            }),
+        ));
+        assert_eq!(
+            value(api.dispatch(&caller, ExtensionApiCall::Alarms(AlarmsApiCall::GetAll))),
+            StructuredValue::Array(vec![object(&[
+                ("name", StructuredValue::String("tick".to_owned())),
+                (
+                    "scheduledTime",
+                    StructuredValue::Number(1_700_000_001_000.0)
+                ),
+                ("periodInMinutes", StructuredValue::Number(1.0)),
+            ])])
+        );
+        clock.advance(1000);
+        api.fire_due();
+        {
+            let seen = seen.lock();
+            assert!(matches!(
+                seen.as_slice(),
+                [ExtensionApiEvent::Alarms(::extensions::AlarmsApiEvent::Alarm { alarm })]
+                    if alarm.name == "tick" && (alarm.scheduled_time - 1_700_000_001_000.0).abs() < 0.5
+            ));
+        }
+        assert_eq!(
+            value(api.dispatch(&caller, ExtensionApiCall::Alarms(AlarmsApiCall::GetAll))),
+            StructuredValue::Array(vec![object(&[
+                ("name", StructuredValue::String("tick".to_owned())),
+                (
+                    "scheduledTime",
+                    StructuredValue::Number(1_700_000_061_000.0)
+                ),
+                ("periodInMinutes", StructuredValue::Number(1.0)),
+            ])])
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_permissions_need_a_gesture_and_an_embedder_decision() {
+        let handler: Arc<PermissionRequestHandler> = Arc::new(|request| {
+            request
+                .permissions
+                .permissions
+                .iter()
+                .all(|permission| permission == "tabs")
+        });
+        let (api, id) = api_with(rt::Clock::default(), Some(handler)).await;
+        let caller = caller(id, 1);
+        let tabs = PermissionsSet {
+            permissions: vec!["tabs".to_owned()],
+            origins: Vec::new(),
+        };
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Permissions(PermissionsApiCall::Contains {
+                    requested: tabs.clone(),
+                }),
+            )),
+            StructuredValue::Bool(false)
+        );
+        assert!(matches!(
+            api.dispatch(
+                &caller,
+                ExtensionApiCall::Permissions(PermissionsApiCall::Request {
+                    requested: tabs.clone(),
+                    user_gesture: false,
+                }),
+            ),
+            ExtensionApiReply::Error { ref message }
+                if message == "This function must be called during a user gesture."
+        ));
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Permissions(PermissionsApiCall::Request {
+                    requested: tabs.clone(),
+                    user_gesture: true,
+                }),
+            )),
+            StructuredValue::Bool(true)
+        );
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Permissions(PermissionsApiCall::Contains {
+                    requested: tabs.clone(),
+                }),
+            )),
+            StructuredValue::Bool(true)
+        );
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Permissions(PermissionsApiCall::Remove { requested: tabs }),
+            )),
+            StructuredValue::Bool(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permission_the_manifest_did_not_declare_is_not_requestable() {
+        let handler: Arc<PermissionRequestHandler> = Arc::new(|_| true);
+        let (api, id) = api_with(rt::Clock::default(), Some(handler)).await;
+        let caller = caller(id, 1);
+        assert!(matches!(
+            api.dispatch(
+                &caller,
+                ExtensionApiCall::Permissions(PermissionsApiCall::Request {
+                    requested: PermissionsSet {
+                        permissions: vec!["history".to_owned()],
+                        origins: Vec::new(),
+                    },
+                    user_gesture: true,
+                }),
+            ),
+            ExtensionApiReply::Error { ref message }
+                if message == "Only permissions specified in the manifest may be requested."
+        ));
+    }
+
+    #[tokio::test]
+    async fn without_an_embedder_handler_a_request_is_denied() {
+        let (api, id) = api_with(rt::Clock::default(), None).await;
+        let caller = caller(id, 1);
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Permissions(PermissionsApiCall::Request {
+                    requested: PermissionsSet {
+                        permissions: vec!["tabs".to_owned()],
+                        origins: Vec::new(),
+                    },
+                    user_gesture: true,
+                }),
+            )),
+            StructuredValue::Bool(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_values_come_from_the_browser() {
+        let (api, id) = api().await;
+        let caller = caller(id, 1);
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Runtime(RuntimeApiCall::GetUrl {
+                    path: "page.html".to_owned(),
+                }),
+            )),
+            StructuredValue::String(format!("{}/page.html", id.host()))
+        );
+        let manifest = value(api.dispatch(
+            &caller,
+            ExtensionApiCall::Runtime(RuntimeApiCall::GetManifest),
+        ));
+        assert_eq!(
+            manifest.as_object().expect("manifest object")["name"],
+            StructuredValue::String("Api".to_owned())
+        );
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::Runtime(RuntimeApiCall::GetPlatformInfo),
+            ))
+            .as_object()
+            .expect("platform object")
+            .len(),
+            2
+        );
+        assert_eq!(
+            value(api.dispatch(
+                &caller,
+                ExtensionApiCall::I18n(I18nApiCall::GetMessage {
+                    name: "absent".to_owned(),
+                    substitutions: Vec::new(),
+                })
+            )),
+            StructuredValue::String(String::new())
+        );
+        assert_eq!(
+            value(api.dispatch(&caller, ExtensionApiCall::I18n(I18nApiCall::GetUILanguage))),
+            StructuredValue::String("en-US".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_reaches_the_other_context_and_answers_the_sender() {
+        let (api, id) = api().await;
+        let sender = caller(id, 1);
+        let receiver = caller(id, 2);
+        let seen = events(&api, id);
+        let reply = api.dispatch(
+            &sender,
+            ExtensionApiCall::Runtime(RuntimeApiCall::SendMessage {
+                message: StructuredValue::String("hello".to_owned()),
+            }),
+        );
+        let request_id = match reply {
+            ExtensionApiReply::Pending(id) => id,
+            other => panic!("expected a pending message, got {other:?}"),
+        };
+        let seen_message = seen.lock().clone();
+        let ExtensionApiEvent::Runtime(RuntimeApiEvent::Message {
+            request_id: delivered,
+            message,
+            sender: message_sender,
+        }) = &seen_message[0]
+        else {
+            panic!("expected a message event");
+        };
+        assert_eq!(*delivered, request_id);
+        assert_eq!(*message, StructuredValue::String("hello".to_owned()));
+        assert_eq!(message_sender.id, id);
+        value(api.dispatch(
+            &receiver,
+            ExtensionApiCall::Runtime(RuntimeApiCall::SendResponse {
+                request_id,
+                response: Some(StructuredValue::String("hi".to_owned())),
+                handled: true,
+            }),
+        ));
+        let seen = seen.lock();
+        assert!(matches!(
+            seen.last(),
+            Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
+                request_id: answered,
+                response: Some(StructuredValue::String(response)),
+                error: None,
+            })) if *answered == request_id && response == "hi"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_message_with_no_receiver_reports_the_chrome_error() {
+        let (api, id) = api().await;
+        let error = api.dispatch(
+            &caller(id, 1),
+            ExtensionApiCall::Runtime(RuntimeApiCall::SendMessage {
+                message: StructuredValue::Null,
+            }),
+        );
+        assert!(matches!(
+            error,
+            ExtensionApiReply::Error { ref message }
+                if message == "Could not establish connection. Receiving end does not exist."
+        ));
+    }
+
+    #[tokio::test]
+    async fn ports_deliver_messages_both_ways() {
+        let (api, id) = api().await;
+        let source = caller(id, 1);
+        let seen = events(&api, id);
+        let endpoint = match api.dispatch(
+            &source,
+            ExtensionApiCall::Runtime(RuntimeApiCall::Connect {
+                name: Some("work".to_owned()),
+            }),
+        ) {
+            ExtensionApiReply::Value(StructuredValue::Number(endpoint)) => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a port endpoint id is a small positive integer"
+                )]
+                let endpoint = endpoint as u64;
+                endpoint
+            }
+            other => panic!("expected a port, got {other:?}"),
+        };
+        let target = {
+            let seen = seen.lock();
+            match seen.first() {
+                Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::PortConnect {
+                    endpoint,
+                    name,
+                    ..
+                })) => {
+                    assert_eq!(name.as_deref(), Some("work"));
+                    *endpoint
+                }
+                other => panic!("expected a connect event, got {other:?}"),
+            }
+        };
+        value(api.dispatch(
+            &source,
+            ExtensionApiCall::Runtime(RuntimeApiCall::PostPortMessage {
+                endpoint,
+                message: StructuredValue::String("one".to_owned()),
+            }),
+        ));
+        assert!(matches!(
+            seen.lock().last(),
+            Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::PortMessage {
+                endpoint: delivered,
+                ..
+            })) if *delivered == target
+        ));
+        value(api.dispatch(
+            &caller(id, 2),
+            ExtensionApiCall::Runtime(RuntimeApiCall::PostPortMessage {
+                endpoint: target,
+                message: StructuredValue::String("two".to_owned()),
+            }),
+        ));
+        assert!(matches!(
+            seen.lock().last(),
+            Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::PortMessage {
+                endpoint: delivered,
+                ..
+            })) if *delivered == endpoint
+        ));
+        value(api.dispatch(
+            &source,
+            ExtensionApiCall::Runtime(RuntimeApiCall::DisconnectPort { endpoint }),
+        ));
+        assert!(matches!(
+            seen.lock().last(),
+            Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::PortDisconnect {
+                endpoint: delivered,
+                error: None,
+            })) if *delivered == target
+        ));
+    }
+
+    #[tokio::test]
+    async fn assignment_release_disconnects_its_ports() {
+        let (api, id) = api().await;
+        let seen = events(&api, id);
+        let _ = api.dispatch(
+            &caller(id, 1),
+            ExtensionApiCall::Runtime(RuntimeApiCall::Connect { name: None }),
+        );
+        api.release_assignment(RendererAssignmentId::new(1));
+        assert!(matches!(
+            seen.lock().last(),
+            Some(ExtensionApiEvent::Runtime(
+                RuntimeApiEvent::PortDisconnect { .. }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_events_wait_for_a_context() {
+        let (api, id) = api().await;
+        api.mark_startup();
+        let events = api.take_startup_events(id);
+        assert!(matches!(
+            events.as_slice(),
+            [ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup)]
+        ));
+        assert_eq!(api.take_startup_events(id), []);
+    }
+
+    #[tokio::test]
+    async fn an_install_event_reaches_a_running_context() {
+        let (api, id) = api().await;
+        let seen = events(&api, id);
+        api.installed(id, InstallReason::Update, Some("0.9".to_owned()));
+        assert!(matches!(
+            seen.lock().last(),
+            Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::Installed { details }))
+                if details.reason == InstallReason::Update
+                    && details.previous_version.as_deref() == Some("0.9")
+        ));
+    }
+
+    #[test]
+    fn storage_data_keeps_the_session_area_out_of_the_profile() {
+        let mut data = StorageData::default();
+        data.session
+            .entry(ExtensionId::from_path(std::path::Path::new(ROOT)))
+            .or_default()
+            .insert("key".to_owned(), StructuredValue::Bool(true));
+        let encoded = serde_json::to_string(&data).expect("encode");
+        assert!(!encoded.contains("key"));
+    }
+}

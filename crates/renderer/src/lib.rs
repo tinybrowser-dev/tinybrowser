@@ -742,25 +742,32 @@ impl Fonts {
     }
 }
 
+pub use extensions::{
+    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ExtensionApiCall, ExtensionApiEvent,
+    ExtensionApiReply, I18nApiCall, InstallReason, InstalledDetails, MessageSender,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RuntimeApiCall, RuntimeApiEvent,
+    StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange,
+    StructuredValue,
+};
 pub use js::{Stop, TURN_SCRIPT_BUDGET};
 pub use protocol::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, BlobRecord, BodyDelivery, BrowserEvent,
     BrowserServices, BrowsingContextHost, ConsoleLevel, ContextName, CorsMode, CorsRequest,
     DeviceScaleFactor, DialCancellation, DialCompletion, DialFailure, DialKind, DialOutcome,
     DialRequest, DomBoxModel, DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest,
-    DomStyleSheet, Emulation, EntryId, FiniteF64, ForcedColorsTheme, FrameId, FrameKind,
-    GeolocationCoordinates, GeolocationEmulation, HistoryHandling, HistorySnapshot,
+    DomStyleSheet, Emulation, EntryId, ExtensionHost, FiniteF64, ForcedColorsTheme, FrameId,
+    FrameKind, GeolocationCoordinates, GeolocationEmulation, HistoryHandling, HistorySnapshot,
     HistoryUpdateKind, HttpHead, LocalWindowInit, LocalWindowScripts, MAX_HISTORY_STATE_BYTES,
     MAX_HISTORY_URL_BYTES, MAX_RESPONSE_BODY_BYTES, MediaFeature, MediaFeatureValue, MediaKeyword,
-    MediaMatch, MessagingHost, Mount, NameChange, NavigationSource, NetworkHost, OpenedWindow,
-    OpenerPolicy, OrientationType, PolicyContainer, PostedMessage, PromptKind, PromptOutcome,
-    ReferrerRequest, RendererEvent, RequestCache, RequestPolicy, ResourceLimit, ResponseBody,
-    ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation,
-    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource,
-    SerializedOrigin, StackFrame, StorageChange, StorageError, StorageHost, StorageKey,
-    StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone, TimerId,
-    Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
-    WindowId, WorkerStart,
+    MediaMatch, MessagingHost, Mount, NameChange, NavigationSource, NetworkHost, NoExtensionHost,
+    OpenedWindow, OpenerPolicy, OrientationType, PolicyContainer, PostedMessage, PromptKind,
+    PromptOutcome, ReferrerRequest, RendererEvent, RequestCache, RequestPolicy, ResourceLimit,
+    ResponseBody, ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags,
+    ScreenOrientation, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCookie,
+    ScriptFailure, ScriptSource, SerializedOrigin, StackFrame, StorageChange, StorageError,
+    StorageHost, StorageKey, StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin,
+    TimeZone, TimerId, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest,
+    WebSocketPayload, WebSocketTarget, WindowId, WorkerStart,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

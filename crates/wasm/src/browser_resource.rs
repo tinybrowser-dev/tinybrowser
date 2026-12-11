@@ -143,6 +143,7 @@ impl GuestBrowser for BrowserResource {
             persistence: ProfilePersistence::Memory,
             transport: transport_config,
             carrier: Arc::new(EmbeddedCarrier::new().with_prompt_handler(prompt)),
+            permission_request: None,
         })
         .map_err(|error| error.to_string())?;
         runtime::drive_sync(browser.handle().ensure_renderer_ready())

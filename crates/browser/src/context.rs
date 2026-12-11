@@ -10,7 +10,7 @@ use url::Url;
 use crate::actor::TabId;
 use crate::broadcast::RendererEventHub;
 use crate::emulation::{EmulationConfig, EmulationUpdate, Target};
-use crate::extension::ExtensionRegistry;
+use crate::extension::{ExtensionApi, ExtensionRegistry};
 use crate::intercept::NetworkBroker;
 use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
 use crate::profile::store::ProfileStorage;
@@ -297,6 +297,7 @@ pub(crate) struct PartitionServices {
     pub(crate) events: Arc<RendererEventHub>,
     pub(crate) init_scripts: Arc<ContextInitScripts>,
     pub(crate) emulation: Arc<ContextEmulation>,
+    pub(crate) extensions: Arc<ExtensionApi>,
 }
 
 struct StoragePartition {
@@ -311,6 +312,7 @@ pub(crate) struct BrowserContext {
     transport: TransportConfig,
     broker: Arc<NetworkBroker>,
     extensions: Arc<ExtensionRegistry>,
+    extension_api: Arc<ExtensionApi>,
     default_partition: Arc<StoragePartition>,
     ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
     next_user_context: AtomicU64,
@@ -325,6 +327,7 @@ impl BrowserContext {
         network_options: net::AgentOptions,
         transport: TransportConfig,
         broker: Arc<NetworkBroker>,
+        permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
     ) -> io::Result<Self> {
         let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
         store.load_cookies(&cookies)?;
@@ -342,6 +345,13 @@ impl BrowserContext {
                 transport.build(),
             ),
         )?);
+        let extension_api = ExtensionApi::open(
+            Arc::clone(&extensions),
+            Arc::clone(&store),
+            network_options.clock.clone(),
+            network_options.identity.as_identity().languages.clone(),
+            permission_request,
+        )?;
         let config = Arc::new(RwLock::new(EmulationConfig::default()));
         let emulation = Arc::new(ContextEmulation::new(
             UserContextId::default_context(),
@@ -367,6 +377,7 @@ impl BrowserContext {
             transport,
             broker,
             extensions,
+            extension_api: Arc::clone(&extension_api),
             default_partition: Arc::new(StoragePartition {
                 network,
                 identity,
@@ -378,6 +389,7 @@ impl BrowserContext {
                     events: Arc::new(RendererEventHub::default()),
                     init_scripts: Arc::new(ContextInitScripts::default()),
                     emulation,
+                    extensions: extension_api,
                 },
             }),
             ephemeral: RwLock::new(HashMap::new()),
@@ -461,6 +473,7 @@ impl BrowserContext {
                         events: Arc::new(RendererEventHub::default()),
                         init_scripts: Arc::new(ContextInitScripts::default()),
                         emulation,
+                        extensions: Arc::clone(&self.extension_api),
                     },
                 }),
             );
@@ -662,6 +675,11 @@ impl BrowserContext {
     }
 
     #[must_use]
+    pub(crate) fn extension_api(&self) -> &Arc<ExtensionApi> {
+        &self.extension_api
+    }
+
+    #[must_use]
     pub(crate) fn cookie_records(&self, context: &UserContextId, url: &Url) -> Vec<net::Cookie> {
         self.partition(context)
             .map_or_default(|partition| partition.services.cookies.cookie_records(url))
@@ -766,6 +784,7 @@ mod tests {
             net::AgentOptions::default(),
             TransportConfig::Native(net::NativeOptions::default()),
             Arc::new(NetworkBroker::new()),
+            None,
         )
         .expect("context")
     }

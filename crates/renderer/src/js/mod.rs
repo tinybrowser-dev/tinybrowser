@@ -10,6 +10,7 @@ mod bridge;
 mod canvas;
 mod encoding;
 mod events;
+mod extension;
 
 pub(crate) use events::handler_attribute_violations;
 pub(crate) mod fonts;
@@ -90,6 +91,11 @@ static ISOLATED_CORE_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(c
 static ISOLATED_EXTRA_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
     env!("OUT_DIR"),
     "/js_blobs/isolated_extra_bundle.deflate"
+)));
+
+static EXTENSION_API_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/js_blobs/chrome_api.deflate"
 )));
 
 const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
@@ -1826,6 +1832,23 @@ impl JsRealm {
         })
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api — the shim turns the typed event into the listener call for the namespace it belongs to.
+    pub(crate) fn deliver_extension_event(
+        &self,
+        event: &crate::ExtensionApiEvent,
+    ) -> Result<(), JsError> {
+        let payload = event.to_json();
+        let payload =
+            serde_json::to_string(&payload).map_err(|error| JsError::engine(error.to_string()))?;
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let deliver: Function = bridge::object(&ctx)?.get("__tbDeliverExtensionEvent")?;
+                deliver.call::<_, ()>((payload,))?;
+                Ok(())
+            })
+        })
+    }
+
     pub(crate) fn deliver_port_message(
         &self,
         endpoint: u64,
@@ -2163,6 +2186,10 @@ impl JsRealm {
                 }
                 Self::capture_event_ctors(&ctx, &world);
             }
+            if is_extension_world(&world) {
+                crate::js::extension::install(&ctx, &world)?;
+                bridge::evaluate_shim(&ctx, &EXTENSION_API_SHIM)?;
+            }
             Ok(())
         })
     }
@@ -2187,6 +2214,10 @@ impl JsRealm {
             // https://html.spec.whatwg.org/multipage/workers.html#apis-available-to-workers
             crate::js::canvas::install(&ctx)?;
             bridge::evaluate_shim(&ctx, &WORKER_APIS_SHIM)?;
+            if is_extension_world(&world) {
+                crate::js::extension::install(&ctx, &world)?;
+                bridge::evaluate_shim(&ctx, &EXTENSION_API_SHIM)?;
+            }
             Ok(())
         })
     }
@@ -3625,6 +3656,14 @@ fn install_storage_host_functions(
 fn storage_area(ctx: &Ctx<'_>, kind: &str) -> rquickjs::Result<crate::protocol::StorageKind> {
     crate::protocol::StorageKind::parse(kind)
         .ok_or_else(|| rquickjs::Exception::throw_type(ctx, "unknown storage area"))
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api — chrome.* exists only in an extension context, never on a web origin.
+fn is_extension_world(world: &Rc<RefCell<World>>) -> bool {
+    matches!(
+        world.borrow().doc().origin,
+        url::Origin::Tuple(ref scheme, _, _) if scheme == "chrome-extension"
+    )
 }
 
 impl Drop for JsRealm {

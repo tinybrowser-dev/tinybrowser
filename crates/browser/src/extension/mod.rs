@@ -1,14 +1,19 @@
+mod api;
+mod events;
 mod grant;
 mod protocol;
 mod registry;
 mod source;
 mod store;
 
+pub use api::{PermissionRequest, PermissionRequestHandler};
 pub use grant::GrantedPermissions;
 pub use registry::{ExtensionInstallError, ExtensionUninstallError, InstalledExtension};
 pub use source::ExtensionInstallSource;
 pub use store::InstallLifetime;
 
+pub(crate) use api::{ExtensionApi, ExtensionCaller, StorageData, extension_url};
+pub(crate) use events::ExtensionEventSubscription;
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
 pub(crate) use registry::{ExtensionRegistry, ExtensionRequester};
 pub(crate) use store::ExtensionState;
