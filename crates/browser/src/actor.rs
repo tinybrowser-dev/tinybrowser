@@ -585,7 +585,7 @@ impl TabHandle {
         let initiator = referrer
             .and_then(|spec| Url::parse(spec).ok())
             .map(|referrer_url| NavigationInitiator {
-                origin: referrer_url.origin(),
+                origin: web_origin::from_url(&referrer_url),
                 referrer: Some(referrer_url),
                 referrer_policy: net::ReferrerPolicy::UnsafeUrl,
                 secure_context: true,
@@ -2176,13 +2176,13 @@ impl Tab {
             .tabs
             .frame_sandbox(self.id, renderer::FrameId::MAIN)
             .unwrap_or(self.popup_sandbox);
-        !active.origin_is_opaque() && url.origin() == self.document_origin
+        !active.origin_is_opaque() && web_origin::from_url(url) == self.document_origin
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     fn advance_document_url(&mut self, url: Url) -> Result<(), TabError> {
         if url.scheme() != "about" {
-            self.document_origin = url.origin();
+            self.document_origin = web_origin::from_url(&url);
         }
         self.tabs
             .commit_main_document(self.id, &url, MainSpace::Inherit)?;
@@ -4197,7 +4197,7 @@ fn frame_document_origin(
             .active_entry(frame)
             .and_then(|entry| history.entry_url(entry))?;
         if !(url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc")) {
-            return Some(url.origin());
+            return Some(web_origin::from_url(url));
         }
         frame = tabs.frame_parent(tab, frame)?;
     }
@@ -4206,7 +4206,7 @@ fn frame_document_origin(
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
 fn history_url_matches_origin(origin: &url::Origin, current: Option<&Url>, url: &Url) -> bool {
     match origin {
-        url::Origin::Tuple(..) => url.origin() == *origin,
+        url::Origin::Tuple(..) => web_origin::from_url(url) == *origin,
         url::Origin::Opaque(_) => {
             current.is_some_and(|current| same_document(current, url.as_str()))
         }

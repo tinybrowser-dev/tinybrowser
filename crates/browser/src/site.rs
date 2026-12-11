@@ -95,15 +95,18 @@ impl Site {
 // https://wicg.github.io/private-network-access/#ip-address-space
 #[must_use]
 pub(crate) fn address_space_for_origin(origin: &url::Origin) -> net::AddressSpace {
-    let url::Origin::Tuple(_, host, _) = origin else {
+    let url::Origin::Tuple(scheme, host, _) = origin else {
         return net::AddressSpace::Public;
     };
+    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/chrome_content_browser_client.cc — DetermineAddressSpaceFromURL classifies an extension origin as loopback
+    if scheme == crate::extension::EXTENSION_SCHEME {
+        return net::AddressSpace::Local;
+    }
     match host {
         url::Host::Ipv4(address) => net::classify_ip(std::net::IpAddr::V4(*address)),
         url::Host::Ipv6(address) => net::classify_ip(std::net::IpAddr::V6(*address)),
         url::Host::Domain(domain) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            if domain == "localhost" || domain.ends_with(".localhost") {
+            if net::is_local_hostname(domain) {
                 net::AddressSpace::Local
             } else {
                 net::AddressSpace::Public
@@ -134,6 +137,20 @@ mod tests {
         assert!(opaque.allows_url(&Url::parse("about:blank").expect("url")));
         assert!(!opaque.allows_url(&Url::parse("file:///etc/passwd").expect("url")));
         assert!(!opaque.allows_url(&Url::parse("https://example.test/").expect("url")));
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/chrome_content_browser_client.cc — DetermineAddressSpaceFromURL gives an extension origin the loopback space
+    #[test]
+    fn an_extension_origin_is_loopback() {
+        let origin = web_origin::from_url(
+            &Url::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html")
+                .expect("url"),
+        );
+        assert_eq!(address_space_for_origin(&origin), net::AddressSpace::Local);
+        assert_eq!(
+            address_space_for_origin(&Url::parse("http://localhost:9009/").expect("url").origin()),
+            net::AddressSpace::Local
+        );
     }
 
     // https://url.spec.whatwg.org/#origin

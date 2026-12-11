@@ -75,6 +75,16 @@ pub fn origin_url(origin: &url::Origin) -> Option<url::Url> {
     Some(url::Url::parse(&serialize_origin(origin)).expect("a tuple origin serializes as a URL"))
 }
 
+// https://www.rfc-editor.org/rfc/rfc6761#section-6.3
+#[must_use]
+pub fn is_local_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .rsplit_once('.')
+            .is_some_and(|(_, label)| label.eq_ignore_ascii_case("localhost"))
+}
+
 #[must_use]
 pub fn about_blank() -> url::Url {
     static ABOUT_BLANK: std::sync::LazyLock<url::Url> = std::sync::LazyLock::new(|| {

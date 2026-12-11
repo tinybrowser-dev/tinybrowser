@@ -2260,7 +2260,7 @@ impl PreparedNavRequest {
                 headers.retain(|(name, _)| !is_body_header(name));
             }
         }
-        if url.origin() != self.url.origin()
+        if web_origin::from_url(&url) != web_origin::from_url(&self.url)
             && let Some(headers) = self.headers.as_mut()
         {
             headers.retain(|(name, _)| !is_origin_bound_header(name));
@@ -2303,7 +2303,7 @@ fn retry_dial_request(request: &mut DialRequest, retry: &DialRetry) {
     request
         .headers
         .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
-    if retry.url.origin() != request.url.origin() {
+    if web_origin::from_url(&retry.url) != web_origin::from_url(&request.url) {
         request
             .headers
             .retain(|(name, _)| !is_origin_bound_header(name));
@@ -2552,8 +2552,10 @@ fn apply_cookie_operations(cookie: &mut Option<String>, operations: &[dnr::Heade
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch — an internal redirect to a cross-origin URL taints the request origin unless the initiator shares the current URL's origin
 fn dnr_redirect_taints(current: &Url, next: &Url, initiator: Option<&Url>) -> bool {
-    current.origin() != next.origin()
-        && initiator.is_some_and(|initiator| initiator.origin() != current.origin())
+    web_origin::from_url(current) != web_origin::from_url(next)
+        && initiator.is_some_and(|initiator| {
+            web_origin::from_url(initiator) != web_origin::from_url(current)
+        })
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ResourceType

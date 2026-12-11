@@ -60,7 +60,8 @@ impl MainDocument {
             origin: if url.scheme() == "about" {
                 previous.origin.clone()
             } else {
-                Some(url.origin())
+                // https://url.spec.whatwg.org/#origin — a chrome-extension URL has the tuple origin this browser assigns it, not the opaque origin `Url::origin` returns for unknown schemes
+                Some(web_origin::from_url(url))
             },
             space: space.resolve(previous.space),
         }
@@ -448,6 +449,26 @@ mod tests {
             tree.address_space_for(&public.origin()),
             net::AddressSpace::Public,
             "a new document replaces the origin and the space together"
+        );
+    }
+
+    // https://url.spec.whatwg.org/#origin
+    // https://wicg.github.io/private-network-access/#integration-with-html
+    #[test]
+    fn an_extension_document_keeps_its_tuple_origin_and_loopback_space() {
+        let page = Url::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html")
+            .expect("url");
+        let renderer_origin = url::Origin::Tuple(
+            "chrome-extension".to_owned(),
+            url::Host::Domain("abcdefghijklmnopabcdefghijklmnop".to_owned()),
+            0,
+        );
+        let mut tree = FrameTree::default();
+        tree.commit_main_document(&page, MainSpace::Set(net::AddressSpace::Local));
+        assert_eq!(
+            tree.address_space_for(&renderer_origin),
+            net::AddressSpace::Local,
+            "the renderer's extension origin names the committed document"
         );
     }
 }

@@ -130,6 +130,8 @@ net = { workspace = true, features = ["native"] }
 extensions = { workspace = true }
 # The TLS tests serve a real certificate, so `--tls-ca` has something to trust.
 native-tls = "0.2"
+# https://www.rfc-editor.org/rfc/rfc6455#section-4.2.2 — a loopback test server answers the opening handshake's accept key.
+sha1 = "0.11"
 # The BiDi smoke test speaks the same websocket protocol clients use.
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio-tungstenite = "0.30"

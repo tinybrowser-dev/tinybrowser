@@ -590,7 +590,7 @@ impl ExtensionApi {
                 .url
                 .as_deref()
                 .and_then(|url| Url::parse(url).ok())
-                .map(|url| url.origin().ascii_serialization()),
+                .map(|url| web_origin::serialize(&web_origin::from_url(&url))),
             tab: caller.tab,
         }
     }

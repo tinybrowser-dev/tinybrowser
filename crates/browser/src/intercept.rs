@@ -491,7 +491,7 @@ impl AuthPromptEligibility {
         Self {
             include_credentials: net::cors::credentials_admitted(
                 credentials,
-                *origin != response_url.origin(),
+                *origin != web_origin::from_url(response_url),
             ),
             cors_tainted: tainting == net::cors::ResponseType::Cors,
             user_prompts,
