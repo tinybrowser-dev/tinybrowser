@@ -509,3 +509,11 @@ impl MessagingHost for NullServices {
     ) {
     }
 }
+
+impl crate::protocol::ExtensionHost for NullServices {
+    fn extension_call(&self, _call: crate::ExtensionApiCall) -> crate::ExtensionApiReply {
+        crate::ExtensionApiReply::Error {
+            message: "extension APIs are unavailable".to_owned(),
+        }
+    }
+}

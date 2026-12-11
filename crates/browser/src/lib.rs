@@ -47,7 +47,7 @@ pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContext
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};
 pub use extension::{
     ExtensionInstallError, ExtensionInstallSource, ExtensionUninstallError, GrantedPermissions,
-    InstallLifetime, InstalledExtension,
+    InstallLifetime, InstalledExtension, PermissionRequest, PermissionRequestHandler,
 };
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};

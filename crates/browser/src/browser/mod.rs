@@ -89,6 +89,8 @@ pub struct BrowserOptions {
     pub persistence: ProfilePersistence,
     pub transport: TransportConfig,
     pub carrier: Arc<dyn RendererCarrier>,
+    // https://developer.chrome.com/docs/extensions/reference/api/permissions#method-request — the embedder decides whether an optional permission is granted; without a handler the browser denies.
+    pub permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
 }
 
 impl fmt::Debug for BrowserOptions {
@@ -198,9 +200,11 @@ impl Browser {
                 options.config.network,
                 transport,
                 Arc::clone(&network_broker),
+                options.permission_request.clone(),
             )
             .map_err(BrowserOpenError::Profile)?,
         );
+        context.extension_api().mark_startup();
         let identity = Arc::new(context.identity());
         let (commands, commands_rx) = mpsc::channel(BROWSER_COMMAND_CAPACITY);
         let (closed_tx, closed) = watch::channel(false);
@@ -298,10 +302,20 @@ impl BrowserHandle {
         granted: crate::extension::GrantedPermissions,
         lifetime: crate::extension::InstallLifetime,
     ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
-        self.context
+        let (id, previous_version) = self
+            .context
             .extensions()
             .install(source, granted, lifetime)
-            .await
+            .await?;
+        let reason = if previous_version.is_some() {
+            ::extensions::InstallReason::Update
+        } else {
+            ::extensions::InstallReason::Install
+        };
+        self.context
+            .extension_api()
+            .installed(id, reason, previous_version);
+        Ok(id)
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
@@ -315,6 +329,11 @@ impl BrowserHandle {
     #[must_use]
     pub fn extensions(&self) -> Vec<crate::extension::InstalledExtension> {
         self.context.extensions().installed()
+    }
+
+    #[must_use]
+    pub(crate) fn extension_api(&self) -> &Arc<crate::extension::ExtensionApi> {
+        self.context.extension_api()
     }
 
     #[must_use]
@@ -941,6 +960,7 @@ mod tests {
                 net::AgentOptions::default(),
                 TransportConfig::Native(net::NativeOptions::default()),
                 Arc::new(NetworkBroker::new()),
+                None,
             )
             .expect("open storage context"),
         );
@@ -1214,6 +1234,7 @@ mod tests {
 
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
+            permission_request: None,
         })
         .expect("test browser")
     }
@@ -1267,6 +1288,7 @@ mod tests {
                 net::native_transport(&net::NativeOptions::default())
             })),
             carrier: Arc::new(NoRenderer),
+            permission_request: None,
         })
         .expect("test browser");
         let handle = browser.handle();

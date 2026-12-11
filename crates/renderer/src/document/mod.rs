@@ -147,6 +147,7 @@ enum Task {
         message: crate::messaging::SerializedMessage,
         source: Option<u64>,
     },
+    ExtensionEvent(crate::ExtensionApiEvent),
     PortMessage {
         endpoint: u64,
         message: crate::messaging::SerializedMessage,
@@ -1757,6 +1758,13 @@ impl Document {
         );
     }
 
+    pub(crate) fn push_extension_event(&mut self, event: crate::ExtensionApiEvent) {
+        self.tasks.push(
+            crate::task_queue::TaskSource::DomManipulation,
+            Task::ExtensionEvent(event),
+        );
+    }
+
     pub(crate) fn push_port_message(
         &mut self,
         endpoint: u64,
@@ -1851,6 +1859,27 @@ impl Document {
             return;
         }
         self.fire_js(|js| js.fire_storage_event(event));
+        self.adopt_js_work();
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api — an extension event only reaches a document of the same extension.
+    fn deliver_extension_event(&mut self, event: &crate::ExtensionApiEvent) {
+        if !self.ensure_js_ok() {
+            return;
+        }
+        if !matches!(
+            self.world.borrow().doc().origin,
+            url::Origin::Tuple(ref scheme, _, _) if scheme == "chrome-extension"
+        ) {
+            return;
+        }
+        if self
+            .js
+            .as_ref()
+            .is_some_and(|js| js.deliver_extension_event(event).is_err())
+        {
+            self.record_event(RendererEvent::ScriptFailed);
+        }
         self.adopt_js_work();
     }
 

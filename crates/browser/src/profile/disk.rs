@@ -19,6 +19,7 @@ const COOKIES_VERSION: &str = "tinybrowser-cookies-v1";
 const LOCAL_STORAGE_VERSION: &str = "tinybrowser-localstorage-v1";
 const INDEXED_DB_VERSION: &str = "tinybrowser-indexeddb-v1";
 const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v1";
+const EXTENSION_STORAGE_VERSION: &str = "tinybrowser-extension-storage-v1";
 static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl ProfileStorage for ProfileStore {
@@ -52,6 +53,17 @@ impl ProfileStorage for ProfileStore {
 
     fn save_extensions(&self, extensions: &ExtensionState) -> io::Result<()> {
         ProfileStore::save_extensions(self, extensions)
+    }
+
+    fn load_extension_storage(
+        &self,
+        storage: &mut crate::extension::StorageData,
+    ) -> io::Result<()> {
+        ProfileStore::load_extension_storage(self, storage)
+    }
+
+    fn save_extension_storage(&self, storage: &crate::extension::StorageData) -> io::Result<()> {
+        ProfileStore::save_extension_storage(self, storage)
     }
 }
 
@@ -250,6 +262,57 @@ impl ProfileStore {
         state.mark_clean();
         Ok(())
     }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/storage — the profile keeps the persisted areas next to the installed packages.
+    pub(crate) fn load_extension_storage(
+        &self,
+        storage: &mut crate::extension::StorageData,
+    ) -> io::Result<()> {
+        let path = self.root.join("extension_storage");
+        let _disk = self.lock_disk();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let stored: StoredExtensionStorage =
+            match serde_json::from_slice::<StoredExtensionStorage>(&bytes) {
+                Ok(stored) if stored.version == EXTENSION_STORAGE_VERSION => stored,
+                Ok(_) | Err(_) => {
+                    let stamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    fs::rename(
+                        &path,
+                        path.with_file_name(format!("extension_storage.corrupt.{stamp}")),
+                    )?;
+                    return Ok(());
+                }
+            };
+        storage.persisted = stored.data.persisted;
+        Ok(())
+    }
+
+    pub(crate) fn save_extension_storage(
+        &self,
+        storage: &crate::extension::StorageData,
+    ) -> io::Result<()> {
+        let _disk = self.lock_disk();
+        let stored = StoredExtensionStorage {
+            version: EXTENSION_STORAGE_VERSION.to_owned(),
+            data: storage.clone(),
+        };
+        let encoded = serde_json::to_string(&stored).map_err(io::Error::other)?;
+        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        private_fs::write_atomically(&self.root, "extension_storage", seq, &encoded)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredExtensionStorage {
+    version: String,
+    data: crate::extension::StorageData,
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_prefs.cc — an installed package is a private profile file tree; the browser reads it back instead of the original install source

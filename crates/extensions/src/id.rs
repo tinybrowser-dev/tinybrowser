@@ -2,6 +2,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::error::ExtensionIdError;
@@ -84,6 +85,19 @@ impl fmt::Display for ExtensionId {
             formatter.write_char(alphabet(byte & 0x0f))?;
         }
         Ok(())
+    }
+}
+
+impl Serialize for ExtensionId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ExtensionId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 

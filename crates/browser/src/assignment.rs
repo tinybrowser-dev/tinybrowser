@@ -10,7 +10,7 @@ use crate::link::{RendererHandle, ResponseWriter};
 use crate::manager::RendererId;
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
-use crate::wire::{Command as RendererCommand, RendererAssignmentId, Reply};
+use crate::wire::{Command as RendererCommand, HostNotice, RendererAssignmentId, Reply};
 use renderer::{FrameId, Mount, RendererEvent, TabError};
 
 const EVENT_SUBSCRIBER_CAPACITY: usize = 4096;
@@ -38,6 +38,7 @@ pub(crate) struct Assignment {
     // https://websockets.spec.whatwg.org/#concept-websocket-connection — the assignment owns its sockets, so releasing it drops every command sender and ends the drivers.
     pub(crate) websockets: Arc<crate::websocket::WebSocketRegistry>,
     subscribers: Mutex<Vec<mpsc::Sender<RendererWake>>>,
+    _extension_events: Option<crate::extension::ExtensionEventSubscription>,
 }
 
 impl Assignment {
@@ -163,6 +164,7 @@ impl Drop for Assignment {
             self.id
         );
         self.registry.note_released(self.id);
+        self.partition.extensions.release_assignment(self.id);
         self.network.release_streams(self.id);
         self.partition.object_urls.unload_owner(self.id);
         self.registry
@@ -264,6 +266,24 @@ impl AssignmentRegistry {
         partition: PartitionServices,
     ) -> Arc<Assignment> {
         let id = RendererAssignmentId::new(self.next.fetch_add(1, Ordering::Relaxed));
+        let extension_events = match site {
+            Site::Extension(extension) => {
+                // https://developer.chrome.com/docs/extensions/reference/api — each extension context listens for itself, so a broadcast counts contexts, not renderers.
+                let process = Arc::clone(&process);
+                Some(partition.extensions.hub().subscribe(
+                    extension,
+                    id,
+                    Box::new(move |event| {
+                        process.notify_lossy(HostNotice::ExtensionEvent {
+                            extension,
+                            target: id,
+                            event: event.clone(),
+                        })
+                    }),
+                ))
+            }
+            Site::Tuple(_) | Site::Opaque(_) => None,
+        };
         let assignment = Arc::new(Assignment {
             id,
             process,
@@ -274,6 +294,7 @@ impl AssignmentRegistry {
             partition,
             websockets: Arc::new(crate::websocket::WebSocketRegistry::default()),
             subscribers: Mutex::new(Vec::new()),
+            _extension_events: extension_events,
         });
         self.live
             .lock()
@@ -312,6 +333,16 @@ impl AssignmentRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .hosts(renderer, origin)
+    }
+
+    pub(crate) fn assignments_for_site(&self, site: &Site) -> Vec<Arc<Assignment>> {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|assignment| assignment.site == *site)
+            .collect()
     }
 
     pub(crate) fn close_renderer(&self, renderer: crate::manager::RendererId) {

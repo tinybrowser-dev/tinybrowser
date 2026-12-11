@@ -6,7 +6,7 @@ use browser::{
     InstallLifetime, NativeOptions, ProcessCarrier, ProcessCarrierOptions, Profile,
     ProfilePersistence, RendererSandbox, TransportConfig,
 };
-use extensions::{ExtensionId, FileMap, PackagePath, UnpackedRootPath};
+use extensions::{ExtensionId, FileMap, PackagePath, Permission, UnpackedRootPath};
 use logging::Level;
 use serde_json::json;
 
@@ -47,6 +47,10 @@ fn fixture_files() -> FileMap {
 
 // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
 fn install(fixture: &Fixture) -> ExtensionId {
+    install_with(fixture, fixture_files(), GrantedPermissions::none())
+}
+
+fn install_with(fixture: &Fixture, files: FileMap, granted: GrantedPermissions) -> ExtensionId {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -68,19 +72,16 @@ fn install(fixture: &Fixture) -> ExtensionId {
                 env: Vec::new(),
                 log_level: Level::Info,
             })),
+            permission_request: None,
         })
         .expect("browser");
         let source = ExtensionInstallSource::UnpackedFiles {
             root_path_for_id: UnpackedRootPath::new(ROOT.into()).expect("root"),
-            files: fixture_files(),
+            files,
         };
         let id = browser
             .handle()
-            .install_extension(
-                source,
-                GrantedPermissions::none(),
-                InstallLifetime::Persistent,
-            )
+            .install_extension(source, granted, InstallLifetime::Persistent)
             .await
             .expect("install");
         browser.close().await.expect("close");
@@ -88,6 +89,201 @@ fn install(fixture: &Fixture) -> ExtensionId {
     });
     drop(runtime);
     id
+}
+
+fn api_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Api Extension", "version": "1.2.3",
+            "default_locale": "en",
+            "permissions": ["storage", "alarms"],
+            "optional_permissions": ["tabs"],
+            "options_page": "options.html"}"#,
+    );
+    insert(
+        &mut files,
+        "_locales/en/messages.json",
+        br#"{"greeting": {"message": "Hello $1"}, "plain": {"message": "Plain"}}"#,
+    );
+    insert(
+        &mut files,
+        "receiver.html",
+        b"<!doctype html><title>Receiver</title><script src=\"receiver.js\"></script>",
+    );
+    insert(&mut files, "receiver.js", RECEIVER_SCRIPT.as_bytes());
+    insert(
+        &mut files,
+        "sender.html",
+        b"<!doctype html><title>Sender</title>",
+    );
+    insert(
+        &mut files,
+        "options.html",
+        b"<!doctype html><title>Options</title>",
+    );
+    files
+}
+
+const RECEIVER_SCRIPT: &str = r"chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  sendResponse({echo: message.value, path: location.pathname, from: sender.id});
+  return true;
+});
+globalThis.__storageChanges = [];
+chrome.storage.onChanged.addListener((changes, area) => {
+  globalThis.__storageChanges.push({area, changes});
+});";
+
+const SENDER_STATE_SCRIPT: &str = r"(async () => {
+  const manifest = chrome.runtime.getManifest();
+  await new Promise((resolve, reject) => {
+    chrome.storage.local.set({greeting: 'hello'}, () => {
+      if (chrome.runtime.lastError !== undefined) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      resolve();
+    });
+  });
+  const local = await chrome.storage.local.get('greeting');
+  const bytes = await chrome.storage.local.getBytesInUse();
+  await chrome.storage.session.set({token: 'abc'});
+  const managed = await chrome.storage.managed.get();
+  const quota = await chrome.storage.sync
+    .set({big: 'x'.repeat(9000)})
+    .then(() => 'ok', error => error.message);
+  chrome.alarms.create('tick', {periodInMinutes: 1});
+  const alarm = await chrome.alarms.get('tick');
+  const platform = await chrome.runtime.getPlatformInfo();
+  return {
+    id: chrome.runtime.id,
+    manifestName: manifest.name,
+    manifestVersion: manifest.version,
+    url: chrome.runtime.getURL('page.html'),
+    greeting: local.greeting,
+    bytes,
+    managedKeys: Object.keys(managed).length,
+    quota,
+    alarmName: alarm.name,
+    alarmPeriod: alarm.periodInMinutes,
+    alarmDelay: alarm.scheduledTime - Date.now(),
+    storagePermission: await chrome.permissions.contains({permissions: ['storage']}),
+    tabsPermission: await chrome.permissions.contains({permissions: ['tabs']}),
+    all: await chrome.permissions.getAll(),
+    message: chrome.i18n.getMessage('greeting', ['world']),
+    missingMessage: chrome.i18n.getMessage('absent'),
+    language: chrome.i18n.getUILanguage(),
+    platformKeys: Object.keys(platform).sort(),
+  };
+})()";
+
+const RECEIVER_STATE_SCRIPT: &str = r"(async () => {
+  const session = await chrome.storage.session.get('token');
+  for (let attempt = 0; attempt < 500 && globalThis.__storageChanges.length === 0; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  return {
+    token: session.token,
+    changes: globalThis.__storageChanges.filter(change => change.area === 'local'),
+  };
+})()";
+
+const MESSAGE_SCRIPT: &str = r"(async () => {
+  const promiseReply = await chrome.runtime.sendMessage({value: 7});
+  const callbackReply = await new Promise(resolve => {
+    chrome.runtime.sendMessage({value: 9}, response => {
+      resolve({response, noError: chrome.runtime.lastError === undefined});
+    });
+  });
+  const gesture = await chrome.permissions
+    .request({permissions: ['tabs']})
+    .then(() => 'ok', error => error.message);
+  return {promiseReply, callbackReply, gesture};
+})()";
+
+#[test]
+fn the_chrome_api_reads_the_browser_owned_state() {
+    let mut fixture = Fixture::new("tinybrowser-extension-api");
+    let id = install_with(
+        &fixture,
+        api_files(),
+        GrantedPermissions::new([Permission::Storage, Permission::Alarms], []),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let receiver = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/receiver.html"),
+        Duration::from_secs(10),
+    );
+    let sender = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/sender.html"),
+        Duration::from_secs(10),
+    );
+
+    let page = format!("chrome-extension://{id}/page.html");
+    let sender_state = evaluate(&mut client, &sender, SENDER_STATE_SCRIPT);
+    assert_eq!(sender_state["id"], json!(format!("{id}")));
+    assert_eq!(sender_state["manifestName"], json!("Api Extension"));
+    assert_eq!(sender_state["manifestVersion"], json!("1.2.3"));
+    assert_eq!(sender_state["url"], json!(page));
+    assert_eq!(sender_state["greeting"], json!("hello"));
+    assert!(sender_state["bytes"].as_f64().expect("bytes") > 0.0);
+    assert_eq!(sender_state["managedKeys"], json!(0));
+    assert_eq!(
+        sender_state["quota"],
+        json!("QUOTA_BYTES_PER_ITEM quota exceeded")
+    );
+    assert_eq!(sender_state["alarmName"], json!("tick"));
+    assert_eq!(sender_state["alarmPeriod"], json!(1));
+    let delay = sender_state["alarmDelay"].as_f64().expect("alarm delay");
+    assert!(
+        (55_000.0..=61_000.0).contains(&delay),
+        "a 1 minute alarm fires in about a minute, got {delay}"
+    );
+    assert_eq!(sender_state["storagePermission"], json!(true));
+    assert_eq!(sender_state["tabsPermission"], json!(false));
+    let permissions = sender_state["all"]["permissions"]
+        .as_array()
+        .expect("permission list");
+    assert!(permissions.contains(&json!("storage")));
+    assert!(permissions.contains(&json!("alarms")));
+    assert_eq!(sender_state["message"], json!("Hello world"));
+    assert_eq!(sender_state["missingMessage"], json!(""));
+    assert!(
+        sender_state["language"]
+            .as_str()
+            .is_some_and(|language| !language.is_empty())
+    );
+    assert_eq!(sender_state["platformKeys"], json!(["arch", "os"]));
+
+    let receiver_state = evaluate(&mut client, &receiver, RECEIVER_STATE_SCRIPT);
+    assert_eq!(receiver_state["token"], json!("abc"));
+    let changes = receiver_state["changes"]
+        .as_array()
+        .expect("storage changes");
+    assert_eq!(changes.len(), 1, "one writer, one change event");
+    assert_eq!(changes[0]["area"], json!("local"));
+    assert_eq!(
+        changes[0]["changes"]["greeting"]["newValue"],
+        json!("hello"),
+        "the other context sees the new value"
+    );
+
+    let reply = evaluate(&mut client, &sender, MESSAGE_SCRIPT);
+    assert_eq!(reply["promiseReply"]["echo"], json!(7));
+    assert_eq!(reply["promiseReply"]["path"], json!("/receiver.html"));
+    assert_eq!(reply["promiseReply"]["from"], json!(format!("{id}")));
+    assert_eq!(reply["callbackReply"]["response"]["echo"], json!(9));
+    assert_eq!(reply["callbackReply"]["noError"], json!(true));
+    assert_eq!(
+        reply["gesture"],
+        json!("This function must be called during a user gesture.")
+    );
 }
 
 #[test]

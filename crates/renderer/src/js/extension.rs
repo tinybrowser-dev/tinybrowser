@@ -1,0 +1,336 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use rquickjs::prelude::Func;
+use rquickjs::{Ctx, Exception};
+use serde_json::{Value, json};
+
+use crate::js::World;
+use crate::js::bridge;
+use crate::{
+    AlarmCreateInfo, AlarmsApiCall, ExtensionApiCall, ExtensionApiReply, I18nApiCall,
+    PermissionsApiCall, PermissionsSet, RuntimeApiCall, StorageApiCall, StorageAreaName,
+    StorageQuery, StructuredValue,
+};
+
+// https://developer.chrome.com/docs/extensions/reference/api
+pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> rquickjs::Result<()> {
+    let host = bridge::object(ctx)?;
+    host.set("__tbExtensionOrigin", true)?;
+    let call_world = Rc::clone(world);
+    host.set(
+        "__tbExtensionCall",
+        Func::from(
+            move |ctx: Ctx<'_>, namespace: String, method: String, args: String| {
+                let args = parse_args(&ctx, &args)?;
+                let call = parse_call(&ctx, &namespace, &method, &args)?;
+                let reply = call_world.borrow().runtime.services.extension_call(call);
+                Ok::<_, rquickjs::Error>(reply_json(&reply).to_string())
+            },
+        ),
+    )?;
+    Ok(())
+}
+
+fn parse_args(ctx: &Ctx<'_>, args: &str) -> rquickjs::Result<Vec<Value>> {
+    serde_json::from_str(args)
+        .map_err(|_| Exception::throw_type(ctx, "extension arguments are not JSON"))
+}
+
+fn no_signature(ctx: &Ctx<'_>, namespace: &str, method: &str) -> rquickjs::Error {
+    Exception::throw_type(
+        ctx,
+        &format!("Error in invocation of chrome.{namespace}.{method}(...): No matching signature."),
+    )
+}
+
+fn parse_call(
+    ctx: &Ctx<'_>,
+    namespace: &str,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    match namespace {
+        "runtime" => parse_runtime(ctx, method, args),
+        "storage" => parse_storage(ctx, method, args),
+        "i18n" => parse_i18n(ctx, method, args),
+        "alarms" => parse_alarms(ctx, method, args),
+        "permissions" => parse_permissions(ctx, method, args),
+        _ => Err(no_signature(ctx, namespace, method)),
+    }
+}
+
+fn parse_runtime(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "runtime", method);
+    match method {
+        "getPlatformInfo" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::GetPlatformInfo)),
+        "getManifest" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::GetManifest)),
+        "getURL" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::GetUrl {
+            path: string_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        "setUninstallURL" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::SetUninstallUrl {
+            url: optional_string(args.first()),
+        })),
+        "openOptionsPage" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage)),
+        "takeStartupEvents" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::TakeStartupEvents)),
+        "reload" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::Reload)),
+        "sendMessage" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::SendMessage {
+            message: structured(args.first().ok_or_else(invalid)?),
+        })),
+        "sendResponse" => {
+            let request_id = u64_arg(args, 0).ok_or_else(invalid)?;
+            Ok(ExtensionApiCall::Runtime(RuntimeApiCall::SendResponse {
+                request_id,
+                response: args.get(1).filter(|value| !value.is_null()).map(structured),
+                handled: args.get(2).and_then(Value::as_bool).unwrap_or(true),
+            }))
+        }
+        "connect" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::Connect {
+            name: optional_string(args.first()),
+        })),
+        "postPortMessage" => {
+            let endpoint = u64_arg(args, 0).ok_or_else(invalid)?;
+            Ok(ExtensionApiCall::Runtime(RuntimeApiCall::PostPortMessage {
+                endpoint,
+                message: structured(args.get(1).ok_or_else(invalid)?),
+            }))
+        }
+        "disconnectPort" => Ok(ExtensionApiCall::Runtime(RuntimeApiCall::DisconnectPort {
+            endpoint: u64_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse_storage(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "storage", method);
+    match method {
+        "get" => Ok(ExtensionApiCall::Storage(StorageApiCall::Get {
+            area: area_arg(args, 0).ok_or_else(invalid)?,
+            query: storage_query(args.get(1)).ok_or_else(invalid)?,
+        })),
+        "set" => Ok(ExtensionApiCall::Storage(StorageApiCall::Set {
+            area: area_arg(args, 0).ok_or_else(invalid)?,
+            items: object_arg(args.get(1)).ok_or_else(invalid)?,
+        })),
+        "remove" => Ok(ExtensionApiCall::Storage(StorageApiCall::Remove {
+            area: area_arg(args, 0).ok_or_else(invalid)?,
+            keys: keys_arg(args.get(1)).ok_or_else(invalid)?,
+        })),
+        "clear" => Ok(ExtensionApiCall::Storage(StorageApiCall::Clear {
+            area: area_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        "getBytesInUse" => Ok(ExtensionApiCall::Storage(StorageApiCall::GetBytesInUse {
+            area: area_arg(args, 0).ok_or_else(invalid)?,
+            keys: match args.get(1) {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(keys_arg(Some(value)).ok_or_else(invalid)?),
+            },
+        })),
+        "getKeys" => Ok(ExtensionApiCall::Storage(StorageApiCall::GetKeys {
+            area: area_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse_i18n(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "i18n", method);
+    match method {
+        "getMessage" => Ok(ExtensionApiCall::I18n(I18nApiCall::GetMessage {
+            name: string_arg(args, 0).ok_or_else(invalid)?,
+            substitutions: substitutions_arg(args.get(1)).ok_or_else(invalid)?,
+        })),
+        "getUILanguage" => Ok(ExtensionApiCall::I18n(I18nApiCall::GetUILanguage)),
+        "getAcceptLanguages" => Ok(ExtensionApiCall::I18n(I18nApiCall::GetAcceptLanguages)),
+        "detectLanguage" => Ok(ExtensionApiCall::I18n(I18nApiCall::DetectLanguage {
+            text: string_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse_alarms(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "alarms", method);
+    match method {
+        "create" => Ok(ExtensionApiCall::Alarms(AlarmsApiCall::Create {
+            name: optional_string(args.first()).unwrap_or_default(),
+            info: alarm_info(args.get(1)).ok_or_else(invalid)?,
+        })),
+        "get" => Ok(ExtensionApiCall::Alarms(AlarmsApiCall::Get {
+            name: optional_string(args.first()).unwrap_or_default(),
+        })),
+        "getAll" => Ok(ExtensionApiCall::Alarms(AlarmsApiCall::GetAll)),
+        "clear" => Ok(ExtensionApiCall::Alarms(AlarmsApiCall::Clear {
+            name: optional_string(args.first()).unwrap_or_default(),
+        })),
+        "clearAll" => Ok(ExtensionApiCall::Alarms(AlarmsApiCall::ClearAll)),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse_permissions(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "permissions", method);
+    match method {
+        "contains" => Ok(ExtensionApiCall::Permissions(
+            PermissionsApiCall::Contains {
+                requested: permissions_arg(args.first()).ok_or_else(invalid)?,
+            },
+        )),
+        "getAll" => Ok(ExtensionApiCall::Permissions(PermissionsApiCall::GetAll)),
+        "request" => Ok(ExtensionApiCall::Permissions(PermissionsApiCall::Request {
+            requested: permissions_arg(args.first()).ok_or_else(invalid)?,
+            user_gesture: args.get(1).and_then(Value::as_bool).unwrap_or(false),
+        })),
+        "remove" => Ok(ExtensionApiCall::Permissions(PermissionsApiCall::Remove {
+            requested: permissions_arg(args.first()).ok_or_else(invalid)?,
+        })),
+        _ => Err(invalid()),
+    }
+}
+
+fn string_arg(args: &[Value], index: usize) -> Option<String> {
+    args.get(index)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn optional_string(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(value)) => Some(value.clone()),
+        None | Some(_) => None,
+    }
+}
+
+fn u64_arg(args: &[Value], index: usize) -> Option<u64> {
+    args.get(index).and_then(Value::as_u64)
+}
+
+fn area_arg(args: &[Value], index: usize) -> Option<StorageAreaName> {
+    args.get(index)
+        .and_then(Value::as_str)
+        .and_then(StorageAreaName::parse)
+}
+
+fn structured(value: &Value) -> StructuredValue {
+    StructuredValue::from_json(value)
+}
+
+fn object_arg(value: Option<&Value>) -> Option<BTreeMap<String, StructuredValue>> {
+    let Value::Object(values) = value? else {
+        return None;
+    };
+    Some(
+        values
+            .iter()
+            .map(|(key, value)| (key.clone(), structured(value)))
+            .collect(),
+    )
+}
+
+fn keys_arg(value: Option<&Value>) -> Option<Vec<String>> {
+    match value? {
+        Value::String(value) => Some(vec![value.clone()]),
+        Value::Array(values) => values
+            .iter()
+            .map(|value| value.as_str().map(ToOwned::to_owned))
+            .collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
+    }
+}
+
+fn storage_query(value: Option<&Value>) -> Option<StorageQuery> {
+    match value {
+        None | Some(Value::Null) => Some(StorageQuery::All),
+        Some(Value::String(value)) => Some(StorageQuery::Keys(vec![value.clone()])),
+        Some(Value::Array(_)) => keys_arg(value).map(StorageQuery::Keys),
+        Some(value @ Value::Object(_)) => object_arg(Some(value)).map(StorageQuery::Defaults),
+        Some(Value::Bool(_) | Value::Number(_)) => None,
+    }
+}
+
+fn substitutions_arg(value: Option<&Value>) -> Option<Vec<String>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::String(value)) => Some(vec![value.clone()]),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_str().map(ToOwned::to_owned))
+            .collect(),
+        Some(Value::Bool(_) | Value::Number(_) | Value::Object(_)) => None,
+    }
+}
+
+fn alarm_info(value: Option<&Value>) -> Option<AlarmCreateInfo> {
+    let value = value?;
+    if value.is_null() {
+        return Some(AlarmCreateInfo {
+            when: None,
+            delay_in_minutes: None,
+            period_in_minutes: None,
+        });
+    }
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let number = |key: &str| -> Option<Option<f64>> {
+        match object.get(key) {
+            Some(Value::Number(value)) => Some(Some(value.as_f64()?)),
+            None | Some(Value::Null) => Some(None),
+            Some(_) => None,
+        }
+    };
+    Some(AlarmCreateInfo {
+        when: number("when")?,
+        delay_in_minutes: number("delayInMinutes")?,
+        period_in_minutes: number("periodInMinutes")?,
+    })
+}
+
+fn permissions_arg(value: Option<&Value>) -> Option<PermissionsSet> {
+    let value = value?;
+    if value.is_null() {
+        return Some(PermissionsSet::default());
+    }
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let strings = |key: &str| -> Option<Vec<String>> {
+        match object.get(key) {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| value.as_str().map(ToOwned::to_owned))
+                .collect(),
+            Some(Value::String(value)) => Some(vec![value.clone()]),
+            Some(Value::Bool(_) | Value::Number(_) | Value::Object(_)) => None,
+        }
+    };
+    Some(PermissionsSet {
+        permissions: strings("permissions")?,
+        origins: strings("origins")?,
+    })
+}
+
+fn reply_json(reply: &ExtensionApiReply) -> Value {
+    match reply {
+        ExtensionApiReply::Value(value) => json!({"status": "value", "value": value.to_json()}),
+        ExtensionApiReply::Pending(id) => json!({"status": "pending", "id": id}),
+        ExtensionApiReply::Error { message } => {
+            json!({"status": "error", "message": message})
+        }
+    }
+}

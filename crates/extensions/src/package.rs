@@ -98,39 +98,41 @@ impl FileMap {
 pub struct ExtensionPackage {
     id: ExtensionId,
     manifest: Manifest,
+    manifest_value: serde_json::Value,
     files: FileMap,
     messages: I18nMessages,
 }
 
 impl ExtensionPackage {
     pub fn parse(source: ExtensionSource) -> Result<Self, InstallError> {
-        let (files, id, manifest) = match source {
+        let (files, id, parsed) = match source {
             ExtensionSource::UnpackedFiles {
                 root_path_for_id,
                 files,
             } => {
-                let manifest = parse_manifest(&files)?;
-                let id = match &manifest.key {
+                let parsed = parse_manifest(&files)?;
+                let id = match &parsed.manifest.key {
                     Some(key) => ExtensionId::from_bytes(key),
                     None => ExtensionId::from_path(root_path_for_id.as_path()),
                 };
-                (files, id, manifest)
+                (files, id, parsed)
             }
             ExtensionSource::Archive { bytes } => {
                 if is_crx3(&bytes) {
                     let verified = verify_crx3(&bytes, false)?;
                     let files = crate::zip::read_zip(verified.archive)?;
-                    let manifest = parse_manifest(&files)?;
-                    check_manifest_key(&manifest, verified.id)?;
-                    (files, verified.id, manifest)
+                    let parsed = parse_manifest(&files)?;
+                    check_manifest_key(&parsed.manifest, verified.id)?;
+                    (files, verified.id, parsed)
                 } else if is_zip(&bytes) {
                     let files = crate::zip::read_zip(&bytes)?;
-                    let manifest = parse_manifest(&files)?;
-                    let key = manifest
+                    let parsed = parse_manifest(&files)?;
+                    let key = parsed
+                        .manifest
                         .key
                         .as_ref()
                         .ok_or(InstallError::MissingManifestKey)?;
-                    (files, ExtensionId::from_bytes(key), manifest)
+                    (files, ExtensionId::from_bytes(key), parsed)
                 } else {
                     return Err(InstallError::UnknownArchiveFormat);
                 }
@@ -146,15 +148,16 @@ impl ExtensionPackage {
                     ));
                 }
                 let files = crate::zip::read_zip(verified.archive)?;
-                let manifest = parse_manifest(&files)?;
-                check_manifest_key(&manifest, verified.id)?;
-                (files, verified.id, manifest)
+                let parsed = parse_manifest(&files)?;
+                check_manifest_key(&parsed.manifest, verified.id)?;
+                (files, verified.id, parsed)
             }
         };
-        let messages = load_messages(&manifest, &files)?;
+        let messages = load_messages(&parsed.manifest, &files)?;
         Ok(Self {
             id,
-            manifest,
+            manifest: parsed.manifest,
+            manifest_value: parsed.value,
             files,
             messages,
         })
@@ -162,12 +165,13 @@ impl ExtensionPackage {
 
     // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — a browser re-reads a package it already verified from its profile, so the id stays the one the install verified.
     pub fn from_installed_files(id: ExtensionId, files: FileMap) -> Result<Self, InstallError> {
-        let manifest = parse_manifest(&files)?;
-        check_manifest_key(&manifest, id)?;
-        let messages = load_messages(&manifest, &files)?;
+        let parsed = parse_manifest(&files)?;
+        check_manifest_key(&parsed.manifest, id)?;
+        let messages = load_messages(&parsed.manifest, &files)?;
         Ok(Self {
             id,
-            manifest,
+            manifest: parsed.manifest,
+            manifest_value: parsed.value,
             files,
             messages,
         })
@@ -181,6 +185,17 @@ impl ExtensionPackage {
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-getManifest
+    #[must_use]
+    pub fn manifest_value(&self) -> &serde_json::Value {
+        &self.manifest_value
+    }
+
+    #[must_use]
+    pub fn messages(&self) -> &I18nMessages {
+        &self.messages
     }
 
     #[must_use]
@@ -221,11 +236,20 @@ impl ExtensionPackage {
     }
 }
 
-fn parse_manifest(files: &FileMap) -> Result<Manifest, InstallError> {
+struct ParsedManifest {
+    manifest: Manifest,
+    value: serde_json::Value,
+}
+
+fn parse_manifest(files: &FileMap) -> Result<ParsedManifest, InstallError> {
     let bytes = files
         .get("manifest.json")
         .ok_or(InstallError::MissingManifest)?;
-    Ok(Manifest::parse(bytes)?)
+    let value = serde_json::from_slice(bytes).map_err(crate::error::ManifestError::Json)?;
+    Ok(ParsedManifest {
+        manifest: Manifest::parse(bytes)?,
+        value,
+    })
 }
 
 fn check_manifest_key(manifest: &Manifest, package_id: ExtensionId) -> Result<(), InstallError> {

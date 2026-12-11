@@ -388,6 +388,7 @@ async fn serve_inner(
             env: renderer_env,
             log_level,
         })),
+        permission_request: None,
     })?;
     browser.handle().warm_spare_renderer();
     let result = start_serving(&browser, &runtime, &listener, &profile, handshake, signals).await;

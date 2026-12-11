@@ -14,6 +14,7 @@ use crate::browser::TabRegistry;
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
+use crate::extension::{ExtensionCaller, extension_url};
 use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
 use crate::site::Site;
@@ -24,6 +25,7 @@ use crate::wire::{
     RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall, WebSocketCall,
     WebSocketOpen,
 };
+use ::extensions::{ExtensionApiCall, ExtensionApiReply, RuntimeApiCall};
 use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
 use rt::JoinHandle;
 use rt::timeout;
@@ -194,14 +196,9 @@ impl RendererHandle {
             }
         };
         if bound_fresh {
-            let subscription = subscribe_renderer_events(
-                partition,
-                &self.client,
-                &self.kill,
-                self.id,
-                Arc::clone(registry),
-            );
-            *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscription);
+            let subscriber =
+                subscribe_renderer_events(partition, &self.client, &self.kill, self.id, registry);
+            *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscriber);
         }
         Ok(())
     }
@@ -445,6 +442,7 @@ struct ServiceContext {
     browser: crate::browser::BrowserHandle,
     dials: Arc<Mutex<HashMap<RequestId, ActiveDial>>>,
     prompt: Option<Arc<crate::prompt::PromptHandler>>,
+    extension_api: Arc<crate::extension::ExtensionApi>,
 }
 
 async fn reader_task(
@@ -800,6 +798,10 @@ async fn route_service_call(
         }
         ServiceCall::WebSocket(call) => {
             return route_websocket_call(context, id, assignment_id, &assignment, call).await;
+        }
+        ServiceCall::Extension(call) => {
+            let reply = context.extension_call(&assignment, call);
+            send_reply(&context.responder, id, ServiceReply::Extension(reply)).await?;
         }
     }
     Ok(())
@@ -2329,6 +2331,9 @@ impl ServiceContext {
             }
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
             ServiceCall::WebSocket(call) => websocket_control(self, &authority, call).ok(),
+            ServiceCall::Extension(call) => Some(ServiceReply::Extension(
+                self.extension_call(&authority, call),
+            )),
             ServiceCall::Network(NetworkCall::CancelStream { id }) => {
                 authority.network.cancel_stream(assignment, id);
                 Some(ServiceReply::Unit)
@@ -2379,6 +2384,76 @@ impl ServiceContext {
                 | crate::browser::RegistryError::TabClosed(_),
             ) => Some(ServiceReply::Unit),
             Ok(false) => None,
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser names the caller from the assignment's site, never from a value the renderer supplies.
+    fn extension_call(
+        &self,
+        assignment: &Arc<Assignment>,
+        call: ExtensionApiCall,
+    ) -> ExtensionApiReply {
+        let Site::Extension(extension) = assignment.site else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let caller = ExtensionCaller {
+            extension,
+            assignment: assignment.id(),
+            tab: Some(assignment.tab.get()),
+            url: self.tabs.frame_url(assignment.tab, FrameId::MAIN),
+        };
+        match call {
+            ExtensionApiCall::Runtime(RuntimeApiCall::OpenOptionsPage) => {
+                self.open_options_page(extension, assignment)
+            }
+            ExtensionApiCall::Runtime(RuntimeApiCall::Reload) => {
+                self.reload_extension(extension);
+                ExtensionApiReply::Value(::extensions::StructuredValue::Null)
+            }
+            call => self.extension_api.dispatch(&caller, call),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-openOptionsPage
+    fn open_options_page(
+        &self,
+        extension: ::extensions::ExtensionId,
+        assignment: &Assignment,
+    ) -> ExtensionApiReply {
+        let Some(page) = self.extension_api.options_page(extension) else {
+            return ExtensionApiReply::Error {
+                message: "Could not create an options page.".to_owned(),
+            };
+        };
+        let url = extension_url(extension, &page);
+        let user_context = self.tabs.user_context(assignment.tab);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            if let Ok(tab) = browser.create_tab(&user_context).await {
+                let _result = tab.goto(&url).await;
+            }
+        });
+        ExtensionApiReply::Value(::extensions::StructuredValue::Null)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-reload — every context of the extension reloads, which is each tab the extension owns.
+    fn reload_extension(&self, extension: ::extensions::ExtensionId) {
+        let mut tabs: Vec<TabId> = self
+            .registry
+            .assignments_for_site(&Site::Extension(extension))
+            .into_iter()
+            .map(|assignment| assignment.tab)
+            .collect();
+        tabs.sort_unstable();
+        tabs.dedup();
+        for tab in tabs {
+            if let Ok(handle) = self.browser.tab(tab) {
+                rt::spawn(async move {
+                    let _result = handle.reload().await;
+                });
+            }
         }
     }
 
@@ -2574,37 +2649,40 @@ fn subscribe_renderer_events(
     client: &RendererClient,
     kill: &watch::Sender<bool>,
     renderer: RendererId,
-    registry: Arc<AssignmentRegistry>,
+    registry: &Arc<AssignmentRegistry>,
 ) -> EventSubscription {
     let client = client.clone();
     let kill = kill.clone();
-    partition.events.subscribe(Box::new(move |event| {
-        // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-        if !registry.renderer_hosts_origin(renderer, event.origin().origin()) {
-            return true;
-        }
-        let notice = match event {
-            ContextEvent::Storage(event) => HostNotice::StorageEvent {
-                origin: event.origin.clone(),
-                kind: event.kind,
-                key: event.key.clone(),
-                old_value: event.old_value.clone(),
-                new_value: event.new_value.clone(),
-                url: event.url.clone(),
-                source: event.source,
-            },
-            ContextEvent::Broadcast(message) => HostNotice::BroadcastMessage {
-                origin: message.origin.clone(),
-                name: message.name.clone(),
-                payload: message.payload.clone(),
-                source: Some(message.source),
-            },
-        };
-        if client.try_notify_lossy(notice, Queue::Data).is_ok() {
-            true
-        } else {
-            let _result = kill.send(true);
-            false
+    partition.events.subscribe(Box::new({
+        let registry = Arc::clone(registry);
+        move |event| {
+            // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+            if !registry.renderer_hosts_origin(renderer, event.origin().origin()) {
+                return true;
+            }
+            let notice = match event {
+                ContextEvent::Storage(event) => HostNotice::StorageEvent {
+                    origin: event.origin.clone(),
+                    kind: event.kind,
+                    key: event.key.clone(),
+                    old_value: event.old_value.clone(),
+                    new_value: event.new_value.clone(),
+                    url: event.url.clone(),
+                    source: event.source,
+                },
+                ContextEvent::Broadcast(message) => HostNotice::BroadcastMessage {
+                    origin: message.origin.clone(),
+                    name: message.name.clone(),
+                    payload: message.payload.clone(),
+                    source: Some(message.source),
+                },
+            };
+            if client.try_notify_lossy(notice, Queue::Data).is_ok() {
+                true
+            } else {
+                let _result = kill.send(true);
+                false
+            }
         }
     }))
 }
@@ -2618,6 +2696,7 @@ pub(crate) struct RendererServices {
     pub(crate) tabs: TabRegistry,
     pub(crate) carrier: Arc<dyn RendererCarrier>,
     pub(crate) policy: RendererCallPolicy,
+    pub(crate) extension_api: Arc<crate::extension::ExtensionApi>,
 }
 
 pub(crate) async fn spawn_process(
@@ -2635,6 +2714,7 @@ pub(crate) async fn spawn_process(
         tabs,
         carrier,
         policy,
+        extension_api,
     } = services;
     let prompt = carrier.prompt_handler();
     let (kill, kill_rx) = watch::channel(false);
@@ -2648,8 +2728,7 @@ pub(crate) async fn spawn_process(
     let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
     let (lock, events) = match bound {
         Some((lock, partition)) => {
-            let subscription =
-                subscribe_renderer_events(&partition, &client, &kill, id, Arc::clone(&registry));
+            let subscription = subscribe_renderer_events(&partition, &client, &kill, id, &registry);
             (Some(lock), Some(subscription))
         }
         None => (None, None),
@@ -2675,6 +2754,7 @@ pub(crate) async fn spawn_process(
         browser,
         dials: Arc::new(Mutex::new(HashMap::new())),
         prompt,
+        extension_api,
     };
     if let Some(install) = services_install {
         let _ = install.send(Arc::new(SyncRouter {

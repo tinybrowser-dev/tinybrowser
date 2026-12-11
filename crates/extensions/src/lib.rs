@@ -1,3 +1,4 @@
+mod api;
 mod crx;
 mod error;
 mod i18n;
@@ -13,6 +14,13 @@ mod zip;
 #[cfg(test)]
 mod fixture;
 
+pub use api::{
+    Alarm, AlarmCreateInfo, AlarmsApiCall, AlarmsApiEvent, ExtensionApiCall, ExtensionApiEvent,
+    ExtensionApiReply, I18nApiCall, InstallReason, InstalledDetails, MessageSender,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RuntimeApiCall, RuntimeApiEvent,
+    StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange,
+    StructuredValue,
+};
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};
 pub use error::{
     CrxError, ExtensionIdError, I18nError, InstallError, ManifestError, MatchPatternError,

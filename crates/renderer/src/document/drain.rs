@@ -219,6 +219,7 @@ impl Document {
                 message,
                 source,
             } => self.deliver_broadcast_message(&origin, &name, &message, source),
+            Task::ExtensionEvent(event) => self.deliver_extension_event(&event),
             Task::PortMessage { endpoint, message } => {
                 self.deliver_port_message(endpoint, message);
             }

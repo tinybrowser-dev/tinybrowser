@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -158,11 +159,15 @@ impl ExtensionRegistry {
         source: ExtensionInstallSource,
         granted: GrantedPermissions,
         lifetime: InstallLifetime,
-    ) -> Result<ExtensionId, ExtensionInstallError> {
+    ) -> Result<(ExtensionId, Option<String>), ExtensionInstallError> {
         let resolved = self.resolve(source).await?;
         let package = ExtensionPackage::parse(resolved)?;
         check_grant(package.manifest(), &granted)?;
         let id = package.id();
+        let previous_version = self
+            .state
+            .get(id)
+            .map(|stored| stored.package.manifest().version.to_string());
         self.state.insert(StoredExtension {
             package: Arc::new(package),
             granted,
@@ -173,7 +178,7 @@ impl ExtensionRegistry {
             self.state.mark_clean();
             return Err(error);
         }
-        Ok(id)
+        Ok((id, previous_version))
     }
 
     pub(crate) fn uninstall(&self, id: ExtensionId) -> Result<(), ExtensionUninstallError> {
@@ -200,6 +205,71 @@ impl ExtensionRegistry {
                 granted: stored.granted,
             })
             .collect()
+    }
+
+    pub(crate) fn stored(&self, id: ExtensionId) -> Option<StoredExtension> {
+        self.state.get(id)
+    }
+
+    #[must_use]
+    pub(crate) fn package(&self, id: ExtensionId) -> Option<Arc<ExtensionPackage>> {
+        self.state.get(id).map(|stored| stored.package)
+    }
+
+    pub(crate) fn grant(
+        &self,
+        id: ExtensionId,
+        api: BTreeSet<Permission>,
+        origins: Vec<MatchPattern>,
+    ) -> Result<(), ExtensionInstallError> {
+        let Some(stored) = self.state.get(id) else {
+            return Ok(());
+        };
+        let granted = GrantedPermissions::new(
+            stored.granted.api().chain(api),
+            stored.granted.hosts().iter().cloned().chain(origins),
+        );
+        let Some(previous) = self.state.set_granted(id, granted) else {
+            return Ok(());
+        };
+        if let Err(error) = self.persist() {
+            self.state.set_granted(id, previous);
+            self.state.mark_clean();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revoke(
+        &self,
+        id: ExtensionId,
+        api: &BTreeSet<Permission>,
+        origins: &[MatchPattern],
+    ) -> Result<(), ExtensionInstallError> {
+        let Some(stored) = self.state.get(id) else {
+            return Ok(());
+        };
+        let granted = GrantedPermissions::new(
+            stored
+                .granted
+                .api()
+                .filter(|permission| !api.contains(permission)),
+            stored
+                .granted
+                .hosts()
+                .iter()
+                .filter(|origin| !origins.contains(origin))
+                .cloned(),
+        );
+        let Some(previous) = self.state.set_granted(id, granted) else {
+            return Ok(());
+        };
+        if let Err(error) = self.persist() {
+            self.state.set_granted(id, previous);
+            self.state.mark_clean();
+            return Err(error);
+        }
+        Ok(())
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — the browser answers a chrome-extension request from the package, never from the network
@@ -473,7 +543,8 @@ mod tests {
                 InstallLifetime::Persistent,
             )
             .await
-            .expect("install");
+            .expect("install")
+            .0;
         assert_eq!(id, test_id());
         let installed = registry.installed();
         assert_eq!(installed.len(), 1);
@@ -540,7 +611,8 @@ mod tests {
                 InstallLifetime::Session,
             )
             .await
-            .expect("install");
+            .expect("install")
+            .0;
         registry.uninstall(id).expect("uninstall");
         assert_eq!(registry.installed(), Vec::new());
         assert!(matches!(
@@ -559,7 +631,8 @@ mod tests {
                 InstallLifetime::Session,
             )
             .await
-            .expect("install");
+            .expect("install")
+            .0;
         let served = registry
             .serve(
                 &extension_url(id, "/page.html"),
@@ -591,7 +664,8 @@ mod tests {
                 InstallLifetime::Session,
             )
             .await
-            .expect("install");
+            .expect("install")
+            .0;
         let page = extension_url(id, "/page.html");
         registry
             .serve(&page, &ExtensionRequester::Embedder)
@@ -631,7 +705,8 @@ mod tests {
                 InstallLifetime::Session,
             )
             .await
-            .expect("install");
+            .expect("install")
+            .0;
         let absent = extension_url(id, "/absent.html");
         let error = registry
             .serve(&absent, &ExtensionRequester::Embedder)
@@ -665,7 +740,8 @@ mod tests {
                 InstallLifetime::Persistent,
             )
             .await
-            .expect("install");
+            .expect("install")
+            .0;
         let second = registry
             .install(
                 install_source(),
@@ -673,7 +749,8 @@ mod tests {
                 InstallLifetime::Persistent,
             )
             .await
-            .expect("reinstall");
+            .expect("reinstall")
+            .0;
         assert_eq!(first, second);
         assert_eq!(registry.installed().len(), 1);
     }

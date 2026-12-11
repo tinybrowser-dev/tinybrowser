@@ -151,6 +151,8 @@ pub enum I18nError {
     InvalidEntry(String),
     #[error("messages.json entry {0:?} has no message string")]
     MissingMessage(String),
+    #[error("messages.json placeholder {0:?} has no content string")]
+    InvalidPlaceholder(String),
 }
 
 #[derive(Debug, thiserror::Error)]

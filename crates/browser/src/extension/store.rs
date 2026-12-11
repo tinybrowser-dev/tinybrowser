@@ -72,6 +72,20 @@ impl ExtensionState {
             .cloned()
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/permissions — a runtime grant changes what the extension may call, so the profile records it next to the install.
+    pub(crate) fn set_granted(
+        &self,
+        id: ExtensionId,
+        granted: GrantedPermissions,
+    ) -> Option<GrantedPermissions> {
+        let mut records = self.records.write().unwrap_or_else(PoisonError::into_inner);
+        let record = records.get_mut(&id)?;
+        let previous = record.granted.clone();
+        record.granted = granted;
+        self.mark_dirty();
+        Some(previous)
+    }
+
     pub(crate) fn installed(&self) -> Vec<StoredExtension> {
         self.records
             .read()

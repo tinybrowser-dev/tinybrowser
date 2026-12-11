@@ -1838,6 +1838,21 @@ pub trait MessagingHost: Send + Sync + 'static {
     fn broadcast_post(&self, origin: &StorageKey, name: &str, payload: &str, channel: u64);
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api — every chrome.* call is one typed request to the browser, which owns the extension state and the caller identity.
+pub trait ExtensionHost: Send + Sync + 'static {
+    fn extension_call(&self, call: extensions::ExtensionApiCall) -> extensions::ExtensionApiReply;
+}
+
+pub struct NoExtensionHost;
+
+impl ExtensionHost for NoExtensionHost {
+    fn extension_call(&self, _call: extensions::ExtensionApiCall) -> extensions::ExtensionApiReply {
+        extensions::ExtensionApiReply::Error {
+            message: "extension APIs are unavailable".to_owned(),
+        }
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetOrigin {
@@ -1895,10 +1910,13 @@ pub struct PostedMessage {
     pub payload: String,
 }
 
-pub trait BrowserServices: NetworkHost + StorageHost + BrowsingContextHost + MessagingHost {}
+pub trait BrowserServices:
+    NetworkHost + StorageHost + BrowsingContextHost + MessagingHost + ExtensionHost
+{
+}
 
 impl<T> BrowserServices for T where
-    T: NetworkHost + StorageHost + BrowsingContextHost + MessagingHost
+    T: NetworkHost + StorageHost + BrowsingContextHost + MessagingHost + ExtensionHost
 {
 }
 
