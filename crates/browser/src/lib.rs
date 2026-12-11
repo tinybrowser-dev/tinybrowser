@@ -23,6 +23,7 @@ mod profile;
 mod prompt;
 mod renderer_session;
 mod sandbox;
+mod service_worker;
 mod site;
 mod storage;
 mod websocket;

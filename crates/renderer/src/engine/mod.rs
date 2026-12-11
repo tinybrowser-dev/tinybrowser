@@ -118,6 +118,8 @@ pub struct Engine {
     worker_documents: HashMap<WorkerId, FrameId>,
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     worker_event_frames: HashMap<WorkerId, FrameId>,
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    service_workers: HashMap<u64, WorkerId>,
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     pending_worker_scripts: BTreeMap<u64, PendingWorkerScript>,
     worker_script_results: Vec<(u64, Result<RemoteValue, TabError>)>,
@@ -224,6 +226,7 @@ impl Engine {
             shared_workers: HashMap::new(),
             worker_documents: HashMap::new(),
             worker_event_frames: HashMap::new(),
+            service_workers: HashMap::new(),
             pending_worker_scripts: BTreeMap::new(),
             worker_script_results: Vec::new(),
             worker_waiters_settled: Vec::new(),
@@ -328,6 +331,7 @@ impl Engine {
             shared_workers: HashMap::new(),
             worker_documents: HashMap::new(),
             worker_event_frames: HashMap::new(),
+            service_workers: HashMap::new(),
             pending_worker_scripts: BTreeMap::new(),
             worker_script_results: Vec::new(),
             worker_waiters_settled: Vec::new(),
@@ -394,6 +398,12 @@ impl Engine {
                 }
                 WorkerRequest::Stopped { worker } => {
                     self.record_worker_stopped(worker);
+                }
+                WorkerRequest::ServiceWorkerStopped { worker } => {
+                    if let Some(local) = self.service_workers.remove(&worker) {
+                        self.runtime.worker_dir.terminate(local);
+                    }
+                    self.runtime.services.service_worker_worker_stopped(worker);
                 }
             }
         }
@@ -1833,6 +1843,141 @@ impl Engine {
         }
         self.install_frame_history(frame, entry, url, history, same_document, reload);
         Ok(())
+    }
+
+    // https://w3c.github.io/ServiceWorker/#extendableevent-interface
+    pub fn receive_service_worker(&mut self, event: service_workers::ServiceWorkerEvent) {
+        use service_workers::ServiceWorkerEvent;
+        match event {
+            ServiceWorkerEvent::Start {
+                worker,
+                frame,
+                script_url,
+                scope,
+                worker_type,
+            } => self.start_service_worker(
+                worker,
+                FrameId::new(frame),
+                &script_url,
+                &scope,
+                worker_type,
+            ),
+            ServiceWorkerEvent::Install { worker, .. }
+            | ServiceWorkerEvent::Activate { worker, .. }
+            | ServiceWorkerEvent::Message { worker, .. } => {
+                if let Some(local) = self.service_workers.get(&worker) {
+                    self.runtime.worker_dir.send(
+                        *local,
+                        crate::worker::WorkerCommand::ServiceWorkerEvent(Box::new(event.clone())),
+                    );
+                }
+            }
+            ServiceWorkerEvent::Terminate { worker } => {
+                if let Some(local) = self.service_workers.remove(&worker) {
+                    self.runtime.worker_dir.terminate(local);
+                }
+            }
+            ServiceWorkerEvent::Changed { .. }
+            | ServiceWorkerEvent::Resolved { .. }
+            | ServiceWorkerEvent::Rejected { .. }
+            | ServiceWorkerEvent::Unregistered { .. }
+            | ServiceWorkerEvent::Gone { .. } => {
+                self.queue_service_worker_notice(&event);
+            }
+            ServiceWorkerEvent::ClientMessage { ref client, .. } => {
+                let frame = client
+                    .split_once(':')
+                    .and_then(|(_, frame)| frame.parse::<u64>().ok())
+                    .map(FrameId::new);
+                self.queue_service_worker_notice_to(&event, frame);
+            }
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    fn start_service_worker(
+        &mut self,
+        worker: u64,
+        frame: FrameId,
+        script_url: &str,
+        scope: &str,
+        worker_type: service_workers::WorkerType,
+    ) {
+        if self.service_workers.contains_key(&worker) {
+            return;
+        }
+        let Ok(url) = Url::parse(script_url) else {
+            return;
+        };
+        let document = self
+            .frames
+            .get(&frame)
+            .or_else(|| self.frames.get(&FrameId::MAIN));
+        let Some(document) = document else {
+            return;
+        };
+        let world = document.world();
+        let id = self.runtime.next_worker_id();
+        let mut created = {
+            let world = world.borrow();
+            crate::worker::CreatedWorker::from_creator(
+                &world,
+                id,
+                url,
+                String::new(),
+                crate::worker::CreatedWorkerOptions::dedicated(
+                    worker_type == service_workers::WorkerType::Module,
+                    net::cors::CredentialsMode::SameOrigin,
+                ),
+            )
+        };
+        created.service_worker = Some(crate::worker::ServiceWorkerContext {
+            worker,
+            scope: scope.to_owned(),
+        });
+        self.service_workers.insert(worker, id);
+        self.runtime.worker_dir.spawn_worker(created);
+    }
+
+    fn queue_service_worker_notice(&mut self, event: &service_workers::ServiceWorkerEvent) {
+        let Ok(json) = serde_json::to_string(event) else {
+            return;
+        };
+        let scope = match event {
+            service_workers::ServiceWorkerEvent::Changed { registration }
+            | service_workers::ServiceWorkerEvent::Resolved { registration, .. } => {
+                Some(registration.scope.as_str())
+            }
+            service_workers::ServiceWorkerEvent::Gone { scope } => Some(scope.as_str()),
+            _ => None,
+        };
+        let origin = scope
+            .and_then(|scope| Url::parse(scope).ok())
+            .map(|url| url.origin());
+        for document in self.frames.values_mut() {
+            if let Some(origin) = &origin
+                && document.world().borrow().doc().origin != *origin
+            {
+                continue;
+            }
+            document.push_service_worker_notice(json.clone());
+        }
+    }
+
+    fn queue_service_worker_notice_to(
+        &mut self,
+        event: &service_workers::ServiceWorkerEvent,
+        frame: Option<FrameId>,
+    ) {
+        let Ok(json) = serde_json::to_string(event) else {
+            return;
+        };
+        let frame = frame
+            .filter(|frame| self.frames.contains_key(frame))
+            .unwrap_or(FrameId::MAIN);
+        if let Some(document) = self.frames.get_mut(&frame) {
+            document.push_service_worker_notice(json);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts

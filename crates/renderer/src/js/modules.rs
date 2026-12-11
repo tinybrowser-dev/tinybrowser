@@ -1064,6 +1064,7 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
         world.kind,
         crate::js::world::GlobalKind::DedicatedWorker { .. }
             | crate::js::world::GlobalKind::SharedWorker { .. }
+            | crate::js::world::GlobalKind::ServiceWorker { .. }
     );
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     let referrer_url = if worker && !worker_root {
@@ -1176,6 +1177,7 @@ pub(super) fn load_module<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Module<'js,
             world.kind,
             crate::js::world::GlobalKind::DedicatedWorker { .. }
                 | crate::js::world::GlobalKind::SharedWorker { .. }
+                | crate::js::world::GlobalKind::ServiceWorker { .. }
         )
     };
     if !worker {

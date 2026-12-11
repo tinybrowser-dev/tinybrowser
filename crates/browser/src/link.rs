@@ -22,8 +22,8 @@ use crate::storage::SessionStorage;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command as RendererCommand, FromRenderer,
     HostNotice, MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice,
-    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall, WebSocketCall,
-    WebSocketOpen,
+    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, ServiceWorkerCall,
+    ServiceWorkerNotice, ServiceWorkerReply, StorageCall, WebSocketCall, WebSocketOpen,
 };
 use ::extensions::{ExtensionApiCall, ExtensionApiReply, RuntimeApiCall};
 use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
@@ -196,9 +196,19 @@ impl RendererHandle {
             }
         };
         if bound_fresh {
-            let subscriber =
+            let subscription =
                 subscribe_renderer_events(partition, &self.client, &self.kill, self.id, registry);
-            *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscriber);
+            *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscription);
+            let detach = attach_service_workers(
+                &partition.service_workers,
+                self.id,
+                &self.client,
+                &self.kill,
+            );
+            self.tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(detach);
         }
         Ok(())
     }
@@ -768,6 +778,11 @@ async fn route_service_call(
                 let _sent = dial.cancel.send(true);
             }
             send_reply(&context.responder, id, ServiceReply::Unit).await?;
+        }
+        ServiceCall::ServiceWorker(call) => {
+            logging::trace!(target: "browser::service_worker", "async call {:?}", call);
+            let reply = route_service_worker_call(context, &assignment, call)?;
+            send_reply(&context.responder, id, ServiceReply::ServiceWorker(reply)).await?;
         }
         ServiceCall::Messaging(MessagingCall::BroadcastPost {
             origin,
@@ -2329,6 +2344,9 @@ impl ServiceContext {
                     }));
                 Some(ServiceReply::Unit)
             }
+            ServiceCall::ServiceWorker(call) => Some(ServiceReply::ServiceWorker(
+                route_service_worker_call(self, &authority, call).ok()?,
+            )),
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
             ServiceCall::WebSocket(call) => websocket_control(self, &authority, call).ok(),
             ServiceCall::Extension(call) => Some(ServiceReply::Extension(
@@ -2726,13 +2744,18 @@ pub(crate) async fn spawn_process(
         services: services_install,
     } = carrier.spawn(kill_rx).await?;
     let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
-    let (lock, events) = match bound {
+    let (lock, events, service_workers) = match bound {
         Some((lock, partition)) => {
             let subscription = subscribe_renderer_events(&partition, &client, &kill, id, &registry);
-            (Some(lock), Some(subscription))
+            (
+                Some(lock),
+                Some(subscription),
+                Some(Arc::clone(&partition.service_workers)),
+            )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
+    let detach = service_workers.map(|broker| attach_service_workers(&broker, id, &client, &kill));
     let alive = Arc::new(AtomicBool::new(true));
     let (ready_tx, ready_rx) = oneshot::channel();
     let failure = LinkFailure {
@@ -2764,6 +2787,9 @@ pub(crate) async fn spawn_process(
     let reader_task = rt::spawn(reader_task(from_renderer, broken, failure, Some(ready_tx)));
     let service_task = rt::spawn(service_task(server, service_context));
     let mut tasks = vec![reader_task, service_task];
+    if let Some(detach) = detach {
+        tasks.push(detach);
+    }
     tasks.extend(carrier_tasks);
     if let Err(error) = complete_handshake(&client, identity, ready_rx).await {
         let _ = kill.send(true);
@@ -2788,6 +2814,38 @@ pub(crate) async fn spawn_process(
         policy,
         _slot: slot,
     })
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — the sink lives as long as the renderer link, so a dead renderer stops receiving its workers' events.
+fn attach_service_workers(
+    broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
+    renderer: RendererId,
+    client: &RendererClient,
+    kill: &watch::Sender<bool>,
+) -> JoinHandle<()> {
+    let mut released = kill.subscribe();
+    let detach_broker = Arc::clone(broker);
+    let detach = rt::spawn(async move {
+        loop {
+            if released.changed().await.is_err() || *released.borrow() {
+                detach_broker.detach(renderer);
+                return;
+            }
+        }
+    });
+    let client = client.clone();
+    broker.attach(
+        renderer,
+        Arc::new(move |assignment, event| {
+            client
+                .try_notify_lossy(
+                    HostNotice::ServiceWorker(ServiceWorkerNotice { assignment, event }),
+                    Queue::Data,
+                )
+                .is_ok()
+        }),
+    );
+    detach
 }
 
 async fn complete_handshake(
@@ -2815,6 +2873,253 @@ async fn complete_handshake(
             "renderer handshake timed out",
         )),
     }
+}
+
+// https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
+fn route_service_worker_call(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    call: ServiceWorkerCall,
+) -> Result<ServiceWorkerReply, RendererViolation> {
+    let broker = Arc::clone(&assignment.partition.service_workers);
+    match call {
+        ServiceWorkerCall::Register {
+            frame,
+            script_url,
+            scope,
+            worker_type,
+            update_via_cache,
+            client,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client.url)?;
+            door.register(
+                &script_url,
+                scope.as_deref(),
+                worker_type,
+                update_via_cache,
+                client,
+            )
+        }
+        ServiceWorkerCall::GetRegistration { frame, client_url } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            Ok(door.registration())
+        }
+        ServiceWorkerCall::GetRegistrations { frame, client_url } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            Ok(door.registrations())
+        }
+        ServiceWorkerCall::Update {
+            frame,
+            scope,
+            client_url,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            door.update(&scope)
+        }
+        ServiceWorkerCall::Unregister {
+            frame,
+            scope,
+            client_url,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            door.unregister(&scope)
+        }
+        ServiceWorkerCall::PostMessage {
+            frame,
+            scope,
+            data,
+            client,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client.url)?;
+            door.post_message(&scope, data, client)
+        }
+        // https://w3c.github.io/ServiceWorker/#service-workerglobalscope-interface
+        ServiceWorkerCall::SkipWaiting { worker } => {
+            broker.skip_waiting(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::ClientMessage {
+            worker,
+            client,
+            data,
+        } => {
+            broker.client_message(worker, &client, data, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::ScriptLoaded { worker, loaded } => {
+            broker.script_loaded(worker, loaded, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::InstallFinished { worker, success } => {
+            broker.install_finished(worker, success, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::ActivateFinished { worker } => {
+            broker.activate_finished(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::WorkerStopped { worker } => {
+            broker.worker_stopped(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+    }
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a container call names one document frame this renderer owns, and the storage key its origin reaches.
+struct ServiceWorkerDoor {
+    broker: Arc<crate::service_worker::ServiceWorkerBroker>,
+    owner: crate::service_worker::Owner,
+    storage: Option<service_workers::StorageKey>,
+    client_url: String,
+}
+
+impl ServiceWorkerDoor {
+    fn open(
+        context: &ServiceContext,
+        assignment: &Assignment,
+        broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Result<Self, RendererViolation> {
+        if frame != FrameId::MAIN && context.tabs.frame_parent(assignment.tab, frame).is_none() {
+            return Err(RendererViolation);
+        }
+        Ok(Self {
+            broker: Arc::clone(broker),
+            owner: crate::service_worker::Owner {
+                renderer: context.renderer,
+                assignment: assignment.id(),
+                frame,
+            },
+            storage: service_worker_storage(context, assignment, client_url)?,
+            client_url: client_url.to_owned(),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#start-register-algorithm
+    fn register(
+        self,
+        script_url: &str,
+        scope: Option<&str>,
+        worker_type: service_workers::WorkerType,
+        update_via_cache: service_workers::UpdateViaCache,
+        client: service_workers::ServiceWorkerClient,
+    ) -> Result<ServiceWorkerReply, RendererViolation> {
+        let Some(storage_key) = self.storage else {
+            return Ok(ServiceWorkerReply::Error(
+                service_workers::JobError::Security,
+            ));
+        };
+        let input = service_workers::RegisterInput {
+            script_url: parse_service_worker_url(script_url)?,
+            scope: scope.map(parse_service_worker_url).transpose()?,
+            worker_type,
+            update_via_cache,
+            referrer: parse_service_worker_url(&client.url)?,
+        };
+        Ok(
+            match self
+                .broker
+                .register(&storage_key, input, client, self.owner)
+            {
+                Ok(reply) => reply,
+                Err(error) => ServiceWorkerReply::Error(error),
+            },
+        )
+    }
+
+    // https://w3c.github.io/ServiceWorker/#get-registration-algorithm
+    fn registration(&self) -> ServiceWorkerReply {
+        self.storage
+            .as_ref()
+            .map_or(ServiceWorkerReply::Registration(None), |storage_key| {
+                ServiceWorkerReply::Registration(
+                    self.broker.registration(storage_key, &self.client_url),
+                )
+            })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#get-registrations-algorithm
+    fn registrations(&self) -> ServiceWorkerReply {
+        self.storage.as_ref().map_or(
+            ServiceWorkerReply::Registrations(Vec::new()),
+            |storage_key| ServiceWorkerReply::Registrations(self.broker.registrations(storage_key)),
+        )
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-algorithm
+    fn update(&self, scope: &str) -> Result<ServiceWorkerReply, RendererViolation> {
+        let Some(storage_key) = self.storage.as_ref() else {
+            return Ok(ServiceWorkerReply::Error(
+                service_workers::JobError::Security,
+            ));
+        };
+        let scope = parse_service_worker_url(scope)?;
+        Ok(match self.broker.update(storage_key, &scope, self.owner) {
+            Ok(job) => ServiceWorkerReply::Queued { job },
+            Err(error) => ServiceWorkerReply::Error(error),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#unregister-algorithm
+    fn unregister(&self, scope: &str) -> Result<ServiceWorkerReply, RendererViolation> {
+        let Some(storage_key) = self.storage.as_ref() else {
+            return Ok(ServiceWorkerReply::Error(
+                service_workers::JobError::Security,
+            ));
+        };
+        let scope = parse_service_worker_url(scope)?;
+        Ok(ServiceWorkerReply::Queued {
+            job: self.broker.unregister(storage_key, &scope, self.owner),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+    fn post_message(
+        self,
+        scope: &str,
+        data: String,
+        client: service_workers::ServiceWorkerClient,
+    ) -> Result<ServiceWorkerReply, RendererViolation> {
+        let Some(storage_key) = self.storage else {
+            return Ok(ServiceWorkerReply::Error(
+                service_workers::JobError::Security,
+            ));
+        };
+        let scope = parse_service_worker_url(scope)?;
+        Ok(
+            if self
+                .broker
+                .post_message(&storage_key, &scope, client, data, self.owner)
+            {
+                ServiceWorkerReply::Posted
+            } else {
+                ServiceWorkerReply::Error(service_workers::JobError::NotFound)
+            },
+        )
+    }
+}
+
+// https://w3c.github.io/ServiceWorker/#dfn-storage-key
+fn service_worker_storage(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    client_url: &str,
+) -> Result<Option<service_workers::StorageKey>, RendererViolation> {
+    let url = Url::parse(client_url).map_err(|_| RendererViolation)?;
+    let claim = renderer::SerializedOrigin::from(&url.origin());
+    let Some(origin) = context
+        .tabs
+        .authorize_origin(assignment.tab, &assignment.site, &claim)
+    else {
+        return Ok(None);
+    };
+    Ok(StorageKey::from_origin(&origin)
+        .map(|key| service_workers::StorageKey::new(key.to_string())))
+}
+
+fn parse_service_worker_url(raw: &str) -> Result<Url, RendererViolation> {
+    Url::parse(raw).map_err(|_| RendererViolation)
 }
 
 #[cfg(test)]

@@ -141,6 +141,8 @@ enum Task {
     WindowMessage(WindowMessage),
     StorageEvent(crate::storage::PendingStorageEvent),
     RemoteMessage(crate::protocol::PostedMessage),
+    // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
+    ServiceWorkerNotice(String),
     BroadcastMessage {
         origin: String,
         name: String,
@@ -1729,6 +1731,14 @@ impl Document {
                 Task::WebSocketEvent { realm, id, event },
             );
         }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
+    pub(crate) fn push_service_worker_notice(&mut self, notice: String) {
+        self.tasks.push(
+            crate::task_queue::TaskSource::DomManipulation,
+            Task::ServiceWorkerNotice(notice),
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#posted-message-task-source

@@ -234,6 +234,8 @@ pub enum HostNotice {
         id: renderer::WebSocketId,
         event: WebSocketEvent,
     },
+    // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
+    ServiceWorker(ServiceWorkerNotice),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -329,6 +331,7 @@ pub enum ServiceCall {
     Messaging(MessagingCall),
     WebSocket(WebSocketCall),
     Extension(::extensions::ExtensionApiCall),
+    ServiceWorker(ServiceWorkerCall),
 }
 
 // https://websockets.spec.whatwg.org/#the-websocket-interface
@@ -541,6 +544,7 @@ pub enum ServiceReply {
     OpenedWindow(Option<renderer::OpenedWindow>),
     Prompt(renderer::PromptOutcome),
     Extension(::extensions::ExtensionApiReply),
+    ServiceWorker(ServiceWorkerReply),
     Unit,
 }
 
@@ -576,6 +580,14 @@ impl ServiceReply {
                 | WebSocketCall::Close { .. }
                 | WebSocketCall::Cancel { .. },
             )
+            | ServiceCall::ServiceWorker(
+                ServiceWorkerCall::SkipWaiting { .. }
+                | ServiceWorkerCall::ClientMessage { .. }
+                | ServiceWorkerCall::ScriptLoaded { .. }
+                | ServiceWorkerCall::InstallFinished { .. }
+                | ServiceWorkerCall::ActivateFinished { .. }
+                | ServiceWorkerCall::WorkerStopped { .. },
+            )
             | ServiceCall::BrowsingContext(
                 BrowsingContextCall::WindowClose { .. }
                 | BrowsingContextCall::WindowMessage { .. }
@@ -607,8 +619,111 @@ impl ServiceReply {
                     message: "extension APIs are unavailable".to_owned(),
                 })
             }
+            ServiceCall::ServiceWorker(
+                ServiceWorkerCall::GetRegistration { .. } | ServiceWorkerCall::PostMessage { .. },
+            ) => ServiceReply::ServiceWorker(ServiceWorkerReply::Unit),
+            ServiceCall::ServiceWorker(ServiceWorkerCall::GetRegistrations { .. }) => {
+                ServiceReply::ServiceWorker(ServiceWorkerReply::Registrations(Vec::new()))
+            }
+            ServiceCall::ServiceWorker(
+                ServiceWorkerCall::Register { .. }
+                | ServiceWorkerCall::Update { .. }
+                | ServiceWorkerCall::Unregister { .. },
+            ) => ServiceReply::ServiceWorker(ServiceWorkerReply::Error(
+                service_workers::JobError::NotFound,
+            )),
         }
     }
+}
+
+// https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ServiceWorkerCall {
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
+    Register {
+        frame: FrameId,
+        script_url: String,
+        scope: Option<String>,
+        worker_type: service_workers::WorkerType,
+        update_via_cache: service_workers::UpdateViaCache,
+        client: service_workers::ServiceWorkerClient,
+    },
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
+    GetRegistration {
+        frame: FrameId,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
+    GetRegistrations {
+        frame: FrameId,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-update
+    Update {
+        frame: FrameId,
+        scope: String,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-unregister
+    Unregister {
+        frame: FrameId,
+        scope: String,
+        client_url: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+    PostMessage {
+        frame: FrameId,
+        scope: String,
+        data: String,
+        client: service_workers::ServiceWorkerClient,
+    },
+    // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
+    SkipWaiting {
+        worker: u64,
+    },
+    // https://w3c.github.io/ServiceWorker/#client-postmessage
+    ClientMessage {
+        worker: u64,
+        client: String,
+        data: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
+    ScriptLoaded {
+        worker: u64,
+        loaded: bool,
+    },
+    // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21
+    InstallFinished {
+        worker: u64,
+        success: bool,
+    },
+    // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 11
+    ActivateFinished {
+        worker: u64,
+    },
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    WorkerStopped {
+        worker: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ServiceWorkerReply {
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — step 5
+    Resolved(service_workers::RegistrationSnapshot),
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — step 6
+    Queued { job: u64 },
+    Registration(Option<service_workers::RegistrationSnapshot>),
+    Registrations(Vec<service_workers::RegistrationSnapshot>),
+    Posted,
+    Unit,
+    Error(service_workers::JobError),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceWorkerNotice {
+    pub assignment: RendererAssignmentId,
+    pub event: service_workers::ServiceWorkerEvent,
 }
 
 #[cfg(test)]

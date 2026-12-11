@@ -1,4 +1,8 @@
 (function() {
+  // https://dom.spec.whatwg.org/#concept-event-relatedtarget — a realm without pointer or focus events has no relatedTarget slots; `ui_events.js` replaces these with the slot-aware versions.
+  host.__tbRelatedTargetGet = () => null;
+  host.__tbRelatedTargetSet = () => {};
+
   const Native = globalThis.EventTarget;
   function EventTarget() {
     if (new.target === undefined) {

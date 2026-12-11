@@ -559,7 +559,9 @@ fn dynamic_import<'js>(
     };
     let worker = matches!(
         world.borrow().kind,
-        world::GlobalKind::DedicatedWorker { .. } | world::GlobalKind::SharedWorker { .. }
+        world::GlobalKind::DedicatedWorker { .. }
+            | world::GlobalKind::SharedWorker { .. }
+            | world::GlobalKind::ServiceWorker { .. }
     );
     if worker {
         if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, attributes) {
@@ -1194,6 +1196,34 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-postmessage
+    // https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
+    pub(crate) fn deliver_service_worker_notice(&self, notice: &str) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let deliver: Function = bridge::object(&ctx)?.get("__tbServiceWorkerNotice")?;
+                deliver.call::<_, ()>((notice,))?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#extendableevent-interface
+    pub(crate) fn deliver_service_worker_event(
+        &self,
+        event: &service_workers::ServiceWorkerEvent,
+    ) -> Result<(), JsError> {
+        let Ok(json) = serde_json::to_string(event) else {
+            return Ok(());
+        };
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let deliver: Function = bridge::object(&ctx)?.get("__tbServiceWorkerEvent")?;
+                deliver.call::<_, ()>((json,))?;
+                Ok(())
+            })
+        })
+    }
+
     pub(crate) fn deliver_worker_event(
         &self,
         worker: u64,

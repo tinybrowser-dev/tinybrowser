@@ -16,6 +16,8 @@ pub use webstorage::{
 };
 
 use net::cors::CrossOrigin;
+pub use service_workers::ServiceWorkerClient;
+use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 
 // https://websockets.spec.whatwg.org/#the-websocket-interface
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1853,6 +1855,85 @@ impl ExtensionHost for NoExtensionHost {
     }
 }
 
+// https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
+#[derive(Clone, Debug)]
+pub enum ServiceWorkerOutcome {
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — step 5 — an identical registration resolves immediately.
+    Registration(RegistrationSnapshot),
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — step 6
+    Job(u64),
+}
+
+pub trait ServiceWorkerHost: Send + Sync + 'static {
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
+    fn register_service_worker(
+        &self,
+        frame: FrameId,
+        script_url: &str,
+        scope: Option<&str>,
+        worker_type: WorkerType,
+        update_via_cache: UpdateViaCache,
+        client: &ServiceWorkerClient,
+    ) -> Result<ServiceWorkerOutcome, JobError>;
+
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
+    fn service_worker_registration(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Option<RegistrationSnapshot>;
+
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
+    fn service_worker_registrations(
+        &self,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Vec<RegistrationSnapshot>;
+
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-update
+    fn update_service_worker(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        client_url: &str,
+    ) -> Result<u64, JobError>;
+
+    // https://w3c.github.io/ServiceWorker/#navigator-service-worker-unregister
+    fn unregister_service_worker(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        client_url: &str,
+    ) -> Result<u64, JobError>;
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
+    fn post_service_worker_message(
+        &self,
+        frame: FrameId,
+        scope: &str,
+        data: &str,
+        client: &ServiceWorkerClient,
+    ) -> bool;
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
+    fn skip_service_worker_waiting(&self, worker: u64);
+
+    // https://w3c.github.io/ServiceWorker/#client-postmessage
+    fn post_client_message(&self, worker: u64, client: &str, data: &str);
+
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
+    fn service_worker_script_loaded(&self, worker: u64, loaded: bool);
+
+    // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21
+    fn service_worker_install_finished(&self, worker: u64, success: bool);
+
+    // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 11
+    fn service_worker_activate_finished(&self, worker: u64);
+
+    // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
+    fn service_worker_worker_stopped(&self, worker: u64);
+}
+
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetOrigin {
@@ -1911,12 +1992,22 @@ pub struct PostedMessage {
 }
 
 pub trait BrowserServices:
-    NetworkHost + StorageHost + BrowsingContextHost + MessagingHost + ExtensionHost
+    NetworkHost
+    + StorageHost
+    + BrowsingContextHost
+    + MessagingHost
+    + ExtensionHost
+    + ServiceWorkerHost
 {
 }
 
 impl<T> BrowserServices for T where
-    T: NetworkHost + StorageHost + BrowsingContextHost + MessagingHost + ExtensionHost
+    T: NetworkHost
+        + StorageHost
+        + BrowsingContextHost
+        + MessagingHost
+        + ExtensionHost
+        + ServiceWorkerHost
 {
 }
 

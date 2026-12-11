@@ -1036,6 +1036,13 @@ pub(crate) enum GlobalKind {
         name: String,
         module: bool,
     },
+    // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
+    ServiceWorker {
+        id: crate::worker::WorkerId,
+        worker: u64,
+        scope: String,
+        module: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1910,6 +1917,31 @@ impl World {
         world
     }
 
+    // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
+    pub(crate) fn new_service_worker(
+        document_url: Url,
+        frame: FrameId,
+        runtime: &FrameRuntime,
+        id: crate::worker::WorkerId,
+        service_worker: crate::worker::ServiceWorkerContext,
+        module: bool,
+    ) -> Self {
+        let mut world = Self::new(
+            document_url,
+            frame,
+            runtime,
+            Rc::new(RefCell::new(Vec::new())),
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        world.kind = GlobalKind::ServiceWorker {
+            id,
+            worker: service_worker.worker,
+            scope: service_worker.scope,
+            module,
+        };
+        world
+    }
+
     // https://html.spec.whatwg.org/multipage/workers.html#shared-workers-and-the-sharedworkerglobalscope-interface
     pub(crate) fn new_shared_worker(
         document_url: Url,
@@ -1934,17 +1966,30 @@ impl World {
         matches!(self.kind, GlobalKind::SharedWorker { .. })
     }
 
+    // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
+    pub(crate) fn is_service_worker(&self) -> bool {
+        matches!(self.kind, GlobalKind::ServiceWorker { .. })
+    }
+
+    pub(crate) fn service_worker(&self) -> Option<(u64, &str)> {
+        match &self.kind {
+            GlobalKind::ServiceWorker { worker, scope, .. } => Some((*worker, scope)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn worker_is_module(&self) -> bool {
         match &self.kind {
             GlobalKind::Document => false,
             GlobalKind::DedicatedWorker { module, .. }
-            | GlobalKind::SharedWorker { module, .. } => *module,
+            | GlobalKind::SharedWorker { module, .. }
+            | GlobalKind::ServiceWorker { module, .. } => *module,
         }
     }
 
     pub(crate) fn worker_name(&self) -> Option<&str> {
         match &self.kind {
-            GlobalKind::Document => None,
+            GlobalKind::Document | GlobalKind::ServiceWorker { .. } => None,
             GlobalKind::DedicatedWorker { name, .. } | GlobalKind::SharedWorker { name, .. } => {
                 Some(name)
             }
@@ -1954,15 +1999,17 @@ impl World {
     pub(crate) fn worker_id(&self) -> Option<crate::worker::WorkerId> {
         match &self.kind {
             GlobalKind::Document => None,
-            GlobalKind::DedicatedWorker { id, .. } | GlobalKind::SharedWorker { id, .. } => {
-                Some(*id)
-            }
+            GlobalKind::DedicatedWorker { id, .. }
+            | GlobalKind::SharedWorker { id, .. }
+            | GlobalKind::ServiceWorker { id, .. } => Some(*id),
         }
     }
 
     pub(crate) fn worker_parent(&self) -> Option<FrameId> {
         match &self.kind {
-            GlobalKind::Document | GlobalKind::SharedWorker { .. } => None,
+            GlobalKind::Document
+            | GlobalKind::SharedWorker { .. }
+            | GlobalKind::ServiceWorker { .. } => None,
             GlobalKind::DedicatedWorker { parent, .. } => Some(*parent),
         }
     }

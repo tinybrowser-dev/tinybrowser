@@ -21,3 +21,5 @@ indexeddb.js
 crypto.js
 errors.js
 workers.js
+# `service_workers.js` extends `WorkerGlobalScope`, which `workers.js` installs.
+service_workers.js
