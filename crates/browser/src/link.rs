@@ -2588,10 +2588,6 @@ impl ServiceContext {
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api — the browser names the caller from the assignment's site and the frame it committed, never from a value the renderer supplies.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one dispatch point keeps the caller derivation and every extension API surface visible together"
-    )]
     fn extension_call(
         &self,
         assignment: &Arc<Assignment>,
@@ -2599,85 +2595,12 @@ impl ServiceContext {
         frame: FrameId,
         call: ExtensionApiCall,
     ) -> ExtensionApiReply {
-        let tab = assignment.tab();
-        let (extension, kind, url, sender_frame) = match context {
-            ExtensionContext::Page => {
-                let Site::Extension(extension) = assignment.site else {
-                    return ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    };
-                };
-                // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker owns no frame, and the browser knows which assignment it is.
-                if assignment
-                    .partition
-                    .service_workers
-                    .is_extension_worker(extension, assignment.id())
-                {
-                    (
-                        extension,
-                        ExtensionContextKind::ServiceWorker,
-                        Some(extension_url(extension, "/")),
-                        None,
-                    )
-                } else {
-                    let Some(tab) = tab else {
-                        return ExtensionApiReply::Error {
-                            message: "Extension context invalidated.".to_owned(),
-                        };
-                    };
-                    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
-                    let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
-                        return ExtensionApiReply::Error {
-                            message: "Extension context invalidated.".to_owned(),
-                        };
-                    };
-                    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a document sender names the tab, not a subframe.
-                    (extension, ExtensionContextKind::Document, hosted.url, None)
-                }
-            }
-            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web-page renderer may only speak for an extension this frame actually hosts.
-            ExtensionContext::ContentScript { extension } => {
-                let Some(tab) = tab else {
-                    return ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    };
-                };
-                let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
-                    return ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    };
-                };
-                let hosted_here = hosted
-                    .content_scripts
-                    .iter()
-                    .any(|world| world.extension == extension);
-                if !hosted_here {
-                    return ExtensionApiReply::Error {
-                        message: "Extension context invalidated.".to_owned(),
-                    };
-                }
-                // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — only a content script sender names its frame.
-                (
-                    extension,
-                    ExtensionContextKind::ContentScript,
-                    hosted.url,
-                    Some(frame.get()),
-                )
-            }
+        let caller = match self.extension_caller(assignment, context, frame) {
+            Ok(caller) => caller,
+            Err(reply) => return reply,
         };
-        if kind == ExtensionContextKind::Document && frame != FrameId::MAIN {
-            return ExtensionApiReply::Error {
-                message: "Extension context invalidated.".to_owned(),
-            };
-        }
-        let caller = ExtensionCaller {
-            extension,
-            assignment: assignment.id(),
-            tab: tab.map(TabId::get),
-            frame: sender_frame,
-            url,
-            kind,
-        };
+        let extension = caller.extension;
+        let kind = caller.kind;
         let reply = match call {
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never sees the browser's tab or action surface.
             ExtensionApiCall::Tabs(_) | ExtensionApiCall::Action(_)
@@ -2715,6 +2638,93 @@ impl ServiceContext {
             .service_workers
             .touch_assignment(assignment.id());
         reply
+    }
+
+    fn extension_caller(
+        &self,
+        assignment: &Arc<Assignment>,
+        context: ExtensionContext,
+        frame: FrameId,
+    ) -> Result<ExtensionCaller, ExtensionApiReply> {
+        let tab = assignment.tab();
+        let (extension, kind, url, sender_frame) = match context {
+            ExtensionContext::Page => {
+                let Site::Extension(extension) = assignment.site else {
+                    return Err(ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    });
+                };
+                // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker owns no frame, and the browser knows which assignment it is.
+                if assignment
+                    .partition
+                    .service_workers
+                    .is_extension_worker(extension, assignment.id())
+                {
+                    (
+                        extension,
+                        ExtensionContextKind::ServiceWorker,
+                        Some(extension_url(extension, "/")),
+                        None,
+                    )
+                } else {
+                    let Some(tab) = tab else {
+                        return Err(ExtensionApiReply::Error {
+                            message: "Extension context invalidated.".to_owned(),
+                        });
+                    };
+                    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
+                    let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
+                        return Err(ExtensionApiReply::Error {
+                            message: "Extension context invalidated.".to_owned(),
+                        });
+                    };
+                    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a document sender names the tab, not a subframe.
+                    (extension, ExtensionContextKind::Document, hosted.url, None)
+                }
+            }
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web-page renderer may only speak for an extension this frame actually hosts.
+            ExtensionContext::ContentScript { extension } => {
+                let Some(tab) = tab else {
+                    return Err(ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    });
+                };
+                let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
+                    return Err(ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    });
+                };
+                let hosted_here = hosted
+                    .content_scripts
+                    .iter()
+                    .any(|world| world.extension == extension);
+                if !hosted_here {
+                    return Err(ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    });
+                }
+                // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — only a content script sender names its frame.
+                (
+                    extension,
+                    ExtensionContextKind::ContentScript,
+                    hosted.url,
+                    Some(frame.get()),
+                )
+            }
+        };
+        if kind == ExtensionContextKind::Document && frame != FrameId::MAIN {
+            return Err(ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            });
+        }
+        Ok(ExtensionCaller {
+            extension,
+            assignment: assignment.id(),
+            tab: tab.map(TabId::get),
+            frame: sender_frame,
+            url,
+            kind,
+        })
     }
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the document its own commit recorded against every installed declaration, and only then records the worlds a frame hosts.
