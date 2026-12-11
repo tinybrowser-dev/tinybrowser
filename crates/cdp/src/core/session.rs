@@ -61,7 +61,7 @@ pub struct Session {
     lifecycle: broadcast::Receiver<BrowserLifecycleEvent>,
     jobs: VecDeque<EventJob>,
     pending: Option<Box<PendingEvent>>,
-    deferred: Vec<BoxFuture<'static, Value>>,
+    deferred: Vec<DeferredReply>,
     phase: Phase,
     clock_origin: Instant,
     auto_attach: bool,
@@ -105,12 +105,19 @@ struct TabSubscription {
     events: mpsc::Receiver<TabEvent>,
 }
 
+struct DeferredReply {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — a reply that settled before a navigation is owed to the client before the events that destroy the evaluated context, or the client rejects the call and never sees the result.
+    evaluation: Option<(TabId, FrameId)>,
+    reply: BoxFuture<'static, Value>,
+}
+
 enum EventJob {
     Tab {
         tab: TabHandle,
         session: Option<String>,
         event: TabEvent,
         timestamp: f64,
+        evaluations: Vec<BoxFuture<'static, Value>>,
     },
     Lifecycle(BrowserLifecycleEvent),
     Prompt(PromptEvent),
@@ -127,7 +134,7 @@ enum PendingEvent {
         tab: TabHandle,
         session: Option<String>,
         timestamp: f64,
-        url: BoxFuture<'static, String>,
+        progress: BoxFuture<'static, (String, Vec<Value>)>,
     },
     SameDocument {
         tab: TabHandle,
@@ -156,6 +163,7 @@ enum ResolvedWork {
         session: Option<String>,
         timestamp: f64,
         url: String,
+        replies: Vec<Value>,
     },
     SameDocument {
         tab: TabHandle,
@@ -190,20 +198,21 @@ impl PendingEvent {
                 tab,
                 session,
                 timestamp,
-                mut url,
-            } => match url.as_mut().poll(cx) {
-                Poll::Ready(url) => WorkState::Ready(ResolvedWork::Navigated {
+                mut progress,
+            } => match progress.as_mut().poll(cx) {
+                Poll::Ready((url, replies)) => WorkState::Ready(ResolvedWork::Navigated {
                     tab,
                     session,
                     timestamp,
                     url,
+                    replies,
                 }),
                 Poll::Pending => {
                     *self = PendingEvent::Navigated {
                         tab,
                         session,
                         timestamp,
-                        url,
+                        progress,
                     };
                     WorkState::Pending(self)
                 }
@@ -456,7 +465,61 @@ impl Session {
     where
         F: Future<Output = Value> + Send + 'static,
     {
-        self.deferred.push(Box::pin(future));
+        self.deferred.push(DeferredReply {
+            evaluation: None,
+            reply: Box::pin(future),
+        });
+    }
+
+    fn defer_evaluation<F>(&mut self, tab: TabId, frame: FrameId, future: F)
+    where
+        F: Future<Output = Value> + Send + 'static,
+    {
+        self.deferred.push(DeferredReply {
+            evaluation: Some((tab, frame)),
+            reply: Box::pin(future),
+        });
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — the reply to an evaluation of this frame must leave before the navigation events that clear its context.
+    fn take_evaluation_replies(
+        &mut self,
+        tab: TabId,
+        frame: FrameId,
+    ) -> Vec<BoxFuture<'static, Value>> {
+        let mut kept = Vec::with_capacity(self.deferred.len());
+        let mut taken = Vec::new();
+        for deferred in std::mem::take(&mut self.deferred) {
+            if deferred.evaluation == Some((tab, frame)) {
+                taken.push(deferred.reply);
+            } else {
+                kept.push(deferred);
+            }
+        }
+        self.deferred = kept;
+        taken
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — an evaluation outstanding when the navigation arrives belongs to the document it destroys, so its reply is taken now; one started later belongs to the next document.
+    fn push_tab_job(
+        &mut self,
+        tab: TabHandle,
+        session: Option<String>,
+        event: TabEvent,
+        timestamp: f64,
+    ) {
+        let evaluations = if matches!(event, TabEvent::Navigated) {
+            self.take_evaluation_replies(tab.id(), FrameId::MAIN)
+        } else {
+            Vec::new()
+        };
+        self.jobs.push_back(EventJob::Tab {
+            tab,
+            session,
+            event,
+            timestamp,
+            evaluations,
+        });
     }
 
     #[must_use]
@@ -516,12 +579,7 @@ impl Session {
                 Wake::Prompt(Err(broadcast::error::RecvError::Closed)) => self.prompt_rx = None,
                 Wake::Subscription(tab, session, event) => {
                     let timestamp = self.clock_origin.elapsed().as_secs_f64();
-                    self.jobs.push_back(EventJob::Tab {
-                        tab,
-                        session,
-                        event,
-                        timestamp,
-                    });
+                    self.push_tab_job(tab, session, event, timestamp);
                 }
                 Wake::Work(work) => self.apply_work(work),
                 Wake::Deferred(index, reply) => {
@@ -606,17 +664,18 @@ impl Session {
             }
         }
         let mut ended = Vec::new();
+        let mut drained = Vec::new();
         for (index, subscription) in self.subscriptions.iter_mut().enumerate() {
             for _ in 0..MAX_DRAIN_PER_CHANNEL {
                 match subscription.events.try_recv() {
                     Ok(event) => {
                         let timestamp = self.clock_origin.elapsed().as_secs_f64();
-                        self.jobs.push_back(EventJob::Tab {
-                            tab: subscription.tab.clone(),
-                            session: subscription.session.clone(),
+                        drained.push((
+                            subscription.tab.clone(),
+                            subscription.session.clone(),
                             event,
                             timestamp,
-                        });
+                        ));
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -625,6 +684,9 @@ impl Session {
                     }
                 }
             }
+        }
+        for (tab, session, event, timestamp) in drained {
+            self.push_tab_job(tab, session, event, timestamp);
         }
         for index in ended.into_iter().rev() {
             self.subscriptions.remove(index);
@@ -659,7 +721,8 @@ impl Session {
                 session,
                 event,
                 timestamp,
-            } => self.start_tab_job(tab, session, event, timestamp),
+                evaluations,
+            } => self.start_tab_job(tab, session, event, timestamp, evaluations),
             EventJob::Lifecycle(event) => self.start_lifecycle_job(event),
             EventJob::Prompt(event) => self.start_prompt_job(event),
         }
@@ -671,6 +734,7 @@ impl Session {
         session: Option<String>,
         event: TabEvent,
         timestamp: f64,
+        evaluations: Vec<BoxFuture<'static, Value>>,
     ) {
         let work = match event {
             TabEvent::Navigated => {
@@ -679,7 +743,11 @@ impl Session {
                     tab,
                     session,
                     timestamp,
-                    url: Box::pin(async move {
+                    progress: Box::pin(async move {
+                        let mut replies = Vec::with_capacity(evaluations.len());
+                        for evaluation in evaluations {
+                            replies.push(evaluation.await);
+                        }
                         let url = page.document_url(FrameId::MAIN).await.unwrap_or_default();
                         let _ = page
                             .execute_script(ExecuteScriptOptions {
@@ -688,7 +756,7 @@ impl Session {
                                 timeout: None,
                             })
                             .await;
-                        url
+                        (url, replies)
                     }),
                 })
             }
@@ -845,8 +913,9 @@ impl Session {
                 session,
                 timestamp,
                 url,
+                replies,
             } => {
-                let mut messages = Vec::new();
+                let mut messages = replies;
                 self.push_navigated(&mut messages, &tab, &url, session.as_deref());
                 self.push_lifecycle_event(
                     &mut messages,
@@ -3325,10 +3394,11 @@ impl Session {
                 Err(reply) => return Ok(DispatchResult::Immediate(reply)),
                 Ok(None) => {}
             }
+            let tab_id = tab.id();
             let tab = tab.clone();
             let req_id = request_id.clone();
             let session = session.map(str::to_owned);
-            self.defer(async move {
+            self.defer_evaluation(tab_id, frame, async move {
                 let result =
                     match Self::wait_and_read_runtime_slot(&tab, frame, await_timeout, &eval_id)
                         .await
@@ -3456,18 +3526,23 @@ impl Session {
         };
         match settled {
             Ok(true) => {}
-            Ok(false) => {
-                let _ = tab
-                    .execute_script(ExecuteScriptOptions {
-                        frame,
-                        source: browser::ScriptSource::BrowserStrict(&format!(
-                            "(() => {{ host.__tbCancelEvaluation({id}); }})()"
-                        )),
-                        timeout: None,
-                    })
-                    .await;
-                return Err(exception_text_reply("awaitPromise timed out"));
-            }
+            // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — a navigation settles the wait early, and a result that settled before it is still the reply the client is owed; only the wait that ran out of time is a timeout.
+            Ok(false) => match Self::try_read_runtime_slot(tab, frame, id).await {
+                Ok(Some(parsed)) => return Ok(parsed),
+                Err(reply) => return Err(reply),
+                Ok(None) => {
+                    let _ = tab
+                        .execute_script(ExecuteScriptOptions {
+                            frame,
+                            source: browser::ScriptSource::BrowserStrict(&format!(
+                                "(() => {{ host.__tbCancelEvaluation({id}); }})()"
+                            )),
+                            timeout: None,
+                        })
+                        .await;
+                    return Err(exception_text_reply("awaitPromise timed out"));
+                }
+            },
             Err(error) => return Err(exception_reply(&error)),
         }
         match Self::try_read_runtime_slot(tab, frame, id).await? {
@@ -3586,10 +3661,10 @@ async fn next_work(slot: &mut Option<Box<PendingEvent>>) -> ResolvedWork {
     .await
 }
 
-async fn next_deferred(deferred: &mut [BoxFuture<'static, Value>]) -> (usize, Value) {
+async fn next_deferred(deferred: &mut [DeferredReply]) -> (usize, Value) {
     poll_fn(|cx| {
-        for (index, reply) in deferred.iter_mut().enumerate() {
-            if let Poll::Ready(reply) = reply.as_mut().poll(cx) {
+        for (index, deferred) in deferred.iter_mut().enumerate() {
+            if let Poll::Ready(reply) = deferred.reply.as_mut().poll(cx) {
                 return Poll::Ready((index, reply));
             }
         }
@@ -4295,6 +4370,14 @@ mod tests {
             .expect("initial load");
         let session_id = session.mint(Target::Page(tab.clone()));
 
+        let enable = json!({
+            "id": 0,
+            "method": "Runtime.enable",
+            "params": {},
+            "sessionId": session_id,
+        });
+        drop(session.handle(&enable.to_string()).await);
+
         let evaluate = json!({
             "id": 1,
             "method": "Runtime.evaluate",
@@ -4314,22 +4397,48 @@ mod tests {
         // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — the timer settles before the session reads the slot, so the result is complete when the document is replaced.
         rt::sleep(Duration::from_millis(200)).await;
 
-        tab.load_html("<!doctype html><p>next</p>")
+        tab.goto("data:text/html,<p>next</p>")
             .await
-            .expect("replacement load");
+            .expect("replacement navigation");
 
         let mut messages: Vec<Value> = Vec::new();
-        while !messages.iter().any(|msg| msg.get("id") == Some(&json!(1))) {
-            messages.extend(parsed(session.wait().await));
+        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextsCleared — collect past the reply so the ordering against the events that clear the replaced document is observable.
+        let seen = |messages: &[Value], reply: bool| {
+            messages.iter().any(|msg| {
+                if reply {
+                    msg.get("id") == Some(&json!(1))
+                } else {
+                    msg.get("method").and_then(Value::as_str)
+                        == Some("Runtime.executionContextsCleared")
+                }
+            })
+        };
+        while !seen(&messages, true) || !seen(&messages, false) {
+            let batch = rt::timeout(Duration::from_secs(10), session.wait())
+                .await
+                .unwrap_or_else(|_| panic!("waiting for reply and context reset: {messages:?}"));
+            messages.extend(parsed(batch));
         }
-        let reply = messages
+        let reply_index = messages
             .iter()
-            .find(|msg| msg.get("id") == Some(&json!(1)))
+            .position(|msg| msg.get("id") == Some(&json!(1)))
             .expect("Runtime.evaluate reply");
+        let cleared_index = messages
+            .iter()
+            .position(|msg| {
+                msg.get("method").and_then(Value::as_str)
+                    == Some("Runtime.executionContextsCleared")
+            })
+            .expect("the replacement clears the execution contexts");
+        assert!(
+            reply_index < cleared_index,
+            "the settled evaluation reply must precede the events that clear its context: {messages:?}"
+        );
         assert_eq!(
-            reply["result"]["result"]["value"],
+            messages[reply_index]["result"]["result"]["value"],
             json!(7),
-            "a result that settled before the navigation is still the reply: {reply:?}"
+            "a result that settled before the navigation is still the reply: {:?}",
+            messages[reply_index]
         );
 
         browser.close().await.expect("close");
