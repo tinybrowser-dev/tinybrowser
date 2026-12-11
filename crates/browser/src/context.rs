@@ -509,15 +509,32 @@ impl BrowserContext {
             .ephemeral
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(id)
-            .is_some();
-        if removed {
-            self.emulation
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .forget_user_context(id);
+            .remove(id);
+        let Some(partition) = removed else {
+            return false;
+        };
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — destroying a temporary profile destroys its storage partition, and that stops the partition's service workers before its services go away.
+        partition.services.service_workers.shutdown();
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_user_context(id);
+        true
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — every storage partition of the context is destroyed at browser shutdown, so every one of their service workers stops here.
+    pub(crate) fn shutdown_service_workers(&self) {
+        self.default_partition.services.service_workers.shutdown();
+        let ephemeral: Vec<Arc<StoragePartition>> = self
+            .ephemeral
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for partition in ephemeral {
+            partition.services.service_workers.shutdown();
         }
-        removed
     }
 
     #[must_use]

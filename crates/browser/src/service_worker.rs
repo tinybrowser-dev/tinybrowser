@@ -201,6 +201,8 @@ struct State {
     job_storage: HashMap<u64, StorageKey>,
     activation: HashMap<(StorageKey, String), Vec<oneshot::Sender<SnapshotResult>>>,
     next_client: u64,
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/service_worker/service_worker_context_wrapper.cc — a shut-down partition never starts another worker, even from a start or a registration that was already in flight.
+    closed: bool,
 }
 
 impl State {
@@ -385,7 +387,7 @@ impl State {
         worker_type: WorkerType,
         space: Option<net::AddressSpace>,
     ) {
-        if self.hosts.contains_key(&worker) || !self.starting_ids.insert(worker) {
+        if self.closed || self.hosts.contains_key(&worker) || !self.starting_ids.insert(worker) {
             return;
         }
         if Site::for_url(&script_url).is_none() {
@@ -663,6 +665,35 @@ impl ServiceWorkerBroker {
             state.terminate(worker);
         }
         state.waiters.retain(|_, waiter| !waiter.is_closed());
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/service_worker/service_worker_context_wrapper.cc — a partition that goes away stops its workers first. Each running worker's host holds a renderer assignment, and that assignment holds the partition, so dropping the last `Arc` alone would leave the whole cycle (and the renderer process slot) alive forever.
+    pub(crate) fn shutdown(&self) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        let workers: Vec<u64> = state.hosts.keys().copied().collect();
+        for worker in workers {
+            state.terminate(worker);
+        }
+        state.starting.clear();
+        state.starting_ids.clear();
+        state.held.clear();
+        state.pending.clear();
+        state.pending_extension.clear();
+        state.inflight_extension.clear();
+        state.ports.clear();
+        state.clients.clear();
+        state.jobs.clear();
+        state.job_workers.clear();
+        state.idle.clear();
+        state.spaces.clear();
+        state.job_storage.clear();
+        state.activation.clear();
+        state.waiters.clear();
+        state.js_waiters.clear();
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — ActivateExtension registers the manifest's script at the extension scope
@@ -960,7 +991,9 @@ impl ServiceWorkerBroker {
         let starts = {
             let mut state = self.lock();
             change(&mut state);
-            state.drain();
+            if !state.closed {
+                state.drain();
+            }
             state.take_starts()
         };
         for start in starts {
@@ -997,6 +1030,9 @@ impl ServiceWorkerBroker {
     fn host_resolved(self: &Arc<Self>, start: PendingStart, result: io::Result<Arc<Assignment>>) {
         self.enter(|state| {
             state.starting_ids.remove(&start.worker);
+            if state.closed {
+                return;
+            }
             match result {
                 Ok(assignment) if state.wanted(start.worker) => {
                     state.hosts.insert(
