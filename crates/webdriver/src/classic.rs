@@ -16,8 +16,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::actions::{self, ActionError, InputStates};
 use crate::navigation::{self, ReadinessError};
 use crate::session::{
-    CapabilityError, PageLoadStrategy, Sessions, Window, WindowSnapshot, duration_millis,
-    parse_timeouts_object, process_capabilities, tab_handle_id,
+    CapabilityError, PageLoadStrategy, SCREEN_SIZE, Sessions, Window, WindowSnapshot,
+    duration_millis, parse_timeouts_object, process_capabilities, tab_handle_id,
 };
 
 pub(crate) const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
@@ -2907,12 +2907,12 @@ async fn window_op(sessions: &Mutex<Sessions>, session: &str, op: &str) -> (u16,
             return error(404, "invalid session id", session);
         };
         if matches!(op, "maximize" | "fullscreen") {
-            found.window_rect = [0.0, 0.0, 1280.0, 720.0];
+            found.window_rect = [0.0, 0.0, f64::from(SCREEN_SIZE.0), f64::from(SCREEN_SIZE.1)];
         }
         found.window_rect
     };
     if matches!(op, "maximize" | "fullscreen") {
-        set_css_viewport(&snapshot.tab, 1280, 720).await;
+        set_css_viewport(&snapshot.tab, SCREEN_SIZE.0, SCREEN_SIZE.1).await;
     }
     ok(session_rect(rect))
 }

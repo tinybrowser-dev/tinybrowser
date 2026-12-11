@@ -20,6 +20,8 @@ pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
+pub(crate) const SCREEN_SIZE: (u32, u32) = (1280, 720);
+
 pub(crate) fn is_safe_i64(n: i64) -> bool {
     n.unsigned_abs() <= MAX_SAFE_INT
 }

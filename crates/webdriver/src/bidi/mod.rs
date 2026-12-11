@@ -554,6 +554,7 @@ pub(crate) struct BidiState {
     pub(crate) realms: Arc<Mutex<realm::RealmRegistry>>,
     pub(crate) log_buffer: Arc<Mutex<VecDeque<BufferedLogEntry>>>,
     pub(crate) data_collectors: Arc<Mutex<HashMap<String, DataCollector>>>,
+    pub(crate) client_windows: SyncMutex<browser_mod::ClientWindows>,
 }
 
 impl BidiState {
@@ -782,6 +783,7 @@ fn lifecycle_task(
                     )
                     .await;
                     realm::on_tab_closed(&state, tab, &user_context).await;
+                    lock(&state.client_windows).remove(tab);
                     state.sessions.lock().await.input_states.clear(tab);
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
                     let fallback = FrameInfo {
@@ -895,6 +897,7 @@ impl Connection {
             realms: Arc::new(Mutex::new(realm::RealmRegistry::default())),
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             data_collectors: Arc::new(Mutex::new(HashMap::new())),
+            client_windows: SyncMutex::new(browser_mod::ClientWindows::default()),
         });
         state.attach_all_existing_tabs();
         let mut tasks = vec![

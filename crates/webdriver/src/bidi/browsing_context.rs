@@ -47,7 +47,7 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
     if !matches!(kind, "tab" | "window") {
         return Err(BidiError::invalid_argument(format!("invalid type: {kind}")));
     }
-    let _background = optional_bool(map, "background")?;
+    let background = optional_bool(map, "background")?.unwrap_or(false);
     let ref_tab = if let Some(ref_ctx) = optional_str(map, "referenceContext")? {
         let (tab, frame) = resolve_context(state, ref_ctx).await?;
         if frame != FrameId::MAIN {
@@ -85,6 +85,9 @@ pub(crate) async fn create(state: &Arc<BidiState>, params: &Value) -> BidiResult
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let _ = tab.load_html("<!doctype html><title></title>").await;
     state.attach_tab(tab.id(), crate::bidi::TabAttach::Created);
+    if !background {
+        crate::lock(&state.client_windows).activate(tab.id());
+    }
     Ok(json!({
         "context": format_context_id(tab.id(), FrameId::MAIN),
         "userContext": user_context.as_str(),
@@ -482,12 +485,13 @@ pub(crate) async fn traverse_history(state: &Arc<BidiState>, params: &Value) -> 
 pub(crate) async fn activate(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let ctx = require_str(map, "context")?;
-    let (_tab, frame) = resolve_context(state, ctx).await?;
+    let (tab, frame) = resolve_context(state, ctx).await?;
     if frame != FrameId::MAIN {
         return Err(BidiError::invalid_argument(
             "activate requires a top-level browsing context",
         ));
     }
+    crate::lock(&state.client_windows).activate(tab.id());
     Ok(json!({}))
 }
 
