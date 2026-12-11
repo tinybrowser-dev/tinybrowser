@@ -102,6 +102,121 @@ globalThis.TextDecoder = class TextDecoder {
   }
 };
 Object.defineProperty(globalThis.TextDecoder.prototype, Symbol.toStringTag, { value: 'TextDecoder', writable: false, enumerable: false, configurable: true });
+const __tbDecoderStreamData = host.slots('tinybrowser.textdecoderstream.data');
+const __tbEncoderStreamData = host.slots('tinybrowser.textencoderstream.data');
+const __tbStreamBytes = value => {
+  // https://encoding.spec.whatwg.org/#concept-stream-process-item
+  if (__tbIsArrayBufferView(value)) {
+    if (value.byteLength === 0) return new __tbUint8Array(0);
+    if (__tbApply(__tbIDLTypedArrayTag, value, []) === 'Uint8Array') return value;
+    return new __tbUint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (value instanceof ArrayBuffer) {
+    if (value.byteLength === 0) return new __tbUint8Array(0);
+    return new __tbUint8Array(value);
+  }
+  throw new TypeError('The chunk must be an ArrayBuffer or ArrayBufferView');
+};
+const __tbIsLeadingSurrogate = unit => unit >= 0xD800 && unit <= 0xDBFF;
+const __tbIsTrailingSurrogate = unit => unit >= 0xDC00 && unit <= 0xDFFF;
+globalThis.TextDecoderStream = class TextDecoderStream {
+  constructor(label, options) {
+    // https://encoding.spec.whatwg.org/#dom-textdecoderstream
+    const optionsObject = options === undefined ? {} : Object(options);
+    const encoding = label === undefined ? 'utf-8' : __tbEncoding(__tbIDLString(label));
+    if (encoding === null) throw new RangeError('The encoding label is not supported');
+    const fatal = optionsObject.fatal !== undefined && Boolean(optionsObject.fatal);
+    const ignoreBOM = optionsObject.ignoreBOM !== undefined && Boolean(optionsObject.ignoreBOM);
+    const decoder = host.__tbDecoderInit(encoding, ignoreBOM);
+    const holder = { decoder };
+    const stream = new globalThis.TransformStream({
+      transform(chunk, controller) {
+        // https://encoding.spec.whatwg.org/#decode-and-enqueue-a-chunk
+        const text = host.__tbDecoderDecode(holder.decoder, __tbStreamBytes(chunk), fatal, true);
+        if (text !== '') controller.enqueue(text);
+      },
+      flush(controller) {
+        // https://encoding.spec.whatwg.org/#flush-and-enqueue
+        const text = host.__tbDecoderDecode(holder.decoder, new __tbUint8Array(0), fatal, false);
+        if (text !== '') controller.enqueue(text);
+      },
+    });
+    __tbDecoderStreamData.set(this, { encoding, fatal, ignoreBOM, decoder, stream });
+    if (__tbDecoderFinalizer !== null) {
+      try { __tbDecoderFinalizer.register(stream.readable, decoder); } catch (_) {}
+    }
+  }
+  get encoding() { return __tbBrand(this, __tbDecoderStreamData).encoding; }
+  get fatal() { return __tbBrand(this, __tbDecoderStreamData).fatal; }
+  get ignoreBOM() { return __tbBrand(this, __tbDecoderStreamData).ignoreBOM; }
+  get readable() { return __tbBrand(this, __tbDecoderStreamData).stream.readable; }
+  get writable() { return __tbBrand(this, __tbDecoderStreamData).stream.writable; }
+};
+Object.defineProperty(globalThis.TextDecoderStream.prototype, Symbol.toStringTag, { value: 'TextDecoderStream', writable: false, enumerable: false, configurable: true });
+globalThis.TextEncoderStream = class TextEncoderStream {
+  constructor() {
+    // https://encoding.spec.whatwg.org/#dom-textencoderstream
+    const data = { leadingSurrogate: null };
+    const stream = new globalThis.TransformStream({
+      transform(chunk, controller) {
+        // https://encoding.spec.whatwg.org/#encode-and-enqueue-a-chunk
+        const input = __tbIDLString(chunk);
+        let output = '';
+        let index = 0;
+        while (index < input.length) {
+          const unit = input.charCodeAt(index);
+          if (data.leadingSurrogate !== null) {
+            const leading = data.leadingSurrogate;
+            data.leadingSurrogate = null;
+            if (__tbIsTrailingSurrogate(unit)) {
+              output += __tbApply(__tbIDLFromCharCode, null, [leading, unit]);
+              index++;
+              continue;
+            }
+            output += '\uFFFD';
+            continue;
+          }
+          if (__tbIsLeadingSurrogate(unit)) {
+            if (index + 1 < input.length && __tbIsTrailingSurrogate(input.charCodeAt(index + 1))) {
+              output += __tbApply(__tbIDLFromCharCode, null, [unit, input.charCodeAt(index + 1)]);
+              index += 2;
+              continue;
+            }
+            if (index + 1 === input.length) {
+              data.leadingSurrogate = unit;
+              index++;
+              continue;
+            }
+            output += '\uFFFD';
+            index++;
+            continue;
+          }
+          if (__tbIsTrailingSurrogate(unit)) {
+            output += '\uFFFD';
+            index++;
+            continue;
+          }
+          output += input[index];
+          index++;
+        }
+        if (output !== '') controller.enqueue(__tbUtf8Encode(output));
+      },
+      flush(controller) {
+        // https://encoding.spec.whatwg.org/#encode-and-flush
+        if (data.leadingSurrogate !== null) {
+          data.leadingSurrogate = null;
+          controller.enqueue(__tbUtf8Encode('\uFFFD'));
+        }
+      },
+    });
+    __tbEncoderStreamData.set(this, { stream });
+  }
+  get encoding() { return 'utf-8'; }
+  get readable() { return __tbBrand(this, __tbEncoderStreamData).stream.readable; }
+  get writable() { return __tbBrand(this, __tbEncoderStreamData).stream.writable; }
+};
+Object.defineProperty(globalThis.TextEncoderStream.prototype, Symbol.toStringTag, { value: 'TextEncoderStream', writable: false, enumerable: false, configurable: true });
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#atob
 const __tbBase64Encode = bytes => host.__tbBase64Encode(__tbToLatin1(bytes));
 globalThis.btoa = function(input) {
