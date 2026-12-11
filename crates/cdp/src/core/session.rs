@@ -8,9 +8,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     ActivePromptInfo, AutomationSession, BrowserHandle, BrowserLifecycleEvent, ConsoleLevel,
-    ExecuteScriptOptions, FrameId, GotoOutcome, InterceptDecision, InterceptId, InterceptPhase,
-    InterceptScope, NetworkEvent, NetworkRequestId, PromptBehavior, PromptBehaviorMap, PromptEvent,
-    RemoteValue, RunUntilJsTrueOptions, TabEvent, TabHandle, TabId, UrlPattern, UserContextId,
+    ExecuteScriptOptions, ExtensionTestEvent, FrameId, GotoOutcome, InterceptDecision, InterceptId,
+    InterceptPhase, InterceptScope, NetworkEvent, NetworkRequestId, PromptBehavior,
+    PromptBehaviorMap, PromptEvent, RemoteValue, RunUntilJsTrueOptions, TabEvent, TabHandle, TabId,
+    UrlPattern, UserContextId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -48,6 +49,49 @@ fn user_context_from_cdp(id: &str) -> Option<UserContextId> {
     }
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/test/result_catcher.cc
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/test/extension_test_message_listener.cc
+fn extension_test_event(event: ExtensionTestEvent) -> Value {
+    match event {
+        ExtensionTestEvent::Result { passed, message } => json!({
+            "method": "Tinybrowser.testResult",
+            "params": { "passed": passed, "message": message },
+        }),
+        ExtensionTestEvent::Message { id, message } => json!({
+            "method": "Tinybrowser.testMessage",
+            "params": { "id": id, "message": message },
+        }),
+        ExtensionTestEvent::ScriptResult { result } => json!({
+            "method": "Tinybrowser.testScriptResult",
+            "params": { "result": result.to_json() },
+        }),
+        ExtensionTestEvent::Log { message } => json!({
+            "method": "Tinybrowser.testLog",
+            "params": { "message": message },
+        }),
+        ExtensionTestEvent::TestStarted { test_name } => json!({
+            "method": "Tinybrowser.testStarted",
+            "params": { "testName": test_name },
+        }),
+        ExtensionTestEvent::TestFinished {
+            test_name,
+            passed,
+            remaining_tests,
+            assertion_description,
+            message,
+        } => json!({
+            "method": "Tinybrowser.testFinished",
+            "params": {
+                "testName": test_name,
+                "passed": passed,
+                "remainingTests": remaining_tests,
+                "assertionDescription": assertion_description,
+                "message": message,
+            },
+        }),
+    }
+}
+
 pub struct Session {
     browser: BrowserHandle,
     automation: AutomationSession,
@@ -74,6 +118,7 @@ pub struct Session {
     fetch_intercepts: HashMap<TabId, Vec<InterceptId>>,
     network_rx: Option<tokio::sync::broadcast::Receiver<NetworkEvent>>,
     prompt_rx: Option<tokio::sync::broadcast::Receiver<PromptEvent>>,
+    extension_test_rx: broadcast::Receiver<ExtensionTestEvent>,
     compiled_scripts: HashMap<String, (TabId, String)>,
     compiled_script_order: VecDeque<String>,
     next_script: u64,
@@ -383,6 +428,7 @@ enum RuntimeSchedule {
 impl Session {
     pub fn new(browser: BrowserHandle, tab: Option<TabHandle>, files: Arc<dyn FileReader>) -> Self {
         let lifecycle = browser.subscribe();
+        let extension_test_rx = browser.subscribe_extension_test_events();
         let automation = browser.open_automation_session();
         Self {
             browser,
@@ -409,6 +455,7 @@ impl Session {
             fetch_intercepts: HashMap::new(),
             network_rx: None,
             prompt_rx: None,
+            extension_test_rx,
             compiled_scripts: HashMap::new(),
             compiled_script_order: VecDeque::new(),
             next_script: 1,
@@ -478,6 +525,7 @@ impl Session {
                 result = self.lifecycle.recv() => Wake::Lifecycle(result),
                 result = recv_optional(&mut self.network_rx) => Wake::Network(result),
                 result = recv_optional(&mut self.prompt_rx) => Wake::Prompt(result),
+                result = self.extension_test_rx.recv() => Wake::ExtensionTest(result),
                 (tab, session, event) = next_subscription(&mut self.subscriptions) => {
                     Wake::Subscription(tab, session, event)
                 }
@@ -511,6 +559,16 @@ impl Session {
                     logging::warn!(target: "cdp", "prompt broadcast lagged by {skipped} events");
                 }
                 Wake::Prompt(Err(broadcast::error::RecvError::Closed)) => self.prompt_rx = None,
+                Wake::ExtensionTest(Ok(event)) => {
+                    self.events.push(extension_test_event(event));
+                }
+                Wake::ExtensionTest(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    logging::warn!(
+                        target: "cdp",
+                        "extension test broadcast lagged by {skipped} events"
+                    );
+                }
+                Wake::ExtensionTest(Err(broadcast::error::RecvError::Closed)) => {}
                 Wake::Subscription(tab, session, event) => {
                     let timestamp = self.clock_origin.elapsed().as_secs_f64();
                     self.jobs.push_back(EventJob::Tab {
@@ -602,6 +660,7 @@ impl Session {
                 self.prompt_rx = Some(prompt_rx);
             }
         }
+        self.drain_extension_test_events();
         let mut ended = Vec::new();
         for (index, subscription) in self.subscriptions.iter_mut().enumerate() {
             for _ in 0..MAX_DRAIN_PER_CHANNEL {
@@ -625,6 +684,24 @@ impl Session {
         }
         for index in ended.into_iter().rev() {
             self.subscriptions.remove(index);
+        }
+    }
+
+    fn drain_extension_test_events(&mut self) {
+        const MAX_DRAIN_PER_CHANNEL: usize = 256;
+        for _ in 0..MAX_DRAIN_PER_CHANNEL {
+            match self.extension_test_rx.try_recv() {
+                Ok(event) => self.events.push(extension_test_event(event)),
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    logging::warn!(
+                        target: "cdp",
+                        "extension test broadcast lagged by {skipped} events"
+                    );
+                }
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => break,
+            }
         }
     }
 
@@ -3432,6 +3509,7 @@ enum Wake {
     Lifecycle(Result<BrowserLifecycleEvent, broadcast::error::RecvError>),
     Network(Result<NetworkEvent, broadcast::error::RecvError>),
     Prompt(Result<PromptEvent, broadcast::error::RecvError>),
+    ExtensionTest(Result<ExtensionTestEvent, broadcast::error::RecvError>),
     Subscription(TabHandle, Option<String>, TabEvent),
     Work(ResolvedWork),
     Deferred(usize, Value),
@@ -3781,6 +3859,7 @@ mod tests {
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(browser::EmbeddedCarrier::new()),
             permission_request: None,
+            extension_test: false,
         })
         .expect("test browser");
         (browser, data_home)

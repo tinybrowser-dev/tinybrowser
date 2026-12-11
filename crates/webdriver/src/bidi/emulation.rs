@@ -756,6 +756,7 @@ mod tests {
             transport: TransportConfig::Native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
+            extension_test: false,
         })
         .expect("test browser");
         let handle = browser.handle();
@@ -810,6 +811,7 @@ mod tests {
             transport: TransportConfig::Native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
+            extension_test: false,
         })
         .expect("test browser");
         let handle = browser.handle();

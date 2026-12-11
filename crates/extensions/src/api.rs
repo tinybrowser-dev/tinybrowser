@@ -12,6 +12,7 @@ pub enum ExtensionApiCall {
     I18n(I18nApiCall),
     Alarms(AlarmsApiCall),
     Permissions(PermissionsApiCall),
+    Test(TestApiCall),
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/runtime
@@ -176,6 +177,38 @@ pub enum PermissionsApiCall {
     },
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/test
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TestApiCall {
+    IsEnabled,
+    GetConfig,
+    NotifyPass {
+        message: Option<String>,
+    },
+    NotifyFail {
+        message: String,
+    },
+    SendMessage {
+        message: String,
+    },
+    Log {
+        message: String,
+    },
+    SendScriptResult {
+        result: StructuredValue,
+    },
+    NotifyTestStarted {
+        test_name: String,
+    },
+    NotifyTestFinished {
+        test_name: String,
+        passed: bool,
+        remaining_tests: u64,
+        assertion_description: String,
+        message: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtensionApiReply {
     Value(StructuredValue),
@@ -261,12 +294,37 @@ pub enum PermissionsApiEvent {
     Removed { permissions: PermissionsSet },
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/test
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TestApiEvent {
+    Message {
+        data: String,
+        last_message: bool,
+    },
+    MessageResponse {
+        request_id: u64,
+        response: Option<StructuredValue>,
+        error: Option<String>,
+    },
+    TestStarted {
+        test_name: String,
+    },
+    TestFinished {
+        test_name: String,
+        passed: bool,
+        remaining_tests: u64,
+        assertion_description: String,
+        message: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtensionApiEvent {
     Runtime(RuntimeApiEvent),
     Storage(StorageApiEvent),
     Alarms(AlarmsApiEvent),
     Permissions(PermissionsApiEvent),
+    Test(TestApiEvent),
 }
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/messaging — a message and a storage item are JSON, so the enum crosses the wire typed and becomes a JSON value only at the JavaScript boundary.
@@ -507,7 +565,48 @@ impl ExtensionApiEvent {
             Self::Permissions(PermissionsApiEvent::Removed { permissions }) => {
                 json!({"event": "permissions.removed", "permissions": permissions.to_structured().to_json()})
             }
+            Self::Test(event) => test_event_json(event),
         }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/test
+fn test_event_json(event: &TestApiEvent) -> serde_json::Value {
+    use serde_json::{Value, json};
+    match event {
+        TestApiEvent::Message { data, last_message } => json!({
+            "event": "test.message",
+            "data": data,
+            "lastMessage": last_message,
+        }),
+        TestApiEvent::MessageResponse {
+            request_id,
+            response,
+            error,
+        } => json!({
+            "event": "test.messageResponse",
+            "requestId": request_id,
+            "response": response.as_ref().map_or(Value::Null, StructuredValue::to_json),
+            "error": error,
+        }),
+        TestApiEvent::TestStarted { test_name } => json!({
+            "event": "test.testStarted",
+            "testName": test_name,
+        }),
+        TestApiEvent::TestFinished {
+            test_name,
+            passed,
+            remaining_tests,
+            assertion_description,
+            message,
+        } => json!({
+            "event": "test.testFinished",
+            "testName": test_name,
+            "result": passed,
+            "remainingTests": remaining_tests,
+            "assertionDescription": assertion_description,
+            "message": message,
+        }),
     }
 }
 
@@ -540,7 +639,36 @@ impl MessageSender {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{StorageAreaName, StructuredValue};
+    use super::{ExtensionApiEvent, StorageAreaName, StructuredValue, TestApiEvent};
+
+    #[test]
+    fn test_api_events_reach_the_renderer_as_json() {
+        let started = ExtensionApiEvent::Test(TestApiEvent::TestStarted {
+            test_name: "loads".to_owned(),
+        });
+        assert_eq!(
+            started.to_json(),
+            serde_json::json!({"event": "test.testStarted", "testName": "loads"})
+        );
+        let finished = ExtensionApiEvent::Test(TestApiEvent::TestFinished {
+            test_name: "loads".to_owned(),
+            passed: false,
+            remaining_tests: 2,
+            assertion_description: "loads FAIL".to_owned(),
+            message: Some("boom".to_owned()),
+        });
+        assert_eq!(
+            finished.to_json(),
+            serde_json::json!({
+                "event": "test.testFinished",
+                "testName": "loads",
+                "result": false,
+                "remainingTests": 2,
+                "assertionDescription": "loads FAIL",
+                "message": "boom",
+            })
+        );
+    }
 
     #[test]
     fn structured_values_round_trip_through_json() {

@@ -9,6 +9,7 @@ mod protocol;
 mod registry;
 mod source;
 mod store;
+mod test;
 
 pub use action::{ExtensionActionClick, ExtensionActionResult, ExtensionTriggerError};
 pub use api::{PermissionRequest, PermissionRequestHandler};
@@ -29,6 +30,7 @@ pub use registry::{
 };
 pub use source::{ExtensionInstallSource, ExtensionSourceKind, UnpackedExtensionError};
 pub use store::InstallLifetime;
+pub use test::{ExtensionTestConfig, ExtensionTestEvent};
 
 pub(crate) use action::ExtensionActionState;
 pub(crate) use api::{ExtensionApi, ExtensionCaller, StorageData, extension_url};

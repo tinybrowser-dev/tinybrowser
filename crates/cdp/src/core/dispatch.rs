@@ -147,6 +147,9 @@ pub(crate) enum ExtensionsHandler {
 pub(crate) enum TinybrowserHandler {
     InstallExtension,
     GetExtensions,
+    ConfigureExtensionTest,
+    ReplyExtensionTestMessage,
+    SendExtensionTestMessage,
 }
 
 #[derive(Clone, Copy)]
@@ -871,6 +874,21 @@ const ROUTES: &[Route] = &[
         handler: Handler::Tinybrowser(TinybrowserHandler::GetExtensions),
     },
     Route {
+        method: "Tinybrowser.configureExtensionTest",
+        target: TargetClass::Both,
+        handler: Handler::Tinybrowser(TinybrowserHandler::ConfigureExtensionTest),
+    },
+    Route {
+        method: "Tinybrowser.replyExtensionTestMessage",
+        target: TargetClass::Both,
+        handler: Handler::Tinybrowser(TinybrowserHandler::ReplyExtensionTestMessage),
+    },
+    Route {
+        method: "Tinybrowser.sendExtensionTestMessage",
+        target: TargetClass::Both,
+        handler: Handler::Tinybrowser(TinybrowserHandler::SendExtensionTestMessage),
+    },
+    Route {
         method: "Overlay.enable",
         target: TargetClass::Both,
         handler: Handler::Accept(Accepted::DomainWithoutEvents),
@@ -1071,45 +1089,7 @@ pub(crate) async fn tinybrowser(
     files: Arc<dyn FileReader>,
 ) -> Result<Value, DispatchError> {
     match handler {
-        TinybrowserHandler::InstallExtension => {
-            let params: crate::core::params::InstallExtension = params.parse()?;
-            let lifetime = browser::InstallLifetime::parse(&params.lifetime).ok_or_else(|| {
-                DispatchError::InvalidParams(format!("lifetime: {}", params.lifetime))
-            })?;
-            let source = match params.source {
-                crate::core::params::ExtensionSourceParam::Path { path } => files
-                    .read_unpacked_extension(path)
-                    .await
-                    .map_err(|error| DispatchError::Failed(format!("{error:?}")))?,
-                crate::core::params::ExtensionSourceParam::Archive { base64 } => {
-                    let bytes = BASE64_STANDARD.decode(base64).map_err(|error| {
-                        DispatchError::InvalidParams(format!("source.base64: {error}"))
-                    })?;
-                    browser::ExtensionInstallSource::Archive { bytes }
-                }
-                crate::core::params::ExtensionSourceParam::WebStore { id } => {
-                    browser::ExtensionInstallSource::WebStore {
-                        id: browser::ExtensionId::parse(&id).map_err(|error| {
-                            DispatchError::InvalidParams(format!("source.id: {error}"))
-                        })?,
-                    }
-                }
-            };
-            let id = match params.grant {
-                crate::core::params::ExtensionGrantParam::Declared => {
-                    browser.install_extension_declared(source, lifetime).await
-                }
-                crate::core::params::ExtensionGrantParam::Listed {
-                    permissions,
-                    host_permissions,
-                } => {
-                    let granted = granted_permissions(&permissions, &host_permissions)?;
-                    browser.install_extension(source, granted, lifetime).await
-                }
-            }
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-            Ok(json!({ "id": id.to_string() }))
-        }
+        TinybrowserHandler::InstallExtension => install_extension(params, browser, files).await,
         TinybrowserHandler::GetExtensions => Ok(json!({
             "extensions": browser
                 .extensions()
@@ -1124,6 +1104,104 @@ pub(crate) async fn tinybrowser(
                 }))
                 .collect::<Vec<_>>(),
         })),
+        TinybrowserHandler::ConfigureExtensionTest => {
+            require_extension_test(browser)?;
+            let params: crate::core::params::ConfigureExtensionTest = params.parse()?;
+            browser.configure_extension_test(browser::ExtensionTestConfig {
+                custom_arg: params.custom_arg,
+                test_server_port: params.test_server_port,
+                test_data_directory: params.test_data_directory,
+            });
+            Ok(json!({}))
+        }
+        TinybrowserHandler::ReplyExtensionTestMessage => {
+            require_extension_test(browser)?;
+            let params: crate::core::params::ReplyExtensionTestMessage = params.parse()?;
+            if browser.reply_extension_test_message(params.id, params.response, params.error) {
+                Ok(json!({}))
+            } else {
+                Err(DispatchError::Failed(format!(
+                    "no pending extension test message {}",
+                    params.id
+                )))
+            }
+        }
+        TinybrowserHandler::SendExtensionTestMessage => {
+            require_extension_test(browser)?;
+            let params: crate::core::params::SendExtensionTestMessage = params.parse()?;
+            let id = extension_id(&params.extension)?;
+            if !browser.has_extension(id) {
+                return Err(DispatchError::Failed(format!(
+                    "no extension {} is installed",
+                    params.extension
+                )));
+            }
+            if browser.send_extension_test_message(
+                id,
+                params.message,
+                params.last_message.unwrap_or(true),
+            ) {
+                Ok(json!({}))
+            } else {
+                Err(DispatchError::Failed(
+                    "the extension has no context listening for test messages".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+async fn install_extension(
+    params: RawParams<'_>,
+    browser: &BrowserHandle,
+    files: Arc<dyn FileReader>,
+) -> Result<Value, DispatchError> {
+    let params: crate::core::params::InstallExtension = params.parse()?;
+    let lifetime = browser::InstallLifetime::parse(&params.lifetime)
+        .ok_or_else(|| DispatchError::InvalidParams(format!("lifetime: {}", params.lifetime)))?;
+    let source = match params.source {
+        crate::core::params::ExtensionSourceParam::Path { path } => files
+            .read_unpacked_extension(path)
+            .await
+            .map_err(|error| DispatchError::Failed(format!("{error:?}")))?,
+        crate::core::params::ExtensionSourceParam::Archive { base64 } => {
+            let bytes = BASE64_STANDARD
+                .decode(base64)
+                .map_err(|error| DispatchError::InvalidParams(format!("source.base64: {error}")))?;
+            browser::ExtensionInstallSource::Archive { bytes }
+        }
+        crate::core::params::ExtensionSourceParam::WebStore { id } => {
+            browser::ExtensionInstallSource::WebStore {
+                id: browser::ExtensionId::parse(&id)
+                    .map_err(|error| DispatchError::InvalidParams(format!("source.id: {error}")))?,
+            }
+        }
+    };
+    let id = match params.grant {
+        crate::core::params::ExtensionGrantParam::Declared => {
+            browser.install_extension_declared(source, lifetime).await
+        }
+        crate::core::params::ExtensionGrantParam::Listed {
+            permissions,
+            host_permissions,
+        } => {
+            let granted = granted_permissions(&permissions, &host_permissions)?;
+            browser.install_extension(source, granted, lifetime).await
+        }
+    }
+    .map_err(|error| DispatchError::Failed(error.to_string()))?;
+    Ok(json!({ "id": id.to_string() }))
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/test — the namespace and its events exist only when the embedder opted in.
+fn require_extension_test(browser: &BrowserHandle) -> Result<(), DispatchError> {
+    if browser.extension_test_enabled() {
+        Ok(())
+    } else {
+        Err(DispatchError::Failed(
+            "the extension test API is not enabled; start the daemon with --extension-test-api"
+                .to_owned(),
+        ))
     }
 }
 

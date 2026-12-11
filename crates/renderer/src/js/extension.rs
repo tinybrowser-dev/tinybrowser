@@ -11,7 +11,7 @@ use crate::js::bridge;
 use crate::{
     AlarmCreateInfo, AlarmsApiCall, ExtensionApiCall, ExtensionApiReply, I18nApiCall,
     PermissionsApiCall, PermissionsSet, RuntimeApiCall, StorageApiCall, StorageAreaName,
-    StorageQuery, StructuredValue,
+    StorageQuery, StructuredValue, TestApiCall,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -57,6 +57,7 @@ fn parse_call(
         "i18n" => parse_i18n(ctx, method, args),
         "alarms" => parse_alarms(ctx, method, args),
         "permissions" => parse_permissions(ctx, method, args),
+        "test" => parse_test(ctx, method, args),
         _ => Err(no_signature(ctx, namespace, method)),
     }
 }
@@ -197,6 +198,40 @@ fn parse_permissions(
         })),
         "remove" => Ok(ExtensionApiCall::Permissions(PermissionsApiCall::Remove {
             requested: permissions_arg(args.first()).ok_or_else(invalid)?,
+        })),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse_test(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "test", method);
+    match method {
+        "isEnabled" => Ok(ExtensionApiCall::Test(TestApiCall::IsEnabled)),
+        "getConfig" => Ok(ExtensionApiCall::Test(TestApiCall::GetConfig)),
+        "notifyPass" => Ok(ExtensionApiCall::Test(TestApiCall::NotifyPass {
+            message: optional_string(args.first()),
+        })),
+        "notifyFail" => Ok(ExtensionApiCall::Test(TestApiCall::NotifyFail {
+            message: string_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        "sendMessage" => Ok(ExtensionApiCall::Test(TestApiCall::SendMessage {
+            message: string_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        "log" => Ok(ExtensionApiCall::Test(TestApiCall::Log {
+            message: string_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        "sendScriptResult" => Ok(ExtensionApiCall::Test(TestApiCall::SendScriptResult {
+            result: structured(args.first().ok_or_else(invalid)?),
+        })),
+        "notifyTestStarted" => Ok(ExtensionApiCall::Test(TestApiCall::NotifyTestStarted {
+            test_name: string_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        "notifyTestFinished" => Ok(ExtensionApiCall::Test(TestApiCall::NotifyTestFinished {
+            test_name: string_arg(args, 0).ok_or_else(invalid)?,
+            passed: args.get(1).and_then(Value::as_bool).ok_or_else(invalid)?,
+            remaining_tests: u64_arg(args, 2).ok_or_else(invalid)?,
+            assertion_description: string_arg(args, 3).ok_or_else(invalid)?,
+            message: optional_string(args.get(4)),
         })),
         _ => Err(invalid()),
     }

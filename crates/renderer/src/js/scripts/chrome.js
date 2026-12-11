@@ -433,6 +433,420 @@
 
   const chrome = { runtime, storage, i18n, alarms, permissions };
 
+  function testApiEnabled() {
+    try {
+      const result = call('test', 'isEnabled', []);
+      return result.status === 'value' && result.value === true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function createTestApi() {
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/renderer/resources/test_custom_bindings.js
+    const kFailureException = {};
+    const onMessage = new ChromeEvent();
+    const onTestStarted = new ChromeEvent();
+    const onTestFinished = new ChromeEvent();
+    let tests = [];
+    let currentTest = null;
+    let testsFailed = 0;
+    let testCount = 0;
+    let pendingCallbacks = 0;
+    let pendingPromiseRejections = 0;
+    let running = false;
+    let resolveRun = null;
+    let rejectRun = null;
+
+    function testName(test) {
+      return (test && (test.name || test.generatedName)) || '(no test)';
+    }
+
+    function notify(passed, message) {
+      if (passed) {
+        call('test', 'notifyPass', [message === undefined ? null : message]);
+      } else {
+        call('test', 'notifyFail', [message === undefined ? '' : String(message)]);
+      }
+    }
+
+    function failInternal(message) {
+      testsFailed++;
+      const description = String(message || 'Assertion FAIL');
+      call('test', 'log', [`(  FAILED  ) ${testName(currentTest)}`]);
+      call('test', 'notifyTestFinished', [
+        testName(currentTest), false, tests.length, description,
+        `${description} \n ${new Error().stack}`,
+      ]);
+      dispatch(onTestFinished, [{
+        testName: testName(currentTest),
+        result: false,
+        remainingTests: tests.length,
+        assertionDescription: description,
+        message: `${description} \n ${new Error().stack}`,
+      }]);
+      setTimeout(runNextTest, 0);
+      throw kFailureException;
+    }
+
+    function succeedInternal() {
+      if (pendingPromiseRejections !== 0) {
+        failInternal(
+            'Test had pending promise rejections. This is likely the result of ' +
+            'not waiting for the promise returned by assertPromiseRejects().');
+        return;
+      }
+      call('test', 'notifyTestFinished', [
+        testName(currentTest), true, tests.length, `${testName(currentTest)} PASS`, '',
+      ]);
+      dispatch(onTestFinished, [{
+        testName: testName(currentTest),
+        result: true,
+        remainingTests: tests.length,
+        assertionDescription: `${testName(currentTest)} PASS`,
+      }]);
+      setTimeout(runNextTest, 0);
+    }
+
+    function allTestsDone() {
+      running = false;
+      if (testsFailed > 0) {
+        notify(false, `Failed ${testsFailed} of ${testCount} tests`);
+        if (rejectRun !== null) rejectRun(new Error(`Failed ${testsFailed} of ${testCount} tests`));
+      } else {
+        notify(true);
+        if (resolveRun !== null) resolveRun();
+      }
+      resolveRun = null;
+      rejectRun = null;
+      currentTest = null;
+      testsFailed = 0;
+      testCount = 0;
+      pendingCallbacks = 0;
+      pendingPromiseRejections = 0;
+    }
+
+    function runNextTest() {
+      pendingCallbacks = 0;
+      pendingPromiseRejections = 0;
+      currentTest = tests.shift();
+      if (!currentTest) {
+        allTestsDone();
+        return;
+      }
+      try {
+        call('test', 'log', [`( RUN      ) ${testName(currentTest)}`]);
+        call('test', 'notifyTestStarted', [testName(currentTest)]);
+        dispatch(onTestStarted, [{ testName: testName(currentTest) }]);
+        const result = currentTest();
+        if (result instanceof Promise) {
+          result.catch((error) => {
+            if (error !== kFailureException) {
+              failInternal(`Exception running ${testName(currentTest)}: ${error && error.message ? error.message : error}`);
+            }
+          });
+        }
+      } catch (error) {
+        if (error !== kFailureException) {
+          failInternal(`Exception running ${testName(currentTest)}: ${error && error.message ? error.message : error}`);
+        }
+      }
+    }
+
+    function assertBool(value, expected, message) {
+      if (typeof value !== 'boolean') {
+        failInternal(
+            `API Test Error in ${testName(currentTest)}: ` +
+            'assertTrue and assertFalse require a boolean condition.');
+        return;
+      }
+      if (value !== expected) {
+        failInternal(message);
+      }
+    }
+
+    function checkCollectionEq(expected, actual, isMap) {
+      if (expected.size !== actual.size) {
+        return false;
+      }
+      const actualItems = Array.from(isMap ? actual.entries() : actual.values());
+      const matched = new Set();
+      for (const expectedItem of (isMap ? expected.entries() : expected.values())) {
+        let found = false;
+        for (let index = 0; index < actualItems.length; index++) {
+          if (matched.has(index)) continue;
+          const actualItem = actualItems[index];
+          const equal = isMap
+            ? checkEq(expectedItem[0], actualItem[0]) && checkEq(expectedItem[1], actualItem[1])
+            : checkEq(expectedItem, actualItem);
+          if (equal) {
+            matched.add(index);
+            found = true;
+            break;
+          }
+        }
+        if (!found) return false;
+      }
+      return true;
+    }
+
+    function checkEq(expected, actual) {
+      if ((expected === null) !== (actual === null)) return false;
+      if (expected === actual) return true;
+      if (Number.isNaN(expected) && Number.isNaN(actual)) return true;
+      if (typeof expected !== typeof actual) return false;
+      if (typeof expected !== 'object' && typeof expected !== 'function') return false;
+      if (typeof expected === 'function') return expected.toString() === actual.toString();
+      if (Array.isArray(expected) !== Array.isArray(actual)) return false;
+      if (Array.isArray(expected)) {
+        if (expected.length !== actual.length) return false;
+        for (let index = 0; index < expected.length; index++) {
+          if (!checkEq(expected[index], actual[index])) return false;
+        }
+        return true;
+      }
+      if ((actual instanceof ArrayBuffer) !== (expected instanceof ArrayBuffer)) return false;
+      if (expected instanceof ArrayBuffer) {
+        if (expected.byteLength !== actual.byteLength) return false;
+        const expectedView = new Uint8Array(expected);
+        const actualView = new Uint8Array(actual);
+        for (let index = 0; index < expectedView.length; index++) {
+          if (expectedView[index] !== actualView[index]) return false;
+        }
+        return true;
+      }
+      if (expected instanceof Date) {
+        if (!(actual instanceof Date)) return false;
+        return expected.getTime() === actual.getTime() ||
+            (Number.isNaN(expected.getTime()) && Number.isNaN(actual.getTime()));
+      }
+      if (expected instanceof Map) {
+        return actual instanceof Map && checkCollectionEq(expected, actual, true);
+      }
+      if (expected instanceof Set) {
+        return actual instanceof Set && checkCollectionEq(expected, actual, false);
+      }
+      const expectedKeys = Object.keys(expected);
+      const actualKeys = Object.keys(actual);
+      if (expectedKeys.length !== actualKeys.length) return false;
+      for (const key of expectedKeys) {
+        if (!Object.prototype.hasOwnProperty.call(actual, key)) return false;
+        if (!checkEq(expected[key], actual[key])) return false;
+      }
+      return true;
+    }
+
+    function callbackAdded() {
+      pendingCallbacks++;
+      let called = false;
+      return function () {
+        if (called) {
+          failInternal('Callback has already been run.');
+          return;
+        }
+        called = true;
+        pendingCallbacks--;
+        if (pendingCallbacks === 0) {
+          succeedInternal();
+        }
+      };
+    }
+
+    const api = {
+      onMessage,
+      onTestStarted,
+      onTestFinished,
+      callbackAdded,
+      runTests(testsToRun) {
+        if (running) throw new Error('chrome.test.runTests is already running.');
+        if (!Array.isArray(testsToRun)) throw new TypeError('tests must be an array');
+        running = true;
+        tests = testsToRun.slice();
+        testCount = tests.length;
+        const promise = new Promise((resolve, reject) => {
+          resolveRun = resolve;
+          rejectRun = reject;
+        });
+        promise.catch(() => {});
+        runNextTest();
+        return promise;
+      },
+      succeed() {
+        succeedInternal();
+      },
+      fail(message) {
+        failInternal(message);
+      },
+      log(message) {
+        call('test', 'log', [String(message)]);
+      },
+      notifyPass(message) {
+        notify(true, message);
+      },
+      notifyFail(message) {
+        notify(false, message);
+      },
+      getConfig(callback) {
+        return invoke('test', 'getConfig', [], callback);
+      },
+      sendMessage(message, callback) {
+        if (typeof message !== 'string') {
+          throw kNoSignature('test', 'sendMessage');
+        }
+        return invoke('test', 'sendMessage', [message], callback);
+      },
+      sendScriptResult(result, callback) {
+        return invoke('test', 'sendScriptResult', [result], callback);
+      },
+      assertTrue(value, message) {
+        assertBool(value, true, message);
+      },
+      assertFalse(value, message) {
+        assertBool(value, false, message);
+      },
+      checkDeepEq(expected, actual) {
+        return checkEq(expected, actual);
+      },
+      assertEq(expected, actual, message) {
+        if (checkEq(expected, actual)) return;
+        let errorMessage = `API Test Error in ${testName(currentTest)}`;
+        if (message) errorMessage += `: ${message}`;
+        if (typeof expected === 'object' || typeof actual === 'object') {
+          errorMessage += `\n${JSON.stringify(expected)} did not deep-equal ${JSON.stringify(actual)}`;
+        } else {
+          errorMessage += `\n${expected} did not deep-equal ${actual}`;
+        }
+        failInternal(errorMessage);
+      },
+      assertNe(expected, actual, message) {
+        if (!checkEq(expected, actual)) return;
+        let errorMessage = `API Test Error in ${testName(currentTest)}`;
+        if (message) errorMessage += `: ${message}`;
+        errorMessage += `\nExpected unequal values, but both are ${JSON.stringify(expected)}`;
+        failInternal(errorMessage);
+      },
+      assertNoLastError() {
+        if (runtime.lastError !== undefined) {
+          failInternal(`lastError.message == ${runtime.lastError.message}`);
+        }
+      },
+      assertLastError(expectedError) {
+        api.assertEq(typeof expectedError, 'string');
+        api.assertTrue(runtime.lastError !== undefined,
+                       `No lastError, but expected ${expectedError}`);
+        api.assertEq(expectedError, runtime.lastError.message);
+      },
+      assertThrows(fn, expectedError, message) {
+        api.assertTrue(typeof fn === 'function');
+        let thrown;
+        let threw = false;
+        try {
+          fn();
+        } catch (error) {
+          thrown = error;
+          threw = true;
+        }
+        if (!threw) {
+          failInternal(message ? `${message}\nDid not throw error: ${fn}` : `Did not throw error: ${fn}`);
+          return;
+        }
+        if (expectedError === undefined || expectedError === null) return;
+        const actualMessage = thrown && typeof thrown === 'object' && 'message' in thrown
+          ? thrown.message
+          : String(thrown);
+        if (expectedError instanceof RegExp) {
+          api.assertTrue(expectedError.test(actualMessage),
+                         `${actualMessage} should match ${expectedError}`);
+        } else if (actualMessage !== expectedError) {
+          failInternal(`Expected error: "${expectedError}", actual: "${actualMessage}"`);
+        }
+      },
+      assertPromiseRejects(promise, expectedMessage) {
+        pendingPromiseRejections++;
+        return promise.then(
+            () => {
+              pendingPromiseRejections--;
+              failInternal(`Promise did not reject. Expected error: ${expectedMessage}`);
+            },
+            (error) => {
+              pendingPromiseRejections--;
+              if (expectedMessage instanceof RegExp) {
+                api.assertTrue(expectedMessage.test(error.toString()),
+                               `'${error.message}' should match '${expectedMessage}'`);
+              } else {
+                api.assertEq(expectedMessage, error.toString());
+              }
+            });
+      },
+      callback(func, expectedError) {
+        if (func) api.assertEq(typeof func, 'function');
+        const callbackCompleted = callbackAdded();
+        return function () {
+          if (expectedError === undefined || expectedError === null) {
+            api.assertNoLastError();
+          } else {
+            api.assertLastError(expectedError);
+          }
+          let result;
+          if (func) result = func.apply(undefined, arguments);
+          callbackCompleted();
+          return result;
+        };
+      },
+      callbackPass(func) {
+        return api.callback(func);
+      },
+      callbackFail(expectedError, func) {
+        return api.callback(func, expectedError);
+      },
+      listenOnce(event, func) {
+        if (func) {
+          const callbackCompleted = callbackAdded();
+          const listener = function () {
+            event.removeListener(listener);
+            func.apply(undefined, arguments);
+            callbackCompleted();
+          };
+          event.addListener(listener);
+          return undefined;
+        }
+        return new Promise((resolve) => {
+          const listener = function () {
+            event.removeListener(listener);
+            const args = Array.from(arguments);
+            resolve(args.length === 1 ? args[0] : args);
+          };
+          event.addListener(listener);
+        });
+      },
+      listenForever(event, func) {
+        const callbackCompleted = callbackAdded();
+        const listener = function () {
+          func.apply(undefined, arguments);
+        };
+        event.addListener(listener);
+        return function () {
+          event.removeListener(listener);
+          callbackCompleted();
+        };
+      },
+      runWithUserGesture(callback) {
+        api.assertEq(typeof callback, 'function');
+        return callback();
+      },
+      isProcessingUserGesture() {
+        return typeof userActivationActive === 'function' && userActivationActive() === true;
+      },
+    };
+    return api;
+  }
+
+  const testApi = testApiEnabled() ? createTestApi() : null;
+  if (testApi !== null) {
+    chrome.test = testApi;
+  }
+
+
   function dispatchMessage(event) {
     let responded = false;
     let asynchronous = false;
@@ -517,6 +931,28 @@
         return;
       case 'permissions.removed':
         dispatch(permissions.onRemoved, [event.permissions]);
+        return;
+      case 'test.message':
+        if (testApi !== null) {
+          dispatch(testApi.onMessage, [{ data: event.data, lastMessage: event.lastMessage }]);
+        }
+        return;
+      case 'test.messageResponse':
+        resolvePending(event.requestId, event.error, event.response);
+        return;
+      case 'test.testStarted':
+        if (testApi !== null) dispatch(testApi.onTestStarted, [{ testName: event.testName }]);
+        return;
+      case 'test.testFinished':
+        if (testApi !== null) {
+          dispatch(testApi.onTestFinished, [{
+            testName: event.testName,
+            result: event.result,
+            remainingTests: event.remainingTests,
+            assertionDescription: event.assertionDescription,
+            message: event.message,
+          }]);
+        }
         return;
       default:
     }

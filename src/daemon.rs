@@ -348,6 +348,7 @@ async fn serve_inner(
         renderer_env,
         extensions,
         extension_grant,
+        extension_test,
         ..
     } = config;
     let profile = config.profile.clone();
@@ -393,6 +394,7 @@ async fn serve_inner(
             log_level,
         })),
         permission_request: None,
+        extension_test,
     })?;
     browser.handle().warm_spare_renderer();
     crate::extension::install_startup(browser.handle(), &extensions, extension_grant.as_ref())
