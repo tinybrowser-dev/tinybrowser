@@ -6,13 +6,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::Destination;
+#[cfg(feature = "native")]
+use crate::config::{ProxyConfig, ProxyRules, ResolveRule, TrustedCa};
 use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::protocol::{HeaderMap, Method, basic_authorization};
 use crate::referrer::{Referrer, ReferrerPolicy, determine_referrer};
 #[cfg(feature = "native")]
-use crate::resolve::ResolveRule;
-#[cfg(feature = "native")]
-use crate::transport::native::{HttpEngine, Proxy, ProxyRules, TrustedCa};
+use crate::transport::native::HttpEngine;
 use crate::transport::{CallBudget, HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 use bytes::Bytes;
@@ -60,16 +60,6 @@ impl Default for AgentOptions {
             cookie_jar: None,
         }
     }
-}
-
-// https://w3c.github.io/webdriver-bidi/#user-context-to-proxy-configuration-map
-#[cfg(feature = "native")]
-#[derive(Clone, Debug, Default)]
-pub enum ProxyConfig {
-    #[default]
-    None,
-    All(Proxy),
-    Rules(Box<ProxyRules>),
 }
 
 #[cfg(feature = "native")]

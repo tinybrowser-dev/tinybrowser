@@ -1,6 +1,7 @@
 // https://fetch.spec.whatwg.org/
 
 mod client;
+mod config;
 pub mod cors;
 pub mod csp;
 mod error;
@@ -22,7 +23,11 @@ pub use client::{
     redirect_to_bodyless_get,
 };
 #[cfg(feature = "native")]
-pub use client::{NativeOptions, ProxyConfig, native_transport};
+pub use client::{NativeOptions, native_transport};
+pub use config::{
+    InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ProxyConfig, ProxyRules, ResolveRule,
+    SocksProxy, SocksVersion, TrustedCa,
+};
 pub use cookies::{
     Cookie, CookieDomain, CookieFilter, CookieJar, CookieKey, CookieOp, CookieState, DirectCookie,
     InitiatorKind, MethodSafety, RedirectContext, RetrievalKind, SameSite, SameSiteCookiePolicy,
@@ -47,12 +52,7 @@ pub use protocol::{
     isomorphic_encode, split_header_value,
 };
 pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer};
-#[cfg(feature = "native")]
-pub use resolve::{InvalidResolveRule, ResolveRule};
-#[cfg(feature = "native")]
-pub use transport::native::{
-    InvalidCa, InvalidProxy, Proxy, ProxyRules, SocksProxy, SocksVersion, TrustedCa,
-};
+
 pub use transport::{HopBudget, Transport, WireBody, WireRequest, WireResponse, buffered_body};
 pub use wildcard::wildcard_matches;
 
