@@ -193,7 +193,7 @@ redundant_clone = "deny"
 needless_collect = "deny"
 
 # ─── Release profile ──────────────────────────────────────────────────────────
-# Tuned release profile (see docs/adr/0005-abort-on-panic-without-unwind-tables.md):
+# Tuned release profile:
 # `cargo build --release` carries every size invariant with no env overrides.
 [profile.release]
 opt-level = "z"

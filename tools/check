@@ -130,7 +130,7 @@ run_crate_boundaries() {
     status=1
   fi
   if grep -qE '^\s*(renderer|rquickjs)\s*=' crates/dom/Cargo.toml; then
-    echo "boundaries: crates/dom must never depend on renderer or rquickjs (ADR 0002)" >&2
+    echo "boundaries: crates/dom must never depend on renderer or rquickjs" >&2
     status=1
   fi
   return "$status"

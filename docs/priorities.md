@@ -6,7 +6,7 @@ Ranked tiers for ongoing web-platform work. Open gaps and feature work live in [
 
 Ordered by current priority:
 
-1. **MV3 extensions** — Browser MCP and uBlock Origin Lite end to end (`docs/adr/0007-mv3-extensions-as-a-transport-free-core.md`), with their prerequisites: service workers and page-facing WebSockets
+1. **MV3 extensions** — Browser MCP and uBlock Origin Lite end to end, with their prerequisites: service workers and page-facing WebSockets
 2. **CSS layout and CSSOM** — `css/cssom`, `css/cssom-view`, grid, flexbox, tables, display, overflow
 3. **HTML forms and semantics** — controls, validation, submission, script and timer plumbing
 4. **Selectors** — `:has()`, `:is()`, `:not()`, `:where()`, pseudo-classes and invalidation

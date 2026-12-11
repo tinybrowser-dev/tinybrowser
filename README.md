@@ -141,7 +141,7 @@ cargo build --release
 The release profile needs the pinned nightly (`build-std`,
 `force-unwind-tables=no`). The WPT harness also needs `third_party/wpt`; see
 [tools/wpt/README.md](tools/wpt/README.md). Before you change engine code, read
-[CONTRIBUTING.md](CONTRIBUTING.md) and [docs/adr/](docs/adr/).
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License and credits
 
