@@ -551,12 +551,28 @@ pub(crate) enum TabAttach {
     Existing,
 }
 
+// https://w3c.github.io/webdriver-bidi/#session — a connection is either attached to a session or waiting for session.new.
+#[derive(Clone, Debug)]
+pub(crate) enum SessionState {
+    Unbound,
+    Attached(String),
+}
+
+impl SessionState {
+    pub(crate) fn id(&self) -> Option<&str> {
+        match self {
+            Self::Unbound => None,
+            Self::Attached(id) => Some(id),
+        }
+    }
+}
+
 pub(crate) struct BidiState {
     pub(crate) sessions: Arc<Mutex<Sessions>>,
     pub(crate) browser: BrowserHandle,
     pub(crate) automation: AutomationSession,
     pub(crate) flow: Flow,
-    pub(crate) session_id: Mutex<Option<String>>,
+    pub(crate) session: Mutex<SessionState>,
     pub(crate) subscriptions: Arc<Mutex<SubscriptionSet>>,
     pub(crate) out_tx: mpsc::UnboundedSender<Value>,
     pub(crate) attached_tabs: SyncMutex<HashMap<TabId, mpsc::UnboundedSender<()>>>,
@@ -570,6 +586,25 @@ pub(crate) struct BidiState {
 }
 
 impl BidiState {
+    pub(crate) async fn session_id(&self) -> Option<String> {
+        self.session.lock().await.id().map(str::to_owned)
+    }
+
+    pub(crate) async fn has_session(&self) -> bool {
+        matches!(*self.session.lock().await, SessionState::Attached(_))
+    }
+
+    pub(crate) async fn attach_session(&self, id: String) {
+        *self.session.lock().await = SessionState::Attached(id);
+    }
+
+    pub(crate) async fn take_session_id(&self) -> Option<String> {
+        match std::mem::replace(&mut *self.session.lock().await, SessionState::Unbound) {
+            SessionState::Unbound => None,
+            SessionState::Attached(id) => Some(id),
+        }
+    }
+
     pub(crate) async fn emit(&self, method: &str, tab: Option<TabId>, params: Value) -> bool {
         let uc = tab.and_then(|t| self.user_context_of(t));
         self.emit_with_context(method, tab, uc.as_ref(), params)
@@ -903,7 +938,9 @@ impl Connection {
             browser,
             automation,
             flow,
-            session_id: Mutex::new(initial_session),
+            session: Mutex::new(
+                initial_session.map_or(SessionState::Unbound, SessionState::Attached),
+            ),
             subscriptions: Arc::new(Mutex::new(SubscriptionSet::default())),
             out_tx,
             attached_tabs: SyncMutex::new(HashMap::new()),
@@ -1029,10 +1066,20 @@ async fn handle_message(state: &Arc<BidiState>, raw: &str) -> Value {
             &BidiError::invalid_argument("command params must be an object"),
         );
     }
+    // https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message
+    if !is_static_command(method) && !state.has_session().await {
+        return error_response(Some(id), &BidiError::invalid_session_id());
+    }
     match dispatch_command(state, method, &params).await {
         Ok(result) => ok_response(id, &result),
         Err(err) => error_response(Some(id), &err),
     }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-session-status
+// https://w3c.github.io/webdriver-bidi/#command-session-new
+fn is_static_command(method: &str) -> bool {
+    matches!(method, "session.new" | "session.status")
 }
 
 async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) -> BidiResult {
@@ -1356,7 +1403,7 @@ async fn registered_preload_sandbox(
     payload: &Value,
 ) -> Option<String> {
     let claimed = payload.get("preloadSandbox").and_then(Value::as_str);
-    let sid = state.session_id.lock().await.clone()?;
+    let sid = state.session_id().await?;
     let guard = state.sessions.lock().await;
     let session = guard.open.get(&sid)?;
     script::registered_sandbox(

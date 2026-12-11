@@ -869,7 +869,7 @@ fn probe_bidi_status(endpoint: &DaemonEndpoint) -> io::Result<Readiness> {
 }
 
 fn request_bidi_close(endpoint: &DaemonEndpoint) -> io::Result<()> {
-    let mut client = webdriver::BidiClient::connect(endpoint.addr).map_err(bidi_io)?;
+    let mut client = webdriver::BidiClient::open_session(endpoint.addr).map_err(bidi_io)?;
     client.send("browser.close", &json!({})).map_err(bidi_io)
 }
 

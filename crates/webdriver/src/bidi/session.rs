@@ -35,7 +35,7 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     )
     .await
     .map_err(BidiError::session_not_created)?;
-    *state.session_id.lock().await = Some(id.clone());
+    state.attach_session(id.clone()).await;
     state.attach_all_existing_tabs();
     Ok(json!({
         "sessionId": id,
@@ -46,7 +46,7 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
 // https://w3c.github.io/webdriver-bidi/#command-session-end
 pub(crate) async fn end(state: &Arc<BidiState>) -> BidiResult {
     state.automation.clear_intercepts();
-    let sid = state.session_id.lock().await.take();
+    let sid = state.take_session_id().await;
     if let Some(sid) = sid {
         let removed = {
             let mut guard = state.sessions.lock().await;

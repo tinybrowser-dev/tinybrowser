@@ -730,7 +730,7 @@ pub(crate) async fn add_preload_script(state: &Arc<BidiState>, params: &Value) -
             install_context_preload_script(state, &mut entry, &user_context, None).await;
         }
     }
-    let sid = state.session_id.lock().await.clone();
+    let sid = state.session_id().await;
     if let Some(sid) = sid {
         let mut guard = state.sessions.lock().await;
         if let Some(session) = guard.open.get_mut(&sid) {
@@ -777,7 +777,7 @@ pub(crate) async fn apply_global_preload_scripts(
     state: &Arc<BidiState>,
     user_context: &UserContextId,
 ) {
-    let sid = state.session_id.lock().await.clone();
+    let sid = state.session_id().await;
     let Some(sid) = sid else {
         return;
     };
@@ -809,7 +809,7 @@ pub(crate) async fn remove_preload_script(state: &Arc<BidiState>, params: &Value
     let map = require_object(params, "params")?;
     let script_id = require_str(map, "script")?;
     let removed = {
-        let sid = state.session_id.lock().await.clone();
+        let sid = state.session_id().await;
         let mut guard = state.sessions.lock().await;
         sid.and_then(|id| guard.open.get_mut(&id))
             .and_then(|session| {
