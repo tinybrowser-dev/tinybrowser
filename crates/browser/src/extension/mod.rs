@@ -1,21 +1,32 @@
+mod action;
 mod api;
 mod events;
 mod grant;
+#[cfg(not(target_family = "wasm"))]
+mod profile;
 mod protocol;
 mod registry;
 mod source;
 mod store;
 
+pub use action::{ExtensionActionClick, ExtensionActionResult, ExtensionTriggerError};
 pub use api::{PermissionRequest, PermissionRequestHandler};
 pub use grant::GrantedPermissions;
-pub use registry::{ExtensionInstallError, ExtensionUninstallError, InstalledExtension};
-pub use source::ExtensionInstallSource;
+#[cfg(not(target_family = "wasm"))]
+pub use profile::ExtensionProfile;
+pub use registry::{
+    ExtensionActionError, ExtensionInstallError, ExtensionUninstallError, InstalledExtension,
+};
+pub use source::{ExtensionInstallSource, UnpackedExtensionError};
 pub use store::InstallLifetime;
 
+pub(crate) use action::ExtensionActionState;
 pub(crate) use api::{ExtensionApi, ExtensionCaller, StorageData, extension_url};
 pub(crate) use events::ExtensionEventSubscription;
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
 pub(crate) use registry::{ExtensionRegistry, ExtensionRequester};
+#[cfg(not(target_family = "wasm"))]
+pub use source::read_unpacked_extension;
 pub(crate) use store::ExtensionState;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use store::{PersistentExtension, StoredExtension};

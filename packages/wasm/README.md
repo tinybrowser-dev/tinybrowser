@@ -347,6 +347,31 @@ Each facade object exposes `.raw` for the driver below it: `browser.raw` is the
 `TinyBrowser`, `context.raw` is the `UserContext`, and `page.raw` is the
 `BrowserTab`.
 
+## Extensions
+
+Install MV3 extensions from an archive, an in-memory file map, or the Chrome Web
+Store. The grant is explicit: nothing is granted implicitly, and an install
+fails if the manifest asks for more than the grant allows.
+
+```ts
+const extension = browser.installExtension(
+  { type: "files", files: { "manifest.json": manifest, "popup.html": popup } , rootPathForId: "/ext/example" },
+  { grant: { permissions: ["storage"], hostPermissions: ["https://example.test/*"] } },
+);
+
+await tab.navigate(`chrome-extension://${extension.id}/popup.html`);
+const popup = extension.triggerAction(tab); // a BrowserTab tied to `tab`, or null with no default_popup
+extension.uninstall();
+```
+
+`installExtension` accepts `{ type: "archive", bytes }`, `{ type: "files",
+files, rootPathForId }`, or `{ type: "webStore", id }`. `browser.getExtensions()`
+returns `BrowserExtension[]`; each has `id`, `name`, `version`, `persistent`,
+`triggerAction(tab)`, and `uninstall()`. An installed extension page is reachable
+at `chrome-extension://<id>/<page>` through `tab.navigate`. The wasm surface has
+no filesystem, so it rejects WebDriver BiDi `extensionData` types `path` and
+`archivePath` with `unsupported operation`; send `base64` instead.
+
 ## Fetch transports
 
 `createFetchTransport` maps the component's fetch requests onto `fetch`. The

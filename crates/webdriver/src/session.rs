@@ -14,7 +14,7 @@ use browser::{
 use serde_json::{Map, Value, json};
 
 use crate::actions::InputStates;
-use crate::core::{Endpoint, Uploads};
+use crate::core::{Endpoint, ExtensionSources, Uploads};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -680,6 +680,7 @@ pub(crate) struct Sessions {
     pub(crate) browser: BrowserHandle,
     pub(crate) endpoint: Arc<dyn Endpoint>,
     pub(crate) uploads: Arc<dyn Uploads>,
+    pub(crate) extensions: Arc<dyn ExtensionSources>,
     pub(crate) next_window: u64,
     pub(crate) next_slot: u64,
     pub(crate) creating: bool,
@@ -696,11 +697,13 @@ impl Sessions {
         browser: BrowserHandle,
         endpoint: Arc<dyn Endpoint>,
         uploads: Arc<dyn Uploads>,
+        extensions: Arc<dyn ExtensionSources>,
     ) -> Self {
         Self {
             browser,
             endpoint,
             uploads,
+            extensions,
             next_window: 0,
             next_slot: 0,
             creating: false,
@@ -717,6 +720,10 @@ impl Sessions {
 
     pub(crate) fn uploads(&self) -> Arc<dyn Uploads> {
         Arc::clone(&self.uploads)
+    }
+
+    pub(crate) fn extensions(&self) -> Arc<dyn ExtensionSources> {
+        Arc::clone(&self.extensions)
     }
 
     #[must_use]

@@ -483,7 +483,7 @@ describe("live Wasm integration", () => {
       ["proxy", { proxy: "http://proxy.test:8080" }],
       ["resolve", { resolve: ["example.test=127.0.0.1"] }],
       [
-        "tls-ca",
+        "tlsCa",
         {
           tlsCa: [
             "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
@@ -1536,6 +1536,95 @@ describe("live Wasm 0.9.0 surface", () => {
         opener.dispose();
         context.dispose();
       }
+    });
+  });
+});
+
+describe("live Wasm extensions", () => {
+  // https://w3c.github.io/webdriver-bidi/#module-webExtension
+  test("installs an unpacked extension, loads its page, and triggers its popup", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-popup",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live Popup",
+                version: "1.0",
+                action: { default_popup: "popup.html" },
+              }),
+            ),
+            "popup.html": encoder.encode(
+              "<!doctype html><title>Live Popup</title><p id=popup>open</p>",
+            ),
+          },
+        },
+        { grant: { permissions: [], hostPermissions: [] } },
+      );
+      expect(extension.name).toBe("Live Popup");
+      expect(extension.version).toBe("1.0");
+      expect(extension.persistent).toBe(true);
+      expect(browser.getExtensions().map((listed) => listed.id)).toEqual([
+        extension.id,
+      ]);
+
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      try {
+        const navigation = await tab.navigate(
+          `chrome-extension://${extension.id}/popup.html`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+        expect(tab.title()).toBe("Live Popup");
+        expect(tab.evaluate("document.getElementById('popup').textContent")).toBe(
+          "open",
+        );
+
+        const popup = extension.triggerAction(tab);
+        expect(popup).not.toBeNull();
+        expect(popup?.url()).toBe(
+          `chrome-extension://${extension.id}/popup.html`,
+        );
+        expect(popup?.title()).toBe("Live Popup");
+        popup?.dispose();
+
+        extension.uninstall();
+        expect(browser.getExtensions()).toEqual([]);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("refuses a manifest that asks for more than the explicit grant", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      expect(() =>
+        browser.installExtension(
+          {
+            type: "files",
+            rootPathForId: "/extensions/live-grant",
+            files: {
+              "manifest.json": encoder.encode(
+                JSON.stringify({
+                  manifest_version: 3,
+                  name: "Needs Storage",
+                  version: "1.0",
+                  permissions: ["storage"],
+                }),
+              ),
+            },
+          },
+          { grant: { permissions: [], hostPermissions: [] } },
+        ),
+      ).toThrow();
+      expect(browser.getExtensions()).toEqual([]);
     });
   });
 });

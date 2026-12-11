@@ -20,6 +20,8 @@ pub(crate) struct ServeConfig {
     pub(crate) fonts: FontConfig,
     pub(crate) renderer_env: Vec<(String, String)>,
     pub(crate) log: LogConfig,
+    pub(crate) extensions: Vec<PathBuf>,
+    pub(crate) extension_grant: ExtensionGrantArg,
 }
 
 pub(crate) struct RendererConfig {
@@ -56,7 +58,43 @@ pub(crate) enum Mode {
     Stop { profile: Profile },
     Status { profile: Profile },
     Renderer(RendererConfig),
-    Extension,
+    Extension(ExtensionMode),
+}
+
+pub(crate) struct ExtensionMode {
+    pub(crate) profile: Profile,
+    pub(crate) action: ExtensionAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionAction {
+    Install {
+        source: ExtensionSourceArg,
+        grant: ExtensionGrantArg,
+    },
+    List {
+        json: bool,
+    },
+    Uninstall {
+        id: String,
+    },
+    TriggerAction {
+        id: String,
+        tab: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionSourceArg {
+    Path(PathBuf),
+    Archive(PathBuf),
+    WebStore(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionGrantArg {
+    Declared,
+    Listed(Vec<String>),
 }
 
 pub(crate) enum Outcome {
@@ -73,6 +111,26 @@ pub(crate) enum CliError {
     MissingCommand,
     #[error("missing subcommand for 'daemon'; expected start, status, stop, or serve")]
     MissingDaemonCommand,
+    #[error(
+        "missing subcommand for 'extension'; expected install, list, uninstall, or trigger-action"
+    )]
+    MissingExtensionCommand,
+    #[error(
+        "'extension install' requires exactly one of --path <DIR>, --archive <FILE>, or --web-store <ID|URL>"
+    )]
+    ExtensionSourceMissing,
+    #[error("'extension install' accepts only one of --path, --archive, or --web-store")]
+    ExtensionSourceRepeated,
+    #[error("'--grant <PERM>' and '--grant-declared' cannot be combined")]
+    ConflictingExtensionGrant,
+    #[error("'extension {0}' requires an extension id")]
+    ExtensionIdMissing(&'static str),
+    #[error("'extension trigger-action' requires '--tab <TARGET_ID>'")]
+    ExtensionTabMissing,
+    #[error(
+        "invalid value '{0}' for '--web-store <ID|URL>'; expected a Chrome Web Store id or url"
+    )]
+    InvalidWebStore(String),
     #[error("a value is required for '--{flag} {placeholder}' but none was supplied")]
     MissingValue {
         flag: &'static str,
@@ -316,6 +374,25 @@ const DAEMON_RUN_OPTIONS: &[OptionGroup] = &[OptionGroup {
                 "kernel does not permit the renderer sandbox.",
             ],
         },
+        OptionSpec {
+            short: None,
+            long: "--extension <PATH>",
+            description: &["Install an unpacked extension directory for this session (repeatable)"],
+        },
+        OptionSpec {
+            short: None,
+            long: "--extension-grant <PERM>",
+            description: &[
+                "Grant one API permission name or host match pattern to every --extension (repeatable)",
+            ],
+        },
+        OptionSpec {
+            short: None,
+            long: "--extension-grant-declared",
+            description: &[
+                "Grant every permission each --extension manifest declares (cannot be combined with --extension-grant)",
+            ],
+        },
         VERSION_OPTION,
         HELP_OPTION,
     ],
@@ -462,13 +539,161 @@ static DAEMON_SERVE_SPEC: CommandSpec = CommandSpec {
 
 static EXTENSION_SPEC: CommandSpec = CommandSpec {
     name: "extension",
-    summary: "Manage web extensions from the Chrome Web Store (reserved; not yet implemented)",
-    about: "Manage web extensions from the Chrome Web Store (reserved; not yet implemented).",
-    usage: "tinybrowser extension [OPTIONS]",
-    subcommands: &[],
+    summary: "Install, list, and uninstall Chrome Web Store extensions",
+    about: "Install, list, uninstall, and trigger installed MV3 extensions.",
+    usage: "tinybrowser extension <COMMAND> [OPTIONS]",
+    subcommands: &[
+        &EXTENSION_INSTALL_SPEC,
+        &EXTENSION_LIST_SPEC,
+        &EXTENSION_UNINSTALL_SPEC,
+        &EXTENSION_TRIGGER_ACTION_SPEC,
+    ],
     options: STANDARD_OPTIONS,
+    sections: EXTENSION_SECTIONS,
+};
+
+const EXTENSION_OPTIONS: &[OptionGroup] = &[OptionGroup {
+    heading: "Options",
+    options: &[
+        PROFILE_OPTION,
+        OptionSpec {
+            short: None,
+            long: "--json",
+            description: &["Print the result as JSON"],
+        },
+        VERSION_OPTION,
+        HELP_OPTION,
+    ],
+}];
+
+const EXTENSION_PLAIN_OPTIONS: &[OptionGroup] = &[OptionGroup {
+    heading: "Options",
+    options: &[PROFILE_OPTION, VERSION_OPTION, HELP_OPTION],
+}];
+
+static EXTENSION_INSTALL_SPEC: CommandSpec = CommandSpec {
+    name: "install",
+    summary: "Install an unpacked directory, archive, or Chrome Web Store extension",
+    about: "Install an unpacked directory, a `.crx` archive, or a Chrome Web Store extension.\n\n\
+            With a running daemon the install goes through CDP `Extensions.loadUnpacked` \
+            and lasts the session. Without a daemon it is written to the selected profile and \
+            survives restarts.",
+    usage: "tinybrowser extension install (--path <DIR>|--archive <FILE>|--web-store <ID|URL>) [OPTIONS]",
+    subcommands: &[],
+    options: &[
+        OptionGroup {
+            heading: "Source (exactly one)",
+            options: &[
+                OptionSpec {
+                    short: None,
+                    long: "--path <DIR>",
+                    description: &["Install an unpacked extension directory"],
+                },
+                OptionSpec {
+                    short: None,
+                    long: "--archive <FILE>",
+                    description: &["Install a `.crx`/zip archive"],
+                },
+                OptionSpec {
+                    short: None,
+                    long: "--web-store <ID|URL>",
+                    description: &["Install from the Chrome Web Store by id or listing url"],
+                },
+            ],
+        },
+        OptionGroup {
+            heading: "Grant",
+            options: &[
+                OptionSpec {
+                    short: None,
+                    long: "--grant <PERM>",
+                    description: &[
+                        "Grant one API permission name or host match pattern (repeatable)",
+                    ],
+                },
+                OptionSpec {
+                    short: None,
+                    long: "--grant-declared",
+                    description: &[
+                        "Grant every permission the manifest declares (default; required for a running daemon)",
+                    ],
+                },
+            ],
+        },
+        OptionGroup {
+            heading: "Options",
+            options: &[PROFILE_OPTION, VERSION_OPTION, HELP_OPTION],
+        },
+    ],
     sections: &[],
 };
+
+static EXTENSION_LIST_SPEC: CommandSpec = CommandSpec {
+    name: "list",
+    summary: "List installed extensions",
+    about: "List installed extensions for the selected profile (or the running daemon).",
+    usage: "tinybrowser extension list [OPTIONS]",
+    subcommands: &[],
+    options: EXTENSION_OPTIONS,
+    sections: &[],
+};
+
+static EXTENSION_UNINSTALL_SPEC: CommandSpec = CommandSpec {
+    name: "uninstall",
+    summary: "Uninstall an extension by id",
+    about: "Uninstall an extension by id from the running daemon or the selected profile.",
+    usage: "tinybrowser extension uninstall <ID> [OPTIONS]",
+    subcommands: &[],
+    options: EXTENSION_PLAIN_OPTIONS,
+    sections: &[],
+};
+
+static EXTENSION_TRIGGER_ACTION_SPEC: CommandSpec = CommandSpec {
+    name: "trigger-action",
+    summary: "Open an extension's action popup for a tab",
+    about: "Open an extension's `action.default_popup` in a new tab tied to <TARGET_ID>.\n\n\
+            Requires a running daemon. When the extension declares no popup, the action click is \
+            queued for the extension instead and the command reports `clicked`.",
+    usage: "tinybrowser extension trigger-action <ID> --tab <TARGET_ID> [OPTIONS]",
+    subcommands: &[],
+    options: &[OptionGroup {
+        heading: "Options",
+        options: &[
+            OptionSpec {
+                short: None,
+                long: "--tab <TARGET_ID>",
+                description: &[
+                    "Target tab id (a CDP target id, as printed by `daemon status` clients)",
+                ],
+            },
+            PROFILE_OPTION,
+            VERSION_OPTION,
+            HELP_OPTION,
+        ],
+    }],
+    sections: &[],
+};
+
+const EXTENSION_SECTIONS: &[HelpSection] = &[
+    HelpSection {
+        heading: "Behaviour",
+        lines: &[
+            "A running daemon installs session-only through CDP `Extensions.loadUnpacked`.",
+            "Without a daemon, installs/uninstalls edit `$XDG_DATA_HOME/tinybrowser/profiles/<profile>/`",
+            "directly and survive restarts.",
+            "`--grant` narrows the grant; `--grant-declared` grants exactly what the manifest asks for.",
+            "A running daemon can only grant declared permissions, because CDP carries no grant.",
+        ],
+    },
+    HelpSection {
+        heading: "Exit codes",
+        lines: &[
+            "0  Success",
+            "1  Runtime failure, unknown extension, or a daemon that cannot honour the request",
+            "2  Command-line usage or flag validation error",
+        ],
+    },
+];
 
 pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<Outcome, CliError> {
     Scanner::new(args).scan()
@@ -497,6 +722,25 @@ struct Scanner<I: Iterator<Item = OsString>> {
     font_user_dirs: Vec<PathBuf>,
     first_flag: Option<&'static str>,
     first_daemon_run_flag: Option<&'static str>,
+    extension: ExtensionScan,
+    daemon_extensions: DaemonExtensionScan,
+}
+
+#[derive(Default)]
+struct ExtensionScan {
+    source: Option<ExtensionSourceArg>,
+    grants: Vec<String>,
+    grant_declared: bool,
+    json: bool,
+    tab: Option<String>,
+    id: Option<String>,
+}
+
+#[derive(Default)]
+struct DaemonExtensionScan {
+    paths: Vec<PathBuf>,
+    grants: Vec<String>,
+    grant_declared: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -532,7 +776,7 @@ impl LogFlag {
 enum CommandPath {
     Root,
     Daemon(Option<DaemonAction>),
-    Extension,
+    Extension(Option<ExtensionActionKind>),
     Renderer,
 }
 
@@ -544,6 +788,14 @@ enum DaemonAction {
     Status,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtensionActionKind {
+    Install,
+    List,
+    Uninstall,
+    TriggerAction,
+}
+
 impl CommandPath {
     fn spec(self) -> &'static CommandSpec {
         match self {
@@ -553,7 +805,13 @@ impl CommandPath {
             Self::Daemon(Some(DaemonAction::Serve)) => &DAEMON_SERVE_SPEC,
             Self::Daemon(Some(DaemonAction::Stop)) => &DAEMON_STOP_SPEC,
             Self::Daemon(Some(DaemonAction::Status)) => &DAEMON_STATUS_SPEC,
-            Self::Extension => &EXTENSION_SPEC,
+            Self::Extension(None) => &EXTENSION_SPEC,
+            Self::Extension(Some(ExtensionActionKind::Install)) => &EXTENSION_INSTALL_SPEC,
+            Self::Extension(Some(ExtensionActionKind::List)) => &EXTENSION_LIST_SPEC,
+            Self::Extension(Some(ExtensionActionKind::Uninstall)) => &EXTENSION_UNINSTALL_SPEC,
+            Self::Extension(Some(ExtensionActionKind::TriggerAction)) => {
+                &EXTENSION_TRIGGER_ACTION_SPEC
+            }
         }
     }
 }
@@ -583,6 +841,8 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             font_user_dirs: Vec::new(),
             first_flag: None,
             first_daemon_run_flag: None,
+            extension: ExtensionScan::default(),
+            daemon_extensions: DaemonExtensionScan::default(),
         }
     }
 
@@ -668,7 +928,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                     Ok(None)
                 }
                 "extension" => {
-                    self.path = CommandPath::Extension;
+                    self.path = CommandPath::Extension(None);
                     Ok(None)
                 }
                 _ => Err(CliError::UnexpectedArgument(text.to_owned())),
@@ -685,9 +945,30 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 self.action_index = Some(token_index);
                 Ok(None)
             }
-            CommandPath::Daemon(Some(_)) | CommandPath::Extension | CommandPath::Renderer => {
-                Err(CliError::UnexpectedArgument(text.to_owned()))
+            CommandPath::Extension(None) => {
+                let action = match text {
+                    "install" => ExtensionActionKind::Install,
+                    "list" => ExtensionActionKind::List,
+                    "uninstall" => ExtensionActionKind::Uninstall,
+                    "trigger-action" => ExtensionActionKind::TriggerAction,
+                    _ => return Err(CliError::UnexpectedArgument(text.to_owned())),
+                };
+                self.path = CommandPath::Extension(Some(action));
+                self.action_index = Some(token_index);
+                Ok(None)
             }
+            CommandPath::Extension(Some(
+                ExtensionActionKind::Uninstall | ExtensionActionKind::TriggerAction,
+            )) => {
+                if self.extension.id.is_some() {
+                    return Err(CliError::UnexpectedArgument(text.to_owned()));
+                }
+                self.extension.id = Some(text.to_owned());
+                Ok(None)
+            }
+            CommandPath::Daemon(Some(_))
+            | CommandPath::Extension(Some(_))
+            | CommandPath::Renderer => Err(CliError::UnexpectedArgument(text.to_owned())),
         }
     }
 
@@ -721,7 +1002,9 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                     CommandPath::Renderer => Err(CliError::Repeated {
                         spelling: "--renderer",
                     }),
-                    CommandPath::Daemon(_) | CommandPath::Extension => Err(unexpected("renderer")),
+                    CommandPath::Daemon(_) | CommandPath::Extension(_) => {
+                        Err(unexpected("renderer"))
+                    }
                 }
             }
             "log-level" => {
@@ -776,8 +1059,87 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             | "renderer-font-dir"
             | "renderer-font-user-dir"
             | "renderer-font-dirs-override" => self.renderer_font_flag(name, inline),
+            "json" | "path" | "archive" | "web-store" | "grant" | "grant-declared" | "tab" => {
+                self.extension_flag(name, inline)
+            }
             _ => self.daemon_run_flag(name, inline),
         }
+    }
+
+    fn extension_flag(
+        &mut self,
+        name: &str,
+        inline: Option<&str>,
+    ) -> Result<Option<Outcome>, CliError> {
+        let CommandPath::Extension(Some(action)) = self.path else {
+            return Err(unexpected(name));
+        };
+        match name {
+            "json" => {
+                if inline.is_some() {
+                    return Err(CliError::UnexpectedValue { flag: "json" });
+                }
+                if action != ExtensionActionKind::List {
+                    return Err(unexpected("json"));
+                }
+                self.extension.json = true;
+            }
+            "tab" => {
+                if action != ExtensionActionKind::TriggerAction {
+                    return Err(unexpected("tab"));
+                }
+                let raw = self.value("tab", "<TARGET_ID>", inline)?;
+                if self.extension.tab.replace(raw).is_some() {
+                    return Err(CliError::Repeated {
+                        spelling: "--tab <TARGET_ID>",
+                    });
+                }
+            }
+            "grant" => {
+                if action != ExtensionActionKind::Install {
+                    return Err(unexpected("grant"));
+                }
+                let raw = self.value("grant", "<PERM>", inline)?;
+                self.extension.grants.push(raw);
+            }
+            "grant-declared" => {
+                if action != ExtensionActionKind::Install {
+                    return Err(unexpected("grant-declared"));
+                }
+                if inline.is_some() {
+                    return Err(CliError::UnexpectedValue {
+                        flag: "grant-declared",
+                    });
+                }
+                if self.extension.grant_declared {
+                    return Err(CliError::Repeated {
+                        spelling: "--grant-declared",
+                    });
+                }
+                self.extension.grant_declared = true;
+            }
+            "path" | "archive" | "web-store" => {
+                if action != ExtensionActionKind::Install {
+                    return Err(unexpected(name));
+                }
+                let (flag, placeholder) = match name {
+                    "path" => ("path", "<DIR>"),
+                    "archive" => ("archive", "<FILE>"),
+                    _ => ("web-store", "<ID|URL>"),
+                };
+                let raw = self.value(flag, placeholder, inline)?;
+                if self.extension.source.is_some() {
+                    return Err(CliError::ExtensionSourceRepeated);
+                }
+                self.extension.source = Some(match flag {
+                    "path" => ExtensionSourceArg::Path(PathBuf::from(raw)),
+                    "archive" => ExtensionSourceArg::Archive(PathBuf::from(raw)),
+                    _ => ExtensionSourceArg::WebStore(web_store_id(&raw)?),
+                });
+            }
+            _ => return Err(unexpected(name)),
+        }
+        Ok(None)
     }
 
     fn renderer_font_flag(
@@ -883,6 +1245,30 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 self.set_identity(IdentitySpec::Custom(user_agent), "--user-agent <VALUE>")?;
                 "user-agent"
             }
+            "extension" => {
+                let raw = self.value("extension", "<PATH>", inline)?;
+                self.daemon_extensions.paths.push(PathBuf::from(raw));
+                "extension"
+            }
+            "extension-grant" => {
+                let raw = self.value("extension-grant", "<PERM>", inline)?;
+                self.daemon_extensions.grants.push(raw);
+                "extension-grant"
+            }
+            "extension-grant-declared" => {
+                if inline.is_some() {
+                    return Err(CliError::UnexpectedValue {
+                        flag: "extension-grant-declared",
+                    });
+                }
+                if self.daemon_extensions.grant_declared {
+                    return Err(CliError::Repeated {
+                        spelling: "--extension-grant-declared",
+                    });
+                }
+                self.daemon_extensions.grant_declared = true;
+                "extension-grant-declared"
+            }
             _ => return Err(unexpected(name)),
         };
         self.record_flag(flag_name);
@@ -940,12 +1326,13 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 }
                 return Ok(Outcome::Help(&DAEMON_SPEC));
             }
-            CommandPath::Extension => {
-                if let Some(flag) = self.first_flag {
-                    return Err(unexpected(flag));
+            CommandPath::Extension(None) => {
+                if self.first_flag.is_some() {
+                    return Err(CliError::MissingExtensionCommand);
                 }
-                Mode::Extension
+                return Ok(Outcome::Help(&EXTENSION_SPEC));
             }
+            CommandPath::Extension(Some(action)) => Mode::Extension(self.extension_mode(action)?),
             CommandPath::Renderer => {
                 if let Some(flag) = self.first_daemon_run_flag {
                     return Err(unexpected(flag));
@@ -988,6 +1375,57 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         Ok(Outcome::Run(Box::new(mode)))
     }
 
+    fn extension_mode(mut self, action: ExtensionActionKind) -> Result<ExtensionMode, CliError> {
+        let profile = self.profile.take().unwrap_or_default();
+        let action = match action {
+            ExtensionActionKind::Install => {
+                let Some(source) = self.extension.source.take() else {
+                    return Err(CliError::ExtensionSourceMissing);
+                };
+                if self.extension.grant_declared && !self.extension.grants.is_empty() {
+                    return Err(CliError::ConflictingExtensionGrant);
+                }
+                let grant = if self.extension.grant_declared || self.extension.grants.is_empty() {
+                    ExtensionGrantArg::Declared
+                } else {
+                    ExtensionGrantArg::Listed(self.extension.grants)
+                };
+                ExtensionAction::Install { source, grant }
+            }
+            ExtensionActionKind::List => {
+                if self.extension.id.is_some() {
+                    return Err(CliError::UnexpectedArgument(
+                        self.extension.id.unwrap_or_default(),
+                    ));
+                }
+                ExtensionAction::List {
+                    json: self.extension.json,
+                }
+            }
+            ExtensionActionKind::Uninstall => ExtensionAction::Uninstall {
+                id: self
+                    .extension
+                    .id
+                    .take()
+                    .ok_or(CliError::ExtensionIdMissing("uninstall"))?,
+            },
+            ExtensionActionKind::TriggerAction => {
+                let id = self
+                    .extension
+                    .id
+                    .take()
+                    .ok_or(CliError::ExtensionIdMissing("trigger-action"))?;
+                let tab = self
+                    .extension
+                    .tab
+                    .take()
+                    .ok_or(CliError::ExtensionTabMissing)?;
+                ExtensionAction::TriggerAction { id, tab }
+            }
+        };
+        Ok(ExtensionMode { profile, action })
+    }
+
     fn reject_control_flags(&self) -> Result<(), CliError> {
         if let Some(flag) = self.first_daemon_run_flag {
             return Err(unexpected(flag));
@@ -1001,10 +1439,27 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         if self.sandbox.is_some() {
             return Err(unexpected("no-sandbox"));
         }
+        if !self.daemon_extensions.paths.is_empty() {
+            return Err(unexpected("extension"));
+        }
+        if !self.daemon_extensions.grants.is_empty() {
+            return Err(unexpected("extension-grant"));
+        }
+        if self.daemon_extensions.grant_declared {
+            return Err(unexpected("extension-grant-declared"));
+        }
         Ok(())
     }
 
     fn serve_config(mut self) -> Result<ServeConfig, CliError> {
+        if self.daemon_extensions.grant_declared && !self.daemon_extensions.grants.is_empty() {
+            return Err(CliError::ConflictingExtensionGrant);
+        }
+        let extension_grant = if self.daemon_extensions.grants.is_empty() {
+            ExtensionGrantArg::Declared
+        } else {
+            ExtensionGrantArg::Listed(std::mem::take(&mut self.daemon_extensions.grants))
+        };
         if let Some(identity) = self.identity.take() {
             self.network.identity = ValidIdentity::try_from(identity)?;
         }
@@ -1030,6 +1485,8 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             fonts: font_config_from_env(),
             renderer_env: renderer_env(),
             log,
+            extensions: std::mem::take(&mut self.daemon_extensions.paths),
+            extension_grant,
         })
     }
 
@@ -1215,6 +1672,18 @@ fn unexpected(name: &str) -> CliError {
     CliError::UnexpectedArgument(format!("--{name}"))
 }
 
+// https://developer.chrome.com/docs/webstore/using_webstore_api — a listing url ends in the 32-letter id; a bare id is accepted too
+fn web_store_id(raw: &str) -> Result<String, CliError> {
+    let path = raw.split(['?', '#']).next().unwrap_or(raw);
+    let candidate = path
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path);
+    browser::ExtensionId::parse(candidate)
+        .map(|id| id.to_string())
+        .map_err(|_| CliError::InvalidWebStore(raw.to_owned()))
+}
+
 fn read_ca(path: &std::path::Path) -> Result<TrustedCa, CliError> {
     let pem = std::fs::read(path).map_err(|source| CliError::TlsCa {
         path: path.to_owned(),
@@ -1313,7 +1782,7 @@ mod tests {
             | Mode::Stop { .. }
             | Mode::Status { .. }
             | Mode::Renderer(_)
-            | Mode::Extension => panic!("expected serve"),
+            | Mode::Extension(_) => panic!("expected serve"),
         }
     }
 
@@ -1458,5 +1927,171 @@ mod tests {
     #[test]
     fn the_default_renderer_process_limit_stays_bounded() {
         assert!((1..=128).contains(&default_process_limit()));
+    }
+
+    fn extension_mode(args: &[&str]) -> ExtensionMode {
+        match mode_from(args.iter().map(OsString::from)) {
+            Mode::Extension(mode) => mode,
+            other => panic!(
+                "expected extension mode, got {}",
+                match other {
+                    Mode::Serve(_) => "serve",
+                    Mode::Start(_) => "start",
+                    Mode::Stop { .. } => "stop",
+                    Mode::Status { .. } => "status",
+                    Mode::Renderer(_) => "renderer",
+                    Mode::Extension(_) => unreachable!(),
+                }
+            ),
+        }
+    }
+
+    #[test]
+    fn extension_install_parses_an_unpacked_directory_with_a_declared_grant() {
+        let mode = extension_mode(&["extension", "install", "--path", "/tmp/ext"]);
+        assert_eq!(mode.profile, Profile::default());
+        match mode.action {
+            ExtensionAction::Install { source, grant } => {
+                assert_eq!(source, ExtensionSourceArg::Path(PathBuf::from("/tmp/ext")));
+                assert_eq!(grant, ExtensionGrantArg::Declared);
+            }
+            _ => panic!("expected install"),
+        }
+    }
+
+    #[test]
+    fn extension_install_parses_a_web_store_listing_url() {
+        let mode = extension_mode(&[
+            "extension",
+            "install",
+            "--web-store",
+            "https://chromewebstore.google.com/detail/cfhdojbkjhnklbpkdaibdccddilifddb",
+            "--grant",
+            "storage",
+            "--grant",
+            "https://example.test/*",
+        ]);
+        match mode.action {
+            ExtensionAction::Install { source, grant } => {
+                assert_eq!(
+                    source,
+                    ExtensionSourceArg::WebStore("cfhdojbkjhnklbpkdaibdccddilifddb".to_owned())
+                );
+                assert_eq!(
+                    grant,
+                    ExtensionGrantArg::Listed(vec![
+                        "storage".to_owned(),
+                        "https://example.test/*".to_owned()
+                    ])
+                );
+            }
+            _ => panic!("expected install"),
+        }
+    }
+
+    #[test]
+    fn extension_install_rejects_two_sources() {
+        let error = parse_error(&[
+            "extension",
+            "install",
+            "--path",
+            "/tmp/ext",
+            "--archive",
+            "/tmp/ext.crx",
+        ]);
+        assert!(
+            matches!(error, CliError::ExtensionSourceRepeated),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn extension_install_requires_a_source() {
+        let error = parse_error(&["extension", "install"]);
+        assert!(matches!(error, CliError::ExtensionSourceMissing), "{error}");
+    }
+
+    #[test]
+    fn extension_install_rejects_an_invalid_web_store_id() {
+        let error = parse_error(&["extension", "install", "--web-store", "not-an-id"]);
+        assert!(
+            matches!(error, CliError::InvalidWebStore(ref value) if value == "not-an-id"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn extension_install_grants_cannot_be_declared_and_listed() {
+        let error = parse_error(&[
+            "extension",
+            "install",
+            "--path",
+            "/tmp/ext",
+            "--grant",
+            "storage",
+            "--grant-declared",
+        ]);
+        assert!(
+            matches!(error, CliError::ConflictingExtensionGrant),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn extension_trigger_action_requires_a_tab() {
+        let error = parse_error(&[
+            "extension",
+            "trigger-action",
+            "cfhdojbkjhnklbpkdaibdccddilifddb",
+        ]);
+        assert!(matches!(error, CliError::ExtensionTabMissing), "{error}");
+        let mode = extension_mode(&[
+            "extension",
+            "trigger-action",
+            "cfhdojbkjhnklbpkdaibdccddilifddb",
+            "--tab",
+            "7",
+        ]);
+        assert_eq!(
+            mode.action,
+            ExtensionAction::TriggerAction {
+                id: "cfhdojbkjhnklbpkdaibdccddilifddb".to_owned(),
+                tab: "7".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn extension_list_can_select_json() {
+        let mode = extension_mode(&["extension", "list", "--json"]);
+        assert_eq!(mode.action, ExtensionAction::List { json: true });
+    }
+
+    #[test]
+    fn daemon_run_flags_install_session_extensions() {
+        let Mode::Serve(config) = mode_from(
+            [
+                "daemon",
+                "serve",
+                "--extension",
+                "/tmp/a",
+                "--extension",
+                "/tmp/b",
+                "--extension-grant",
+                "storage",
+            ]
+            .iter()
+            .map(OsString::from),
+        ) else {
+            panic!("expected serve");
+        };
+        assert_eq!(
+            config.extensions,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        assert_eq!(
+            config.extension_grant,
+            ExtensionGrantArg::Listed(vec!["storage".to_owned()])
+        );
     }
 }

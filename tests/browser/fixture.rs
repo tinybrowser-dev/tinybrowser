@@ -543,8 +543,13 @@ impl Fixture {
     }
 
     pub fn spawn_daemon_with(&mut self, env: &[(&str, &str)]) -> u32 {
+        self.spawn_daemon_args(&[], env)
+    }
+
+    pub fn spawn_daemon_args(&mut self, extra: &[&str], env: &[(&str, &str)]) -> u32 {
         let child = Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
             .args(["daemon", "serve", "--profile=default"])
+            .args(extra)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("XDG_DATA_HOME", &self.data)
             .envs(env.iter().copied())

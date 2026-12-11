@@ -404,6 +404,20 @@ impl FileReader for HostFiles {
             .map_err(FileReadError::Invalid)
         })
     }
+
+    fn read_unpacked_extension(
+        &self,
+        path: String,
+    ) -> BoxFuture<'_, Result<browser::ExtensionInstallSource, FileReadError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                browser::read_unpacked_extension(std::path::Path::new(&path))
+            })
+            .await
+            .map_err(|error| FileReadError::Failed(format!("extension reader failed: {error}")))?
+            .map_err(|error| FileReadError::Invalid(error.to_string()))
+        })
+    }
 }
 
 fn ws_io(err: tungstenite::Error) -> io::Error {

@@ -585,3 +585,103 @@ pub(crate) struct UserAgentOverride {
     pub(crate) platform: Option<String>,
     pub(crate) user_agent_metadata: Option<UserAgentMetadata>,
 }
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LoadUnpacked {
+    pub(crate) path: String,
+    pub(crate) enable_in_incognito: Option<bool>,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-triggerAction
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TriggerAction {
+    pub(crate) id: String,
+    pub(crate) target_id: String,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-uninstall
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExtensionId {
+    pub(crate) id: String,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-getStorageItems
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExtensionStorage {
+    pub(crate) id: String,
+    pub(crate) storage_area: String,
+    pub(crate) keys: Option<Vec<String>>,
+    pub(crate) values: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageArea {
+    Session,
+    Local,
+    Sync,
+    Managed,
+}
+
+impl StorageArea {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "session" => Some(Self::Session),
+            "local" => Some(Self::Local),
+            "sync" => Some(Self::Sync),
+            "managed" => Some(Self::Managed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Local => "local",
+            Self::Sync => "sync",
+            Self::Managed => "managed",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{LoadUnpacked, StorageArea, TriggerAction};
+
+    #[test]
+    fn load_unpacked_parses_camel_case_and_rejects_a_missing_path() {
+        let params: LoadUnpacked =
+            serde_json::from_value(json!({"path": "/tmp/ext", "enableInIncognito": true}))
+                .expect("params");
+        assert_eq!(params.path, "/tmp/ext");
+        assert_eq!(params.enable_in_incognito, Some(true));
+
+        let error = serde_json::from_value::<LoadUnpacked>(json!({}));
+        assert!(error.is_err(), "path is required");
+    }
+
+    #[test]
+    fn trigger_action_parses_the_target_id() {
+        let params: TriggerAction = serde_json::from_value(
+            json!({"id": "cfhdojbkjhnklbpkdaibdccddilifddb", "targetId": "7"}),
+        )
+        .expect("params");
+        assert_eq!(params.id, "cfhdojbkjhnklbpkdaibdccddilifddb");
+        assert_eq!(params.target_id, "7");
+    }
+
+    #[test]
+    fn storage_area_names_match_the_protocol() {
+        assert_eq!(StorageArea::parse("local"), Some(StorageArea::Local));
+        assert_eq!(StorageArea::parse("sync"), Some(StorageArea::Sync));
+        assert_eq!(StorageArea::parse("session"), Some(StorageArea::Session));
+        assert_eq!(StorageArea::parse("managed"), Some(StorageArea::Managed));
+        assert_eq!(StorageArea::parse("other"), None);
+    }
+}

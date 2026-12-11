@@ -43,10 +43,13 @@ export type {
   RawBrowserOptions,
   RawCdpSession,
   RawEngine,
+  RawExtensionGrant,
+  RawExtensionSource,
   RawGotoOutcome,
   RawHistoryHandling,
   RawIdentitySpec,
   RawInputEvent,
+  RawInstalledExtension,
   RawKeyEvent,
   RawOpenedTab,
   RawPointerEvent,
@@ -108,16 +111,21 @@ export {
 } from "./state.js";
 
 export {
-  UserContext,
+  BrowserExtension,
   BrowserTab,
   createTinyBrowser,
   DEFAULT_NAVIGATION_BUDGET,
   HOST_INTERFACE,
   TinyBrowser,
+  UserContext,
 } from "./driver.js";
 export type {
   CreateUserContextOptions,
   EvaluateOptions,
+  ExtensionGrant,
+  ExtensionInfo,
+  ExtensionInstallSource,
+  InstallExtensionOptions,
   IdleOptions,
   NavigationOptions,
   OpenedTab,

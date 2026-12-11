@@ -24,9 +24,12 @@ import type {
   RawBrowserOptions,
   RawCdpSession,
   RawEngine,
+  RawExtensionGrant,
+  RawExtensionSource,
   RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
+  RawInstalledExtension,
   RawOpenedTab,
   RawScreenshotRequest,
   RawTab,
@@ -848,6 +851,7 @@ export function createMockState(scenario: MockScenario = {}): MockState {
 
 export class MockBrowser implements RawBrowser {
   readonly state: MockState;
+  #extensions: RawInstalledExtension[] = [];
 
   constructor(state: MockState, options: RawBrowserOptions) {
     this.state = state;
@@ -865,6 +869,42 @@ export class MockBrowser implements RawBrowser {
 
   createWebdriverCore(): RawWebDriverCore {
     throw new Error("the mock browser does not provide a WebDriver core");
+  }
+
+  installExtension(
+    _source: RawExtensionSource,
+    _grant: RawExtensionGrant,
+  ): string {
+    const id = `mock-extension-${this.#extensions.length + 1}`;
+    this.#extensions.push({
+      id,
+      name: "Mock Extension",
+      version: "1.0.0",
+      persistent: true,
+    });
+    return id;
+  }
+
+  uninstallExtension(id: string): void {
+    this.#extensions = this.#extensions.filter((extension) => extension.id !== id);
+  }
+
+  extensions(): RawInstalledExtension[] {
+    return [...this.#extensions];
+  }
+
+  lastTriggeredExtension: { id: string; tab: bigint } | undefined;
+
+  triggerExtensionAction(id: string, tab: bigint): RawTab | undefined {
+    this.lastTriggeredExtension = { id, tab };
+    if (!this.#extensions.some((extension) => extension.id === id)) {
+      return undefined;
+    }
+    return new MockTab(
+      this.state,
+      `chrome-extension://${id}/popup.html`,
+      "<title>Mock Popup</title>",
+    );
   }
 
   registerFont(data: Uint8Array): number {

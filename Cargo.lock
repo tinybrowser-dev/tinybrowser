@@ -4064,6 +4064,7 @@ dependencies = [
 name = "tinybrowser"
 version = "0.0.20"
 dependencies = [
+ "base64",
  "browser",
  "cdp",
  "extensions",

@@ -1,3 +1,5 @@
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +12,7 @@ use extensions::{ExtensionId, FileMap, PackagePath, Permission, UnpackedRootPath
 use logging::Level;
 use serde_json::json;
 
-use crate::fixture::{Fixture, TestServer, evaluate, load_page, ok};
+use crate::fixture::{Fixture, TestServer, attach, evaluate, load_page, ok};
 
 const ROOT: &str = "/tmp/tinybrowser-e2e-extension";
 
@@ -346,4 +348,209 @@ fn an_installed_extension_serves_its_pages_and_only_listed_resources() {
         json!("blocked"),
         "a web page cannot read an unlisted extension resource"
     );
+}
+
+fn write_popup_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Popup Extension", "version": "1.0",
+            "action": {"default_popup": "popup.html"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("popup.html"),
+        b"<!doctype html><title>Popup page</title><p id=popup>open</p>",
+    )
+    .expect("popup");
+}
+
+fn extension_ids(client: &mut cdp::Client) -> Vec<String> {
+    let reply = client
+        .call("Extensions.getExtensions", &json!({}), None)
+        .expect("getExtensions");
+    reply["extensions"]
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id").to_owned())
+        .collect()
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/action
+#[test]
+fn daemon_startup_extension_opens_its_popup_for_the_triggering_tab() {
+    let mut fixture = Fixture::new("tinybrowser-extension-popup");
+    let root = fixture.data().join("popup-extension");
+    write_popup_extension(&root);
+    fixture.spawn_daemon_args(&["--extension", root.to_str().expect("utf8 path")], &[]);
+    fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let ids = extension_ids(&mut client);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let extension = ids[0].clone();
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let tab = created["targetId"].as_str().expect("target id").to_owned();
+
+    let triggered = client
+        .call(
+            "Extensions.triggerAction",
+            &json!({"id": extension, "targetId": tab}),
+            None,
+        )
+        .expect("triggerAction");
+    let popup = triggered["targetId"]
+        .as_str()
+        .expect("popup target id")
+        .to_owned();
+    assert_ne!(popup, tab);
+
+    let session = attach(&mut client, &popup);
+    assert_eq!(
+        evaluate(&mut client, &session, "document.title"),
+        json!("Popup page")
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "location.origin"),
+        json!(format!("chrome-extension://{extension}"))
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "location.pathname"),
+        json!("/popup.html")
+    );
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked
+#[test]
+fn load_unpacked_installs_from_a_directory_and_uninstall_removes_it() {
+    let fixture = Fixture::new("tinybrowser-extension-load");
+    let root = fixture.data().join("load-extension");
+    write_popup_extension(&root);
+    let mut fixture = fixture;
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let installed = client
+        .call("Extensions.loadUnpacked", &json!({"path": root}), None)
+        .expect("loadUnpacked");
+    let id = installed["id"].as_str().expect("id").to_owned();
+    assert!(extension_ids(&mut client).contains(&id));
+
+    let page = format!("chrome-extension://{id}/popup.html");
+    let session = load_page(&mut client, &page, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(&mut client, &session, "document.title"),
+        json!("Popup page")
+    );
+
+    client
+        .call("Extensions.uninstall", &json!({"id": id}), None)
+        .expect("uninstall");
+    assert!(!extension_ids(&mut client).contains(&id));
+    let missing = client
+        .call("Page.navigate", &json!({"url": page}), Some(&session))
+        .expect("navigate after uninstall");
+    assert!(
+        missing.get("error").is_some() || missing["frameId"].is_string(),
+        "the uninstalled page is gone: {missing}"
+    );
+}
+
+fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
+        .args(args)
+        .env("XDG_RUNTIME_DIR", fixture.runtime())
+        .env("XDG_DATA_HOME", fixture.data())
+        .output()
+        .expect("run tinybrowser")
+}
+
+fn cli_stdout(output: &std::process::Output) -> String {
+    assert!(
+        output.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+// https://developer.chrome.com/docs/webstore/using_webstore_api — a stopped profile stores the package on disk
+#[test]
+fn the_cli_installs_lists_and_uninstalls_into_a_stopped_profile() {
+    let fixture = Fixture::new("tinybrowser-extension-cli-profile");
+    let root = fixture.data().join("cli-extension");
+    write_popup_extension(&root);
+    let path = root.to_str().expect("utf8 path");
+
+    let id = cli_stdout(&run_cli(
+        &fixture,
+        &["extension", "install", "--path", path],
+    ));
+    assert_eq!(id.len(), 32, "{id}");
+
+    let listed = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
+    let rows: serde_json::Value = serde_json::from_str(&listed).expect("json list");
+    assert!(
+        rows.as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == json!(id)
+                && row["name"] == json!("Popup Extension")
+                && row["version"] == json!("1.0"))),
+        "{listed}"
+    );
+
+    cli_stdout(&run_cli(&fixture, &["extension", "uninstall", &id]));
+    let empty = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
+    let rows: serde_json::Value = serde_json::from_str(&empty).expect("json list");
+    assert_eq!(rows, json!([]));
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked — a running daemon installs for the session
+#[test]
+fn the_cli_installs_and_triggers_through_a_running_daemon() {
+    let mut fixture = Fixture::new("tinybrowser-extension-cli-daemon");
+    let root = fixture.data().join("daemon-extension");
+    write_popup_extension(&root);
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            root.to_str().expect("utf8 path"),
+        ],
+    ));
+
+    let listed = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
+    let rows: serde_json::Value = serde_json::from_str(&listed).expect("json list");
+    assert!(
+        rows.as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|row| row["id"] == json!(id) && row["name"] == json!("Popup Extension"))),
+        "{listed}"
+    );
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let tab = created["targetId"].as_str().expect("target id").to_owned();
+    let popup = cli_stdout(&run_cli(
+        &fixture,
+        &["extension", "trigger-action", &id, "--tab", &tab],
+    ));
+    let session = attach(&mut client, &popup);
+    assert_eq!(
+        evaluate(&mut client, &session, "document.title"),
+        json!("Popup page")
+    );
+
+    cli_stdout(&run_cli(&fixture, &["extension", "uninstall", &id]));
 }

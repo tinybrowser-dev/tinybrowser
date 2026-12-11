@@ -5,6 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fixture::{Fixture, PIXEL, TestServer, ok, renderer_children};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 
 fn start(extra_args: Vec<String>) -> (String, Fixture) {
@@ -2987,4 +2989,250 @@ fn classic_session_uses_isolated_user_context_without_touching_cdp_default_conte
         cdp_alive,
         "deleting a classic session must not close CDP default-context targets: {targets}"
     );
+}
+
+// https://w3c.github.io/webdriver-bidi/#module-webExtension
+#[test]
+fn bidi_web_extension_installs_a_base64_archive_and_uninstalls_it() {
+    let (addr, _fixture) = start(Vec::new());
+    let created = request(
+        &addr,
+        "POST",
+        "/session",
+        Some(r#"{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}"#),
+    );
+    let url = created["value"]["capabilities"]["webSocketUrl"]
+        .as_str()
+        .expect("webSocketUrl capability")
+        .to_owned();
+    let archive = BASE64_STANDARD.encode(extension_archive());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("bidi websocket");
+        let mut next_id = 1_u64;
+        let installed = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.install",
+            json!({"extensionData": {"type": "base64", "value": archive}}),
+        )
+        .await;
+        let extension = installed["result"]["extension"]
+            .as_str()
+            .expect("extension id")
+            .to_owned();
+
+        let tree = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.getTree",
+            json!({}),
+        )
+        .await;
+        let context = tree["result"]["contexts"][0]["context"]
+            .as_str()
+            .expect("context")
+            .to_owned();
+        let page = format!("chrome-extension://{extension}/page.html");
+        let navigated = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.navigate",
+            json!({"context": context, "url": page, "wait": "complete"}),
+        )
+        .await;
+        assert_eq!(navigated["result"]["url"], json!(page), "{navigated}");
+        let evaluated = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "script.evaluate",
+            json!({
+                "expression": "document.title",
+                "target": {"context": context},
+                "awaitPromise": false,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        assert_eq!(
+            evaluated["result"]["result"]["value"],
+            json!("Archive page"),
+            "{evaluated}"
+        );
+
+        let uninstalled = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.uninstall",
+            json!({"extension": extension}),
+        )
+        .await;
+        assert_eq!(uninstalled["type"], json!("success"), "{uninstalled}");
+        let again = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.uninstall",
+            json!({"extension": extension}),
+        )
+        .await;
+        assert_eq!(again["error"], json!("no such web extension"), "{again}");
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install — a native remote end reads "path" from its filesystem
+#[test]
+fn bidi_web_extension_reads_a_path_and_rejects_bad_base64() {
+    let (addr, fixture) = start(Vec::new());
+    let directory = fixture.data().join("bidi-path-extension");
+    std::fs::create_dir_all(&directory).expect("extension dir");
+    std::fs::write(
+        directory.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Path Extension", "version": "1.0"}"#,
+    )
+    .expect("manifest");
+    let created = request(
+        &addr,
+        "POST",
+        "/session",
+        Some(r#"{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}"#),
+    );
+    let url = created["value"]["capabilities"]["webSocketUrl"]
+        .as_str()
+        .expect("webSocketUrl capability")
+        .to_owned();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("bidi websocket");
+        let mut next_id = 1_u64;
+
+        let invalid = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.install",
+            json!({"extensionData": {"type": "base64", "value": "not base64!"}}),
+        )
+        .await;
+        assert_eq!(
+            invalid["error"],
+            json!("invalid web extension"),
+            "{invalid}"
+        );
+
+        let from_path = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.install",
+            json!({
+                "extensionData": {
+                    "type": "path",
+                    "path": directory.to_str().expect("utf8 path"),
+                },
+            }),
+        )
+        .await;
+        let extension = from_path["result"]["extension"]
+            .as_str()
+            .unwrap_or_else(|| panic!("path install failed: {from_path}"))
+            .to_owned();
+        let removed = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.uninstall",
+            json!({"extension": extension}),
+        )
+        .await;
+        assert_eq!(removed["type"], json!("success"), "{removed}");
+    });
+}
+
+fn extension_archive() -> Vec<u8> {
+    let key = BASE64_STANDARD.encode(b"a development public key in DER");
+    let manifest = format!(
+        r#"{{"manifest_version": 3, "name": "Archive Extension", "version": "1.0", "key": "{key}"}}"#
+    );
+    zip_stored(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("page.html", b"<!doctype html><title>Archive page</title>"),
+    ])
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn zip_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut local = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = u32::try_from(local.len()).expect("offset");
+        let crc = crc32(data);
+        let size = u32::try_from(data.len()).expect("size");
+        let name_len = u16::try_from(name.len()).expect("name");
+        local.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        local.extend_from_slice(&20_u16.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(&crc.to_le_bytes());
+        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&name_len.to_le_bytes());
+        local.extend_from_slice(&0_u16.to_le_bytes());
+        local.extend_from_slice(name.as_bytes());
+        local.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = u32::try_from(local.len()).expect("central offset");
+    let central_size = u32::try_from(central.len()).expect("central size");
+    let count = u16::try_from(entries.len()).expect("count");
+    let mut out = local;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
 }

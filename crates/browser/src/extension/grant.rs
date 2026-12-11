@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use ::extensions::{MatchPattern, Permission};
+use ::extensions::{Manifest, MatchPattern, Permission};
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/declare-permissions — the caller grants; the manifest only asks
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,6 +24,20 @@ impl GrantedPermissions {
             api: api.into_iter().collect(),
             hosts: deduplicated(hosts),
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the install command carries no grant, so the remote end grants exactly what the package declares
+    #[must_use]
+    pub fn declared(manifest: &Manifest) -> Self {
+        Self::new(
+            manifest.permissions.api.iter().copied(),
+            manifest
+                .permissions
+                .hosts
+                .iter()
+                .chain(manifest.host_permissions.hosts.iter())
+                .cloned(),
+        )
     }
 
     pub fn api(&self) -> impl Iterator<Item = Permission> + '_ {

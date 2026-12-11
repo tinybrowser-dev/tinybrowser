@@ -38,9 +38,13 @@ import type {
   RawUserContext,
   RawBrowser,
   RawBrowserOptions,
+  RawEngine,
+  RawExtensionGrant,
+  RawExtensionSource,
   RawGotoOutcome,
   RawIdentitySpec,
   RawInputEvent,
+  RawInstalledExtension,
   RawOpenedTab,
   RawPointerEvent,
   RawScreenshotRequest,
@@ -83,6 +87,25 @@ function identityToWit(identity: Identity): RawIdentitySpec {
   if (identity === "tinybrowser") return { tag: "tinybrowser" };
   if (identity === "chrome") return { tag: "chrome" };
   return { tag: "custom", val: identity.userAgent };
+}
+
+function extensionSourceToWit(source: ExtensionInstallSource): RawExtensionSource {
+  if (source.type === "archive") return { tag: "archive", val: source.bytes };
+  if (source.type === "webStore") return { tag: "web-store", val: source.id };
+  return {
+    tag: "files",
+    val: {
+      files: Object.entries(source.files),
+      rootPathForId: source.rootPathForId,
+    },
+  };
+}
+
+function extensionGrantToWit(grant: ExtensionGrant): RawExtensionGrant {
+  return {
+    permissions: [...(grant.permissions ?? [])],
+    hostPermissions: [...(grant.hostPermissions ?? [])],
+  };
 }
 
 export interface TinyBrowserOptions {
@@ -161,6 +184,28 @@ export interface OpenedTab {
   id: bigint;
   opener?: bigint;
   tab: BrowserTab;
+}
+
+export interface ExtensionInfo {
+  id: string;
+  name: string;
+  version: string;
+  persistent: boolean;
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+export type ExtensionInstallSource =
+  | { type: "archive"; bytes: Uint8Array }
+  | { type: "files"; files: Record<string, Uint8Array>; rootPathForId: string }
+  | { type: "webStore"; id: string };
+
+export interface ExtensionGrant {
+  permissions?: readonly string[];
+  hostPermissions?: readonly string[];
+}
+
+export interface InstallExtensionOptions {
+  grant: ExtensionGrant;
 }
 
 interface UserContextInit {
@@ -633,6 +678,36 @@ export class TinyBrowser {
     return adapter;
   }
 
+  // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+  installExtension(
+    source: ExtensionInstallSource,
+    options: InstallExtensionOptions,
+  ): BrowserExtension {
+    this.#assertLive();
+    const id = this.raw.installExtension(
+      extensionSourceToWit(source),
+      extensionGrantToWit(options.grant),
+    );
+    const info = this.raw.extensions().find((extension) => extension.id === id);
+    if (info === undefined) {
+      throw new Error(`installed extension ${id} is missing from the extension list`);
+    }
+    return new BrowserExtension(this, info);
+  }
+
+  // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+  uninstallExtension(extension: BrowserExtension | string): void {
+    this.#assertLive();
+    const id = typeof extension === "string" ? extension : extension.id;
+    this.raw.uninstallExtension(id);
+    if (typeof extension !== "string") extension.markUninstalled();
+  }
+
+  getExtensions(): BrowserExtension[] {
+    this.#assertLive();
+    return this.raw.extensions().map((info) => new BrowserExtension(this, info));
+  }
+
   createWebDriverAdapter(wsBaseUrl?: string): WebDriverAdapter {
     this.#assertLive();
     const adapter = new WebDriverAdapter(
@@ -814,6 +889,12 @@ export class UserContext {
     this.dispose();
   }
 
+  /** @internal */
+  adoptTab(rawTab: RawTab): BrowserTab {
+    this.#assertLive();
+    return this.#wrapTab(rawTab);
+  }
+
   #wrapTab(rawTab: RawTab): BrowserTab {
     let tab: BrowserTab;
     tab = new BrowserTab({
@@ -885,6 +966,11 @@ export class BrowserTab {
   owner(): bigint {
     this.#assertLive();
     return this.#owner;
+  }
+
+  /** @internal */
+  get context(): UserContext {
+    return this.#context;
   }
 
   url(): string {
@@ -1592,6 +1678,52 @@ export class BrowserTab {
 
   #assertLive(): void {
     if (this.#disposed) throw new BrowserDisposedError("BrowserTab");
+  }
+}
+
+export class BrowserExtension {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly persistent: boolean;
+  readonly #browser: TinyBrowser;
+  #uninstalled = false;
+
+  constructor(browser: TinyBrowser, info: RawInstalledExtension) {
+    this.#browser = browser;
+    this.id = info.id;
+    this.name = info.name;
+    this.version = info.version;
+    this.persistent = info.persistent;
+  }
+
+  // https://developer.chrome.com/docs/extensions/reference/api/action
+  triggerAction(tab: BrowserTab): BrowserTab | null {
+    this.#assertLive();
+    const raw = this.#browser.raw.triggerExtensionAction(this.id, tab.owner());
+    return raw === undefined ? null : tab.context.adoptTab(raw);
+  }
+
+  // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+  uninstall(): void {
+    if (this.#uninstalled) return;
+    this.#browser.uninstallExtension(this.id);
+    this.#uninstalled = true;
+  }
+
+  isUninstalled(): boolean {
+    return this.#uninstalled;
+  }
+
+  /** @internal */
+  markUninstalled(): void {
+    this.#uninstalled = true;
+  }
+
+  #assertLive(): void {
+    if (this.#uninstalled) {
+      throw new BrowserDisposedError("BrowserExtension");
+    }
   }
 }
 

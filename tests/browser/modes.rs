@@ -85,7 +85,7 @@ fn help_documents_root_and_subcommands() {
             "{out}"
         );
         assert!(
-            out.contains("\n  extension  Manage web extensions from the Chrome Web Store"),
+            out.contains("\n  extension  Install, list, and uninstall Chrome Web Store extensions"),
             "{out}"
         );
         assert!(out.contains("Workflow:"), "{out}");
@@ -171,7 +171,7 @@ fn help_documents_root_and_subcommands() {
         assert!(ext.status.success(), "extension {flag}");
         let ext_out = String::from_utf8_lossy(&ext.stdout);
         assert!(
-            ext_out.contains("Usage: tinybrowser extension [OPTIONS]"),
+            ext_out.contains("Usage: tinybrowser extension <COMMAND> [OPTIONS]"),
             "{ext_out}"
         );
         assert!(ext_out.contains("Chrome Web Store"), "{ext_out}");
@@ -179,23 +179,35 @@ fn help_documents_root_and_subcommands() {
 }
 
 #[test]
-fn extension_command_is_reserved() {
-    let fixture = Fixture::new("tinybrowser-extension-reserved");
+fn extension_without_a_subcommand_prints_help() {
+    let fixture = Fixture::new("tinybrowser-extension-help");
     let output = fixture.run_cli(&["extension"]);
-    assert_eq!(output.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("not yet implemented"), "{err}");
+    assert!(output.status.success());
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        out.contains("Usage: tinybrowser extension <COMMAND> [OPTIONS]"),
+        "{out}"
+    );
+    assert!(out.contains("install"), "{out}");
+    assert!(out.contains("trigger-action"), "{out}");
+
+    let missing = fixture.run_cli(&["extension", "install"]);
+    assert_eq!(missing.status.code(), Some(2));
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        missing_err.contains("requires exactly one of --path"),
+        "{missing_err}"
+    );
 
     for args in [
-        &["extension", "install"][..],
-        &["extension", "--profile=default"],
+        &["extension", "--profile=default"][..],
         &["extension", "--port=4444"],
     ] {
         let bad = fixture.run_cli(args);
         assert_eq!(bad.status.code(), Some(2), "{args:?}");
         let bad_err = String::from_utf8_lossy(&bad.stderr);
         assert!(
-            bad_err.contains("unexpected argument"),
+            bad_err.contains("missing subcommand for 'extension'"),
             "{args:?}: {bad_err}"
         );
     }

@@ -1,5 +1,6 @@
 mod cli;
 mod daemon;
+mod extension;
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -38,7 +39,7 @@ fn run(mode: Mode, raw_args: &[OsString], handshake: Option<daemon::HandshakeCha
         Mode::Stop { profile } => stop(&profile),
         Mode::Status { profile } => status(&profile),
         Mode::Renderer(config) => renderer(&config),
-        Mode::Extension => extension(),
+        Mode::Extension(mode) => extension(mode),
     }
 }
 
@@ -123,11 +124,14 @@ fn renderer(config: &RendererConfig) -> ExitCode {
     code
 }
 
-fn extension() -> ExitCode {
-    eprintln!(
-        "error: 'tinybrowser extension' is reserved for future Chrome Web Store extension management and is not yet implemented"
-    );
-    ExitCode::from(1)
+fn extension(mode: cli::ExtensionMode) -> ExitCode {
+    match crate::extension::run(mode) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report(&error);
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn install_logger(
