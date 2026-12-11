@@ -88,6 +88,22 @@ pub enum EmulationUpdate {
     MaxTouchPoints(Option<u32>),
 }
 
+impl EmulationUpdate {
+    // https://w3c.github.io/webdriver-bidi/#webdriver-configuration — clearing a stored value unset that configuration for its target
+    #[must_use]
+    pub fn cleared(&self) -> Self {
+        match self {
+            Self::ScriptingDisabled(_) => Self::ScriptingDisabled(None),
+            Self::Geolocation(_) => Self::Geolocation(None),
+            Self::ScreenOrientation(_) => Self::ScreenOrientation(None),
+            Self::ForcedColors(_) => Self::ForcedColors(None),
+            Self::BypassCsp(_) => Self::BypassCsp(None),
+            Self::MediaFeatures(_) => Self::MediaFeatures(None),
+            Self::MaxTouchPoints(_) => Self::MaxTouchPoints(None),
+        }
+    }
+}
+
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmulationConfig {

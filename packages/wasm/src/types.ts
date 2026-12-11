@@ -501,7 +501,7 @@ export interface RawBrowserOptions {
   tlsCa: string[];
   logLevel: string;
   rendererRequestTimeoutMs?: bigint;
-  extensionTestApi?: boolean;
+  extensionTestApi: boolean;
 }
 
 export interface RawExtensionFiles {
@@ -511,19 +511,36 @@ export interface RawExtensionFiles {
 
 export type RawExtensionSource =
   | { tag: "archive"; val: Uint8Array }
-  | { tag: "files"; val: RawExtensionFiles }
-  | { tag: "web-store"; val: string };
+  | { tag: "files"; val: RawExtensionFiles };
 
-export interface RawExtensionGrant {
+export type RawExtensionGrant =
+  | { tag: "declared" }
+  | { tag: "listed"; val: RawExtensionGrantLists };
+
+export interface RawExtensionGrantLists {
   permissions: string[];
   hostPermissions: string[];
 }
+
+export interface RawExtensionMissingPermissions {
+  permissions: string[];
+  hosts: string[];
+}
+
+export type RawExtensionInstallError =
+  | { tag: "missing-permissions"; val: RawExtensionMissingPermissions }
+  | { tag: "invalid-package"; val: string }
+  | { tag: "persist"; val: string };
+
+export type RawInstallLifetime = "persistent" | "session";
+
 
 export interface RawInstalledExtension {
   id: string;
   name: string;
   version: string;
-  persistent: boolean;
+  lifetime: RawInstallLifetime;
+  source: string;
 }
 
 export interface RawBrowser extends Partial<Disposable> {

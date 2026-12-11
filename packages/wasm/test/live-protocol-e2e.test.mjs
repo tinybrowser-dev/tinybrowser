@@ -237,7 +237,7 @@ describe("live protocol end to end", () => {
       );
       try {
         const status = await bidi.send("session.status");
-        assert.equal(status.result.ready, false);
+        assert.equal(status.result.ready, true);
         const tree = await bidi.send("browsingContext.getTree");
         assert.equal(tree.result.contexts.length >= 1, true);
       } finally {

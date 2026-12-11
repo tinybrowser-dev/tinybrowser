@@ -4,6 +4,7 @@ import {
   BrowserDisposedError,
   createTinyBrowser,
   DomNodeError,
+  ExtensionInstallError,
   storageStateToWit,
   tabStateToWit,
 } from "../src/index";
@@ -1395,7 +1396,8 @@ describe("extensions", () => {
     expect(extension.id).toBe("mock-extension-1");
     expect(extension.name).toBe("Mock Extension");
     expect(extension.version).toBe("1.0.0");
-    expect(extension.persistent).toBe(true);
+    expect(extension.lifetime).toBe("persistent");
+    expect(extension.source).toBe("unpacked");
     expect(browser.getExtensions().map((listed) => listed.id)).toEqual([extension.id]);
 
     const popup = extension.triggerAction(tab);
@@ -1406,5 +1408,72 @@ describe("extensions", () => {
     expect(browser.getExtensions()).toEqual([]);
     expect(extension.isUninstalled()).toBe(true);
     expect(() => extension.triggerAction(tab)).toThrow(BrowserDisposedError);
+  });
+
+  test("accepts a declared grant", async () => {
+    const { browser } = await createBrowser();
+    const extension = browser.installExtension(
+      {
+        type: "archive",
+        bytes: new Uint8Array([1, 2, 3]),
+      },
+      { grant: "declared" },
+    );
+    expect(extension.lifetime).toBe("persistent");
+    expect(extension.source).toBe("unpacked");
+    browser.dispose();
+  });
+
+  test("maps a missing-permissions install error to typed fields", async () => {
+    const { browser } = await createBrowser({
+      extensionInstallError: {
+        tag: "missing-permissions",
+        val: {
+          permissions: ["storage"],
+          hosts: ["https://example.test/*"],
+        },
+      },
+    });
+    let error: unknown;
+    try {
+      browser.installExtension(
+        {
+          type: "files",
+          files: { "manifest.json": new Uint8Array([1, 2, 3]) },
+          rootPathForId: "/tmp/extension",
+        },
+        { grant: { permissions: [], hostPermissions: [] } },
+      );
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(ExtensionInstallError);
+    if (error instanceof ExtensionInstallError) {
+      expect(error.code).toBe("missing-permissions");
+      expect(error.missingPermissions).toEqual(["storage"]);
+      expect(error.missingHostPermissions).toEqual(["https://example.test/*"]);
+      expect(error.message).toBe(
+        "the grant does not cover what the manifest requires: API permissions [storage] and host permissions [https://example.test/*]",
+      );
+    }
+    browser.dispose();
+  });
+
+  test("rejects a listed grant without both arrays", async () => {
+    const { browser } = await createBrowser();
+    expect(() =>
+      browser.installExtension(
+        {
+          type: "archive",
+          bytes: new Uint8Array(),
+        },
+        {
+          grant: {
+            permissions: ["storage"],
+          } as unknown as { permissions: string[]; hostPermissions: string[] },
+        },
+      ),
+    ).toThrow(TypeError);
+    browser.dispose();
   });
 });

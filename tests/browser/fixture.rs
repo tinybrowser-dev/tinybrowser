@@ -8,9 +8,38 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(crate) type BidiSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub(crate) async fn bidi_call(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let id = *next_id;
+    *next_id += 1;
+    let payload = json!({"id": id, "method": method, "params": params}).to_string();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::text(payload))
+        .await
+        .expect("send");
+    loop {
+        let message = socket.next().await.expect("reply").expect("frame");
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+            let reply: Value = serde_json::from_str(&text).expect("bidi reply json");
+            if reply["id"] == json!(id) {
+                return reply;
+            }
+        }
+    }
+}
 
 pub(crate) fn read_request_head(stream: &mut impl Read) -> Option<String> {
     let head = read_request_head_bytes(stream)?;

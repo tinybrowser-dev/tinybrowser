@@ -193,6 +193,7 @@ pub(crate) async fn store_configuration(
             configuration
                 .store(&state.browser, Target::Global)
                 .map_err(|error| BidiError::unknown_error(error.to_string()))?;
+            record_global_configuration(state, &configuration).await;
             affected = all_tabs(state);
         }
     }
@@ -201,6 +202,26 @@ pub(crate) async fn store_configuration(
         results.push(configuration.sync(tab).await);
     }
     first_failure(results)
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — each connection owns its session, so a global value is cleared by the session that stored it
+async fn record_global_configuration(state: &Arc<BidiState>, configuration: &Configuration) {
+    let Some(sid) = state.session_id.lock().await.clone() else {
+        return;
+    };
+    let mut guard = state.sessions.lock().await;
+    let Some(session) = guard.open.get_mut(&sid) else {
+        return;
+    };
+    match configuration {
+        Configuration::Locale(_) => session.global_locale = true,
+        Configuration::Emulation(update) => {
+            session
+                .global_emulation
+                .retain(|stored| std::mem::discriminant(stored) != std::mem::discriminant(update));
+            session.global_emulation.push(update.clone());
+        }
+    }
 }
 
 async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[UserContextId]) {

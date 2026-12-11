@@ -4618,7 +4618,9 @@ dependencies = [
  "serde",
  "serde_json",
  "server",
+ "thiserror",
  "tokio",
+ "tungstenite",
  "unicode-segmentation",
  "url",
 ]

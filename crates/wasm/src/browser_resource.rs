@@ -4,20 +4,23 @@ use std::time::SystemTime;
 use browser::PromptHandler;
 use browser::{
     Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, ExtensionId, ExtensionInstallSource,
-    GrantedPermissions, InstallLifetime, MatchPattern, Permission, Profile, ProfilePersistence,
-    RendererCallPolicy, TabId, TransportConfig, TransportOnlyOption,
+    ExtensionSourceKind, GrantedPermissions, InstallLifetime, MatchPattern, Permission, Profile,
+    ProfilePersistence, RendererCallPolicy, TabId, TransportConfig, TransportOnlyOption,
 };
 use logging::Level;
 use net::{IdentitySpec, UserAgent, ValidIdentity};
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
     BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, ExtensionGrant,
-    ExtensionSource, FetchError, FetchResponse, GuestBrowser, InstalledExtension, Tab as ExportTab,
+    ExtensionInstallError as WireExtensionInstallError, ExtensionSource, FetchError, FetchResponse,
+    GuestBrowser, InstallLifetime as WireInstallLifetime, InstalledExtension, Tab as ExportTab,
     UserContext as ExportUserContext, UserContextOptions as WireUserContextOptions,
     WebdriverCore as ExportWebdriverCore,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
-use crate::bindings::tinybrowser::browser::types::{WebsocketMessage, WebsocketOpen};
+use crate::bindings::tinybrowser::browser::types::{
+    ExtensionGrantLists, ExtensionMissingPermissions, WebsocketMessage, WebsocketOpen,
+};
 use crate::context::UserContext;
 use crate::host_transport::HostTransport;
 use crate::protocol::{CdpSession, WebdriverCore};
@@ -80,27 +83,61 @@ fn extension_source(source: ExtensionSource) -> Result<ExtensionInstallSource, S
             files.files,
         )
         .map_err(|error| error.to_string()),
-        ExtensionSource::WebStore(id) => Ok(ExtensionInstallSource::WebStore {
-            id: ExtensionId::parse(&id).map_err(|error| format!("webStore: {error}"))?,
-        }),
     }
 }
 
-fn extension_grant(grant: ExtensionGrant) -> Result<GrantedPermissions, String> {
-    let mut api = Vec::with_capacity(grant.permissions.len());
-    for name in grant.permissions {
+fn extension_grant(lists: ExtensionGrantLists) -> Result<GrantedPermissions, String> {
+    let mut api = Vec::with_capacity(lists.permissions.len());
+    for name in lists.permissions {
         let permission =
             Permission::from_name(&name).ok_or_else(|| format!("unknown permission {name:?}"))?;
         api.push(permission);
     }
-    let mut hosts = Vec::with_capacity(grant.host_permissions.len());
-    for pattern in grant.host_permissions {
+    let mut hosts = Vec::with_capacity(lists.host_permissions.len());
+    for pattern in lists.host_permissions {
         hosts.push(
             MatchPattern::parse(&pattern)
                 .map_err(|error| format!("hostPermissions {pattern:?}: {error}"))?,
         );
     }
     Ok(GrantedPermissions::new(api, hosts))
+}
+
+fn extension_install_error(error: browser::ExtensionInstallError) -> WireExtensionInstallError {
+    match error {
+        browser::ExtensionInstallError::MissingPermissions(missing) => {
+            WireExtensionInstallError::MissingPermissions(ExtensionMissingPermissions {
+                permissions: missing
+                    .api
+                    .iter()
+                    .map(|permission| permission.name().to_owned())
+                    .collect(),
+                hosts: missing
+                    .hosts
+                    .iter()
+                    .map(|pattern| pattern.as_str().to_owned())
+                    .collect(),
+            })
+        }
+        error @ browser::ExtensionInstallError::Package(_) => {
+            WireExtensionInstallError::InvalidPackage(error.to_string())
+        }
+        error @ browser::ExtensionInstallError::Persist(_) => {
+            WireExtensionInstallError::Persist(error.to_string())
+        }
+        error => WireExtensionInstallError::InvalidPackage(error.to_string()),
+    }
+}
+
+fn install_lifetime(lifetime: InstallLifetime) -> WireInstallLifetime {
+    match lifetime {
+        InstallLifetime::Persistent => WireInstallLifetime::Persistent,
+        InstallLifetime::Session => WireInstallLifetime::Session,
+    }
+}
+
+fn extension_source_kind(kind: ExtensionSourceKind) -> &'static str {
+    kind.protocol_name()
 }
 
 fn extension_id(raw: &str) -> Result<ExtensionId, String> {
@@ -227,17 +264,29 @@ impl GuestBrowser for BrowserResource {
         &self,
         source: ExtensionSource,
         grant: ExtensionGrant,
-    ) -> Result<String, String> {
-        let source = extension_source(source)?;
-        let grant = extension_grant(grant)?;
-        let installed = runtime::drive_sync(self.handle.install_extension(
-            source,
-            grant,
-            InstallLifetime::Persistent,
-        ))?;
+    ) -> Result<String, WireExtensionInstallError> {
+        let source = extension_source(source).map_err(WireExtensionInstallError::InvalidPackage)?;
+        let installed = match grant {
+            ExtensionGrant::Declared => runtime::drive_sync(
+                self.handle
+                    .install_extension_declared(source, InstallLifetime::Persistent),
+            )
+            .map_err(WireExtensionInstallError::InvalidPackage)?,
+            ExtensionGrant::Listed(lists) => {
+                let granted = extension_grant(lists).map_err(|error| {
+                    WireExtensionInstallError::InvalidPackage(format!("grant: {error}"))
+                })?;
+                runtime::drive_sync(self.handle.install_extension(
+                    source,
+                    granted,
+                    InstallLifetime::Persistent,
+                ))
+                .map_err(WireExtensionInstallError::InvalidPackage)?
+            }
+        };
         installed
             .map(|id| id.to_string())
-            .map_err(|error| error.to_string())
+            .map_err(extension_install_error)
     }
 
     fn uninstall_extension(&self, id: String) -> Result<(), String> {
@@ -255,7 +304,8 @@ impl GuestBrowser for BrowserResource {
                 id: extension.id.to_string(),
                 name: extension.name,
                 version: extension.version.to_string(),
-                persistent: extension.lifetime == InstallLifetime::Persistent,
+                lifetime: install_lifetime(extension.lifetime),
+                source: extension_source_kind(extension.source).to_owned(),
             })
             .collect()
     }

@@ -113,7 +113,7 @@ const wasmApi = [
   ],
   [
     "browser.installExtension(source, { grant }) / browser.getExtensions()",
-    'source is { type: "archive", bytes }, { type: "files", files, rootPathForId }, or { type: "webStore", id }. grant is { permissions, hostPermissions }; nothing is implicit.',
+    'source is { type: "archive", bytes } or { type: "files", files, rootPathForId }. grant is "declared" or { permissions, hostPermissions }; nothing is implicit.',
   ],
   [
     "extension.triggerAction(tab) / extension.uninstall()",

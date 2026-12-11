@@ -385,7 +385,7 @@ const DAEMON_RUN_OPTIONS: &[OptionGroup] = &[OptionGroup {
         OptionSpec {
             short: None,
             long: "--extension <PATH>",
-            description: &["Install an unpacked extension directory for this session (repeatable)"],
+            description: &["Install an unpacked extension directory persistently (repeatable)"],
         },
         OptionSpec {
             short: None,
@@ -449,7 +449,7 @@ const DAEMON_SECTIONS: &[HelpSection] = &[
             "WS   /devtools/browser     CDP browser WebSocket (flattened `sessionId` routing)",
             "WS   /devtools/page/<id>   CDP page target WebSocket",
             r#"GET  /status               WebDriver readiness probe (`{"value":{"ready":true,"message":"ready"}}`)"#,
-            "POST /session              WebDriver Classic create session (one active session at a time)",
+            "POST /session              WebDriver Classic create session",
             "*    /session/<id>/...     WebDriver Classic session commands (`url`, `execute/sync`, `execute/async`,",
             "                           `element`, `elements`, `screenshot`, `window`, `cookie`, `timeouts`,",
             "                           `actions`, `permissions`)",
@@ -2214,7 +2214,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_run_flags_install_session_extensions() {
+    fn daemon_run_flags_install_persistent_extensions() {
         let Mode::Serve(config) = mode_from(
             [
                 "daemon",

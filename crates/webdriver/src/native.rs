@@ -2,19 +2,20 @@
 // https://w3c.github.io/webdriver-bidi/#transport
 
 use std::io::{self, Read as _};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::BrowserHandle;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::{HeaderValue, Method, StatusCode, header};
-use serde_json::json;
+use serde_json::{Value, json};
 use server::ws::{SocketTasks, WebSocket, WsMessage};
 use server::{Request, Response, Shutdown};
+use tungstenite::client::IntoClientRequest as _;
 
 use crate::core::{
     Core, Endpoint, ExtensionSourceError, ExtensionSourceFuture, ExtensionSources, UploadFuture,
@@ -110,6 +111,14 @@ impl ExtensionSources for NativeExtensions {
             .map_err(|error| {
                 ExtensionSourceError::Failed(format!("extension reader failed: {error}"))
             })?
+        })
+    }
+
+    fn read_web_store(&self, id: String) -> ExtensionSourceFuture {
+        Box::pin(async move {
+            let id = browser::ExtensionId::parse(&id)
+                .map_err(|error| ExtensionSourceError::Failed(error.to_string()))?;
+            Ok(browser::ExtensionInstallSource::WebStore { id })
         })
     }
 }
@@ -340,4 +349,109 @@ fn with_no_cache(mut response: Response) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
+}
+
+// https://w3c.github.io/webdriver-bidi/#transport
+#[derive(Debug, thiserror::Error)]
+pub enum BidiClientError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("{message}")]
+    Command { message: String },
+    #[error("bidi returned no result")]
+    MissingResult,
+}
+
+pub struct BidiClient {
+    socket: tungstenite::protocol::WebSocket<TcpStream>,
+    next_id: i64,
+}
+
+impl BidiClient {
+    pub fn connect(addr: SocketAddr) -> Result<Self, BidiClientError> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        let request = format!("ws://{addr}/session")
+            .as_str()
+            .into_client_request()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let (socket, _response) = tungstenite::client::client(request, stream)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Self { socket, next_id: 0 })
+    }
+
+    pub fn open_session(addr: SocketAddr) -> Result<Self, BidiClientError> {
+        let mut session = Self::connect(addr)?;
+        session.call("session.new", &json!({ "capabilities": {} }))?;
+        Ok(session)
+    }
+
+    pub fn call(&mut self, method: &str, params: &Value) -> Result<Value, BidiClientError> {
+        let reply = self.request(method, params)?;
+        if let Some(code) = reply.get("error").and_then(Value::as_str) {
+            let message = reply.get("message").and_then(Value::as_str).unwrap_or(code);
+            return Err(BidiClientError::Command {
+                message: message.to_owned(),
+            });
+        }
+        reply
+            .get("result")
+            .cloned()
+            .ok_or(BidiClientError::MissingResult)
+    }
+
+    pub fn send(&mut self, method: &str, params: &Value) -> Result<(), BidiClientError> {
+        let (_id, message) = self.message(method, params);
+        self.socket
+            .send(tungstenite::protocol::Message::Text(
+                message.to_string().into(),
+            ))
+            .map_err(ws_io)?;
+        Ok(())
+    }
+
+    pub fn end(&mut self) {
+        let _ = self.call("session.end", &json!({}));
+    }
+
+    fn request(&mut self, method: &str, params: &Value) -> Result<Value, BidiClientError> {
+        let (id, message) = self.message(method, params);
+        self.socket
+            .send(tungstenite::protocol::Message::Text(
+                message.to_string().into(),
+            ))
+            .map_err(ws_io)?;
+        loop {
+            let tungstenite::protocol::Message::Text(text) = self.socket.read().map_err(ws_io)?
+            else {
+                continue;
+            };
+            let parsed: Value = serde_json::from_str(&text).map_err(json_io)?;
+            if parsed.get("id") == Some(&json!(id)) {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    fn message(&mut self, method: &str, params: &Value) -> (i64, Value) {
+        self.next_id += 1;
+        let message = json!({
+            "id": self.next_id,
+            "method": method,
+            "params": params,
+        });
+        (self.next_id, message)
+    }
+}
+
+fn ws_io(error: tungstenite::Error) -> io::Error {
+    match error {
+        tungstenite::Error::Io(error) => error,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+fn json_io(error: serde_json::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }

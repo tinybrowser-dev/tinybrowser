@@ -28,9 +28,13 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
             return Err(BidiError::session_not_created(msg));
         }
     };
-    let (id, capabilities) = crate::session::create_session(&state.sessions, matched)
-        .await
-        .map_err(BidiError::session_not_created)?;
+    let (id, capabilities) = crate::session::create_session(
+        &state.sessions,
+        matched,
+        crate::session::SessionPolicy::PerConnection,
+    )
+    .await
+    .map_err(BidiError::session_not_created)?;
     *state.session_id.lock().await = Some(id.clone());
     state.attach_all_existing_tabs();
     Ok(json!({

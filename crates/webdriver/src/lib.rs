@@ -23,4 +23,6 @@ pub use crate::core::{
     UploadFuture, Uploads,
 };
 #[cfg(feature = "native")]
+pub use crate::native::{BidiClient, BidiClientError};
+#[cfg(feature = "native")]
 pub use crate::native::{Router, serve};

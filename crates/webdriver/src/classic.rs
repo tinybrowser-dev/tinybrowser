@@ -319,7 +319,9 @@ async fn create_session(sessions: &Mutex<Sessions>, body: &str) -> (u16, Value) 
             return error(500, "session not created", &msg);
         }
     };
-    match crate::session::create_session(sessions, matched).await {
+    match crate::session::create_session(sessions, matched, crate::session::SessionPolicy::One)
+        .await
+    {
         Ok((id, capabilities)) => ok(json!({"sessionId": id, "capabilities": capabilities})),
         Err(err) => error(500, "session not created", &err),
     }

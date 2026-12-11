@@ -5,7 +5,11 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createTinyBrowser, DomNodeError } from "../dist/index.js";
+import {
+  createTinyBrowser,
+  DomNodeError,
+  ExtensionInstallError,
+} from "../dist/index.js";
 import type {
   BrowserTab,
   DomRect,
@@ -1567,7 +1571,8 @@ describe("live Wasm extensions", () => {
       );
       expect(extension.name).toBe("Live Popup");
       expect(extension.version).toBe("1.0");
-      expect(extension.persistent).toBe(true);
+      expect(extension.lifetime).toBe("persistent");
+      expect(extension.source).toBe("unpacked");
       expect(browser.getExtensions().map((listed) => listed.id)).toEqual([
         extension.id,
       ]);
@@ -1605,7 +1610,8 @@ describe("live Wasm extensions", () => {
   test("refuses a manifest that asks for more than the explicit grant", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      expect(() =>
+      let error: unknown;
+      try {
         browser.installExtension(
           {
             type: "files",
@@ -1622,8 +1628,50 @@ describe("live Wasm extensions", () => {
             },
           },
           { grant: { permissions: [], hostPermissions: [] } },
-        ),
-      ).toThrow();
+        );
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeInstanceOf(ExtensionInstallError);
+      if (error instanceof ExtensionInstallError) {
+        expect(error.code).toBe("missing-permissions");
+        expect(error.missingPermissions).toEqual(["storage"]);
+        expect(error.missingHostPermissions).toEqual([]);
+        expect(error.message).toBe(
+          "the grant does not cover what the manifest requires: API permissions [storage]",
+        );
+      }
+      expect(browser.getExtensions()).toEqual([]);
+    });
+  });
+
+  test("grants exactly what the manifest declares when asked", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-declared",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Declared Grant",
+                version: "1.0",
+                permissions: ["storage"],
+                host_permissions: ["https://declared.test/*"],
+              }),
+            ),
+          },
+        },
+        { grant: "declared" },
+      );
+      expect(extension.name).toBe("Declared Grant");
+      expect(extension.lifetime).toBe("persistent");
+      expect(browser.getExtensions().map((listed) => listed.id)).toEqual([
+        extension.id,
+      ]);
+      extension.uninstall();
       expect(browser.getExtensions()).toEqual([]);
     });
   });

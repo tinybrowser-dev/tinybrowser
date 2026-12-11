@@ -12,7 +12,10 @@ use extensions::{ExtensionId, FileMap, MatchPattern, PackagePath, Permission, Un
 use logging::Level;
 use serde_json::json;
 
-use crate::fixture::{Fixture, PIXEL, TestServer, attach, evaluate, load_page, ok, request_header};
+use crate::fixture::{
+    BidiSocket, Fixture, PIXEL, TestServer, attach, bidi_call, evaluate, load_page, ok,
+    request_header,
+};
 
 const ROOT: &str = "/tmp/tinybrowser-e2e-extension";
 
@@ -675,6 +678,17 @@ fn the_cli_installs_and_triggers_through_a_running_daemon() {
     let rows: serde_json::Value = serde_json::from_str(&listed).expect("json list");
     assert_listed(&rows, &id, "Popup Extension", "persistent", "unpacked");
 
+    let status = cli_stdout(&run_cli(&fixture, &["daemon", "status"]));
+    assert!(
+        status.contains("\"ready\":true") || status.contains("\"ready\": true"),
+        "daemon status reads readiness over BiDi: {status}"
+    );
+    let removed = client.call("Tinybrowser.getExtensions", &json!({}), None);
+    assert!(
+        removed.is_err(),
+        "the Tinybrowser CDP domain is gone: {removed:?}"
+    );
+
     let created = client
         .call("Target.createTarget", &json!({"url": "about:blank"}), None)
         .expect("create");
@@ -877,4 +891,730 @@ fn declarative_rules_block_redirect_and_strip_headers_before_the_network() {
         Some("yes"),
         "the page's other header still arrives"
     );
+}
+
+fn bidi_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+async fn bidi_connect(fixture: &Fixture) -> (BidiSocket, u64) {
+    let url = format!("ws://{}/session", fixture.endpoint());
+    let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("bidi websocket");
+    let mut next_id = 1;
+    let opened = bidi_call(
+        &mut socket,
+        &mut next_id,
+        "session.new",
+        json!({"capabilities": {}}),
+    )
+    .await;
+    assert_eq!(opened["type"], json!("success"), "{opened}");
+    (socket, next_id)
+}
+
+// https://w3c.github.io/webdriver-bidi/#protocol-modules — a vendor-prefixed module carries the install grant and the listing fields no standard command has
+#[test]
+fn the_bidi_vendor_commands_install_list_trigger_and_uninstall() {
+    let mut fixture = Fixture::new("tinybrowser-extension-bidi");
+    let root = fixture.data().join("bidi-extension");
+    write_popup_extension(&root);
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    bidi_runtime().block_on(async {
+        let (mut socket, mut next_id) = bidi_connect(&fixture).await;
+        let installed = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "tinybrowser:webExtension.install",
+            json!({
+                "extensionData": {"type": "path", "path": root.to_str().expect("utf8 path")},
+                "grant": "declared",
+            }),
+        )
+        .await;
+        let extension = installed["result"]["extension"]
+            .as_str()
+            .unwrap_or_else(|| panic!("install failed: {installed}"))
+            .to_owned();
+        assert_eq!(extension.len(), 32, "{installed}");
+
+        let listed = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "tinybrowser:webExtension.getExtensions",
+            json!({}),
+        )
+        .await;
+        let entries = listed["result"]["extensions"]
+            .as_array()
+            .expect("extensions");
+        assert_eq!(entries.len(), 1, "{listed}");
+        assert_eq!(entries[0]["id"], json!(extension));
+        assert_eq!(entries[0]["name"], json!("Popup Extension"));
+        assert_eq!(entries[0]["version"], json!("1.0"));
+        assert_eq!(entries[0]["lifetime"], json!("persistent"));
+        assert_eq!(entries[0]["source"], json!("unpacked"));
+
+        let created = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.create",
+            json!({"type": "tab"}),
+        )
+        .await;
+        let context = created["result"]["context"]
+            .as_str()
+            .expect("context")
+            .to_owned();
+        let triggered = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "tinybrowser:webExtension.triggerAction",
+            json!({"extension": extension, "context": context}),
+        )
+        .await;
+        let popup = triggered["result"]["context"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no popup: {triggered}"))
+            .to_owned();
+        assert_ne!(popup, context);
+
+        let tree = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.getTree",
+            json!({}),
+        )
+        .await;
+        let contexts = tree["result"]["contexts"].as_array().expect("contexts");
+        let opened = contexts
+            .iter()
+            .find(|entry| entry["context"] == json!(popup))
+            .expect("the popup is a browsing context");
+        let url = opened["url"].as_str().expect("popup url");
+        assert_eq!(
+            url,
+            format!("chrome-extension://{extension}/popup.html"),
+            "{tree}"
+        );
+
+        let uninstalled = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "webExtension.uninstall",
+            json!({"extension": extension}),
+        )
+        .await;
+        assert_eq!(uninstalled["type"], json!("success"), "{uninstalled}");
+        let empty = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "tinybrowser:webExtension.getExtensions",
+            json!({}),
+        )
+        .await;
+        assert_eq!(empty["result"]["extensions"], json!([]), "{empty}");
+
+        let ended = bidi_call(&mut socket, &mut next_id, "session.end", json!({})).await;
+        assert_eq!(ended["type"], json!("success"), "{ended}");
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install — a grant that misses a declared permission names every missing API and host permission
+#[test]
+fn the_bidi_vendor_install_rejects_a_grant_that_misses_what_the_manifest_declares() {
+    let mut fixture = Fixture::new("tinybrowser-extension-bidi-grant");
+    let root = fixture.data().join("bidi-declaring-extension");
+    write_declaring_extension(&root);
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    bidi_runtime().block_on(async {
+        let (mut socket, mut next_id) = bidi_connect(&fixture).await;
+        let rejected = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "tinybrowser:webExtension.install",
+            json!({
+                "extensionData": {"type": "path", "path": root.to_str().expect("utf8 path")},
+                "grant": {"permissions": [], "hostPermissions": []},
+            }),
+        )
+        .await;
+        assert_eq!(rejected["error"], json!("invalid argument"), "{rejected}");
+        let message = rejected["message"].as_str().expect("message");
+        assert!(
+            message.contains("API permissions [storage]"),
+            "the error names every missing API permission: {message}"
+        );
+        assert!(
+            message.contains("host permissions [https://example.test/*]"),
+            "the error names every missing host permission: {message}"
+        );
+
+        let listed = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "tinybrowser:webExtension.getExtensions",
+            json!({}),
+        )
+        .await;
+        assert_eq!(listed["result"]["extensions"], json!([]), "{listed}");
+        bidi_call(&mut socket, &mut next_id, "session.end", json!({})).await;
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-session-end — a client's short-lived session must not close the browser or another client's tabs
+#[test]
+fn a_cli_session_leaves_a_concurrent_bidi_session_and_its_tab_open() {
+    let mut fixture = Fixture::new("tinybrowser-extension-bidi-concurrent");
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    bidi_runtime().block_on(async {
+        let (mut socket, mut next_id) = bidi_connect(&fixture).await;
+        let created = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.create",
+            json!({"type": "tab"}),
+        )
+        .await;
+        let context = created["result"]["context"]
+            .as_str()
+            .expect("context")
+            .to_owned();
+
+        let listed = cli_stdout(&run_cli(&fixture, &["extension", "list", "--json"]));
+        assert_eq!(listed, "[]");
+
+        let tree = bidi_call(
+            &mut socket,
+            &mut next_id,
+            "browsingContext.getTree",
+            json!({}),
+        )
+        .await;
+        let contexts = tree["result"]["contexts"].as_array().expect("contexts");
+        assert!(
+            contexts
+                .iter()
+                .any(|entry| entry["context"] == json!(context)),
+            "the CLI session.end must not close another session's tab: {tree}"
+        );
+        let status = bidi_call(&mut socket, &mut next_id, "session.status", json!({})).await;
+        assert_eq!(status["result"]["ready"], json!(true), "{status}");
+        bidi_call(&mut socket, &mut next_id, "session.end", json!({})).await;
+    });
+
+    let status = cli_stdout(&run_cli(&fixture, &["daemon", "status"]));
+    assert!(
+        status.contains("\"state\":\"running\""),
+        "the daemon survives a client session.end: {status}"
+    );
+}
+
+async fn bidi_call_collecting(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    method: &str,
+    params: serde_json::Value,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let id = *next_id;
+    *next_id += 1;
+    let payload = json!({"id": id, "method": method, "params": params}).to_string();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::text(payload))
+        .await
+        .expect("send");
+    let mut events = Vec::new();
+    loop {
+        let message = socket.next().await.expect("reply").expect("frame");
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+            let reply: serde_json::Value = serde_json::from_str(&text).expect("bidi json");
+            if reply["id"] == json!(id) {
+                return (reply, events);
+            }
+            if reply["type"] == json!("event") {
+                events.push(reply);
+            }
+        }
+    }
+}
+
+async fn bidi_event_within(socket: &mut BidiSocket, window: Duration) -> Option<serde_json::Value> {
+    use futures_util::StreamExt as _;
+
+    loop {
+        let next = tokio::time::timeout(window, socket.next()).await.ok()?;
+        let message = next?.expect("frame");
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("bidi json");
+            if value["type"] == json!("event") {
+                return Some(value);
+            }
+        }
+    }
+}
+
+async fn bidi_event_for_context(
+    socket: &mut BidiSocket,
+    context: &str,
+    window: Duration,
+) -> serde_json::Value {
+    loop {
+        let event = bidi_event_within(socket, window)
+            .await
+            .unwrap_or_else(|| panic!("no event for {context}"));
+        if event["params"]["context"] == json!(context) {
+            return event;
+        }
+    }
+}
+
+fn bidi_load_in(events: &[serde_json::Value], context: &str) -> bool {
+    events.iter().any(|event| {
+        event["method"] == json!("browsingContext.load")
+            && event["params"]["context"] == json!(context)
+    })
+}
+
+async fn bidi_value(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    context: &str,
+    expression: &str,
+) -> serde_json::Value {
+    let evaluated = bidi_call(
+        socket,
+        next_id,
+        "script.evaluate",
+        json!({
+            "expression": expression,
+            "target": {"context": context},
+            "awaitPromise": false,
+            "resultOwnership": "none",
+        }),
+    )
+    .await;
+    assert_eq!(evaluated["type"], json!("success"), "{evaluated}");
+    evaluated["result"]["result"]["value"].clone()
+}
+
+async fn bidi_ok(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let reply = bidi_call(socket, next_id, method, params).await;
+    assert_eq!(reply["type"], json!("success"), "{reply}");
+    reply["result"].clone()
+}
+
+struct ConcurrentSessions {
+    a: BidiSocket,
+    a_id: u64,
+    a_tab: String,
+    b: BidiSocket,
+    b_id: u64,
+    b_tab: String,
+    b_own_tab: String,
+}
+
+async fn open_concurrent_sessions(fixture: &Fixture) -> ConcurrentSessions {
+    let (mut a, mut a_id) = bidi_connect(fixture).await;
+    bidi_ok(
+        &mut a,
+        &mut a_id,
+        "session.subscribe",
+        json!({"events": ["browsingContext.load"]}),
+    )
+    .await;
+    let a_tab = bidi_ok(
+        &mut a,
+        &mut a_id,
+        "browsingContext.create",
+        json!({"type": "tab"}),
+    )
+    .await["context"]
+        .as_str()
+        .expect("context")
+        .to_owned();
+    bidi_ok(
+        &mut a,
+        &mut a_id,
+        "emulation.setForcedColorsModeThemeOverride",
+        json!({"theme": "dark"}),
+    )
+    .await;
+    bidi_ok(
+        &mut a,
+        &mut a_id,
+        "script.addPreloadScript",
+        json!({"functionDeclaration": "() => { window.fromConcurrentSession = 'a'; }"}),
+    )
+    .await;
+
+    let before = bidi_ok(&mut a, &mut a_id, "browsingContext.getTree", json!({})).await;
+    let before: Vec<&str> = before["contexts"]
+        .as_array()
+        .expect("contexts")
+        .iter()
+        .filter_map(|entry| entry["context"].as_str())
+        .collect();
+
+    let (mut b, mut b_id) = bidi_connect(fixture).await;
+    let b_tree = bidi_ok(&mut b, &mut b_id, "browsingContext.getTree", json!({})).await;
+    let b_own_tab = b_tree["contexts"]
+        .as_array()
+        .expect("contexts")
+        .iter()
+        .filter_map(|entry| entry["context"].as_str())
+        .find(|context| !before.contains(context))
+        .expect("B's own session tab")
+        .to_owned();
+    let b_tab = bidi_ok(
+        &mut b,
+        &mut b_id,
+        "browsingContext.create",
+        json!({"type": "tab"}),
+    )
+    .await["context"]
+        .as_str()
+        .expect("context")
+        .to_owned();
+
+    ConcurrentSessions {
+        a,
+        a_id,
+        a_tab,
+        b,
+        b_id,
+        b_tab,
+        b_own_tab,
+    }
+}
+
+async fn navigate_and_expect_load(
+    socket: &mut BidiSocket,
+    next_id: &mut u64,
+    context: &str,
+    url: &str,
+) {
+    let (navigated, mut events) = bidi_call_collecting(
+        socket,
+        next_id,
+        "browsingContext.navigate",
+        json!({"context": context, "url": url, "wait": "complete"}),
+    )
+    .await;
+    assert_eq!(navigated["type"], json!("success"), "{navigated}");
+    if !bidi_load_in(&events, context) {
+        events.push(bidi_event_for_context(socket, context, Duration::from_secs(10)).await);
+    }
+    assert!(
+        bidi_load_in(&events, context),
+        "{context} delivers a load: {events:?}"
+    );
+}
+
+fn forced_colors_probe() -> &'static str {
+    "String(matchMedia('(forced-colors: active)').matches)"
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-load — subscriptions belong to one connection; another connection never sees their events
+#[test]
+fn concurrent_bidi_sessions_keep_subscriptions_per_connection() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>first</title>")),
+            (
+                "/later",
+                ok("text/html", b"<!doctype html><title>later</title>"),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let mut fixture = Fixture::new("tinybrowser-bidi-two-sessions-subscribe");
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    bidi_runtime().block_on(async {
+        let mut sessions = open_concurrent_sessions(&fixture).await;
+        navigate_and_expect_load(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            &sessions.a_tab,
+            &format!("{origin}/"),
+        )
+        .await;
+        assert!(
+            bidi_event_within(&mut sessions.b, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "B has no subscription, so A's event never reaches it"
+        );
+
+        let (navigated, b_events) = bidi_call_collecting(
+            &mut sessions.b,
+            &mut sessions.b_id,
+            "browsingContext.navigate",
+            json!({"context": sessions.b_tab, "url": format!("{origin}/later"), "wait": "complete"}),
+        )
+        .await;
+        assert_eq!(navigated["type"], json!("success"), "{navigated}");
+        assert!(
+            b_events.is_empty(),
+            "B receives no events of its own without a subscription: {b_events:?}"
+        );
+        assert!(
+            bidi_event_within(&mut sessions.b, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "B still receives nothing after its load"
+        );
+        let seen =
+            bidi_event_for_context(&mut sessions.a, &sessions.b_tab, Duration::from_secs(10)).await;
+        assert_eq!(
+            seen["method"],
+            json!("browsingContext.load"),
+            "A's global subscription covers B's tab: {seen}"
+        );
+
+        bidi_ok(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            "session.end",
+            json!({}),
+        )
+        .await;
+        bidi_ok(
+            &mut sessions.b,
+            &mut sessions.b_id,
+            "session.end",
+            json!({}),
+        )
+        .await;
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — session.end clears only the global configuration the ending session stored
+#[test]
+fn concurrent_bidi_sessions_keep_global_overrides_per_session() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>first</title>")),
+            (
+                "/after",
+                ok("text/html", b"<!doctype html><title>after</title>"),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let mut fixture = Fixture::new("tinybrowser-bidi-two-sessions-override");
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    bidi_runtime().block_on(async {
+        let mut sessions = open_concurrent_sessions(&fixture).await;
+        navigate_and_expect_load(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            &sessions.a_tab,
+            &format!("{origin}/"),
+        )
+        .await;
+        assert_eq!(
+            bidi_value(
+                &mut sessions.a,
+                &mut sessions.a_id,
+                &sessions.a_tab,
+                forced_colors_probe()
+            )
+            .await,
+            json!("true"),
+            "A's global forced-colors override applies"
+        );
+
+        bidi_ok(
+            &mut sessions.b,
+            &mut sessions.b_id,
+            "session.end",
+            json!({}),
+        )
+        .await;
+        let tree = bidi_ok(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            "browsingContext.getTree",
+            json!({}),
+        )
+        .await;
+        let contexts = tree["contexts"].as_array().expect("contexts");
+        assert!(
+            contexts
+                .iter()
+                .any(|entry| entry["context"] == json!(sessions.a_tab)),
+            "A's tab survives B's session.end: {tree}"
+        );
+        assert!(
+            !contexts
+                .iter()
+                .any(|entry| entry["context"] == json!(sessions.b_own_tab)),
+            "B's own user context goes away with its session: {tree}"
+        );
+
+        navigate_and_expect_load(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            &sessions.a_tab,
+            &format!("{origin}/after"),
+        )
+        .await;
+        assert!(
+            server.requested("/after"),
+            "A navigates to /after after B ends"
+        );
+        assert_eq!(
+            bidi_value(
+                &mut sessions.a,
+                &mut sessions.a_id,
+                &sessions.a_tab,
+                forced_colors_probe()
+            )
+            .await,
+            json!("true"),
+            "A's global forced-colors override survives B's session.end"
+        );
+
+        bidi_ok(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            "session.end",
+            json!({}),
+        )
+        .await;
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — preload scripts, realms and shared ids belong to the connection, not the browser
+#[test]
+fn concurrent_bidi_sessions_keep_preloads_and_shared_ids_per_session() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>first</title>")),
+            (
+                "/after",
+                ok("text/html", b"<!doctype html><title>after</title>"),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let mut fixture = Fixture::new("tinybrowser-bidi-two-sessions-script");
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+
+    bidi_runtime().block_on(async {
+        let mut sessions = open_concurrent_sessions(&fixture).await;
+        navigate_and_expect_load(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            &sessions.a_tab,
+            &format!("{origin}/"),
+        )
+        .await;
+        assert_eq!(
+            bidi_value(
+                &mut sessions.a,
+                &mut sessions.a_id,
+                &sessions.a_tab,
+                "window.fromConcurrentSession",
+            )
+            .await,
+            json!("a"),
+            "A's preload script runs"
+        );
+
+        let body = bidi_ok(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            "script.evaluate",
+            json!({
+                "expression": "document.body",
+                "target": {"context": sessions.a_tab},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        let shared_id = body["result"]["sharedId"]
+            .as_str()
+            .expect("sharedId")
+            .to_owned();
+
+        bidi_ok(
+            &mut sessions.b,
+            &mut sessions.b_id,
+            "session.end",
+            json!({}),
+        )
+        .await;
+
+        let called = bidi_ok(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            "script.callFunction",
+            json!({
+                "functionDeclaration": "(node) => node.tagName",
+                "arguments": [{"type": "node", "sharedId": shared_id}],
+                "target": {"context": sessions.a_tab},
+                "awaitPromise": false,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        assert_eq!(
+            called["result"]["value"],
+            json!("BODY"),
+            "A's shared id still resolves after B ends: {called}"
+        );
+
+        navigate_and_expect_load(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            &sessions.a_tab,
+            &format!("{origin}/after"),
+        )
+        .await;
+        assert_eq!(
+            bidi_value(
+                &mut sessions.a,
+                &mut sessions.a_id,
+                &sessions.a_tab,
+                "window.fromConcurrentSession",
+            )
+            .await,
+            json!("a"),
+            "A's preload script still runs after B ends"
+        );
+
+        bidi_ok(
+            &mut sessions.a,
+            &mut sessions.a_id,
+            "session.end",
+            json!({}),
+        )
+        .await;
+    });
 }

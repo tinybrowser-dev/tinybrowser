@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fixture::{Fixture, PIXEL, TestServer, ok, renderer_children};
+use crate::fixture::{BidiSocket, Fixture, PIXEL, TestServer, bidi_call, ok, renderer_children};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
@@ -1045,35 +1045,6 @@ fn unknown_element_click_and_perform_actions_validation() {
     assert_eq!(released["value"], Value::Null);
 }
 
-type BidiSocket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn bidi_call(
-    socket: &mut BidiSocket,
-    next_id: &mut u64,
-    method: &str,
-    params: Value,
-) -> Value {
-    use futures_util::{SinkExt as _, StreamExt as _};
-
-    let id = *next_id;
-    *next_id += 1;
-    let payload = json!({"id": id, "method": method, "params": params}).to_string();
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::text(payload))
-        .await
-        .expect("send");
-    loop {
-        let message = socket.next().await.expect("reply").expect("frame");
-        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
-            let reply: Value = serde_json::from_str(&text).expect("bidi reply json");
-            if reply["id"] == json!(id) {
-                return reply;
-            }
-        }
-    }
-}
-
 #[test]
 fn bidi_session_roundtrip() {
     let (addr, _fixture) = start(Vec::new());
@@ -1103,8 +1074,8 @@ fn bidi_session_roundtrip() {
             .expect("bidi websocket");
         let mut next_id = 1_u64;
         let status = bidi_call(&mut socket, &mut next_id, "session.status", json!({})).await;
-        assert_eq!(status["result"]["ready"], json!(false), "{status}");
-        assert_eq!(status["result"]["message"], json!("session already started"));
+        assert_eq!(status["result"]["ready"], json!(true), "{status}");
+        assert_eq!(status["result"]["message"], json!("ready"));
 
         let tree = bidi_call(&mut socket, &mut next_id, "browsingContext.getTree", json!({})).await;
         let contexts = tree["result"]["contexts"]

@@ -25,6 +25,7 @@ import type {
   RawCdpSession,
   RawEngine,
   RawExtensionGrant,
+  RawExtensionInstallError,
   RawExtensionSource,
   RawGotoOutcome,
   RawIdentitySpec,
@@ -66,6 +67,7 @@ export interface MockScenario {
   staleEvents?: boolean;
   gotoFragment?: boolean;
   response?: { status: number; headers: FetchHeader[] };
+  extensionInstallError?: RawExtensionInstallError;
   prompt?: {
     kind: PromptKind;
     message: string;
@@ -875,12 +877,22 @@ export class MockBrowser implements RawBrowser {
     _source: RawExtensionSource,
     _grant: RawExtensionGrant,
   ): string {
+    const payload = this.state.scenario.extensionInstallError;
+    if (payload !== undefined) {
+      const error = new Error("mock extension install error");
+      Object.defineProperty(error, "payload", {
+        value: payload,
+        enumerable: false,
+      });
+      throw error;
+    }
     const id = `mock-extension-${this.#extensions.length + 1}`;
     this.#extensions.push({
       id,
       name: "Mock Extension",
       version: "1.0.0",
-      persistent: true,
+      lifetime: "persistent",
+      source: "unpacked",
     });
     return id;
   }
