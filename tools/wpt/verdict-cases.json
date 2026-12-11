@@ -93,6 +93,74 @@
       "why": "no file status and no passing subtest is a skip, not a pass",
       "result": { "test": "/dom/k.html", "subtests": [{ "status": "SKIP" }] },
       "verdict": "SKIP"
+    },
+    {
+      "why": "an infrastructure failure is its own verdict, not ERROR",
+      "result": {
+        "test": "/dom/infra.html",
+        "status": "INFRA",
+        "message": "renderer unavailable: renderer process budget exhausted",
+        "subtests": []
+      },
+      "verdict": "INFRA"
+    },
+    {
+      "why": "a file whose retries disagree is flaky, not a regression",
+      "result": {
+        "test": "/dom/flaky.html",
+        "status": "FLAKY",
+        "message": "assert_equals: expected 1 got 2",
+        "subtests": []
+      },
+      "verdict": "FLAKY"
+    }
+  ],
+  "regression_cases": [
+    {
+      "why": "the renderer budget is infrastructure, not a test result",
+      "infra": "renderer unavailable: renderer process budget exhausted",
+      "cause": "renderer process budget exhausted"
+    },
+    {
+      "why": "another renderer-unavailable message stays infrastructure",
+      "infra": "renderer unavailable: renderer vanished",
+      "cause": "renderer unavailable"
+    },
+    {
+      "why": "a navigation failure from an unhealthy browser is infrastructure",
+      "infra": "navigation failed: Failed",
+      "needs_unhealthy": true,
+      "cause": "navigation failed"
+    },
+    {
+      "why": "a dead harness process is infrastructure",
+      "infra": "the harness process died while this file ran",
+      "cause": "harness process died"
+    },
+    {
+      "why": "a file past the harness wall-clock budget is a TIMEOUT, not infrastructure",
+      "infra": "harness budget elapsed",
+      "cause": null
+    },
+    {
+      "why": "a file the watchdog cut is a TIMEOUT, not infrastructure",
+      "infra": "the harness attempt timed out while this file ran",
+      "cause": null
+    },
+    {
+      "why": "three identical retry failures keep the failure status",
+      "retries": ["FAIL", "FAIL", "FAIL"],
+      "outcome": "FAIL"
+    },
+    {
+      "why": "one passing retry makes the file flaky",
+      "retries": ["FAIL", "PASS"],
+      "outcome": "FLAKY"
+    },
+    {
+      "why": "two different failing retries make the file flaky",
+      "retries": ["FAIL", "ERROR"],
+      "outcome": "FLAKY"
     }
   ]
 }

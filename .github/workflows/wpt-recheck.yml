@@ -1,4 +1,4 @@
-name: WPT recheck
+name: WPT issues
 
 on:
   workflow_run:
@@ -14,19 +14,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  recheck:
-    name: wpt recheck
+  report:
+    name: wpt issues
     if: ${{ github.event.workflow_run.event == 'push' }}
     permissions:
       actions: read
       contents: read
       issues: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      RUN_ID: ${{ github.event.workflow_run.id }}
       SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
       - uses: actions/checkout@v7
@@ -40,141 +39,57 @@ jobs:
           path: diff
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
-      - name: Decide whether there is anything to recheck
-        id: select
+      - name: File the issues
         if: ${{ steps.diff.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os
-          with open("diff/regressions.json", encoding="utf-8") as handle:
-              diff = json.load(handle)
-          relevant = (
-              diff.get("sha") == os.environ["SHA"]
-              and diff.get("comparable")
-              and (diff.get("regressions") or diff.get("new_timeouts"))
-          )
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"relevant={'true' if relevant else 'false'}\n")
-              out.write(f"previous={diff.get('previous_sha') or ''}\n")
-          PY
-      - uses: actions/download-artifact@v8
-        if: ${{ steps.select.outputs.relevant == 'true' }}
-        with:
-          pattern: wpt-report-*
-          path: reports
-          merge-multiple: true
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-      - name: Select the harness-lane files
-        id: paths
-        if: ${{ steps.select.outputs.relevant == 'true' }}
-        run: |
-          set -euo pipefail
-          python3 tools/wpt/cli.py regression-paths --diff diff/regressions.json --reports reports > paths.txt
-          count="$(wc -l < paths.txt)"
-          echo "rechecking $count harness-lane files"
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-      - name: WPT checkout (pinned, shallow)
-        if: ${{ steps.paths.outputs.count != '' && steps.paths.outputs.count != '0' }}
-        run: git submodule update --init --depth 1 third_party/wpt
-      - uses: astral-sh/setup-uv@v10.3.3
-        if: ${{ steps.paths.outputs.count != '' && steps.paths.outputs.count != '0' }}
-      - name: WPT revision
-        id: wpt
-        if: ${{ steps.paths.outputs.count != '' && steps.paths.outputs.count != '0' }}
-        run: echo "rev=$(git -C third_party/wpt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
-        if: ${{ steps.paths.outputs.count != '' && steps.paths.outputs.count != '0' }}
-        with:
-          path: third_party/wpt/_venv3
-          key: wpt-venv-${{ runner.os }}-${{ steps.wpt.outputs.rev }}
-      - uses: actions/download-artifact@v8
-        if: ${{ steps.paths.outputs.count != '' && steps.paths.outputs.count != '0' }}
-        with:
-          name: wpt-harness-bin
-          path: new
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v8
-        if: ${{ steps.paths.outputs.count != '' && steps.paths.outputs.count != '0' }}
-        with:
-          name: wpt-manifest
-          path: wpt-manifest
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-      - name: Rerun twice at each commit
-        if: ${{ steps.paths.outputs.count != '' && steps.paths.outputs.count != '0' }}
-        env:
-          PREVIOUS: ${{ steps.select.outputs.previous }}
-          WPT_REPORT_BIN: ${{ github.workspace }}/reports/wpt-report
-        run: |
-          set -euo pipefail
-          chmod +x reports/wpt-report
-          cp wpt-manifest/MANIFEST.json third_party/wpt/MANIFEST.json
-          mapfile -t paths < paths.txt
-          rerun() {
-            chmod +x "$1/wpt-harness"
-            python3 tools/wpt/cli.py run in-process "${paths[@]}" \
-              --fast-binary "$PWD/$1/wpt-harness" --shards 3 --shard 1-3 --workers 3 \
-              --report "$PWD/recheck-$2.json" \
-              || echo "::warning::recheck $2 exited $?"
-          }
-          rerun new new-1
-          rerun new new-2
-          baseline=""
-          if [[ -n "$PREVIOUS" ]]; then
-            for workflow in wpt.yml ci.yml; do
-              for run in $(gh run list --repo "$REPO" --workflow "$workflow" --commit "$PREVIOUS" --event push \
-                --json databaseId --jq '.[].databaseId' || true); do
-                if gh run download "$run" --repo "$REPO" -n wpt-harness-bin -D old; then
-                  baseline="$run"
-                  break 2
-                fi
-              done
-            done
-          fi
-          if [[ -n "$baseline" ]]; then
-            rerun old old-1
-            rerun old old-2
-          else
-            echo "::warning::no wpt-harness-bin for ${PREVIOUS:-the previous commit}; the baseline is not rechecked"
-          fi
-      - name: Classify and file the issue
-        if: ${{ !cancelled() && steps.select.outputs.relevant == 'true' }}
         env:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
+          regression_label="wpt-regression"
+          regression_number="$(gh issue list --repo "$REPO" --label "$regression_label" --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [[ -n "$regression_number" ]]; then
+            gh issue view "$regression_number" --repo "$REPO" --json body --jq .body > previous-issue.md
+          fi
           flaky_label="wpt-flaky"
           flaky_number="$(gh issue list --repo "$REPO" --label "$flaky_label" --state open --limit 1 --json number --jq '.[0].number // empty')"
           if [[ -n "$flaky_number" ]]; then
             gh issue view "$flaky_number" --repo "$REPO" --json body --jq .body > flaky-body.md
           fi
-          python3 tools/wpt/cli.py regression-issue --diff diff/regressions.json --reports reports \
-            --new recheck-new-1.json recheck-new-2.json \
-            --old recheck-old-1.json recheck-old-2.json \
+          python3 tools/wpt/cli.py regression-issue --diff diff/regressions.json \
             --repo-url "$REPO_URL" --run-url "$RUN_URL" \
-            --flaky-body flaky-body.md --flaky-out flaky.md --date "$(date -u +%F)" \
-            --summary-out summary.md --out issue.md
-          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+            --previous-body previous-issue.md \
+            --out issue.md --state-out issue-state \
+            --flaky-body flaky-body.md --flaky-out flaky.md \
+            --flaky-state-out flaky-state \
+            --date "$(date -u +%F)"
+          cat issue.md >> "$GITHUB_STEP_SUMMARY"
+          gh label create "$regression_label" --repo "$REPO" --force --color b60205 --description "WPT regressions found on main"
+          state="$(cat issue-state)"
+          if [[ "$state" == "close" ]]; then
+            if [[ -n "$regression_number" ]]; then
+              gh issue edit "$regression_number" --repo "$REPO" --body-file issue.md
+              gh issue comment "$regression_number" --repo "$REPO" \
+                --body "No verified WPT regressions or infrastructure failures remain at ${SHA:0:8}; closing."
+              gh issue close "$regression_number" --repo "$REPO"
+            fi
+          elif [[ -n "$regression_number" ]]; then
+            gh issue edit "$regression_number" --repo "$REPO" --body-file issue.md
+          else
+            gh issue create --repo "$REPO" --title "WPT regressions on main" --label "$regression_label" --body-file issue.md
+          fi
           if [[ -f flaky.md ]]; then
-            if [[ -n "$flaky_number" ]]; then
+            flaky_state="$(cat flaky-state)"
+            if [[ "$flaky_state" == "close" ]]; then
+              if [[ -n "$flaky_number" ]]; then
+                gh issue comment "$flaky_number" --repo "$REPO" \
+                  --body "No flaky WPT test has been seen in the last 7 days at ${SHA:0:8}; closing."
+                gh issue close "$flaky_number" --repo "$REPO"
+              fi
+            elif [[ -n "$flaky_number" ]]; then
               gh issue edit "$flaky_number" --repo "$REPO" --body-file flaky.md
             else
               gh label create "$flaky_label" --repo "$REPO" --force --color fbca04 --description "Nondeterministic WPT tests on main"
               gh issue create --repo "$REPO" --title "Flaky WPT tests" --label "$flaky_label" --body-file flaky.md
             fi
-          fi
-          if [[ ! -f issue.md ]]; then
-            exit 0
-          fi
-          label="wpt-regression"
-          gh label create "$label" --repo "$REPO" --force --color b60205 --description "WPT regressions found on main"
-          number="$(gh issue list --repo "$REPO" --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')"
-          if [[ -n "$number" ]]; then
-            gh issue comment "$number" --repo "$REPO" --body-file issue.md
-          else
-            gh issue create --repo "$REPO" --title "WPT regressions at ${SHA:0:8}" --label "$label" --body-file issue.md
           fi

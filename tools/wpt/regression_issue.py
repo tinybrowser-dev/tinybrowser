@@ -1,60 +1,46 @@
-"""Regression issue for a `main` run: context from the chunk reports, and a
-verdict from rerunning the regressed harness-lane files twice at the new and
-twice at the previous commit."""
+"""Classify infrastructure failures and maintain the two WPT issues.
+
+The runner writes one issue body from the published regression diff: verified
+regressions, a grouped infrastructure section, and a hidden data line. The
+flaky issue is one table with a data line; rows unseen for 7 days are pruned.
+The module also owns the exact infrastructure-cause table and the retry-status
+fold, so the runner and the issue renderer cannot disagree.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 from dataclasses import dataclass
+from datetime import date as Date
+from datetime import timedelta
 from enum import Enum
 from pathlib import Path
 
-HARNESS_REPORT_PREFIX = "wpt-report-harness-"
 MESSAGE_CHARS = 160
-LISTED_FILES = 50
-MAX_RERUN_FILES = 150
+LISTED_REGRESSIONS = 50
+GROUP_EXAMPLES = 3
+FLAKY_RETENTION_DAYS = 7
 PASSING = ("PASS", "OK")
-UNKNOWN = "SKIP"
+ISSUE_DATA_PREFIX = "<!-- wpt-regression-data "
+ISSUE_DATA_SUFFIX = " -->"
+FLAKY_DATA_PREFIX = "<!-- wpt-flaky-data "
+FLAKY_DATA_SUFFIX = " -->"
+
+INFRA_CAUSES = (
+    ("the harness process died while this file ran", "harness process died"),
+)
+INFRA_RENDERER_PREFIX = "renderer unavailable: "
+INFRA_REASON = "renderer unavailable"
+NAVIGATION_FAILURE = ("navigation failed: Failed", "navigation failed")
+INFRA_STATUSES = ("INFRA",)
+RETRY_ATTEMPTS = 3
+RETRY_CAP = 100
 
 
 class Verdict(Enum):
     REGRESSION = "regression"
-    UNVERIFIED = "unverified"
     FLAKY = "flaky"
-    ALREADY_FAILING = "already failing"
-
-
-class Reason(Enum):
-    OTHER_LANE = "WebDriver or test262 lane; the recheck reruns the harness lane only"
-    TOO_MANY = (
-        f"more than {MAX_RERUN_FILES} regressed files; the recheck skipped the reruns"
-    )
-    NEW_RERUN_FAILED = "a rerun at the new commit skipped it or produced no result"
-    OLD_RERUN_FAILED = "no result at the previous commit (binary expired, missing, or failed, or the test was skipped)"
-
-
-@dataclass(frozen=True)
-class Classified:
-    verdict: Verdict
-    reason: Reason | None = None
-
-
-FILED = (Verdict.REGRESSION, Verdict.UNVERIFIED)
-ORDER = (Verdict.REGRESSION, Verdict.UNVERIFIED, Verdict.FLAKY, Verdict.ALREADY_FAILING)
-TITLES = {
-    Verdict.REGRESSION: "Regressions: fail 2/2 at the new commit, pass 2/2 at the previous one",
-    Verdict.UNVERIFIED: "Unverified: could not be rerun",
-    Verdict.FLAKY: "Flaky: passed at least once in the reruns",
-    Verdict.ALREADY_FAILING: "Already failing: fail 2/2 at both commits (the previous CI run passed by chance)",
-}
-
-
-@dataclass(frozen=True)
-class Entry:
-    test: str
-    subtest: str
-    status: str
 
 
 @dataclass(frozen=True)
@@ -64,151 +50,252 @@ class Context:
     message: str
 
 
-Outcomes = dict[tuple[str, str], str]
-
-
-def load_entries(diff: dict) -> list[Entry]:
-    rows = list(diff.get("regressions") or []) + list(diff.get("new_timeouts") or [])
-    return [
-        Entry(row["test"], row.get("subtest", ""), row.get("status", "FAIL"))
-        for row in rows
-    ]
-
-
-def read_results(path: Path) -> list[dict]:
-    with path.open(encoding="utf-8") as handle:
-        return json.load(handle).get("results") or []
-
-
-def read_rerun(path: Path) -> Outcomes | None:
-    try:
-        return outcomes(read_results(path))
-    except (OSError, ValueError, KeyError):
-        return None
-
-
-def outcomes(results: list[dict]) -> Outcomes:
-    table: Outcomes = {}
-    for result in results:
-        test = result["test"]
-        table[(test, "")] = result["status"]
-        for subtest in result.get("subtests") or []:
-            table[(test, subtest["name"])] = subtest["status"]
-    return table
-
-
 def first_line(text: str) -> str:
     line = text.strip().splitlines()[0] if text.strip() else ""
     return line if len(line) <= MESSAGE_CHARS else line[: MESSAGE_CHARS - 1] + "…"
 
 
-def context_of(result: dict, chunk: str, regressed: set[str]) -> Context:
-    message = ""
+def infra_cause(message: str) -> str | None:
+    line = first_line(message)
+    if not line:
+        return None
+    if line == "renderer unavailable: renderer process budget exhausted":
+        return "renderer process budget exhausted"
+    if line.startswith(INFRA_RENDERER_PREFIX):
+        return INFRA_REASON
+    for prefix, reason in INFRA_CAUSES:
+        if line == prefix:
+            return reason
+    return None
+
+
+def navigation_cause(message: str) -> str | None:
+    line = first_line(message)
+    return NAVIGATION_FAILURE[1] if line == NAVIGATION_FAILURE[0] else None
+
+
+def retry_outcome(statuses: list[str]) -> str:
+    if not statuses:
+        return "ERROR"
+    first = statuses[0]
+    if all(status == first for status in statuses):
+        return first
+    return "FLAKY"
+
+
+def result_verdict(result: dict) -> str:
+    status = result.get("status", "")
+    if status in ("INFRA", "FLAKY", "SKIP"):
+        return status
+    expected = result.get("expected")
+    if status in ("TIMEOUT", "ERROR", "CRASH"):
+        return "PASS" if expected == status else status
+    if status == "FAIL" and expected != "FAIL":
+        return "FAIL"
+    if unexpected_subs(result.get("subtests") or []):
+        return "FAIL"
+    if status in PASSING or any(
+        subtest.get("status") in PASSING for subtest in result.get("subtests") or []
+    ):
+        return "PASS"
+    return "SKIP"
+
+
+def merged_retry_status(attempts: list[dict]) -> str:
+    verdicts = [result_verdict(attempt) for attempt in attempts]
+    filtered = [status for status in verdicts if status != "INFRA"]
+    outcome = retry_outcome(filtered or verdicts)
+    if outcome in ("FAIL", "TIMEOUT", "ERROR", "CRASH", "INFRA", "FLAKY"):
+        return outcome
+    return attempts[-1].get("status", outcome)
+
+
+def is_expected(entry: dict) -> bool:
+    status = entry.get("status")
+    if status in (entry.get("known_intermittent") or []):
+        return True
+    expected = entry.get("expected")
+    if expected is None:
+        return True
+    return status == expected
+
+
+def unexpected_subs(subtests: list) -> list[dict]:
+    return [s for s in subtests if s.get("status") != "SKIP" and not is_expected(s)]
+
+
+def needs_retry(result: dict, include_timeout: bool = True) -> bool:
+    status = result.get("status", "ERROR")
+    if status in ("SKIP", "INFRA", "FLAKY"):
+        return False
+    if infra_cause(result.get("message") or "") is not None:
+        return False
+    if any(
+        infra_cause(subtest.get("message") or "") is not None
+        for subtest in result.get("subtests") or []
+    ):
+        return False
+    if status in ("TIMEOUT", "EXTERNAL-TIMEOUT"):
+        return include_timeout
+    if status in ("ERROR", "CRASH"):
+        return True
+    expected = result.get("expected")
+    if expected is not None and status != expected:
+        return True
     for subtest in result.get("subtests") or []:
-        if subtest["name"] in regressed and subtest.get("message"):
-            message = subtest["message"]
-            break
-    if not message:
-        message = result.get("message") or ""
-    return Context(chunk, result["status"], first_line(message))
+        sub_status = subtest.get("status")
+        if sub_status in ("SKIP", "PASS"):
+            continue
+        sub_expected = subtest.get("expected")
+        if sub_expected is not None and sub_status != sub_expected:
+            return True
+    return False
 
 
-def chunk_contexts(reports: Path, entries: list[Entry]) -> dict[str, Context]:
-    regressed: dict[str, set[str]] = {}
-    for entry in entries:
-        regressed.setdefault(entry.test, set()).add(entry.subtest)
-    contexts: dict[str, Context] = {}
-    for path in sorted(reports.glob("*.json")):
-        chunk = path.stem.removeprefix("wpt-report-")
-        for result in read_results(path):
-            if result["test"] in regressed:
-                contexts[result["test"]] = context_of(
-                    result, chunk, regressed[result["test"]]
-                )
-    return contexts
+def normalize_status(result: dict, *, browser_unavailable: bool = False) -> str:
+    status = result.get("status", "")
+    if status in INFRA_STATUSES:
+        return "INFRA"
+    cause = infra_cause(result.get("message") or "")
+    if cause is None and browser_unavailable:
+        cause = navigation_cause(result.get("message") or "")
+    if cause is not None:
+        result["infra_cause"] = cause
+        result["status"] = "INFRA"
+        return "INFRA"
+    for subtest in result.get("subtests") or []:
+        cause = infra_cause(subtest.get("message") or "")
+        if cause is not None:
+            result["infra_cause"] = cause
+            result["status"] = "INFRA"
+            return "INFRA"
+    return status
 
 
-def harness_lane_tests(reports: Path) -> set[str]:
-    tests: set[str] = set()
-    for path in reports.glob(f"{HARNESS_REPORT_PREFIX}*.json"):
-        tests.update(result["test"] for result in read_results(path))
-    return tests
+def browser_unavailable(results: list[dict]) -> bool:
+    return any(infra_cause(result.get("message") or "") for result in results)
 
 
-def rerun_path(test: str) -> str:
-    return test.split("?", 1)[0].lstrip("/")
-
-
-def rerun_paths(entries: list[Entry], harness_tests: set[str]) -> list[str]:
-    paths = sorted(
-        {rerun_path(entry.test) for entry in entries if entry.test in harness_tests}
+def normalize_report(path: Path, chunk: str) -> list[dict]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    results = data.get("results") or []
+    unavailable = browser_unavailable(results)
+    for result in results:
+        result["chunk"] = chunk
+        normalize_status(result, browser_unavailable=unavailable)
+    path.write_text(
+        json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n",
+        encoding="utf-8",
     )
-    return paths if len(paths) <= MAX_RERUN_FILES else []
+    return results
 
 
-def is_failing(status: str) -> bool:
-    return status not in PASSING
+def health_findings(results: list[dict]) -> list[dict]:
+    findings: dict[tuple[str, str], list[str]] = {}
+    for result in results:
+        if result.get("status") != "INFRA":
+            continue
+        chunk = result.get("chunk") or ""
+        cause = result.get("infra_cause") or infra_cause(result.get("message") or "")
+        cause = cause or "infrastructure failure"
+        findings.setdefault((chunk, cause), []).append(result.get("test") or "?")
+    return [
+        {"chunk": chunk, "message": message, "tests": sorted(tests)}
+        for (chunk, message), tests in sorted(
+            findings.items(), key=lambda item: (-len(item[1]), item[0])
+        )
+    ]
 
 
-def rerun_status(run: Outcomes | None, entry: Entry) -> str | None:
-    if run is None:
-        return None
-    file_status = run.get((entry.test, ""))
-    if file_status is None:
-        return None
-    status = run.get((entry.test, entry.subtest))
-    if status is None:
-        status = file_status if is_failing(file_status) else None
-    return None if status == UNKNOWN else status
+def health_line(findings: list[dict]) -> str:
+    parts = []
+    for finding in findings[:5]:
+        examples = ", ".join(finding["tests"][:GROUP_EXAMPLES])
+        parts.append(f"{finding['message']} ×{len(finding['tests'])} (e.g. {examples})")
+    return "; ".join(parts)
 
 
-def entry_verdict(
-    entry: Entry, new_runs: list[Outcomes | None], old_runs: list[Outcomes | None]
-) -> Classified:
-    new = [rerun_status(run, entry) for run in new_runs]
-    if not new or None in new:
-        return Classified(Verdict.UNVERIFIED, Reason.NEW_RERUN_FAILED)
-    if not all(is_failing(status) for status in new if status is not None):
-        return Classified(Verdict.FLAKY)
-    old = [rerun_status(run, entry) for run in old_runs]
-    if not old or None in old:
-        return Classified(Verdict.UNVERIFIED, Reason.OLD_RERUN_FAILED)
-    failing_old = [is_failing(status) for status in old if status is not None]
-    if not any(failing_old):
-        return Classified(Verdict.REGRESSION)
-    if all(failing_old):
-        return Classified(Verdict.ALREADY_FAILING)
-    return Classified(Verdict.FLAKY)
+def health_limit(findings: list[dict]) -> int:
+    return sum(len(finding["tests"]) for finding in findings)
 
 
-def file_verdicts(
-    entries: list[Entry],
-    harness_tests: set[str],
-    rerun: bool,
-    new_runs: list[Outcomes | None],
-    old_runs: list[Outcomes | None],
-) -> dict[str, Classified]:
-    verdicts: dict[str, Classified] = {}
-    for entry in entries:
-        if entry.test not in harness_tests:
-            classified = Classified(Verdict.UNVERIFIED, Reason.OTHER_LANE)
-        elif not rerun:
-            classified = Classified(Verdict.UNVERIFIED, Reason.TOO_MANY)
+@dataclass(frozen=True)
+class IssueRecord:
+    status: str
+    chunk: str
+    message: str
+    subtests: tuple[str, ...]
+
+
+def issue_record_dict(record: IssueRecord) -> dict:
+    return {
+        "status": record.status,
+        "chunk": record.chunk,
+        "message": record.message,
+        "subtests": list(record.subtests),
+    }
+
+
+def read_issue_data(body: str) -> dict[str, IssueRecord]:
+    for line in body.splitlines():
+        if not line.startswith(ISSUE_DATA_PREFIX):
+            continue
+        if not line.endswith(ISSUE_DATA_SUFFIX):
+            continue
+        raw = json.loads(line[len(ISSUE_DATA_PREFIX) : -len(ISSUE_DATA_SUFFIX)])
+        records: dict[str, IssueRecord] = {}
+        for test, record in (raw.get("entries") or {}).items():
+            records[test] = IssueRecord(
+                status=record.get("status", ""),
+                chunk=record.get("chunk", ""),
+                message=record.get("message", ""),
+                subtests=tuple(record.get("subtests") or ()),
+            )
+        return records
+    return {}
+
+
+def records_from_diff(diff: dict) -> dict[str, IssueRecord]:
+    grouped: dict[str, list[str]] = {}
+    file_status: dict[str, str] = {}
+    for failure in diff.get("regressions") or []:
+        test = failure["test"]
+        if failure.get("subtest"):
+            grouped.setdefault(test, []).append(failure["subtest"])
         else:
-            classified = entry_verdict(entry, new_runs, old_runs)
-        current = verdicts.get(entry.test)
-        if current is None or ORDER.index(classified.verdict) < ORDER.index(
-            current.verdict
-        ):
-            verdicts[entry.test] = classified
-    return verdicts
+            file_status[test] = failure.get("status", "")
+    records: dict[str, IssueRecord] = {}
+    for failure in diff.get("regressions") or []:
+        test = failure["test"]
+        if test in records:
+            continue
+        records[test] = IssueRecord(
+            status=file_status.get(test, failure.get("status", "")),
+            chunk=failure.get("chunk", ""),
+            message=first_line(failure.get("message", "")),
+            subtests=tuple(sorted(grouped.get(test, ()))),
+        )
+    return records
 
 
-def render(
+def merge_issue_records(
+    previous: dict[str, IssueRecord],
+    current: dict[str, IssueRecord],
+    fixes: set[str],
+) -> dict[str, IssueRecord]:
+    merged = {
+        test: record
+        for test, record in previous.items()
+        if test not in fixes or test in current
+    }
+    merged.update(current)
+    return merged
+
+
+def render_issue(
+    records: dict[str, IssueRecord],
+    infra: list[dict],
     diff: dict,
-    entries: list[Entry],
-    contexts: dict[str, Context],
-    verdicts: dict[str, Classified],
     repo_url: str,
     run_url: str,
 ) -> str:
@@ -219,54 +306,68 @@ def render(
         lines.append(f"- Previous scored commit: `{previous}`")
         lines.append(f"- Commit range: {repo_url}/compare/{previous}...{sha}")
     lines.append(f"- Run: {run_url}")
-    lines.append("")
     lines.append(
-        "CI saw these files fail where the previous run passed. Each harness-lane file was then "
-        "rerun twice at each commit. Each line shows the file status, the regressed subtest count, "
-        "the CI chunk, and the first regressed failure message."
+        f"- Open: {len(records)} verified regressions; "
+        f"{health_limit(infra)} infrastructure results."
     )
-    subtests: dict[str, int] = {}
-    for entry in entries:
-        subtests[entry.test] = subtests.get(entry.test, 0) + (1 if entry.subtest else 0)
-    for verdict in ORDER:
-        tests = sorted(
-            test for test, value in verdicts.items() if value.verdict is verdict
-        )
-        if not tests:
-            continue
+    lines.append("")
+    lines.append(f"### Regressions verified by retry ({len(records)})")
+    if not records:
         lines.append("")
-        lines.append(f"### {TITLES[verdict]} ({len(tests)})")
-        for test in tests[:LISTED_FILES]:
-            parts = []
-            context = contexts.get(test)
-            if context is not None:
-                parts.append(context.file_status)
-            if subtests[test]:
-                parts.append(f"{subtests[test]} regressed subtests")
-            if context is not None:
-                parts.append(context.chunk)
-                if context.message:
-                    parts.append(f"`{context.message.replace('`', chr(39))}`")
-            reason = verdicts[test].reason
-            if reason is not None:
-                parts.append(f"unverified: {reason.value}")
-            lines.append(f"- `{test}`: {' · '.join(parts)}")
-        if len(tests) > LISTED_FILES:
-            lines.append(f"- and {len(tests) - LISTED_FILES} more; see the run.")
+        lines.append("None.")
+    for test in sorted(records)[:LISTED_REGRESSIONS]:
+        record = records[test]
+        parts = []
+        if record.status:
+            parts.append(record.status)
+        if record.subtests:
+            parts.append(f"{len(record.subtests)} regressed subtests")
+        if record.chunk:
+            parts.append(record.chunk)
+        if record.message:
+            parts.append(f"`{record.message.replace('`', chr(39))}`")
+        lines.append(f"- `{test}`: {' · '.join(parts)}")
+    if len(records) > LISTED_REGRESSIONS:
+        lines.append(
+            f"- and {len(records) - LISTED_REGRESSIONS} more; the data line keeps every file."
+        )
+    lines.append("")
+    lines.append(f"### Harness health ({health_limit(infra)} infrastructure results)")
+    if not infra:
+        lines.append("")
+        lines.append("No infrastructure failures at this commit.")
+    else:
+        lines.append("")
+        lines.append("| Results | CI chunk | Cause | Example files |")
+        lines.append("| ---: | --- | --- | --- |")
+        for finding in infra:
+            examples = ", ".join(
+                f"`{test}`" for test in finding["tests"][:GROUP_EXAMPLES]
+            )
+            message = finding["message"].replace("|", "\\|").replace("`", "'")
+            lines.append(
+                f"| {len(finding['tests'])} | {finding['chunk'] or 'unknown'} | "
+                f"`{message}` | {examples} |"
+            )
     lines.append("")
     lines.append(
-        "The job summary of the run has the full diff. CI opens or updates this issue and closes nothing."
+        "CI edits this body in place after every scored `main` run and closes the issue "
+        "when no verified regression and no infrastructure failure remains."
+    )
+    data = {
+        "entries": {
+            test: issue_record_dict(record) for test, record in sorted(records.items())
+        }
+    }
+    lines.append("")
+    lines.append(
+        ISSUE_DATA_PREFIX + json.dumps(data, separators=(",", ":")) + ISSUE_DATA_SUFFIX
     )
     return "\n".join(lines) + "\n"
 
 
-def should_file(verdicts: dict[str, Classified]) -> bool:
-    return any(value.verdict in FILED for value in verdicts.values())
-
-
-FLAKY_DATA_PREFIX = "<!-- wpt-flaky-data "
-FLAKY_DATA_SUFFIX = " -->"
-FLAKY_VERDICTS = (Verdict.FLAKY, Verdict.ALREADY_FAILING)
+def issue_state(records: dict[str, IssueRecord], infra: list[dict]) -> str:
+    return "open" if records or infra else "close"
 
 
 @dataclass(frozen=True)
@@ -278,34 +379,62 @@ class FlakyRecord:
     message: str
 
 
+def flaky_record_from_dict(record: dict) -> FlakyRecord:
+    return FlakyRecord(
+        seen=int(record["seen"]),
+        first_sha=record["first_sha"],
+        last_sha=record["last_sha"],
+        last_date=record["last_date"],
+        message=record.get("message", ""),
+    )
+
+
+def flaky_record_dict(record: FlakyRecord) -> dict:
+    return {
+        "seen": record.seen,
+        "first_sha": record.first_sha,
+        "last_sha": record.last_sha,
+        "last_date": record.last_date,
+        "message": record.message,
+    }
+
+
 def read_flaky_data(body: str) -> dict[str, FlakyRecord]:
     for line in body.splitlines():
-        if line.startswith(FLAKY_DATA_PREFIX) and line.endswith(FLAKY_DATA_SUFFIX):
-            raw = json.loads(line[len(FLAKY_DATA_PREFIX) : -len(FLAKY_DATA_SUFFIX)])
-            return {test: FlakyRecord(**record) for test, record in raw.items()}
+        if not line.startswith(FLAKY_DATA_PREFIX):
+            continue
+        if not line.endswith(FLAKY_DATA_SUFFIX):
+            continue
+        raw = json.loads(line[len(FLAKY_DATA_PREFIX) : -len(FLAKY_DATA_SUFFIX)])
+        return {test: flaky_record_from_dict(record) for test, record in raw.items()}
     return {}
+
+
+def prune_flaky(
+    records: dict[str, FlakyRecord], today: str, days: int = FLAKY_RETENTION_DAYS
+) -> dict[str, FlakyRecord]:
+    cutoff = (Date.fromisoformat(today) - timedelta(days=days)).isoformat()
+    return {
+        test: record for test, record in records.items() if record.last_date >= cutoff
+    }
 
 
 def update_flaky(
     records: dict[str, FlakyRecord],
-    verdicts: dict[str, Classified],
-    contexts: dict[str, Context],
+    flaky: list[dict],
     sha: str,
     date: str,
 ) -> dict[str, FlakyRecord]:
     updated = dict(records)
-    for test, classified in verdicts.items():
-        if classified.verdict not in FLAKY_VERDICTS:
-            continue
-        context = contexts.get(test)
-        message = context.message if context is not None else ""
+    for failure in flaky:
+        test = failure["test"]
         previous = updated.get(test)
         updated[test] = FlakyRecord(
             seen=(previous.seen if previous else 0) + 1,
             first_sha=previous.first_sha if previous else sha,
             last_sha=sha,
             last_date=date,
-            message=message,
+            message=first_line(failure.get("message", "")),
         )
     return updated
 
@@ -317,13 +446,13 @@ def render_flaky(records: dict[str, FlakyRecord], repo_url: str) -> str:
     lines = [
         "## Flaky WPT tests on `main`",
         "",
-        "Each row is a file that CI reported as a regression, but that passed at least once when "
-        "the `WPT recheck` workflow reran it, or that failed at both commits on rerun although "
-        "the previous CI run passed it. Every flake is a timing or race bug in the engine or in "
-        "the harness. Fix the most frequent rows first, then delete the row from the data line "
-        "at the bottom.",
+        "Each row is a test that produced more than one outcome, either across the retries "
+        "inside a run or across the last ten scored runs. Every flake is a timing or race "
+        "bug in the engine or in the harness. Fix the most frequent rows first, then delete "
+        "the row from the data line at the bottom. A row not seen for 7 days is dropped "
+        "automatically.",
         "",
-        "| Seen | File | Last seen | Last failure |",
+        "| Seen | Test | Last seen | Last failure |",
         "| ---: | --- | --- | --- |",
     ]
     for test, record in ranked:
@@ -332,7 +461,7 @@ def render_flaky(records: dict[str, FlakyRecord], repo_url: str) -> str:
         lines.append(
             f"| {record.seen} | `{test}` | {record.last_date} {commit} | {message} |"
         )
-    data = {test: record.__dict__ for test, record in sorted(records.items())}
+    data = {test: flaky_record_dict(record) for test, record in sorted(records.items())}
     lines.append("")
     lines.append(
         FLAKY_DATA_PREFIX + json.dumps(data, separators=(",", ":")) + FLAKY_DATA_SUFFIX
@@ -340,157 +469,278 @@ def render_flaky(records: dict[str, FlakyRecord], repo_url: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def paths_main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="wpt regression-paths")
-    parser.add_argument("--diff", required=True, type=Path)
-    parser.add_argument("--reports", required=True, type=Path)
+def report_health_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wpt report-health")
+    parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--chunk", required=True)
+    parser.add_argument("--max-infra", required=True, type=int)
+    parser.add_argument("--summary-out", required=True, type=Path)
     ns = parser.parse_args(argv)
-    diff = json.loads(ns.diff.read_text(encoding="utf-8"))
-    for path in rerun_paths(load_entries(diff), harness_lane_tests(ns.reports)):
-        print(path)
+    results = normalize_report(ns.report, ns.chunk)
+    findings = health_findings(results)
+    total = health_limit(findings)
+    lines = [f"### {ns.chunk}: {total} infrastructure results"]
+    if findings:
+        lines.append("")
+        lines.append("| Results | Cause | Example files |")
+        lines.append("| ---: | --- | --- |")
+        for finding in findings:
+            examples = ", ".join(
+                f"`{test}`" for test in finding["tests"][:GROUP_EXAMPLES]
+            )
+            message = finding["message"].replace("|", "\\|")
+            lines.append(f"| {len(finding['tests'])} | `{message}` | {examples} |")
+    ns.summary_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if total > ns.max_infra:
+        print(
+            f"{ns.chunk}: {total} INFRA results ({health_line(findings)}); "
+            "the harness is unhealthy",
+            flush=True,
+        )
+        return 1
     return 0
 
 
 def issue_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="wpt regression-issue")
     parser.add_argument("--diff", required=True, type=Path)
-    parser.add_argument("--reports", required=True, type=Path)
-    parser.add_argument("--new", nargs="*", default=[], type=Path)
-    parser.add_argument("--old", nargs="*", default=[], type=Path)
     parser.add_argument("--repo-url", required=True)
     parser.add_argument("--run-url", required=True)
-    parser.add_argument("--summary-out", required=True, type=Path)
+    parser.add_argument("--previous-body", type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--state-out", required=True, type=Path)
     parser.add_argument("--flaky-body", required=True, type=Path)
     parser.add_argument("--flaky-out", required=True, type=Path)
+    parser.add_argument("--flaky-state-out", required=True, type=Path)
     parser.add_argument("--date", required=True)
     ns = parser.parse_args(argv)
     diff = json.loads(ns.diff.read_text(encoding="utf-8"))
-    entries = load_entries(diff)
-    harness_tests = harness_lane_tests(ns.reports)
-    rerun = bool(rerun_paths(entries, harness_tests))
-    new_runs = [read_rerun(path) for path in ns.new]
-    old_runs = [read_rerun(path) for path in ns.old]
-    verdicts = file_verdicts(entries, harness_tests, rerun, new_runs, old_runs)
-    contexts = chunk_contexts(ns.reports, entries)
-    body = render(diff, entries, contexts, verdicts, ns.repo_url, ns.run_url)
-    ns.summary_out.write_text(body, encoding="utf-8")
-    if any(value.verdict in FLAKY_VERDICTS for value in verdicts.values()):
-        previous_body = (
-            ns.flaky_body.read_text(encoding="utf-8") if ns.flaky_body.is_file() else ""
+    previous_body = ""
+    if ns.previous_body is not None and ns.previous_body.is_file():
+        previous_body = ns.previous_body.read_text(encoding="utf-8")
+    fixes = {failure["test"] for failure in diff.get("fixes") or []}
+    records = merge_issue_records(
+        read_issue_data(previous_body), records_from_diff(diff), fixes
+    )
+    grouped: dict[tuple[str, str], list[str]] = {}
+    for failure in diff.get("infra") or []:
+        grouped.setdefault(
+            (
+                failure.get("chunk", ""),
+                first_line(failure.get("message", "")) or "infrastructure failure",
+            ),
+            [],
+        ).append(failure["test"])
+    infra = [
+        {"chunk": chunk, "message": message, "tests": sorted(tests)}
+        for (chunk, message), tests in sorted(
+            grouped.items(), key=lambda item: (-len(item[1]), item[0])
         )
-        records = update_flaky(
-            read_flaky_data(previous_body), verdicts, contexts, diff["sha"], ns.date
+    ]
+    body = render_issue(records, infra, diff, ns.repo_url, ns.run_url)
+    ns.out.write_text(body, encoding="utf-8")
+    ns.state_out.write_text(issue_state(records, infra) + "\n", encoding="utf-8")
+    flaky_previous = ""
+    if ns.flaky_body.is_file():
+        flaky_previous = ns.flaky_body.read_text(encoding="utf-8")
+    if flaky_previous or diff.get("flaky"):
+        flaky_records = prune_flaky(read_flaky_data(flaky_previous), ns.date)
+        flaky_records = update_flaky(
+            flaky_records, diff.get("flaky") or [], diff["sha"], ns.date
         )
-        ns.flaky_out.write_text(render_flaky(records, ns.repo_url), encoding="utf-8")
-    if should_file(verdicts):
-        ns.out.write_text(body, encoding="utf-8")
-    else:
-        print("no regression reproduced on rerun")
+        ns.flaky_out.write_text(
+            render_flaky(flaky_records, ns.repo_url), encoding="utf-8"
+        )
+        state = "open" if flaky_records else "close"
+        ns.flaky_state_out.write_text(state + "\n", encoding="utf-8")
     return 0
 
 
 def selftest() -> None:
-    entry = Entry("/a.html", "x", "FAIL")
-    timeout = Entry("/b.html", "", "TIMEOUT")
-    failing: Outcomes = {
-        ("/a.html", ""): "OK",
-        ("/a.html", "x"): "FAIL",
-        ("/b.html", ""): "TIMEOUT",
-    }
-    passing: Outcomes = {
-        ("/a.html", ""): "OK",
-        ("/a.html", "x"): "PASS",
-        ("/b.html", ""): "OK",
-    }
-    regression = Classified(Verdict.REGRESSION)
-    assert entry_verdict(entry, [failing, failing], [passing, passing]) == regression
-    assert entry_verdict(timeout, [failing, failing], [passing, passing]) == regression
-    assert entry_verdict(entry, [failing, passing], [passing, passing]) == Classified(
-        Verdict.FLAKY
-    )
-    assert entry_verdict(entry, [failing, failing], [failing, failing]) == Classified(
-        Verdict.ALREADY_FAILING
-    )
-    assert entry_verdict(entry, [failing, failing], [failing, passing]) == Classified(
-        Verdict.FLAKY
-    )
-    assert entry_verdict(entry, [failing, failing], [passing, None]) == Classified(
-        Verdict.UNVERIFIED, Reason.OLD_RERUN_FAILED
-    )
-    assert entry_verdict(entry, [failing, None], [passing, passing]) == Classified(
-        Verdict.UNVERIFIED, Reason.NEW_RERUN_FAILED
-    )
-    file_ok_only: Outcomes = {("/a.html", ""): "OK"}
-    file_error: Outcomes = {("/a.html", ""): "ERROR"}
-    assert (
-        entry_verdict(entry, [failing, failing], [file_ok_only, passing]).verdict
-        is Verdict.UNVERIFIED
+    assert infra_cause("renderer unavailable: renderer process budget exhausted") == (
+        "renderer process budget exhausted"
     )
     assert (
-        entry_verdict(entry, [failing, failing], [file_error, file_error]).verdict
-        is Verdict.ALREADY_FAILING
+        infra_cause("renderer unavailable: renderer vanished") == "renderer unavailable"
     )
-    assert (
-        entry_verdict(entry, [file_error, file_error], [passing, passing]) == regression
+    assert infra_cause("navigation failed: Failed") is None
+    assert navigation_cause("navigation failed: Failed") == "navigation failed"
+    assert navigation_cause("renderer unavailable: renderer vanished") is None
+    assert infra_cause("the harness process died while this file ran") == (
+        "harness process died"
     )
-    skipped: Outcomes = {("/a.html", ""): "OK", ("/a.html", "x"): "SKIP"}
-    assert entry_verdict(entry, [failing, failing], [skipped, skipped]) == Classified(
-        Verdict.UNVERIFIED, Reason.OLD_RERUN_FAILED
-    )
-    assert (
-        entry_verdict(
-            timeout, [{("/b.html", ""): "SKIP"}] * 2, [passing, passing]
-        ).verdict
-        is Verdict.UNVERIFIED
-    )
-    assert file_verdicts(
-        [entry, Entry("/a.html", "y", "FAIL")],
-        {"/a.html"},
-        True,
-        [{**failing, ("/a.html", "y"): "PASS"}, {**failing, ("/a.html", "y"): "PASS"}],
-        [passing, passing],
-    ) == {"/a.html": regression}
-    assert file_verdicts([entry], set(), True, [], []) == {
-        "/a.html": Classified(Verdict.UNVERIFIED, Reason.OTHER_LANE)
+    assert infra_cause("harness budget elapsed") is None
+    assert infra_cause("the harness attempt timed out while this file ran") is None
+    assert infra_cause("assert_equals: expected 1 got 2") is None
+    assert infra_cause("") is None
+    assert retry_outcome(["FAIL", "FAIL", "FAIL"]) == "FAIL"
+    assert retry_outcome(["FAIL", "PASS"]) == "FLAKY"
+    assert retry_outcome(["FAIL", "ERROR"]) == "FLAKY"
+    assert retry_outcome(["TIMEOUT", "TIMEOUT"]) == "TIMEOUT"
+    assert retry_outcome([]) == "ERROR"
+    wpt_failing = {
+        "status": "OK",
+        "subtests": [{"status": "FAIL", "expected": "PASS"}],
     }
-    assert file_verdicts([entry], {"/a.html"}, False, [], []) == {
-        "/a.html": Classified(Verdict.UNVERIFIED, Reason.TOO_MANY)
+    wpt_expected_fail = {
+        "status": "OK",
+        "subtests": [{"status": "FAIL", "expected": "FAIL"}],
     }
-    assert rerun_paths([Entry("/c.html?x=1", "", "ERROR"), entry], {"/c.html?x=1"}) == [
-        "c.html"
-    ]
-    many = [
-        Entry(f"/{index}.html", "", "ERROR") for index in range(MAX_RERUN_FILES + 1)
-    ]
-    assert rerun_paths(many, {e.test for e in many}) == []
-    assert not should_file({"/a.html": Classified(Verdict.FLAKY)})
-    assert should_file({"/a.html": regression})
-    diff = {"sha": "new", "previous_sha": "old"}
-    contexts = {"/a.html": Context("harness-5", "OK", "assert `x`")}
-    body = render(diff, [entry], contexts, {"/a.html": regression}, "R", "U")
-    assert "- `/a.html`: OK · 1 regressed subtests · harness-5 · `assert 'x'`" in body
-    assert "R/compare/old...new" in body
+    assert result_verdict(wpt_failing) == "FAIL"
+    assert result_verdict(wpt_expected_fail) == "PASS"
+    assert merged_retry_status([wpt_failing, wpt_failing]) == "FAIL"
+    assert merged_retry_status([wpt_failing, wpt_expected_fail]) == "FLAKY"
+    assert merged_retry_status([{"status": "FAIL"}, {"status": "FAIL"}]) == "FAIL"
+    assert merged_retry_status([{"status": "FAIL"}, {"status": "PASS"}]) == "FLAKY"
+    assert merged_retry_status([{"status": "INFRA"}, {"status": "INFRA"}]) == "INFRA"
+    assert merged_retry_status([{"status": "PASS"}, {"status": "SKIP"}]) == "FLAKY"
+    assert not needs_retry({"status": "FAIL"})
+    assert needs_retry({"status": "FAIL", "expected": "PASS"})
+    assert not needs_retry({"status": "FAIL", "expected": "FAIL"})
+    assert needs_retry({"status": "ERROR"})
+    assert needs_retry({"status": "TIMEOUT"})
+    assert not needs_retry({"status": "TIMEOUT"}, include_timeout=False)
+    assert not needs_retry(
+        {"status": "ERROR", "message": "renderer unavailable: renderer vanished"}
+    )
+    assert not needs_retry(
+        {
+            "status": "ERROR",
+            "subtests": [
+                {
+                    "status": "FAIL",
+                    "message": "the harness process died while this file ran",
+                }
+            ],
+        }
+    )
+    assert needs_retry({"status": "ERROR", "message": "navigation failed: Failed"})
+    assert needs_retry({"status": "TIMEOUT", "message": "harness budget elapsed"})
+    assert not needs_retry({"status": "PASS"})
+    assert not needs_retry({"status": "INFRA"})
+    assert not needs_retry({"status": "FLAKY"})
+    assert needs_retry(
+        {
+            "status": "OK",
+            "subtests": [{"name": "x", "status": "FAIL", "expected": "PASS"}],
+        }
+    )
+    assert not needs_retry(
+        {
+            "status": "OK",
+            "subtests": [{"name": "x", "status": "FAIL", "expected": "FAIL"}],
+        }
+    )
+
     result = {
         "test": "/a.html",
-        "status": "OK",
-        "message": None,
-        "subtests": [
-            {"name": "w", "status": "FAIL", "message": "old failure"},
-            {"name": "x", "status": "FAIL", "message": "new failure"},
-        ],
+        "status": "ERROR",
+        "message": "renderer unavailable: renderer process budget exhausted",
+        "subtests": [],
     }
-    assert context_of(result, "harness-1", {"x"}).message == "new failure"
-    flaky = {
-        "/a.html": Classified(Verdict.FLAKY),
-        "/b.html": regression,
-        "/c.html": Classified(Verdict.ALREADY_FAILING),
+    assert normalize_status(result) == "INFRA"
+    assert result["infra_cause"] == "renderer process budget exhausted"
+    navigation = {
+        "test": "/nav.html",
+        "status": "ERROR",
+        "message": "navigation failed: Failed",
+        "subtests": [],
     }
-    first = update_flaky({}, flaky, contexts, "sha1", "2026-12-07")
-    assert (
-        set(first) == {"/a.html", "/c.html"}
-        and first["/a.html"].message == "assert `x`"
+    healthy = dict(navigation)
+    assert normalize_status(healthy) == "ERROR"
+    assert "infra_cause" not in healthy
+    unavailable = dict(navigation)
+    assert normalize_status(unavailable, browser_unavailable=True) == "INFRA"
+    assert unavailable["infra_cause"] == "navigation failed"
+    timeout = {
+        "test": "/slow.html",
+        "status": "TIMEOUT",
+        "message": "harness budget elapsed",
+        "subtests": [],
+    }
+    assert normalize_status(timeout, browser_unavailable=True) == "TIMEOUT"
+    assert "infra_cause" not in timeout
+    assert not browser_unavailable([navigation, timeout])
+    assert browser_unavailable([timeout, result])
+    findings = health_findings(
+        [
+            {**result, "chunk": "harness-5"},
+            {**result, "test": "/b.html", "chunk": "harness-5"},
+            {
+                "test": "/c.html",
+                "status": "ERROR",
+                "message": "assert_equals",
+                "chunk": "harness-2",
+                "subtests": [],
+            },
+        ]
     )
+    assert findings == [
+        {
+            "chunk": "harness-5",
+            "message": "renderer process budget exhausted",
+            "tests": ["/a.html", "/b.html"],
+        }
+    ]
+    assert health_limit(findings) == 2
+    assert "renderer process budget exhausted ×2" in health_line(findings)
+
+    diff = {
+        "sha": "new",
+        "previous_sha": "old",
+        "regressions": [
+            {
+                "test": "/a.html",
+                "subtest": "x",
+                "status": "FAIL",
+                "chunk": "harness-5",
+                "message": "assert `x`",
+            },
+            {
+                "test": "/a.html",
+                "subtest": "",
+                "status": "OK",
+                "chunk": "harness-5",
+                "message": "assert `x`",
+            },
+            {
+                "test": "/b.html",
+                "subtest": "",
+                "status": "FAIL",
+                "chunk": "harness-2",
+                "message": "",
+            },
+        ],
+        "fixes": [{"test": "/b.html", "subtest": "", "status": "FAIL"}],
+        "infra": [],
+        "flaky": [],
+    }
+    records = records_from_diff(diff)
+    assert set(records) == {"/a.html", "/b.html"}
+    assert records["/a.html"].subtests == ("x",)
+    merged = merge_issue_records(
+        {"/old.html": IssueRecord("FAIL", "", "", ()), "/b.html": records["/b.html"]},
+        records,
+        {"/b.html"},
+    )
+    assert set(merged) == {"/a.html", "/b.html", "/old.html"}
+    body = render_issue(merged, [], diff, "R", "U")
+    assert read_issue_data(body) == merged
+    assert "R/compare/old...new" in body
+    assert "- `/a.html`: OK · 1 regressed subtests · harness-5 · `assert 'x'`" in body
+    assert issue_state(merged, []) == "open"
+    assert issue_state({}, []) == "close"
+    assert issue_state({}, findings) == "open"
+    assert (
+        "| 2 | harness-5 | `renderer process budget exhausted` | `/a.html`, `/b.html` |"
+        in (render_issue({}, findings, diff, "R", "U"))
+    )
+
+    flaky = [
+        {"test": "/a.html", "status": "FLAKY", "message": "assert `x`"},
+        {"test": "/c.html", "status": "FLAKY", "message": "boom"},
+    ]
+    first = update_flaky({}, flaky, "sha1", "2026-12-07")
     flaky_body = render_flaky(first, "R")
     assert read_flaky_data(flaky_body) == first
     assert (
@@ -499,14 +749,29 @@ def selftest() -> None:
     )
     second = update_flaky(
         read_flaky_data(flaky_body),
-        {"/a.html": Classified(Verdict.FLAKY)},
-        {},
+        [{"test": "/a.html", "status": "FLAKY", "message": "assert `x`"}],
         "sha2",
         "2026-12-08",
     )
-    assert second["/a.html"] == FlakyRecord(2, "sha1", "sha2", "2026-12-08", "")
-    assert render_flaky(second, "R").index("`/a.html`") < render_flaky(
-        second, "R"
-    ).index("`/c.html`")
+    assert second["/a.html"] == FlakyRecord(
+        2, "sha1", "sha2", "2026-12-08", "assert `x`"
+    )
+    stale = FlakyRecord(3, "old", "old", "2026-12-01", "old failure")
+    fresh = FlakyRecord(1, "new", "new", "2026-12-08", "new failure")
+    pruned = prune_flaky({"/stale.html": stale, "/fresh.html": fresh}, "2026-12-11")
+    assert set(pruned) == {"/fresh.html"}
+
+    cases = json.loads(
+        Path(__file__).with_name("verdict-cases.json").read_text(encoding="utf-8")
+    )
+    for case in cases.get("regression_cases") or []:
+        if "infra" in case and case.get("needs_unhealthy"):
+            assert infra_cause(case["infra"]) is None, case["why"]
+            assert navigation_cause(case["infra"]) == case["cause"], case["why"]
+        elif "infra" in case:
+            assert infra_cause(case["infra"]) == case["cause"], case["why"]
+        if "retries" in case:
+            assert retry_outcome(case["retries"]) == case["outcome"], case["why"]
+
     assert first_line("one\ntwo") == "one"
     assert len(first_line("x" * 500)) == MESSAGE_CHARS

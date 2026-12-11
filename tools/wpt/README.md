@@ -255,16 +255,19 @@ comes from the pinned revision's corpus, and a test that never reports counts as
 not passing. Without the map the denominator is only what reported. The CI score
 job fetches the map and warns instead of failing when wpt.fyi is unavailable.
 
-`publish --record run.json --data DIR` turns that record into the files the
-public dashboard reads. `latest.json` is the record without its failure list.
-`index.json` holds one entry per run, which is the history chart.
-`regressions.json` holds the failure-list set difference against the previous
-run. `failures.jsonl.gz` holds the list itself, since a full run has ~100k rows
+`publish --record run.json --data DIR` adds the run to `history.jsonl.gz`, which
+keeps the last ten scored runs: commit, date, the files the run measured, and
+its failures. `regressions.json` is the difference against that window, so a
+file that failed in any of the ten is flaky rather than a new regression, and a
+commit did not fall only because the previous run was unlucky. A failure in a
+file no run of the window measured is newly measured, not a regression. A
+different WPT revision starts a fresh window, and publish says the diff is
+incomparable instead of reporting phantom fixes. `latest.json` is the record
+without its failure and infrastructure lists, `index.json` is the history chart,
+and `failures.jsonl.gz` holds the failure list because a full run has ~100k rows
 and a JSON member that size would make every commit huge. Publish also gives
 every index point at the current WPT revision the same corpus denominator. An
-older point then cannot show a fall that only changed the denominator. A WPT pin
-bump makes the diff incomparable, and publish says so instead of reporting
-phantom fixes.
+older point then cannot show a fall that only changed the denominator.
 
 ## CI workflows
 
@@ -286,28 +289,32 @@ Four workflows split fast feedback, conformance, and platform checks:
   (pull requests from forks get a read-only token and no secrets).
 
 On pushes to `main`, `wpt.yml` publishes the record to
-`tinybrowser-dev/tinybrowser-wpt-results`. When the diff names regressions,
-`wpt: score & publish` uploads it as the `wpt-regressions` artifact, even when
-a newer push cancels the run.
+`tinybrowser-dev/tinybrowser-wpt-results`. Each harness and WebDriver chunk
+retries a file whose result was unexpected up to three more times in a fresh
+harness process; identical outcomes keep the failure, and different outcomes
+become `FLAKY` rather than a regression. A file that hits the fixed
+infrastructure list (`renderer unavailable: ...` including the renderer budget,
+a dead harness process, and `navigation failed: Failed` inside a chunk that also
+reported one of those) is `INFRA`: the harness restarts with a fresh engine and
+runs the file once. A file past its own wall-clock budget
+(`harness budget elapsed`) or cut by the watchdog is a `TIMEOUT`, a real result
+that goes through the normal retry, expectation, and history path. INFRA is
+never a regression and never a fix. A chunk with more than `WPT_MAX_INFRA` (25)
+INFRA results fails its job with the count and three example files per cause.
+`wpt: score & publish` uploads `regressions.json` as the `wpt-regressions`
+artifact.
+
 `.github/workflows/wpt-recheck.yml` runs after every `main` WPT run, cancelled
-ones included. It reruns the regressed harness-lane files twice with that run's
-`wpt-harness` and twice with the previous scored commit's, and
-`tools/wpt/regression_issue.py` sorts each file:
-
-- Regression: fails 2/2 at the new commit and passes 2/2 at the previous one.
-- Unverified: not rerun, with the reason (WebDriver or test262 lane, more than
-  150 files, or a rerun that skipped the test or produced no result).
-- Flaky: passed at least once in the reruns.
-- Already failing: fails 2/2 at both commits, so the previous CI pass was luck.
-
-Regressions and unverified files open the issue labelled `wpt-regression`, or
-comment on the open one. Flaky and already-failing files update the single
-open `wpt-flaky` issue, a table ranked by how many runs saw each file flip.
-Each entry names the file status, the regressed subtest count, the CI chunk,
-and the first regressed failure message. CI closes nothing; close a regression
-issue when it is fixed, and delete a fixed flake from the `wpt-flaky` data
-line. A newer push to `main` cancels the run still in progress, so a burst of
-merges costs one run.
+ones included, and maintains exactly one issue labelled `wpt-regression`,
+editing its body in place. The body lists the regressions the retries and the
+history window confirmed, then a harness-health table grouping INFRA results by
+CI chunk and cause. The issue closes when the list is empty; a later run opens a
+new one. The `wpt-flaky` issue holds one row per file that produced more than
+one outcome, ranked by how many runs saw it, and drops a row not seen for seven
+days; it closes when the table empties. The complete lists live in a hidden data
+line in each body, so editing the prose in the issue never loses them. A newer
+push to `main` cancels the run still in progress, so a burst of merges costs one
+run.
 
 `workflow_dispatch` on any branch runs every suite like a push to `main` and
 prints the diff against the published `main` baseline in the job summary.
@@ -334,7 +341,10 @@ the engine. `referrer-policy/css-integration/svg/` sleeps 800 ms per subtest
 `tinybrowser_wpt.py` gives those directories `SLOW_TEST_TIMEOUT`, still below
 testharness.js's 10 s clock so the runner kill lands first. That list is only
 for waits written into test code, never for a slow engine path. An entry whose
-reason expired falls back to the default budget and its files fail visibly.
+reason expired falls back to the default budget and its files fail visibly. A
+file that outruns its whole budget is `TIMEOUT` with `harness budget elapsed`,
+never `INFRA`: it stays measured, retried, and compared across history, so a
+slow engine path cannot hide in the harness-health table.
 
 wdspec files have no in-page clock, so `SLOW_WDSPEC_PREFIXES` gives the two
 `perform_actions/pointer_mouse_drag.py` files (BiDi and classic)

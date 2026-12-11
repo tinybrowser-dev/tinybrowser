@@ -14,6 +14,8 @@ export type Counters = {
   crash: number
   error: number
   skip: number
+  infra: number
+  flaky: number
   subtests: number
   subfail: number
   subtest_unreported: number
@@ -25,6 +27,8 @@ export type Failure = {
   test: string
   subtest: string
   status: string
+  chunk: string
+  message: string
 }
 
 export type RunRecord = {
@@ -36,6 +40,9 @@ export type RunRecord = {
   totals: Counters
   areas: Record<string, Counters>
   failures?: Array<Failure>
+  infra?: Array<Failure>
+  flaky?: Array<Failure>
+  measured?: Array<string>
 }
 
 export type IndexEntry = {
@@ -54,6 +61,8 @@ export type Regression = {
   new_timeouts: Array<Failure>
   newly_measured: Array<Failure>
   fixes: Array<Failure>
+  infra: Array<Failure>
+  flaky: Array<Failure>
 }
 
 export type Snapshot = {
