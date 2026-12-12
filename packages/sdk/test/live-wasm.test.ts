@@ -9,8 +9,8 @@ import * as Option from "effect/Option"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 
-import { Cdp } from "../src/index.ts"
-import { Cdp as PromiseCdp } from "../src/promise/index.ts"
+import { Bidi, Cdp, type BidiScriptEvaluateResult } from "../src/index.ts"
+import { Bidi as PromiseBidi, Cdp as PromiseCdp } from "../src/promise/index.ts"
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../../wasm/dist/wasm/", import.meta.url))
 const COMPONENT = join(WASM_DIRECTORY, "tinybrowser.core.wasm")
@@ -75,6 +75,107 @@ describe.skipIf(!available)("live wasm CDP socket", () => {
           returnByValue: true,
         })
         expect(evaluated.result.value).toBe("sdk title")
+      } finally {
+        await client.close()
+      }
+    } finally {
+      browser.dispose()
+    }
+  }, 60_000)
+})
+
+function titleOf(result: BidiScriptEvaluateResult): string | undefined {
+  if (result.type !== "success") return undefined
+  return result.result.type === "string" ? result.result.value : undefined
+}
+
+async function within<T>(promise: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), 10_000)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+describe.skipIf(!available)("live wasm BiDi socket", () => {
+  test("Effect client creates a session, evaluates, and observes load events", async () => {
+    const browser = await launchBrowser()
+    try {
+      browser.createUserContext().createTab()
+      const value = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* Bidi.create
+            yield* client.session["new"]({ capabilities: {} })
+            const tree = yield* client.browsingContext.getTree()
+            const context = tree.contexts[0]?.context
+            if (context === undefined) throw new Error("the session has no browsing context")
+            const load = yield* Effect.forkChild(
+              client.events("browsingContext.load").pipe(Stream.runHead),
+            )
+            yield* Effect.yieldNow
+            yield* Effect.yieldNow
+            yield* client.session.subscribe({ events: ["browsingContext.load"] })
+            const navigation = yield* client.browsingContext.navigate({
+              context,
+              url: DATA_URL,
+              wait: "complete",
+            })
+            expect(navigation.url).toBe(DATA_URL)
+            const event = yield* Fiber.join(load).pipe(Effect.timeout("10 seconds"))
+            expect(Option.isSome(event)).toBe(true)
+            if (Option.isSome(event)) expect(event.value.url).toBe(DATA_URL)
+            const evaluated = yield* client.script.evaluate({
+              expression: "document.title",
+              target: { context },
+              awaitPromise: false,
+            })
+            return titleOf(evaluated)
+          }).pipe(Effect.provideService(Socket.Socket, browser.bidiSocket())),
+        ),
+      )
+      expect(value).toBe("sdk title")
+    } finally {
+      browser.dispose()
+    }
+  }, 60_000)
+
+  test("Promise client connects through the same socket", async () => {
+    const browser = await launchBrowser()
+    try {
+      browser.createUserContext().createTab()
+      const client = await PromiseBidi.connect(browser.bidiSocket())
+      try {
+        await client.session["new"]({ capabilities: {} })
+        const tree = await client.browsingContext.getTree()
+        const context = tree.contexts[0]?.context
+        if (context === undefined) throw new Error("the session has no browsing context")
+        await client.session.subscribe({ events: ["browsingContext.load"] })
+        const iterator = client.events("browsingContext.load")[Symbol.asyncIterator]()
+        const next = iterator.next()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        const navigation = await client.browsingContext.navigate({
+          context,
+          url: DATA_URL,
+          wait: "complete",
+        })
+        expect(navigation.url).toBe(DATA_URL)
+        const event = await within(next, "browsingContext.load")
+        expect(event.done).toBe(false)
+        if (!event.done) expect(event.value.url).toBe(DATA_URL)
+        await iterator.return?.(undefined)
+        const evaluated = await client.script.evaluate({
+          expression: "document.title",
+          target: { context },
+          awaitPromise: false,
+        })
+        expect(titleOf(evaluated)).toBe("sdk title")
       } finally {
         await client.close()
       }

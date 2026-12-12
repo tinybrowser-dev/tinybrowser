@@ -84,7 +84,9 @@ describe("Effect BiDi client", () => {
             message: "no such frame: context-1",
           }),
         )
-        const error = yield* Fiber.join(pending).pipe(Effect.flip)
+        const error = yield* Fiber.join(pending).pipe(
+          Effect.catchTag("NoSuchFrame", (caught) => Effect.succeed(caught)),
+        )
         expect(error).toBeInstanceOf(NoSuchFrame)
         if (error instanceof NoSuchFrame) {
           expect(error._tag).toBe("NoSuchFrame")

@@ -282,7 +282,6 @@ class SchemaBuilder {
   }
 
   reference(name: string): Schema.Top {
-    if (this.#building.has(name)) return Schema.suspend((): Schema.Top => this.definition(name))
     return Schema.suspend((): Schema.Top => this.definition(name))
   }
 
