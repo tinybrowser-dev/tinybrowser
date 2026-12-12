@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::SHUTDOWN_TIMEOUT;
-use crate::wire::{Command as RendererCommand, Reply};
+use crate::wire::{
+    Command as RendererCommand, Reply, ScreencastCommand as RendererScreencastCommand,
+};
 use ::extensions::ExtensionId;
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
@@ -221,6 +223,8 @@ pub enum TabEvent {
     },
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     WindowOpened(u64),
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+    ScreencastFrame(renderer::ScreencastFrame),
     // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
     Crashed,
 }
@@ -332,6 +336,7 @@ enum Command {
         request: renderer::ScreenshotRequest,
         reply: ReplySender<Vec<u8>>,
     },
+    Screencast(ScreencastCommand),
     Render {
         frame: FrameId,
         reply: ReplySender<crate::wire::RgbaFrame>,
@@ -432,6 +437,33 @@ impl CssCommand {
             } => answer(reply, insert_content_css(tab, frame, id, css, origin).await),
             Self::Remove { frame, id, reply } => {
                 answer(reply, remove_content_css(tab, frame, id).await);
+            }
+        }
+    }
+}
+
+enum ScreencastCommand {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    Start {
+        options: renderer::ScreencastOptions,
+        reply: ReplySender<()>,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    Stop {
+        reply: ReplySender<()>,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+    FrameAck {
+        session_id: u64,
+        reply: ReplySender<()>,
+    },
+}
+
+impl ScreencastCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::Start { reply, .. } | Self::Stop { reply } | Self::FrameAck { reply, .. } => {
+                reply.is_closed()
             }
         }
     }
@@ -897,6 +929,27 @@ impl TabHandle {
             reply,
         })
         .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    pub async fn start_screencast(
+        &self,
+        options: renderer::ScreencastOptions,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| Command::Screencast(ScreencastCommand::Start { options, reply }))
+            .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    pub async fn stop_screencast(&self) -> Result<(), TabError> {
+        self.ask(|reply| Command::Screencast(ScreencastCommand::Stop { reply }))
+            .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+    pub async fn screencast_frame_ack(&self, session_id: u64) -> Result<(), TabError> {
+        self.ask(|reply| Command::Screencast(ScreencastCommand::FrameAck { session_id, reply }))
+            .await
     }
 
     pub async fn render(&self, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {
@@ -3550,6 +3603,10 @@ async fn handle_renderer_wake(
                 }
             }
         }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+        Some(RendererWake::ScreencastFrame(frame)) => {
+            tab.record_event(TabEvent::ScreencastFrame(frame)).await;
+        }
         None => {
             let loading = tab.waiting_for_load();
             tab.mark_crashed().await;
@@ -3642,6 +3699,7 @@ impl Command {
             }
             Command::Inspect(inspect) => inspect.abandoned(),
             Command::Emulate(emulate) => emulate.abandoned(),
+            Command::Screencast(screencast) => screencast.abandoned(),
         }
     }
 
@@ -3726,6 +3784,7 @@ impl Command {
                 request,
                 reply,
             } => answer(reply, screenshot_frame(tab, frame, request).await),
+            Command::Screencast(screencast) => screencast.serve(tab).await,
             Command::Render { frame, reply } => answer(reply, render_frame(tab, frame).await),
             Command::DocumentGeneration { frame, reply } => {
                 serve_document_generation(tab, frame, reply).await;
@@ -3738,11 +3797,7 @@ impl Command {
             } => {
                 answer(reply, Ok(tab.adopt_renderer(assignment, adoption)));
             }
-            Command::Shutdown { reply } => {
-                tab.stop_renderer();
-                let _result = reply.send(Ok(()));
-                return TabOutcome::Shutdown;
-            }
+            Command::Shutdown { reply } => return shutdown(tab, reply),
         }
         TabOutcome::Continue
     }
@@ -3759,6 +3814,20 @@ impl EmulationCommand {
             }
             Self::SyncIdentity { reply } => answer(reply, sync_identity(tab).await),
             Self::SyncEmulation { reply } => answer(reply, sync_emulation(tab).await),
+        }
+    }
+}
+
+impl ScreencastCommand {
+    async fn serve(self, tab: &mut Tab) {
+        match self {
+            Self::Start { options, reply } => {
+                answer(reply, start_screencast(tab, options).await);
+            }
+            Self::Stop { reply } => answer(reply, stop_screencast(tab).await),
+            Self::FrameAck { session_id, reply } => {
+                answer(reply, screencast_frame_ack(tab, session_id).await);
+            }
         }
     }
 }
@@ -4022,6 +4091,12 @@ async fn set_time_zone(
     Ok(())
 }
 
+fn shutdown(tab: &mut Tab, reply: ReplySender<()>) -> TabOutcome {
+    tab.stop_renderer();
+    let _result = reply.send(Ok(()));
+    TabOutcome::Shutdown
+}
+
 async fn screenshot_frame(
     tab: &mut Tab,
     frame: FrameId,
@@ -4029,6 +4104,31 @@ async fn screenshot_frame(
 ) -> Result<Vec<u8>, TabError> {
     tab.renderer_request_bytes(RendererCommand::Screenshot { frame, request })
         .await
+}
+
+async fn start_screencast(
+    tab: &mut Tab,
+    options: renderer::ScreencastOptions,
+) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::Screencast(
+        RendererScreencastCommand::Start { options },
+    ))
+    .await
+    .and_then(reply_unit)
+}
+
+async fn stop_screencast(tab: &mut Tab) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::Screencast(RendererScreencastCommand::Stop))
+        .await
+        .and_then(reply_unit)
+}
+
+async fn screencast_frame_ack(tab: &mut Tab, session_id: u64) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::Screencast(
+        RendererScreencastCommand::FrameAck { session_id },
+    ))
+    .await
+    .and_then(reply_unit)
 }
 
 async fn render_frame(tab: &mut Tab, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {

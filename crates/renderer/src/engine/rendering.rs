@@ -14,6 +14,7 @@ impl Engine {
         self.frames
             .values()
             .any(crate::document::Document::rendering_needed)
+            || self.screencast_needs_paint()
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
@@ -89,6 +90,7 @@ impl Engine {
             }
         }
         self.reconcile_frames();
+        self.screencast_after_rendering_update();
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a container document sorts before its children, and siblings sort in the shadow-including tree order of their containers. A document with no container (an auxiliary browsing context) may sort anywhere, so it starts its own tree.

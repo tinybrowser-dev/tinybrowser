@@ -8,6 +8,52 @@ pub(crate) use blitz::{
 pub(crate) use png::encode_screenshot;
 pub(crate) use providers::{BlitzFetch, BlitzHandler, TinyNetProvider, TinyShell};
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — maxWidth/maxHeight bound the frame, so the snapshot scales to fit both bounds and keeps the surface aspect ratio.
+pub(crate) fn scale_to_fit(
+    image: RgbaImage,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> Result<RgbaImage, RenderError> {
+    let mut scale = 1.0_f64;
+    if let Some(max_width) = max_width.filter(|max| *max > 0) {
+        scale = scale.min(f64::from(max_width) / f64::from(image.width));
+    }
+    if let Some(max_height) = max_height.filter(|max| *max > 0) {
+        scale = scale.min(f64::from(max_height) / f64::from(image.height));
+    }
+    if scale >= 1.0 {
+        return Ok(image);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the scaled side is a positive value bounded by the original u32 side"
+    )]
+    let width = ((f64::from(image.width) * scale).round() as u32).max(1);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the scaled side is a positive value bounded by the original u32 side"
+    )]
+    let height = ((f64::from(image.height) * scale).round() as u32).max(1);
+    if width == image.width && height == image.height {
+        return Ok(image);
+    }
+    let source = image::RgbaImage::from_raw(image.width, image.height, image.data)
+        .ok_or(RenderError::InvalidViewport)?;
+    let scaled = image::imageops::resize(
+        &source,
+        width,
+        height,
+        image::imageops::FilterType::Triangle,
+    );
+    Ok(RgbaImage {
+        width,
+        height,
+        data: scaled.into_raw(),
+    })
+}
+
 // https://html.spec.whatwg.org/multipage/rendering.html#images
 const DEFAULT_OBJECT_WIDTH: u32 = 300;
 const DEFAULT_OBJECT_HEIGHT: u32 = 150;

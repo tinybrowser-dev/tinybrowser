@@ -18,8 +18,8 @@ use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall,
     NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply,
-    ResponseStart, ServiceCall, ServiceReply, ServiceWorkerCall, ServiceWorkerReply, StorageCall,
-    ToRenderer, WebSocketCall, WebSocketOpen,
+    ResponseStart, ScreencastCommand, ServiceCall, ServiceReply, ServiceWorkerCall,
+    ServiceWorkerReply, StorageCall, ToRenderer, WebSocketCall, WebSocketOpen,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -1090,6 +1090,7 @@ impl Session {
                 | Command::InsertContentCss { .. }
                 | Command::RemoveContentCss { .. }
                 | Command::RemoveInitScript { .. }
+                | Command::Screencast(..)
                 | Command::SetViewport { .. }
                 | Command::SetIdentity { .. }
                 | Command::SetTimeZone { .. }
@@ -1478,6 +1479,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         Command::CancelWait { id } => applied(|| engine.cancel_js_waiter(id)),
         Command::Screenshot { frame, request } => screenshot(engine, frame, &request),
         Command::Render { frame, request } => render(engine, frame, &request),
+        Command::Screencast(screencast) => screencast.handle(engine),
         Command::DocumentGeneration { frame } => {
             Handled::Reply(Reply::Generation(engine.document_generation(frame)))
         }
@@ -1512,6 +1514,18 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
         Command::CancelFilePicker { frame, picker } => {
             Handled::Reply(Reply::Unit(engine.cancel_file_picker(frame, picker)))
+        }
+    }
+}
+
+impl ScreencastCommand {
+    fn handle(self, engine: &mut Engine) -> Handled {
+        match self {
+            Self::Start { options } => {
+                Handled::Reply(Reply::Unit(engine.start_screencast(&options)))
+            }
+            Self::Stop => applied(|| engine.stop_screencast()),
+            Self::FrameAck { session_id } => applied(|| engine.screencast_frame_ack(session_id)),
         }
     }
 }
@@ -1680,6 +1694,14 @@ fn publish(
                 assignment,
                 generation,
                 events,
+            })) {
+                return false;
+            }
+        }
+        for frame in engine.take_screencast_frames() {
+            if !out(Frame::Notify(RendererNotice::ScreencastFrame {
+                assignment,
+                frame,
             })) {
                 return false;
             }

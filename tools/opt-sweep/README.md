@@ -14,7 +14,7 @@ gh workflow run opt-sweep.yml -f runs=31
 ## Pieces
 
 - `config.sh GROUP LEVEL` prints the `cargo --config` overrides for a group
-  (`tiny-skia`, `png`, `quickjs`, `blur`, or `profile` for the whole release
+  (`tiny-skia`, `png`, `image`, `quickjs`, `blur`, or `profile` for the whole release
   profile) at level `2`, `3`, `s`, or `z`.
 - `build.sh SIZES.json [cargo args]` builds the native release binary and the
   wasm package (`packages/wasm/dist`) and records the native size and the wasm

@@ -239,6 +239,7 @@ impl NavigationState {
             | TabEvent::Binding { .. }
             | TabEvent::Console { .. }
             | TabEvent::ContentScriptWorld { .. }
+            | TabEvent::ScreencastFrame(..)
             | TabEvent::ExceptionThrown { .. }
             | TabEvent::Timer(_)
             | TabEvent::Fetch { .. }

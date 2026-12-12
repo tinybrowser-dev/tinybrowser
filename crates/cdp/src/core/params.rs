@@ -648,6 +648,33 @@ impl StorageArea {
     }
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StartScreencast {
+    pub(crate) format: Option<ScreencastFormatParam>,
+    pub(crate) quality: Option<u8>,
+    pub(crate) max_width: Option<u32>,
+    pub(crate) max_height: Option<u32>,
+    pub(crate) every_nth_frame: Option<u32>,
+    pub(crate) max_frames_in_flight: Option<u32>,
+    pub(crate) send_last_frame: Option<bool>,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ScreencastFormatParam {
+    Jpeg,
+    Png,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScreencastFrameAck {
+    pub(crate) session_id: u64,
+}
 #[cfg(test)]
 mod tests {
     use serde_json::json;

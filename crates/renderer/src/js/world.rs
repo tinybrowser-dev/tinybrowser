@@ -52,6 +52,8 @@ pub(crate) struct RealmRegistry {
     next_remote: u64,
     canvases: HashMap<CanvasId, CanvasSlot>,
     canvas_nodes: HashMap<NodeId, CanvasId>,
+    // https://html.spec.whatwg.org/multipage/canvas.html#the-canvas-element — every write to a canvas bitmap changes what a paint produces, and none of those writes runs a style or layout pass.
+    canvas_generation: u64,
     next_canvas: u64,
     next_realm: u64,
     bitmaps: HashMap<u64, BitmapPixels>,
@@ -333,7 +335,12 @@ impl RealmRegistry {
     pub(crate) fn set_canvas_mode(&mut self, id: CanvasId, mode: CanvasMode) {
         if let Some(slot) = self.canvases.get_mut(&id) {
             slot.mode = mode;
+            self.canvas_generation = self.canvas_generation.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn canvas_generation(&self) -> u64 {
+        self.canvas_generation
     }
 
     pub(crate) fn canvas_node(&self, id: CanvasId) -> Option<NodeId> {
@@ -364,6 +371,7 @@ impl RealmRegistry {
         if let Some(canvas) = &mut slot.canvas {
             canvas.reset_for_resize(width, height);
         }
+        self.canvas_generation = self.canvas_generation.wrapping_add(1);
     }
 
     pub(crate) fn detach_canvas(&mut self, id: CanvasId) {
@@ -372,6 +380,7 @@ impl RealmRegistry {
             slot.width = 0;
             slot.height = 0;
             slot.canvas = None;
+            self.canvas_generation = self.canvas_generation.wrapping_add(1);
         }
     }
 
@@ -380,6 +389,7 @@ impl RealmRegistry {
         if slot.mode == CanvasMode::Detached {
             return None;
         }
+        self.canvas_generation = self.canvas_generation.wrapping_add(1);
         let (width, height) = (slot.width, slot.height);
         Some(
             slot.canvas
@@ -421,6 +431,7 @@ impl RealmRegistry {
             return false;
         };
         canvas.clear_bitmap();
+        self.canvas_generation = self.canvas_generation.wrapping_add(1);
         true
     }
 
@@ -2138,6 +2149,10 @@ impl World {
 
     pub(crate) fn registry(&self) -> Rc<RefCell<RealmRegistry>> {
         Rc::clone(&self.runtime.registry)
+    }
+
+    pub(crate) fn canvas_generation(&self) -> u64 {
+        self.runtime.registry.borrow().canvas_generation()
     }
 
     pub(crate) fn owner_world(&self, id: NodeId) -> Option<Rc<RefCell<World>>> {

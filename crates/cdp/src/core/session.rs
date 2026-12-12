@@ -8,9 +8,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     ActivePromptInfo, AutomationSession, BrowserHandle, BrowserLifecycleEvent, ConsoleLevel,
-    ExecuteScriptOptions, FrameId, GotoOutcome, InterceptDecision, InterceptId, InterceptPhase,
-    InterceptScope, NetworkEvent, NetworkRequestId, PromptBehavior, PromptBehaviorMap, PromptEvent,
-    RemoteValue, RunUntilJsTrueOptions, TabEvent, TabHandle, TabId, UrlPattern, UserContextId,
+    ExecuteScriptOptions, FrameId, FrameInfo, GotoOutcome, InterceptDecision, InterceptId,
+    InterceptPhase, InterceptScope, NetworkEvent, NetworkRequestId, PromptBehavior,
+    PromptBehaviorMap, PromptEvent, RemoteValue, RunUntilJsTrueOptions, ScreencastFormat,
+    ScreencastFrame, ScreencastOptions, TabEvent, TabHandle, TabId, UrlPattern, UserContextId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -93,6 +94,9 @@ pub struct Session {
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated — a content-script world reports its frame's document origin, so the session remembers the last committed URL of every frame.
     frame_urls: HashMap<(TabId, FrameId), String>,
     omit_background: HashMap<TabId, bool>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    screencast: HashMap<TabId, ScreencastState>,
+    next_screencast: u64,
     response_bodies: HashMap<String, (TabId, Vec<u8>)>,
     response_body_order: VecDeque<String>,
     next_loader: u64,
@@ -109,6 +113,14 @@ struct DeferredReply {
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — a reply that settled before a navigation is owed to the client before the events that destroy the evaluated context, or the client rejects the call and never sees the result.
     evaluation: Option<(TabId, FrameId)>,
     reply: BoxFuture<'static, Value>,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+struct ScreencastState {
+    tab: TabHandle,
+    session: Option<String>,
+    session_id: u64,
+    subscribed: bool,
 }
 
 enum EventJob {
@@ -438,6 +450,8 @@ impl Session {
             frame_urls: HashMap::new(),
             isolated_contexts: HashMap::new(),
             omit_background: HashMap::new(),
+            screencast: HashMap::new(),
+            next_screencast: 0,
             response_bodies: HashMap::new(),
             response_body_order: VecDeque::new(),
             next_loader: 1,
@@ -529,6 +543,20 @@ impl Session {
     #[must_use]
     pub fn is_done(&self) -> bool {
         matches!(self.phase, Phase::Finished)
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast — a closed CDP connection leaves no renderer painting for a screencast nobody reads.
+    pub async fn shutdown(&mut self) {
+        let states: Vec<ScreencastState> =
+            self.screencast.drain().map(|(_, state)| state).collect();
+        for state in states {
+            if let Err(error) = state.tab.stop_screencast().await {
+                logging::warn!(target: "cdp", "stopping screencast failed: {error}");
+            }
+        }
+        self.sessions.clear();
+        self.stop_subscriptions();
+        self.tab = None;
     }
 
     pub async fn wait(&mut self) -> Vec<String> {
@@ -1156,17 +1184,58 @@ impl Session {
             } => {
                 push_frame_detached(&mut messages, tab_id, frame, sess);
                 self.destroy_frame_contexts(&mut messages, tab_id, frame, sess);
-                self.frame_urls.retain(|(owner, owner_frame), _| {
-                    *owner != tab_id
-                        || (*owner_frame != frame
-                            && !descendants.iter().any(|d| d.id == *owner_frame))
-                });
+                self.forget_frame_urls(tab_id, frame, &descendants);
+            }
+            TabEvent::ScreencastFrame(frame) => {
+                self.push_screencast_frame(&mut messages, tab_id, &frame, sess);
             }
             event @ TabEvent::ExceptionThrown { .. } => {
                 self.push_exception_event(&mut messages, tab_id, &event, timestamp, sess);
             }
         }
         messages
+    }
+
+    fn forget_frame_urls(&mut self, tab_id: TabId, frame: FrameId, descendants: &[FrameInfo]) {
+        self.frame_urls.retain(|(owner, owner_frame), _| {
+            *owner != tab_id
+                || (*owner_frame != frame && !descendants.iter().any(|d| d.id == *owner_frame))
+        });
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+    fn push_screencast_frame(
+        &self,
+        messages: &mut Vec<Value>,
+        tab_id: TabId,
+        frame: &ScreencastFrame,
+        sess: Option<&str>,
+    ) {
+        let Some(state) = self.screencast.get(&tab_id) else {
+            return;
+        };
+        if state.session.as_deref() != sess || state.session_id != frame.session_id {
+            return;
+        }
+        let metadata = &frame.metadata;
+        push_event(
+            messages,
+            "Page.screencastFrame",
+            &json!({
+                "data": BASE64_STANDARD.encode(&frame.data),
+                "metadata": {
+                    "offsetTop": metadata.offset_top,
+                    "pageScaleFactor": metadata.page_scale_factor,
+                    "deviceWidth": metadata.device_width,
+                    "deviceHeight": metadata.device_height,
+                    "scrollOffsetX": metadata.scroll_offset_x,
+                    "scrollOffsetY": metadata.scroll_offset_y,
+                    "timestamp": metadata.timestamp,
+                },
+                "sessionId": frame.session_id,
+            }),
+            sess,
+        );
     }
 
     fn push_lifecycle_pair(
@@ -2060,6 +2129,18 @@ impl Session {
                 .await
             }
             PageHandler::Navigate => self.navigate_tab(params, tab, request_id, session).await,
+            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable — Chromium's PageHandler::Disable stops an active screencast.
+            PageHandler::Disable => Ok(DispatchResult::Immediate(
+                self.page_disable(tab, session).await,
+            )),
+            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+            PageHandler::StartScreencast => self.start_screencast(params, tab, session).await,
+            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+            PageHandler::StopScreencast => self.stop_screencast(tab, session).await,
+            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+            PageHandler::ScreencastFrameAck => {
+                self.screencast_frame_ack(params, tab, session).await
+            }
             other => self
                 .dispatch_page_sync(other, params, tab, session)
                 .await
@@ -2078,9 +2159,12 @@ impl Session {
             PageHandler::RuntimeEvaluate
             | PageHandler::RuntimeCallFunctionOn
             | PageHandler::RuntimeRunScript
-            | PageHandler::Navigate => Err(DispatchError::MethodNotFound),
+            | PageHandler::Navigate
+            | PageHandler::Disable
+            | PageHandler::StartScreencast
+            | PageHandler::StopScreencast
+            | PageHandler::ScreencastFrameAck => Err(DispatchError::MethodNotFound),
             PageHandler::Enable => self.page_enable(tab, session),
-            PageHandler::Disable => Ok(self.page_disable(tab, session)),
             PageHandler::InspectorEnable => self.inspector_enable(tab, session).await,
             // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-disable — Chromium keeps reporting crashes after Inspector.disable.
             PageHandler::InspectorDisable
@@ -2137,10 +2221,7 @@ impl Session {
             }
             PageHandler::NetworkSetBlockedUrls => self.network_set_blocked_urls(tab, params),
             PageHandler::FetchEnable => self.fetch_enable(tab, params),
-            PageHandler::FetchDisable => {
-                self.clear_fetch_intercepts(tab.id());
-                Ok(json!({}))
-            }
+            PageHandler::FetchDisable => Ok(self.fetch_disable(tab)),
             PageHandler::FetchContinueRequest => self.fetch_continue_request(params),
             PageHandler::FetchContinueResponse => self.fetch_continue_response(params),
             PageHandler::FetchFulfillRequest => self.fetch_fulfill_request(params),
@@ -2191,7 +2272,8 @@ impl Session {
         Ok(json!({}))
     }
 
-    fn page_disable(&mut self, tab: &TabHandle, session: Option<&str>) -> Value {
+    async fn page_disable(&mut self, tab: &TabHandle, session: Option<&str>) -> Value {
+        self.stop_owned_screencast(tab, session).await;
         self.prompt_tabs.remove(&tab.id());
         if !self.network_enabled.contains(&tab.id()) {
             self.unsubscribe_tab(tab.id(), session);
@@ -2201,6 +2283,103 @@ impl Session {
             self.prompt_rx = None;
         }
         json!({})
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    async fn start_screencast(
+        &mut self,
+        params: params::RawParams<'_>,
+        tab: &TabHandle,
+        session: Option<&str>,
+    ) -> Result<DispatchResult, DispatchError> {
+        let params: params::StartScreencast = params.parse()?;
+        if params.send_last_frame == Some(true) {
+            return Err(DispatchError::Failed(
+                "Page.startScreencast: final sendLastFrame option is not supported".to_owned(),
+            ));
+        }
+        if params.max_frames_in_flight.is_some_and(|count| count != 1) {
+            return Err(DispatchError::Failed(
+                "Page.startScreencast: maxFramesInFlight other than 1 is not supported".to_owned(),
+            ));
+        }
+        if self.screencast.contains_key(&tab.id()) {
+            return Err(DispatchError::Failed(
+                "Page.startScreencast: a screencast is already running".to_owned(),
+            ));
+        }
+        self.next_screencast = self.next_screencast.saturating_add(1);
+        let session_id = self.next_screencast;
+        let options = screencast_options(&params, session_id)?;
+        let subscribed = !self.has_subscription(tab.id(), session);
+        if subscribed {
+            self.subscribe_tab(tab, session)?;
+        }
+        if let Err(error) = tab.start_screencast(options).await {
+            if subscribed {
+                self.unsubscribe_tab(tab.id(), session);
+            }
+            return Err(DispatchError::Failed(error.to_string()));
+        }
+        self.screencast.insert(
+            tab.id(),
+            ScreencastState {
+                tab: tab.clone(),
+                session: session.map(str::to_owned),
+                session_id,
+                subscribed,
+            },
+        );
+        Ok(DispatchResult::Immediate(json!({})))
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    async fn stop_screencast(
+        &mut self,
+        tab: &TabHandle,
+        session: Option<&str>,
+    ) -> Result<DispatchResult, DispatchError> {
+        self.stop_owned_screencast(tab, session).await;
+        Ok(DispatchResult::Immediate(json!({})))
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+    async fn screencast_frame_ack(
+        &mut self,
+        params: params::RawParams<'_>,
+        tab: &TabHandle,
+        session: Option<&str>,
+    ) -> Result<DispatchResult, DispatchError> {
+        let params: params::ScreencastFrameAck = params.parse()?;
+        let Some(state) = self.screencast.get(&tab.id()) else {
+            return Ok(DispatchResult::Immediate(json!({})));
+        };
+        if state.session.as_deref() != session {
+            return Ok(DispatchResult::Immediate(json!({})));
+        }
+        tab.screencast_frame_ack(params.session_id)
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        Ok(DispatchResult::Immediate(json!({})))
+    }
+
+    async fn stop_owned_screencast(&mut self, tab: &TabHandle, session: Option<&str>) {
+        let owned = self
+            .screencast
+            .get(&tab.id())
+            .is_some_and(|state| state.session.as_deref() == session);
+        if !owned {
+            return;
+        }
+        let Some(state) = self.screencast.remove(&tab.id()) else {
+            return;
+        };
+        if state.subscribed {
+            self.unsubscribe_tab(tab.id(), session);
+        }
+        if let Err(error) = state.tab.stop_screencast().await {
+            logging::warn!(target: "cdp", "stopping screencast failed: {error}");
+        }
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#method-enable — a session attached after the crash learns about it here, once.
@@ -2436,6 +2615,7 @@ impl Session {
             })),
             BrowserHandler::Close => {
                 let result = self.browser.close().await;
+                self.screencast.clear();
                 self.sessions.clear();
                 self.stop_subscriptions();
                 self.tab = None;
@@ -2493,9 +2673,14 @@ impl Session {
             BrowserHandler::DetachFromTarget => {
                 let params: params::DetachFromTarget = params.parse()?;
                 if let Some(session) = params.session_id {
-                    if let Some(Target::Page(tab)) = self.sessions.remove(&session) {
-                        self.crashed_sessions
-                            .remove(&(tab.id(), Some(session.clone())));
+                    if let Some(target) = self.sessions.remove(&session) {
+                        if let Target::Page(tab) = &target {
+                            self.stop_owned_screencast(tab, Some(&session)).await;
+                        }
+                        if let Target::Page(tab) = target {
+                            self.crashed_sessions
+                                .remove(&(tab.id(), Some(session.clone())));
+                        }
                     }
                     self.unsubscribe_session(&session);
                 }
@@ -2641,6 +2826,7 @@ impl Session {
         self.response_body_order
             .retain(|key| self.response_bodies.contains_key(key));
         self.omit_background.remove(&id);
+        self.screencast.remove(&id);
         if self.tab.as_ref().is_some_and(|tab| tab.id() == id) {
             self.tab = None;
         }
@@ -2778,6 +2964,11 @@ impl Session {
             }
         }
         self.maybe_drop_network_rx();
+    }
+
+    fn fetch_disable(&mut self, tab: &TabHandle) -> Value {
+        self.clear_fetch_intercepts(tab.id());
+        json!({})
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-enable
@@ -3555,6 +3746,12 @@ impl Session {
         }
     }
 
+    fn has_subscription(&self, tab_id: TabId, session: Option<&str>) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|item| item.tab.id() == tab_id && item.session.as_deref() == session)
+    }
+
     fn subscribe_tab(
         &mut self,
         tab: &TabHandle,
@@ -3888,6 +4085,32 @@ fn push_event(messages: &mut Vec<Value>, method: &str, params: &Value, session: 
     let mut message = json!({"method": method, "params": params});
     attach_session(&mut message, session);
     messages.push(message);
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+fn screencast_options(
+    params: &params::StartScreencast,
+    session_id: u64,
+) -> Result<ScreencastOptions, DispatchError> {
+    let format = match params.format {
+        Some(params::ScreencastFormatParam::Jpeg) => ScreencastFormat::Jpeg {
+            quality: params.quality.unwrap_or(80),
+        },
+        Some(params::ScreencastFormatParam::Png) | None => ScreencastFormat::Png,
+    };
+    let every_nth_frame = params.every_nth_frame.unwrap_or(1);
+    let every_nth_frame = std::num::NonZeroU32::new(every_nth_frame).ok_or_else(|| {
+        DispatchError::Failed(
+            "Page.startScreencast: everyNthFrame must be a positive integer".to_owned(),
+        )
+    })?;
+    Ok(ScreencastOptions {
+        session_id,
+        format,
+        max_width: params.max_width,
+        max_height: params.max_height,
+        every_nth_frame,
+    })
 }
 
 fn format_runtime_result(parsed: &Value, return_by_value: bool) -> Value {
@@ -4444,6 +4667,563 @@ mod tests {
             "a result that settled before the navigation is still the reply: {:?}",
             messages[reply_index]
         );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    fn png_size(data: &[u8]) -> (u32, u32) {
+        assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+        let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        (width, height)
+    }
+
+    #[derive(Default)]
+    struct Pending {
+        messages: Vec<Value>,
+    }
+
+    impl Pending {
+        fn take_reply(&mut self, id: u64) -> Value {
+            self.take(|message| message.get("id") == Some(&json!(id)))
+                .expect("command reply")
+        }
+
+        fn take_frame(&mut self) -> Option<Value> {
+            self.take(|message| {
+                message.get("method").and_then(Value::as_str) == Some("Page.screencastFrame")
+            })
+        }
+
+        fn assert_quiet(&self) {
+            for message in &self.messages {
+                assert_ne!(
+                    message.get("method").and_then(Value::as_str),
+                    Some("Page.screencastFrame"),
+                    "screencast produced a frame it should not have: {message}"
+                );
+            }
+        }
+
+        fn take(&mut self, matches: impl Fn(&Value) -> bool) -> Option<Value> {
+            let index = self.messages.iter().position(matches)?;
+            Some(self.messages.remove(index))
+        }
+    }
+
+    async fn command(
+        session: &mut Session,
+        pending: &mut Pending,
+        session_id: &str,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let request = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+            "sessionId": session_id,
+        });
+        pending
+            .messages
+            .extend(parsed(session.handle(&request.to_string()).await.messages));
+        pending.take_reply(id)
+    }
+
+    async fn next_screencast_frame(session: &mut Session, pending: &mut Pending) -> Value {
+        loop {
+            if let Some(frame) = pending.take_frame() {
+                return frame;
+            }
+            let messages = rt::timeout(Duration::from_secs(10), session.wait())
+                .await
+                .expect("timed out waiting for Page.screencastFrame");
+            pending.messages.extend(parsed(messages));
+        }
+    }
+
+    async fn assert_no_screencast_frame(
+        session: &mut Session,
+        pending: &mut Pending,
+        wait: Duration,
+    ) {
+        let deadline = Instant::now() + wait;
+        loop {
+            pending.assert_quiet();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let Ok(messages) = rt::timeout(remaining, session.wait()).await else {
+                return;
+            };
+            pending.messages.extend(parsed(messages));
+        }
+    }
+
+    async fn mutate_body(tab: &TabHandle, color: &str) {
+        let source = format!(
+            "(() => {{ const d = document.createElement('div'); d.style.height = '500px'; d.style.background = '{color}'; document.body.appendChild(d); }})()"
+        );
+        run_script(tab, &source).await;
+    }
+
+    async fn open_screencast_tab() -> (Browser, std::path::PathBuf, Session, TabHandle, String) {
+        open_screencast_tab_with("<!doctype html><body style=\"margin:0\"><p>initial</p></body>")
+            .await
+    }
+
+    async fn open_screencast_tab_with(
+        html: &str,
+    ) -> (Browser, std::path::PathBuf, Session, TabHandle, String) {
+        let (browser, data_home) = test_browser();
+        let mut session = test_session(&browser);
+        let tab = browser
+            .handle()
+            .create_tab(&UserContextId::default_context())
+            .await
+            .expect("tab");
+        tab.load_html(html).await.expect("load html");
+        let session_id = session.mint(Target::Page(tab.clone()));
+        (browser, data_home, session, tab, session_id)
+    }
+
+    async fn run_script(tab: &TabHandle, source: &str) {
+        tab.execute_script(ExecuteScriptOptions {
+            frame: FrameId::MAIN,
+            source: browser::ScriptSource::BrowserStrict(source),
+            timeout: None,
+        })
+        .await
+        .expect("run script in the page");
+    }
+
+    async fn start_and_ack_first_frame(
+        session: &mut Session,
+        pending: &mut Pending,
+        session_id: &str,
+    ) -> (Value, u64) {
+        drop(
+            command(
+                session,
+                pending,
+                session_id,
+                1,
+                "Page.startScreencast",
+                json!({}),
+            )
+            .await,
+        );
+        let first = next_screencast_frame(session, pending).await;
+        let frame_session = first["params"]["sessionId"]
+            .as_u64()
+            .expect("frame sessionId");
+        drop(
+            command(
+                session,
+                pending,
+                session_id,
+                2,
+                "Page.screencastFrameAck",
+                json!({"sessionId": frame_session}),
+            )
+            .await,
+        );
+        (first, frame_session)
+    }
+
+    fn decode_frame_data(frame: &Value) -> Vec<u8> {
+        let encoded = frame["params"]["data"].as_str().expect("frame data");
+        BASE64_STANDARD.decode(encoded).expect("base64 frame data")
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    #[tokio::test]
+    async fn screencast_sends_the_first_frame_with_chromium_metadata() {
+        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+        let viewport = tab.viewport().await.expect("viewport");
+
+        let reply = command(
+            &mut session,
+            &mut pending,
+            &session_id,
+            1,
+            "Page.startScreencast",
+            json!({}),
+        )
+        .await;
+        assert_eq!(reply["result"], json!({}), "{reply}");
+
+        let frame = next_screencast_frame(&mut session, &mut pending).await;
+        let data = decode_frame_data(&frame);
+        assert_eq!(
+            png_size(&data),
+            (viewport.width, viewport.height),
+            "the default screencast format is a PNG at the viewport size"
+        );
+        let metadata = &frame["params"]["metadata"];
+        assert_eq!(metadata["deviceWidth"], json!(f64::from(viewport.width)));
+        assert_eq!(metadata["deviceHeight"], json!(f64::from(viewport.height)));
+        assert_eq!(metadata["offsetTop"], json!(0.0));
+        assert_eq!(metadata["pageScaleFactor"], json!(1.0));
+        assert_eq!(metadata["scrollOffsetX"], json!(0.0));
+        assert_eq!(metadata["scrollOffsetY"], json!(0.0));
+        assert!(metadata["timestamp"].as_f64().is_some_and(|ts| ts > 0.0));
+        assert!(frame["params"]["sessionId"].as_u64().is_some());
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — a static page never repaints, so it never produces another frame.
+    #[tokio::test]
+    async fn screencast_stays_quiet_until_a_repaint_changes_pixels() {
+        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+        drop(
+            command(
+                &mut session,
+                &mut pending,
+                &session_id,
+                1,
+                "Page.startScreencast",
+                json!({}),
+            )
+            .await,
+        );
+        let first = next_screencast_frame(&mut session, &mut pending).await;
+        let first_data = decode_frame_data(&first);
+        let first_session = first["params"]["sessionId"].as_u64().expect("sessionId");
+        drop(
+            command(
+                &mut session,
+                &mut pending,
+                &session_id,
+                2,
+                "Page.screencastFrameAck",
+                json!({"sessionId": first_session}),
+            )
+            .await,
+        );
+        assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
+
+        mutate_body(&tab, "red").await;
+        let changed = next_screencast_frame(&mut session, &mut pending).await;
+        assert_ne!(
+            decode_frame_data(&changed),
+            first_data,
+            "a repaint with different pixels must produce a different frame"
+        );
+        assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://drafts.csswg.org/css-backgrounds-3/#background-color — a colour-only change runs no layout pass, so the frame has to come from the paint generation the style resolve bumps.
+    #[tokio::test]
+    async fn screencast_sends_a_frame_for_a_color_only_change() {
+        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+        let (first, _) = start_and_ack_first_frame(&mut session, &mut pending, &session_id).await;
+
+        run_script(&tab, "document.body.style.background = 'rgb(200, 30, 30)'").await;
+        let changed = next_screencast_frame(&mut session, &mut pending).await;
+        assert_ne!(
+            decode_frame_data(&changed),
+            decode_frame_data(&first),
+            "a colour-only repaint must reach the screencast"
+        );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://html.spec.whatwg.org/multipage/canvas.html#drawing-rectangles-to-the-canvas — a canvas draw changes no style or layout, so the canvas generation is the only paint damage.
+    #[tokio::test]
+    async fn screencast_sends_a_frame_for_a_canvas_draw() {
+        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab_with(
+            "<!doctype html><body style=\"margin:0\"><canvas id=c width=64 height=64></canvas>",
+        )
+        .await;
+        let mut pending = Pending::default();
+        let (first, _) = start_and_ack_first_frame(&mut session, &mut pending, &session_id).await;
+
+        run_script(
+            &tab,
+            "(() => {\
+               const ctx = document.getElementById('c').getContext('2d');\
+               ctx.fillStyle = '#cc2211';\
+               ctx.fillRect(0, 0, 64, 64);\
+             })()",
+        )
+        .await;
+        let changed = next_screencast_frame(&mut session, &mut pending).await;
+        assert_ne!(
+            decode_frame_data(&changed),
+            decode_frame_data(&first),
+            "a canvas draw must reach the screencast"
+        );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://drafts.csswg.org/css-animations-1/#events — an animation tick repaints without any DOM mutation.
+    #[tokio::test]
+    async fn screencast_sends_a_frame_for_an_animation_tick() {
+        let (browser, data_home, mut session, _tab, session_id) = open_screencast_tab_with(
+            "<!doctype html><body style=\"margin:0\"><style>\
+             @keyframes move { from { transform: translateX(0) } to { transform: translateX(400px) } }\
+             #box { width: 100px; height: 100px; background: #123456; animation: move 10s linear }\
+             </style><div id=box></div>",
+        )
+        .await;
+        let mut pending = Pending::default();
+        let (first, _) = start_and_ack_first_frame(&mut session, &mut pending, &session_id).await;
+
+        let ticked = next_screencast_frame(&mut session, &mut pending).await;
+        assert_ne!(
+            decode_frame_data(&ticked),
+            decode_frame_data(&first),
+            "an animation tick must reach the screencast"
+        );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck — one frame in flight, and repaints during the wait coalesce into one next frame.
+    #[tokio::test]
+    async fn screencast_coalesces_damage_while_a_frame_is_unacknowledged() {
+        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+        drop(
+            command(
+                &mut session,
+                &mut pending,
+                &session_id,
+                1,
+                "Page.startScreencast",
+                json!({}),
+            )
+            .await,
+        );
+        let first = next_screencast_frame(&mut session, &mut pending).await;
+        let first_session = first["params"]["sessionId"].as_u64().expect("sessionId");
+
+        mutate_body(&tab, "rgb(0, 255, 0)").await;
+        mutate_body(&tab, "rgb(0, 0, 255)").await;
+        assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
+
+        drop(
+            command(
+                &mut session,
+                &mut pending,
+                &session_id,
+                2,
+                "Page.screencastFrameAck",
+                json!({"sessionId": first_session}),
+            )
+            .await,
+        );
+        let coalesced = next_screencast_frame(&mut session, &mut pending).await;
+        assert_eq!(coalesced["params"]["sessionId"], json!(first_session));
+        assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    #[tokio::test]
+    async fn screencast_rejects_options_it_cannot_honour() {
+        let (browser, data_home, mut session, _tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+
+        let frames_in_flight = command(
+            &mut session,
+            &mut pending,
+            &session_id,
+            1,
+            "Page.startScreencast",
+            json!({"maxFramesInFlight": 2}),
+        )
+        .await;
+        let message = frames_in_flight["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(message.contains("maxFramesInFlight"), "{message}");
+        assert!(message.contains("Page.startScreencast"), "{message}");
+
+        let send_last_frame = command(
+            &mut session,
+            &mut pending,
+            &session_id,
+            2,
+            "Page.startScreencast",
+            json!({"sendLastFrame": true}),
+        )
+        .await;
+        let message = send_last_frame["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(message.contains("sendLastFrame"), "{message}");
+
+        let single_flight = command(
+            &mut session,
+            &mut pending,
+            &session_id,
+            3,
+            "Page.startScreencast",
+            json!({"maxFramesInFlight": 1}),
+        )
+        .await;
+        assert_eq!(single_flight["result"], json!({}), "{single_flight}");
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — maxWidth/maxHeight bound the encoded frame and keep the surface aspect ratio.
+    #[tokio::test]
+    async fn screencast_downscales_to_the_requested_maximum() {
+        let (browser, data_home, mut session, _tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+        drop(
+            command(
+                &mut session,
+                &mut pending,
+                &session_id,
+                1,
+                "Page.startScreencast",
+                json!({"format": "jpeg", "quality": 40, "maxWidth": 64, "maxHeight": 64}),
+            )
+            .await,
+        );
+        let frame = next_screencast_frame(&mut session, &mut pending).await;
+        let data = decode_frame_data(&frame);
+        assert_eq!(
+            &data[..2],
+            b"\xff\xd8",
+            "format jpeg must produce JPEG data"
+        );
+        assert!(
+            data.len() < 16 * 1024,
+            "a 64-pixel JPEG frame should be small, got {} bytes",
+            data.len()
+        );
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    #[tokio::test]
+    async fn stop_screencast_ends_the_stream() {
+        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+        drop(
+            command(
+                &mut session,
+                &mut pending,
+                &session_id,
+                1,
+                "Page.startScreencast",
+                json!({}),
+            )
+            .await,
+        );
+        drop(next_screencast_frame(&mut session, &mut pending).await);
+
+        let reply = command(
+            &mut session,
+            &mut pending,
+            &session_id,
+            2,
+            "Page.stopScreencast",
+            json!({}),
+        )
+        .await;
+        assert_eq!(reply["result"], json!({}), "{reply}");
+
+        mutate_body(&tab, "red").await;
+        assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable — Chromium's PageHandler::Disable stops an active screencast.
+    #[tokio::test]
+    async fn page_disable_stops_an_active_screencast() {
+        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+        drop(
+            command(
+                &mut session,
+                &mut pending,
+                &session_id,
+                1,
+                "Page.startScreencast",
+                json!({}),
+            )
+            .await,
+        );
+        drop(next_screencast_frame(&mut session, &mut pending).await);
+
+        let reply = command(
+            &mut session,
+            &mut pending,
+            &session_id,
+            2,
+            "Page.disable",
+            json!({}),
+        )
+        .await;
+        assert_eq!(reply["result"], json!({}), "{reply}");
+
+        mutate_body(&tab, "red").await;
+        assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
+
+        browser.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-detachFromTarget — a detached session leaves no renderer painting.
+    #[tokio::test]
+    async fn detach_from_target_stops_the_screencast() {
+        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let mut pending = Pending::default();
+        drop(
+            command(
+                &mut session,
+                &mut pending,
+                &session_id,
+                1,
+                "Page.startScreencast",
+                json!({}),
+            )
+            .await,
+        );
+        drop(next_screencast_frame(&mut session, &mut pending).await);
+
+        let request = json!({
+            "id": 2,
+            "method": "Target.detachFromTarget",
+            "params": {"sessionId": session_id},
+        });
+        pending
+            .messages
+            .extend(parsed(session.handle(&request.to_string()).await.messages));
+        let reply = pending.take_reply(2);
+        assert_eq!(reply["result"], json!({}), "{reply}");
+
+        mutate_body(&tab, "red").await;
+        assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
 
         browser.close().await.expect("close");
         let _ = std::fs::remove_dir_all(data_home);

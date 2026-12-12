@@ -613,6 +613,13 @@ async fn reader_task(
                     break;
                 }
             }
+            Frame::Notify(RendererNotice::ScreencastFrame { assignment, frame }) => {
+                if route_screencast_frame(&failure.registry, failure.renderer, assignment, frame)
+                    .is_err()
+                {
+                    break;
+                }
+            }
             other => {
                 if failure.router.route(other).is_err() {
                     break;
@@ -636,6 +643,7 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
             ServerInput::Notify(
                 RendererNotice::Events { .. }
                 | RendererNotice::WaiterSettled { .. }
+                | RendererNotice::ScreencastFrame { .. }
                 | RendererNotice::Ready
                 | RendererNotice::StartupFailed { .. },
             )
@@ -679,6 +687,23 @@ fn route_waiter_settled(
         return Err(RendererViolation);
     }
     Ok(())
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+fn route_screencast_frame(
+    registry: &AssignmentRegistry,
+    renderer: RendererId,
+    assignment: RendererAssignmentId,
+    frame: renderer::ScreencastFrame,
+) -> Result<(), RendererViolation> {
+    let Some(assignment) = live_assignment(registry, renderer, assignment)? else {
+        return Ok(());
+    };
+    if assignment.publish_screencast_frame(frame) {
+        Err(RendererViolation)
+    } else {
+        Ok(())
+    }
 }
 
 fn live_assignment(
