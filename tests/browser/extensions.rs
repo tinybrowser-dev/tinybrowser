@@ -452,7 +452,9 @@ fn the_windows_tab_groups_and_extension_namespace_read_browser_state() {
         )
     );
     assert!(
-        state["createdTabs"].as_u64().is_some_and(|count| count >= 2),
+        state["createdTabs"]
+            .as_u64()
+            .is_some_and(|count| count >= 2),
         "windows.create must answer the window with its new tabs, got {}",
         state["createdTabs"]
     );
@@ -468,6 +470,69 @@ fn the_windows_tab_groups_and_extension_namespace_read_browser_state() {
     assert_eq!(state["senderTabId"], state["currentTabId"]);
     assert_eq!(state["senderTabUrl"], json!(page_url));
     assert_eq!(state["currentTabUrl"], json!(page_url));
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — the worker's top-level code runs before the browser records it as running, so the reply it awaits must still arrive.
+const WINDOW_CREATE_WORKER: &str = r"chrome.windows.create({url: ['about:blank', 'about:blank']})
+  .then(reply => chrome.storage.local.set({windowProbe: {id: reply.id, tabs: reply.tabs.length}}))
+  .catch(error => chrome.storage.local.set({windowProbe: {error: String(error)}}));";
+
+fn write_worker_reply_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Worker Reply", "version": "1.0",
+            "permissions": ["storage"],
+            "background": {"service_worker": "worker.js"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(root.join("worker.js"), WINDOW_CREATE_WORKER.as_bytes()).expect("worker");
+    std::fs::write(
+        root.join("page.html"),
+        b"<!doctype html><title>Worker reply</title>",
+    )
+    .expect("page");
+}
+
+#[test]
+fn a_service_worker_receives_the_reply_to_its_window_create() {
+    let mut fixture = Fixture::new("tinybrowser-extension-worker-reply");
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let root = fixture.data().join("worker-reply-extension");
+    write_worker_reply_extension(&root);
+    let id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            root.to_str().expect("utf8 path"),
+            "--grant-declared",
+        ],
+    ));
+    assert_eq!(id.len(), 32, "{id}");
+    let mut client = fixture.connect();
+    let page = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let probe = poll_until("the worker's windows.create reply", || {
+        let reply = evaluate(
+            &mut client,
+            &page,
+            "chrome.storage.local.get('windowProbe').then(value => JSON.stringify(value.windowProbe ?? null))",
+        );
+        let probe: serde_json::Value = serde_json::from_str(reply.as_str()?).ok()?;
+        (!probe.is_null()).then_some(probe)
+    });
+    assert!(probe.get("error").is_none(), "{probe}");
+    assert!(probe["id"].as_i64().is_some_and(|id| id > 0), "{probe}");
+    assert!(
+        probe["tabs"].as_u64().is_some_and(|tabs| tabs >= 2),
+        "{probe}"
+    );
 }
 
 struct BrowserMcpPaths {

@@ -449,7 +449,9 @@ impl TabRegistry {
         let position = if index < 0 {
             ordered.len()
         } else {
-            usize::try_from(index).unwrap_or(usize::MAX).min(ordered.len())
+            usize::try_from(index)
+                .unwrap_or(usize::MAX)
+                .min(ordered.len())
         };
         ordered.splice(position..position, ids.iter().copied());
         for (position, id) in ordered.iter().enumerate() {
