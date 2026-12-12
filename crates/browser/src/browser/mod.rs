@@ -1200,18 +1200,22 @@ impl BrowserHandle {
         .await?
     }
 
+    pub async fn wait_closed(&self) {
+        let mut closed = self.closed.clone();
+        while !*closed.borrow_and_update() {
+            if closed.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     pub async fn close(&self) -> io::Result<()> {
         let closing = async {
             let result = self
                 .call(|reply| Command::Close { reply })
                 .await
                 .map_err(|_| stopped())?;
-            let mut closed = self.closed.clone();
-            while !*closed.borrow_and_update() {
-                if closed.changed().await.is_err() {
-                    break;
-                }
-            }
+            self.wait_closed().await;
             result
         };
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the actor's teardown already bounds its phases; this bounds the command queue and the closed signal around it, so a run loop stuck in a page turn cannot hold the host that asked to close.
@@ -1610,6 +1614,59 @@ mod tests {
         assert_eq!(*events.lock().expect("events"), vec![StorageKind::Local]);
     }
 
+    struct HoldingDebuggerTransport {
+        _browser: BrowserHandle,
+    }
+
+    impl crate::extension::DebuggerTransport for HoldingDebuggerTransport {
+        fn attach(
+            &self,
+            _tab: TabId,
+            _extension: ::extensions::ExtensionId,
+            _request_id: u64,
+            _sink: Arc<dyn crate::extension::DebuggerSink>,
+        ) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn detach(
+            &self,
+            _tab: TabId,
+            _extension: ::extensions::ExtensionId,
+            _request_id: u64,
+        ) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn send(
+            &self,
+            _tab: TabId,
+            _extension: ::extensions::ExtensionId,
+            _request_id: u64,
+            _session_id: Option<&str>,
+            _method: &str,
+            _params: Option<&serde_json::Value>,
+        ) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn targets(&self, _request_id: u64, _sink: Arc<dyn crate::extension::DebuggerSink>) {}
+
+        fn attached_client(&self, _tab: TabId) -> Option<::extensions::ExtensionId> {
+            None
+        }
+
+        fn force_detach(
+            &self,
+            _tab: TabId,
+            _extension: ::extensions::ExtensionId,
+            _reason: ::extensions::DetachReason,
+        ) {
+        }
+
+        fn detach_extension(&self, _extension: ::extensions::ExtensionId) {}
+    }
+
     struct NoRenderer;
 
     impl RendererCarrier for NoRenderer {
@@ -1645,6 +1702,71 @@ mod tests {
             extension_test: false,
         })
         .expect("test browser")
+    }
+
+    fn temp_data_home(prefix: &str) -> std::path::PathBuf {
+        let data_home = std::env::temp_dir().join(format!(
+            "tinybrowser-{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&data_home).expect("data home");
+        data_home
+    }
+
+    fn file_options(data_home: &std::path::Path) -> BrowserOptions {
+        BrowserOptions {
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
+            persistence: ProfilePersistence::File {
+                data_home: data_home.to_path_buf(),
+            },
+            transport: TransportConfig::Native(net::NativeOptions::default()),
+            carrier: Arc::new(NoRenderer),
+            permission_request: None,
+            extension_test: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_a_browser_releases_its_profile_lock() {
+        let data_home = temp_data_home("close-lock");
+        let options = file_options(&data_home);
+        let browser = Browser::new(options.clone()).expect("first browser");
+        browser
+            .handle()
+            .add_cookie(
+                &UserContextId::default_context(),
+                "sid=abc; Path=/",
+                &url::Url::parse("https://app.test/").expect("url"),
+            )
+            .expect("cookie");
+        browser.close().await.expect("close");
+        let reopened = Browser::new(options).expect("the profile lock is free after close");
+        reopened.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[tokio::test]
+    async fn closing_a_browser_drops_an_installed_debugger_transport() {
+        let data_home = temp_data_home("close-debugger");
+        let options = file_options(&data_home);
+        let browser = Browser::new(options.clone()).expect("first browser");
+        let transport = Arc::new(HoldingDebuggerTransport {
+            _browser: browser.handle().clone(),
+        });
+        browser.handle().install_debugger_transport(transport);
+        browser.close().await.expect("close");
+        let reopened = Browser::new(options).expect("the profile lock is free after close");
+        reopened.close().await.expect("close");
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[tokio::test]
