@@ -1019,7 +1019,7 @@ fn clear_emulation(browser: &BrowserHandle, target: &Target) {
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
-fn cleared_emulation() -> [browser::EmulationUpdate; 7] {
+fn cleared_emulation() -> [browser::EmulationUpdate; 8] {
     [
         browser::EmulationUpdate::ScriptingDisabled(None),
         browser::EmulationUpdate::Geolocation(None),
@@ -1028,6 +1028,7 @@ fn cleared_emulation() -> [browser::EmulationUpdate; 7] {
         browser::EmulationUpdate::BypassCsp(None),
         browser::EmulationUpdate::MediaFeatures(None),
         browser::EmulationUpdate::MaxTouchPoints(None),
+        browser::EmulationUpdate::Offline(None),
     ]
 }
 

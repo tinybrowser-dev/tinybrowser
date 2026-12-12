@@ -341,6 +341,38 @@ pub(crate) async fn set_scripting_enabled(state: &Arc<BidiState>, params: &Value
     .await
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+fn parse_network_conditions(
+    map: &serde_json::Map<String, Value>,
+) -> Result<Option<bool>, BidiError> {
+    match map.get("networkConditions") {
+        None => Err(BidiError::invalid_argument("networkConditions is required")),
+        Some(Value::Null) => Ok(None),
+        Some(conditions) => {
+            let obj = require_object(conditions, "networkConditions")?;
+            match obj.get("type").and_then(Value::as_str) {
+                Some("offline") => Ok(Some(true)),
+                _ => Err(BidiError::invalid_argument(
+                    "networkConditions.type must be 'offline'",
+                )),
+            }
+        }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+pub(crate) async fn set_network_conditions(state: &Arc<BidiState>, params: &Value) -> BidiResult {
+    let map = require_object(params, "params")?;
+    let offline = parse_network_conditions(map)?;
+    let targets = resolve_configuration_targets(state, map).await?;
+    store_configuration(
+        state,
+        targets,
+        Configuration::Emulation(EmulationUpdate::Offline(offline)),
+    )
+    .await
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
 pub(crate) async fn set_timezone_override(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
@@ -868,6 +900,35 @@ mod tests {
         );
         assert!(parse_media_feature(MediaFeature::Hover, &json!(1)).is_err());
         assert!(parse_media_feature(MediaFeature::Grid, &json!(2)).is_err());
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+    #[test]
+    fn network_conditions_only_accept_the_offline_type() {
+        let map = |value: Option<Value>| {
+            let mut map = serde_json::Map::new();
+            if let Some(value) = value {
+                map.insert("networkConditions".to_owned(), value);
+            }
+            map
+        };
+        assert_eq!(
+            parse_network_conditions(&map(Some(json!({ "type": "offline" })))).expect("offline"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_network_conditions(&map(Some(Value::Null))).expect("clear"),
+            None
+        );
+        assert!(
+            parse_network_conditions(&map(None)).is_err(),
+            "networkConditions is required"
+        );
+        assert!(
+            parse_network_conditions(&map(Some(json!({ "type": "slow" })))).is_err(),
+            "only the offline type is defined"
+        );
+        assert!(parse_network_conditions(&map(Some(json!({})))).is_err());
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
