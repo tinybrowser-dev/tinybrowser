@@ -254,6 +254,15 @@ impl ContextEmulation {
             .locale(tab, &self.user_context)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+    #[must_use]
+    pub(crate) fn offline(&self, tab: Option<TabId>) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .offline(tab, &self.user_context)
+    }
+
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
     #[must_use]
     pub(crate) fn time_zone(&self) -> Option<renderer::TimeZone> {

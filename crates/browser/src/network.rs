@@ -715,6 +715,11 @@ impl TabNetworkHandle {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+    fn offline(&self) -> bool {
+        self.emulation.offline(self.tab_id)
+    }
+
     fn current_overrides(&self) -> net::RequestOverrides {
         let mut overrides = self
             .overrides
@@ -962,10 +967,15 @@ impl TabNetworkHandle {
         deadline: Instant,
     ) -> Result<NavIntercept, DialFailure> {
         let Some(meta) = request_meta else {
-            return Ok(NavIntercept::Request(Box::new(prepared)));
+            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+            return if self.offline() {
+                Err(DialFailure::Connect)
+            } else {
+                Ok(NavIntercept::Request(Box::new(prepared)))
+            };
         };
-        match self.broker.before_request_sent(meta).await {
-            BeforeRequestAction::Proceed => Ok(NavIntercept::Request(Box::new(prepared))),
+        let intercept = match self.broker.before_request_sent(meta).await {
+            BeforeRequestAction::Proceed => NavIntercept::Request(Box::new(prepared)),
             BeforeRequestAction::Continue {
                 url: next_url,
                 method: next_method,
@@ -995,7 +1005,7 @@ impl TabNetworkHandle {
                     filter_request_cookies(&mut meta.cookies, cookie);
                 }
                 prepared.cookie_header = cookie_header;
-                Ok(NavIntercept::Request(Box::new(prepared)))
+                NavIntercept::Request(Box::new(prepared))
             }
             BeforeRequestAction::ProvideResponse {
                 status,
@@ -1006,27 +1016,32 @@ impl TabNetworkHandle {
                 let probe = self
                     .build_nav_request(prepared.clone(), source, deadline)
                     .ok();
-                Ok(NavIntercept::Synthetic(Box::new(
-                    self.synthetic_nav_outcome(
-                        probe.as_ref(),
-                        meta.clone(),
-                        SyntheticResponse {
-                            url: prepared.url,
-                            status,
-                            reason_phrase,
-                            headers,
-                            body,
-                            emit_started: true,
-                        },
-                    ),
+                NavIntercept::Synthetic(Box::new(self.synthetic_nav_outcome(
+                    probe.as_ref(),
+                    meta.clone(),
+                    SyntheticResponse {
+                        url: prepared.url,
+                        status,
+                        reason_phrase,
+                        headers,
+                        body,
+                        emit_started: true,
+                    },
                 )))
             }
             BeforeRequestAction::Fail => {
                 self.broker
                     .fetch_error(meta, &prepared.url, "net::ERR_FAILED");
-                Err(DialFailure::Connect)
+                return Err(DialFailure::Connect);
             }
+        };
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+        if matches!(&intercept, NavIntercept::Request(_)) && self.offline() {
+            self.broker
+                .fetch_error(meta, &meta.url, "net::ERR_INTERNET_DISCONNECTED");
+            return Err(DialFailure::Connect);
         }
+        Ok(intercept)
     }
 
     fn build_nav_request(
@@ -1466,6 +1481,10 @@ impl TabNetworkHandle {
             tab: &self.tab,
         };
         let _permit = admission.acquire(deadline).await?;
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+        if self.offline() {
+            return Err(DialFailure::Connect);
+        }
         // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — the opening handshake shares the page's fetch budget
         request.deadline = Some(deadline);
         self.dialer
@@ -1655,10 +1674,15 @@ impl TabNetworkHandle {
         initiator: dial::Initiator<'_>,
     ) -> Result<DialIntercept, DialFailure> {
         let Some(meta) = request_meta else {
-            return Ok(DialIntercept::Continue(None));
+            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+            return if self.offline() {
+                Err(DialFailure::Connect)
+            } else {
+                Ok(DialIntercept::Continue(None))
+            };
         };
-        match self.broker.before_request_sent(meta).await {
-            BeforeRequestAction::Proceed => Ok(DialIntercept::Continue(None)),
+        let intercept = match self.broker.before_request_sent(meta).await {
+            BeforeRequestAction::Proceed => DialIntercept::Continue(None),
             BeforeRequestAction::Continue {
                 url,
                 method,
@@ -1691,7 +1715,7 @@ impl TabNetworkHandle {
                     filter_request_cookies(&mut meta.cookies, cookie);
                 }
                 next.cookie_header = cookie_header;
-                Ok(DialIntercept::Continue(Some(next)))
+                DialIntercept::Continue(Some(next))
             }
             BeforeRequestAction::ProvideResponse {
                 status,
@@ -1700,7 +1724,7 @@ impl TabNetworkHandle {
                 body,
             } => {
                 let probe = self.outbound_probe(request, initiator);
-                Ok(DialIntercept::Synthetic(self.synthetic_dial_outcome(
+                DialIntercept::Synthetic(self.synthetic_dial_outcome(
                     probe.as_ref(),
                     meta,
                     SyntheticResponse {
@@ -1711,14 +1735,21 @@ impl TabNetworkHandle {
                         body,
                         emit_started: true,
                     },
-                )))
+                ))
             }
             BeforeRequestAction::Fail => {
                 self.broker
                     .fetch_error(meta, &request.url, "net::ERR_FAILED");
-                Err(DialFailure::Connect)
+                return Err(DialFailure::Connect);
             }
+        };
+        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
+        if matches!(&intercept, DialIntercept::Continue(_)) && self.offline() {
+            self.broker
+                .fetch_error(meta, &meta.url, "net::ERR_INTERNET_DISCONNECTED");
+            return Err(DialFailure::Connect);
         }
+        Ok(intercept)
     }
 
     async fn intercept_dial_response(

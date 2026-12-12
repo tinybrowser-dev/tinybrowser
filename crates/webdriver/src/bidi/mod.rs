@@ -1180,6 +1180,7 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
         // https://w3c.github.io/webdriver-bidi/#module-emulation
         "emulation.setUserAgentOverride" => emulation::set_user_agent_override(state, params).await,
         "emulation.setScriptingEnabled" => emulation::set_scripting_enabled(state, params).await,
+        "emulation.setNetworkConditions" => emulation::set_network_conditions(state, params).await,
         "emulation.setTimezoneOverride" => emulation::set_timezone_override(state, params).await,
         "emulation.setLocaleOverride" => emulation::set_locale_override(state, params).await,
         "emulation.setGeolocationOverride" => {
