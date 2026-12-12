@@ -1988,10 +1988,6 @@ fn runtime_event_json(event: &RuntimeApiEvent) -> serde_json::Value {
 impl ExtensionApiEvent {
     // https://developer.chrome.com/docs/extensions/reference/api — a listener receives the event object Chrome documents, built once here so the renderer and the browser agree.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per event keeps the Chrome event shapes in one place"
-    )]
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::{Value, json};
         match self {

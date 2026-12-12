@@ -334,10 +334,6 @@ pub(crate) struct BrowserContext {
 }
 
 impl BrowserContext {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the context owns every subsystem the browser opens before it serves a tab"
-    )]
     pub(crate) fn open(
         store: Arc<dyn ProfileStorage>,
         network_options: net::AgentOptions,
