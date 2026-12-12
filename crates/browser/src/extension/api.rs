@@ -1987,12 +1987,12 @@ impl ExtensionApi {
         kind: dnr::RulesetKind,
         options: &UpdateRuleOptions,
     ) -> ExtensionApiReply {
-        let values: Vec<serde_json::Value> = options
+        let mut values: Vec<serde_json::Value> = options
             .add_rules
             .iter()
             .map(StructuredValue::to_json)
             .collect();
-        let add = match parse_dnr_rules(kind, extension, &values) {
+        let add = match parse_dnr_rules(kind, extension, &mut values) {
             Ok(add) => add,
             Err(message) => return ExtensionApiReply::Error { message },
         };
@@ -2663,7 +2663,7 @@ impl ExtensionApi {
                 return ExtensionApiReply::Error { message: quota };
             }
         }
-        if let Err(error) = self.persist(&data) {
+        if let Err(error) = self.persist(area, &data) {
             *area_map_mut(&mut data, extension, area) = before;
             return ExtensionApiReply::Error {
                 message: error.to_string(),
@@ -2697,7 +2697,7 @@ impl ExtensionApi {
                 }
             }
         }
-        if let Err(error) = self.persist(&data) {
+        if let Err(error) = self.persist(area, &data) {
             *area_map_mut(&mut data, extension, area) = before;
             return ExtensionApiReply::Error {
                 message: error.to_string(),
@@ -2724,7 +2724,7 @@ impl ExtensionApi {
                 );
             }
         }
-        if let Err(error) = self.persist(&data) {
+        if let Err(error) = self.persist(area, &data) {
             *area_map_mut(&mut data, extension, area) = before;
             return ExtensionApiReply::Error {
                 message: error.to_string(),
@@ -2735,7 +2735,11 @@ impl ExtensionApi {
         ExtensionApiReply::Value(StructuredValue::Null)
     }
 
-    fn persist(&self, data: &StorageData) -> io::Result<()> {
+    // https://developer.chrome.com/docs/extensions/reference/api/storage#property-session-QUOTA_BYTES — the session area lives in memory for the browser session, so a session change never reaches the profile.
+    fn persist(&self, area: StorageAreaName, data: &StorageData) -> io::Result<()> {
+        if area == StorageAreaName::Session {
+            return Ok(());
+        }
         self.profile.save_extension_storage(data)?;
         self.dirty.store(false, Ordering::Release);
         Ok(())
@@ -4380,20 +4384,15 @@ fn rule_ids(ids: &[u32]) -> Vec<dnr::RuleId> {
 fn parse_dnr_rules(
     kind: dnr::RulesetKind,
     extension: ExtensionId,
-    values: &[serde_json::Value],
+    values: &mut [serde_json::Value],
 ) -> Result<Vec<dnr::Rule>, String> {
     let base_url =
         Url::parse(&format!("{}/", extension.host())).expect("an extension host is a valid url");
     // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — every rule number is an integer, but the renderer wire carries numbers as doubles
-    let values: Vec<serde_json::Value> = values
-        .iter()
-        .map(|value| {
-            let mut value = value.clone();
-            normalize_integral_numbers(&mut value);
-            value
-        })
-        .collect();
-    dnr::parse_rule_values(kind, &base_url, &values).map_err(|error| error.api_message())
+    for value in values.iter_mut() {
+        normalize_integral_numbers(value);
+    }
+    dnr::parse_rule_values(kind, &base_url, values).map_err(|error| error.api_message())
 }
 
 fn normalize_integral_numbers(value: &mut serde_json::Value) {

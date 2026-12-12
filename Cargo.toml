@@ -270,3 +270,29 @@ debug-assertions = false
 overflow-checks = false
 lto = "thin"
 debug = 1
+
+# ─── ASan profile ─────────────────────────────────────────────────────────────
+# AddressSanitizer's `detect_stack_use_after_return` keeps stack locals in a
+# fake stack, so a pointer into a local no longer moves with the real stack.
+# https://github.com/servo/servo/blob/main/components/style/context.rs — stylo's
+# StackLimitChecker derives its recursion budget from exactly that pointer and
+# its debug assertions verify the geometry; sanitizer builds trip those checks
+# even though the recursion depth is fine. Run the lane with stylo's assertions
+# off and every other crate's on.
+[profile.asan]
+inherits = "dev"
+
+[profile.asan.package.stylo]
+debug-assertions = false
+
+# build-std package settings are profile-specific, so the sanitizer lane repeats
+# the four std overrides that keep the suite from running against unoptimized
+# std (see the dev profile above).
+[profile.asan.package.std]
+opt-level = 2
+[profile.asan.package.core]
+opt-level = 2
+[profile.asan.package.alloc]
+opt-level = 2
+[profile.asan.package.panic_abort]
+opt-level = 2

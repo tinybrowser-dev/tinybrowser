@@ -266,8 +266,13 @@ impl ProfileStore {
             }
         }
         let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let packages = state.packages_changed();
         for extension in &persistent {
-            write_extension(&root, extension, seq)?;
+            if packages {
+                write_extension(&root, extension, seq)?;
+            } else {
+                write_extension_state(&root, extension, seq)?;
+            }
         }
         state.mark_clean();
         Ok(())
@@ -525,6 +530,22 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
         .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+fn write_extension_state(
+    root: &std::path::Path,
+    extension: &PersistentExtension,
+    seq: u64,
+) -> io::Result<()> {
+    let directory = root.join(extension.id.to_string());
+    if !directory.is_dir() {
+        return write_extension(root, extension, seq);
+    }
+    let meta = encode_extension_meta(extension);
+    private_fs::write_atomically(&directory, "meta", seq, &meta)?;
+    let dnr = serde_json::to_string(&extension.dnr.persisted())
+        .expect("the declarative net request state serializes");
+    private_fs::write_atomically(&directory, "dnr", seq, &dnr)
 }
 
 fn read_extension_files(root: &std::path::Path) -> io::Result<::extensions::FileMap> {
@@ -949,6 +970,42 @@ mod tests {
         assert!(
             !reloaded.is_dirty(),
             "a reload does not rewrite the profile"
+        );
+    }
+
+    #[test]
+    fn a_rule_change_rewrites_only_the_extension_state() {
+        let temp = TempDir::new("profile-extensions-rules");
+        let store = store(&temp);
+        let state = ExtensionState::default();
+        let stored = stored_extension(InstallLifetime::Persistent);
+        let id = stored.package.id();
+        state.insert(stored);
+        store.save_extensions(&state).expect("save");
+        let page = extensions_root(&temp)
+            .join(id.to_string())
+            .join("files")
+            .join("page.html");
+        fs::write(&page, b"sentinel").expect("sentinel");
+
+        state.mark_dirty();
+        store.save_extensions(&state).expect("save state");
+        assert_eq!(
+            fs::read(&page).expect("page"),
+            b"sentinel",
+            "a rule change leaves the installed package alone"
+        );
+        assert!(
+            !state.packages_changed(),
+            "a completed save clears the package mark"
+        );
+
+        let reloaded = ExtensionState::default();
+        store.load_extensions(&reloaded).expect("load");
+        assert_eq!(
+            reloaded.installed().len(),
+            1,
+            "the rewritten state files still load"
         );
     }
 

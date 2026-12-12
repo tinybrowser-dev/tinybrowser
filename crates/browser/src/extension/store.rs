@@ -57,12 +57,15 @@ pub(crate) struct PersistentExtension {
 pub(crate) struct ExtensionState {
     records: RwLock<BTreeMap<ExtensionId, StoredExtension>>,
     dirty: AtomicBool,
+    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/updater/local_extension_cache.cc — an installed package is content-addressed and never rewritten in place; only its metadata and rules change afterwards
+    packages_dirty: AtomicBool,
 }
 
 impl ExtensionState {
     pub(crate) fn insert(&self, stored: StoredExtension) -> Option<StoredExtension> {
         let id = stored.package.id();
         self.mark_dirty();
+        self.packages_dirty.store(true, Ordering::Release);
         self.records
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -85,6 +88,7 @@ impl ExtensionState {
             .remove(&id);
         if removed.is_some() {
             self.mark_dirty();
+            self.packages_dirty.store(true, Ordering::Release);
         }
         removed
     }
@@ -142,12 +146,19 @@ impl ExtensionState {
         self.dirty.load(Ordering::Acquire)
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/updater/local_extension_cache.cc — an installed package is content-addressed and never rewritten in place; only its metadata and rules change afterwards
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn packages_changed(&self) -> bool {
+        self.packages_dirty.load(Ordering::Acquire)
+    }
+
     pub(crate) fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Release);
     }
 
     pub(crate) fn mark_clean(&self) {
         self.dirty.store(false, Ordering::Release);
+        self.packages_dirty.store(false, Ordering::Release);
     }
 }
 
