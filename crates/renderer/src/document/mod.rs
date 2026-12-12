@@ -1374,6 +1374,10 @@ impl Document {
 
     // https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-request
     fn queue_dial(&mut self, mut dial: QueuedDial) {
+        // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — a rule matches the frame that made the request, so every document request names its frame
+        if dial.req.frame.is_none() {
+            dial.req.frame = Some(self.frame);
+        }
         // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
         let current = self.world.borrow().partition_key();
         default_partition_key(&mut dial.req, current);

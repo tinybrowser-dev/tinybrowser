@@ -629,9 +629,9 @@ fn web_store_reachable() -> bool {
         .any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok())
 }
 
-// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — uBlock Origin Lite installs from the Web Store and its static rules load and match on the native binary.
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — uBlock Origin Lite installs from the Web Store, its rules block an ad request, its complete mode hides a generic ad element, and its popup turns filtering off for the site.
 #[test]
-fn ublock_origin_lite_installs_and_its_static_rules_load() {
+fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
     const UBOL: &str = "ddkjiahejlhfcafbddmgiahcphecmpfh";
     if !web_store_reachable() {
         eprintln!(
@@ -657,40 +657,210 @@ fn ublock_origin_lite_installs_and_its_static_rules_load() {
     );
     assert_eq!(cli_stdout(&install), UBOL);
 
-    fixture.spawn_daemon();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the uBOL test listener");
+    let port = listener
+        .local_addr()
+        .expect("the uBOL test listener address")
+        .port();
+    let page = format!(
+        r#"<!doctype html><title>uBOL page</title>
+<div id="ad-banner-1" style="width:20px;height:20px;background:red">ad</div>
+<script src="http://doubleclick.net:{port}/ads.js"
+  onerror="document.documentElement.dataset.ad='blocked'"
+  onload="document.documentElement.dataset.ad='loaded'"></script>
+<script>
+  addEventListener('load', () => setTimeout(() => {{
+    if (window.__adLoaded !== true) {{
+      document.documentElement.dataset.ad = 'blocked';
+    }}
+  }}, 500));
+</script>"#
+    );
+    let server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", page.as_bytes())),
+            (
+                "/ads.js",
+                ok(
+                    "text/javascript",
+                    b"window.__adLoaded = true; document.documentElement.dataset.ad = 'loaded';",
+                ),
+            ),
+        ],
+    );
+    let page_url = format!("http://127.0.0.1:{port}/");
+
+    fixture.spawn_daemon_args(&["--resolve=doubleclick.net=127.0.0.1"], &[]);
     fixture.wait_json();
     let mut client = fixture.connect();
+    wait_for_service_worker(
+        &mut client,
+        Some(&format!("chrome-extension://{UBOL}/js/background.js")),
+        "uBlock Origin Lite's service worker never started",
+    );
+
     let created = client
         .call("Target.createTarget", &json!({"url": "about:blank"}), None)
         .expect("create");
     let tab = created["targetId"].as_str().expect("target id").to_owned();
-    let (_, session) = trigger_popup(&mut client, UBOL, &tab);
+    let web = attach(&mut client, &tab);
+    client
+        .call("Page.navigate", &json!({"url": &page_url}), Some(&web))
+        .expect("navigate");
+    crate::fixture::wait_for_load(&mut client, &web, Duration::from_secs(15));
 
-    let probe = poll_until("the uBlock Origin Lite rulesets", || {
+    let ad = poll_until("the uBlock Origin Lite ad request outcome", || {
         let value = evaluate(
             &mut client,
-            &session,
-            "Promise.all([
-                chrome.declarativeNetRequest.getEnabledRulesets(),
-                chrome.declarativeNetRequest.testMatchOutcome({
-                    url: 'https://doubleclick.net/ads.js',
-                    type: 'script',
-                }),
-            ]).then(([rulesets, outcome]) => JSON.stringify({
-                rulesets,
-                matched: outcome.matchedRules.length,
-            })).catch((error) => JSON.stringify({ failed: String(error) }))",
+            &web,
+            "document.documentElement.dataset.ad || ''",
         );
-        let probe: serde_json::Value =
-            serde_json::from_str(value.as_str()?).expect("uBlock Origin Lite probe");
-        (probe["failed"].is_null() && probe["matched"].as_u64().unwrap_or(0) > 0).then_some(probe)
+        (value.as_str() == Some("blocked")).then_some(value)
+    });
+    assert_eq!(ad, json!("blocked"), "uBOL never blocked the ad script");
+    assert_eq!(
+        server.history("/ads.js").len(),
+        0,
+        "the blocked ad script reached the network"
+    );
+
+    let (_, popup) = trigger_popup(&mut client, UBOL, &tab);
+    let level = poll_until("the uBlock Origin Lite popup toggle", || {
+        let value = evaluate(
+            &mut client,
+            &popup,
+            "(() => { const s = document.querySelector('.filteringModeSlider'); return s ? s.dataset.level : null; })()",
+        );
+        value.as_str().map(ToOwned::to_owned)
     });
     assert!(
-        probe["rulesets"]
-            .as_array()
-            .is_some_and(|rulesets| !rulesets.is_empty()),
-        "{probe}"
+        matches!(level.as_str(), "0" | "1" | "2" | "3"),
+        "the popup did not show a filtering level: {level}"
     );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &popup,
+            "document.querySelector('#hostname').textContent"
+        ),
+        json!("127.0.0.1"),
+        "the popup did not show the site"
+    );
+
+    click_popup_level(&mut client, &popup, 3);
+    poll_until("uBlock Origin Lite complete filtering", || {
+        let value = evaluate(
+            &mut client,
+            &popup,
+            "chrome.runtime.sendMessage({ what: 'getFilteringMode', hostname: '127.0.0.1' })",
+        );
+        (value == json!(3)).then_some(value)
+    });
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-registerContentScripts — uBOL injects cosmetic filters through a registered content script, so wait for the registration before loading the page.
+    poll_until("uBlock Origin Lite registered content scripts", || {
+        let value = evaluate(
+            &mut client,
+            &popup,
+            "chrome.runtime.sendMessage({ what: 'getRegisteredContentScripts' })",
+        );
+        value
+            .as_array()
+            .is_some_and(|scripts| scripts.contains(&json!("css-generic-some")))
+            .then_some(value)
+    });
+    let filtered = load_page(&mut client, &page_url, Duration::from_secs(15));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &filtered,
+            "document.documentElement.dataset.ad"
+        ),
+        json!("blocked"),
+        "uBOL did not block the ad script in complete mode"
+    );
+    poll_until("the uBlock Origin Lite cosmetic filter", || {
+        let value = evaluate(
+            &mut client,
+            &filtered,
+            "getComputedStyle(document.getElementById('ad-banner-1')).display",
+        );
+        (value == json!("none")).then_some(value)
+    });
+
+    let requested = server.history("/ads.js").len();
+    click_popup_level(&mut client, &popup, 0);
+    poll_until("uBlock Origin Lite filtering off for the site", || {
+        let value = evaluate(
+            &mut client,
+            &popup,
+            "chrome.runtime.sendMessage({ what: 'getFilteringMode', hostname: '127.0.0.1' })",
+        );
+        (value == json!(0)).then_some(value)
+    });
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-unregisterContentScripts — uBOL drops the cosmetic injector for the site before the popup reloads the tab.
+    poll_until(
+        "uBlock Origin Lite to drop the site's cosmetic injector",
+        || {
+            let value = evaluate(
+                &mut client,
+                &popup,
+                "chrome.runtime.sendMessage({ what: 'getRegisteredContentScripts' })",
+            );
+            value
+                .as_array()
+                .is_some_and(|scripts| !scripts.contains(&json!("css-generic-some")))
+                .then_some(value)
+        },
+    );
+    let unfiltered = load_page(&mut client, &page_url, Duration::from_secs(15));
+    let ad = poll_until("the unfiltered ad request", || {
+        let value = evaluate(
+            &mut client,
+            &unfiltered,
+            "document.documentElement.dataset.ad",
+        );
+        (value == json!("loaded")).then_some(value)
+    });
+    assert_eq!(
+        ad,
+        json!("loaded"),
+        "the ad still failed after filtering was off"
+    );
+    assert!(
+        server.history("/ads.js").len() > requested,
+        "the unfiltered ad script never reached the network"
+    );
+    assert_ne!(
+        evaluate(
+            &mut client,
+            &unfiltered,
+            "getComputedStyle(document.getElementById('ad-banner-1')).display"
+        ),
+        json!("none"),
+        "the ad element stayed hidden after filtering was off"
+    );
+}
+
+fn click_popup_level(client: &mut cdp::Client, session: &str, level: u8) {
+    let rect = evaluate(
+        client,
+        session,
+        &format!(
+            "(() => {{ const el = document.querySelector('.filteringModeSlider span[data-level=\"{level}\"]'); const r = el.getBoundingClientRect(); return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()"
+        ),
+    );
+    let x = rect["x"].as_f64().expect("the toggle x coordinate");
+    let y = rect["y"].as_f64().expect("the toggle y coordinate");
+    for kind in ["mousePressed", "mouseReleased"] {
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                &json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}),
+                Some(session),
+            )
+            .expect("dispatch the popup click");
+    }
 }
 
 fn write_popup_extension(root: &Path) {
