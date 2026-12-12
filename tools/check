@@ -117,7 +117,7 @@ asan_units() {
 }
 
 asan_browser() {
-  asan_test 0 -p tinybrowser --test browser -- --test-threads=2
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=4
 }
 
 asan_workspace() {

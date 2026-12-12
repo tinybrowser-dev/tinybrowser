@@ -65,10 +65,10 @@ if (skipBuild) {
   process.exit(0);
 }
 
-console.log("[pw-setup] npm ci");
-run("npm", ["ci"], PW_DIR);
+console.log("[pw-setup] bun install");
+run("bun", ["install"], PW_DIR);
 
-console.log("[pw-setup] npm run build");
-run("npm", ["run", "build"], PW_DIR);
+console.log("[pw-setup] bun run build");
+run("bun", ["run", "build"], PW_DIR);
 
 console.log(`[pw-setup] ready in .playwright/ (${PW_TAG})`);

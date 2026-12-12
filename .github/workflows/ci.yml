@@ -286,8 +286,8 @@ jobs:
           -p blitz-dom -p blitz-html -p blitz-traits -p blitz-paint
           -p blitz-tests -p blitz-test-harness
 
-  build-browser-wpt:
-    name: "build: tinybrowser (playwright)"
+  playwright:
+    name: "playwright: build, bridge isolation and upstream suite"
     needs: [changes]
     if: ${{ needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
@@ -297,58 +297,32 @@ jobs:
       - uses: ./.github/actions/build-env
         with:
           apt: libfontconfig1-dev libssl-dev pkg-config
-      - name: Build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Build, and set up upstream Playwright alongside
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
         run: |
+          set -euo pipefail
+          node tools/playwright/upstream-setup.mjs > pw-setup.log 2>&1 &
+          upstream=$!
+          (cd tools/playwright && npm ci --no-audit --no-fund) > pw-bridge-setup.log 2>&1 &
+          bridge=$!
           cargo build --profile wpt --locked -p tinybrowser
           cp "$(./tools/binary-path --profile wpt tinybrowser)" tinybrowser-wpt
           ls -l tinybrowser-wpt
-      - uses: actions/upload-artifact@v7
-        with:
-          name: tinybrowser-wpt
-          path: tinybrowser-wpt
-          retention-days: 7
-
-  check-playwright-bridge:
-    name: "playwright: bridge isolation"
-    needs: [changes, build-browser-wpt]
-    if: ${{ needs.changes.outputs.engine == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: tinybrowser-wpt
-      - name: Make the binary executable
-        run: chmod +x tinybrowser-wpt
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: tools/playwright/package-lock.json
+          status=0
+          wait "$upstream" || status=$?
+          cat pw-setup.log
+          wait "$bridge" || status=$?
+          cat pw-bridge-setup.log
+          exit "$status"
       - name: Playwright internal bridge
         run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" tools/playwright/run internal-bridge.spec.js
-
-  playwright:
-    name: "playwright: upstream suite"
-    needs: [changes, build-browser-wpt]
-    if: ${{ needs.changes.outputs.engine == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: tinybrowser-wpt
-      - name: Make the binary executable
-        run: chmod +x tinybrowser-wpt
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Setup upstream Playwright
-        run: node tools/playwright/upstream-setup.mjs
       - name: Run upstream Playwright gate
         run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" node tools/playwright/upstream-run.mjs
