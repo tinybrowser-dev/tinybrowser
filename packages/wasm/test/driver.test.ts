@@ -134,6 +134,7 @@ describe("browser options", () => {
         logLevel: "info",
         rendererRequestTimeoutMs: 2_500n,
         extensionTestApi: false,
+        allowUserScripts: false,
       },
     ]);
     browser.dispose();
@@ -153,6 +154,7 @@ describe("browser options", () => {
         tlsCa: [],
         logLevel: "info",
         extensionTestApi: false,
+        allowUserScripts: false,
       },
     ]);
     browser.dispose();
@@ -174,6 +176,28 @@ describe("browser options", () => {
         logLevel: "info",
         serviceWorkerIdleTimeoutMs: 1_200n,
         extensionTestApi: false,
+        allowUserScripts: false,
+      },
+    ]);
+    browser.dispose();
+  });
+
+  test("passes the user scripts toggle to the browser resource", async () => {
+    const module = createMockModule();
+    const browser = await createTinyBrowser({
+      instantiate: module.instantiate,
+      module: unusedModuleLoader,
+      transport: immediateTransport(),
+      allowUserScripts: true,
+    });
+    expect(module.state.browserOptions).toEqual([
+      {
+        profile: "default",
+        resolve: [],
+        tlsCa: [],
+        logLevel: "info",
+        extensionTestApi: false,
+        allowUserScripts: true,
       },
     ]);
     browser.dispose();
