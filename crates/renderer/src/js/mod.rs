@@ -65,7 +65,7 @@ const MAX_RUNTIME_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_WORKER_RUNTIME_MEMORY: usize = 64 * 1024 * 1024;
 const MAX_RUNTIME_STACK: usize = 512 * 1024;
 const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(20);
-// https://github.com/quickjs-ng/quickjs/blob/master/quickjs.c#L578 — UA-chosen 50 interrupt polls per millisecond, far above real QuickJS poll rates, so wall-clock runs are not cut early while a frozen host clock still bounds a CPU loop.
+// https://github.com/quickjs-ng/quickjs/blob/master/quickjs.c#L578 — UA-chosen 50 interrupt polls per millisecond; the ceiling only cuts a turn while the host clock has not advanced since the turn began, so a working clock stops a runaway script at its deadline however fast the interpreter polls, and a frozen clock still bounds the loop.
 const JS_INTERRUPT_POLLS_PER_MS: u64 = 50;
 pub const TURN_SCRIPT_BUDGET: Duration = Duration::from_secs(45);
 
@@ -2041,15 +2041,17 @@ impl JsRealm {
         let poll_count = Rc::clone(&polls);
         let stop = Arc::clone(&self.stop);
         let terminate = self.terminate.clone();
+        let interrupt_started = Instant::now();
         self.runtime.set_interrupt_handler(Some(Box::new(move || {
             let poll = poll_count.get().saturating_add(1);
             poll_count.set(poll);
+            let now = Instant::now();
             let should_interrupt = stop.is_set()
                 || terminate
                     .as_ref()
                     .is_some_and(|terminate| terminate.load(Ordering::Relaxed))
-                || Instant::now() >= deadline
-                || poll >= poll_ceiling;
+                || now >= deadline
+                || (poll >= poll_ceiling && now == interrupt_started);
             flag.set(should_interrupt);
             should_interrupt
         })));
