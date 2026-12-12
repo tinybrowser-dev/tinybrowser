@@ -764,10 +764,15 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(stop: Arc<Stop>, wake: Arc<Notify>, client: Arc<dyn HostClient>) -> Self {
+    pub(crate) fn new(
+        stop: Arc<Stop>,
+        wake: Arc<Notify>,
+        client: Arc<dyn HostClient>,
+        worker_hosting: renderer::WorkerHosting,
+    ) -> Self {
         let fonts = renderer::Fonts::system();
         Self {
-            group: EngineGroup::new(&fonts),
+            group: EngineGroup::new(&fonts, worker_hosting),
             fonts,
             engines: HashMap::new(),
             responses: ResponseStreams::default(),
@@ -1724,6 +1729,7 @@ mod tests {
             Arc::new(Stop::new()),
             Arc::new(Notify::new()),
             Arc::new(NullHost),
+            renderer::WorkerHosting::Threads,
         )
     }
 

@@ -21,6 +21,13 @@ use crate::wire::{
 // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — UA-defined: each embedded renderer is one OS thread with its own event loop and stack, so the cap bounds the stack and event-loop state the embedded carrier reserves.
 const EMBEDDED_RENDERER_LIMIT: usize = 8;
 
+// https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+#[cfg(target_family = "wasm")]
+const RENDERER_WORKER_HOSTING: renderer::WorkerHosting = renderer::WorkerHosting::Cooperative;
+#[cfg(not(target_family = "wasm"))]
+const RENDERER_WORKER_HOSTING: renderer::WorkerHosting = renderer::WorkerHosting::Threads;
+
 // https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — a page runs the same Rust DOM and layout code on an embedded renderer thread as in the renderer process, whose main thread gets the platform default stack, so this thread reserves the same amount: deep document walks and serializations recurse past a smaller one.
 #[cfg(not(target_family = "wasm"))]
 const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -299,6 +306,7 @@ impl Drive {
             Arc::clone(&stop),
             Arc::clone(&wake),
             Arc::clone(&client) as Arc<dyn HostClient>,
+            RENDERER_WORKER_HOSTING,
         )
         .with_turn_budget(turn_budget);
         let mut out = |message| from_renderer.try_send(message, Queue::Data).is_ok();

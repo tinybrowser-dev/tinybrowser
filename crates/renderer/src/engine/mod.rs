@@ -35,8 +35,8 @@ use crate::protocol::{
 };
 use crate::storage::PendingStorageEvent;
 use crate::worker::{
-    CreatedWorker, SharedWorkerKey, SharedWorkerOptions, WorkerCommand, WorkerDirectory,
-    WorkerError, WorkerHandle, WorkerId, WorkerRequest,
+    CreatedWorker, InlineWorker, SharedWorkerKey, SharedWorkerOptions, WorkerCommand,
+    WorkerDirectory, WorkerError, WorkerHandle, WorkerHosting, WorkerId, WorkerRequest,
 };
 
 struct SharedRealm {
@@ -67,17 +67,19 @@ pub struct EngineGroup {
     registry: Rc<RefCell<RealmRegistry>>,
     pending_windows: Rc<RefCell<Vec<(u64, Engine)>>>,
     fonts: crate::Fonts,
+    worker_hosting: WorkerHosting,
 }
 
 impl EngineGroup {
     #[must_use]
-    pub fn new(fonts: &crate::Fonts) -> Self {
+    pub fn new(fonts: &crate::Fonts, worker_hosting: WorkerHosting) -> Self {
         Self {
             js_runtime: Rc::new(SharedJsRuntime::default()),
             documents: Rc::new(RefCell::new(DocumentStore::default())),
             registry: Rc::new(RefCell::new(RealmRegistry::default())),
             pending_windows: Rc::new(RefCell::new(Vec::new())),
             fonts: fonts.clone(),
+            worker_hosting,
         }
     }
 
@@ -124,6 +126,8 @@ pub struct Engine {
     pending_worker_scripts: BTreeMap<u64, PendingWorkerScript>,
     worker_script_results: Vec<(u64, Result<RemoteValue, TabError>)>,
     worker_waiters_settled: Vec<u64>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    inline_workers: BTreeMap<WorkerId, InlineWorker>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
     scene: crate::render::ScenePainter,
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
@@ -164,7 +168,7 @@ impl Engine {
         identity: net::ValidIdentity,
         fonts: &crate::Fonts,
     ) -> Self {
-        let group = EngineGroup::new(fonts);
+        let group = EngineGroup::new(fonts, WorkerHosting::Threads);
         Self::in_group(&group, services, stop, wake, identity)
     }
 
@@ -189,6 +193,7 @@ impl Engine {
         let worker_dir = Arc::new(WorkerDirectory::new(
             Arc::clone(&common),
             group.js_runtime.time_zone(),
+            group.worker_hosting,
         ));
         let engine_id = group.registry.borrow_mut().allocate_engine();
         let runtime = FrameRuntime {
@@ -230,6 +235,7 @@ impl Engine {
             pending_worker_scripts: BTreeMap::new(),
             worker_script_results: Vec::new(),
             worker_waiters_settled: Vec::new(),
+            inline_workers: BTreeMap::new(),
             scene: crate::render::ScenePainter::new(),
             last_rendering,
         }
@@ -284,6 +290,7 @@ impl Engine {
         let worker_dir = Arc::new(WorkerDirectory::new(
             Arc::clone(&common),
             js_runtime.time_zone(),
+            opener_world.borrow().runtime.worker_dir.hosting(),
         ));
         let engine_id = registry.borrow_mut().allocate_engine();
         let runtime = FrameRuntime {
@@ -335,6 +342,7 @@ impl Engine {
             pending_worker_scripts: BTreeMap::new(),
             worker_script_results: Vec::new(),
             worker_waiters_settled: Vec::new(),
+            inline_workers: BTreeMap::new(),
             scene: crate::render::ScenePainter::new(),
             last_rendering,
         }
@@ -409,6 +417,37 @@ impl Engine {
         }
         self.prune_shared_workers();
         applied
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+    fn adopt_inline_workers(&mut self) -> bool {
+        let starts = self.runtime.worker_dir.take_inline_starts();
+        let adopted = !starts.is_empty();
+        for start in starts {
+            let worker = InlineWorker::new(&self.runtime.worker_dir, start);
+            self.inline_workers.insert(worker.id(), worker);
+        }
+        adopted
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    fn drain_inline_workers(&mut self, yield_deadline: Instant) -> bool {
+        let ids: Vec<WorkerId> = self.inline_workers.keys().copied().collect();
+        let mut ran = false;
+        for id in ids {
+            if Instant::now() >= yield_deadline {
+                ran = true;
+                break;
+            }
+            if let Some(worker) = self.inline_workers.get_mut(&id)
+                && worker.step(yield_deadline)
+            {
+                ran = true;
+            }
+        }
+        self.inline_workers
+            .retain(|_, worker| !worker.is_finished());
+        ran
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
@@ -1468,6 +1507,11 @@ impl Engine {
         let now = self.runtime.now();
         let epoch = self.runtime.animation_epoch;
         self.frames.values().any(Document::has_ready_work)
+            || self.runtime.worker_dir.has_pending_inline()
+            || self
+                .inline_workers
+                .values()
+                .any(|worker| worker.has_ready_work(now))
             || self.runtime.worker_dir.with_workers(|workers| {
                 workers
                     .values()
@@ -1777,7 +1821,7 @@ impl Engine {
             if self.update_rendering_if_due() {
                 ran = true;
             }
-            let mut workers_ran = false;
+            let mut workers_ran = self.drain_inline_workers(yield_deadline);
             self.runtime.worker_dir.with_workers(|workers| {
                 for worker in workers.values_mut() {
                     if std::time::Instant::now() >= yield_deadline {
@@ -2177,6 +2221,7 @@ impl Engine {
     #[must_use]
     fn next_task_deadline(&self) -> Option<Instant> {
         let epoch = self.runtime.animation_epoch;
+        let now = self.runtime.now();
         self.frames
             .values()
             .filter_map(Document::next_deadline)
@@ -2186,6 +2231,12 @@ impl Engine {
                     .filter_map(|worker| worker.next_deadline(epoch))
                     .min()
             }))
+            .chain(
+                self.inline_workers
+                    .values()
+                    .filter_map(InlineWorker::next_deadline),
+            )
+            .chain(self.runtime.worker_dir.has_pending_inline().then_some(now))
             .chain(
                 self.pending_worker_scripts
                     .values()
@@ -2198,6 +2249,7 @@ impl Engine {
         let mut applied = false;
         loop {
             let workers = self.adopt_worker_requests();
+            let inline = self.adopt_inline_workers();
             let adopted = self.adopt_pending_frames();
             self.sync_child_frame_viewports();
             let removed = self.runtime.shared.lock().take_removed_frames();
@@ -2224,6 +2276,7 @@ impl Engine {
             } = self.take_pending_work();
             let deliveries = self.runtime.shared.lock().take_deliveries();
             let had_work = workers
+                || inline
                 || adopted
                 || ran_scripts
                 || !removed_containers.is_empty()
@@ -3256,6 +3309,7 @@ impl Engine {
 
     pub fn shutdown(&mut self) {
         self.runtime.worker_dir.terminate_all();
+        self.inline_workers.clear();
         self.shared_workers.clear();
         self.forget_window_registration();
         for document in self.frames.values_mut() {
@@ -3265,6 +3319,7 @@ impl Engine {
 
     pub fn release(&mut self) {
         self.runtime.worker_dir.terminate_all();
+        self.inline_workers.clear();
         self.shared_workers.clear();
         self.forget_window_registration();
         for document in self.frames.values_mut() {
@@ -3387,6 +3442,7 @@ fn nanos_until(now: Instant, deadline: Instant) -> u64 {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.runtime.worker_dir.terminate_all();
+        self.inline_workers.clear();
         self.shared_workers.clear();
         self.forget_window_registration();
         self.frames.clear();
@@ -3849,8 +3905,8 @@ mod data_url_tests {
 
 #[cfg(test)]
 mod messaging_tests {
-    use super::{Engine, FrameId, Mount, ResponseHead};
-    use crate::test_services::{ManualClock, NullServices};
+    use super::{Engine, EngineGroup, FrameId, Mount, ResponseHead};
+    use crate::test_services::{HeldScripts, ManualClock, NullServices, ServiceWorkerHostEvent};
     use std::sync::Arc;
     use url::Url;
 
@@ -3862,6 +3918,61 @@ mod messaging_tests {
             net::ValidIdentity::default(),
             &crate::Fonts::system(),
         )
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+    fn cooperative_engine() -> Engine {
+        cooperative_engine_with(Arc::new(NullServices::default()))
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    fn cooperative_engine_with(services: Arc<dyn crate::BrowserServices>) -> Engine {
+        let group = EngineGroup::new(&crate::Fonts::system(), crate::WorkerHosting::Cooperative);
+        Engine::in_group(
+            &group,
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        )
+    }
+
+    fn cooperative_page(engine: &mut Engine) {
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><title>cooperative</title>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+    }
+
+    fn drain_until(engine: &mut Engine, mut done: impl FnMut(&mut Engine) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ready = engine.drain_ready();
+            if done(engine) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cooperative worker made no progress"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn evaluate(engine: &mut Engine, source: &str) -> String {
+        engine.eval_in(FrameId::MAIN, source).expect("evaluate")
+    }
+
+    fn data_url(source: &str) -> String {
+        let encoded =
+            percent_encoding::utf8_percent_encode(source, percent_encoding::NON_ALPHANUMERIC);
+        format!("data:text/javascript,{encoded}")
     }
 
     fn clocked_engine() -> (Engine, Arc<ManualClock>) {
@@ -6804,6 +6915,301 @@ mod messaging_tests {
             "the queued hashchange task fires on the next task turn"
         );
     }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-postmessage
+    #[test]
+    fn a_cooperative_worker_answers_a_message() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = (event) => postMessage(event.data + 1);'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage(41);\
+             ''",
+        );
+        drain_until(&mut engine, |engine| {
+            evaluate(engine, "String(window.__got)") == "42"
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
+    #[test]
+    fn a_cooperative_worker_fires_its_timer() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => setTimeout(() => postMessage(\"tick\"), 5);'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage('go');\
+             ''",
+        );
+        drain_until(&mut engine, |engine| {
+            evaluate(engine, "String(window.__got)") == "tick"
+        });
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-fetch
+    #[test]
+    fn a_cooperative_worker_fetches() {
+        let held = Arc::new(HeldScripts::new(&[(
+            "https://example.test/payload",
+            "body-text",
+        )]));
+        let services: Arc<dyn crate::BrowserServices> =
+            Arc::new(NullServices::holding_scripts(Arc::clone(&held)));
+        let mut engine = cooperative_engine_with(services);
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => fetch(\"https://example.test/payload\")\
+                 .then((response) => response.text())\
+                 .then((text) => postMessage(\"body:\" + text),\
+                       () => postMessage(\"failed\"));'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage('go');\
+             ''",
+        );
+        drain_until(&mut engine, |_| !held.request_urls().is_empty());
+        held.release();
+        drain_until(&mut engine, |engine| {
+            evaluate(engine, "String(window.__got)") == "body:body-text"
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-close
+    #[test]
+    fn a_cooperative_worker_closes_itself() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => { self.close(); }'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage('go');\
+             ''",
+        );
+        drain_until(&mut engine, |engine| !engine.has_active_workers());
+        assert_eq!(evaluate(&mut engine, "String(window.__got)"), "null");
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-terminate
+    #[test]
+    fn a_cooperative_worker_terminates() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__beats = 0;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => { window; postMessage(\"alive\"); }'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = () => { window.__beats += 1; };\
+             ''",
+        );
+        drain_until(&mut engine, |engine| engine.inline_workers.len() == 1);
+        evaluate(&mut engine, "window.__w.terminate(); ''");
+        drain_until(&mut engine, |engine| engine.inline_workers.is_empty());
+        assert_eq!(
+            evaluate(&mut engine, "String(window.__beats)"),
+            "0",
+            "a terminated worker runs no message task"
+        );
+        assert!(
+            engine
+                .take_browser_events()
+                .expect("events")
+                .iter()
+                .any(|(_, event)| matches!(
+                    event,
+                    crate::protocol::BrowserEvent::WorkerStopped { .. }
+                )),
+            "terminate reports the worker stopped"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a worker that keeps posting to itself must still yield the engine at the slice deadline.
+    #[test]
+    fn a_cooperative_worker_yields_at_the_slice_deadline() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__beats = 0;\
+             window.__timer = 0;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => postMessage(\"beat\");'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = () => {\
+               window.__beats += 1;\
+               window.__w.postMessage(\"again\");\
+             };\
+             setTimeout(() => { window.__timer = 1; }, 0);\
+             window.__w.postMessage(\"start\");\
+             ''",
+        );
+        let started = std::time::Instant::now();
+        let _more = engine.drain_ready_slice(
+            std::time::Instant::now() + std::time::Duration::from_millis(5),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the cooperative worker yields at the slice deadline instead of draining forever"
+        );
+        assert_eq!(
+            evaluate(&mut engine, "String(window.__timer)"),
+            "1",
+            "the page runs in the same slice as a self-posting worker"
+        );
+    }
+
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    #[test]
+    fn a_cooperative_service_worker_installs_activates_and_answers() {
+        let services = Arc::new(NullServices::default());
+        let mut engine = cooperative_engine_with(services.clone());
+        cooperative_page(&mut engine);
+        let scope = "https://example.test/";
+        let script_url = data_url(
+            "self.addEventListener('install', () => { self.__install = 1; });\
+             self.addEventListener('activate', () => { self.__activate = 1; });\
+             self.addEventListener('message', (event) => { self.__message = event.data; });",
+        );
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Start {
+                worker: 1,
+                script_url: script_url.clone(),
+                scope: scope.to_owned(),
+                worker_type: service_workers::WorkerType::Classic,
+            },
+            None,
+        );
+        drain_until(&mut engine, |_| {
+            services.service_worker_events().iter().any(|event| {
+                matches!(
+                    event,
+                    ServiceWorkerHostEvent::ScriptLoaded { loaded: true, .. }
+                )
+            })
+        });
+
+        let registration = service_worker_registration(1, &script_url, scope);
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Install {
+                worker: 1,
+                registration: registration.clone(),
+            },
+            None,
+        );
+        drain_until(&mut engine, |_| {
+            services.service_worker_events().iter().any(|event| {
+                matches!(
+                    event,
+                    ServiceWorkerHostEvent::InstallFinished { success: true, .. }
+                )
+            })
+        });
+
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Activate {
+                worker: 1,
+                registration,
+            },
+            None,
+        );
+        drain_until(&mut engine, |_| {
+            services
+                .service_worker_events()
+                .iter()
+                .any(|event| matches!(event, ServiceWorkerHostEvent::ActivateFinished { .. }))
+        });
+
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Message {
+                worker: 1,
+                data: "\"hello\"".to_owned(),
+                client: service_workers::ServiceWorkerClient {
+                    id: service_workers::ClientId::new("live-client"),
+                    url: scope.to_owned(),
+                },
+            },
+            None,
+        );
+        let message = run_service_worker_script(&mut engine, 1, "String(self.__message)");
+        assert_eq!(message, "hello", "the service worker answered a message");
+
+        engine.receive_service_worker(
+            service_workers::ServiceWorkerEvent::Terminate { worker: 1 },
+            None,
+        );
+        drain_until(&mut engine, |_| {
+            services
+                .service_worker_events()
+                .iter()
+                .any(|event| matches!(event, ServiceWorkerHostEvent::Stopped { .. }))
+        });
+    }
+
+    fn service_worker_registration(
+        worker: u64,
+        script_url: &str,
+        scope: &str,
+    ) -> service_workers::RegistrationSnapshot {
+        service_workers::RegistrationSnapshot {
+            scope: scope.to_owned(),
+            script_url: script_url.to_owned(),
+            update_via_cache: service_workers::UpdateViaCache::Imports,
+            installing: Some(service_workers::WorkerSnapshot {
+                id: worker,
+                script_url: script_url.to_owned(),
+                worker_type: service_workers::WorkerType::Classic,
+                state: service_workers::WorkerState::Installing,
+            }),
+            waiting: None,
+            active: None,
+        }
+    }
+
+    fn run_service_worker_script(engine: &mut Engine, worker: u64, source: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        engine
+            .start_service_worker_execute(id, worker, crate::ScriptSource::Browser(source), None)
+            .expect("start service worker script");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ready = engine.drain_ready();
+            if let Some((_, result)) = engine
+                .take_worker_script_results()
+                .into_iter()
+                .find(|(reply, _)| *reply == id)
+            {
+                return match result.expect("service worker script") {
+                    crate::RemoteValue::String(text) => text,
+                    other => panic!("expected a string, got {other:?}"),
+                };
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the service worker script did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6816,7 +7222,7 @@ mod local_popup_tests {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
     #[test]
     fn a_same_site_popup_shares_the_openers_javascript_runtime() {
-        let group = EngineGroup::new(&crate::Fonts::system());
+        let group = EngineGroup::new(&crate::Fonts::system(), crate::WorkerHosting::Threads);
         let tab = crate::protocol::TabState {
             id: Some(crate::protocol::WindowId::new(2)),
             name: crate::protocol::ContextName::parse("peer"),

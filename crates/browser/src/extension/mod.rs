@@ -51,7 +51,7 @@ pub(crate) use dnr::ExtensionDnr;
 pub(crate) use events::ExtensionEventSubscription;
 pub(crate) use prefs::ExtensionPrefs;
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
-pub(crate) use registry::{ExtensionRegistry, ExtensionRequester};
+pub(crate) use registry::{ExtensionRegistry, ExtensionRequester, ServedExtension};
 #[cfg(not(target_family = "wasm"))]
 pub use source::read_unpacked_extension;
 pub(crate) use store::ExtensionState;

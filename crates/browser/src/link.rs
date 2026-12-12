@@ -2665,9 +2665,28 @@ impl ServiceContext {
             ServiceCall::Network(NetworkCall::DialRead { id }) => {
                 Some(sync_dial_read(&self.kill, &authority, assignment, id))
             }
-            ServiceCall::Network(NetworkCall::Dial(_)) => Some(ServiceReply::Dial(Box::new(Err(
-                renderer::DialFailure::Connect,
-            )))),
+            ServiceCall::Network(NetworkCall::Dial(request)) => {
+                if request.url.scheme() != crate::extension::EXTENSION_SCHEME
+                    || !destination_matches_policy(&request)
+                    || !main_frame_load_allowed(&authority.site, &request)
+                {
+                    return Some(ServiceReply::Dial(Box::new(Err(
+                        renderer::DialFailure::Connect,
+                    ))));
+                }
+                let initiator = match authority.authorize_origin(&self.tabs, &request.initiator) {
+                    Some(initiator) => initiator,
+                    None if request.initiator.is_opaque() => url::Origin::new_opaque(),
+                    None => {
+                        return Some(ServiceReply::Dial(Box::new(Err(
+                            renderer::DialFailure::Connect,
+                        ))));
+                    }
+                };
+                Some(ServiceReply::Dial(Box::new(
+                    authority.network.extension_dial_sync(&request, &initiator),
+                )))
+            }
             ServiceCall::Network(NetworkCall::CancelDial { .. }) => Some(ServiceReply::Unit),
         }
     }

@@ -29,6 +29,7 @@ pub use engine::{
 };
 pub use locale::is_structurally_valid_language_tag;
 pub use render::RgbaImage;
+pub use worker::WorkerHosting;
 
 static BUILTIN_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fallback-sans.woff2");
 
