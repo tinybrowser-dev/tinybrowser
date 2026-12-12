@@ -164,6 +164,7 @@ function createProtocolEngine(state: ProtocolState): RawEngine {
           tlsCa: [],
           logLevel: "info",
           extensionTestApi: false,
+          allowUserScripts: false,
         });
       }
 

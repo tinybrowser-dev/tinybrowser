@@ -398,6 +398,7 @@ interface LaunchOptions {
   proxy?: string;
   resolve?: readonly string[];
   tlsCa?: readonly string[];
+  allowUserScripts?: boolean;
 }
 
 function launchBrowser(options: LaunchOptions = {}): Promise<TinyBrowser> {
@@ -413,6 +414,9 @@ function launchBrowser(options: LaunchOptions = {}): Promise<TinyBrowser> {
     ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
     ...(options.resolve === undefined ? {} : { resolve: options.resolve }),
     ...(options.tlsCa === undefined ? {} : { tlsCa: options.tlsCa }),
+    ...(options.allowUserScripts === undefined
+      ? {}
+      : { allowUserScripts: options.allowUserScripts }),
   });
 }
 
@@ -1851,6 +1855,203 @@ globalThis.probe = undefined;
       } finally {
         tab.dispose();
         popup.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("an extension page injects a function into a tab through chrome.scripting", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-scripting",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live Scripting",
+                version: "1.0",
+                permissions: ["scripting"],
+                host_permissions: ["http://scripting.test/*"],
+              }),
+            ),
+            "page.html": encoder.encode("<!doctype html><title>Scripting</title>"),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const page = context.createTab();
+      const target = context.createTab();
+      try {
+        const extensionPage = await page.navigate(
+          `chrome-extension://${extension.id}/page.html`,
+          { waitUntil: "load" },
+        );
+        expect(extensionPage.ok).toBe(true);
+        const targetPage = await target.setContent(
+          "<!doctype html><title>Target</title><p id=target>target</p>",
+          "http://scripting.test/",
+          { waitUntil: "load" },
+        );
+        expect(targetPage.ok).toBe(true);
+
+        page.evaluate(`(() => {
+          window.__scripting = "pending";
+          (async () => {
+            for (let id = 1; id < 32; id++) {
+              try {
+                const results = await chrome.scripting.executeScript({
+                  target: { tabId: id },
+                  func: () => ({ href: location.href, title: document.title }),
+                });
+                const [first] = results;
+                if (first !== undefined && first.result !== null &&
+                    first.result.href === "http://scripting.test/") {
+                  window.__scripting = JSON.stringify(first);
+                  return;
+                }
+              } catch (error) {}
+            }
+            window.__scripting = "missing";
+          })();
+        })();`);
+        const state = await stepUntil(
+          page,
+          "String(window.__scripting)",
+          (value) => value !== "pending",
+        );
+        expect(JSON.parse(state)).toEqual({
+          documentId: expect.any(String),
+          frameId: 0,
+          result: { href: "http://scripting.test/", title: "Target" },
+        });
+      } finally {
+        target.dispose();
+        page.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("user scripts need the embedder toggle", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-user-scripts",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live User Scripts",
+                version: "1.0",
+                permissions: ["userScripts"],
+                host_permissions: ["http://scripting.test/*"],
+              }),
+            ),
+            "page.html": encoder.encode("<!doctype html><title>User scripts</title>"),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const page = context.createTab();
+      try {
+        await page.navigate(`chrome-extension://${extension.id}/page.html`, {
+          waitUntil: "load",
+        });
+        page.evaluate(`(() => {
+          window.__userScripts = "pending";
+          chrome.userScripts
+            .register([{ id: "live", matches: ["http://scripting.test/*"], js: [{ code: "1" }] }])
+            .then(() => { window.__userScripts = "registered"; })
+            .catch((error) => { window.__userScripts = error.message; });
+        })();`);
+        const state = await stepUntil(
+          page,
+          "String(window.__userScripts)",
+          (value) => value !== "pending",
+        );
+        expect(state).toContain("userScripts API is not available");
+      } finally {
+        page.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("the embedder toggle enables user scripts", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-user-scripts-on",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live User Scripts On",
+                version: "1.0",
+                permissions: ["userScripts"],
+                host_permissions: ["http://scripting.test/*"],
+              }),
+            ),
+            "page.html": encoder.encode("<!doctype html><title>User scripts on</title>"),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const page = context.createTab();
+      const target = context.createTab();
+      try {
+        await page.navigate(`chrome-extension://${extension.id}/page.html`, {
+          waitUntil: "load",
+        });
+        await target.setContent("<!doctype html><title>Target</title>", "http://scripting.test/", {
+          waitUntil: "load",
+        });
+        page.evaluate(`(() => {
+          window.__userScripts = "pending";
+          (async () => {
+            await chrome.userScripts.register([{
+              id: "live",
+              matches: ["http://scripting.test/*"],
+              js: [{ code: 'document.documentElement.dataset.userScript = "yes";' }],
+            }]);
+            for (let id = 1; id < 32; id++) {
+              try {
+                await chrome.userScripts.execute({
+                  target: { tabId: id },
+                  js: [{ code: 'document.documentElement.dataset.userExecute = "yes";' }],
+                });
+              } catch (error) {}
+            }
+            window.__userScripts = "done";
+          })().catch((error) => { window.__userScripts = "error:" + error.message; });
+        })();`);
+        const state = await stepUntil(
+          page,
+          "String(window.__userScripts)",
+          (value) => value !== "pending",
+        );
+        expect(state).toBe("done");
+        expect(
+          target.evaluate(
+            "document.documentElement.dataset.userExecute",
+          ),
+        ).toBe("yes");
+      } finally {
+        target.dispose();
+        page.dispose();
         context.dispose();
       }
     });

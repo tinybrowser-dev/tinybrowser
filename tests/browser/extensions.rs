@@ -566,6 +566,15 @@ fn run_cli(fixture: &Fixture, args: &[&str]) -> std::process::Output {
         .expect("run tinybrowser")
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api — daemon.json may still name the process `daemon stop` just ended, so drop the record before waiting for the replacement.
+fn restart_daemon(fixture: &mut Fixture, extra: &[&str], env: &[(&str, &str)]) {
+    let stopped = run_cli(fixture, &["daemon", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    let _ = std::fs::remove_file(fixture.runtime().join("tinybrowser/default/daemon.json"));
+    fixture.spawn_daemon_args(extra, env);
+    let _ = fixture.wait_json();
+}
+
 fn cli_stdout(output: &std::process::Output) -> String {
     assert!(
         output.status.success(),
@@ -2975,4 +2984,539 @@ async fn bidi_await_value(
     .await;
     assert_eq!(evaluated["type"], json!("success"), "{evaluated}");
     evaluated["result"]["result"]["value"].clone()
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting — the scripting surface reaches a committed tab, names its frames, and honours the host grant.
+fn scripting_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Scripting Extension", "version": "1.0",
+            "permissions": ["scripting", "userScripts", "offscreen", "storage"],
+            "host_permissions": ["http://127.0.0.1/*"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Extension page</title>",
+    );
+    insert(
+        &mut files,
+        "inject.js",
+        b"document.documentElement.dataset.fileInjected = 'yes';",
+    );
+    insert(
+        &mut files,
+        "dynamic.js",
+        b"document.documentElement.dataset.dynamic = 'yes';",
+    );
+    insert(
+        &mut files,
+        "offscreen.html",
+        b"<!doctype html><script src=\"offscreen.js\"></script>",
+    );
+    insert(
+        &mut files,
+        "offscreen.js",
+        b"chrome.runtime.onMessage.addListener((message, sender, sendResponse) => { if (message && message.kind === 'ping') { sendResponse({pong: true}); } });",
+    );
+    files
+}
+
+const SCRIPTING_PAGE: &[u8] = br#"<!doctype html><title>Scripting target</title>
+<style>#target { color: rgb(9, 9, 9) !important; }</style>
+<p id="target">target</p>
+<iframe src="/scripting-frame"></iframe>
+<script>window.pageOnly = 'page';</script>"#;
+
+fn scripting_server() -> TestServer {
+    TestServer::start(
+        vec![
+            ("/scripting-target", ok("text/html", SCRIPTING_PAGE)),
+            (
+                "/scripting-frame",
+                ok(
+                    "text/html",
+                    b"<!doctype html><title>Scripting frame</title><p id=\"frame\">frame</p>",
+                ),
+            ),
+            (
+                "/scripting-next",
+                ok(
+                    "text/html",
+                    b"<!doctype html><title>Scripting next</title><p id=\"target\">next</p>",
+                ),
+            ),
+        ],
+        None,
+    )
+}
+
+fn scripting_grant() -> GrantedPermissions {
+    GrantedPermissions::new(
+        [
+            Permission::Scripting,
+            Permission::UserScripts,
+            Permission::Offscreen,
+            Permission::Storage,
+        ],
+        [MatchPattern::parse("http://127.0.0.1/*").expect("host pattern")],
+    )
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#type-InjectionTarget — an extension has no tabs API yet, so the test finds the tab whose document reports the token.
+fn scripting_tab_id(client: &mut cdp::Client, session: &str, needle: &str) -> i64 {
+    let expression = format!(
+        r"(async () => {{
+            for (let id = 1; id < 64; id++) {{
+                let results;
+                try {{
+                    results = await chrome.scripting.executeScript({{target: {{tabId: id}}, func: () => location.href}});
+                }} catch (error) {{
+                    continue;
+                }}
+                if (results.some((result) => typeof result.result === 'string' && result.result.includes({needle:?}))) {{
+                    return id;
+                }}
+            }}
+            return -1;
+        }})()"
+    );
+    evaluate(client, session, &expression)
+        .as_i64()
+        .expect("tab id")
+}
+
+struct ScriptingFixture {
+    fixture: Fixture,
+    client: cdp::Client,
+    server: TestServer,
+    id: String,
+    page: String,
+    session: String,
+    target: String,
+    tab: i64,
+}
+
+fn scripting_fixture(prefix: &str) -> ScriptingFixture {
+    let mut fixture = Fixture::new(prefix);
+    let id = install_with(&fixture, scripting_files(), scripting_grant()).to_string();
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let server = scripting_server();
+    let page = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let target = format!("http://{}/scripting-target", server.address());
+    let session = load_page(&mut client, &target, Duration::from_secs(10));
+    let tab = scripting_tab_id(&mut client, &page, "/scripting-target");
+    assert!(tab > 0, "the target tab was not found");
+    ScriptingFixture {
+        fixture,
+        client,
+        server,
+        id,
+        page,
+        session,
+        target,
+        tab,
+    }
+}
+
+#[test]
+fn scripting_execute_script_reaches_isolated_and_main_worlds() {
+    let mut scripting = scripting_fixture("tinybrowser-scripting");
+    let tab = scripting.tab;
+    let target = scripting.session.clone();
+    let isolated = evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!(
+            r"(async () => {{
+                const results = await chrome.scripting.executeScript({{
+                    target: {{tabId: {tab}, allFrames: true}},
+                    func: () => ({{ href: location.href, marker: (globalThis.__scriptingIsolated = 'iso') }}),
+                }});
+                return results.map((result) => ({{ frameId: result.frameId, documentId: result.documentId, result: result.result }}));
+            }})()"
+        ),
+    );
+    let frames = isolated.as_array().expect("results");
+    assert_eq!(frames.len(), 2, "the main frame and its child: {isolated}");
+    assert_eq!(frames[0]["frameId"], json!(0));
+    assert_eq!(frames[0]["result"]["href"], json!(scripting.target));
+    assert_eq!(frames[0]["result"]["marker"], json!("iso"));
+    assert!(
+        frames[1]["result"]["href"]
+            .as_str()
+            .is_some_and(|href| href.ends_with("/scripting-frame")),
+        "the child frame ran the same function: {isolated}"
+    );
+    assert_ne!(
+        frames[0]["documentId"], frames[1]["documentId"],
+        "each committed document has its own id"
+    );
+    assert_eq!(
+        evaluate(
+            &mut scripting.client,
+            &target,
+            "typeof globalThis.__scriptingIsolated"
+        ),
+        json!("undefined"),
+        "the ISOLATED world is not the page world"
+    );
+
+    evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!(
+            "chrome.scripting.executeScript({{target: {{tabId: {tab}}}, world: 'MAIN', func: () => {{ window.__scriptingMain = 'main'; }}}})"
+        ),
+    );
+    assert_eq!(
+        evaluate(&mut scripting.client, &target, "window.__scriptingMain"),
+        json!("main"),
+        "the MAIN world shares the page globals"
+    );
+
+    let file_results = evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!(
+            "chrome.scripting.executeScript({{target: {{tabId: {tab}}}, files: ['inject.js']}})"
+        ),
+    );
+    assert_eq!(
+        evaluate(
+            &mut scripting.client,
+            &target,
+            "document.documentElement.dataset.fileInjected"
+        ),
+        json!("yes"),
+        "a declared file resolves against the extension root: {file_results}"
+    );
+}
+
+#[test]
+fn scripting_execute_script_denies_a_host_without_a_grant() {
+    let mut scripting = scripting_fixture("tinybrowser-scripting-host");
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a host the manifest does not request is denied with the committed URL.
+    load_page(
+        &mut scripting.client,
+        "data:text/html,<title>denied</title>",
+        Duration::from_secs(10),
+    );
+    let message = evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        r"(async () => {
+            for (let id = 1; id < 64; id++) {
+                try {
+                    await chrome.scripting.executeScript({target: {tabId: id}, func: () => 1});
+                } catch (error) {
+                    if (error.message.includes('data:text/html')) {
+                        return error.message;
+                    }
+                }
+            }
+            return null;
+        })()",
+    );
+    assert!(
+        message.as_str().is_some_and(
+            |message| message.starts_with("Cannot access contents of url \"data:text/html")
+        ),
+        "a denied frame reports the committed URL: {message}"
+    );
+}
+
+#[test]
+fn scripting_css_injection_honours_the_origin() {
+    let mut scripting = scripting_fixture("tinybrowser-scripting-css");
+    let tab = scripting.tab;
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS — a USER-origin sheet outranks the author's own !important rule.
+    let css = "#target { color: rgb(4, 5, 6) !important; }";
+    evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!(
+            "chrome.scripting.insertCSS({{target: {{tabId: {tab}}}, css: {css:?}, origin: 'USER'}})"
+        ),
+    );
+    let probe = evaluate(
+        &mut scripting.client,
+        &scripting.session,
+        r"(() => {
+            const element = document.getElementById('target');
+            return { present: element !== null, href: location.href, color: element === null ? null : getComputedStyle(element).color };
+        })()",
+    );
+    assert_eq!(
+        probe["color"],
+        json!("rgb(4, 5, 6)"),
+        "a USER-origin sheet beats an author !important declaration: {probe}"
+    );
+    evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!(
+            "chrome.scripting.removeCSS({{target: {{tabId: {tab}}}, css: {css:?}, origin: 'USER'}})"
+        ),
+    );
+    assert_eq!(
+        evaluate(
+            &mut scripting.client,
+            &scripting.session,
+            "getComputedStyle(document.getElementById('target')).color"
+        ),
+        json!("rgb(9, 9, 9)"),
+        "removeCSS withdraws the named insertion"
+    );
+    let author_css = "#target { color: rgb(4, 5, 6); }";
+    evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!(
+            "chrome.scripting.insertCSS({{target: {{tabId: {tab}}}, css: {author_css:?}, origin: 'AUTHOR'}})"
+        ),
+    );
+    assert_eq!(
+        evaluate(
+            &mut scripting.client,
+            &scripting.session,
+            "getComputedStyle(document.getElementById('target')).color"
+        ),
+        json!("rgb(9, 9, 9)"),
+        "an AUTHOR-origin normal declaration loses to the author's !important rule"
+    );
+    evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!(
+            "chrome.scripting.removeCSS({{target: {{tabId: {tab}}}, css: {author_css:?}, origin: 'AUTHOR'}})"
+        ),
+    );
+}
+
+#[test]
+fn scripting_dynamic_content_scripts_run_on_later_navigation_and_survive_a_restart() {
+    let ScriptingFixture {
+        mut fixture,
+        mut client,
+        server,
+        page,
+        ..
+    } = scripting_fixture("tinybrowser-scripting-dynamic");
+    let target = load_page(&mut client, "about:blank", Duration::from_secs(10));
+
+    let registered = evaluate(
+        &mut client,
+        &page,
+        r"(async () => {
+            await chrome.scripting.registerContentScripts([{
+                id: 'dynamic',
+                matches: ['http://127.0.0.1/*'],
+                js: ['dynamic.js'],
+                runAt: 'document_end',
+            }]);
+            return await chrome.scripting.getRegisteredContentScripts();
+        })()",
+    );
+    assert_eq!(registered[0]["id"], json!("dynamic"));
+    assert_eq!(registered[0]["persistAcrossSessions"], json!(true));
+    assert_eq!(registered[0]["runAt"], json!("document_end"));
+
+    client
+        .call(
+            "Page.navigate",
+            &json!({"url": format!("http://{}/scripting-next", server.address())}),
+            Some(&target),
+        )
+        .expect("navigate");
+    crate::fixture::wait_for_load(&mut client, &target, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &target,
+            "document.documentElement.dataset.dynamic"
+        ),
+        json!("yes"),
+        "a registered script runs on a later navigation"
+    );
+
+    drop(client);
+    restart_daemon(&mut fixture, &[], &[]);
+    let mut client = fixture.connect();
+    let restarted = format!("http://{}/scripting-target", server.address());
+    let target = load_page(&mut client, &restarted, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &target,
+            "document.documentElement.dataset.dynamic"
+        ),
+        json!("yes"),
+        "persistAcrossSessions keeps the registration across a restart"
+    );
+}
+
+#[test]
+fn user_scripts_stay_off_until_the_embedder_enables_them() {
+    let mut scripting = scripting_fixture("tinybrowser-user-scripts");
+    let denied = evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        r"(async () => {
+            try {
+                await chrome.userScripts.register([{id: 'user', matches: ['http://127.0.0.1/*'], js: [{code: '1'}]}]);
+                return null;
+            } catch (error) {
+                return error.message;
+            }
+        })()",
+    );
+    assert!(
+        denied
+            .as_str()
+            .is_some_and(|message| message.contains("userScripts API is not available")),
+        "the API is off by default: {denied}"
+    );
+
+    let ScriptingFixture {
+        mut fixture,
+        client,
+        server,
+        id,
+        ..
+    } = scripting;
+    drop(client);
+    restart_daemon(&mut fixture, &["--allow-user-scripts"], &[]);
+    let mut client = fixture.connect();
+    let extension = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let page = format!("http://{}/scripting-target", server.address());
+    let target = load_page(&mut client, &page, Duration::from_secs(10));
+    let tab = scripting_tab_id(&mut client, &extension, "/scripting-target");
+    assert!(tab > 0, "the target tab was not found");
+
+    let executed = evaluate(
+        &mut client,
+        &extension,
+        &format!(
+            r#"(async () => {{
+                await chrome.userScripts.register([{{
+                    id: 'user',
+                    matches: ['http://127.0.0.1/*'],
+                    js: [{{code: 'document.documentElement.dataset.userScript = "yes";'}}],
+                }}]);
+                const scripts = await chrome.userScripts.getScripts();
+                await chrome.userScripts.execute({{
+                    target: {{tabId: {tab}}},
+                    js: [{{code: 'document.documentElement.dataset.userExecute = "yes";'}}],
+                }});
+                return scripts.map((script) => script.id);
+            }})()"#
+        ),
+    );
+    assert_eq!(executed, json!(["user"]));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &target,
+            "document.documentElement.dataset.userExecute"
+        ),
+        json!("yes"),
+        "userScripts.execute runs in the USER_SCRIPT world"
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &target,
+            "document.documentElement.dataset.userScript"
+        ),
+        json!(null),
+        "a registration waits for a later navigation"
+    );
+}
+
+#[test]
+fn offscreen_a_document_is_hidden_answers_messages_and_closes_with_the_extension() {
+    let mut scripting = scripting_fixture("tinybrowser-offscreen");
+    let extension = scripting.page.clone();
+    let created = evaluate(
+        &mut scripting.client,
+        &extension,
+        r"(async () => {
+            await chrome.offscreen.createDocument({
+                url: 'offscreen.html',
+                reasons: ['TESTING'],
+                justification: 'the test needs a hidden page',
+            });
+            return await chrome.offscreen.hasDocument();
+        })()",
+    );
+    assert_eq!(created, json!(true), "the document was created");
+    assert_eq!(
+        evaluate(
+            &mut scripting.client,
+            &extension,
+            "document.visibilityState"
+        ),
+        json!("visible"),
+        "the extension page is unaffected by the hidden document"
+    );
+    assert_eq!(
+        evaluate(
+            &mut scripting.client,
+            &extension,
+            r"(async () => {
+                try {
+                    await chrome.offscreen.createDocument({url: 'offscreen.html', reasons: ['TESTING'], justification: 'again'});
+                    return 'created';
+                } catch (error) {
+                    return error.message;
+                }
+            })()"
+        ),
+        json!("Only a single offscreen document may be created."),
+        "an extension owns at most one offscreen document"
+    );
+
+    let reply = poll_until("the offscreen document answers a runtime message", || {
+        let value = evaluate(
+            &mut scripting.client,
+            &extension,
+            "(async () => { try { return await chrome.runtime.sendMessage({kind: 'ping'}); } catch (error) { return String(error); } })()",
+        );
+        value
+            .as_object()
+            .filter(|reply| reply.get("pong") == Some(&json!(true)))
+            .map(|_| value.clone())
+    });
+    assert_eq!(reply["pong"], json!(true), "the hidden page answered");
+
+    let closed = evaluate(
+        &mut scripting.client,
+        &extension,
+        r"(async () => {
+            await chrome.offscreen.closeDocument();
+            const open = await chrome.offscreen.hasDocument();
+            let refused = null;
+            try {
+                await chrome.offscreen.closeDocument();
+            } catch (error) {
+                refused = error.message;
+            }
+            return {open, refused};
+        })()",
+    );
+    assert_eq!(closed["open"], json!(false));
+    assert_eq!(closed["refused"], json!("No current offscreen document."));
 }

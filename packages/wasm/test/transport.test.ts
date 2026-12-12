@@ -84,6 +84,7 @@ async function boundBridge(
       tlsCa: [],
       logLevel: "info",
       extensionTestApi: false,
+      allowUserScripts: false,
     }),
   );
   return { bridge, module };
