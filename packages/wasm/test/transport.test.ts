@@ -535,3 +535,61 @@ describe("host bridge", () => {
     expect(errors).toHaveLength(1);
   });
 });
+
+describe("websocket handshake", () => {
+  // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+  test("a Bun host sends the Origin and Cookie the engine computed", async () => {
+    const seen: { origin: string | null; cookie: string | null } = {
+      origin: null,
+      cookie: null,
+    };
+    let opened: unknown;
+    const server = Bun.serve({
+      port: 0,
+      fetch(request, upgrade) {
+        seen.origin = request.headers.get("origin");
+        seen.cookie = request.headers.get("cookie");
+        if (upgrade.upgrade(request)) return undefined;
+        return new Response("not a websocket");
+      },
+      websocket: {
+        open(socket) {
+          socket.close();
+        },
+      },
+    });
+    const bridge = new HostBridge({
+      transport: createFetchTransport({ fetch: globalThis.fetch }),
+    });
+    bridge.bind({
+      completeWebsocket: (_id: bigint, outcome: unknown) => {
+        opened = outcome;
+        return true;
+      },
+      closedWebsocket: () => {},
+    } as never);
+    try {
+      expect(
+        bridge.startWebsocket({
+          id: 1n,
+          owner: 7n,
+          url: `ws://127.0.0.1:${server.port}/extension`,
+          origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+          protocols: [],
+          cookie: "session=1",
+        }),
+      ).toBe(true);
+      await waitFor(() => opened !== undefined);
+      expect(seen.origin).toBe(
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+      );
+      expect(seen.cookie).toBe("session=1");
+      expect(opened).toEqual({
+        tag: "ok",
+        val: { extensions: "", setCookie: [] },
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+});
