@@ -2677,7 +2677,7 @@ globalThis.probe = 'ready';
     });
   });
 
-  test.skip("a uBlock Origin Lite shaped extension blocks, hides, and turns off for the site — skipped because the Wasm surface cannot spawn workers yet (https://github.com/tinybrowser-dev/tinybrowser/issues/609)", async () => {
+  test("a uBlock Origin Lite shaped extension blocks, hides, and turns off for the site", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
       const extension = browser.installExtension(
@@ -2802,18 +2802,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       const context = browser.createUserContext();
       const popup = context.createTab();
+      const first = context.createTab();
       try {
-        const first = context.createTab();
-        try {
-          await first.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
-            waitUntil: "load",
-          });
-          settle(first);
-          expect(first.evaluate("String(window.__adsScript)")).toBe("undefined");
-          expect(live.requests).not.toContain(ADS_SCRIPT_PATH);
-        } finally {
-          first.dispose();
-        }
+        const beforeFirst = live.requests.length;
+        await first.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
+          waitUntil: "load",
+        });
+        settle(first);
+        expect(first.evaluate("String(window.__adsScript)")).toBe("undefined");
+        expect(live.requests.slice(beforeFirst)).not.toContain(ADS_SCRIPT_PATH);
 
         await popup.navigate(`chrome-extension://${extension.id}/popup.html`, {
           waitUntil: "load",
@@ -2877,6 +2874,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         const unfiltered = context.createTab();
         try {
+          const beforeUnfiltered = live.requests.length;
           await unfiltered.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
             waitUntil: "load",
           });
@@ -2884,7 +2882,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           expect(unfiltered.evaluate("String(window.__adsScript)")).toBe(
             "true",
           );
-          expect(live.requests).toContain(ADS_SCRIPT_PATH);
+          expect(live.requests.slice(beforeUnfiltered)).toContain(
+            ADS_SCRIPT_PATH,
+          );
           expect(
             unfiltered.evaluate(
               "getComputedStyle(document.getElementById('ad-banner-1')).display",
@@ -2894,6 +2894,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           unfiltered.dispose();
         }
       } finally {
+        first.dispose();
         popup.dispose();
         context.dispose();
       }
