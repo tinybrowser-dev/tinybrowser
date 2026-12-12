@@ -1047,6 +1047,37 @@
     },
   };
 
+  // https://developer.chrome.com/docs/extensions/reference/api/notifications
+  const notifications = {
+    onClicked: new ChromeEvent('notifications.onClicked'),
+    create(...args) {
+      let notificationId = null;
+      let options;
+      let callback;
+      if (typeof args[0] === 'string') {
+        notificationId = args[0];
+        options = args[1];
+        if (typeof args[2] === 'function') callback = args[2];
+      } else {
+        options = args[0];
+        if (typeof args[1] === 'function') callback = args[1];
+      }
+      if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+        throw kNoSignature('notifications', 'create');
+      }
+      return invoke('notifications', 'create', [notificationId, options], callback);
+    },
+    clear(notificationId, callback) {
+      if (typeof notificationId !== 'string') {
+        throw kNoSignature('notifications', 'clear');
+      }
+      return invoke('notifications', 'clear', [notificationId], callback);
+    },
+    getPermissionLevel(callback) {
+      return invoke('notifications', 'getPermissionLevel', [], callback);
+    },
+  };
+
   // https://developer.chrome.com/docs/extensions/reference/api/extension
   const extensionNamespace = {
     isAllowedFileSchemeAccess(callback) {
@@ -1071,6 +1102,7 @@
   if (!contentScript) {
     chrome.extension = extensionNamespace;
     if (declares('debugger')) chrome.debugger = debuggerApi;
+    if (declares('notifications')) chrome.notifications = notifications;
     if (declares('webNavigation')) chrome.webNavigation = webNavigation;
     if (declares('cookies')) chrome.cookies = cookies;
     if (declares('tabGroups')) chrome.tabGroups = tabGroups;
@@ -1937,6 +1969,9 @@
         return;
       case 'webNavigation.createdNavigationTarget':
         dispatch(webNavigation.onCreatedNavigationTarget, [withoutEvent(event)]);
+        return;
+      case 'notifications.clicked':
+        dispatch(notifications.onClicked, [event.notificationId]);
         return;
       case 'tabGroups.created':
         dispatch(tabGroups.onCreated, [event.group]);

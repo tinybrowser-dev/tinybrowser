@@ -12,8 +12,9 @@ use ::extensions::{
     CookieStore, CookiesApiCall, CookiesApiEvent, Debuggee, DebuggerApiCall,
     DeclarativeNetRequestApiCall, DetachReason, ExtensionApiCall, ExtensionApiEvent,
     ExtensionApiReply, ExtensionId, ExtensionNamespaceApiCall, ExtensionPackage, I18nApiCall,
-    InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
-    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RegisteredContentScript,
+    InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, NotificationOptions,
+    NotificationsApiCall, Permission, PermissionsApiCall, PermissionsApiEvent, PermissionsSet,
+    RegexOptions, RegisteredContentScript,
     RegisteredUserScript, RunAt, RuntimeApiCall, RuntimeApiEvent, ScriptingApiCall,
     StorageAccessLevel, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
     StorageValueChange, StructuredValue, Tab, TabGroup, TabGroupOptions, TabGroupsApiCall,
@@ -155,6 +156,7 @@ pub(crate) struct ExtensionApi {
     registrations: Mutex<BTreeMap<ExtensionId, Vec<RegisteredContentScript>>>,
     storage: Mutex<StorageData>,
     alarms: Mutex<BTreeMap<(ExtensionId, String), Alarm>>,
+    notifications: Mutex<BTreeMap<(ExtensionId, String), NotificationOptions>>,
     uninstall_urls: Mutex<BTreeMap<ExtensionId, String>>,
     pending_startup: Mutex<BTreeMap<ExtensionId, Vec<ExtensionApiEvent>>>,
     messages: Mutex<BTreeMap<u64, PendingMessage>>,
@@ -217,6 +219,7 @@ impl ExtensionApi {
             registrations: Mutex::new(registrations),
             storage: Mutex::new(storage),
             alarms: Mutex::new(BTreeMap::new()),
+            notifications: Mutex::new(BTreeMap::new()),
             uninstall_urls: Mutex::new(BTreeMap::new()),
             pending_startup: Mutex::new(BTreeMap::new()),
             messages: Mutex::new(BTreeMap::new()),
@@ -1505,6 +1508,7 @@ impl ExtensionApi {
             }
             ExtensionApiCall::Tabs(call) => self.tabs(caller, call),
             ExtensionApiCall::Action(call) => self.action(caller, call),
+            ExtensionApiCall::Notifications(call) => self.notifications(caller, call),
             ExtensionApiCall::Scripting(call) => self.scripting(caller, call),
             ExtensionApiCall::UserScripts(call) => self.user_scripts(caller, call),
             // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser owns the hidden document, so the surface dispatches it where it can reach the tab registry.
@@ -1964,6 +1968,57 @@ impl ExtensionApi {
             ActionApiCall::OpenPopup { .. } => ExtensionApiReply::Error {
                 message: "Could not find an active browser window.".to_owned(),
             },
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/notifications — the browser keeps the notifications it was asked to show; an embedder decides how to present them.
+    fn notifications(
+        &self,
+        caller: &ExtensionCaller,
+        call: NotificationsApiCall,
+    ) -> ExtensionApiReply {
+        let extension = caller.extension;
+        match call {
+            NotificationsApiCall::GetPermissionLevel => {
+                let granted = self
+                    .registry
+                    .stored(extension)
+                    .is_some_and(|stored| stored.granted.allows_api(Permission::Notifications));
+                ExtensionApiReply::Value(StructuredValue::String(
+                    if granted { "granted" } else { "denied" }.to_owned(),
+                ))
+            }
+            NotificationsApiCall::Create {
+                notification_id,
+                options,
+            } => {
+                if let Err(reply) = self.require(extension, Permission::Notifications) {
+                    return reply;
+                }
+                if let Err(message) = validate_notification(&options) {
+                    return ExtensionApiReply::Error { message };
+                }
+                let notification_id = notification_id
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| format!("notification-{}", self.next_id()));
+                self.notifications
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((extension, notification_id.clone()), options);
+                ExtensionApiReply::Value(StructuredValue::String(notification_id))
+            }
+            NotificationsApiCall::Clear { notification_id } => {
+                if let Err(reply) = self.require(extension, Permission::Notifications) {
+                    return reply;
+                }
+                let removed = self
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&(extension, notification_id))
+                    .is_some();
+                ExtensionApiReply::Value(StructuredValue::Bool(removed))
+            }
         }
     }
 
@@ -4350,6 +4405,7 @@ fn content_script_allows(call: &ExtensionApiCall) -> bool {
         | ExtensionApiCall::DeclarativeNetRequest(_)
         | ExtensionApiCall::Tabs(_)
         | ExtensionApiCall::Action(_)
+        | ExtensionApiCall::Notifications(_)
         | ExtensionApiCall::Scripting(_)
         | ExtensionApiCall::UserScripts(_)
         | ExtensionApiCall::Offscreen(_)
@@ -4537,6 +4593,26 @@ fn validate_alarm(info: &AlarmCreateInfo) -> Result<(), String> {
     }
     if info.period_in_minutes.is_some_and(|period| period < 0.0) {
         return Err("periodInMinutes cannot be negative.".to_owned());
+    }
+    Ok(())
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/notifications#method-create
+fn validate_notification(options: &NotificationOptions) -> Result<(), String> {
+    if options.icon_url.trim().is_empty() {
+        return Err("The notification iconUrl is required.".to_owned());
+    }
+    if options.title.trim().is_empty() {
+        return Err("The notification title is required.".to_owned());
+    }
+    if options.message.trim().is_empty() {
+        return Err("The notification message is required.".to_owned());
+    }
+    if options
+        .priority
+        .is_some_and(|priority| !(-2..=2).contains(&priority))
+    {
+        return Err("The notification priority must be between -2 and 2.".to_owned());
     }
     Ok(())
 }
