@@ -3218,7 +3218,7 @@ try {
 });
 
 const OPENCODE_BROWSE_ID = "mfnicocicmmlkpjnaffgihfjhdgjkdjg";
-const OPENCODE_BROWSE_VERSION = "0.3.1";
+const OPENCODE_BROWSE_VERSION = "0.4.0";
 const OPENCODE_BROWSE_MCP_PROTOCOL = "2026-07-28";
 
 function tcpReachable(host: string, port: number): Promise<boolean> {

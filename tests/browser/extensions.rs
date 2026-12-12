@@ -5825,7 +5825,7 @@ fn the_notifications_namespace_creates_and_clears_notifications() {
 }
 
 const OPENCODE_BROWSE: &str = "mfnicocicmmlkpjnaffgihfjhdgjkdjg";
-const OPENCODE_BROWSE_VERSION: &str = "0.3.1";
+const OPENCODE_BROWSE_VERSION: &str = "0.4.0";
 const MCP_PROTOCOL: &str = "2026-07-28";
 
 fn tcp_reachable(host: &str, port: u16) -> bool {
