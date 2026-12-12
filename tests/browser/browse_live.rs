@@ -1,5 +1,5 @@
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -132,45 +132,56 @@ fn browse_drives_tinybrowser_over_webdriver_bidi() {
     };
     let mut fixture = Fixture::new("tinybrowser-browse");
     fixture.spawn_daemon();
-    let endpoint = fixture.endpoint();
+    let endpoint = fixture.endpoint().to_string();
     let server = TestServer::start(
         vec![
             ("/", ok("text/html", PAGE)),
             ("/data.json", ok("application/json", JSON_BODY)),
             ("/pixel.png", ok("image/png", PIXEL)),
+            ("/upload", ok("text/plain", b"ok")),
         ],
         None,
     );
     let page = format!("http://{}/", server.address());
     let env = browse_env(&fixture, &binary);
+    let relay = Relay::for_env(&fixture, &env);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drive_browse(&fixture, &env, &page, &endpoint);
+    }));
+    relay.stop();
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
 
+fn drive_browse(fixture: &Fixture, env: &[(&str, String)], page: &str, endpoint: &str) {
     let connected = browse(
-        &env,
+        env,
         &["firefox", "--url", &format!("ws://{endpoint}/session")],
     );
     assert!(connected.contains("Connected"), "{connected}");
 
-    let tab = tab_id(&browse(&env, &["navigate", &page]));
+    let tab = tab_id(&browse(env, &["navigate", page]));
     let tab_arg = tab.as_str();
-    let evaluated = browse(&env, &["eval", "document.title", "--tab", tab_arg]);
+    let evaluated = browse(env, &["eval", "document.title", "--tab", tab_arg]);
     assert!(evaluated.contains("Browse live"), "{evaluated}");
 
-    assert_network_capture(&env, tab_arg);
+    assert_network_capture(env, tab_arg);
 
-    browse(&env, &["emulate", "--offline", "--tab", tab_arg]);
+    browse(env, &["emulate", "--offline", "--tab", tab_arg]);
     assert_eq!(
-        browse_eval(&env, tab_arg, "fetch('/data.json').then(r => r.text())"),
+        browse_eval(env, tab_arg, "fetch('/data.json').then(r => r.text())"),
         "\"offline\""
     );
-    browse(&env, &["emulate", "--offline", "false", "--tab", tab_arg]);
+    browse(env, &["emulate", "--offline", "false", "--tab", tab_arg]);
     assert_eq!(
-        browse_eval(&env, tab_arg, "fetch('/data.json').then(r => r.text())"),
+        browse_eval(env, tab_arg, "fetch('/data.json').then(r => r.text())"),
         "\"online\""
     );
 
-    let screenshot = browse_dir(&fixture).join("shot.png");
+    let screenshot = browse_dir(fixture).join("shot.png");
     let printed = browse(
-        &env,
+        env,
         &[
             "screenshot",
             "--tab",
@@ -187,7 +198,7 @@ fn browse_drives_tinybrowser_over_webdriver_bidi() {
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline — a refused connection must end the navigation instead of leaving the tab loading.
     let started = Instant::now();
-    let refused = browse_failure(&env, &["navigate", "http://127.0.0.1:1/", "--tab", tab_arg]);
+    let refused = browse_failure(env, &["navigate", "http://127.0.0.1:1/", "--tab", tab_arg]);
     assert!(refused.contains("failed"), "{refused}");
     assert!(
         started.elapsed() < Duration::from_secs(10),
@@ -195,8 +206,72 @@ fn browse_drives_tinybrowser_over_webdriver_bidi() {
         started.elapsed()
     );
 
-    let closed = browse(&env, &["tabs", "close", "--tab", tab_arg]);
+    let closed = browse(env, &["tabs", "close", "--tab", tab_arg]);
     assert!(closed.contains(&tab), "{closed}");
+}
+
+struct Relay {
+    state: PathBuf,
+    port: String,
+}
+
+impl Relay {
+    fn for_env(fixture: &Fixture, env: &[(&str, String)]) -> Self {
+        let port = env
+            .iter()
+            .find_map(|(key, value)| (*key == "OPENCODE_BROWSER_PORT").then_some(value.clone()))
+            .expect("the relay port");
+        Self {
+            state: browse_dir(fixture).join("state").join("browse"),
+            port,
+        }
+    }
+
+    fn stop(&self) {
+        let path = self
+            .state
+            .join("relays")
+            .join(&self.port)
+            .join("relay.json");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(state) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        let Some(pid) = state["pid"].as_u64() else {
+            return;
+        };
+        let pid = pid.to_string();
+        if !is_relay(&pid) {
+            return;
+        }
+        for signal in ["-TERM", "-KILL"] {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return;
+            }
+            let _ = Command::new("kill").arg(signal).arg(&pid).status();
+            if wait_for_exit(&pid) {
+                return;
+            }
+        }
+    }
+}
+
+fn is_relay(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|cmdline| cmdline.contains("browse\u{0}serve"))
+}
+
+fn wait_for_exit(pid: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 fn browse_eval(env: &[(&str, String)], tab: &str, script: &str) -> String {
@@ -216,7 +291,10 @@ fn assert_network_capture(env: &[(&str, String)], tab: &str) {
         env,
         &[
             "eval",
-            "document.cookie = 'a=1'; Promise.all([fetch('/data.json').then(r => r.text()), new Promise(resolve => { \
+            "document.cookie = 'a=1'; Promise.all([fetch('/data.json').then(r => r.text()), \
+             fetch('/upload', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, \
+             body: 'hello=world'}).then(r => r.text()), \
+             new Promise(resolve => { \
              const image = new Image(); image.onload = resolve; image.onerror = resolve; \
              image.src = '/pixel.png'; })]).then(() => 'fetched')",
             "--tab",
@@ -276,5 +354,18 @@ fn assert_network_capture(env: &[(&str, String)], tab: &str) {
     assert_eq!(
         image["request"]["resourceType"], "Image",
         "the request destination names an image: {image}"
+    );
+    // https://w3c.github.io/webdriver-bidi/#command-network-getData — a request body is collected like a response body.
+    let upload = exchanges
+        .iter()
+        .find(|entry| {
+            entry["request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/upload"))
+        })
+        .expect("the upload is captured");
+    assert_eq!(
+        upload["request"]["body"]["text"], "hello=world",
+        "the request body is collected: {upload}"
     );
 }
