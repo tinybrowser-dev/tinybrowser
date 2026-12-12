@@ -307,6 +307,18 @@ impl State {
         }
     }
 
+    fn worker_for_assignment(
+        &self,
+        storage_key: &StorageKey,
+        assignment: RendererAssignmentId,
+    ) -> Option<u64> {
+        self.hosts.iter().find_map(|(worker, host)| {
+            (host.assignment.id() == assignment
+                && self.worker_storage_key(*worker) == Some(storage_key))
+            .then_some(*worker)
+        })
+    }
+
     fn active_worker(&self, storage_key: &StorageKey) -> Option<u64> {
         self.registry
             .registrations(storage_key)
@@ -833,17 +845,33 @@ impl ServiceWorkerBroker {
         let key = extension_storage_key(extension);
         let mut accepted = false;
         self.enter(|state| {
-            let Some(worker) = state.active_worker(&key) else {
+            // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 — a worker's top-level script runs before the registry records the worker, so a reply it is waiting for joins the queue that start flushes.
+            let Some(worker) = state
+                .active_worker(&key)
+                .or_else(|| state.worker_for_assignment(&key, assignment))
+            else {
                 return;
             };
             let Some(host) = state.hosts.get(&worker) else {
                 return;
             };
-            if host.assignment.id() != assignment || !state.registry.is_running(worker) {
+            if host.assignment.id() != assignment {
                 return;
             }
             let renderer = host.assignment.renderer();
-            let Some(port) = state.ports.get(&renderer).cloned() else {
+            let port = state
+                .registry
+                .is_running(worker)
+                .then(|| state.ports.get(&renderer).cloned())
+                .flatten();
+            let Some(port) = port else {
+                state
+                    .pending_extension
+                    .entry(worker)
+                    .or_default()
+                    .push_back(event.clone());
+                accepted = true;
+                Self::touch(self, state, worker);
                 return;
             };
             if port.extension_event(assignment, extension, event.clone()) {
