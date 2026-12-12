@@ -1709,27 +1709,44 @@ fn queue_file_dialog_opened(
     }));
 }
 
-// https://w3c.github.io/webdriver-bidi/#get-the-request-data
-fn bidi_request_data(
+// https://fetch.spec.whatwg.org/#concept-request-destination
+fn request_destination(resource_type: &str, frame: FrameId) -> &'static str {
+    match resource_type {
+        "Document" if frame == FrameId::MAIN => "document",
+        "Document" => "iframe",
+        "Script" => "script",
+        "Stylesheet" => "style",
+        "Image" => "image",
+        "Font" => "font",
+        _ => "",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RequestData<'a> {
     request_id: NetworkRequestId,
-    url: &str,
-    method: &str,
-    headers: &[(String, String)],
-    is_navigation: bool,
+    url: &'a str,
+    method: &'a str,
+    headers: &'a [(String, String)],
+    resource_type: &'a str,
+    frame: FrameId,
     timestamp_ms: u64,
-    cookies: &[browser::Cookie],
-) -> Value {
+    cookies: &'a [browser::Cookie],
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-the-request-data
+fn bidi_request_data(data: RequestData<'_>) -> Value {
     json!({
-        "request": request_id.to_string(),
-        "url": url,
-        "method": method,
-        "headers": headers_to_bidi(headers),
-        "cookies": cookies.iter().map(storage::bidi_cookie_json).collect::<Vec<_>>(),
-        "headersSize": headers_byte_size(headers),
+        "request": data.request_id.to_string(),
+        "url": data.url,
+        "method": data.method,
+        "headers": headers_to_bidi(data.headers),
+        "cookies": data.cookies.iter().map(storage::bidi_cookie_json).collect::<Vec<_>>(),
+        "headersSize": headers_byte_size(data.headers),
         "bodySize": 0,
-        "destination": if is_navigation { "document" } else { "" },
+        "destination": request_destination(data.resource_type, data.frame),
         "initiatorType": null,
-        "timings": empty_timings(timestamp_ms),
+        "timings": empty_timings(data.timestamp_ms),
     })
 }
 
@@ -1812,6 +1829,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
         method,
         headers,
         request_cookies,
+        resource_type,
         timestamp_ms,
         is_blocked,
         intercepts,
@@ -1825,7 +1843,16 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
         "isBlocked": is_blocked,
         "navigation": nav_value(state, is_navigation, tab, frame).await,
         "redirectCount": 0,
-        "request": bidi_request_data(request_id, &url, &method, &headers, is_navigation, timestamp_ms, &request_cookies),
+        "request": bidi_request_data(RequestData {
+            request_id,
+            url: &url,
+            method: &method,
+            headers: &headers,
+            resource_type: &resource_type,
+            frame,
+            timestamp_ms,
+            cookies: &request_cookies,
+        }),
         "timestamp": timestamp_ms,
         "initiator": { "type": "other" },
     });
@@ -1846,6 +1873,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
         method,
         request_headers,
         request_cookies,
+        resource_type,
         status,
         status_text,
         headers,
@@ -1863,7 +1891,16 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
         "isBlocked": is_blocked,
         "navigation": nav_value(state, is_navigation, tab, frame).await,
         "redirectCount": 0,
-        "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies),
+        "request": bidi_request_data(RequestData {
+            request_id,
+            url: &url,
+            method: &method,
+            headers: &request_headers,
+            resource_type: &resource_type,
+            frame,
+            timestamp_ms,
+            cookies: &request_cookies,
+        }),
         "response": bidi_response_data(&url, status, &status_text, false, &headers, &mime_type, 0),
         "timestamp": timestamp_ms,
     });
@@ -1876,100 +1913,154 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
         event @ NetworkEvent::BeforeRequestSent { .. } => {
             forward_before_request_sent(state, event).await;
         }
-        NetworkEvent::ResponseStarted {
-            request_id,
-            tab,
-            frame,
-            is_navigation,
-            url,
-            method,
-            request_headers,
-            request_cookies,
-            status,
-            status_text,
-            headers,
-            mime_type,
-            from_cache,
-            timestamp_ms,
-            is_blocked,
-            intercepts,
-            ..
-        } => {
-            let mut params = json!({
-                "context": tab.map(|t| format_context_id(t, frame)),
-                "isBlocked": is_blocked,
-                "navigation": nav_value(state, is_navigation, tab, frame).await,
-                "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies),
-                "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, 0),
-                "timestamp": timestamp_ms,
-            });
-            attach_intercepts(&mut params, &intercepts);
-            state
-                .emit_with_user_context("network.responseStarted", tab, params)
-                .await;
+        event @ NetworkEvent::ResponseStarted { .. } => {
+            forward_response_started(state, event).await;
         }
         event @ NetworkEvent::AuthRequired { .. } => {
             forward_auth_required(state, event).await;
         }
-        NetworkEvent::ResponseCompleted {
-            request_id,
-            tab,
-            frame,
-            is_navigation,
-            url,
-            method,
-            request_headers,
-            request_cookies,
-            status,
-            status_text,
-            headers,
-            mime_type,
-            from_cache,
-            encoded_data_length,
-            timestamp_ms,
-            ..
-        } => {
-            let params = json!({
-                "context": tab.map(|t| format_context_id(t, frame)),
-                "isBlocked": false,
-                "navigation": nav_value(state, is_navigation, tab, frame).await,
-                "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies),
-                "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, encoded_data_length),
-                "timestamp": timestamp_ms,
-            });
-            state
-                .emit_with_user_context("network.responseCompleted", tab, params)
-                .await;
+        event @ NetworkEvent::ResponseCompleted { .. } => {
+            forward_response_completed(state, event).await;
         }
-        NetworkEvent::FetchError {
-            request_id,
-            tab,
-            frame,
-            is_navigation,
-            url,
-            method,
-            request_headers,
-            request_cookies,
-            error_text,
-            timestamp_ms,
-            ..
-        } => {
-            let params = json!({
-                "context": tab.map(|t| format_context_id(t, frame)),
-                "isBlocked": false,
-                "navigation": nav_value(state, is_navigation, tab, frame).await,
-                "redirectCount": 0,
-                "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms, &request_cookies),
-                "timestamp": timestamp_ms,
-                "errorText": error_text,
-            });
-            state
-                .emit_with_user_context("network.fetchError", tab, params)
-                .await;
+        event @ NetworkEvent::FetchError { .. } => {
+            forward_fetch_error(state, event).await;
         }
     }
+}
+
+async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
+    let NetworkEvent::ResponseStarted {
+        request_id,
+        tab,
+        frame,
+        is_navigation,
+        url,
+        method,
+        request_headers,
+        request_cookies,
+        resource_type,
+        status,
+        status_text,
+        headers,
+        mime_type,
+        from_cache,
+        timestamp_ms,
+        is_blocked,
+        intercepts,
+        ..
+    } = event
+    else {
+        return;
+    };
+    let mut params = json!({
+        "context": tab.map(|t| format_context_id(t, frame)),
+        "isBlocked": is_blocked,
+        "navigation": nav_value(state, is_navigation, tab, frame).await,
+        "redirectCount": 0,
+        "request": bidi_request_data(RequestData {
+            request_id,
+            url: &url,
+            method: &method,
+            headers: &request_headers,
+            resource_type: &resource_type,
+            frame,
+            timestamp_ms,
+            cookies: &request_cookies,
+        }),
+        "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, 0),
+        "timestamp": timestamp_ms,
+    });
+    attach_intercepts(&mut params, &intercepts);
+    state
+        .emit_with_user_context("network.responseStarted", tab, params)
+        .await;
+}
+
+async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent) {
+    let NetworkEvent::ResponseCompleted {
+        request_id,
+        tab,
+        frame,
+        is_navigation,
+        url,
+        method,
+        request_headers,
+        request_cookies,
+        resource_type,
+        status,
+        status_text,
+        headers,
+        mime_type,
+        from_cache,
+        encoded_data_length,
+        timestamp_ms,
+        ..
+    } = event
+    else {
+        return;
+    };
+    let params = json!({
+        "context": tab.map(|t| format_context_id(t, frame)),
+        "isBlocked": false,
+        "navigation": nav_value(state, is_navigation, tab, frame).await,
+        "redirectCount": 0,
+        "request": bidi_request_data(RequestData {
+            request_id,
+            url: &url,
+            method: &method,
+            headers: &request_headers,
+            resource_type: &resource_type,
+            frame,
+            timestamp_ms,
+            cookies: &request_cookies,
+        }),
+        "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, encoded_data_length),
+        "timestamp": timestamp_ms,
+    });
+    state
+        .emit_with_user_context("network.responseCompleted", tab, params)
+        .await;
+}
+
+async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
+    let NetworkEvent::FetchError {
+        request_id,
+        tab,
+        frame,
+        is_navigation,
+        url,
+        method,
+        request_headers,
+        request_cookies,
+        resource_type,
+        error_text,
+        timestamp_ms,
+        ..
+    } = event
+    else {
+        return;
+    };
+    let params = json!({
+        "context": tab.map(|t| format_context_id(t, frame)),
+        "isBlocked": false,
+        "navigation": nav_value(state, is_navigation, tab, frame).await,
+        "redirectCount": 0,
+        "request": bidi_request_data(RequestData {
+            request_id,
+            url: &url,
+            method: &method,
+            headers: &request_headers,
+            resource_type: &resource_type,
+            frame,
+            timestamp_ms,
+            cookies: &request_cookies,
+        }),
+        "timestamp": timestamp_ms,
+        "errorText": error_text,
+    });
+    state
+        .emit_with_user_context("network.fetchError", tab, params)
+        .await;
 }
 
 async fn forward_prompt_event(state: &Arc<BidiState>, event: PromptEvent) {
@@ -2294,16 +2385,43 @@ mod tests {
             same_site: browser::SameSite::Default,
             partition_key: None,
         };
-        let data = super::bidi_request_data(
-            browser::NetworkRequestId::new(1),
-            "https://example.test/",
-            "GET",
-            &[],
-            false,
-            0,
-            &[cookie],
-        );
+        let data = super::bidi_request_data(super::RequestData {
+            request_id: browser::NetworkRequestId::new(1),
+            url: "https://example.test/",
+            method: "GET",
+            headers: &[],
+            resource_type: "Fetch",
+            frame: FrameId::MAIN,
+            timestamp_ms: 0,
+            cookies: &[cookie],
+        });
         assert_eq!(data["cookies"][0]["name"], "");
         assert_eq!(data["cookies"][0]["value"]["value"], "nameless");
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-the-request-data
+    #[test]
+    fn request_data_names_the_fetch_destination() {
+        let destination = super::request_destination;
+        assert_eq!(
+            destination("Document", FrameId::MAIN),
+            "document",
+            "a top-level navigation is a document request"
+        );
+        assert_eq!(
+            destination("Document", FrameId::new(3)),
+            "iframe",
+            "a child frame navigation is an iframe request"
+        );
+        assert_eq!(destination("Script", FrameId::MAIN), "script");
+        assert_eq!(destination("Stylesheet", FrameId::MAIN), "style");
+        assert_eq!(destination("Image", FrameId::MAIN), "image");
+        assert_eq!(destination("Font", FrameId::MAIN), "font");
+        assert_eq!(
+            destination("Fetch", FrameId::MAIN),
+            "",
+            "fetch requests carry the empty fetch destination"
+        );
+        assert_eq!(destination("Other", FrameId::MAIN), "");
     }
 }
