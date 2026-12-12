@@ -927,16 +927,16 @@ export class MockBrowser implements RawBrowser {
     tab: bigint | undefined,
   ): RawExtensionAction {
     this.actionViews.push({ id, tab });
-    return {
+    const view: RawExtensionAction = {
       extension: id,
-      tab,
       badgeText: "9",
       badgeBackgroundColor: new Uint8Array([255, 0, 0, 255]),
-      badgeTextColor: undefined,
       title: "Mock Action",
       popup: `chrome-extension://${id}/popup.html`,
       enabled: true,
     };
+    if (tab !== undefined) view.tab = tab;
+    return view;
   }
 
   registerFont(data: Uint8Array): number {
