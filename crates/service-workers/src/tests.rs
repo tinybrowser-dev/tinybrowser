@@ -19,6 +19,7 @@ fn input(script: &str, scope: &str) -> RegisterInput {
         scope: Some(url(scope)),
         worker_type: WorkerType::Classic,
         update_via_cache: UpdateViaCache::Imports,
+        service_worker_allowed: None,
     }
 }
 
@@ -246,10 +247,13 @@ fn registering_an_extension_worker_uses_its_scheme_and_host_origin() {
             &extension,
             &url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/manifest.json"),
             RegisterInput {
-                script_url: url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/sw.js"),
-                scope: None,
+                script_url: url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/js/sw.js"),
+                scope: Some(url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")),
                 worker_type: WorkerType::Classic,
                 update_via_cache: UpdateViaCache::Imports,
+                service_worker_allowed: Some(url(
+                    "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+                )),
             },
         )
     };
@@ -278,6 +282,44 @@ fn registering_an_extension_worker_uses_its_scheme_and_host_origin() {
 }
 
 #[test]
+fn a_root_scope_needs_the_allowed_prefix_the_browser_grants_an_extension() {
+    let extension = StorageKey::new("chrome-extension://abcdefghijklmnopabcdefghijklmnop");
+    let mut registry = Registry::new();
+    assert_eq!(
+        registry.start_register(
+            &extension,
+            &url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/manifest.json"),
+            RegisterInput {
+                script_url: url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/js/sw.js"),
+                scope: Some(url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")),
+                worker_type: WorkerType::Classic,
+                update_via_cache: UpdateViaCache::Imports,
+                service_worker_allowed: None,
+            },
+        ),
+        Err(RegisterError::Security),
+        "a scope above the script directory is rejected without the grant"
+    );
+    assert!(
+        registry
+            .start_register(
+                &extension,
+                &url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/manifest.json"),
+                RegisterInput {
+                    script_url: url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/js/sw.js"),
+                    scope: Some(url("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")),
+                    worker_type: WorkerType::Classic,
+                    update_via_cache: UpdateViaCache::Imports,
+                    service_worker_allowed: Some(url(
+                        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+                    )),
+                },
+            )
+            .is_ok()
+    );
+}
+
+#[test]
 fn registering_without_a_scope_uses_the_script_directory() {
     let mut registry = Registry::new();
     let RegisterOutcome::Queued(job) = registry
@@ -289,6 +331,7 @@ fn registering_without_a_scope_uses_the_script_directory() {
                 scope: None,
                 worker_type: WorkerType::Classic,
                 update_via_cache: UpdateViaCache::Imports,
+                service_worker_allowed: None,
             },
         )
         .expect("register")
@@ -583,6 +626,7 @@ fn registration_urls_are_validated_and_normalized() {
                 scope: Some(url("https://example.test/app/")),
                 worker_type: WorkerType::Classic,
                 update_via_cache: UpdateViaCache::Imports,
+                service_worker_allowed: None,
             }
         ),
         Err(RegisterError::Security)

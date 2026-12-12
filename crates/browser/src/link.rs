@@ -15,7 +15,8 @@ use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
 use crate::extension::{
-    ExtensionCaller, ExtensionContextKind, TabsService, extension_url, validate_world_id,
+    ExtensionCaller, ExtensionContextKind, TabsService, WindowsService, extension_url,
+    validate_world_id,
 };
 use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
@@ -2771,8 +2772,10 @@ impl ServiceContext {
             ExtensionApiCall::Offscreen(OffscreenApiCall::HasDocument) => {
                 self.offscreen_has(&caller)
             }
-            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never sees the browser's tab or action surface.
-            ExtensionApiCall::Tabs(_) | ExtensionApiCall::Action(_)
+            // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never sees the browser's tab or window surface.
+            ExtensionApiCall::Tabs(_)
+            | ExtensionApiCall::Action(_)
+            | ExtensionApiCall::Windows(_)
                 if kind == ExtensionContextKind::ContentScript =>
             {
                 ExtensionApiReply::Error {
@@ -2780,6 +2783,12 @@ impl ServiceContext {
                 }
             }
             ExtensionApiCall::Tabs(call) => TabsService {
+                registry: &self.tabs,
+                browser: &self.browser,
+                api: &self.extension_api,
+            }
+            .call(&caller, call),
+            ExtensionApiCall::Windows(call) => WindowsService {
                 registry: &self.tabs,
                 browser: &self.browser,
                 api: &self.extension_api,
@@ -4161,6 +4170,7 @@ impl ServiceWorkerDoor {
             scope: scope.map(parse_service_worker_url).transpose()?,
             worker_type,
             update_via_cache,
+            service_worker_allowed: None,
         };
         Ok(
             match self

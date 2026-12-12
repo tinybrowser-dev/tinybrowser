@@ -10,18 +10,20 @@ use crate::js::World as JsWorld;
 use crate::js::bridge;
 use crate::{
     ActionApiCall, ActionColor, ActionIcon, ActionIconPath, AlarmCreateInfo, AlarmsApiCall,
-    CookieGetAllDetails, CookieGetDetails, CookiePartitionKey, CookieRemoveDetails,
-    CookieSetDetails, CookiesApiCall, CssInjection, Debuggee, DebuggerApiCall, DebuggerSession,
-    DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall, ExtensionApiReply,
-    ExtensionContext, GetFrameDetails, I18nApiCall, ImageFormat, InjectionTarget, Method,
-    OffscreenApiCall, PermissionsApiCall, PermissionsSet, RegexOptions, RegisteredContentScript,
-    RegisteredUserScript, ResourceType, RunAt, RuntimeApiCall, ScriptInjection, ScriptingApiCall,
-    StorageApiCall, StorageAreaName, StorageQuery, StructuredValue, StyleOrigin,
-    TabActionCountUpdate, TabCreateProperties, TabGroupMove, TabGroupQuery, TabGroupUpdate,
-    TabGroupsApiCall, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
-    TestApiCall, TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions,
-    UpdateStaticRulesOptions, UserScriptInjection, UserScriptSource, UserScriptWorld,
-    UserScriptsApiCall, WakeableEvent, WebNavigationApiCall, World, WorldProperties,
+    CommandsApiCall, CookieGetAllDetails, CookieGetDetails, CookiePartitionKey,
+    CookieRemoveDetails, CookieSetDetails, CookiesApiCall, CssInjection, Debuggee,
+    DebuggerApiCall, DebuggerSession, DeclarativeNetRequestApiCall, ExtensionActionOptions,
+    ExtensionApiCall, ExtensionApiReply, ExtensionContext, GetFrameDetails, I18nApiCall,
+    ImageFormat, InjectionTarget, Method, OffscreenApiCall, PermissionsApiCall, PermissionsSet,
+    RegexOptions, RegisteredContentScript, RegisteredUserScript, ResourceType, RunAt,
+    RuntimeApiCall, ScriptInjection, ScriptingApiCall, StorageAccessLevel, StorageApiCall,
+    StorageAreaName, StorageQuery, StructuredValue, StyleOrigin, TabActionCountUpdate,
+    TabCreateProperties, TabGroupMove, TabGroupQuery, TabGroupUpdate, TabGroupsApiCall,
+    TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall, TestApiCall,
+    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
+    UserScriptInjection, UserScriptSource, UserScriptWorld, UserScriptsApiCall, WakeableEvent,
+    WebNavigationApiCall, WindowCreateData, WindowState, WindowType, WindowUpdateInfo,
+    WindowsApiCall, World, WorldProperties,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -82,6 +84,8 @@ fn parse_call(
         "permissions" => parse_permissions(ctx, method, args),
         "declarativeNetRequest" => parse_declarative_net_request(ctx, method, args),
         "tabs" => parse_tabs(ctx, method, args),
+        "windows" => parse_windows(ctx, method, args),
+        "commands" => parse_commands(ctx, method, args),
         "action" => parse_action(ctx, method, args),
         "scripting" => parse_scripting(ctx, method, args),
         "userScripts" => parse_user_scripts(ctx, method, args),
@@ -180,6 +184,14 @@ fn parse_storage(
         })),
         "getKeys" => Ok(ExtensionApiCall::Storage(StorageApiCall::GetKeys {
             area: area_arg(args, 0).ok_or_else(invalid)?,
+        })),
+        "setAccessLevel" => Ok(ExtensionApiCall::Storage(StorageApiCall::SetAccessLevel {
+            area: area_arg(args, 0).ok_or_else(invalid)?,
+            access_level: args
+                .get(1)
+                .and_then(Value::as_str)
+                .and_then(StorageAccessLevel::parse)
+                .ok_or_else(invalid)?,
         })),
         _ => Err(invalid()),
     }
@@ -350,6 +362,141 @@ fn parse_tabs(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<E
         _ => return Err(invalid()),
     };
     Ok(ExtensionApiCall::Tabs(call))
+}
+
+fn parse_commands(
+    ctx: &Ctx<'_>,
+    method: &str,
+    _args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "commands", method);
+    match method {
+        "getAll" => Ok(ExtensionApiCall::Commands(CommandsApiCall::GetAll)),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse_windows(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "windows", method);
+    let call = match method {
+        // https://developer.chrome.com/docs/extensions/reference/api/windows#method-get — WINDOW_ID_CURRENT names the caller's window, which only the browser knows.
+        "get" => {
+            let window_id = i64_arg(args, 0).ok_or_else(invalid)?;
+            let populate = window_get_info(args.get(1)).ok_or_else(invalid)?;
+            if window_id == -2 {
+                WindowsApiCall::GetCurrent { populate }
+            } else {
+                WindowsApiCall::Get {
+                    window_id,
+                    populate,
+                }
+            }
+        }
+        "getCurrent" => WindowsApiCall::GetCurrent {
+            populate: window_get_info(args.first()).ok_or_else(invalid)?,
+        },
+        "getLastFocused" => WindowsApiCall::GetLastFocused {
+            populate: window_get_info(args.first()).ok_or_else(invalid)?,
+        },
+        "getAll" => WindowsApiCall::GetAll {
+            populate: window_get_info(args.first()).ok_or_else(invalid)?,
+            window_types: window_types(args.first()).ok_or_else(invalid)?,
+        },
+        "create" => WindowsApiCall::Create(window_create_data(args.first()).ok_or_else(invalid)?),
+        "update" => WindowsApiCall::Update {
+            window_id: i64_arg(args, 0).ok_or_else(invalid)?,
+            info: window_update_info(args.get(1)).ok_or_else(invalid)?,
+        },
+        "remove" => WindowsApiCall::Remove {
+            window_id: i64_arg(args, 0).ok_or_else(invalid)?,
+        },
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::Windows(call))
+}
+
+fn window_get_info(value: Option<&Value>) -> Option<bool> {
+    match value {
+        None | Some(Value::Null) => Some(false),
+        Some(Value::Object(object)) => Some(optional_bool(object.get("populate")).unwrap_or(false)),
+        Some(_) => None,
+    }
+}
+
+fn window_types(value: Option<&Value>) -> Option<Vec<WindowType>> {
+    let Some(Value::Object(object)) = value else {
+        return Some(Vec::new());
+    };
+    match object.get("windowTypes") {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_str().and_then(WindowType::parse))
+            .collect(),
+        Some(_) => None,
+    }
+}
+
+fn window_create_data(value: Option<&Value>) -> Option<WindowCreateData> {
+    let object = match value {
+        None | Some(Value::Null) => return Some(WindowCreateData::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return None,
+    };
+    Some(WindowCreateData {
+        tab_id: optional_i64(object.get("tabId")),
+        kind: optional_name(object.get("type"), WindowType::parse)?,
+        url: match object.get("url") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(url)) => vec![url.clone()],
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?,
+            Some(_) => return None,
+        },
+        focused: optional_bool(object.get("focused")),
+        incognito: optional_bool(object.get("incognito")),
+        left: optional_i64(object.get("left")),
+        top: optional_i64(object.get("top")),
+        width: optional_i64(object.get("width")),
+        height: optional_i64(object.get("height")),
+        state: optional_name(object.get("state"), WindowState::parse)?,
+        set_self_as_opener: optional_bool(object.get("setSelfAsOpener")),
+    })
+}
+
+fn window_update_info(value: Option<&Value>) -> Option<WindowUpdateInfo> {
+    let object = match value {
+        None | Some(Value::Null) => return Some(WindowUpdateInfo::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return None,
+    };
+    Some(WindowUpdateInfo {
+        focused: optional_bool(object.get("focused")),
+        draw_attention: optional_bool(object.get("drawAttention")),
+        state: optional_name(object.get("state"), WindowState::parse)?,
+        left: optional_i64(object.get("left")),
+        top: optional_i64(object.get("top")),
+        width: optional_i64(object.get("width")),
+        height: optional_i64(object.get("height")),
+    })
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "an invalid name and an absent name are different answers"
+)]
+fn optional_name<T>(value: Option<&Value>, parse: fn(&str) -> Option<T>) -> Option<Option<T>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(name)) => parse(name).map(Some),
+        Some(_) => None,
+    }
 }
 
 fn parse_action(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<ExtensionApiCall> {

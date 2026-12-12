@@ -86,9 +86,21 @@ impl TabsService<'_> {
         };
         let caller_context = self.caller_context(caller);
         let caller_window = self.registry.window_id(&caller_context);
+        // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/tabs/tabs_api.cc — an action popup is not a tab, so it never matches and the tab it is tied to answers as active.
+        let popup = caller
+            .tab
+            .map(TabId::new)
+            .filter(|tab| self.browser.extension_popup_tied_tab(*tab).is_some());
+        let tied = popup.and_then(|tab| self.browser.extension_popup_tied_tab(tab));
         let mut tabs = Vec::new();
         for snapshot in self.registry.snapshots() {
-            let tab = self.view(caller.extension, &snapshot);
+            if Some(snapshot.id) == popup {
+                continue;
+            }
+            let mut tab = self.view(caller.extension, &snapshot);
+            if Some(snapshot.id) == tied {
+                tab.active = true;
+            }
             if !matches_query(query, &tab, &snapshot, caller_window) {
                 continue;
             }
@@ -484,7 +496,7 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/extension_tab_util.cc — an API navigation accepts a relative extension path and rejects a javascript URL.
-fn resolve_url(extension: ExtensionId, spec: &str) -> Result<String, String> {
+pub(super) fn resolve_url(extension: ExtensionId, spec: &str) -> Result<String, String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Ok("about:blank".to_owned());
