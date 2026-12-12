@@ -16,7 +16,8 @@ use crate::automation::{AutomationSession, AutomationSessionId};
 use crate::carrier::RendererCarrier;
 use crate::config::BrowserConfig;
 use crate::context::{
-    BrowserContext, InitScriptId, ResolvedUserContextOptions, UserContextId, UserContextOptions,
+    BrowserContext, ExtensionOptions, InitScriptId, ResolvedUserContextOptions, UserContextId,
+    UserContextOptions,
 };
 use crate::intercept::NetworkBroker;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
@@ -190,6 +191,16 @@ pub(super) enum Command {
         options: Box<OpenWindowOptions>,
         reply: oneshot::Sender<Result<OpenedTab, BrowserError>>,
     },
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser owns the hidden document, so create and close go through the task that owns the tab registry.
+    CreateOffscreen {
+        extension: ::extensions::ExtensionId,
+        url: Url,
+        reply: oneshot::Sender<Result<TabId, BrowserError>>,
+    },
+    CloseOffscreen {
+        extension: ::extensions::ExtensionId,
+        reply: oneshot::Sender<Result<bool, BrowserError>>,
+    },
     Close {
         reply: oneshot::Sender<io::Result<()>>,
     },
@@ -213,8 +224,11 @@ impl Browser {
                 options.config.network,
                 transport,
                 Arc::clone(&network_broker),
-                options.permission_request.clone(),
-                options.extension_test,
+                ExtensionOptions {
+                    permission_request: options.permission_request.clone(),
+                    test_enabled: options.extension_test,
+                    allow_user_scripts: options.config.allow_user_scripts,
+                },
                 options.config.service_worker_idle_timeout.duration(),
             )
             .map_err(BrowserOpenError::Profile)?,
@@ -408,6 +422,13 @@ impl BrowserHandle {
         let result = self.context.extensions().uninstall(id);
         if result.is_ok() {
             self.context.extension_api().forget_extension(id);
+            // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an offscreen document closes with its extension.
+            if let Some(tab) = self.tabs.remove_offscreen_tab(id) {
+                let handle = self.clone();
+                rt::spawn(async move {
+                    let _result = handle.close_tab(tab).await;
+                });
+            }
         }
         result
     }
@@ -728,6 +749,33 @@ impl BrowserHandle {
     pub fn tab(&self, id: TabId) -> Result<TabHandle, BrowserError> {
         self.ensure_open()?;
         self.tabs.tab(id).ok_or(BrowserError::UnknownTab)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser creates and closes the hidden extension page, and no caller names its tab.
+    pub async fn create_offscreen_document(
+        &self,
+        extension: ::extensions::ExtensionId,
+        url: Url,
+    ) -> Result<TabId, BrowserError> {
+        self.call(|reply| Command::CreateOffscreen {
+            extension,
+            url,
+            reply,
+        })
+        .await?
+    }
+
+    pub async fn close_offscreen_document(
+        &self,
+        extension: ::extensions::ExtensionId,
+    ) -> Result<bool, BrowserError> {
+        self.call(|reply| Command::CloseOffscreen { extension, reply })
+            .await?
+    }
+
+    #[must_use]
+    pub fn has_offscreen_document(&self, extension: ::extensions::ExtensionId) -> bool {
+        self.tabs.offscreen_tab(extension).is_some()
     }
 
     pub async fn close_tab(&self, id: TabId) -> Result<(), BrowserError> {
@@ -1238,6 +1286,7 @@ pub enum BrowserError {
     TooManyTabs,
     InvalidTimeZone,
     UnsupportedUserContextOption,
+    OffscreenExists,
     Stopped,
     ServiceWorker(service_workers::JobError),
 }
@@ -1257,6 +1306,7 @@ impl fmt::Display for BrowserError {
                 formatter.write_str("user context option is not supported by the transport")
             }
             Self::Stopped => formatter.write_str("browser stopped"),
+            Self::OffscreenExists => formatter.write_str("an offscreen document already exists"),
             Self::ServiceWorker(error) => write!(formatter, "service worker rejected: {error:?}"),
         }
     }
@@ -1300,8 +1350,11 @@ mod tests {
                 net::AgentOptions::default(),
                 TransportConfig::Native(net::NativeOptions::default()),
                 Arc::new(NetworkBroker::new()),
-                None,
-                false,
+                crate::context::ExtensionOptions {
+                    permission_request: None,
+                    test_enabled: false,
+                    allow_user_scripts: false,
+                },
                 std::time::Duration::from_secs(30),
             )
             .expect("open storage context"),

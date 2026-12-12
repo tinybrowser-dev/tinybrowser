@@ -878,6 +878,166 @@
     chrome.action = action;
   }
 
+  // https://developer.chrome.com/docs/extensions/reference/api/scripting
+  function injectionTarget(target) {
+    if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+      throw new TypeError('Error in invocation of chrome.scripting: No matching signature.');
+    }
+    if (typeof target.tabId !== 'number') {
+      throw new TypeError('Error in invocation of chrome.scripting: No matching signature.');
+    }
+    return {
+      tabId: target.tabId,
+      allFrames: target.allFrames === true,
+      frameIds: target.frameIds === undefined ? null : target.frameIds,
+      documentIds: target.documentIds === undefined ? null : target.documentIds,
+    };
+  }
+  function functionSource(value, namespace) {
+    if (value === undefined || value === null) {
+      return null;
+    }
+    if (typeof value !== 'function') {
+      throw new TypeError(`Error in invocation of chrome.${namespace}: No matching signature.`);
+    }
+    return value.toString();
+  }
+  function scriptInjection(injection) {
+    if (typeof injection !== 'object' || injection === null || Array.isArray(injection)) {
+      throw new TypeError('Error in invocation of chrome.scripting.executeScript: No matching signature.');
+    }
+    return {
+      target: injectionTarget(injection.target),
+      files: injection.files === undefined ? null : injection.files,
+      func: functionSource(injection.func, 'scripting.executeScript'),
+      function: functionSource(injection.function, 'scripting.executeScript'),
+      args: injection.args === undefined ? null : injection.args,
+      world: injection.world === undefined ? null : injection.world,
+      injectImmediately: injection.injectImmediately === true,
+    };
+  }
+  function cssInjection(injection) {
+    if (typeof injection !== 'object' || injection === null || Array.isArray(injection)) {
+      throw new TypeError('Error in invocation of chrome.scripting: No matching signature.');
+    }
+    return {
+      target: injectionTarget(injection.target),
+      css: injection.css === undefined ? null : injection.css,
+      files: injection.files === undefined ? null : injection.files,
+      origin: injection.origin === undefined ? null : injection.origin,
+    };
+  }
+  const scripting = {
+    ExecutionWorld: { ISOLATED: 'ISOLATED', MAIN: 'MAIN' },
+    StyleOrigin: { AUTHOR: 'AUTHOR', USER: 'USER' },
+    executeScript(injection, callback) {
+      return invoke('scripting', 'executeScript', [scriptInjection(injection)], callback);
+    },
+    insertCSS(injection, callback) {
+      return invoke('scripting', 'insertCSS', [cssInjection(injection)], callback);
+    },
+    removeCSS(injection, callback) {
+      return invoke('scripting', 'removeCSS', [cssInjection(injection)], callback);
+    },
+    registerContentScripts(scripts, callback) {
+      return invoke('scripting', 'registerContentScripts', [scripts], callback);
+    },
+    getRegisteredContentScripts(filter, callback) {
+      if (typeof filter === 'function') {
+        callback = filter;
+        filter = undefined;
+      }
+      return invoke('scripting', 'getRegisteredContentScripts',
+          [filter === undefined ? null : filter], callback);
+    },
+    updateContentScripts(scripts, callback) {
+      return invoke('scripting', 'updateContentScripts', [scripts], callback);
+    },
+    unregisterContentScripts(filter, callback) {
+      if (typeof filter === 'function') {
+        callback = filter;
+        filter = undefined;
+      }
+      return invoke('scripting', 'unregisterContentScripts',
+          [filter === undefined ? null : filter], callback);
+    },
+  };
+
+  // https://developer.chrome.com/docs/extensions/reference/api/userScripts
+  const userScripts = {
+    ExecutionWorld: { MAIN: 'MAIN', USER_SCRIPT: 'USER_SCRIPT' },
+    register(scripts, callback) {
+      return invoke('userScripts', 'register', [scripts], callback);
+    },
+    getScripts(filter, callback) {
+      if (typeof filter === 'function') {
+        callback = filter;
+        filter = undefined;
+      }
+      return invoke('userScripts', 'getScripts', [filter === undefined ? null : filter], callback);
+    },
+    unregister(filter, callback) {
+      if (typeof filter === 'function') {
+        callback = filter;
+        filter = undefined;
+      }
+      return invoke('userScripts', 'unregister', [filter === undefined ? null : filter], callback);
+    },
+    update(scripts, callback) {
+      return invoke('userScripts', 'update', [scripts], callback);
+    },
+    configureWorld(properties, callback) {
+      return invoke('userScripts', 'configureWorld', [properties], callback);
+    },
+    getWorldConfigurations(callback) {
+      return invoke('userScripts', 'getWorldConfigurations', [], callback);
+    },
+    resetWorldConfiguration(worldId, callback) {
+      if (typeof worldId === 'function') {
+        callback = worldId;
+        worldId = undefined;
+      }
+      return invoke('userScripts', 'resetWorldConfiguration',
+          [worldId === undefined ? null : worldId], callback);
+    },
+    execute(injection, callback) {
+      if (typeof injection !== 'object' || injection === null || Array.isArray(injection)) {
+        throw new TypeError('Error in invocation of chrome.userScripts.execute: No matching signature.');
+      }
+      const value = {
+        target: injectionTarget(injection.target),
+        js: injection.js,
+        worldId: injection.worldId === undefined ? null : injection.worldId,
+      };
+      return invoke('userScripts', 'execute', [value], callback);
+    },
+  };
+
+  // https://developer.chrome.com/docs/extensions/reference/api/offscreen
+  const offscreen = {
+    createDocument(options, callback) {
+      return invoke('offscreen', 'createDocument', [options], callback);
+    },
+    closeDocument(callback) {
+      return invoke('offscreen', 'closeDocument', [], callback);
+    },
+    hasDocument(callback) {
+      return invoke('offscreen', 'hasDocument', [], callback);
+    },
+  };
+
+  if (!contentScript) {
+    if (declaredPermissions.indexOf('scripting') !== -1) {
+      chrome.scripting = scripting;
+    }
+    if (declaredPermissions.indexOf('userScripts') !== -1) {
+      chrome.userScripts = userScripts;
+    }
+    if (declaredPermissions.indexOf('offscreen') !== -1) {
+      chrome.offscreen = offscreen;
+    }
+  }
+
   function testApiEnabled() {
     try {
       const result = call('test', 'isEnabled', []);
@@ -1403,6 +1563,10 @@
         return;
       case 'action.clicked':
         if (chrome.action !== undefined) dispatch(action.onClicked, [event.tab]);
+        return;
+      // https://developer.chrome.com/docs/extensions/reference/api/scripting — an async call settles the promise its caller holds by request id.
+      case 'api.result':
+        resolvePending(event.requestId, event.error, event.value);
         return;
       case 'test.message':
         if (testApi !== null) {

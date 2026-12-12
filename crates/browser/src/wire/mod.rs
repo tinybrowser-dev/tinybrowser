@@ -40,6 +40,17 @@ pub enum Command {
         source: renderer::ScriptSource,
         timeout_ms: Option<u64>,
     },
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS — the browser names the insertion so a later removeCSS from any target frame can withdraw it.
+    InsertContentCss {
+        frame: FrameId,
+        id: u64,
+        css: String,
+        origin: ::extensions::StyleOrigin,
+    },
+    RemoveContentCss {
+        frame: FrameId,
+        id: u64,
+    },
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector reaches an extension worker by the browser's worker id, which has no frame
     ExecuteServiceWorkerScript {
         worker: u64,

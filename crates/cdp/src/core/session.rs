@@ -188,7 +188,7 @@ enum ResolvedWork {
 
 enum WorkState {
     Pending(Box<PendingEvent>),
-    Ready(ResolvedWork),
+    Ready(Box<ResolvedWork>),
 }
 
 impl PendingEvent {
@@ -200,13 +200,15 @@ impl PendingEvent {
                 timestamp,
                 mut progress,
             } => match progress.as_mut().poll(cx) {
-                Poll::Ready((url, replies)) => WorkState::Ready(ResolvedWork::Navigated {
-                    tab,
-                    session,
-                    timestamp,
-                    url,
-                    replies,
-                }),
+                Poll::Ready((url, replies)) => {
+                    WorkState::Ready(Box::new(ResolvedWork::Navigated {
+                        tab,
+                        session,
+                        timestamp,
+                        url,
+                        replies,
+                    }))
+                }
                 Poll::Pending => {
                     *self = PendingEvent::Navigated {
                         tab,
@@ -223,7 +225,7 @@ impl PendingEvent {
                 mut url,
             } => match url.as_mut().poll(cx) {
                 Poll::Ready(url) => {
-                    WorkState::Ready(ResolvedWork::SameDocument { tab, session, url })
+                    WorkState::Ready(Box::new(ResolvedWork::SameDocument { tab, session, url }))
                 }
                 Poll::Pending => {
                     *self = PendingEvent::SameDocument { tab, session, url };
@@ -236,12 +238,12 @@ impl PendingEvent {
                 timestamp,
                 mut url,
             } => match url.as_mut().poll(cx) {
-                Poll::Ready(url) => WorkState::Ready(ResolvedWork::DocumentOpened {
+                Poll::Ready(url) => WorkState::Ready(Box::new(ResolvedWork::DocumentOpened {
                     tab,
                     session,
                     timestamp,
                     url,
-                }),
+                })),
                 Poll::Pending => {
                     *self = PendingEvent::DocumentOpened {
                         tab,
@@ -254,7 +256,7 @@ impl PendingEvent {
             },
             PendingEvent::LifecycleCreated { tab, mut infos } => match infos.as_mut().poll(cx) {
                 Poll::Ready(infos) => {
-                    WorkState::Ready(ResolvedWork::LifecycleCreated { tab, infos })
+                    WorkState::Ready(Box::new(ResolvedWork::LifecycleCreated { tab, infos }))
                 }
                 Poll::Pending => {
                     *self = PendingEvent::LifecycleCreated { tab, infos };
@@ -262,7 +264,9 @@ impl PendingEvent {
                 }
             },
             PendingEvent::PromptOpened { info, mut url } => match url.as_mut().poll(cx) {
-                Poll::Ready(url) => WorkState::Ready(ResolvedWork::PromptOpened { info, url }),
+                Poll::Ready(url) => {
+                    WorkState::Ready(Box::new(ResolvedWork::PromptOpened { info, url }))
+                }
                 Poll::Pending => {
                     *self = PendingEvent::PromptOpened { info, url };
                     WorkState::Pending(self)
@@ -3651,7 +3655,7 @@ async fn next_work(slot: &mut Option<Box<PendingEvent>>) -> ResolvedWork {
             return Poll::Pending;
         };
         match pending.poll(cx) {
-            WorkState::Ready(work) => Poll::Ready(work),
+            WorkState::Ready(work) => Poll::Ready(*work),
             WorkState::Pending(pending) => {
                 *slot = Some(pending);
                 Poll::Pending

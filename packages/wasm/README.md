@@ -92,8 +92,8 @@ a custom string sets only the header.
 
 `createTinyBrowser` also accepts the daemon option set: `profile` (default
 `"default"`), `identity`, `userAgent`, `proxy`, `resolve`, `tlsCa`, `logLevel`
-(default `"info"`), `rendererRequestTimeoutMs`, and
-`serviceWorkerIdleTimeoutMs`. Validation and defaults match
+(default `"info"`), `rendererRequestTimeoutMs`, `serviceWorkerIdleTimeoutMs`,
+and `allowUserScripts` (default `false`). Validation and defaults match
 `tinybrowser daemon serve`. The wasm surface has no native socket, so `proxy`,
 `resolve`, and `tlsCa` are accepted by the type and rejected with an error naming
 the option and the `wasm` surface.

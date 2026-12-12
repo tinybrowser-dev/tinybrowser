@@ -1418,6 +1418,22 @@ impl Engine {
         }
     }
 
+    pub fn insert_content_css(
+        &mut self,
+        frame: FrameId,
+        id: u64,
+        css: &str,
+        origin: ::extensions::StyleOrigin,
+    ) -> Result<(), TabError> {
+        self.frame_mut(frame)?.insert_content_css(id, css, origin);
+        Ok(())
+    }
+
+    pub fn remove_content_css(&mut self, frame: FrameId, id: u64) -> Result<(), TabError> {
+        self.frame_mut(frame)?.remove_content_css(id);
+        Ok(())
+    }
+
     pub fn content_size(&mut self, frame: FrameId) -> Result<(f32, f32), TabError> {
         Ok(self.frame_mut(frame)?.content_size())
     }

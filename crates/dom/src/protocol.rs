@@ -151,7 +151,22 @@ pub enum ScriptSource<T = String> {
     Page(T),
     Browser(T),
     BrowserStrict(T),
-    Isolated { world: T, source: T },
+    Isolated {
+        world: T,
+        source: T,
+    },
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#type-ExecutionWorld — ISOLATED names the extension's content script world, which the browser may create before any declaration ran.
+    ExtensionIsolated {
+        extension: extensions::ExtensionId,
+        world: T,
+        source: T,
+    },
+    // https://developer.chrome.com/docs/extensions/reference/api/userScripts — a user script world is separate from the content script world, and a registered world id names its own.
+    ExtensionUserScript {
+        extension: extensions::ExtensionId,
+        world: T,
+        source: T,
+    },
 }
 
 impl ScriptSource {
@@ -162,6 +177,24 @@ impl ScriptSource {
             Self::Browser(source) => ScriptSource::Browser(source),
             Self::BrowserStrict(source) => ScriptSource::BrowserStrict(source),
             Self::Isolated { world, source } => ScriptSource::Isolated { world, source },
+            Self::ExtensionIsolated {
+                extension,
+                world,
+                source,
+            } => ScriptSource::ExtensionIsolated {
+                extension: *extension,
+                world,
+                source,
+            },
+            Self::ExtensionUserScript {
+                extension,
+                world,
+                source,
+            } => ScriptSource::ExtensionUserScript {
+                extension: *extension,
+                world,
+                source,
+            },
         }
     }
 }
@@ -174,6 +207,24 @@ impl ScriptSource<&str> {
             Self::Browser(source) => ScriptSource::Browser(source.to_owned()),
             Self::BrowserStrict(source) => ScriptSource::BrowserStrict(source.to_owned()),
             Self::Isolated { world, source } => ScriptSource::Isolated {
+                world: world.to_owned(),
+                source: source.to_owned(),
+            },
+            Self::ExtensionIsolated {
+                extension,
+                world,
+                source,
+            } => ScriptSource::ExtensionIsolated {
+                extension,
+                world: world.to_owned(),
+                source: source.to_owned(),
+            },
+            Self::ExtensionUserScript {
+                extension,
+                world,
+                source,
+            } => ScriptSource::ExtensionUserScript {
+                extension,
                 world: world.to_owned(),
                 source: source.to_owned(),
             },

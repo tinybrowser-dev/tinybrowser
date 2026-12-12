@@ -74,6 +74,7 @@ fn user_context_error(error: browser::BrowserError) -> BidiError {
         | browser::BrowserError::TabIdExhausted
         | browser::BrowserError::TooManyTabs
         | browser::BrowserError::InvalidTimeZone
+        | browser::BrowserError::OffscreenExists
         | browser::BrowserError::ServiceWorker(_)
         | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
     }

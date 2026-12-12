@@ -1086,7 +1086,10 @@ impl JsRealm {
     ) -> Result<crate::js::ScriptValue, JsError> {
         // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
         let _driver = match source {
-            crate::ScriptSource::Browser(_) | crate::ScriptSource::Isolated { .. } => {
+            crate::ScriptSource::Browser(_)
+            | crate::ScriptSource::Isolated { .. }
+            | crate::ScriptSource::ExtensionIsolated { .. }
+            | crate::ScriptSource::ExtensionUserScript { .. } => {
                 Some(DriverScope::enter(&self.world))
             }
             crate::ScriptSource::Page(_) | crate::ScriptSource::BrowserStrict(_) => None,
@@ -1097,7 +1100,9 @@ impl JsRealm {
                     crate::ScriptSource::Page(source) => eval_classic(&ctx, source)?,
                     crate::ScriptSource::Browser(source)
                     | crate::ScriptSource::BrowserStrict(source)
-                    | crate::ScriptSource::Isolated { source, .. } => {
+                    | crate::ScriptSource::Isolated { source, .. }
+                    | crate::ScriptSource::ExtensionIsolated { source, .. }
+                    | crate::ScriptSource::ExtensionUserScript { source, .. } => {
                         let evaluate: Function = ctx.eval(format!(
                             "(function(host) {{ 'use strict'; return (\n{source}\n); }})"
                         ))?;

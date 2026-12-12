@@ -172,6 +172,7 @@ export interface TinyBrowserOptions {
   rendererRequestTimeoutMs?: number;
   serviceWorkerIdleTimeoutMs?: number;
   extensionTestApi?: boolean;
+  allowUserScripts?: boolean;
 }
 
 function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
@@ -217,6 +218,7 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
       ? {}
       : { serviceWorkerIdleTimeoutMs: BigInt(serviceWorkerIdleTimeoutMs) }),
     extensionTestApi: options.extensionTestApi ?? false,
+    allowUserScripts: options.allowUserScripts ?? false,
   };
 }
 

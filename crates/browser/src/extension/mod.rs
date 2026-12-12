@@ -17,6 +17,7 @@ pub use action::{
     ExtensionActionChange, ExtensionActionClick, ExtensionActionResult, ExtensionActionView,
     ExtensionTriggerError,
 };
+pub(crate) use api::validate_world_id;
 pub use api::{PermissionRequest, PermissionRequestHandler};
 pub use dnr::{
     DYNAMIC_RULESET_ID, DnrApiError, GUARANTEED_MINIMUM_STATIC_RULES, MAX_NUMBER_OF_DYNAMIC_RULES,

@@ -2,6 +2,7 @@
 // https://w3c.github.io/webappsec-csp/#sandbox
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::extensions::ExtensionId;
 use renderer::{ContextName, FrameId, FrameKind, SandboxFlags, SerializedOrigin};
@@ -9,6 +10,13 @@ use url::Url;
 
 use crate::site::Site;
 use crate::wire::RendererAssignmentId;
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#type-InjectionResult — a document id names one committed document, and a new commit gets a new id.
+static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn new_document_id() -> String {
+    format!("{:032x}", NEXT_DOCUMENT_ID.fetch_add(1, Ordering::Relaxed))
+}
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — one isolated world per extension per frame, named after the extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +30,7 @@ pub struct FrameInfo {
     pub id: FrameId,
     pub parent: Option<FrameId>,
     pub url: String,
+    pub document_id: String,
     pub name: Option<ContextName>,
     pub content_scripts: Vec<ContentScriptWorld>,
 }
@@ -29,6 +38,7 @@ pub struct FrameInfo {
 #[derive(Clone, Debug)]
 struct FrameEntry {
     parent: FrameId,
+    document_id: String,
     creation: SandboxFlags,
     active: SandboxFlags,
     origin: Option<url::Origin>,
@@ -91,6 +101,7 @@ pub(crate) struct FrameTree {
     popup_sandbox: SandboxFlags,
     main_csp: SandboxFlags,
     main_url: String,
+    main_document_id: String,
     main: MainDocument,
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the renderer that committed the document is the only one that may speak for it.
     main_host: Option<RendererAssignmentId>,
@@ -123,6 +134,7 @@ impl FrameTree {
         self.main = MainDocument::new(url, space, &self.main);
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the browser matches this document against its own committed URL, never one the renderer names later.
         self.main_url = url.to_string();
+        self.main_document_id = new_document_id();
         self.main_host = host;
         self.main_content_scripts.clear();
     }
@@ -224,6 +236,7 @@ impl FrameTree {
             } else {
                 self.main_url.clone()
             },
+            document_id: self.main_document_id.clone(),
             name: main_name,
             content_scripts: self.main_content_scripts.clone(),
         });
@@ -238,6 +251,7 @@ impl FrameTree {
                 id,
                 parent: Some(entry.parent),
                 url: entry.url.clone(),
+                document_id: entry.document_id.clone(),
                 name: entry.name.clone(),
                 content_scripts: entry.content_scripts.clone(),
             });
@@ -334,6 +348,7 @@ impl FrameTree {
             frame,
             FrameEntry {
                 parent,
+                document_id: new_document_id(),
                 creation,
                 active: creation,
                 origin: None,
@@ -368,6 +383,7 @@ impl FrameTree {
         }
         if let Some(entry) = self.children.get_mut(&frame) {
             entry.active = entry.creation.union(csp);
+            entry.document_id = new_document_id();
             entry.url = url.to_string();
             entry.space = Some(space);
             entry.content_scripts.clear();
@@ -416,6 +432,7 @@ impl FrameTree {
                 id: frame,
                 parent: Some(entry.parent),
                 url: entry.url,
+                document_id: entry.document_id,
                 name: entry.name,
                 content_scripts: Vec::new(),
             };

@@ -308,6 +308,13 @@ struct StoragePartition {
     identity: net::ValidIdentity,
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/userScripts — these switches belong to the whole browser, so one value names all three.
+pub(crate) struct ExtensionOptions {
+    pub permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
+    pub test_enabled: bool,
+    pub allow_user_scripts: bool,
+}
+
 pub(crate) struct BrowserContext {
     store: Arc<dyn ProfileStorage>,
     base_network: net::AgentOptions,
@@ -331,8 +338,11 @@ impl BrowserContext {
         network_options: net::AgentOptions,
         transport: TransportConfig,
         broker: Arc<NetworkBroker>,
-        permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
-        extension_test: bool,
+        ExtensionOptions {
+            permission_request,
+            test_enabled,
+            allow_user_scripts,
+        }: ExtensionOptions,
         service_worker_idle_timeout: std::time::Duration,
     ) -> io::Result<Self> {
         let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
@@ -357,7 +367,8 @@ impl BrowserContext {
             network_options.clock.clone(),
             network_options.identity.as_identity().languages.clone(),
             permission_request,
-            extension_test,
+            test_enabled,
+            allow_user_scripts,
         )?;
         let config = Arc::new(RwLock::new(EmulationConfig::default()));
         let emulation = Arc::new(ContextEmulation::new(
@@ -927,7 +938,10 @@ impl BrowserContext {
 mod tests {
     use std::sync::Arc;
 
-    use super::{BrowserContext, ContextInitScripts, ResolvedUserContextOptions, UserContextId};
+    use super::{
+        BrowserContext, ContextInitScripts, ExtensionOptions, ResolvedUserContextOptions,
+        UserContextId,
+    };
     use crate::actor::TabId;
     use crate::emulation::{EmulationUpdate, Target};
     use crate::intercept::NetworkBroker;
@@ -940,8 +954,11 @@ mod tests {
             net::AgentOptions::default(),
             TransportConfig::Native(net::NativeOptions::default()),
             Arc::new(NetworkBroker::new()),
-            None,
-            false,
+            ExtensionOptions {
+                permission_request: None,
+                test_enabled: false,
+                allow_user_scripts: false,
+            },
             std::time::Duration::from_secs(30),
         )
         .expect("context")

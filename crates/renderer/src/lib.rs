@@ -744,15 +744,18 @@ impl Fonts {
 
 pub use extensions::{
     ActionApiCall, ActionColor, ActionIcon, ActionIconPath, Alarm, AlarmCreateInfo, AlarmsApiCall,
-    AlarmsApiEvent, ContentScriptInjection, ContentScriptRequest, DeclarativeNetRequestApiCall,
-    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
-    ExtensionContext, I18nApiCall, ImageFormat, InstallReason, InstalledDetails, MessageSender,
-    Method, PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, ResourceType,
-    RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName,
-    StorageQuery, StorageValueChange, StructuredValue, Tab, TabActionCountUpdate, TabChangeInfo,
+    AlarmsApiEvent, ApiResultEvent, ContentScriptInjection, ContentScriptRequest, CssInjection,
+    DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent,
+    ExtensionApiReply, ExtensionContext, I18nApiCall, ImageFormat, InjectionTarget, InstallReason,
+    InstalledDetails, MessageSender, Method, OffscreenApiCall, PermissionsApiCall,
+    PermissionsApiEvent, PermissionsSet, RegexOptions, RegisteredContentScript,
+    RegisteredUserScript, ResourceType, RunAt, RuntimeApiCall, RuntimeApiEvent, ScriptInjection,
+    ScriptingApiCall, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
+    StorageValueChange, StructuredValue, StyleOrigin, Tab, TabActionCountUpdate, TabChangeInfo,
     TabCreateProperties, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
     TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions,
-    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
+    UpdateRulesetOptions, UpdateStaticRulesOptions, UserScriptInjection, UserScriptSource,
+    UserScriptWorld, UserScriptsApiCall, WakeableEvent, World, WorldProperties,
 };
 pub use js::{Stop, TURN_SCRIPT_BUDGET};
 pub use protocol::{

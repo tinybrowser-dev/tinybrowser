@@ -6,22 +6,25 @@ use rquickjs::prelude::Func;
 use rquickjs::{Ctx, Exception};
 use serde_json::{Value, json};
 
-use crate::js::World;
+use crate::js::World as JsWorld;
 use crate::js::bridge;
 use crate::{
     ActionApiCall, ActionColor, ActionIcon, ActionIconPath, AlarmCreateInfo, AlarmsApiCall,
-    DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall, ExtensionApiReply,
-    ExtensionContext, I18nApiCall, ImageFormat, Method, PermissionsApiCall, PermissionsSet,
-    RegexOptions, ResourceType, RuntimeApiCall, StorageApiCall, StorageAreaName, StorageQuery,
-    StructuredValue, TabActionCountUpdate, TabCreateProperties, TabMessageOptions, TabQuery,
-    TabStatus, TabUpdateProperties, TabsApiCall, TestApiCall, TestMatchRequest, UpdateRuleOptions,
-    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
+    CssInjection, DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall,
+    ExtensionApiReply, ExtensionContext, I18nApiCall, ImageFormat, InjectionTarget, Method,
+    OffscreenApiCall, PermissionsApiCall, PermissionsSet, RegexOptions, RegisteredContentScript,
+    RegisteredUserScript, ResourceType, RunAt, RuntimeApiCall, ScriptInjection, ScriptingApiCall,
+    StorageApiCall, StorageAreaName, StorageQuery, StructuredValue, StyleOrigin,
+    TabActionCountUpdate, TabCreateProperties, TabMessageOptions, TabQuery, TabStatus,
+    TabUpdateProperties, TabsApiCall, TestApiCall, TestMatchRequest, UpdateRuleOptions,
+    UpdateRulesetOptions, UpdateStaticRulesOptions, UserScriptInjection, UserScriptSource,
+    UserScriptWorld, UserScriptsApiCall, WakeableEvent, World, WorldProperties,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
 pub(crate) fn install(
     ctx: &Ctx<'_>,
-    world: &Rc<RefCell<World>>,
+    world: &Rc<RefCell<JsWorld>>,
     context: ExtensionContext,
 ) -> rquickjs::Result<()> {
     let host = bridge::object(ctx)?;
@@ -77,6 +80,9 @@ fn parse_call(
         "declarativeNetRequest" => parse_declarative_net_request(ctx, method, args),
         "tabs" => parse_tabs(ctx, method, args),
         "action" => parse_action(ctx, method, args),
+        "scripting" => parse_scripting(ctx, method, args),
+        "userScripts" => parse_user_scripts(ctx, method, args),
+        "offscreen" => parse_offscreen(ctx, method, args),
         "test" => parse_test(ctx, method, args),
         _ => Err(no_signature(ctx, namespace, method)),
     }
@@ -733,6 +739,353 @@ fn string_list(value: Option<&Value>) -> Option<Vec<String>> {
             .collect(),
         Some(_) => None,
     }
+}
+
+fn parse_scripting(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "scripting", method);
+    let call = match method {
+        "executeScript" => ScriptingApiCall::ExecuteScript(ScriptInjection {
+            target: injection_target(args.first().and_then(|value| value.get("target")))
+                .ok_or_else(invalid)?,
+            files: string_list_opt(args.first().and_then(|value| value.get("files")))
+                .ok_or_else(invalid)?,
+            func: optional_string(args.first().and_then(|value| value.get("func"))),
+            function: optional_string(args.first().and_then(|value| value.get("function"))),
+            args: structured_list_opt(args.first().and_then(|value| value.get("args")))
+                .ok_or_else(invalid)?,
+            world: execution_world(args.first().and_then(|value| value.get("world")))
+                .ok_or_else(invalid)?,
+            inject_immediately: args
+                .first()
+                .and_then(|value| value.get("injectImmediately"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "insertCSS" => {
+            ScriptingApiCall::InsertCss(css_injection(args.first()).ok_or_else(invalid)?)
+        }
+        "removeCSS" => {
+            ScriptingApiCall::RemoveCss(css_injection(args.first()).ok_or_else(invalid)?)
+        }
+        "registerContentScripts" => ScriptingApiCall::RegisterContentScripts {
+            scripts: registered_content_scripts(args.first()).ok_or_else(invalid)?,
+        },
+        "getRegisteredContentScripts" => ScriptingApiCall::GetRegisteredContentScripts {
+            ids: content_script_filter(args.first()).ok_or_else(invalid)?,
+        },
+        "updateContentScripts" => ScriptingApiCall::UpdateContentScripts {
+            scripts: registered_content_scripts(args.first()).ok_or_else(invalid)?,
+        },
+        "unregisterContentScripts" => ScriptingApiCall::UnregisterContentScripts {
+            ids: content_script_filter(args.first()).ok_or_else(invalid)?,
+        },
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::Scripting(call))
+}
+
+fn parse_user_scripts(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "userScripts", method);
+    let call = match method {
+        "register" => UserScriptsApiCall::Register {
+            scripts: registered_user_scripts(args.first()).ok_or_else(invalid)?,
+        },
+        "getScripts" => UserScriptsApiCall::GetScripts {
+            ids: content_script_filter(args.first()).ok_or_else(invalid)?,
+        },
+        "unregister" => UserScriptsApiCall::Unregister {
+            ids: content_script_filter(args.first()).ok_or_else(invalid)?,
+        },
+        "update" => UserScriptsApiCall::Update {
+            scripts: registered_user_scripts(args.first()).ok_or_else(invalid)?,
+        },
+        "configureWorld" => UserScriptsApiCall::ConfigureWorld {
+            properties: world_properties(args.first()).ok_or_else(invalid)?,
+        },
+        "getWorldConfigurations" => UserScriptsApiCall::GetWorldConfigurations,
+        "resetWorldConfiguration" => UserScriptsApiCall::ResetWorldConfiguration {
+            world_id: optional_string(args.first()),
+        },
+        "execute" => {
+            UserScriptsApiCall::Execute(user_script_injection(args.first()).ok_or_else(invalid)?)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::UserScripts(call))
+}
+
+fn parse_offscreen(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "offscreen", method);
+    let call = match method {
+        "createDocument" => {
+            let value = args.first().ok_or_else(invalid)?;
+            OffscreenApiCall::CreateDocument {
+                url: value
+                    .get("url")
+                    .and_then(|value| value.as_str().map(ToOwned::to_owned))
+                    .ok_or_else(invalid)?,
+                reasons: value
+                    .get("reasons")
+                    .and_then(|reasons| string_list(Some(reasons)))
+                    .ok_or_else(invalid)?,
+                justification: value
+                    .get("justification")
+                    .and_then(|value| value.as_str().map(ToOwned::to_owned))
+                    .ok_or_else(invalid)?,
+            }
+        }
+        "closeDocument" => OffscreenApiCall::CloseDocument,
+        "hasDocument" => OffscreenApiCall::HasDocument,
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::Offscreen(call))
+}
+
+fn injection_target(value: Option<&Value>) -> Option<InjectionTarget> {
+    let Value::Object(object) = value? else {
+        return None;
+    };
+    Some(InjectionTarget {
+        tab_id: object.get("tabId")?.as_i64()?,
+        all_frames: optional_bool(object.get("allFrames")).unwrap_or(false),
+        frame_ids: match object.get("frameIds") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(values)) => Some(
+                values
+                    .iter()
+                    .map(Value::as_i64)
+                    .collect::<Option<Vec<i64>>>()?,
+            ),
+            Some(_) => return None,
+        },
+        document_ids: match object.get("documentIds") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(values)) => Some(
+                values
+                    .iter()
+                    .map(|value| value.as_str().map(ToOwned::to_owned))
+                    .collect::<Option<Vec<String>>>()?,
+            ),
+            Some(_) => return None,
+        },
+    })
+}
+
+fn execution_world(value: Option<&Value>) -> Option<World> {
+    match value {
+        None | Some(Value::Null) => Some(World::Isolated),
+        Some(Value::String(world)) if world == "ISOLATED" => Some(World::Isolated),
+        Some(Value::String(world)) if world == "MAIN" => Some(World::Main),
+        Some(_) => None,
+    }
+}
+
+fn style_origin(value: Option<&Value>) -> Option<StyleOrigin> {
+    match value {
+        None | Some(Value::Null) => Some(StyleOrigin::Author),
+        Some(Value::String(origin)) if origin == "AUTHOR" => Some(StyleOrigin::Author),
+        Some(Value::String(origin)) if origin == "USER" => Some(StyleOrigin::User),
+        Some(_) => None,
+    }
+}
+
+fn css_injection(value: Option<&Value>) -> Option<CssInjection> {
+    let value = value?;
+    Some(CssInjection {
+        target: injection_target(value.get("target"))?,
+        css: optional_string(value.get("css")),
+        files: string_list_opt(value.get("files"))?,
+        origin: style_origin(value.get("origin"))?,
+    })
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "an absent property and a rejected property are different answers, so the outer Option reports a parse failure"
+)]
+fn string_list_opt(value: Option<&Value>) -> Option<Option<Vec<String>>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => Some(Some(string_list(Some(value))?)),
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "an absent property and a rejected property are different answers, so the outer Option reports a parse failure"
+)]
+fn structured_list_opt(value: Option<&Value>) -> Option<Option<Vec<StructuredValue>>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Array(values)) => Some(Some(values.iter().map(structured).collect())),
+        Some(_) => None,
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "an absent filter and a rejected filter are different answers, so the outer Option reports a parse failure"
+)]
+fn content_script_filter(value: Option<&Value>) -> Option<Option<Vec<String>>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Object(object)) => match object.get("ids") {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::Array(_)) => Some(Some(string_list(object.get("ids"))?)),
+            Some(_) => None,
+        },
+        Some(_) => None,
+    }
+}
+
+fn registered_content_scripts(value: Option<&Value>) -> Option<Vec<RegisteredContentScript>> {
+    let Value::Array(values) = value? else {
+        return None;
+    };
+    values
+        .iter()
+        .map(|value| {
+            let Value::Object(object) = value else {
+                return None;
+            };
+            Some(RegisteredContentScript {
+                id: object.get("id")?.as_str()?.to_owned(),
+                matches: string_list_opt(object.get("matches"))?,
+                exclude_matches: string_list_opt(object.get("excludeMatches"))?,
+                include_globs: string_list_opt(object.get("includeGlobs"))?,
+                exclude_globs: string_list_opt(object.get("excludeGlobs"))?,
+                js: string_list_opt(object.get("js"))?,
+                css: string_list_opt(object.get("css"))?,
+                all_frames: optional_bool(object.get("allFrames")),
+                match_origin_as_fallback: optional_bool(object.get("matchOriginAsFallback")),
+                run_at: match object.get("runAt") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(run_at)) if run_at == "document_start" => {
+                        Some(RunAt::DocumentStart)
+                    }
+                    Some(Value::String(run_at)) if run_at == "document_end" => {
+                        Some(RunAt::DocumentEnd)
+                    }
+                    Some(Value::String(run_at)) if run_at == "document_idle" => {
+                        Some(RunAt::DocumentIdle)
+                    }
+                    Some(_) => return None,
+                },
+                world: match object.get("world") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(world)) if world == "ISOLATED" => Some(World::Isolated),
+                    Some(Value::String(world)) if world == "MAIN" => Some(World::Main),
+                    Some(_) => return None,
+                },
+                persist_across_sessions: optional_bool(object.get("persistAcrossSessions")),
+            })
+        })
+        .collect()
+}
+
+fn registered_user_scripts(value: Option<&Value>) -> Option<Vec<RegisteredUserScript>> {
+    let Value::Array(values) = value? else {
+        return None;
+    };
+    values
+        .iter()
+        .map(|value| {
+            let Value::Object(object) = value else {
+                return None;
+            };
+            Some(RegisteredUserScript {
+                id: object.get("id")?.as_str()?.to_owned(),
+                matches: string_list_opt(object.get("matches"))?,
+                exclude_matches: string_list_opt(object.get("excludeMatches"))?,
+                include_globs: string_list_opt(object.get("includeGlobs"))?,
+                exclude_globs: string_list_opt(object.get("excludeGlobs"))?,
+                js: user_script_sources(object.get("js"))?,
+                css: string_list_opt(object.get("css"))?,
+                all_frames: optional_bool(object.get("allFrames")),
+                match_origin_as_fallback: optional_bool(object.get("matchOriginAsFallback")),
+                run_at: match object.get("runAt") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(run_at)) if run_at == "document_start" => {
+                        Some(RunAt::DocumentStart)
+                    }
+                    Some(Value::String(run_at)) if run_at == "document_end" => {
+                        Some(RunAt::DocumentEnd)
+                    }
+                    Some(Value::String(run_at)) if run_at == "document_idle" => {
+                        Some(RunAt::DocumentIdle)
+                    }
+                    Some(_) => return None,
+                },
+                world: match object.get("world") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(world)) if world == "MAIN" => Some(UserScriptWorld::Main),
+                    Some(Value::String(world)) if world == "USER_SCRIPT" => {
+                        Some(UserScriptWorld::UserScript)
+                    }
+                    Some(_) => return None,
+                },
+                world_id: optional_string(object.get("worldId")),
+            })
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "an absent `js` member and a rejected `js` member are different answers, so the outer Option reports a parse failure"
+)]
+fn user_script_sources(value: Option<&Value>) -> Option<Option<Vec<UserScriptSource>>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Array(values)) => Some(Some(
+            values
+                .iter()
+                .map(|value| {
+                    let Value::Object(object) = value else {
+                        return None;
+                    };
+                    Some(UserScriptSource {
+                        code: optional_string(object.get("code")),
+                        file: optional_string(object.get("file")),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        Some(_) => None,
+    }
+}
+
+fn user_script_injection(value: Option<&Value>) -> Option<UserScriptInjection> {
+    let value = value?;
+    Some(UserScriptInjection {
+        target: injection_target(value.get("target"))?,
+        js: user_script_sources(value.get("js"))??,
+        world_id: optional_string(value.get("worldId")),
+    })
+}
+
+fn world_properties(value: Option<&Value>) -> Option<WorldProperties> {
+    let Value::Object(object) = value? else {
+        return None;
+    };
+    let world_id = optional_string(object.get("worldId")).filter(|world_id| !world_id.is_empty());
+    Some(WorldProperties {
+        csp: optional_string(object.get("csp")),
+        messaging: optional_bool(object.get("messaging")).unwrap_or(false),
+        world_id,
+    })
 }
 
 fn parse_test(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<ExtensionApiCall> {

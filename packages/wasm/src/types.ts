@@ -503,6 +503,7 @@ export interface RawBrowserOptions {
   rendererRequestTimeoutMs?: bigint;
   serviceWorkerIdleTimeoutMs?: bigint;
   extensionTestApi: boolean;
+  allowUserScripts: boolean;
 }
 
 export interface RawExtensionFiles {

@@ -1082,6 +1082,8 @@ impl Session {
                 }
                 Command::AddInitScript { .. }
                 | Command::AddBinding { .. }
+                | Command::InsertContentCss { .. }
+                | Command::RemoveContentCss { .. }
                 | Command::RemoveInitScript { .. }
                 | Command::SetViewport { .. }
                 | Command::SetIdentity { .. }
@@ -1414,6 +1416,17 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
             source,
             timeout_ms,
         } => execute_script(engine, id, frame, &source, timeout_ms),
+        Command::InsertContentCss {
+            frame,
+            id,
+            css,
+            origin,
+        } => Handled::Reply(Reply::Unit(
+            engine.insert_content_css(frame, id, &css, origin),
+        )),
+        Command::RemoveContentCss { frame, id } => {
+            Handled::Reply(Reply::Unit(engine.remove_content_css(frame, id)))
+        }
         Command::ExecuteServiceWorkerScript {
             worker,
             source,

@@ -14,7 +14,9 @@ use crate::browser::TabRegistry;
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
-use crate::extension::{ExtensionCaller, ExtensionContextKind, TabsService, extension_url};
+use crate::extension::{
+    ExtensionCaller, ExtensionContextKind, TabsService, extension_url, validate_world_id,
+};
 use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
 use crate::site::Site;
@@ -27,7 +29,10 @@ use crate::wire::{
     WebSocketOpen,
 };
 use ::extensions::{
-    ActionApiCall, ExtensionApiCall, ExtensionApiReply, ExtensionContext, RuntimeApiCall,
+    ActionApiCall, CssInjection, ExtensionApiCall, ExtensionApiReply, ExtensionContext,
+    InjectionResult, InjectionTarget, OffscreenApiCall, RuntimeApiCall, ScriptInjection,
+    ScriptingApiCall, StructuredValue, StyleOrigin, UserScriptInjection, UserScriptsApiCall, World,
+    user_script_world_name,
 };
 use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
 use rt::JoinHandle;
@@ -1054,6 +1059,128 @@ fn redirect_navigation_referrer(
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin — the browser records the URL of every response it served. Only a data:, blob:, about:blank or about:srcdoc document is committed inside the renderer, and its reported URL may only stand in for a frame the browser has not committed.
+#[derive(Clone, Copy)]
+enum CssAction {
+    Insert,
+    Remove,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — Chrome words a host denial differently for a document target than for a user script target.
+#[derive(Clone, Copy)]
+enum AccessKind {
+    Host,
+    Page,
+}
+
+impl AccessKind {
+    fn message(self, url: &str) -> String {
+        match self {
+            Self::Host => format!(
+                "Cannot access contents of url \"{url}\". Extension manifest must request permission to access this host."
+            ),
+            Self::Page => "Cannot access contents of the page. Extension manifest must request permission to access the respective host.".to_owned(),
+        }
+    }
+}
+
+fn api_error(message: String) -> ExtensionApiReply {
+    ExtensionApiReply::Error { message }
+}
+
+fn content_script_unavailable() -> ExtensionApiReply {
+    api_error("This API is not available to content scripts.".to_owned())
+}
+
+fn structured_value(value: renderer::RemoteValue) -> StructuredValue {
+    match value {
+        renderer::RemoteValue::Undefined
+        | renderer::RemoteValue::Null
+        | renderer::RemoteValue::Node(_) => StructuredValue::Null,
+        renderer::RemoteValue::Bool(value) => StructuredValue::Bool(value),
+        renderer::RemoteValue::Number(value) => StructuredValue::Number(value),
+        renderer::RemoteValue::String(value) => StructuredValue::String(value),
+        renderer::RemoteValue::List(values) => {
+            StructuredValue::Array(values.into_iter().map(structured_value).collect())
+        }
+        renderer::RemoteValue::Map(values) => StructuredValue::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| (key, structured_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — the renderer evaluates the browser-injected string as an expression, so a text script travels through an indirect eval, which returns the script's completion value like an injected file.
+fn eval_script(body: &str) -> Result<String, String> {
+    serde_json::to_string(body)
+        .map(|encoded| format!("(0, eval)({encoded})"))
+        .map_err(|_| "Could not serialize the script source.".to_owned())
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-removeCSS — an insertion is identified by the extension, the origin and the exact text or file name, so removing different CSS or a different origin matches nothing.
+fn css_id(extension: ::extensions::ExtensionId, origin: StyleOrigin, parts: &[&str]) -> u64 {
+    let mut bytes = extension.to_string().into_bytes();
+    bytes.push(0);
+    bytes.extend_from_slice(origin.name().as_bytes());
+    bytes.push(0);
+    for part in parts {
+        bytes.extend_from_slice(part.as_bytes());
+        bytes.push(0);
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+async fn apply_css(
+    browser: &crate::browser::BrowserHandle,
+    tab: TabId,
+    frames: &[crate::frames::FrameInfo],
+    items: &[(u64, String)],
+    origin: StyleOrigin,
+    action: CssAction,
+) -> Option<String> {
+    let Ok(handle) = browser.tab(tab) else {
+        return Some(format!("No tab with id: {}", tab.get()));
+    };
+    for frame in frames {
+        for (id, css) in items {
+            let result = match action {
+                CssAction::Insert => handle.insert_content_css(frame.id, *id, css, origin).await,
+                CssAction::Remove => handle.remove_content_css(frame.id, *id).await,
+            };
+            if result.is_err() {
+                return Some("Could not inject the style sheet.".to_owned());
+            }
+        }
+    }
+    None
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/offscreen#method-createDocument — the URL is relative to the extension or an absolute URL of that same extension.
+fn offscreen_url(extension: ::extensions::ExtensionId, url: &str) -> Option<Url> {
+    let parsed = match Url::parse(url) {
+        Ok(url) => url,
+        Err(_) => Url::parse(&format!(
+            "{}/{}",
+            extension.host(),
+            url.trim_start_matches('/')
+        ))
+        .ok()?,
+    };
+    if parsed.scheme() != "chrome-extension" {
+        return None;
+    }
+    if parsed.host_str() != Some(extension.to_string().as_str()) {
+        return None;
+    }
+    Some(parsed)
+}
+
 fn content_script_url(recorded: &Url, reported: &Url, initiator: Option<&Url>) -> Option<Url> {
     if recorded == reported {
         return Some(recorded.clone());
@@ -2587,7 +2714,6 @@ impl ServiceContext {
         }
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api — the browser names the caller from the assignment's site and the frame it committed, never from a value the renderer supplies.
     fn extension_call(
         &self,
         assignment: &Arc<Assignment>,
@@ -2602,6 +2728,30 @@ impl ServiceContext {
         let extension = caller.extension;
         let kind = caller.kind;
         let reply = match call {
+            // https://developer.chrome.com/docs/extensions/reference/api/scripting — a call that targets a tab names its frames against the browser's own commit records, so the browser answers it where it can reach the tab registry.
+            ExtensionApiCall::Scripting(ScriptingApiCall::ExecuteScript(injection)) => {
+                self.scripting_execute(&caller, &injection)
+            }
+            ExtensionApiCall::Scripting(ScriptingApiCall::InsertCss(injection)) => {
+                self.scripting_css(&caller, &injection, CssAction::Insert)
+            }
+            ExtensionApiCall::Scripting(ScriptingApiCall::RemoveCss(injection)) => {
+                self.scripting_css(&caller, &injection, CssAction::Remove)
+            }
+            ExtensionApiCall::UserScripts(UserScriptsApiCall::Execute(injection)) => {
+                self.user_scripts_execute(&caller, &injection)
+            }
+            ExtensionApiCall::Offscreen(OffscreenApiCall::CreateDocument {
+                url,
+                reasons,
+                justification,
+            }) => self.offscreen_create(&caller, &url, &reasons, &justification),
+            ExtensionApiCall::Offscreen(OffscreenApiCall::CloseDocument) => {
+                self.offscreen_close(&caller)
+            }
+            ExtensionApiCall::Offscreen(OffscreenApiCall::HasDocument) => {
+                self.offscreen_has(&caller)
+            }
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never sees the browser's tab or action surface.
             ExtensionApiCall::Tabs(_) | ExtensionApiCall::Action(_)
                 if kind == ExtensionContextKind::ContentScript =>
@@ -2725,6 +2875,435 @@ impl ServiceContext {
             url,
             kind,
         })
+    }
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript
+    fn scripting_execute(
+        &self,
+        caller: &ExtensionCaller,
+        injection: &ScriptInjection,
+    ) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_scripting(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        let (tab, frames) =
+            match self.scripting_frames(extension, &injection.target, AccessKind::Host) {
+                Ok(frames) => frames,
+                Err(message) => return api_error(message),
+            };
+        let source = match self.script_source(extension, injection) {
+            Ok(source) => source,
+            Err(message) => return api_error(message),
+        };
+        let world = match injection.world {
+            World::Main => renderer::ScriptSource::Page(source),
+            World::Isolated => renderer::ScriptSource::ExtensionIsolated {
+                extension,
+                world: self.extension_api.extension_name(extension),
+                source,
+            },
+            World::UserScript => {
+                return api_error(
+                    "The USER_SCRIPT world is only available to user scripts.".to_owned(),
+                );
+            }
+        };
+        self.spawn_script(extension, tab, frames, world)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/userScripts#method-execute
+    fn user_scripts_execute(
+        &self,
+        caller: &ExtensionCaller,
+        injection: &UserScriptInjection,
+    ) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_user_scripts(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        if let Err(message) = validate_world_id(injection.world_id.as_deref()) {
+            return api_error(message);
+        }
+        let (tab, frames) =
+            match self.scripting_frames(extension, &injection.target, AccessKind::Page) {
+                Ok(frames) => frames,
+                Err(message) => return api_error(message),
+            };
+        let sources = match self
+            .extension_api
+            .resolve_user_script_sources(extension, &injection.js)
+        {
+            Ok(sources) => sources,
+            Err(message) => return api_error(message),
+        };
+        let world = renderer::ScriptSource::ExtensionUserScript {
+            extension,
+            world: user_script_world_name(
+                &self.extension_api.extension_name(extension),
+                injection.world_id.as_deref().filter(|id| !id.is_empty()),
+            ),
+            source: match eval_script(&sources.join("\n")) {
+                Ok(source) => source,
+                Err(message) => return api_error(message),
+            },
+        };
+        self.spawn_script(extension, tab, frames, world)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+    fn scripting_css(
+        &self,
+        caller: &ExtensionCaller,
+        injection: &CssInjection,
+        action: CssAction,
+    ) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_scripting(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        let (tab, frames) =
+            match self.scripting_frames(extension, &injection.target, AccessKind::Host) {
+                Ok(frames) => frames,
+                Err(message) => return api_error(message),
+            };
+        let items = match self.css_items(extension, injection) {
+            Ok(items) => items,
+            Err(message) => return api_error(message),
+        };
+        let origin = injection.origin;
+        let request_id = self.extension_api.next_id();
+        let api = Arc::clone(&self.extension_api);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            let error = apply_css(&browser, tab, &frames, &items, origin, action).await;
+            match error {
+                Some(message) => api.resolve_pending(extension, request_id, None, Some(message)),
+                None => api.resolve_pending(
+                    extension,
+                    request_id,
+                    Some(::extensions::StructuredValue::Null),
+                    None,
+                ),
+            }
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    fn css_items(
+        &self,
+        extension: ::extensions::ExtensionId,
+        injection: &CssInjection,
+    ) -> Result<Vec<(u64, String)>, String> {
+        let origin = injection.origin;
+        match (&injection.css, &injection.files) {
+            (Some(_), Some(_)) | (None, None) => {
+                Err("Exactly one of 'css' and 'files' must be specified.".to_owned())
+            }
+            (Some(css), None) => Ok(vec![(
+                css_id(extension, origin, &[css.as_str()]),
+                css.clone(),
+            )]),
+            (None, Some(files)) => {
+                if files.is_empty() {
+                    return Err("At least one file must be specified.".to_owned());
+                }
+                check_duplicate_files(files)?;
+                let bodies = self.extension_api.resolve_script_files(extension, files)?;
+                let mut items = Vec::with_capacity(files.len());
+                for (file, body) in files.iter().zip(bodies) {
+                    items.push((css_id(extension, origin, &[file.as_str()]), body));
+                }
+                Ok(items)
+            }
+        }
+    }
+
+    fn script_source(
+        &self,
+        extension: ::extensions::ExtensionId,
+        injection: &ScriptInjection,
+    ) -> Result<String, String> {
+        if injection.func.is_some() && injection.function.is_some() {
+            return Err(
+                "Both 'func' and 'function' were specified. Only 'func' should be used.".to_owned(),
+            );
+        }
+        let function = injection.func.as_deref().or(injection.function.as_deref());
+        match (function, &injection.files) {
+            (Some(function), None) => {
+                let args = injection.args.clone().unwrap_or_default();
+                let args = serde_json::to_string(&args)
+                    .map_err(|_| "Could not serialize the arguments.".to_owned())?;
+                Ok(format!("({function}).apply(undefined, {args})"))
+            }
+            (Some(_), Some(_)) => {
+                Err("Exactly one of 'func' and 'files' must be specified".to_owned())
+            }
+            (None, Some(files)) => {
+                if files.is_empty() {
+                    return Err("At least one file must be specified.".to_owned());
+                }
+                if injection.args.as_ref().is_some_and(|args| !args.is_empty()) {
+                    return Err("'args' may not be used with file injections.".to_owned());
+                }
+                check_duplicate_files(files)?;
+                let body = self
+                    .extension_api
+                    .resolve_script_files(extension, files)?
+                    .join("\n");
+                eval_script(&body)
+            }
+            (None, None) => Err("Exactly one of 'func' and 'files' must be specified".to_owned()),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#type-InjectionTarget — a target names frames by the browser's own commit records, never by a value the renderer supplies.
+    fn scripting_frames(
+        &self,
+        extension: ::extensions::ExtensionId,
+        target: &InjectionTarget,
+        access: AccessKind,
+    ) -> Result<(TabId, Vec<crate::frames::FrameInfo>), String> {
+        let tab_id = target.tab_id;
+        let tab = u64::try_from(tab_id)
+            .ok()
+            .map(TabId::new)
+            .ok_or_else(|| format!("No tab with id: {tab_id}"))?;
+        if self.browser.tab(tab).is_err() {
+            return Err(format!("No tab with id: {tab_id}"));
+        }
+        let frames = self.tabs.frame_snapshot(tab);
+        let Some(main) = frames.iter().find(|frame| frame.id == FrameId::MAIN) else {
+            return Err(format!("No tab with id: {tab_id}"));
+        };
+        if !self.scripting_frame_allowed(extension, tab, &main.url) {
+            return Err(access.message(&main.url));
+        }
+        if target.all_frames && (target.frame_ids.is_some() || target.document_ids.is_some()) {
+            return Err(
+                "Cannot specify 'allFrames' if either 'frameIds' or 'documentIds' is specified."
+                    .to_owned(),
+            );
+        }
+        if target.frame_ids.is_some() && target.document_ids.is_some() {
+            return Err("Cannot specify both 'frameIds' and 'documentIds'.".to_owned());
+        }
+        if let Some(ids) = &target.frame_ids {
+            let mut selected = Vec::with_capacity(ids.len());
+            for id in ids {
+                let frame = frames
+                    .iter()
+                    .find(|frame| i64::try_from(frame.id.get()).ok() == Some(*id))
+                    .ok_or_else(|| format!("No frame with id {id} in tab with id {tab_id}"))?;
+                if !self.scripting_frame_allowed(extension, tab, &frame.url) {
+                    return Err(access.message(&frame.url));
+                }
+                if !selected
+                    .iter()
+                    .any(|existing: &crate::frames::FrameInfo| existing.id == frame.id)
+                {
+                    selected.push(frame.clone());
+                }
+            }
+            return Ok((tab, selected));
+        }
+        if let Some(ids) = &target.document_ids {
+            let mut selected = Vec::with_capacity(ids.len());
+            for id in ids {
+                let frame = frames
+                    .iter()
+                    .find(|frame| frame.document_id == *id)
+                    .ok_or_else(|| format!("No document with id {id} in tab with id {tab_id}"))?;
+                if !self.scripting_frame_allowed(extension, tab, &frame.url) {
+                    return Err(access.message(&frame.url));
+                }
+                if !selected
+                    .iter()
+                    .any(|existing: &crate::frames::FrameInfo| existing.id == frame.id)
+                {
+                    selected.push(frame.clone());
+                }
+            }
+            return Ok((tab, selected));
+        }
+        if target.all_frames {
+            return Ok((
+                tab,
+                frames
+                    .into_iter()
+                    .filter(|frame| self.scripting_frame_allowed(extension, tab, &frame.url))
+                    .collect(),
+            ));
+        }
+        Ok((tab, vec![main.clone()]))
+    }
+
+    fn scripting_frame_allowed(
+        &self,
+        extension: ::extensions::ExtensionId,
+        tab: TabId,
+        url: &str,
+    ) -> bool {
+        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        self.extension_api
+            .scripting_frame_allowed(extension, tab, &url)
+    }
+
+    fn spawn_script(
+        &self,
+        extension: ::extensions::ExtensionId,
+        tab: TabId,
+        frames: Vec<crate::frames::FrameInfo>,
+        source: renderer::ScriptSource<String>,
+    ) -> ExtensionApiReply {
+        let request_id = self.extension_api.next_id();
+        let api = Arc::clone(&self.extension_api);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            let mut results = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let frame_id = frame.id.get();
+                let entry = match browser.tab(tab) {
+                    Ok(handle) => match handle
+                        .execute_script(crate::actor::ExecuteScriptOptions {
+                            frame: frame.id,
+                            source: source.as_ref(),
+                            timeout: None,
+                        })
+                        .await
+                    {
+                        Ok(value) => InjectionResult {
+                            document_id: frame.document_id.clone(),
+                            frame_id,
+                            result: Some(structured_value(value)),
+                            error: None,
+                        },
+                        // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a script that throws still answers that frame, with a null result.
+                        Err(TabError::Script(_)) => InjectionResult {
+                            document_id: frame.document_id.clone(),
+                            frame_id,
+                            result: Some(StructuredValue::Null),
+                            error: None,
+                        },
+                        Err(_) => InjectionResult {
+                            document_id: frame.document_id.clone(),
+                            frame_id,
+                            result: None,
+                            error: Some("Could not execute the script.".to_owned()),
+                        },
+                    },
+                    Err(_) => InjectionResult {
+                        document_id: frame.document_id.clone(),
+                        frame_id,
+                        result: None,
+                        error: Some(format!("No tab with id: {}", tab.get())),
+                    },
+                };
+                results.push(entry.to_structured());
+            }
+            api.resolve_pending(
+                extension,
+                request_id,
+                Some(StructuredValue::Array(results)),
+                None,
+            );
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen#method-createDocument
+    fn offscreen_create(
+        &self,
+        caller: &ExtensionCaller,
+        url: &str,
+        reasons: &[String],
+        _justification: &str,
+    ) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_offscreen(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        let Some(url) = offscreen_url(extension, url) else {
+            return api_error("Invalid URL.".to_owned());
+        };
+        if reasons.is_empty() {
+            return api_error("A reason must be provided.".to_owned());
+        }
+        if self.browser.has_offscreen_document(extension) {
+            return api_error("Only a single offscreen document may be created.".to_owned());
+        }
+        let request_id = self.extension_api.next_id();
+        let api = Arc::clone(&self.extension_api);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            match browser.create_offscreen_document(extension, url).await {
+                Ok(_) => {
+                    api.resolve_pending(extension, request_id, Some(StructuredValue::Null), None);
+                }
+                Err(crate::browser::BrowserError::OffscreenExists) => api.resolve_pending(
+                    extension,
+                    request_id,
+                    None,
+                    Some("Only a single offscreen document may be created.".to_owned()),
+                ),
+                Err(_) => api.resolve_pending(
+                    extension,
+                    request_id,
+                    None,
+                    Some("Failed to create the offscreen document.".to_owned()),
+                ),
+            }
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen#method-closeDocument
+    fn offscreen_close(&self, caller: &ExtensionCaller) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_offscreen(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        if !self.browser.has_offscreen_document(extension) {
+            return api_error("No current offscreen document.".to_owned());
+        }
+        let request_id = self.extension_api.next_id();
+        let api = Arc::clone(&self.extension_api);
+        let browser = self.browser.clone();
+        rt::spawn(async move {
+            let _closed = browser.close_offscreen_document(extension).await;
+            api.resolve_pending(extension, request_id, Some(StructuredValue::Null), None);
+        });
+        ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen#method-hasDocument
+    fn offscreen_has(&self, caller: &ExtensionCaller) -> ExtensionApiReply {
+        if caller.kind == ExtensionContextKind::ContentScript {
+            return content_script_unavailable();
+        }
+        if let Err(reply) = self.extension_api.require_offscreen(caller) {
+            return reply;
+        }
+        ExtensionApiReply::Value(StructuredValue::Bool(
+            self.browser.has_offscreen_document(caller.extension),
+        ))
     }
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — the browser matches the document its own commit recorded against every installed declaration, and only then records the worlds a frame hosts.
@@ -3031,6 +3610,19 @@ impl ServiceContext {
             None => renderer::PromptOutcome::Dismissed,
         })
     }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a file named twice is one injection, so Chrome rejects the call.
+fn check_duplicate_files(files: &[String]) -> Result<(), String> {
+    let mut seen: Vec<String> = Vec::with_capacity(files.len());
+    for file in files {
+        let normalized = file.trim_start_matches('/').to_owned();
+        if seen.contains(&normalized) {
+            return Err(format!("Duplicate file specified: '{file}'."));
+        }
+        seen.push(normalized);
+    }
+    Ok(())
 }
 
 fn broadcast_local_storage_event(

@@ -158,6 +158,7 @@ impl GuestBrowser for BrowserResource {
             renderer_request_timeout_ms,
             service_worker_idle_timeout_ms,
             extension_test_api,
+            allow_user_scripts,
         } = options;
         let profile = Profile::parse(&profile).map_err(|error| format!("profile: {error}"))?;
         if extension_test_api {
@@ -202,6 +203,7 @@ impl GuestBrowser for BrowserResource {
             log_level: level,
             renderer_call_policy,
             service_worker_idle_timeout,
+            allow_user_scripts,
         };
         let transport = Arc::new(HostTransport::new(
             u64::try_from(renderer::MAX_RESPONSE_BODY_BYTES).unwrap_or(u64::MAX),

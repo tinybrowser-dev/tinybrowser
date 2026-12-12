@@ -273,7 +273,8 @@ enum Command {
         timeout: Option<Duration>,
         reply: ReplySender<RemoteValue>,
     },
-    // https://tc39.es/ecma262/#sec-tostring
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+    Css(CssCommand), // https://tc39.es/ecma262/#sec-tostring
     Evaluate(EvaluateCommand),
     AddInitScript {
         source: renderer::ScriptSource,
@@ -393,6 +394,45 @@ impl EmulationCommand {
             | Self::SetTimeZone { reply, .. }
             | Self::SyncIdentity { reply }
             | Self::SyncEmulation { reply } => reply.is_closed(),
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+enum CssCommand {
+    Insert {
+        frame: FrameId,
+        id: u64,
+        css: String,
+        origin: ::extensions::StyleOrigin,
+        reply: ReplySender<()>,
+    },
+    Remove {
+        frame: FrameId,
+        id: u64,
+        reply: ReplySender<()>,
+    },
+}
+
+impl CssCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::Insert { reply, .. } | Self::Remove { reply, .. } => reply.is_closed(),
+        }
+    }
+
+    async fn serve(self, tab: &mut Tab) {
+        match self {
+            Self::Insert {
+                frame,
+                id,
+                css,
+                origin,
+                reply,
+            } => answer(reply, insert_content_css(tab, frame, id, css, origin).await),
+            Self::Remove { frame, id, reply } => {
+                answer(reply, remove_content_css(tab, frame, id).await);
+            }
         }
     }
 }
@@ -649,6 +689,32 @@ impl TabHandle {
         .await
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+    pub async fn insert_content_css(
+        &self,
+        frame: FrameId,
+        id: u64,
+        css: &str,
+        origin: ::extensions::StyleOrigin,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| {
+            Command::Css(CssCommand::Insert {
+                frame,
+                id,
+                css: css.to_owned(),
+                origin,
+                reply,
+            })
+        })
+        .await
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-removeCSS
+    pub async fn remove_content_css(&self, frame: FrameId, id: u64) -> Result<(), TabError> {
+        self.ask(|reply| Command::Css(CssCommand::Remove { frame, id, reply }))
+            .await
+    }
+
     // https://tc39.es/ecma262/#sec-tostring
     pub async fn evaluate_text(&self, frame: FrameId, source: &str) -> Result<String, TabError> {
         self.ask(|reply| {
@@ -660,7 +726,6 @@ impl TabHandle {
         })
         .await
     }
-
     pub async fn viewport(&self) -> Result<renderer::Viewport, TabError> {
         self.ask(|reply| Command::Viewport { reply }).await
     }
@@ -1162,6 +1227,8 @@ pub(crate) struct NewTab {
     pub(crate) time_zone: Option<renderer::TimeZone>,
     // https://wicg.github.io/private-network-access/#integration-with-html
     pub(crate) initial_space: net::AddressSpace,
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an offscreen document is owned by the browser and is not a tab the user or automation can see.
+    pub(crate) hidden: bool,
 }
 
 impl NewTab {
@@ -1180,6 +1247,7 @@ impl NewTab {
             time_zone: None,
             // https://wicg.github.io/private-network-access/#integration-with-html
             initial_space: net::AddressSpace::Public,
+            hidden: false,
         }
     }
 }
@@ -3336,7 +3404,7 @@ async fn coordinator_loop(
             Wake::Command(Some(ServerInput::Notify(_)) | None) => break,
             Wake::Navigation(boxed) => {
                 if let Some((epoch, result)) = *boxed {
-                    tab.handle_navigation(epoch, result).await;
+                    Box::pin(tab.handle_navigation(epoch, result)).await;
                 }
             }
             Wake::Renderer(wake) => {
@@ -3482,6 +3550,7 @@ impl Command {
             Command::Goto { reply, .. } => reply.is_closed(),
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
             Command::Execute { reply, .. } => reply.is_closed(),
+            Command::Css(css) => css.abandoned(),
             Command::Evaluate(evaluate) => evaluate.abandoned(),
             Command::AddInitScript { reply, .. } | Command::DocumentGeneration { reply, .. } => {
                 reply.is_closed()
@@ -3536,6 +3605,7 @@ impl Command {
                 timeout,
                 reply,
             } => answer(reply, execute_script(tab, frame, source, timeout).await),
+            Command::Css(css) => css.serve(tab).await,
             Command::Evaluate(evaluate) => evaluate.serve(tab).await,
             Command::AddInitScript {
                 source,
@@ -3699,6 +3769,29 @@ async fn execute_script(
     })
     .await
     .and_then(reply_value)
+}
+
+async fn insert_content_css(
+    tab: &mut Tab,
+    frame: FrameId,
+    id: u64,
+    css: String,
+    origin: ::extensions::StyleOrigin,
+) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::InsertContentCss {
+        frame,
+        id,
+        css,
+        origin,
+    })
+    .await
+    .and_then(reply_unit)
+}
+
+async fn remove_content_css(tab: &mut Tab, frame: FrameId, id: u64) -> Result<(), TabError> {
+    tab.renderer_request(RendererCommand::RemoveContentCss { frame, id })
+        .await
+        .and_then(reply_unit)
 }
 
 impl EvaluateCommand {
