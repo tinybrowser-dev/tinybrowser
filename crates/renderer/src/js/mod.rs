@@ -3723,6 +3723,8 @@ fn extension_context(world: &Rc<RefCell<World>>) -> Option<ExtensionContext> {
 
 impl Drop for JsRealm {
     fn drop(&mut self) {
+        // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+        self.animation_frames.borrow_mut().clear();
         bindings::forget_rejections(&self.world);
         bindings::forget_world(&self.context);
         self.context.with(|ctx| bridge::release(&ctx, &self.world));
