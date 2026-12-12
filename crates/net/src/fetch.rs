@@ -581,9 +581,37 @@ pub struct DialRequest {
     // https://fetch.spec.whatwg.org/#http-redirect-fetch — an internal redirect keeps the original initiator for cookies but taints the request origin, so the Origin header becomes null
     #[serde(default)]
     pub origin_tainted: bool,
+    // https://w3c.github.io/webdriver-bidi/#type-network-request-data
+    #[serde(default)]
+    pub initiator_type: Option<RequestInitiator>,
     // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied after the Fetch header guard, because Chrome changes the outgoing request below the fetch layer
     #[serde(default)]
     pub header_modifications: Vec<HeaderModification>,
+}
+
+enumerated::enumerated! {
+    // https://w3c.github.io/webdriver-bidi/#type-network-request-data
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub RequestInitiator {
+        Fetch => "fetch",
+        XmlHttpRequest => "xmlhttprequest",
+        Beacon => "beacon",
+    }
+}
+
+impl RequestInitiator {
+    #[must_use]
+    pub fn from_idl(value: &str) -> Option<Self> {
+        Self::KEYWORDS
+            .iter()
+            .copied()
+            .find(|initiator| initiator.keyword() == value)
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.keyword()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -642,6 +670,7 @@ impl DialRequest {
             destination,
             cookie_header: None,
             origin_tainted: false,
+            initiator_type: None,
             header_modifications: Vec::new(),
         }
     }

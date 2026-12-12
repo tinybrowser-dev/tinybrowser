@@ -2287,6 +2287,7 @@ impl Worker {
             .referrer_policy
             .or(referrer_policy)
             .unwrap_or_default();
+        dial.initiator_type = fetch.options.initiator_type;
         dial.keepalive = fetch.options.keepalive;
         dial.body_len = fetch.options.body_len;
         dial.integrity = fetch.options.integrity;

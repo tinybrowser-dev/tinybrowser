@@ -321,6 +321,8 @@ pub(crate) struct RequestMeta {
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) cookies: Vec<net::Cookie>,
     pub(crate) resource_type: String,
+    // https://w3c.github.io/webdriver-bidi/#type-network-request-data
+    pub(crate) initiator_type: Option<net::RequestInitiator>,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +347,7 @@ pub enum NetworkEvent {
         headers: Vec<(String, String)>,
         request_cookies: Vec<net::Cookie>,
         resource_type: String,
+        initiator_type: Option<net::RequestInitiator>,
         timestamp_ms: u64,
         is_blocked: bool,
         intercepts: Vec<InterceptId>,
@@ -359,6 +362,7 @@ pub enum NetworkEvent {
         request_headers: Vec<(String, String)>,
         request_cookies: Vec<net::Cookie>,
         resource_type: String,
+        initiator_type: Option<net::RequestInitiator>,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -378,6 +382,7 @@ pub enum NetworkEvent {
         request_headers: Vec<(String, String)>,
         request_cookies: Vec<net::Cookie>,
         resource_type: String,
+        initiator_type: Option<net::RequestInitiator>,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -396,6 +401,7 @@ pub enum NetworkEvent {
         request_headers: Vec<(String, String)>,
         request_cookies: Vec<net::Cookie>,
         resource_type: String,
+        initiator_type: Option<net::RequestInitiator>,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -414,6 +420,7 @@ pub enum NetworkEvent {
         request_headers: Vec<(String, String)>,
         request_cookies: Vec<net::Cookie>,
         resource_type: String,
+        initiator_type: Option<net::RequestInitiator>,
         error_text: String,
         timestamp_ms: u64,
     },
@@ -905,6 +912,7 @@ impl NetworkBroker {
             headers: meta.headers.clone(),
             request_cookies: meta.cookies.clone(),
             resource_type: meta.resource_type.clone(),
+            initiator_type: meta.initiator_type,
             timestamp_ms: now_millis(),
             is_blocked: false,
             intercepts: Vec::new(),
@@ -960,6 +968,7 @@ impl NetworkBroker {
             headers: meta.headers.clone(),
             request_cookies: meta.cookies.clone(),
             resource_type: meta.resource_type.clone(),
+            initiator_type: meta.initiator_type,
             timestamp_ms: now_millis(),
             is_blocked,
             intercepts: matching,
@@ -1017,6 +1026,7 @@ impl NetworkBroker {
             request_headers: req.headers.clone(),
             request_cookies: req.cookies.clone(),
             resource_type: req.resource_type.clone(),
+            initiator_type: req.initiator_type,
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1081,6 +1091,7 @@ impl NetworkBroker {
             request_headers: req.headers.clone(),
             request_cookies: req.cookies.clone(),
             resource_type: req.resource_type.clone(),
+            initiator_type: req.initiator_type,
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1195,6 +1206,7 @@ impl NetworkBroker {
                 request_headers: req.headers.clone(),
                 request_cookies: req.cookies.clone(),
                 resource_type: req.resource_type.clone(),
+                initiator_type: req.initiator_type,
                 status: resp.status,
                 status_text: resp.status_text.clone(),
                 headers: resp.headers.clone(),
@@ -1266,6 +1278,7 @@ impl NetworkBroker {
             request_headers: req.headers.clone(),
             request_cookies: req.cookies.clone(),
             resource_type: req.resource_type.clone(),
+            initiator_type: req.initiator_type,
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1287,6 +1300,7 @@ impl NetworkBroker {
             request_headers: req.headers.clone(),
             request_cookies: req.cookies.clone(),
             resource_type: req.resource_type.clone(),
+            initiator_type: req.initiator_type,
             error_text: error_text.to_owned(),
             timestamp_ms: now_millis(),
         });
@@ -1324,6 +1338,7 @@ mod tests {
             headers: Vec::new(),
             cookies: Vec::new(),
             resource_type: "Fetch".to_owned(),
+            initiator_type: None,
         }
     }
 

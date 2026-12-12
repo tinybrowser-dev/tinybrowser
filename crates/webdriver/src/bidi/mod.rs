@@ -1775,7 +1775,8 @@ fn request_destination(resource_type: &str, frame: FrameId) -> &'static str {
         "Stylesheet" => "style",
         "Image" => "image",
         "Font" => "font",
-        _ => "",
+        "Fetch" | "Ping" => "empty",
+        _ => "other",
     }
 }
 
@@ -1786,6 +1787,7 @@ struct RequestData<'a> {
     method: &'a str,
     headers: &'a [(String, String)],
     resource_type: &'a str,
+    initiator_type: Option<browser::RequestInitiator>,
     frame: FrameId,
     timestamp_ms: u64,
     cookies: &'a [browser::Cookie],
@@ -1802,7 +1804,7 @@ fn bidi_request_data(data: RequestData<'_>) -> Value {
         "headersSize": headers_byte_size(data.headers),
         "bodySize": 0,
         "destination": request_destination(data.resource_type, data.frame),
-        "initiatorType": null,
+        "initiatorType": data.initiator_type.map(browser::RequestInitiator::as_str),
         "timings": empty_timings(data.timestamp_ms),
     })
 }
@@ -1887,6 +1889,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
         headers,
         request_cookies,
         resource_type,
+        initiator_type,
         timestamp_ms,
         is_blocked,
         intercepts,
@@ -1906,6 +1909,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
             method: &method,
             headers: &headers,
             resource_type: &resource_type,
+            initiator_type,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -1931,6 +1935,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
         request_headers,
         request_cookies,
         resource_type,
+        initiator_type,
         status,
         status_text,
         headers,
@@ -1954,6 +1959,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
             method: &method,
             headers: &request_headers,
             resource_type: &resource_type,
+            initiator_type,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -1996,6 +2002,7 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
         request_headers,
         request_cookies,
         resource_type,
+        initiator_type,
         status,
         status_text,
         headers,
@@ -2020,6 +2027,7 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
             method: &method,
             headers: &request_headers,
             resource_type: &resource_type,
+            initiator_type,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -2044,6 +2052,7 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
         request_headers,
         request_cookies,
         resource_type,
+        initiator_type,
         status,
         status_text,
         headers,
@@ -2067,6 +2076,7 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
             method: &method,
             headers: &request_headers,
             resource_type: &resource_type,
+            initiator_type,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -2090,6 +2100,7 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
         request_headers,
         request_cookies,
         resource_type,
+        initiator_type,
         error_text,
         timestamp_ms,
         ..
@@ -2108,6 +2119,7 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
             method: &method,
             headers: &request_headers,
             resource_type: &resource_type,
+            initiator_type,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -2502,6 +2514,7 @@ mod tests {
             method: "GET",
             headers: &[],
             resource_type: "Fetch",
+            initiator_type: None,
             frame: FrameId::MAIN,
             timestamp_ms: 0,
             cookies: &[cookie],
@@ -2530,9 +2543,10 @@ mod tests {
         assert_eq!(destination("Font", FrameId::MAIN), "font");
         assert_eq!(
             destination("Fetch", FrameId::MAIN),
-            "",
-            "fetch requests carry the empty fetch destination"
+            "empty",
+            "a fetch request carries the empty fetch destination"
         );
-        assert_eq!(destination("Other", FrameId::MAIN), "");
+        assert_eq!(destination("Ping", FrameId::MAIN), "empty");
+        assert_eq!(destination("Other", FrameId::MAIN), "other");
     }
 }
