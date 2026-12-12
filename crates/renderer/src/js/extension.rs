@@ -383,19 +383,10 @@ fn parse_windows(
 ) -> rquickjs::Result<ExtensionApiCall> {
     let invalid = || no_signature(ctx, "windows", method);
     let call = match method {
-        // https://developer.chrome.com/docs/extensions/reference/api/windows#method-get — WINDOW_ID_CURRENT names the caller's window, which only the browser knows.
-        "get" => {
-            let window_id = i64_arg(args, 0).ok_or_else(invalid)?;
-            let populate = window_get_info(args.get(1)).ok_or_else(invalid)?;
-            if window_id == -2 {
-                WindowsApiCall::GetCurrent { populate }
-            } else {
-                WindowsApiCall::Get {
-                    window_id,
-                    populate,
-                }
-            }
-        }
+        "get" => WindowsApiCall::Get {
+            window_id: i64_arg(args, 0).ok_or_else(invalid)?,
+            populate: window_get_info(args.get(1)).ok_or_else(invalid)?,
+        },
         "getCurrent" => WindowsApiCall::GetCurrent {
             populate: window_get_info(args.first()).ok_or_else(invalid)?,
         },

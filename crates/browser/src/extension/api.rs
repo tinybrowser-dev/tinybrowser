@@ -2525,7 +2525,7 @@ impl ExtensionApi {
         if caller.kind.is_content_script() {
             if matches!(call, StorageApiCall::SetAccessLevel { .. }) {
                 return ExtensionApiReply::Error {
-                    message: "This API is not available to content scripts.".to_owned(),
+                    message: "Context cannot set the storage access level".to_owned(),
                 };
             }
             let area = storage_area(&call);
@@ -2546,18 +2546,7 @@ impl ExtensionApi {
                 message: "Extension context invalidated.".to_owned(),
             };
         };
-        // https://developer.chrome.com/docs/extensions/reference/api/storage/StorageArea#method-StorageArea-setAccessLevel — every area answers the access level, including the read-only managed area.
-        if let StorageApiCall::SetAccessLevel { area, access_level } = call {
-            return self.set_storage_access_level(caller.extension, area, access_level);
-        }
-        if let StorageApiCall::Get { area, .. }
-        | StorageApiCall::Set { area, .. }
-        | StorageApiCall::Remove { area, .. }
-        | StorageApiCall::Clear { area }
-        | StorageApiCall::GetBytesInUse { area, .. }
-        | StorageApiCall::GetKeys { area } = &call
-            && *area == StorageAreaName::Managed
-        {
+        if storage_area(&call) == StorageAreaName::Managed {
             return match call {
                 StorageApiCall::Get { .. } => {
                     ExtensionApiReply::Value(StructuredValue::Object(BTreeMap::new()))
@@ -2573,8 +2562,9 @@ impl ExtensionApi {
                 | StorageApiCall::Clear { .. } => ExtensionApiReply::Error {
                     message: "This is not allowed for the managed storage area.".to_owned(),
                 },
-                StorageApiCall::SetAccessLevel { .. } => {
-                    ExtensionApiReply::Value(StructuredValue::Null)
+                // https://developer.chrome.com/docs/extensions/reference/api/storage/StorageArea#method-StorageArea-setAccessLevel — the read-only managed area still takes an access level.
+                StorageApiCall::SetAccessLevel { area, access_level } => {
+                    self.set_storage_access_level(caller.extension, area, access_level)
                 }
             };
         }
@@ -2755,6 +2745,14 @@ impl ExtensionApi {
         let _delivered = self.broadcast(extension, None, &event);
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/i18n#method-getUILanguage — the embedder's first language is the browser UI language.
+    fn ui_language(&self) -> String {
+        self.languages
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "en-US".to_owned())
+    }
+
     // https://developer.chrome.com/docs/extensions/reference/api/i18n#method-getMessage — a message that does not exist answers with the empty string, never an error.
     fn i18n(&self, caller: &ExtensionCaller, call: I18nApiCall) -> ExtensionApiReply {
         let Some(package) = self.registry.package(caller.extension) else {
@@ -2767,17 +2765,17 @@ impl ExtensionApi {
                 name,
                 substitutions,
             } => ExtensionApiReply::Value(StructuredValue::String(
-                package
-                    .messages()
-                    .resolve(&name, &substitutions)
-                    .unwrap_or_default(),
+                ::extensions::reserved_message(
+                    &name,
+                    &caller.extension.to_string(),
+                    &self.ui_language(),
+                )
+                .or_else(|| package.messages().resolve(&name, &substitutions))
+                .unwrap_or_default(),
             )),
-            I18nApiCall::GetUILanguage => ExtensionApiReply::Value(StructuredValue::String(
-                self.languages
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "en-US".to_owned()),
-            )),
+            I18nApiCall::GetUILanguage => {
+                ExtensionApiReply::Value(StructuredValue::String(self.ui_language()))
+            }
             I18nApiCall::GetAcceptLanguages => ExtensionApiReply::Value(StructuredValue::Array(
                 self.languages
                     .iter()

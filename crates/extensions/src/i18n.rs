@@ -24,6 +24,9 @@ impl I18nMessages {
         };
         let mut messages = BTreeMap::new();
         for (key, value) in object {
+            if RESERVED_MESSAGES.contains(&key.to_lowercase().as_str()) {
+                return Err(I18nError::ReservedMessage(key));
+            }
             let Value::Object(entry) = value else {
                 return Err(I18nError::InvalidEntry(key));
             };
@@ -82,6 +85,45 @@ impl I18nMessages {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/message_bundle.cc — the browser appends these names to every bundle, and a bundle that declares one fails to load.
+const RESERVED_MESSAGES: [&str; 6] = [
+    "@@extension_id",
+    "@@ui_locale",
+    "@@bidi_dir",
+    "@@bidi_reversed_dir",
+    "@@bidi_start_edge",
+    "@@bidi_end_edge",
+];
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/message_bundle.cc — AppendReservedMessagesForLocale answers the UI locale with underscores and the text direction it implies; the renderer adds @@extension_id.
+#[must_use]
+pub fn reserved_message(name: &str, extension_id: &str, ui_language: &str) -> Option<String> {
+    let rtl = is_right_to_left(ui_language);
+    let value = match name.to_lowercase().as_str() {
+        "@@extension_id" => extension_id.to_owned(),
+        "@@ui_locale" => ui_language.replace('-', "_"),
+        "@@bidi_dir" => (if rtl { "rtl" } else { "ltr" }).to_owned(),
+        "@@bidi_reversed_dir" => (if rtl { "ltr" } else { "rtl" }).to_owned(),
+        "@@bidi_start_edge" => (if rtl { "right" } else { "left" }).to_owned(),
+        "@@bidi_end_edge" => (if rtl { "left" } else { "right" }).to_owned(),
+        _ => return None,
+    };
+    Some(value)
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:base/i18n/rtl.cc — GetTextDirectionForLocale asks ICU for the orientation of the language's likely script.
+fn is_right_to_left(language: &str) -> bool {
+    let primary = language
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        primary.as_str(),
+        "ar" | "ckb" | "dv" | "fa" | "he" | "iw" | "ks" | "lrc" | "mzn" | "ps" | "sd" | "ug" | "ur" | "yi"
+    )
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/message_bundle.cc — $1..$9 are substitutions, $name$ is a placeholder whose content is itself a template, and $$ is a literal dollar sign.
@@ -152,7 +194,7 @@ fn placeholder_name(after: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::I18nMessages;
+    use super::{I18nMessages, reserved_message};
 
     #[test]
     fn parses_messages_case_insensitively() {
@@ -169,6 +211,29 @@ mod tests {
     #[test]
     fn rejects_an_entry_without_a_message() {
         assert!(I18nMessages::parse(br#"{"appName": {"description": "name"}}"#).is_err());
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/message_bundle.cc
+    #[test]
+    fn reserved_messages_follow_the_ui_locale_and_cannot_be_declared() {
+        assert_eq!(
+            reserved_message("@@ui_locale", "abc", "en-US"),
+            Some("en_US".to_owned())
+        );
+        assert_eq!(
+            reserved_message("@@EXTENSION_ID", "abc", "en-US"),
+            Some("abc".to_owned())
+        );
+        assert_eq!(
+            reserved_message("@@bidi_dir", "abc", "en-US"),
+            Some("ltr".to_owned())
+        );
+        assert_eq!(
+            reserved_message("@@bidi_start_edge", "abc", "ar-EG"),
+            Some("right".to_owned())
+        );
+        assert_eq!(reserved_message("@@unknown", "abc", "en-US"), None);
+        assert!(I18nMessages::parse(br#"{"@@ui_locale": {"message": "x"}}"#).is_err());
     }
 
     #[test]

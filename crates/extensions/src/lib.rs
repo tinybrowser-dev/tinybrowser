@@ -44,7 +44,7 @@ pub use error::{
     CrxError, ExtensionIdError, I18nError, InstallError, ManifestError, MatchPatternError,
     PackagePathError, SourceError, WireError, ZipError,
 };
-pub use i18n::I18nMessages;
+pub use i18n::{I18nMessages, reserved_message};
 pub use id::ExtensionId;
 pub use manifest::{
     ActionManifest, BackgroundManifest, Command, ContentScript, ContentSecurityPolicy,
