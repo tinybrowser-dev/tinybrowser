@@ -1,4 +1,8 @@
 {
   "extends": "./tsconfig.json",
-  "exclude": ["test/live-wasm.test.ts", "test/live-playwright.test.ts"]
+  "exclude": [
+    "test/live-wasm.test.ts",
+    "test/live-playwright.test.ts",
+    "test/live-bidi-wasm.test.ts"
+  ]
 }
