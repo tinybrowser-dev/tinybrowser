@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-  echo "usage: tools/check [clippy|lint|build|asan [crate...]|asan-units|asan-browser|valgrind [crate...]]" >&2
+  echo "usage: tools/check [clippy|lint|build|asan [crate...]|asan-units|asan-browser|asan-browser-1|asan-browser-2|valgrind [crate...]]" >&2
   exit 2
 }
 
@@ -116,8 +116,22 @@ asan_units() {
   return "$status"
 }
 
+ASAN_BROWSER_FIRST_SHARD=(extensions:: webdriver:: images::)
+
 asan_browser() {
-  asan_test 0 -p tinybrowser --test browser -- --test-threads=4
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=2
+}
+
+asan_browser_first_shard() {
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=2 "${ASAN_BROWSER_FIRST_SHARD[@]}"
+}
+
+asan_browser_second_shard() {
+  local skips=() module
+  for module in "${ASAN_BROWSER_FIRST_SHARD[@]}"; do
+    skips+=(--skip "$module")
+  done
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=2 "${skips[@]}"
 }
 
 asan_workspace() {
@@ -364,6 +378,12 @@ case "${1:-clippy}" in
     ;;
   asan-browser)
     asan_browser
+    ;;
+  asan-browser-1)
+    asan_browser_first_shard
+    ;;
+  asan-browser-2)
+    asan_browser_second_shard
     ;;
   valgrind)
     shift

@@ -242,7 +242,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [units, browser]
+        part: [units, browser-1, browser-2]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-env
