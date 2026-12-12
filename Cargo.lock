@@ -311,7 +311,6 @@ dependencies = [
  "postcard",
  "renderer",
  "rt",
- "rustix",
  "seccompiler",
  "secure-context",
  "serde",

@@ -41,9 +41,6 @@ bytes = "1"
 net = { workspace = true, features = ["native"] }
 tokio = { version = "1.53", default-features = false, features = ["net", "process"] }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
-
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 landlock = "0.4"
 libc = "0.2"
