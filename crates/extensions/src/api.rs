@@ -72,6 +72,8 @@ pub enum WakeableEvent {
     TabsDetached,
     #[serde(rename = "windows.onFocusChanged")]
     WindowsFocusChanged,
+    #[serde(rename = "windows.onRemoved")]
+    WindowsRemoved,
     #[serde(rename = "action.onClicked")]
     ActionClicked,
     #[serde(rename = "notifications.onClicked")]
@@ -132,6 +134,7 @@ impl WakeableEvent {
             "tabs.onAttached" => Some(Self::TabsAttached),
             "tabs.onDetached" => Some(Self::TabsDetached),
             "windows.onFocusChanged" => Some(Self::WindowsFocusChanged),
+            "windows.onRemoved" => Some(Self::WindowsRemoved),
             "action.onClicked" => Some(Self::ActionClicked),
             "notifications.onClicked" => Some(Self::NotificationsClicked),
             "debugger.onEvent" => Some(Self::DebuggerEvent),
@@ -2035,6 +2038,7 @@ pub enum TabsApiEvent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowsApiEvent {
     FocusChanged { window_id: i64 },
+    Removed { window_id: i64 },
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/extension
@@ -2509,6 +2513,9 @@ fn windows_event_json(event: &WindowsApiEvent) -> serde_json::Value {
         WindowsApiEvent::FocusChanged { window_id } => {
             serde_json::json!({"event": "windows.focusChanged", "windowId": window_id})
         }
+        WindowsApiEvent::Removed { window_id } => {
+            serde_json::json!({"event": "windows.removed", "windowId": window_id})
+        }
     }
 }
 
@@ -2767,7 +2774,10 @@ mod tests {
             (WakeableEvent::TabsActivated, "tabs.onActivated"),
             (WakeableEvent::TabsReplaced, "tabs.onReplaced"),
             (WakeableEvent::ActionClicked, "action.onClicked"),
-            (WakeableEvent::NotificationsClicked, "notifications.onClicked"),
+            (
+                WakeableEvent::NotificationsClicked,
+                "notifications.onClicked",
+            ),
             (WakeableEvent::CommandsOnCommand, "commands.onCommand"),
             (WakeableEvent::TestMessage, "test.onMessage"),
         ];

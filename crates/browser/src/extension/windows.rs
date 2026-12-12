@@ -214,8 +214,12 @@ impl WindowsService<'_> {
                     break;
                 }
             }
-            if matches!(reply, ExtensionApiReply::Value(_)) {
-                registry.remove_window(window_id);
+            if matches!(reply, ExtensionApiReply::Value(_))
+                && registry.remove_window(window_id).is_some()
+            {
+                // https://developer.chrome.com/docs/extensions/reference/api/windows#event-onRemoved — a removed window fires the event once with its id.
+                let event = ExtensionApiEvent::Windows(WindowsApiEvent::Removed { window_id });
+                let _ = api.broadcast(extension, None, &event);
             }
             api.respond(extension, assignment, request_id, reply);
         });
