@@ -105,7 +105,7 @@ asan_test() {
     CC_x86_64_unknown_linux_gnu="$ROOT/tools/asan-cc" \
     ASAN_OPTIONS="detect_leaks=$leaks:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:strict_string_checks=1:detect_invalid_pointer_pairs=1:abort_on_error=1:halt_on_error=1:allow_addr2line=1" \
     LSAN_OPTIONS="suppressions=$ROOT/tools/lsan.supp:print_suppressions=0:use_unaligned=1" \
-    cargo test --target x86_64-unknown-linux-gnu --no-fail-fast "$@"
+    cargo test --profile=asan --target x86_64-unknown-linux-gnu --no-fail-fast "$@"
 }
 
 # https://github.com/google/sanitizers/wiki/AddressSanitizerLeakSanitizer
