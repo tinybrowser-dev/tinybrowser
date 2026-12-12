@@ -1,5 +1,6 @@
-use std::path::Path;
-use std::process::Command;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -437,6 +438,296 @@ fn the_windows_tab_groups_and_extension_namespace_read_browser_state() {
     assert_eq!(state["senderTabId"], state["currentTabId"]);
     assert_eq!(state["senderTabUrl"], json!(page_url));
     assert_eq!(state["currentTabUrl"], json!(page_url));
+}
+
+struct BrowserMcpPaths {
+    extension: PathBuf,
+    package: PathBuf,
+}
+
+fn browser_mcp_paths() -> Option<BrowserMcpPaths> {
+    let extension = std::env::var_os("TINYBROWSER_BROWSER_MCP_EXTENSION").map(PathBuf::from);
+    let package = std::env::var_os("TINYBROWSER_BROWSER_MCP_PACKAGE").map(PathBuf::from);
+    let (Some(extension), Some(package)) = (extension, package) else {
+        eprintln!(
+            "skipped the live Browser MCP flow: set TINYBROWSER_BROWSER_MCP_EXTENSION to the unpacked extension directory and TINYBROWSER_BROWSER_MCP_PACKAGE to its dist/index.js"
+        );
+        return None;
+    };
+    if !extension.join("manifest.json").is_file() {
+        eprintln!(
+            "skipped the live Browser MCP flow: {} has no manifest.json",
+            extension.display()
+        );
+        return None;
+    }
+    if !package.is_file() {
+        eprintln!(
+            "skipped the live Browser MCP flow: {} is not a file",
+            package.display()
+        );
+        return None;
+    }
+    if !package.with_file_name("daemon.js").is_file() {
+        eprintln!(
+            "skipped the live Browser MCP flow: {} has no daemon.js beside it",
+            package.display()
+        );
+        return None;
+    }
+    let node = Command::new("node").arg("--version").output();
+    if !node.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped the live Browser MCP flow: node is not on PATH");
+        return None;
+    }
+    Some(BrowserMcpPaths { extension, package })
+}
+
+fn mcp_reply(lines: &std::sync::mpsc::Receiver<String>, id: u64) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let line = lines.recv_timeout(remaining).expect("MCP reply");
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if message["id"] != json!(id) {
+            continue;
+        }
+        return message;
+    }
+}
+
+fn mcp_send(
+    stdin: &mut std::process::ChildStdin,
+    lines: &std::sync::mpsc::Receiver<String>,
+    id: u64,
+    method: &str,
+    params: &serde_json::Value,
+) -> serde_json::Value {
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    writeln!(stdin, "{request}").expect("write MCP request");
+    stdin.flush().expect("flush MCP request");
+    mcp_reply(lines, id)
+}
+
+fn start_browser_mcp(
+    fixture: &mut Fixture,
+    paths: &BrowserMcpPaths,
+    id: &str,
+) -> (
+    std::process::ChildStdin,
+    std::sync::mpsc::Receiver<String>,
+    u16,
+) {
+    let mcp_home = fixture.data().join("browser-mcp-home");
+    let mcp_state = mcp_home.join(".browsermcp");
+    std::fs::create_dir_all(&mcp_state).expect("mcp state");
+    std::fs::write(mcp_state.join("dev-extension-ids"), format!("{id}\n"))
+        .expect("register the development extension id");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free relay port");
+    let port = listener.local_addr().expect("relay port").port();
+    drop(listener);
+    let daemon = Command::new("node")
+        .arg(paths.package.with_file_name("daemon.js"))
+        .args(["--port", &port.to_string()])
+        .env("HOME", &mcp_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the Browser MCP daemon");
+    fixture.append_child(daemon);
+    let info = mcp_state.join(format!("daemon-{port}.json"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !info.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "the Browser MCP daemon never wrote {}",
+            info.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut mcp = Command::new("node")
+        .arg(&paths.package)
+        .args(["--port", &port.to_string()])
+        .env("HOME", &mcp_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the Browser MCP server");
+    let mcp_stdin = mcp.stdin.take().expect("mcp stdin");
+    let mcp_stdout = mcp.stdout.take().expect("mcp stdout");
+    let (line_sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        for line in std::io::BufReader::new(mcp_stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line_sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    fixture.append_child(mcp);
+    (mcp_stdin, lines, port)
+}
+
+fn wait_for_popup_text(client: &mut cdp::Client, popup: &str, needle: &str, failure: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = evaluate(client, popup, "document.body.innerText");
+        let text = text.as_str().unwrap_or_default();
+        if text.contains(needle) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{failure}: {text}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — the popup speaks to the worker, which owns the pairing state.
+fn pair_browser_mcp(client: &mut cdp::Client, id: &str, port: u16) {
+    let popup_url = format!("chrome-extension://{id}/popup.html");
+    let popup = load_page(client, &popup_url, Duration::from_secs(10));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let reply = evaluate(
+            client,
+            &popup,
+            &format!(
+                "chrome.runtime.sendMessage({{browserControl: 'setRelayPort', input: {{port: {port}}}}}).then(reply => JSON.stringify(reply)).catch(error => 'error: ' + error.message)"
+            ),
+        );
+        if reply == json!("{\"ok\":true}") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the popup could not point the extension at port {port}: {reply}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_for_popup_text(
+        client,
+        &popup,
+        "Code:",
+        "the popup never offered the pairing code",
+    );
+    let clicked = evaluate(
+        client,
+        &popup,
+        "[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Allow').click(); 'clicked'",
+    );
+    assert_eq!(clicked, json!("clicked"));
+    wait_for_popup_text(
+        client,
+        &popup,
+        "Connected to the Browser MCP server",
+        "the popup never reported a paired connection",
+    );
+}
+
+// https://modelcontextprotocol.io/specification/2024-11-05/basic/lifecycle
+#[test]
+fn the_browser_mcp_extension_drives_a_browser_over_mcp() {
+    let Some(paths) = browser_mcp_paths() else {
+        return;
+    };
+    let mut fixture = Fixture::new("tinybrowser-extension-browser-mcp");
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let installed = run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            paths.extension.to_str().expect("utf8 path"),
+            "--grant-declared",
+        ],
+    );
+    let id = cli_stdout(&installed);
+    assert_eq!(id.len(), 32, "{id}");
+    let mut client = fixture.connect();
+
+    let (mut mcp_stdin, lines, port) = start_browser_mcp(&mut fixture, &paths, &id);
+    let initialized = mcp_send(
+        &mut mcp_stdin,
+        &lines,
+        1,
+        "initialize",
+        &json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "tinybrowser", "version": "0"},
+        }),
+    );
+    assert_eq!(
+        initialized["result"]["serverInfo"]["name"],
+        json!("Browser MCP")
+    );
+    writeln!(
+        mcp_stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .expect("initialized notification");
+    mcp_stdin.flush().expect("flush notification");
+
+    let listed = mcp_send(&mut mcp_stdin, &lines, 2, "tools/list", &json!({}));
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == json!("browser"))),
+        "{listed}"
+    );
+
+    pair_browser_mcp(&mut client, &id, port);
+
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><title>MCP Form</title><label>Name <input id=name></label><button id=go>Submit</button><p id=out>idle</p><script>document.getElementById('go').addEventListener('click', () => { document.getElementById('out').textContent = 'submitted:' + document.getElementById('name').value; });</script>",
+            ),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let commands = format!(
+        "goto {url}\nsnapshot -i\nclick getByLabel('Name')\ntype \"Ada Lovelace\"\nclick getByRole('button', {{ name: 'Submit' }})\nscreenshot",
+    );
+    let called = mcp_send(
+        &mut mcp_stdin,
+        &lines,
+        3,
+        "tools/call",
+        &json!({"name": "browser", "arguments": {"commands": commands}}),
+    );
+    let content = called["result"]["content"]
+        .as_array()
+        .expect("tool content");
+    let text = content
+        .iter()
+        .find_map(|block| block["text"].as_str())
+        .expect("tool text");
+    assert!(text.contains("✓ goto"), "{text}");
+    assert!(text.contains("✓ snapshot -i"), "{text}");
+    assert!(text.contains("textbox \"Name\""), "{text}");
+    assert!(text.contains("✓ click"), "{text}");
+    assert!(text.contains("✓ type"), "{text}");
+    assert!(text.contains("✓ screenshot"), "{text}");
+    assert!(text.contains(&format!("Page: {url}")), "{text}");
+    assert!(
+        content
+            .iter()
+            .any(|block| block["mimeType"] == json!("image/jpeg")),
+        "{content:?}"
+    );
 }
 
 #[test]

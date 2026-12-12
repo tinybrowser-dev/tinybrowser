@@ -3072,8 +3072,11 @@ mod realm_tests {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
         let shared = SharedJsRuntime::default();
         for (url, expected) in [
-            ("https://a.test/", "true,function,true,true,function"),
-            ("http://a.test/", "false,undefined,false,false,undefined"),
+            ("https://a.test/", "true,function,true,true,function,object"),
+            (
+                "http://a.test/",
+                "false,undefined,false,false,undefined,undefined",
+            ),
         ] {
             let stop = Arc::new(Stop::new());
             let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
@@ -3095,7 +3098,8 @@ mod realm_tests {
                       typeof crypto.randomUUID,
                       String('randomUUID' in Crypto.prototype),
                       String('userAgentData' in navigator),
-                      typeof NavigatorUAData
+                      typeof NavigatorUAData,
+                      typeof crypto.subtle
                     ].join(",");
                     "#,
                 )
