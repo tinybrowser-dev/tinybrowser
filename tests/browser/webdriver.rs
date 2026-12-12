@@ -1469,6 +1469,74 @@ fn bidi_a_navigation_aborted_after_commit_returns_the_aborted_url() {
     server.release();
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline
+#[test]
+fn bidi_a_network_error_fails_the_navigate_command_and_commits_an_error_page() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&[
+            "browsingContext.navigationFailed",
+            "browsingContext.navigationCommitted",
+            "browsingContext.load",
+        ])
+        .await;
+        let request = json!({"context": main, "url": "http://127.0.0.1:1/", "wait": "none"});
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            bidi.call("browsingContext.navigate", request),
+        )
+        .await
+        .expect("a failed navigation must end the command");
+        assert_eq!(reply["type"], json!("error"), "{reply}");
+        assert_eq!(reply["error"], json!("unknown error"), "{reply}");
+        let ended = bidi
+            .events(
+                &[
+                    "browsingContext.navigationFailed",
+                    "browsingContext.navigationCommitted",
+                    "browsingContext.load",
+                ],
+                Duration::from_secs(1),
+            )
+            .await;
+        let methods: Vec<&str> = ended.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(
+            methods,
+            [
+                "browsingContext.navigationFailed",
+                "browsingContext.navigationCommitted",
+                "browsingContext.load",
+            ],
+            "{ended:?}"
+        );
+        assert_eq!(ended[0].1["url"], json!("http://127.0.0.1:1/"), "{ended:?}");
+        let navigation = ended[0].1["navigation"].clone();
+        assert_eq!(ended[1].1["navigation"], navigation, "{ended:?}");
+        assert_eq!(ended[1].1["url"], json!("about:blank"), "{ended:?}");
+        assert_eq!(ended[2].1["navigation"], navigation, "{ended:?}");
+        let tree = bidi.ok("browsingContext.getTree", json!({})).await;
+        assert_eq!(tree["contexts"][0]["url"], json!("about:blank"), "{tree}");
+        let title = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "document.title",
+                    "target": {"context": main},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await;
+        assert_eq!(
+            title["result"]["value"],
+            json!("This page could not be loaded"),
+            "{title}"
+        );
+    });
+}
+
 struct Bidi {
     socket: BidiSocket,
     next_id: u64,

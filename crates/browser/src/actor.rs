@@ -2104,6 +2104,9 @@ impl Tab {
             .await;
         }
         let mounted = self.commit_data_navigation(url).await;
+        if mounted {
+            self.navigation_failed = false;
+        }
         self.record_event(if mounted {
             TabEvent::Navigated
         } else {
@@ -2148,6 +2151,20 @@ impl Tab {
                 .or_else(|| Site::for_url(&url))
                 .unwrap_or_else(|| Site::opaque(self.id))
         };
+        self.commit_local_document(url.clone(), url, content_type, body, site, false)
+            .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    async fn commit_local_document(
+        &mut self,
+        document_url: NavigableUrl,
+        history_url: NavigableUrl,
+        content_type: String,
+        body: Vec<u8>,
+        site: Site,
+        opaque_origin: bool,
+    ) -> bool {
         let previous_csp = self.tabs.main_csp(self.id);
         if let Err(error) = self
             .tabs
@@ -2158,8 +2175,8 @@ impl Tab {
             return false;
         }
         self.sync_outgoing_name();
-        let state = self.commit_state(&url);
-        let commit = self.history_commit(&url, &state);
+        let state = self.commit_state(&history_url);
+        let commit = self.history_commit(&history_url, &state);
         let mut history = self.history.clone();
         if !history.commit(commit) {
             if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
@@ -2187,13 +2204,13 @@ impl Tab {
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
-                ..ResponseHead::local(url.as_url().clone(), Some(content_type), None)
+                ..ResponseHead::local(document_url.as_url().clone(), Some(content_type), None)
             },
             tab: state,
             body,
         };
         if let Err(error) = self
-            .mount(&site, &url, MainSpace::Inherit, mount, None)
+            .mount(&site, &document_url, MainSpace::Inherit, mount, None)
             .await
         {
             drop(names);
@@ -2205,24 +2222,55 @@ impl Tab {
             }
             logging::error!(
                 target: "browser::tab",
-                "data navigation mount failed for {}: {error}",
-                log_url(&url)
+                "local navigation mount failed for {}: {error}",
+                log_url(&document_url)
             );
             self.navigation_failed = true;
             return false;
         }
         names.accept();
         self.history = history;
-        if let Err(error) = self.advance_document_url(url.into_url()) {
+        if let Err(error) = self.advance_document_url(document_url.into_url()) {
             logging::debug!(target: "browser::tab", "document advance skipped: {error}");
             self.navigation_failed = true;
             return false;
         }
-        self.navigation_failed = false;
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline
+        if opaque_origin {
+            self.document_origin = url::Origin::new_opaque();
+        }
         let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title.clone());
         let _ = self.tabs.set_title(self.id, title);
         true
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline — Chrome and Firefox also commit a user agent page on a network error, so the tab leaves the old document and its load event fires.
+    async fn commit_error_document(&mut self, requested: Option<&Url>, failure: &DialFailure) {
+        let document_url = NavigableUrl::about_blank();
+        let history_url = requested
+            .and_then(|url| NavigableUrl::from_url(url.clone()).ok())
+            .unwrap_or_else(|| document_url.clone());
+        let detail = format!("{failure:?}");
+        let target = requested.map_or_else(|| "this address".to_owned(), log_url);
+        let body = format!(
+            "<!doctype html><meta charset=utf-8><title>This page could not be loaded</title>\
+             <h1>This page could not be loaded</h1>\
+             <p>The page at <code>{target}</code> could not be loaded ({detail}).</p>"
+        );
+        if self
+            .commit_local_document(
+                document_url,
+                history_url,
+                "text/html; charset=utf-8".to_owned(),
+                body.into_bytes(),
+                Site::opaque(self.id),
+                true,
+            )
+            .await
+        {
+            self.record_event(TabEvent::Navigated).await;
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -2500,9 +2548,12 @@ impl Tab {
         } else {
             NavigationFailure::Failed
         };
-        self.traversal = None;
         self.navigation_failed = true;
         self.record_event(TabEvent::NavigationFailed(reason)).await;
+        if !matches!(failure, DialFailure::Cancelled) {
+            self.commit_error_document(url, failure).await;
+        }
+        self.traversal = None;
     }
 
     async fn commit_navigation(&mut self, mut outcome: NavOutcome) -> Option<Vec<u8>> {

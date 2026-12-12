@@ -28,6 +28,18 @@ fn browse_binary() -> Option<String> {
 }
 
 fn browse(env: &[(&str, String)], args: &[&str]) -> String {
+    let (succeeded, output) = browse_status(env, args);
+    assert!(succeeded, "browse {args:?} failed\n{output}");
+    output
+}
+
+fn browse_failure(env: &[(&str, String)], args: &[&str]) -> String {
+    let (succeeded, output) = browse_status(env, args);
+    assert!(!succeeded, "browse {args:?} was expected to fail\n{output}");
+    output
+}
+
+fn browse_status(env: &[(&str, String)], args: &[&str]) -> (bool, String) {
     let binary = env
         .iter()
         .find_map(|(key, value)| (*key == "BROWSE_BIN").then_some(value.clone()))
@@ -48,11 +60,7 @@ fn browse(env: &[(&str, String)], args: &[&str]) -> String {
             let output = child.wait_with_output().expect("browse output");
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            assert!(
-                output.status.success(),
-                "browse {args:?} failed\nstdout: {stdout}\nstderr: {stderr}"
-            );
-            return stdout + &stderr;
+            return (output.status.success(), stdout + &stderr);
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -175,6 +183,16 @@ fn browse_drives_tinybrowser_over_webdriver_bidi() {
     assert!(
         std::fs::metadata(&screenshot).is_ok_and(|meta| meta.len() > 0),
         "browse wrote a screenshot"
+    );
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline — a refused connection must end the navigation instead of leaving the tab loading.
+    let started = Instant::now();
+    let refused = browse_failure(&env, &["navigate", "http://127.0.0.1:1/", "--tab", tab_arg]);
+    assert!(refused.contains("failed"), "{refused}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "a refused navigation fails fast, took {:?}",
+        started.elapsed()
     );
 
     let closed = browse(&env, &["tabs", "close", "--tab", tab_arg]);
