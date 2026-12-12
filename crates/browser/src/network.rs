@@ -1427,6 +1427,20 @@ impl TabNetworkHandle {
         }
     }
 
+    // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension whose manifest grants the host reaches it without a CORS check, the way Chrome exempts every extension request that has host permission
+    fn extension_cors_exempt(&self, url: &Url, initiator: &url::Origin) -> bool {
+        let Some(id) = crate::extension::extension_id_of_origin(initiator) else {
+            return false;
+        };
+        self.extensions.stored(id).is_some_and(|stored| {
+            stored
+                .granted
+                .hosts()
+                .iter()
+                .any(|pattern| pattern.matches(url))
+        })
+    }
+
     fn begin_dial(
         &self,
         request: &DialRequest,
@@ -1600,6 +1614,7 @@ impl TabNetworkHandle {
             let options = dial::DialOptions {
                 overrides: self.current_overrides(),
                 credentials: basic,
+                cors_exempt: self.extension_cors_exempt(&current.url, initiator.origin),
             };
             let delivery = dial_delivery(current.delivery, &sink);
             let result = self

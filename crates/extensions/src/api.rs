@@ -23,6 +23,7 @@ pub enum ExtensionApiCall {
     DeclarativeNetRequest(DeclarativeNetRequestApiCall),
     Tabs(TabsApiCall),
     Action(ActionApiCall),
+    Notifications(NotificationsApiCall),
     Scripting(crate::scripting::ScriptingApiCall),
     UserScripts(crate::scripting::UserScriptsApiCall),
     Offscreen(crate::scripting::OffscreenApiCall),
@@ -71,8 +72,12 @@ pub enum WakeableEvent {
     TabsDetached,
     #[serde(rename = "windows.onFocusChanged")]
     WindowsFocusChanged,
+    #[serde(rename = "windows.onRemoved")]
+    WindowsRemoved,
     #[serde(rename = "action.onClicked")]
     ActionClicked,
+    #[serde(rename = "notifications.onClicked")]
+    NotificationsClicked,
     #[serde(rename = "debugger.onEvent")]
     DebuggerEvent,
     #[serde(rename = "debugger.onDetach")]
@@ -129,7 +134,9 @@ impl WakeableEvent {
             "tabs.onAttached" => Some(Self::TabsAttached),
             "tabs.onDetached" => Some(Self::TabsDetached),
             "windows.onFocusChanged" => Some(Self::WindowsFocusChanged),
+            "windows.onRemoved" => Some(Self::WindowsRemoved),
             "action.onClicked" => Some(Self::ActionClicked),
+            "notifications.onClicked" => Some(Self::NotificationsClicked),
             "debugger.onEvent" => Some(Self::DebuggerEvent),
             "debugger.onDetach" => Some(Self::DebuggerDetach),
             "webNavigation.onBeforeNavigate" => Some(Self::WebNavigationBeforeNavigate),
@@ -1620,6 +1627,46 @@ pub enum ActionApiCall {
     },
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/notifications#method-create
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum NotificationsApiCall {
+    Create {
+        notification_id: Option<String>,
+        options: NotificationOptions,
+    },
+    Clear {
+        notification_id: String,
+    },
+    GetPermissionLevel,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/notifications#type-TemplateType
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationType {
+    Basic,
+    Image,
+    List,
+    Progress,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/notifications#type-NotificationOptions
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationOptions {
+    #[serde(rename = "type")]
+    pub template: NotificationType,
+    pub icon_url: String,
+    pub title: String,
+    pub message: String,
+    pub context_message: Option<String>,
+    pub priority: Option<i32>,
+    pub require_interaction: Option<bool>,
+    pub silent: Option<bool>,
+    pub is_clickable: Option<bool>,
+    pub event_time: Option<f64>,
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/windows#type-WindowType
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1991,6 +2038,7 @@ pub enum TabsApiEvent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowsApiEvent {
     FocusChanged { window_id: i64 },
+    Removed { window_id: i64 },
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/extension
@@ -2004,6 +2052,12 @@ pub enum ExtensionNamespaceApiCall {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ActionApiEvent {
     Clicked { tab: Tab },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/notifications#event-onClicked
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationsApiEvent {
+    Clicked { notification_id: String },
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand — the listener receives the command name and the tab that was active when the shortcut fired.
@@ -2052,6 +2106,7 @@ pub enum ExtensionApiEvent {
     Permissions(PermissionsApiEvent),
     Tabs(TabsApiEvent),
     Action(ActionApiEvent),
+    Notifications(NotificationsApiEvent),
     Scripting(ApiResultEvent),
     Debugger(DebuggerApiEvent),
     WebNavigation(WebNavigationApiEvent),
@@ -2346,6 +2401,9 @@ impl ExtensionApiEvent {
             Self::Action(ActionApiEvent::Clicked { tab }) => {
                 json!({"event": "action.clicked", "tab": tab.to_structured().to_json()})
             }
+            Self::Notifications(NotificationsApiEvent::Clicked { notification_id }) => {
+                json!({"event": "notifications.clicked", "notificationId": notification_id})
+            }
             Self::Scripting(ApiResultEvent {
                 request_id,
                 value,
@@ -2454,6 +2512,9 @@ fn windows_event_json(event: &WindowsApiEvent) -> serde_json::Value {
     match event {
         WindowsApiEvent::FocusChanged { window_id } => {
             serde_json::json!({"event": "windows.focusChanged", "windowId": window_id})
+        }
+        WindowsApiEvent::Removed { window_id } => {
+            serde_json::json!({"event": "windows.removed", "windowId": window_id})
         }
     }
 }
@@ -2713,6 +2774,10 @@ mod tests {
             (WakeableEvent::TabsActivated, "tabs.onActivated"),
             (WakeableEvent::TabsReplaced, "tabs.onReplaced"),
             (WakeableEvent::ActionClicked, "action.onClicked"),
+            (
+                WakeableEvent::NotificationsClicked,
+                "notifications.onClicked",
+            ),
             (WakeableEvent::CommandsOnCommand, "commands.onCommand"),
             (WakeableEvent::TestMessage, "test.onMessage"),
         ];

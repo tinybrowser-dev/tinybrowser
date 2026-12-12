@@ -14,16 +14,17 @@ use crate::{
     CookieRemoveDetails, CookieSetDetails, CookiesApiCall, CssInjection, Debuggee, DebuggerApiCall,
     DebuggerSession, DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall,
     ExtensionApiReply, ExtensionContext, ExtensionNamespaceApiCall, GetFrameDetails, I18nApiCall,
-    ImageFormat, InjectionTarget, Method, OffscreenApiCall, PermissionsApiCall, PermissionsSet,
-    RegexOptions, RegisteredContentScript, RegisteredUserScript, ResourceType, RunAt,
-    RuntimeApiCall, ScriptInjection, ScriptingApiCall, StorageAccessLevel, StorageApiCall,
-    StorageAreaName, StorageQuery, StructuredValue, StyleOrigin, TabActionCountUpdate,
-    TabCreateProperties, TabGroupCreateProperties, TabGroupMove, TabGroupOptions, TabGroupQuery,
-    TabGroupUpdate, TabGroupsApiCall, TabMessageOptions, TabMoveProperties, TabQuery, TabStatus,
-    TabUpdateProperties, TabsApiCall, TestApiCall, TestMatchRequest, UpdateRuleOptions,
-    UpdateRulesetOptions, UpdateStaticRulesOptions, UserScriptInjection, UserScriptSource,
-    UserScriptWorld, UserScriptsApiCall, WakeableEvent, WebNavigationApiCall, WindowCreateData,
-    WindowState, WindowType, WindowUpdateInfo, WindowsApiCall, World, WorldProperties,
+    ImageFormat, InjectionTarget, Method, NotificationOptions, NotificationsApiCall,
+    OffscreenApiCall, PermissionsApiCall, PermissionsSet, RegexOptions, RegisteredContentScript,
+    RegisteredUserScript, ResourceType, RunAt, RuntimeApiCall, ScriptInjection, ScriptingApiCall,
+    StorageAccessLevel, StorageApiCall, StorageAreaName, StorageQuery, StructuredValue,
+    StyleOrigin, TabActionCountUpdate, TabCreateProperties, TabGroupCreateProperties, TabGroupMove,
+    TabGroupOptions, TabGroupQuery, TabGroupUpdate, TabGroupsApiCall, TabMessageOptions,
+    TabMoveProperties, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall, TestApiCall,
+    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
+    UserScriptInjection, UserScriptSource, UserScriptWorld, UserScriptsApiCall, WakeableEvent,
+    WebNavigationApiCall, WindowCreateData, WindowState, WindowType, WindowUpdateInfo,
+    WindowsApiCall, World, WorldProperties,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -88,6 +89,7 @@ fn parse_call(
         "extension" => parse_extension_namespace(ctx, method, args),
         "commands" => parse_commands(ctx, method, args),
         "action" => parse_action(ctx, method, args),
+        "notifications" => parse_notifications(ctx, method, args),
         "scripting" => parse_scripting(ctx, method, args),
         "userScripts" => parse_user_scripts(ctx, method, args),
         "offscreen" => parse_offscreen(ctx, method, args),
@@ -559,6 +561,30 @@ fn parse_action(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result
         _ => return Err(invalid()),
     };
     Ok(ExtensionApiCall::Action(call))
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/notifications
+fn parse_notifications(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "notifications", method);
+    let call = match method {
+        "create" => NotificationsApiCall::Create {
+            notification_id: optional_string(args.first()),
+            options: args
+                .get(1)
+                .and_then(|value| serde_json::from_value::<NotificationOptions>(value.clone()).ok())
+                .ok_or_else(invalid)?,
+        },
+        "clear" => NotificationsApiCall::Clear {
+            notification_id: string_arg(args, 0).ok_or_else(invalid)?,
+        },
+        "getPermissionLevel" => NotificationsApiCall::GetPermissionLevel,
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::Notifications(call))
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/tabs — a tab, window or frame id is a non-negative integral JavaScript number.

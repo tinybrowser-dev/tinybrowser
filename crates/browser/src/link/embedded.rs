@@ -255,14 +255,24 @@ impl HostClient for EmbeddedClient {
         })
     }
 
-    // https://fetch.spec.whatwg.org/#synchronous-flag — the renderer session and the host share this thread, so a blocking dial can never be settled by the same thread; fail it now instead of waiting out the deadline.
+    // https://fetch.spec.whatwg.org/#synchronous-flag — the renderer session and the host share this thread, so a network blocking dial can never be settled by the same thread; fail it now instead of waiting out the deadline.
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a module worker's blocking import is served from it without a network round trip.
     fn dial_blocking(
         &self,
-        _assignment: RendererAssignmentId,
-        _request: DialRequest,
+        assignment: RendererAssignmentId,
+        request: DialRequest,
         _timeout: std::time::Duration,
     ) -> Result<renderer::DialOutcome, DialFailure> {
-        Err(DialFailure::Connect)
+        if request.url.scheme() != crate::extension::EXTENSION_SCHEME {
+            return Err(DialFailure::Connect);
+        }
+        match self.inner.services.call(
+            assignment,
+            ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
+        ) {
+            Some(ServiceReply::Dial(outcome)) => *outcome,
+            Some(_) | None => Err(DialFailure::Connect),
+        }
     }
 }
 

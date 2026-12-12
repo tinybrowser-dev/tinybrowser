@@ -641,6 +641,7 @@ impl Agent {
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
             owner: request.owner,
+            cors_exempt: request.cors_exempt,
         };
         let mut hop = Hop {
             method: request.method,
@@ -895,7 +896,7 @@ pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + 
 // https://fetch.spec.whatwg.org/#concept-request-response-tainting
 // https://fetch.spec.whatwg.org/#concept-request-tainted-origin
 fn apply_tainting(dial: &Dial<'_>, url: &Url, hop: &mut Hop) -> Result<(), NetError> {
-    let taint = hop_taint(dial.cors, url)?;
+    let taint = hop_taint(dial.cors, dial.cors_exempt, url)?;
     if taint != crate::cors::ResponseType::Basic {
         hop.response_type = taint;
     }
@@ -961,6 +962,8 @@ pub struct Request {
     pub owner: Option<u64>,
     // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
     pub cookie_header: Option<String>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension request with host permission skips the CORS check and keeps a basic response
+    pub cors_exempt: bool,
 }
 
 impl std::fmt::Debug for Request {
@@ -985,6 +988,7 @@ impl std::fmt::Debug for Request {
             .field("overrides", &self.overrides)
             .field("owner", &self.owner)
             .field("cookie_header", &self.cookie_header)
+            .field("cors_exempt", &self.cors_exempt)
             .finish()
     }
 }
@@ -1017,6 +1021,7 @@ impl Request {
             overrides: RequestOverrides::default(),
             owner: None,
             cookie_header: None,
+            cors_exempt: false,
         }
     }
 }
@@ -1210,6 +1215,8 @@ struct Dial<'a> {
     same_site_cookie_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
     owner: Option<u64>,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension request with host permission is not a CORS request at all
+    cors_exempt: bool,
 }
 
 impl Dial<'_> {
@@ -1291,9 +1298,10 @@ impl Hop {
 // https://fetch.spec.whatwg.org/#concept-request-response-tainting
 fn hop_taint(
     settings: &crate::cors::CorsSettings,
+    cors_exempt: bool,
     url: &Url,
 ) -> Result<crate::cors::ResponseType, NetError> {
-    if settings.origin == url.origin() {
+    if settings.origin == url.origin() || cors_exempt {
         return Ok(crate::cors::ResponseType::Basic);
     }
     match settings.mode {
@@ -2137,6 +2145,23 @@ mod transport_port_tests {
             .expect("ACAO admits the response");
         assert_eq!(response.status(), 200);
         assert_eq!(response.response_type(), ResponseType::Cors);
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension origin whose manifest grants the host reads a cross-origin response without Access-Control-Allow-Origin
+    #[tokio::test]
+    async fn an_extension_request_with_host_permission_skips_the_cors_check() {
+        let agent = Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(FakeTransport {
+                allow_origin: None,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+        let mut request = cross_origin_request();
+        request.cors_exempt = true;
+        let response = agent.send(request).await.expect("the host grant admits it");
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.response_type(), ResponseType::Basic);
     }
 
     type ScriptedResponse = (u16, Vec<(&'static str, &'static str)>);

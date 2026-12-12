@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { createServer as createTcpServer, Socket } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -3213,4 +3215,567 @@ try {
       }
     });
   }, 120_000);
+});
+
+const OPENCODE_BROWSE_ID = "mfnicocicmmlkpjnaffgihfjhdgjkdjg";
+const OPENCODE_BROWSE_VERSION = "0.4.0";
+const OPENCODE_BROWSE_MCP_PROTOCOL = "2026-07-28";
+
+function tcpReachable(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new Socket();
+    let settled = false;
+    const finish = (reached: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(reached);
+    };
+    socket.setTimeout(2_000);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.connect(port, host);
+  });
+}
+
+function freeBrowsePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const tryPort = (port: number): void => {
+      if (port > 19997) {
+        reject(new Error("no free browse relay port in 19990..=19997"));
+        return;
+      }
+      const server = createTcpServer();
+      server.once("error", () => tryPort(port + 1));
+      server.listen(port, "127.0.0.1", () => {
+        server.close(() => resolve(port));
+      });
+    };
+    tryPort(19990);
+  });
+}
+
+async function waitForListening(port: number, timeoutMs: number): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!(await tcpReachable("127.0.0.1", port))) {
+    if (performance.now() >= deadline) {
+      throw new Error(`the browse relay never listened on ${port}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+class OutputLines {
+  readonly history: string[] = [];
+  readonly #lines: string[] = [];
+  readonly #waiters: Array<() => void> = [];
+  #closed = false;
+
+  constructor(stream: ReadableStream<Uint8Array>) {
+    this.#read(stream).catch(() => undefined);
+  }
+
+  async #read(stream: ReadableStream<Uint8Array>): Promise<void> {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        for (;;) {
+          const index = buffer.indexOf("\n");
+          if (index < 0) break;
+          this.#push(buffer.slice(0, index));
+          buffer = buffer.slice(index + 1);
+        }
+      }
+    } finally {
+      if (buffer !== "") this.#push(buffer);
+      this.#closed = true;
+      this.#wake();
+    }
+  }
+
+  #push(line: string): void {
+    const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
+    this.history.push(clean);
+    this.#lines.push(clean);
+    this.#wake();
+  }
+
+  #wake(): void {
+    for (const wake of this.#waiters.splice(0)) wake();
+  }
+
+  async next(timeoutMs: number): Promise<string> {
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      const line = this.#lines.shift();
+      if (line !== undefined) return line;
+      if (this.#closed) throw new Error("the process closed its output");
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error("timed out waiting for a line of output");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(remaining, 50));
+        this.#waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+
+  async waitFor(needle: string, timeoutMs: number): Promise<string> {
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      const line = await this.next(Math.max(1, deadline - performance.now()));
+      if (line.includes(needle)) return line;
+      if (performance.now() >= deadline) {
+        throw new Error(
+          `timed out waiting for ${needle}; output:\n${this.history.join("\n")}`,
+        );
+      }
+    }
+  }
+}
+
+function browseEnvironment(home: string, port: number): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined) env[name] = value;
+  }
+  return {
+    ...env,
+    HOME: home,
+    XDG_DATA_HOME: join(home, "data"),
+    XDG_CONFIG_HOME: join(home, "config"),
+    XDG_STATE_HOME: join(home, "state"),
+    XDG_CACHE_HOME: join(home, "cache"),
+    XDG_RUNTIME_DIR: join(home, "run"),
+    OPENCODE_BROWSER_HOME: join(home, "browse"),
+    OPENCODE_BROWSER_PORT: String(port),
+    OPENCODE_BROWSER_AUTOSTART: "0",
+    OPENCODE_BROWSER_AUTO_UPDATE: "off",
+    OPENCODE_BROWSER_UPDATE_CHECK: "0",
+    OPENCODE_BROWSER_FILE_ROOTS: join(home, "files"),
+  };
+}
+
+function installBrowse(home: string): string {
+  const prefix = join(home, "npm");
+  const cached = join(home, "browse-binary");
+  if (existsSync(cached)) return cached;
+  const installed = Bun.spawnSync({
+    cmd: [
+      "npm",
+      "install",
+      "--prefix",
+      prefix,
+      "--no-audit",
+      "--no-fund",
+      "--loglevel=error",
+      `@opencode/browse@${OPENCODE_BROWSE_VERSION}`,
+    ],
+    env: {
+      ...browseEnvironment(home, 19_990),
+      npm_config_cache: join(home, "npm-cache"),
+      npm_config_update_notifier: "false",
+    },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  if (installed.exitCode !== 0) {
+    throw new Error(
+      `npm install @opencode/browse@${OPENCODE_BROWSE_VERSION} failed: ${new TextDecoder().decode(installed.stderr)}`,
+    );
+  }
+  const native = join(
+    prefix,
+    "node_modules/@opencode/browse-linux-x64/bin/browse",
+  );
+  if (existsSync(native)) return native;
+  const launcher = join(prefix, "node_modules/.bin/browse");
+  if (!existsSync(launcher)) {
+    throw new Error("the npm install has no browse executable");
+  }
+  return launcher;
+}
+
+async function downloadBrowseExtension(): Promise<Uint8Array> {
+  const query = encodeURIComponent(`id=${OPENCODE_BROWSE_ID}&uc`);
+  const response = await fetch(
+    `https://clients2.google.com/service/update2/crx?response=redirect&prodversion=125.0&acceptformat=crx2,crx3&x=${query}`,
+    { redirect: "follow" },
+  );
+  if (!response.ok) {
+    throw new Error(`the Chrome Web Store answered ${response.status}`);
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+class BrowseMcpClient {
+  readonly #child: ReturnType<typeof Bun.spawn>;
+  readonly #lines: OutputLines;
+  #nextId = 1;
+
+  constructor(binary: string, env: Record<string, string>) {
+    this.#child = Bun.spawn({
+      cmd: [binary, "mcp"],
+      env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    this.#lines = new OutputLines(this.#child.stdout);
+  }
+
+  meta(): Record<string, unknown> {
+    return {
+      "io.modelcontextprotocol/protocolVersion": OPENCODE_BROWSE_MCP_PROTOCOL,
+      "io.modelcontextprotocol/clientCapabilities": {},
+      "io.modelcontextprotocol/clientInfo": { name: "opencode", version: "wasm-test" },
+    };
+  }
+
+  async request(
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const id = this.#nextId;
+    this.#nextId += 1;
+    this.#child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    await this.#child.stdin.flush();
+    for (;;) {
+      const line = await this.#lines.next(60_000);
+      if (line.trim() === "") continue;
+      let message: Record<string, unknown>;
+      try {
+        message = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (message.id !== id) continue;
+      if (message.error !== undefined) {
+        throw new Error(`${method} failed: ${JSON.stringify(message.error)}`);
+      }
+      return message.result as Record<string, unknown>;
+    }
+  }
+
+  async call(tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const result = await this.request("tools/call", {
+      name: tool,
+      arguments: args,
+      _meta: this.meta(),
+    });
+    if (result.isError === true) {
+      throw new Error(`${tool} failed: ${JSON.stringify(result)}`);
+    }
+    return result;
+  }
+
+  async text(tool: string, args: Record<string, unknown>): Promise<string> {
+    const result = await this.call(tool, args);
+    const content = result.content as Array<Record<string, unknown>> | undefined;
+    const text = content?.[0]?.text;
+    if (typeof text !== "string") {
+      throw new Error(`${tool} returned no text: ${JSON.stringify(result)}`);
+    }
+    return text;
+  }
+
+  async json(tool: string, args: Record<string, unknown>): Promise<Record<string, any>> {
+    return JSON.parse(await this.text(tool, args)) as Record<string, any>;
+  }
+
+  dispose(): void {
+    this.#child.kill();
+  }
+}
+
+function snapshotRef(snapshot: string, needle: string): string {
+  const line = snapshot
+    .split("\n")
+    .find((candidate) => candidate.includes(needle));
+  if (line === undefined) throw new Error(`no ${needle} in the snapshot:\n${snapshot}`);
+  const start = line.indexOf("[ref=");
+  if (start < 0) throw new Error(`no ref on the ${needle} line: ${line}`);
+  const rest = line.slice(start + 5);
+  const end = rest.indexOf("]");
+  if (end < 0) throw new Error(`an unterminated ref on the ${needle} line: ${line}`);
+  return rest.slice(0, end);
+}
+
+function startMcpTarget(): { baseUrl: string; apiHits: () => number; stop: () => void } {
+  let apiHits = 0;
+  const page = `<!doctype html><title>Browse MCP target</title>
+<h1>Browse MCP target</h1>
+<label>Your name <input id="name" aria-label="Your name"></label>
+<button id="save" type="button">Save answer</button>
+<p id="api">loading</p>
+<p id="out"></p>
+<script>
+  document.getElementById('save').addEventListener('click', () => {
+    document.getElementById('out').textContent = 'saved ' + document.getElementById('name').value;
+  });
+  fetch('/api/data').then((response) => response.json()).then((data) => {
+    document.getElementById('api').textContent = data.value;
+  });
+</script>`;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/data") {
+        apiHits += 1;
+        return new Response(JSON.stringify({ value: "from the api" }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(page, { headers: { "content-type": "text/html" } });
+    },
+  });
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}/`,
+    apiHits: () => apiHits,
+    stop: () => {
+      server.stop(true);
+    },
+  };
+}
+
+async function pollMcp<T>(
+  produce: () => Promise<T>,
+  done: (value: T) => boolean,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  const deadline = performance.now() + timeoutMs;
+  let last: T | undefined;
+  let failure: unknown;
+  while (performance.now() < deadline) {
+    try {
+      last = await produce();
+      failure = undefined;
+      if (done(last)) return last;
+    } catch (error) {
+      failure = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(
+    `timed out waiting for ${label}: ${failure === undefined ? JSON.stringify(last) : String(failure)}`,
+  );
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger — the OpenCode Browse extension pairs with the pinned npm relay and its MCP server drives the browser through chrome.debugger, so the wasm browser has to answer the CDP the relay sends and serve a real page.
+describe("live Wasm OpenCode Browse", () => {
+  test(
+    "pairs with the browse relay and drives a page through MCP",
+    async () => {
+      if (!(await tcpReachable("clients2.google.com", 443))) {
+        console.log(
+          "skipping the live Wasm OpenCode Browse flow: clients2.google.com:443 is unreachable",
+        );
+        return;
+      }
+      if (!(await tcpReachable("registry.npmjs.org", 443))) {
+        console.log(
+          "skipping the live Wasm OpenCode Browse flow: registry.npmjs.org:443 is unreachable",
+        );
+        return;
+      }
+
+      const home = mkdtempSync(join(tmpdir(), "tinybrowser-wasm-browse-"));
+      for (const directory of ["data", "config", "state", "cache", "run", "files", "browse"]) {
+        mkdirSync(join(home, directory), { recursive: true });
+      }
+      let serve: ReturnType<typeof Bun.spawn> | undefined;
+      let pair: ReturnType<typeof Bun.spawn> | undefined;
+      let mcp: BrowseMcpClient | undefined;
+      let browser: TinyBrowser | undefined;
+      let target: ReturnType<typeof startMcpTarget> | undefined;
+      let pumping = false;
+      let pumpTask: Promise<void> | undefined;
+      try {
+        const binary = installBrowse(home);
+        const port = await freeBrowsePort();
+        const env = browseEnvironment(home, port);
+        serve = Bun.spawn({
+          cmd: [binary, "serve"],
+          env,
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+        await waitForListening(port, 60_000);
+
+        pair = Bun.spawn({
+          cmd: [binary, "pair", "--wait-seconds", "180"],
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "ignore",
+        });
+        const pairLines = new OutputLines(pair.stdout);
+        const codeLine = await pairLines.waitFor("Pairing code: ", 90_000);
+        const code = /[0-9A-Z]{4}-[0-9A-Z]{4}/.exec(codeLine)?.[0];
+        if (code === undefined) {
+          throw new Error(`no pairing code in ${JSON.stringify(codeLine)}`);
+        }
+
+        const archive = await downloadBrowseExtension();
+        browser = await createTinyBrowser({
+          instantiate,
+          module: createNodeModuleLoader(
+            join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
+          ),
+          wasi: createNodeWasi(),
+          transport: createNodeTransport(),
+          loadFonts: async () => [readFileSync(FONT_PATH)],
+        });
+        const extension = browser.installExtension(
+          { type: "archive", bytes: archive },
+          { grant: "declared" },
+        );
+        expect(extension.id).toBe(OPENCODE_BROWSE_ID);
+        expect(extension.version).toBe(OPENCODE_BROWSE_VERSION);
+        expect(extension.source).toBe("archive");
+
+        const context = browser.createUserContext();
+        const tab = context.createTab();
+        const onboarding = await tab.navigate(
+          `chrome-extension://${extension.id}/onboarding.html#code=${code}&port=${port}`,
+          { waitUntil: "load" },
+        );
+        expect(onboarding.ok).toBe(true);
+
+        let paired = false;
+        void pairLines.waitFor("✓ Paired", 180_000).then(
+          () => {
+            paired = true;
+          },
+          () => {},
+        );
+        const pairingDeadline = performance.now() + 180_000;
+        while (!paired) {
+          if (performance.now() >= pairingDeadline) {
+            throw new Error(
+              `the browse relay never paired; output:\n${pairLines.history.join("\n")}`,
+            );
+          }
+          browser.step();
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+
+        pumping = true;
+        pumpTask = (async () => {
+          while (pumping && browser !== undefined) {
+            browser.step();
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+        })();
+
+        mcp = new BrowseMcpClient(binary, env);
+        const discover = await mcp.request("server/discover", {
+          _meta: mcp.meta(),
+        });
+        expect(discover.resultType).toBe("complete");
+        const tools = await mcp.request("tools/list", { _meta: mcp.meta() });
+        const names = (tools.tools as Array<{ name: string }>).map(
+          (tool) => tool.name,
+        );
+        for (const tool of [
+          "navigate",
+          "snapshot",
+          "click",
+          "type",
+          "screenshot",
+          "network",
+          "eval",
+        ]) {
+          expect(names).toContain(tool);
+        }
+
+        const status = await pollMcp(
+          () => mcp!.json("status", {}),
+          (value) => value.connected === true,
+          60_000,
+          "the paired browse extension",
+        );
+        expect(status.pairingState).toBe("connected");
+
+        target = startMcpTarget();
+        const pageUrl = target.baseUrl;
+        const opened = await mcp.json("navigate", { url: pageUrl });
+        expect(typeof opened.tab).toBe("number");
+        expect(opened.url).toBe(pageUrl);
+        const page = opened.tab;
+
+        const network = await mcp.json("network", {
+          tab: page,
+          action: "start",
+          urlFilter: "/api/",
+        });
+        expect(network.active).toBe(true);
+        const reloaded = await mcp.json("navigate", { tab: page, url: pageUrl });
+        expect(reloaded.tab).toBe(page);
+        const captured = await mcp.json("network", { tab: page, action: "stop" });
+        const exchanges = captured.exchanges as Array<Record<string, any>>;
+        const api = exchanges.find((exchange) =>
+          String(exchange.request?.url ?? "").endsWith("/api/data"),
+        );
+        expect(api?.response?.status).toBe(200);
+
+        const snapshot = await mcp.text("snapshot", { tab: page });
+        expect(snapshot).toContain("Browse MCP target");
+        const name = snapshotRef(snapshot, '"Your name"');
+        const save = snapshotRef(snapshot, '"Save answer"');
+        await mcp.json("type", { tab: page, ref: name, text: "Ada" });
+        await mcp.json("click", { tab: page, ref: save });
+
+        const state = await pollMcp(
+          () =>
+            mcp!.json("eval", {
+              tab: page,
+              expression:
+                "({out: document.getElementById('out').textContent, name: document.getElementById('name').value, api: document.getElementById('api').textContent})",
+              world: "main",
+            }),
+          (value) => value.out === "saved Ada",
+          30_000,
+          "the clicked button",
+        );
+        expect(state.name).toBe("Ada");
+        expect(state.api).toBe("from the api");
+        expect(target.apiHits()).toBeGreaterThanOrEqual(2);
+
+        const shot = await mcp.call("screenshot", { tab: page, format: "png" });
+        const content = shot.content as Array<Record<string, unknown>>;
+        const image = content.find((item) => item.type === "image");
+        expect(image?.mimeType).toBe("image/png");
+        const bytes = Buffer.from(String(image?.data ?? ""), "base64");
+        expect(bytes.subarray(0, 4)).toEqual(
+          Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+        );
+
+        const closed = await mcp.json("tabs", { action: "close", tab: page });
+        expect(Array.isArray(closed.closed)).toBe(true);
+        expect((closed.closed as unknown[]).length).toBeGreaterThan(0);
+      } finally {
+        pumping = false;
+        if (pumpTask !== undefined) await pumpTask;
+        mcp?.dispose();
+        pair?.kill();
+        serve?.kill();
+        browser?.dispose();
+        target?.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    300_000,
+  );
 });
