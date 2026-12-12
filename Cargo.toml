@@ -269,6 +269,17 @@ opt-level = 2
 [profile.dev.package.panic_abort]
 opt-level = 2
 
+# QuickJS's C comes from rquickjs-sys through `cc`, which reads this package's
+# `opt-level`. At 0 every interpreted step runs unoptimized and each JS frame's
+# C frame is larger, so a page near the 512 KiB `MAX_RUNTIME_STACK` budget
+# overflows it: the OpenCode Browse onboarding bundle (relay-form, Solid) threw
+# `RangeError: Maximum call stack size exceeded` while evaluating its module,
+# before pairing, under `tools/check asan`. At 2 the same bundle renders under
+# ASan and pairs in 10.8 s, and the browser test finishes in 17.1 s instead of
+# timing out at 180 s.
+[profile.dev.package.rquickjs-sys]
+opt-level = 2
+
 # ─── WPT profile ──────────────────────────────────────────────────────────────
 # Conformance runs measure the engine against testharness file timeouts, and
 # the per-push wall clock is CPU-bound. Build time is excluded from that
@@ -283,6 +294,10 @@ debug-assertions = false
 overflow-checks = false
 lto = "thin"
 debug = 1
+
+# WPT does not inherit the dev package override, and keeps its global 3.
+[profile.wpt.package.rquickjs-sys]
+opt-level = 3
 
 # ─── ASan profile ─────────────────────────────────────────────────────────────
 # AddressSanitizer's `detect_stack_use_after_return` keeps stack locals in a
@@ -308,4 +323,11 @@ opt-level = 2
 [profile.asan.package.alloc]
 opt-level = 2
 [profile.asan.package.panic_abort]
+opt-level = 2
+
+# The sanitizer lane repeats the QuickJS C level for the same reason as dev,
+# and more so: AddressSanitizer's redzones inflate those frames again, which is
+# why the Browse onboarding bundle overflowed the 512 KiB stack budget here and
+# not in dev.
+[profile.asan.package.rquickjs-sys]
 opt-level = 2
