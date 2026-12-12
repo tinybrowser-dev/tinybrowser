@@ -2358,6 +2358,26 @@ impl JsRealm {
             "__tbCryptoVerifyEcdsaP256",
             crate::js::host_fn::function(ctx, 4, wrap_crypto_verify_ecdsa_p256)?,
         )?;
+        host.set(
+            "__tbCryptoGenerateEcdhP256",
+            crate::js::host_fn::function(ctx, 0, wrap_crypto_generate_ecdh_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoImportEcdhP256",
+            crate::js::host_fn::function(ctx, 1, wrap_crypto_import_ecdh_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoEcdhDeriveP256",
+            crate::js::host_fn::function(ctx, 2, wrap_crypto_derive_ecdh_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoHmacSha256",
+            crate::js::host_fn::function(ctx, 2, wrap_crypto_hmac_sha256)?,
+        )?;
+        host.set(
+            "__tbCryptoPbkdf2Sha256",
+            crate::js::host_fn::function(ctx, 4, wrap_crypto_pbkdf2_sha256)?,
+        )?;
         Ok(())
     }
 
@@ -3207,7 +3227,7 @@ fn crypto_digest<'js>(
     TypedArray::new(ctx, digest)
 }
 
-// https://w3c.github.io/webcrypto/#SubtleCrypto-method-importKey — this engine only imports ECDSA P-256 public keys, the one algorithm its verify supports.
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-importKey — ECDSA and ECDH share the SEC1 raw and SPKI public key formats.
 fn crypto_import_ecdsa_p256<'js>(
     ctx: Ctx<'js>,
     format: String,
@@ -3252,6 +3272,108 @@ fn crypto_verify_ecdsa_p256(
         _ => return Err(Exception::throw_range(&ctx, "unsupported hash algorithm")),
     };
     Ok(key.verify_prehash(&digest, &signature).is_ok())
+}
+
+// https://w3c.github.io/webcrypto/#ecdh-operations-generate-key — the P-256 private scalar followed by its uncompressed SEC1 public key.
+fn crypto_generate_ecdh_p256<'js>(ctx: Ctx<'js>) -> rquickjs::Result<TypedArray<'js, u8>> {
+    loop {
+        let mut scalar = [0_u8; 32];
+        getrandom::fill(&mut scalar)
+            .map_err(|error| Exception::throw_internal(&ctx, &error.to_string()))?;
+        let Ok(secret) = p256::SecretKey::from_slice(&scalar) else {
+            continue;
+        };
+        let public = p256::Sec1Point::from(secret.public_key());
+        let mut bytes = scalar.to_vec();
+        bytes.extend_from_slice(public.as_ref());
+        return TypedArray::new(ctx, bytes);
+    }
+}
+
+// https://w3c.github.io/webcrypto/#ecdh-operations-import-key
+fn crypto_import_ecdh_p256<'js>(
+    ctx: Ctx<'js>,
+    data: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let bytes = crate::js::bindings::buffer_source_copy(&data);
+    let key = p256::PublicKey::from_sec1_bytes(&bytes)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid raw public key"))?;
+    TypedArray::new(ctx, p256::Sec1Point::from(key).as_ref().to_vec())
+}
+
+// https://w3c.github.io/webcrypto/#ecdh-operations-derive-bits — the shared secret is the x-coordinate of the P-256 point.
+fn crypto_derive_ecdh_p256<'js>(
+    ctx: Ctx<'js>,
+    private_key: TypedArray<'js, u8>,
+    public_key: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let private = crate::js::bindings::buffer_source_copy(&private_key);
+    let public = crate::js::bindings::buffer_source_copy(&public_key);
+    let secret = p256::SecretKey::from_slice(&private)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid private key"))?;
+    let peer = p256::PublicKey::from_sec1_bytes(&public)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid public key"))?;
+    let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+    TypedArray::new(ctx, shared.raw_secret_bytes().to_vec())
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(message);
+    mac.finalize().into_bytes().to_vec()
+}
+
+// https://w3c.github.io/webcrypto/#hmac-operations-sign
+fn crypto_hmac_sha256<'js>(
+    ctx: Ctx<'js>,
+    key: TypedArray<'js, u8>,
+    data: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let key = crate::js::bindings::buffer_source_copy(&key);
+    let data = crate::js::bindings::buffer_source_copy(&data);
+    TypedArray::new(ctx, hmac_sha256(&key, &data))
+}
+
+// https://w3c.github.io/webcrypto/#pbkdf2-operations-derive-bits
+// https://www.rfc-editor.org/rfc/rfc8018#section-5.2
+fn crypto_pbkdf2_sha256<'js>(
+    ctx: Ctx<'js>,
+    password: TypedArray<'js, u8>,
+    salt: TypedArray<'js, u8>,
+    iterations: u32,
+    length: u32,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    if iterations == 0 {
+        return Err(Exception::throw_range(&ctx, "iterations must be positive"));
+    }
+    if length == 0 || length > 1024 * 1024 {
+        return Err(Exception::throw_range(&ctx, "derived key length is out of range"));
+    }
+    let password = crate::js::bindings::buffer_source_copy(&password);
+    let salt = crate::js::bindings::buffer_source_copy(&salt);
+    let length = usize::try_from(length)
+        .map_err(|_| Exception::throw_range(&ctx, "derived key length is out of range"))?;
+    let mut output = Vec::with_capacity(length);
+    let blocks = length.div_ceil(32);
+    for block in 1..=blocks {
+        let index = u32::try_from(block)
+            .map_err(|_| Exception::throw_range(&ctx, "derived key length is out of range"))?;
+        let mut input = salt.clone();
+        input.extend_from_slice(&index.to_be_bytes());
+        let mut current = hmac_sha256(&password, &input);
+        let mut accumulated = current.clone();
+        for _ in 1..iterations {
+            current = hmac_sha256(&password, &current);
+            for (target, byte) in accumulated.iter_mut().zip(current.iter()) {
+                *target ^= byte;
+            }
+        }
+        output.extend_from_slice(&accumulated);
+    }
+    output.truncate(length);
+    TypedArray::new(ctx, output)
 }
 
 // https://drafts.csswg.org/resize-observer/#html-event-loop
@@ -4705,6 +4827,11 @@ crate::js::host_fn::host_fn!(wrap_random_bytes = random_bytes(ctx, length: usize
 crate::js::host_fn::host_fn!(wrap_crypto_digest = crypto_digest(ctx, algorithm: String, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
 crate::js::host_fn::host_fn!(wrap_crypto_import_ecdsa_p256 = crypto_import_ecdsa_p256(ctx, format: String, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
 crate::js::host_fn::host_fn!(wrap_crypto_verify_ecdsa_p256 = crypto_verify_ecdsa_p256(ctx, public_key: TypedArray<'js, u8>, hash: String, signature: TypedArray<'js, u8>, data: TypedArray<'js, u8>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_crypto_generate_ecdh_p256 = crypto_generate_ecdh_p256(ctx) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_import_ecdh_p256 = crypto_import_ecdh_p256(ctx, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_derive_ecdh_p256 = crypto_derive_ecdh_p256(ctx, private_key: TypedArray<'js, u8>, public_key: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_hmac_sha256 = crypto_hmac_sha256(ctx, key: TypedArray<'js, u8>, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_pbkdf2_sha256 = crypto_pbkdf2_sha256(ctx, password: TypedArray<'js, u8>, salt: TypedArray<'js, u8>, iterations: u32, length: u32) -> try TypedArray<'js, u8>);
 crate::js::host_fn::host_fn!(wrap_cookie_averse = cookie_averse(ctx, document: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_window_global = window_global(ctx, window: u64) -> try Option<Object<'js>>);
 crate::js::host_fn::host_fn!(wrap_window_document = window_document(ctx, window: u64) -> try Value<'js>);
