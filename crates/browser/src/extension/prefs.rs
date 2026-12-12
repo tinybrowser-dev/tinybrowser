@@ -151,6 +151,7 @@ pub(crate) fn event_listener_name(event: &ExtensionApiEvent) -> Option<WakeableE
         },
         ExtensionApiEvent::Windows(_) => Some(WakeableEvent::WindowsFocusChanged),
         ExtensionApiEvent::Action(_) => Some(WakeableEvent::ActionClicked),
+        ExtensionApiEvent::Notifications(_) => Some(WakeableEvent::NotificationsClicked),
         // https://developer.chrome.com/docs/extensions/reference/api/scripting — a pending result is delivered to a running worker without a registered listener, so this name only feeds the persisted-listener lookup.
         ExtensionApiEvent::Scripting(_) => Some(WakeableEvent::RuntimeMessage),
         ExtensionApiEvent::Debugger(event) => Some(match event {

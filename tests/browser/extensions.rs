@@ -5560,7 +5560,7 @@ fn denied_files() -> FileMap {
         &mut files,
         "manifest.json",
         br#"{"manifest_version": 3, "name": "Denied Extension", "version": "1.0",
-            "permissions": ["debugger", "webNavigation", "cookies", "tabGroups"]}"#,
+            "permissions": ["debugger", "webNavigation", "cookies", "tabGroups", "notifications"]}"#,
     );
     insert(
         &mut files,
@@ -5598,11 +5598,89 @@ fn a_namespace_the_manifest_does_not_declare_is_absent() {
     let types = evaluate(
         &mut client,
         &extension,
-        "['debugger', 'webNavigation', 'cookies', 'tabGroups'].map(name => typeof chrome[name])",
+        "['debugger', 'webNavigation', 'cookies', 'tabGroups', 'notifications'].map(name => typeof chrome[name])",
     );
     assert_eq!(
         types,
-        json!(["undefined", "undefined", "undefined", "undefined"]),
+        json!(["undefined", "undefined", "undefined", "undefined", "undefined"]),
         "an undeclared namespace is not installed"
+    );
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/notifications — an extension that declares the permission creates, names and clears notifications, and nothing outlives its clear.
+#[test]
+fn the_notifications_namespace_creates_and_clears_notifications() {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Notification Extension", "version": "1.0",
+            "permissions": ["notifications"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Notification page</title>",
+    );
+    let mut fixture = Fixture::new("tinybrowser-extension-notifications");
+    let id = install_with(
+        &fixture,
+        files,
+        GrantedPermissions::new([Permission::Notifications], []),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let page = format!("chrome-extension://{id}/page.html");
+    let extension = load_page(&mut client, &page, Duration::from_secs(10));
+    let results = evaluate(
+        &mut client,
+        &extension,
+        r#"(async () => {
+          const results = [];
+          results.push(await chrome.notifications.getPermissionLevel());
+          const generated = await chrome.notifications.create({
+            type: 'basic', iconUrl: chrome.runtime.getURL('icon.png'),
+            title: 'Browse', message: 'An agent needs you', contextMessage: 'sign in',
+            requireInteraction: true, priority: 2,
+          });
+          results.push(typeof generated === 'string' && generated.length > 0);
+          results.push(await chrome.notifications.clear(generated));
+          results.push(await chrome.notifications.clear(generated));
+          const named = await chrome.notifications.create('browse-1', {
+            type: 'basic', iconUrl: chrome.runtime.getURL('icon.png'),
+            title: 'Browse', message: 'Named',
+          });
+          results.push(named);
+          results.push(await chrome.notifications.clear(named));
+          const listener = () => {};
+          chrome.notifications.onClicked.addListener(listener);
+          results.push(chrome.notifications.onClicked.hasListener(listener));
+          try {
+            await chrome.notifications.create({
+              type: 'basic', iconUrl: '', title: 'Browse', message: 'Missing icon',
+            });
+            results.push('no throw');
+          } catch (error) {
+            results.push(error.message.includes('iconUrl'));
+          }
+          return JSON.stringify(results);
+        })()"#,
+    );
+    let results: Vec<serde_json::Value> = serde_json::from_str(results.as_str().expect("JSON text"))
+        .expect("notification results");
+    assert_eq!(
+        results,
+        vec![
+            json!("granted"),
+            json!(true),
+            json!(true),
+            json!(false),
+            json!("browse-1"),
+            json!(true),
+            json!(true),
+            json!(true),
+        ],
+        "notifications answer as Chrome does"
     );
 }
