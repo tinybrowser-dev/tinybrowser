@@ -681,6 +681,7 @@
     WINDOW_ID_NONE: -1,
     WINDOW_ID_CURRENT: -2,
     onFocusChanged: new ChromeEvent('windows.onFocusChanged'),
+    onRemoved: new ChromeEvent('windows.onRemoved'),
     get(windowId, getInfo, callback) {
       if (typeof getInfo === 'function') {
         callback = getInfo;
@@ -1913,6 +1914,9 @@
         return;
       case 'windows.focusChanged':
         if (chrome.windows !== undefined) dispatch(windows.onFocusChanged, [event.windowId]);
+        return;
+      case 'windows.removed':
+        if (chrome.windows !== undefined) dispatch(windows.onRemoved, [event.windowId]);
         return;
       case 'action.clicked':
         if (chrome.action !== undefined) dispatch(action.onClicked, [event.tab]);
