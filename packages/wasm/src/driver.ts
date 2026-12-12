@@ -1,4 +1,4 @@
-import type { Socket as CdpSocket } from "effect/socket/Socket";
+import type { Socket as EffectSocket } from "effect/socket/Socket";
 
 import {
   cookieFromWit,
@@ -10,6 +10,7 @@ import {
 } from "./state.js";
 import { CdpAdapter, CdpSession } from "./cdp.js";
 import { createCdpSocket } from "./cdp-socket.js";
+import { createBidiSocket } from "./bidi-socket.js";
 import { BrowserDisposedError, DomNodeError, resourceDispose } from "./types.js";
 import type {
   AxNode,
@@ -787,9 +788,14 @@ export class TinyBrowser {
     return new CdpSession(this.#protocolSurface().createCdpSession(targetTab));
   }
 
-  cdpSocket(targetTab?: bigint): CdpSocket {
+  cdpSocket(targetTab?: bigint): EffectSocket {
     this.#assertLive();
     return createCdpSocket(this, targetTab);
+  }
+
+  bidiSocket(): EffectSocket {
+    this.#assertLive();
+    return createBidiSocket(this);
   }
 
   createWebDriverSession(wsBaseUrl?: string): WebDriverCore {
