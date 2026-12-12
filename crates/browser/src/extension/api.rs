@@ -5481,7 +5481,8 @@ mod tests {
                     keys: None,
                 }),
             )),
-            StructuredValue::Number(18.0)
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/storage/settings_storage_quota_enforcer.cc — an item costs its key length plus its JSON length, and the integral number 2 serializes as "2".
+            StructuredValue::Number(16.0)
         );
         value(api.dispatch(
             &caller,
