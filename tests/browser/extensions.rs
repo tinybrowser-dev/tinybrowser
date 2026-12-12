@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser::{
-    Browser, BrowserConfig, BrowserOptions, ExtensionInstallSource, FontConfig, GrantedPermissions,
-    InstallLifetime, NativeOptions, ProcessCarrier, ProcessCarrierOptions, Profile,
-    ProfilePersistence, RendererSandbox, TransportConfig,
+    Browser, BrowserConfig, BrowserOptions, ExtensionInstallError, ExtensionInstallSource,
+    FontConfig, GrantedPermissions, InstallLifetime, NativeOptions, ProcessCarrier,
+    ProcessCarrierOptions, Profile, ProfilePersistence, RendererSandbox, TransportConfig,
 };
 use extensions::{ExtensionId, FileMap, MatchPattern, PackagePath, Permission, UnpackedRootPath};
 use logging::Level;
@@ -56,11 +56,19 @@ fn install(fixture: &Fixture) -> ExtensionId {
 }
 
 fn install_with(fixture: &Fixture, files: FileMap, granted: GrantedPermissions) -> ExtensionId {
+    try_install_with(fixture, files, granted).expect("install")
+}
+
+fn try_install_with(
+    fixture: &Fixture,
+    files: FileMap,
+    granted: GrantedPermissions,
+) -> Result<ExtensionId, ExtensionInstallError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime");
-    let id = runtime.block_on(async {
+    let result = runtime.block_on(async {
         let browser = Browser::new(BrowserOptions {
             config: BrowserConfig {
                 profile: Profile::default_named(),
@@ -85,16 +93,15 @@ fn install_with(fixture: &Fixture, files: FileMap, granted: GrantedPermissions) 
             root_path_for_id: UnpackedRootPath::new(ROOT.into()).expect("root"),
             files,
         };
-        let id = browser
+        let installed = browser
             .handle()
             .install_extension(source, granted, InstallLifetime::Persistent)
-            .await
-            .expect("install");
+            .await;
         browser.close().await.expect("close");
-        id
+        installed
     });
     drop(runtime);
-    id
+    result
 }
 
 fn api_files() -> FileMap {
@@ -3519,4 +3526,569 @@ fn offscreen_a_document_is_hidden_answers_messages_and_closes_with_the_extension
     );
     assert_eq!(closed["open"], json!(false));
     assert_eq!(closed["refused"], json!("No current offscreen document."));
+}
+
+fn debugger_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Debugger Extension", "version": "1.0",
+            "permissions": ["debugger"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Debugger page</title>",
+    );
+    files
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger — an extension speaks CDP to the tab through the browser's own session, one client per target.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the protocol walk reads as one ordered script from targets to detach"
+)]
+fn the_debugger_namespace_drives_a_tab_through_the_protocol() {
+    let mut fixture = Fixture::new("tinybrowser-extension-debugger");
+    let id = install_with(
+        &fixture,
+        debugger_files(),
+        GrantedPermissions::new([Permission::Debugger], []),
+    );
+    fixture.spawn_daemon_args(&["--no-sandbox"], &[]);
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><title>Debug target</title><p>target</p>",
+            ),
+        )],
+        None,
+    );
+    let web = format!("http://{}/", server.address());
+    let _web_session = load_page(&mut client, &web, Duration::from_secs(10));
+    let page = format!("chrome-extension://{id}/page.html");
+    let extension = load_page(&mut client, &page, Duration::from_secs(10));
+
+    let targets = evaluate(
+        &mut client,
+        &extension,
+        "(async () => await chrome.debugger.getTargets())()",
+    );
+    let target = targets
+        .as_array()
+        .expect("target list")
+        .iter()
+        .find(|target| target["url"].as_str() == Some(web.as_str()))
+        .expect("the page target");
+    assert!(
+        target["tabId"].is_i64(),
+        "getTargets names the live page target: {targets}"
+    );
+    let tab_id = target["tabId"].as_i64().expect("tab id");
+
+    let attached = evaluate(
+        &mut client,
+        &extension,
+        &format!(r"(async () => await chrome.debugger.attach({{tabId: {tab_id}}}, '1.3'))()"),
+    );
+    assert_eq!(attached, json!({}));
+    let again = evaluate(
+        &mut client,
+        &extension,
+        &format!(
+            r"(async () => await chrome.debugger.attach({{tabId: {tab_id}}}, '1.3')
+                .then(() => null, error => error.message))()"
+        ),
+    );
+    assert_eq!(
+        again,
+        json!(format!(
+            "Another debugger is already attached to the tab with id: {tab_id}."
+        )),
+        "one target accepts one debugger client"
+    );
+
+    let info = evaluate(
+        &mut client,
+        &extension,
+        &format!(
+            r"(async () => await chrome.debugger.sendCommand({{tabId: {tab_id}}}, 'Target.getTargetInfo'))()"
+        ),
+    );
+    assert_eq!(
+        info["targetInfo"]["targetId"],
+        json!(tab_id.to_string()),
+        "the command answers from the target's own session"
+    );
+
+    let evaluated = evaluate(
+        &mut client,
+        &extension,
+        &format!(
+            r"(async () => await chrome.debugger.sendCommand({{tabId: {tab_id}}},
+                'Runtime.evaluate', {{expression: '6 * 7', returnByValue: true}}))()"
+        ),
+    );
+    assert_eq!(evaluated["result"]["value"], json!(42));
+
+    let unsupported = evaluate(
+        &mut client,
+        &extension,
+        &format!(
+            r"(async () => await chrome.debugger.attach({{tabId: {tab_id}}}, '9.9')
+                .then(() => null, error => error.message))()"
+        ),
+    );
+    assert_eq!(
+        unsupported,
+        json!("Requested protocol version is not supported: 9.9.")
+    );
+
+    let loaded = evaluate(
+        &mut client,
+        &extension,
+        &format!(
+            r"(async () => {{
+  const loaded = new Promise(resolve => {{
+    const listener = (source, method, params) => {{
+      if (method !== 'Page.loadEventFired') {{
+        return;
+      }}
+      chrome.debugger.onEvent.removeListener(listener);
+      resolve({{source, method, params}});
+    }};
+    chrome.debugger.onEvent.addListener(listener);
+  }});
+  await chrome.debugger.sendCommand({{tabId: {tab_id}}}, 'Page.enable');
+  await chrome.debugger.sendCommand({{tabId: {tab_id}}}, 'Page.reload');
+  return Promise.race([loaded, new Promise(resolve => setTimeout(() => resolve(null), 5000))]);
+}})()"
+        ),
+    );
+    assert_eq!(loaded["method"], json!("Page.loadEventFired"));
+    assert_eq!(loaded["source"]["tabId"], json!(tab_id));
+    assert!(loaded["params"]["timestamp"].is_number());
+
+    let detached = evaluate(
+        &mut client,
+        &extension,
+        &format!(r"(async () => await chrome.debugger.detach({{tabId: {tab_id}}}))()"),
+    );
+    assert_eq!(detached, json!({}));
+    let after_detach = evaluate(
+        &mut client,
+        &extension,
+        &format!(
+            r"(async () => await chrome.debugger.sendCommand({{tabId: {tab_id}}},
+                'Runtime.evaluate', {{expression: '1'}}).then(() => null, error => error.message))()"
+        ),
+    );
+    assert_eq!(
+        after_detach,
+        json!(format!(
+            "Debugger is not attached to the tab with id: {tab_id}."
+        )),
+        "a detached session answers no more commands"
+    );
+
+    let missing = evaluate(
+        &mut client,
+        &extension,
+        "(async () => await chrome.debugger.attach({tabId: 999999}, '1.3').then(() => null, error => error.message))()",
+    );
+    assert_eq!(missing, json!("No tab with given id 999999."));
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the events the extension hears follow the frame tree.
+fn navigation_probe() -> String {
+    r"(() => {
+  globalThis.__nav = [];
+  for (const name of [
+    'onBeforeNavigate', 'onCommitted', 'onDOMContentLoaded', 'onCompleted',
+    'onErrorOccurred', 'onHistoryStateUpdated', 'onReferenceFragmentUpdated',
+    'onCreatedNavigationTarget',
+  ]) {
+    chrome.webNavigation[name].addListener(details => {
+      globalThis.__nav.push({name, details});
+    });
+  }
+  return true;
+})()"
+        .to_owned()
+}
+
+fn navigation_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Navigation Extension", "version": "1.0",
+            "permissions": ["webNavigation"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Navigation page</title>",
+    );
+    files
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the frame tree the events describe is the tree the query API returns.
+#[test]
+fn web_navigation_reports_frames_and_answers_queries_from_the_same_state() {
+    let mut fixture = Fixture::new("tinybrowser-extension-web-navigation");
+    let id = install_with(
+        &fixture,
+        navigation_files(),
+        GrantedPermissions::new(
+            [Permission::WebNavigation],
+            [MatchPattern::parse("<all_urls>").expect("pattern")],
+        ),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let page = format!("chrome-extension://{id}/page.html");
+    let extension = load_page(&mut client, &page, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(&mut client, &extension, &navigation_probe()),
+        json!(true)
+    );
+
+    let server = TestServer::start(
+        vec![(
+            "/first",
+            ok(
+                "text/html",
+                b"<!doctype html><title>First</title><p>first</p>",
+            ),
+        )],
+        None,
+    );
+    let web = format!("http://{}/first", server.address());
+    let _web_session = load_page(&mut client, &web, Duration::from_secs(10));
+
+    let committed = poll_until("a committed navigation", || {
+        let value = evaluate(
+            &mut client,
+            &extension,
+            "(() => { const entry = globalThis.__nav.find(entry => entry.name === 'onCommitted'); return entry ? entry.details : null; })()",
+        );
+        value.is_object().then_some(value)
+    });
+    let completed = poll_until("a completed navigation", || {
+        let value = evaluate(
+            &mut client,
+            &extension,
+            "(() => { const entry = globalThis.__nav.find(entry => entry.name === 'onCompleted'); return entry ? entry.details : null; })()",
+        );
+        value.is_object().then_some(value)
+    });
+    assert_eq!(committed["url"], json!(web));
+    assert_eq!(committed["frameId"], json!(0));
+    assert_eq!(completed["url"], json!(web));
+    assert_eq!(
+        completed["documentId"], committed["documentId"],
+        "one document across the event steps"
+    );
+    let before = evaluate(
+        &mut client,
+        &extension,
+        "(() => { const entry = globalThis.__nav.find(entry => entry.name === 'onBeforeNavigate'); return entry ? entry.details.url : null; })()",
+    );
+    assert_eq!(before, json!(web));
+
+    let tab_id = completed["tabId"].as_i64().expect("tab id");
+    let mut query = |script: String| evaluate(&mut client, &extension, &script);
+    let frames = query(format!(
+        r"(async () => await chrome.webNavigation.getAllFrames({{tabId: {tab_id}}}))()"
+    ));
+    let frames = frames.as_array().expect("frame list");
+    assert_eq!(frames.len(), 1, "the page has a single frame: {frames:?}");
+    assert_eq!(frames[0]["frameId"], json!(0));
+    assert_eq!(frames[0]["url"], json!(web));
+    assert_eq!(frames[0]["documentId"], committed["documentId"]);
+    assert_eq!(frames[0]["parentFrameId"], json!(-1));
+
+    let frame = query(format!(
+        r"(async () => await chrome.webNavigation.getFrame({{documentId: {:?}}}))()",
+        completed["documentId"].as_str().expect("document id")
+    ));
+    assert_eq!(frame["url"], json!(web));
+    assert_eq!(frame["frameId"], json!(0));
+
+    let by_ids = query(format!(
+        r"(async () => await chrome.webNavigation.getFrame({{tabId: {tab_id}, frameId: 0}}))()"
+    ));
+    assert_eq!(by_ids["documentId"], committed["documentId"]);
+}
+
+fn cookies_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Cookies Extension", "version": "1.0",
+            "permissions": ["cookies"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Cookies page</title>",
+    );
+    files
+}
+
+fn cookies_probe(url: &str, site: &str) -> String {
+    format!(
+        r"(async () => {{
+  const url = {url:?};
+  globalThis.__cookieChanges = [];
+  chrome.cookies.onChanged.addListener(change => globalThis.__cookieChanges.push(change));
+  const set = await chrome.cookies.set({{
+    url, name: 'token', value: 'abc', expirationDate: Date.now() / 1000 + 3600,
+  }});
+  const got = await chrome.cookies.get({{url, name: 'token'}});
+  const all = await chrome.cookies.getAll({{url}});
+  const stores = await chrome.cookies.getAllCookieStores();
+  const partitioned = await chrome.cookies.set({{
+    url, name: 'partitioned', value: 'yes', secure: true,
+    partitionKey: {{topLevelSite: {site:?}, hasCrossSiteAncestor: false}},
+  }});
+  const partitionAll = await chrome.cookies.getAll({{
+    partitionKey: {{topLevelSite: {site:?}}},
+  }});
+  const removed = await chrome.cookies.remove({{url, name: 'token'}});
+  const after = await chrome.cookies.get({{url, name: 'token'}});
+  const badUrl = await chrome.cookies.get({{url: 'not a url', name: 'token'}})
+      .then(() => null, error => error.message);
+  const badHost = await chrome.cookies.get({{url: 'https://example.com/', name: 'token'}})
+      .then(() => null, error => error.message);
+  const badStore = await chrome.cookies
+      .get({{url, name: 'token', storeId: 'bogus'}})
+      .then(() => null, error => error.message);
+  return {{
+    set, got, all, stores, partitioned, partitionAll, removed, after,
+    badUrl, badHost, badStore,
+  }};
+}})()"
+    )
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies — the extension reads and writes the same jar the pages use, scoped by store, partition and host permission.
+#[test]
+fn cookies_read_and_write_the_page_jar() {
+    let mut fixture = Fixture::new("tinybrowser-extension-cookies");
+    let id = install_with(
+        &fixture,
+        cookies_files(),
+        GrantedPermissions::new(
+            [Permission::Cookies],
+            [MatchPattern::parse("*://127.0.0.1/*").expect("pattern")],
+        ),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><title>Cookies target</title><p>target</p>",
+            ),
+        )],
+        None,
+    );
+    let web = format!("http://{}/", server.address());
+    let web_session = load_page(&mut client, &web, Duration::from_secs(10));
+    let page = format!("chrome-extension://{id}/page.html");
+    let extension = load_page(&mut client, &page, Duration::from_secs(10));
+
+    let site = format!("http://{}", server.address().ip());
+    let probe = evaluate(&mut client, &extension, &cookies_probe(&web, &site));
+    assert_eq!(probe["set"]["name"], json!("token"));
+    assert_eq!(probe["set"]["value"], json!("abc"));
+    assert_eq!(probe["set"]["storeId"], json!("0"));
+    assert_eq!(probe["set"]["hostOnly"], json!(true));
+    assert_eq!(probe["got"]["value"], json!("abc"));
+    assert_eq!(
+        probe["all"]
+            .as_array()
+            .expect("cookie list")
+            .iter()
+            .map(|cookie| cookie["name"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("token")]
+    );
+    let stores = probe["stores"].as_array().expect("store list");
+    assert_eq!(stores.len(), 1);
+    assert_eq!(stores[0]["id"], json!("0"));
+    assert!(
+        stores[0]["tabIds"]
+            .as_array()
+            .is_some_and(|tabs| tabs.len() >= 2),
+        "the default store lists its tabs: {stores:?}"
+    );
+    assert_eq!(probe["partitioned"]["value"], json!("yes"));
+    assert!(
+        probe["partitionAll"]
+            .as_array()
+            .is_some_and(|cookies| cookies
+                .iter()
+                .any(|cookie| cookie["name"] == json!("partitioned"))),
+        "a partitioned read sees the partitioned jar: {probe}"
+    );
+    assert_eq!(probe["removed"]["name"], json!("token"));
+    assert_eq!(probe["after"], json!(null));
+    assert_eq!(probe["badUrl"], json!("Invalid url: \"not a url\"."));
+    assert_eq!(
+        probe["badHost"],
+        json!("No host permissions for cookies at url: \"https://example.com/\".")
+    );
+    assert_eq!(
+        probe["badStore"],
+        json!("Invalid cookie store id: \"bogus\".")
+    );
+    let changes = poll_until("the cookie change events", || {
+        let value = evaluate(&mut client, &extension, "globalThis.__cookieChanges");
+        let changes = value.as_array()?;
+        changes
+            .iter()
+            .any(|change| change["removed"] == json!(true))
+            .then_some(value)
+    });
+    assert!(
+        changes.as_array().is_some_and(|changes| changes
+            .iter()
+            .any(|change| change["removed"] == json!(false)
+                && change["cookie"]["name"] == json!("token"))),
+        "onChanged reported the write: {changes:?}"
+    );
+    assert!(
+        changes.as_array().is_some_and(|changes| changes
+            .iter()
+            .any(|change| change["removed"] == json!(true)
+                && change["cookie"]["name"] == json!("token"))),
+        "onChanged reported the removal: {changes:?}"
+    );
+
+    let visible = evaluate(&mut client, &web_session, "document.cookie");
+    assert_eq!(
+        visible,
+        json!("partitioned=yes"),
+        "the page sees the extension's cookie, minus the removed one"
+    );
+}
+
+fn tab_groups_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Groups Extension", "version": "1.0",
+            "permissions": ["tabGroups"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Groups page</title>",
+    );
+    files
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabGroups — with no tab strip, a group still has the id, window and index model, and every miss names the id.
+#[test]
+fn tab_groups_answer_from_the_group_model_and_name_the_missing_id() {
+    let mut fixture = Fixture::new("tinybrowser-extension-tab-groups");
+    let id = install_with(
+        &fixture,
+        tab_groups_files(),
+        GrantedPermissions::new([Permission::TabGroups], []),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let page = format!("chrome-extension://{id}/page.html");
+    let extension = load_page(&mut client, &page, Duration::from_secs(10));
+
+    let script = r"(async () => {
+  const empty = await chrome.tabGroups.query({});
+  const byColor = await chrome.tabGroups.query({color: 'blue'});
+  const missing = await chrome.tabGroups.get(7).then(() => null, error => error.message);
+  const update = await chrome.tabGroups
+      .update(7, {collapsed: true}).then(() => null, error => error.message);
+  const move = await chrome.tabGroups
+      .move(7, {index: 0}).then(() => null, error => error.message);
+  return {empty, byColor, missing, update, move, limit: chrome.tabGroups.TAB_GROUP_ID_NONE};
+})()";
+    let probe = evaluate(&mut client, &extension, script);
+    assert_eq!(probe["empty"], json!([]));
+    assert_eq!(probe["byColor"], json!([]));
+    assert_eq!(probe["missing"], json!("No group with id: 7."));
+    assert_eq!(probe["update"], json!("No group with id: 7."));
+    assert_eq!(probe["move"], json!("No group with id: 7."));
+    assert_eq!(probe["limit"], json!(-1));
+}
+
+fn denied_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Denied Extension", "version": "1.0",
+            "permissions": ["debugger", "webNavigation", "cookies", "tabGroups"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Denied page</title>",
+    );
+    files
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api — an API the manifest does not declare is absent, and the browser will not install an extension whose grant does not cover its declaration.
+#[test]
+fn a_namespace_the_manifest_does_not_declare_is_absent() {
+    let mut fixture = Fixture::new("tinybrowser-extension-denied");
+    let error = try_install_with(&fixture, denied_files(), GrantedPermissions::none())
+        .expect_err("an ungranted declaration is refused");
+    match error {
+        ExtensionInstallError::MissingPermissions(missing) => {
+            assert!(
+                missing.api.contains(&Permission::Debugger)
+                    && missing.api.contains(&Permission::WebNavigation)
+                    && missing.api.contains(&Permission::Cookies)
+                    && missing.api.contains(&Permission::TabGroups),
+                "the install names every ungranted API: {missing:?}"
+            );
+        }
+        other => panic!("unexpected install result: {other:?}"),
+    }
+
+    let id = install(&fixture);
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let page = format!("chrome-extension://{id}/page.html");
+    let extension = load_page(&mut client, &page, Duration::from_secs(10));
+    let types = evaluate(
+        &mut client,
+        &extension,
+        "['debugger', 'webNavigation', 'cookies', 'tabGroups'].map(name => typeof chrome[name])",
+    );
+    assert_eq!(
+        types,
+        json!(["undefined", "undefined", "undefined", "undefined"]),
+        "an undeclared namespace is not installed"
+    );
 }

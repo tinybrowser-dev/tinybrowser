@@ -26,6 +26,10 @@ pub enum ExtensionApiCall {
     Scripting(crate::scripting::ScriptingApiCall),
     UserScripts(crate::scripting::UserScriptsApiCall),
     Offscreen(crate::scripting::OffscreenApiCall),
+    Debugger(DebuggerApiCall),
+    WebNavigation(WebNavigationApiCall),
+    Cookies(CookiesApiCall),
+    TabGroups(TabGroupsApiCall),
     Test(TestApiCall),
 }
 
@@ -60,6 +64,36 @@ pub enum WakeableEvent {
     TabsReplaced,
     #[serde(rename = "action.onClicked")]
     ActionClicked,
+    #[serde(rename = "debugger.onEvent")]
+    DebuggerEvent,
+    #[serde(rename = "debugger.onDetach")]
+    DebuggerDetach,
+    #[serde(rename = "webNavigation.onBeforeNavigate")]
+    WebNavigationBeforeNavigate,
+    #[serde(rename = "webNavigation.onCommitted")]
+    WebNavigationCommitted,
+    #[serde(rename = "webNavigation.onDOMContentLoaded")]
+    WebNavigationDomContentLoaded,
+    #[serde(rename = "webNavigation.onCompleted")]
+    WebNavigationCompleted,
+    #[serde(rename = "webNavigation.onErrorOccurred")]
+    WebNavigationErrorOccurred,
+    #[serde(rename = "webNavigation.onHistoryStateUpdated")]
+    WebNavigationHistoryStateUpdated,
+    #[serde(rename = "webNavigation.onReferenceFragmentUpdated")]
+    WebNavigationReferenceFragmentUpdated,
+    #[serde(rename = "webNavigation.onCreatedNavigationTarget")]
+    WebNavigationCreatedNavigationTarget,
+    #[serde(rename = "cookies.onChanged")]
+    CookiesChanged,
+    #[serde(rename = "tabGroups.onCreated")]
+    TabGroupsCreated,
+    #[serde(rename = "tabGroups.onUpdated")]
+    TabGroupsUpdated,
+    #[serde(rename = "tabGroups.onMoved")]
+    TabGroupsMoved,
+    #[serde(rename = "tabGroups.onRemoved")]
+    TabGroupsRemoved,
     #[serde(rename = "test.onMessage")]
     TestMessage,
 }
@@ -82,6 +116,25 @@ impl WakeableEvent {
             "tabs.onActivated" => Some(Self::TabsActivated),
             "tabs.onReplaced" => Some(Self::TabsReplaced),
             "action.onClicked" => Some(Self::ActionClicked),
+            "debugger.onEvent" => Some(Self::DebuggerEvent),
+            "debugger.onDetach" => Some(Self::DebuggerDetach),
+            "webNavigation.onBeforeNavigate" => Some(Self::WebNavigationBeforeNavigate),
+            "webNavigation.onCommitted" => Some(Self::WebNavigationCommitted),
+            "webNavigation.onDOMContentLoaded" => Some(Self::WebNavigationDomContentLoaded),
+            "webNavigation.onCompleted" => Some(Self::WebNavigationCompleted),
+            "webNavigation.onErrorOccurred" => Some(Self::WebNavigationErrorOccurred),
+            "webNavigation.onHistoryStateUpdated" => Some(Self::WebNavigationHistoryStateUpdated),
+            "webNavigation.onReferenceFragmentUpdated" => {
+                Some(Self::WebNavigationReferenceFragmentUpdated)
+            }
+            "webNavigation.onCreatedNavigationTarget" => {
+                Some(Self::WebNavigationCreatedNavigationTarget)
+            }
+            "cookies.onChanged" => Some(Self::CookiesChanged),
+            "tabGroups.onCreated" => Some(Self::TabGroupsCreated),
+            "tabGroups.onUpdated" => Some(Self::TabGroupsUpdated),
+            "tabGroups.onMoved" => Some(Self::TabGroupsMoved),
+            "tabGroups.onRemoved" => Some(Self::TabGroupsRemoved),
             "test.onMessage" => Some(Self::TestMessage),
             _ => None,
         }
@@ -326,6 +379,808 @@ pub struct ExtensionActionOptions {
 pub struct TabActionCountUpdate {
     pub tab_id: i64,
     pub increment: i64,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger#type-Debuggee
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Debuggee {
+    pub tab_id: Option<i64>,
+    pub extension_id: Option<String>,
+    pub target_id: Option<String>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger#type-DebuggerSession
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebuggerSession {
+    pub debuggee: Debuggee,
+    pub session_id: Option<String>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum DebuggerApiCall {
+    Attach {
+        target: Debuggee,
+        required_version: String,
+    },
+    Detach {
+        target: Debuggee,
+    },
+    SendCommand {
+        target: DebuggerSession,
+        method: String,
+        params: Option<StructuredValue>,
+    },
+    GetTargets,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger#type-DetachReason
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DetachReason {
+    #[serde(rename = "target_closed")]
+    TargetClosed,
+    #[serde(rename = "canceled_by_user")]
+    CanceledByUser,
+}
+
+impl DetachReason {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TargetClosed => "target_closed",
+            Self::CanceledByUser => "canceled_by_user",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger#type-TargetInfoType
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DebuggerTargetType {
+    #[serde(rename = "page")]
+    Page,
+    #[serde(rename = "background_page")]
+    BackgroundPage,
+    #[serde(rename = "worker")]
+    Worker,
+    #[serde(rename = "other")]
+    Other,
+}
+
+impl DebuggerTargetType {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::BackgroundPage => "background_page",
+            Self::Worker => "worker",
+            Self::Other => "other",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger#type-TargetInfo
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebuggerTargetInfo {
+    pub target_type: DebuggerTargetType,
+    pub id: String,
+    pub tab_id: Option<i64>,
+    pub extension_id: Option<String>,
+    pub attached: bool,
+    pub title: String,
+    pub url: String,
+    pub favicon_url: Option<String>,
+}
+
+impl DebuggerTargetInfo {
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        object.insert(
+            "type".to_owned(),
+            StructuredValue::String(self.target_type.name().to_owned()),
+        );
+        object.insert("id".to_owned(), StructuredValue::String(self.id.clone()));
+        if let Some(tab_id) = self.tab_id {
+            object.insert("tabId".to_owned(), StructuredValue::from(tab_id));
+        }
+        if let Some(extension_id) = &self.extension_id {
+            object.insert(
+                "extensionId".to_owned(),
+                StructuredValue::String(extension_id.clone()),
+            );
+        }
+        object.insert("attached".to_owned(), StructuredValue::Bool(self.attached));
+        object.insert(
+            "title".to_owned(),
+            StructuredValue::String(self.title.clone()),
+        );
+        object.insert("url".to_owned(), StructuredValue::String(self.url.clone()));
+        if let Some(favicon) = &self.favicon_url {
+            object.insert(
+                "faviconUrl".to_owned(),
+                StructuredValue::String(favicon.clone()),
+            );
+        }
+        StructuredValue::Object(object)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum DebuggerApiEvent {
+    Event {
+        target: Debuggee,
+        session_id: Option<String>,
+        method: String,
+        params: Option<StructuredValue>,
+    },
+    Detach {
+        target: Debuggee,
+        reason: DetachReason,
+    },
+    CommandResult {
+        request_id: u64,
+        result: Option<StructuredValue>,
+        error: Option<String>,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation#method-getFrame
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetFrameDetails {
+    pub document_id: Option<String>,
+    pub tab_id: Option<i64>,
+    pub frame_id: Option<i64>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WebNavigationApiCall {
+    GetFrame { details: GetFrameDetails },
+    GetAllFrames { tab_id: i64 },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-FrameType
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebNavigationFrameType {
+    #[serde(rename = "outermost_frame")]
+    OutermostFrame,
+    #[serde(rename = "sub_frame")]
+    SubFrame,
+}
+
+impl WebNavigationFrameType {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OutermostFrame => "outermost_frame",
+            Self::SubFrame => "sub_frame",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-DocumentLifecycle
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebNavigationDocumentLifecycle {
+    #[serde(rename = "active")]
+    Active,
+    #[serde(rename = "prerender")]
+    Prerender,
+    #[serde(rename = "cached")]
+    Cached,
+}
+
+impl WebNavigationDocumentLifecycle {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Prerender => "prerender",
+            Self::Cached => "cached",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-TransitionType
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebNavigationTransitionType {
+    #[serde(rename = "link")]
+    Link,
+    #[serde(rename = "typed")]
+    Typed,
+    #[serde(rename = "auto_bookmark")]
+    AutoBookmark,
+    #[serde(rename = "auto_subframe")]
+    AutoSubframe,
+    #[serde(rename = "manual_subframe")]
+    ManualSubframe,
+    #[serde(rename = "generated")]
+    Generated,
+    #[serde(rename = "start_page")]
+    StartPage,
+    #[serde(rename = "form_submit")]
+    FormSubmit,
+    #[serde(rename = "reload")]
+    Reload,
+    #[serde(rename = "keyword")]
+    Keyword,
+    #[serde(rename = "keyword_generated")]
+    KeywordGenerated,
+    #[serde(rename = "other")]
+    Other,
+}
+
+impl WebNavigationTransitionType {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Typed => "typed",
+            Self::AutoBookmark => "auto_bookmark",
+            Self::AutoSubframe => "auto_subframe",
+            Self::ManualSubframe => "manual_subframe",
+            Self::Generated => "generated",
+            Self::StartPage => "start_page",
+            Self::FormSubmit => "form_submit",
+            Self::Reload => "reload",
+            Self::Keyword => "keyword",
+            Self::KeywordGenerated => "keyword_generated",
+            Self::Other => "other",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-TransitionQualifier
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebNavigationTransitionQualifier {
+    #[serde(rename = "client_redirect")]
+    ClientRedirect,
+    #[serde(rename = "server_redirect")]
+    ServerRedirect,
+    #[serde(rename = "forward_back")]
+    ForwardBack,
+    #[serde(rename = "from_address_bar")]
+    FromAddressBar,
+}
+
+impl WebNavigationTransitionQualifier {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClientRedirect => "client_redirect",
+            Self::ServerRedirect => "server_redirect",
+            Self::ForwardBack => "forward_back",
+            Self::FromAddressBar => "from_address_bar",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebNavigationFrameDetails {
+    pub tab_id: i64,
+    pub frame_id: i64,
+    pub parent_frame_id: i64,
+    pub url: String,
+    pub time_stamp: f64,
+    pub process_id: i64,
+    pub document_id: Option<String>,
+    pub parent_document_id: Option<String>,
+    pub frame_type: WebNavigationFrameType,
+    pub document_lifecycle: WebNavigationDocumentLifecycle,
+}
+
+impl WebNavigationFrameDetails {
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::{Value, json};
+        let mut object = serde_json::Map::new();
+        object.insert("tabId".to_owned(), json!(self.tab_id));
+        object.insert("frameId".to_owned(), json!(self.frame_id));
+        object.insert("parentFrameId".to_owned(), json!(self.parent_frame_id));
+        object.insert("url".to_owned(), json!(self.url));
+        object.insert("timeStamp".to_owned(), json!(self.time_stamp));
+        object.insert("processId".to_owned(), json!(self.process_id));
+        if let Some(document_id) = &self.document_id {
+            object.insert("documentId".to_owned(), json!(document_id));
+        }
+        if let Some(parent) = &self.parent_document_id {
+            object.insert("parentDocumentId".to_owned(), json!(parent));
+        }
+        object.insert("frameType".to_owned(), json!(self.frame_type.name()));
+        object.insert(
+            "documentLifecycle".to_owned(),
+            json!(self.document_lifecycle.name()),
+        );
+        Value::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebNavigationFrameInfo {
+    pub tab_id: i64,
+    pub frame_id: i64,
+    pub parent_frame_id: i64,
+    pub url: String,
+    pub process_id: i64,
+    pub document_id: String,
+    pub parent_document_id: Option<String>,
+    pub frame_type: WebNavigationFrameType,
+    pub document_lifecycle: WebNavigationDocumentLifecycle,
+    pub error_occurred: bool,
+}
+
+impl WebNavigationFrameInfo {
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        object.insert("tabId".to_owned(), StructuredValue::from(self.tab_id));
+        object.insert("frameId".to_owned(), StructuredValue::from(self.frame_id));
+        object.insert(
+            "parentFrameId".to_owned(),
+            StructuredValue::from(self.parent_frame_id),
+        );
+        object.insert("url".to_owned(), StructuredValue::String(self.url.clone()));
+        object.insert(
+            "processId".to_owned(),
+            StructuredValue::from(self.process_id),
+        );
+        object.insert(
+            "documentId".to_owned(),
+            StructuredValue::String(self.document_id.clone()),
+        );
+        if let Some(parent) = &self.parent_document_id {
+            object.insert(
+                "parentDocumentId".to_owned(),
+                StructuredValue::String(parent.clone()),
+            );
+        }
+        object.insert(
+            "frameType".to_owned(),
+            StructuredValue::String(self.frame_type.name().to_owned()),
+        );
+        object.insert(
+            "documentLifecycle".to_owned(),
+            StructuredValue::String(self.document_lifecycle.name().to_owned()),
+        );
+        object.insert(
+            "errorOccurred".to_owned(),
+            StructuredValue::Bool(self.error_occurred),
+        );
+        StructuredValue::Object(object)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WebNavigationApiEvent {
+    BeforeNavigate {
+        frame: WebNavigationFrameDetails,
+    },
+    Committed {
+        frame: WebNavigationFrameDetails,
+        transition_type: WebNavigationTransitionType,
+        transition_qualifiers: Vec<WebNavigationTransitionQualifier>,
+    },
+    DomContentLoaded {
+        frame: WebNavigationFrameDetails,
+    },
+    Completed {
+        frame: WebNavigationFrameDetails,
+    },
+    ErrorOccurred {
+        frame: WebNavigationFrameDetails,
+        error: String,
+    },
+    HistoryStateUpdated {
+        frame: WebNavigationFrameDetails,
+        transition_type: WebNavigationTransitionType,
+        transition_qualifiers: Vec<WebNavigationTransitionQualifier>,
+    },
+    ReferenceFragmentUpdated {
+        frame: WebNavigationFrameDetails,
+        transition_type: WebNavigationTransitionType,
+        transition_qualifiers: Vec<WebNavigationTransitionQualifier>,
+    },
+    CreatedNavigationTarget {
+        source_tab_id: i64,
+        source_process_id: i64,
+        source_frame_id: i64,
+        tab_id: i64,
+        url: String,
+        time_stamp: f64,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-CookieStore
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookieStore {
+    pub id: String,
+    pub tab_ids: Vec<i64>,
+}
+
+impl CookieStore {
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        object.insert("id".to_owned(), StructuredValue::String(self.id.clone()));
+        object.insert(
+            "tabIds".to_owned(),
+            StructuredValue::Array(
+                self.tab_ids
+                    .iter()
+                    .map(|id| StructuredValue::from(*id))
+                    .collect(),
+            ),
+        );
+        StructuredValue::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-CookiePartitionKey
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookiePartitionKey {
+    pub top_level_site: Option<String>,
+    pub has_cross_site_ancestor: Option<bool>,
+}
+
+impl CookiePartitionKey {
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        if let Some(site) = &self.top_level_site {
+            object.insert(
+                "topLevelSite".to_owned(),
+                StructuredValue::String(site.clone()),
+            );
+        }
+        if let Some(ancestor) = self.has_cross_site_ancestor {
+            object.insert(
+                "hasCrossSiteAncestor".to_owned(),
+                StructuredValue::Bool(ancestor),
+            );
+        }
+        StructuredValue::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-SameSiteStatus
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CookieSameSite {
+    #[serde(rename = "no_restriction")]
+    NoRestriction,
+    #[serde(rename = "lax")]
+    Lax,
+    #[serde(rename = "strict")]
+    Strict,
+    #[serde(rename = "unspecified")]
+    Unspecified,
+}
+
+impl CookieSameSite {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoRestriction => "no_restriction",
+            Self::Lax => "lax",
+            Self::Strict => "strict",
+            Self::Unspecified => "unspecified",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-Cookie
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool mirrors an independent Cookie attribute in the Chrome wire shape"
+)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub host_only: bool,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: CookieSameSite,
+    pub session: bool,
+    pub expiration_date: Option<f64>,
+    pub store_id: String,
+    pub partition_key: Option<CookiePartitionKey>,
+}
+
+impl Cookie {
+    // https://developer.chrome.com/docs/extensions/reference/api/cookies#type-Cookie
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        object.insert(
+            "name".to_owned(),
+            StructuredValue::String(self.name.clone()),
+        );
+        object.insert(
+            "value".to_owned(),
+            StructuredValue::String(self.value.clone()),
+        );
+        object.insert(
+            "domain".to_owned(),
+            StructuredValue::String(self.domain.clone()),
+        );
+        object.insert("hostOnly".to_owned(), StructuredValue::Bool(self.host_only));
+        object.insert(
+            "path".to_owned(),
+            StructuredValue::String(self.path.clone()),
+        );
+        object.insert("secure".to_owned(), StructuredValue::Bool(self.secure));
+        object.insert("httpOnly".to_owned(), StructuredValue::Bool(self.http_only));
+        object.insert(
+            "sameSite".to_owned(),
+            StructuredValue::String(self.same_site.name().to_owned()),
+        );
+        object.insert("session".to_owned(), StructuredValue::Bool(self.session));
+        if let Some(expiration) = self.expiration_date {
+            object.insert(
+                "expirationDate".to_owned(),
+                StructuredValue::Number(expiration),
+            );
+        }
+        object.insert(
+            "storeId".to_owned(),
+            StructuredValue::String(self.store_id.clone()),
+        );
+        if let Some(partition_key) = &self.partition_key {
+            object.insert("partitionKey".to_owned(), partition_key.to_structured());
+        }
+        StructuredValue::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-CookieDetails
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookieGetDetails {
+    pub url: String,
+    pub name: String,
+    pub store_id: Option<String>,
+    pub partition_key: Option<CookiePartitionKey>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-GetAllCookieDetails
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookieGetAllDetails {
+    pub url: Option<String>,
+    pub name: Option<String>,
+    pub domain: Option<String>,
+    pub path: Option<String>,
+    pub secure: Option<bool>,
+    pub session: Option<bool>,
+    pub store_id: Option<String>,
+    pub partition_key: Option<CookiePartitionKey>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-SetDetails
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CookieSetDetails {
+    pub url: String,
+    pub name: String,
+    pub value: String,
+    pub domain: Option<String>,
+    pub path: Option<String>,
+    pub secure: Option<bool>,
+    pub http_only: Option<bool>,
+    pub same_site: Option<CookieSameSite>,
+    pub expiration_date: Option<f64>,
+    pub store_id: Option<String>,
+    pub partition_key: Option<CookiePartitionKey>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-DeleteDetails
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookieRemoveDetails {
+    pub url: String,
+    pub name: String,
+    pub store_id: Option<String>,
+    pub partition_key: Option<CookiePartitionKey>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-CookieStore
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CookiesApiCall {
+    Get(CookieGetDetails),
+    GetAll(CookieGetAllDetails),
+    Set(CookieSetDetails),
+    Remove(CookieRemoveDetails),
+    GetAllCookieStores,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-CookieChangeCause
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CookieChangeCause {
+    #[serde(rename = "explicit")]
+    Explicit,
+    #[serde(rename = "overwrite")]
+    Overwrite,
+    #[serde(rename = "expired")]
+    Expired,
+    #[serde(rename = "evicted")]
+    Evicted,
+    #[serde(rename = "expired_overwrite")]
+    ExpiredOverwrite,
+}
+
+impl CookieChangeCause {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Overwrite => "overwrite",
+            Self::Expired => "expired",
+            Self::Evicted => "evicted",
+            Self::ExpiredOverwrite => "expired_overwrite",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#type-CookieRemoved
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookieRemoved {
+    pub name: String,
+    pub url: String,
+    pub store_id: String,
+    pub partition_key: Option<CookiePartitionKey>,
+}
+
+impl CookieRemoved {
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        object.insert(
+            "name".to_owned(),
+            StructuredValue::String(self.name.clone()),
+        );
+        object.insert("url".to_owned(), StructuredValue::String(self.url.clone()));
+        object.insert(
+            "storeId".to_owned(),
+            StructuredValue::String(self.store_id.clone()),
+        );
+        if let Some(partition_key) = &self.partition_key {
+            object.insert("partitionKey".to_owned(), partition_key.to_structured());
+        }
+        StructuredValue::Object(object)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CookiesApiEvent {
+    Changed {
+        removed: bool,
+        cookie: Cookie,
+        cause: CookieChangeCause,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabGroups#type-Color
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabGroupColor {
+    #[serde(rename = "grey")]
+    Grey,
+    #[serde(rename = "blue")]
+    Blue,
+    #[serde(rename = "red")]
+    Red,
+    #[serde(rename = "yellow")]
+    Yellow,
+    #[serde(rename = "green")]
+    Green,
+    #[serde(rename = "pink")]
+    Pink,
+    #[serde(rename = "purple")]
+    Purple,
+    #[serde(rename = "cyan")]
+    Cyan,
+    #[serde(rename = "orange")]
+    Orange,
+}
+
+impl TabGroupColor {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grey => "grey",
+            Self::Blue => "blue",
+            Self::Red => "red",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Pink => "pink",
+            Self::Purple => "purple",
+            Self::Cyan => "cyan",
+            Self::Orange => "orange",
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabGroups#type-TabGroup
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub id: i64,
+    pub collapsed: bool,
+    pub color: TabGroupColor,
+    pub title: Option<String>,
+    pub window_id: i64,
+    pub shared: bool,
+}
+
+impl TabGroup {
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        object.insert("id".to_owned(), StructuredValue::from(self.id));
+        object.insert(
+            "collapsed".to_owned(),
+            StructuredValue::Bool(self.collapsed),
+        );
+        object.insert(
+            "color".to_owned(),
+            StructuredValue::String(self.color.name().to_owned()),
+        );
+        if let Some(title) = &self.title {
+            object.insert("title".to_owned(), StructuredValue::String(title.clone()));
+        }
+        object.insert("windowId".to_owned(), StructuredValue::from(self.window_id));
+        object.insert("shared".to_owned(), StructuredValue::Bool(self.shared));
+        StructuredValue::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabGroups#method-query
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroupQuery {
+    pub collapsed: Option<bool>,
+    pub color: Option<TabGroupColor>,
+    pub title: Option<String>,
+    pub shared: Option<bool>,
+    pub window_id: Option<i64>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabGroups#method-update
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroupUpdate {
+    pub collapsed: Option<bool>,
+    pub color: Option<TabGroupColor>,
+    pub title: Option<String>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabGroups#method-move
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroupMove {
+    pub window_id: Option<i64>,
+    pub index: i64,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabGroups
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabGroupsApiCall {
+    Get {
+        group_id: i64,
+    },
+    Query {
+        query: TabGroupQuery,
+    },
+    Update {
+        group_id: i64,
+        update: TabGroupUpdate,
+    },
+    Move {
+        group_id: i64,
+        mov: TabGroupMove,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabGroupsApiEvent {
+    Created { group: TabGroup },
+    Updated { group: TabGroup },
+    Moved { group: TabGroup },
+    Removed { group: TabGroup },
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/test
@@ -891,6 +1746,10 @@ pub enum ExtensionApiEvent {
     Tabs(TabsApiEvent),
     Action(ActionApiEvent),
     Scripting(ApiResultEvent),
+    Debugger(DebuggerApiEvent),
+    WebNavigation(WebNavigationApiEvent),
+    Cookies(CookiesApiEvent),
+    TabGroups(TabGroupsApiEvent),
     Test(TestApiEvent),
 }
 
@@ -972,6 +1831,16 @@ impl From<u64> for StructuredValue {
 
 impl From<usize> for StructuredValue {
     fn from(value: usize) -> Self {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a JavaScript number is an IEEE-754 double, so a typed wire number converts at that precision"
+        )]
+        Self::Number(value as f64)
+    }
+}
+
+impl From<i64> for StructuredValue {
+    fn from(value: i64) -> Self {
         #[expect(
             clippy::cast_precision_loss,
             reason = "a JavaScript number is an IEEE-754 double, so a typed wire number converts at that precision"
@@ -1119,6 +1988,10 @@ fn runtime_event_json(event: &RuntimeApiEvent) -> serde_json::Value {
 impl ExtensionApiEvent {
     // https://developer.chrome.com/docs/extensions/reference/api — a listener receives the event object Chrome documents, built once here so the renderer and the browser agree.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per event keeps the Chrome event shapes in one place"
+    )]
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::{Value, json};
         match self {
@@ -1162,6 +2035,19 @@ impl ExtensionApiEvent {
                 "value": value.as_ref().map_or(Value::Null, StructuredValue::to_json),
                 "error": error,
             }),
+            Self::Debugger(event) => debugger_event_json(event),
+            Self::WebNavigation(event) => web_navigation_event_json(event),
+            Self::Cookies(CookiesApiEvent::Changed {
+                removed,
+                cookie,
+                cause,
+            }) => json!({
+                "event": "cookies.changed",
+                "removed": removed,
+                "cookie": cookie.to_structured().to_json(),
+                "cause": cause.name(),
+            }),
+            Self::TabGroups(event) => tab_groups_event_json(event),
             Self::Test(event) => test_event_json(event),
         }
     }
@@ -1209,6 +2095,166 @@ fn tabs_event_json(event: &TabsApiEvent) -> serde_json::Value {
             "addedTabId": added_tab_id,
             "removedTabId": removed_tab_id,
         }),
+    }
+}
+
+fn debugger_target_json(target: &Debuggee) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    if let Some(tab_id) = target.tab_id {
+        object.insert("tabId".to_owned(), serde_json::json!(tab_id));
+    }
+    if let Some(extension_id) = &target.extension_id {
+        object.insert("extensionId".to_owned(), serde_json::json!(extension_id));
+    }
+    if let Some(target_id) = &target.target_id {
+        object.insert("targetId".to_owned(), serde_json::json!(target_id));
+    }
+    serde_json::Value::Object(object)
+}
+
+fn debugger_event_json(event: &DebuggerApiEvent) -> serde_json::Value {
+    use serde_json::{Value, json};
+    match event {
+        DebuggerApiEvent::Event {
+            target,
+            session_id,
+            method,
+            params,
+        } => json!({
+            "event": "debugger.event",
+            "target": debugger_target_json(target),
+            "sessionId": session_id,
+            "method": method,
+            "params": params.as_ref().map_or(Value::Null, StructuredValue::to_json),
+        }),
+        DebuggerApiEvent::Detach { target, reason } => json!({
+            "event": "debugger.detach",
+            "target": debugger_target_json(target),
+            "reason": reason.name(),
+        }),
+        DebuggerApiEvent::CommandResult {
+            request_id,
+            result,
+            error,
+        } => json!({
+            "event": "debugger.commandResult",
+            "requestId": request_id,
+            "result": result.as_ref().map_or(Value::Null, StructuredValue::to_json),
+            "error": error,
+        }),
+    }
+}
+
+fn web_navigation_event_json(event: &WebNavigationApiEvent) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let mut value = match event {
+        WebNavigationApiEvent::BeforeNavigate { frame } => {
+            let mut value = frame.to_json();
+            value["event"] = json!("webNavigation.beforeNavigate");
+            value
+        }
+        WebNavigationApiEvent::Committed {
+            frame,
+            transition_type,
+            transition_qualifiers,
+        } => with_transition(
+            "webNavigation.committed",
+            frame,
+            *transition_type,
+            transition_qualifiers,
+        ),
+        WebNavigationApiEvent::DomContentLoaded { frame } => {
+            let mut value = frame.to_json();
+            value["event"] = json!("webNavigation.domContentLoaded");
+            value
+        }
+        WebNavigationApiEvent::Completed { frame } => {
+            let mut value = frame.to_json();
+            value["event"] = json!("webNavigation.completed");
+            value
+        }
+        WebNavigationApiEvent::ErrorOccurred { frame, error } => {
+            let mut value = frame.to_json();
+            value["event"] = json!("webNavigation.errorOccurred");
+            value["error"] = json!(error);
+            value
+        }
+        WebNavigationApiEvent::HistoryStateUpdated {
+            frame,
+            transition_type,
+            transition_qualifiers,
+        } => with_transition(
+            "webNavigation.historyStateUpdated",
+            frame,
+            *transition_type,
+            transition_qualifiers,
+        ),
+        WebNavigationApiEvent::ReferenceFragmentUpdated {
+            frame,
+            transition_type,
+            transition_qualifiers,
+        } => with_transition(
+            "webNavigation.referenceFragmentUpdated",
+            frame,
+            *transition_type,
+            transition_qualifiers,
+        ),
+        WebNavigationApiEvent::CreatedNavigationTarget {
+            source_tab_id,
+            source_process_id,
+            source_frame_id,
+            tab_id,
+            url,
+            time_stamp,
+        } => json!({
+            "event": "webNavigation.createdNavigationTarget",
+            "sourceTabId": source_tab_id,
+            "sourceProcessId": source_process_id,
+            "sourceFrameId": source_frame_id,
+            "tabId": tab_id,
+            "url": url,
+            "timeStamp": time_stamp,
+        }),
+    };
+    if let Value::Object(object) = &mut value {
+        object.entry("event").or_insert_with(|| Value::Null);
+    }
+    value
+}
+
+fn with_transition(
+    name: &str,
+    frame: &WebNavigationFrameDetails,
+    transition_type: WebNavigationTransitionType,
+    qualifiers: &[WebNavigationTransitionQualifier],
+) -> serde_json::Value {
+    let mut value = frame.to_json();
+    value["event"] = serde_json::json!(name);
+    value["transitionType"] = serde_json::json!(transition_type.name());
+    value["transitionQualifiers"] = serde_json::json!(
+        qualifiers
+            .iter()
+            .map(|qualifier| qualifier.name())
+            .collect::<Vec<_>>()
+    );
+    value
+}
+
+fn tab_groups_event_json(event: &TabGroupsApiEvent) -> serde_json::Value {
+    use serde_json::json;
+    match event {
+        TabGroupsApiEvent::Created { group } => {
+            json!({"event": "tabGroups.created", "group": group.to_structured().to_json()})
+        }
+        TabGroupsApiEvent::Updated { group } => {
+            json!({"event": "tabGroups.updated", "group": group.to_structured().to_json()})
+        }
+        TabGroupsApiEvent::Moved { group } => {
+            json!({"event": "tabGroups.moved", "group": group.to_structured().to_json()})
+        }
+        TabGroupsApiEvent::Removed { group } => {
+            json!({"event": "tabGroups.removed", "group": group.to_structured().to_json()})
+        }
     }
 }
 

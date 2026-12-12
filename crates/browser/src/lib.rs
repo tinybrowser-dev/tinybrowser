@@ -34,6 +34,7 @@ use std::time::Duration;
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA-defined: teardown of one browser caps each phase (the tab actor, then the renderer tasks it owns), so a page turn that ignores its deadline cannot hold the host.
 pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub use ::extensions::DetachReason;
 pub use ::extensions::{ExtensionId, MatchPattern, Permission};
 pub use actor::{
     ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, SameDocumentKind,
@@ -58,10 +59,10 @@ pub use extension::extension_requirements;
 #[cfg(not(target_family = "wasm"))]
 pub use extension::read_unpacked_extension;
 pub use extension::{
-    DYNAMIC_RULESET_ID, DnrApiError, ExtensionActionChange, ExtensionActionClick,
-    ExtensionActionError, ExtensionActionResult, ExtensionActionView, ExtensionInstallError,
-    ExtensionInstallSource, ExtensionRequirements, ExtensionSourceKind, ExtensionTestConfig,
-    ExtensionTestEvent, ExtensionTriggerError, ExtensionUninstallError,
+    DYNAMIC_RULESET_ID, DebuggerSink, DebuggerTransport, DnrApiError, ExtensionActionChange,
+    ExtensionActionClick, ExtensionActionError, ExtensionActionResult, ExtensionActionView,
+    ExtensionInstallError, ExtensionInstallSource, ExtensionRequirements, ExtensionSourceKind,
+    ExtensionTestConfig, ExtensionTestEvent, ExtensionTriggerError, ExtensionUninstallError,
     GUARANTEED_MINIMUM_STATIC_RULES, GrantedPermissions, InstallLifetime, InstalledExtension,
     MAX_NUMBER_OF_DYNAMIC_RULES, MAX_NUMBER_OF_ENABLED_STATIC_RULESETS, MAX_NUMBER_OF_REGEX_RULES,
     MAX_NUMBER_OF_SESSION_RULES, MAX_NUMBER_OF_STATIC_RULESETS, MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES,

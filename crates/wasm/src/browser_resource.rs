@@ -236,6 +236,9 @@ impl GuestBrowser for BrowserResource {
             extension_test: false,
         })
         .map_err(|error| error.to_string())?;
+        browser
+            .handle()
+            .install_debugger_transport(cdp::debugger_transport(browser.handle().clone()));
         runtime::drive_sync(browser.handle().ensure_renderer_ready())
             .map_err(|_| "the renderer did not settle without host input".to_owned())?
             .map_err(|error| error.to_string())?;

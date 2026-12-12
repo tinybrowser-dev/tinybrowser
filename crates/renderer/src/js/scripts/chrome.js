@@ -52,6 +52,12 @@
     }
   }
 
+  function withoutEvent(value) {
+    const copy = Object.assign({}, value);
+    delete copy.event;
+    return copy;
+  }
+
   let lastError = null;
   const pending = new Map();
 
@@ -755,9 +761,174 @@
     },
   };
 
+  // https://developer.chrome.com/docs/extensions/reference/api/debugger
+  const debuggerApi = {
+    onEvent: new ChromeEvent('debugger.onEvent'),
+    onDetach: new ChromeEvent('debugger.onDetach'),
+    attach(target, requiredVersion, callback) {
+      if (typeof requiredVersion === 'function') {
+        callback = requiredVersion;
+        requiredVersion = '1.3';
+      }
+      if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+        throw kNoSignature('debugger', 'attach');
+      }
+      if (typeof requiredVersion !== 'string') {
+        throw kNoSignature('debugger', 'attach');
+      }
+      return invoke('debugger', 'attach', [target, requiredVersion], callback);
+    },
+    detach(target, callback) {
+      if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+        throw kNoSignature('debugger', 'detach');
+      }
+      return invoke('debugger', 'detach', [target], callback);
+    },
+    sendCommand(target, method, commandParams, callback) {
+      if (typeof commandParams === 'function') {
+        callback = commandParams;
+        commandParams = undefined;
+      }
+      if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+        throw kNoSignature('debugger', 'sendCommand');
+      }
+      if (typeof method !== 'string') {
+        throw kNoSignature('debugger', 'sendCommand');
+      }
+      if (commandParams !== undefined && commandParams !== null &&
+          (typeof commandParams !== 'object' || Array.isArray(commandParams))) {
+        throw kNoSignature('debugger', 'sendCommand');
+      }
+      return invoke(
+          'debugger', 'sendCommand',
+          [target, method, commandParams === undefined ? null : commandParams], callback);
+    },
+    getTargets(callback) {
+      return invoke('debugger', 'getTargets', [], callback);
+    },
+  };
+
+  // https://developer.chrome.com/docs/extensions/reference/api/webNavigation
+  const webNavigation = {
+    onBeforeNavigate: new ChromeEvent('webNavigation.onBeforeNavigate'),
+    onCommitted: new ChromeEvent('webNavigation.onCommitted'),
+    onDOMContentLoaded: new ChromeEvent('webNavigation.onDOMContentLoaded'),
+    onCompleted: new ChromeEvent('webNavigation.onCompleted'),
+    onErrorOccurred: new ChromeEvent('webNavigation.onErrorOccurred'),
+    onHistoryStateUpdated: new ChromeEvent('webNavigation.onHistoryStateUpdated'),
+    onReferenceFragmentUpdated: new ChromeEvent('webNavigation.onReferenceFragmentUpdated'),
+    onCreatedNavigationTarget: new ChromeEvent('webNavigation.onCreatedNavigationTarget'),
+    getFrame(details, callback) {
+      if (typeof details !== 'object' || details === null || Array.isArray(details)) {
+        throw kNoSignature('webNavigation', 'getFrame');
+      }
+      return invoke('webNavigation', 'getFrame', [details], callback);
+    },
+    getAllFrames(details, callback) {
+      if (typeof details !== 'object' || details === null || Array.isArray(details)) {
+        throw kNoSignature('webNavigation', 'getAllFrames');
+      }
+      return invoke('webNavigation', 'getAllFrames', [details], callback);
+    },
+  };
+
+  // https://developer.chrome.com/docs/extensions/reference/api/cookies
+  const cookies = {
+    onChanged: new ChromeEvent('cookies.onChanged'),
+    get(details, callback) {
+      if (typeof details !== 'object' || details === null || Array.isArray(details)) {
+        throw kNoSignature('cookies', 'get');
+      }
+      return invoke('cookies', 'get', [details], callback);
+    },
+    getAll(details, callback) {
+      if (typeof details === 'function') {
+        callback = details;
+        details = undefined;
+      }
+      if (details !== undefined && details !== null &&
+          (typeof details !== 'object' || Array.isArray(details))) {
+        throw kNoSignature('cookies', 'getAll');
+      }
+      return invoke('cookies', 'getAll', [details === undefined ? null : details], callback);
+    },
+    set(details, callback) {
+      if (typeof details !== 'object' || details === null || Array.isArray(details)) {
+        throw kNoSignature('cookies', 'set');
+      }
+      return invoke('cookies', 'set', [details], callback);
+    },
+    remove(details, callback) {
+      if (typeof details !== 'object' || details === null || Array.isArray(details)) {
+        throw kNoSignature('cookies', 'remove');
+      }
+      return invoke('cookies', 'remove', [details], callback);
+    },
+    getAllCookieStores(callback) {
+      return invoke('cookies', 'getAllCookieStores', [], callback);
+    },
+  };
+
+  // https://developer.chrome.com/docs/extensions/reference/api/tabGroups
+  const tabGroups = {
+    TAB_GROUP_ID_NONE: -1,
+    onCreated: new ChromeEvent('tabGroups.onCreated'),
+    onUpdated: new ChromeEvent('tabGroups.onUpdated'),
+    onMoved: new ChromeEvent('tabGroups.onMoved'),
+    onRemoved: new ChromeEvent('tabGroups.onRemoved'),
+    get(groupId, callback) {
+      if (typeof groupId !== 'number') {
+        throw kNoSignature('tabGroups', 'get');
+      }
+      return invoke('tabGroups', 'get', [groupId], callback);
+    },
+    query(queryInfo, callback) {
+      if (typeof queryInfo === 'function') {
+        callback = queryInfo;
+        queryInfo = undefined;
+      }
+      if (queryInfo !== undefined && queryInfo !== null &&
+          (typeof queryInfo !== 'object' || Array.isArray(queryInfo))) {
+        throw kNoSignature('tabGroups', 'query');
+      }
+      return invoke('tabGroups', 'query',
+          [queryInfo === undefined ? null : queryInfo], callback);
+    },
+    update(groupId, updateProperties, callback) {
+      if (typeof groupId !== 'number' ||
+          typeof updateProperties !== 'object' || updateProperties === null ||
+          Array.isArray(updateProperties)) {
+        throw kNoSignature('tabGroups', 'update');
+      }
+      return invoke('tabGroups', 'update', [groupId, updateProperties], callback);
+    },
+    move(groupId, moveProperties, callback) {
+      if (typeof groupId !== 'number' ||
+          typeof moveProperties !== 'object' || moveProperties === null ||
+          Array.isArray(moveProperties)) {
+        throw kNoSignature('tabGroups', 'move');
+      }
+      return invoke('tabGroups', 'move', [groupId, moveProperties], callback);
+    },
+  };
+
+  const manifest = call('runtime', 'getManifest', []);
+  const declaredPermissions =
+      manifest.status === 'value' && Array.isArray(manifest.value.permissions)
+        ? manifest.value.permissions
+        : [];
+  const declares = name => declaredPermissions.indexOf(name) !== -1;
+
   const chrome = contentScript
     ? { runtime, storage, i18n }
     : { runtime, storage, i18n, alarms, permissions, tabs };
+
+  if (!contentScript) {
+    if (declares('debugger')) chrome.debugger = debuggerApi;
+    if (declares('webNavigation')) chrome.webNavigation = webNavigation;
+    if (declares('cookies')) chrome.cookies = cookies;
+    if (declares('tabGroups')) chrome.tabGroups = tabGroups;
+  }
 
   if (contentScript) {
     for (const name of [
@@ -859,14 +1030,9 @@
   };
 
   // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — the namespace is exposed only when the manifest declares one of the DNR permissions; the browser re-checks the grant on every call, and a content script never sees the namespace
-  const manifest = call('runtime', 'getManifest', []);
-  const declaredPermissions =
-      manifest.status === 'value' && Array.isArray(manifest.value.permissions)
-        ? manifest.value.permissions
-        : [];
   if (!contentScript &&
-      (declaredPermissions.indexOf('declarativeNetRequest') !== -1 ||
-       declaredPermissions.indexOf('declarativeNetRequestWithHostAccess') !== -1)) {
+      (declares('declarativeNetRequest') ||
+       declares('declarativeNetRequestWithHostAccess'))) {
     chrome.declarativeNetRequest = declarativeNetRequest;
   }
 
@@ -1567,6 +1733,67 @@
       // https://developer.chrome.com/docs/extensions/reference/api/scripting — an async call settles the promise its caller holds by request id.
       case 'api.result':
         resolvePending(event.requestId, event.error, event.value);
+        return;
+      case 'debugger.event': {
+        const source = { tabId: event.target.tabId };
+        if (event.target.targetId !== undefined) source.targetId = event.target.targetId;
+        if (event.sessionId !== undefined && event.sessionId !== null) {
+          source.sessionId = event.sessionId;
+        }
+        dispatch(debuggerApi.onEvent,
+            [source, event.method, event.params === null ? undefined : event.params]);
+        return;
+      }
+      case 'debugger.detach': {
+        const source = { tabId: event.target.tabId };
+        if (event.target.targetId !== undefined) source.targetId = event.target.targetId;
+        dispatch(debuggerApi.onDetach, [source, event.reason]);
+        return;
+      }
+      case 'debugger.commandResult':
+        resolvePending(
+            event.requestId, event.error,
+            event.result === null ? undefined : event.result);
+        return;
+      case 'cookies.changed':
+        dispatch(cookies.onChanged,
+            [{ removed: event.removed, cookie: event.cookie, cause: event.cause }]);
+        return;
+      case 'webNavigation.beforeNavigate':
+        dispatch(webNavigation.onBeforeNavigate, [withoutEvent(event)]);
+        return;
+      case 'webNavigation.committed':
+        dispatch(webNavigation.onCommitted, [withoutEvent(event)]);
+        return;
+      case 'webNavigation.domContentLoaded':
+        dispatch(webNavigation.onDOMContentLoaded, [withoutEvent(event)]);
+        return;
+      case 'webNavigation.completed':
+        dispatch(webNavigation.onCompleted, [withoutEvent(event)]);
+        return;
+      case 'webNavigation.errorOccurred':
+        dispatch(webNavigation.onErrorOccurred, [withoutEvent(event)]);
+        return;
+      case 'webNavigation.historyStateUpdated':
+        dispatch(webNavigation.onHistoryStateUpdated, [withoutEvent(event)]);
+        return;
+      case 'webNavigation.referenceFragmentUpdated':
+        dispatch(webNavigation.onReferenceFragmentUpdated, [withoutEvent(event)]);
+        return;
+      case 'webNavigation.createdNavigationTarget':
+        dispatch(webNavigation.onCreatedNavigationTarget, [withoutEvent(event)]);
+        return;
+      case 'tabGroups.created':
+        dispatch(tabGroups.onCreated, [event.group]);
+        return;
+      case 'tabGroups.updated':
+        dispatch(tabGroups.onUpdated, [event.group]);
+        return;
+      case 'tabGroups.moved':
+        dispatch(tabGroups.onMoved, [event.group]);
+        return;
+      case 'tabGroups.removed':
+        dispatch(tabGroups.onRemoved, [event.group]);
         return;
       case 'test.message':
         if (testApi !== null) {

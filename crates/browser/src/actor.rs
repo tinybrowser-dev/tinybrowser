@@ -3281,6 +3281,28 @@ impl Tab {
 
     async fn record_event(&self, event: TabEvent) {
         self.note_tab_change(&event);
+        // https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the tab reports the navigation steps the page sees; timer and console events never reach this API.
+        if matches!(
+            event,
+            TabEvent::NavigationBegan { .. }
+                | TabEvent::FrameAttached { .. }
+                | TabEvent::FrameNavigated { .. }
+                | TabEvent::Navigated
+                | TabEvent::FrameDetached { .. }
+                | TabEvent::DomContentLoaded
+                | TabEvent::FrameDomContentLoaded { .. }
+                | TabEvent::Load
+                | TabEvent::FrameLoad { .. }
+                | TabEvent::NavigationFailed(_)
+                | TabEvent::SameDocumentNavigation { .. }
+        ) {
+            let main_url = matches!(event, TabEvent::Navigated)
+                .then(|| self.tabs.frame_url(self.id, FrameId::MAIN))
+                .flatten();
+            self.partition
+                .extensions
+                .web_navigation(self.id, &event, main_url.as_deref());
+        }
         let _result = self.events.notify(event, Queue::Data).await;
     }
 

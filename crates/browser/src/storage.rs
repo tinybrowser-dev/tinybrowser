@@ -108,12 +108,65 @@ pub(crate) fn broadcast_storage_change(
         }));
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/cookies#method-getAllCookieStores — Chrome numbers the default profile store "0"; our other user contexts are already named.
+#[derive(Default)]
+pub(crate) struct CookieStores {
+    stores: Mutex<BTreeMap<String, Arc<CookieStore>>>,
+}
+
+impl CookieStores {
+    pub(crate) fn register(&self, user_context: &str, store: Arc<CookieStore>) {
+        self.stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(user_context.to_owned(), store);
+    }
+
+    pub(crate) fn unregister(&self, user_context: &str) {
+        self.stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(user_context);
+    }
+
+    pub(crate) fn store(&self, store_id: &str) -> Option<Arc<CookieStore>> {
+        let context = if store_id == DEFAULT_STORE_ID {
+            DEFAULT_CONTEXT
+        } else {
+            store_id
+        };
+        self.stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(context)
+            .cloned()
+    }
+
+    pub(crate) fn entries(&self) -> Vec<(String, String, Arc<CookieStore>)> {
+        self.stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(context, store)| {
+                let store_id = if context == DEFAULT_CONTEXT {
+                    DEFAULT_STORE_ID.to_owned()
+                } else {
+                    context.clone()
+                };
+                (store_id, context.clone(), Arc::clone(store))
+            })
+            .collect()
+    }
+}
+
+const DEFAULT_STORE_ID: &str = "0";
+const DEFAULT_CONTEXT: &str = "default";
+
 // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html
 pub(crate) struct CookieStore {
     jar: Arc<Mutex<CookieJar>>,
     clock: Clock,
 }
-
 impl CookieStore {
     pub(crate) fn new(clock: Clock) -> Self {
         Self {
@@ -233,10 +286,15 @@ impl CookieStore {
         self.lock().delete_matching(filter, now)
     }
 
-    pub(crate) fn delete_for_url(&self, url: &Url, name: Option<&str>) -> usize {
+    pub(crate) fn delete_for_url(
+        &self,
+        url: &Url,
+        name: Option<&str>,
+        partition_key: Option<&str>,
+    ) -> usize {
         let origin = url.origin();
         self.lock().delete_for_url(
-            &self.fetch_op(url, &origin, RetrievalKind::Http, None),
+            &self.fetch_op(url, &origin, RetrievalKind::Http, partition_key),
             name,
         )
     }

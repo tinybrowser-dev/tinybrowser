@@ -7,29 +7,36 @@ use std::time::{Duration, UNIX_EPOCH};
 use ::extensions::{
     ActionApiCall, ActionApiEvent, ActionColor, Alarm, AlarmCreateInfo, AlarmsApiCall,
     AlarmsApiEvent, ApiResultEvent, ContentScript, ContentScriptInjection, ContentScriptRequest,
-    DeclarativeNetRequestApiCall, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
-    ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails, MatchPattern,
-    MessageSender, Method, Permission, PermissionsApiCall, PermissionsApiEvent, PermissionsSet,
-    RegexOptions, RegisteredContentScript, RegisteredUserScript, RunAt, RuntimeApiCall,
-    RuntimeApiEvent, ScriptingApiCall, StorageApiCall, StorageApiEvent, StorageAreaName,
-    StorageQuery, StorageValueChange, StructuredValue, Tab, TabMessageOptions, TabsApiCall,
-    TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UserScriptSource,
-    UserScriptWorld, UserScriptsApiCall, WakeableEvent, World, WorldProperties, filter_scripts,
+    Cookie, CookieChangeCause, CookieGetAllDetails, CookieGetDetails, CookiePartitionKey,
+    CookieRemoveDetails, CookieSameSite, CookieSetDetails, CookieStore, CookiesApiCall,
+    CookiesApiEvent, Debuggee, DebuggerApiCall, DeclarativeNetRequestApiCall, ExtensionApiCall,
+    ExtensionApiEvent, ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall,
+    InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RegisteredContentScript,
+    RegisteredUserScript, RunAt, RuntimeApiCall, RuntimeApiEvent, ScriptingApiCall, StorageApiCall,
+    StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, Tab,
+    TabGroup, TabGroupsApiCall, TabGroupsApiEvent, TabMessageOptions, TabsApiCall, TabsApiEvent,
+    TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UserScriptSource,
+    UserScriptWorld, UserScriptsApiCall, WakeableEvent, WebNavigationApiCall,
+    WebNavigationApiEvent, WebNavigationFrameInfo, World, WorldProperties, filter_scripts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Notify, broadcast};
 use url::Url;
 
+use super::TabGroups;
 use super::action::{ExtensionActionState, ExtensionActionView};
 use super::events::ExtensionEventHub;
 use super::grant::GrantedPermissions;
+use super::navigation::NavigationState;
 use super::prefs::{ExtensionPrefs, event_listener_name};
 use super::registry::ExtensionRegistry;
 use super::test::{ExtensionTestConfig, ExtensionTestEvent, TestState};
 use crate::actor::TabId;
 use crate::browser::{TabChange, TabRegistry, TabSnapshot};
 use crate::profile::store::ProfileStorage;
+use crate::storage::CookieStores;
 use crate::wire::RendererAssignmentId;
 
 // https://developer.chrome.com/docs/extensions/reference/api/storage#property-local-QUOTA_BYTES
@@ -135,6 +142,11 @@ pub(crate) struct ExtensionApi {
     languages: Vec<String>,
     permission_request: Option<Arc<PermissionRequestHandler>>,
     hub: Arc<ExtensionEventHub>,
+    tabs: TabRegistry,
+    cookies: Arc<CookieStores>,
+    debugger: Mutex<Option<Arc<dyn super::DebuggerTransport>>>,
+    navigation: Mutex<NavigationState>,
+    tab_groups: Mutex<TabGroups>,
     worker_broker: Mutex<Option<std::sync::Weak<crate::service_worker::ServiceWorkerBroker>>>,
     prefs: Mutex<ExtensionPrefs>,
     // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-registerContentScripts — a script registered without `persistAcrossSessions` lives only for this session, so the full list stays here and only the persistent part is written to prefs.
@@ -159,6 +171,10 @@ pub(crate) struct ExtensionApi {
 }
 
 impl ExtensionApi {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the API owns the registry, storage and browser state every namespace reads"
+    )]
     pub(crate) fn open(
         registry: Arc<ExtensionRegistry>,
         profile: Arc<dyn ProfileStorage>,
@@ -167,6 +183,8 @@ impl ExtensionApi {
         permission_request: Option<Arc<PermissionRequestHandler>>,
         test_enabled: bool,
         user_scripts_enabled: bool,
+        tabs: TabRegistry,
+        cookies: Arc<CookieStores>,
     ) -> io::Result<Arc<Self>> {
         let mut storage = StorageData::default();
         profile.load_extension_storage(&mut storage)?;
@@ -181,6 +199,11 @@ impl ExtensionApi {
             languages,
             permission_request,
             hub: Arc::new(ExtensionEventHub::default()),
+            tabs,
+            cookies,
+            debugger: Mutex::new(None),
+            navigation: Mutex::new(NavigationState::default()),
+            tab_groups: Mutex::new(TabGroups::default()),
             worker_broker: Mutex::new(None),
             prefs: Mutex::new(prefs),
             registrations: Mutex::new(registrations),
@@ -218,6 +241,87 @@ impl ExtensionApi {
             .worker_broker
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(broker);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/debugger — the CDP transport lives outside this crate so the browser keeps owning the extension-facing checks.
+    pub(crate) fn attach_debugger_transport(&self, transport: Arc<dyn super::DebuggerTransport>) {
+        *self.debugger.lock().unwrap_or_else(PoisonError::into_inner) = Some(transport);
+    }
+
+    fn debugger_transport(&self) -> Option<Arc<dyn super::DebuggerTransport>> {
+        self.debugger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the tab actor reports each navigation step; every extension that registered the event, running or stopped, sees it.
+    pub(crate) fn web_navigation(
+        &self,
+        tab: crate::actor::TabId,
+        event: &crate::actor::TabEvent,
+        main_url: Option<&str>,
+    ) {
+        let timestamp = self
+            .clock
+            .now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
+        let events = self
+            .navigation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(tab, event, timestamp, main_url);
+        for event in events {
+            self.broadcast_web_navigation(event);
+        }
+    }
+
+    fn broadcast_web_navigation(&self, event: WebNavigationApiEvent) {
+        let url = web_navigation_url(&event).to_owned();
+        let event = ExtensionApiEvent::WebNavigation(event);
+        for installed in self.registry.installed() {
+            let Some(stored) = self.registry.stored(installed.id) else {
+                continue;
+            };
+            // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/web_navigation/web_navigation_api.cc — an extension only hears about frames its host permissions cover.
+            let allowed = stored.granted.allows_api(Permission::WebNavigation)
+                && url_host_allowed(&stored.granted, &url);
+            if allowed {
+                let _delivered = self.broadcast(installed.id, None, &event);
+            }
+        }
+    }
+
+    pub(crate) fn forget_navigation(&self, tab: crate::actor::TabId) {
+        self.navigation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget(tab);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#event-onCreatedNavigationTarget — the opener and its frame are known when the browsing context is created, before the new document commits.
+    pub(crate) fn created_navigation_target(
+        &self,
+        source_tab: crate::actor::TabId,
+        source_frame: renderer::FrameId,
+        tab: crate::actor::TabId,
+        url: &url::Url,
+    ) {
+        let timestamp = self
+            .clock
+            .now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
+        let event = WebNavigationApiEvent::CreatedNavigationTarget {
+            source_tab_id: i64::try_from(source_tab.get()).unwrap_or(i64::MAX),
+            source_process_id: super::renderer_process_id(),
+            source_frame_id: i64::try_from(source_frame.get()).unwrap_or(i64::MAX),
+            tab_id: i64::try_from(tab.get()).unwrap_or(i64::MAX),
+            url: url.to_string(),
+            time_stamp: timestamp,
+        };
+        self.broadcast_web_navigation(event);
     }
 
     fn worker_broker(&self) -> Option<Arc<crate::service_worker::ServiceWorkerBroker>> {
@@ -503,7 +607,7 @@ impl ExtensionApi {
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — an extension service worker is a receiver even while stopped when its last run listened for the event.
-    fn broadcast(
+    pub(crate) fn broadcast(
         &self,
         extension: ExtensionId,
         source: Option<RendererAssignmentId>,
@@ -579,6 +683,9 @@ impl ExtensionApi {
         let dispatcher = self.worker_broker();
         if let Some(broker) = dispatcher {
             broker.unregister_extension_worker(extension);
+        }
+        if let Some(transport) = self.debugger_transport() {
+            transport.detach_extension(extension);
         }
     }
 
@@ -1336,7 +1443,7 @@ impl ExtensionApi {
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime — a chrome.* call is answered from extension state the browser owns, never from a value the renderer names.
     pub(crate) fn dispatch(
-        &self,
+        self: &Arc<Self>,
         caller: &ExtensionCaller,
         call: ExtensionApiCall,
     ) -> ExtensionApiReply {
@@ -1362,6 +1469,10 @@ impl ExtensionApi {
             ExtensionApiCall::Offscreen(_) => ExtensionApiReply::Error {
                 message: "The offscreen API is not available in this context.".to_owned(),
             },
+            ExtensionApiCall::Debugger(call) => self.debugger(caller, call),
+            ExtensionApiCall::WebNavigation(call) => self.web_navigation_api(caller, call),
+            ExtensionApiCall::Cookies(call) => self.cookies_api(caller, call),
+            ExtensionApiCall::TabGroups(call) => self.tab_groups_api(caller, call),
             ExtensionApiCall::Test(call) => self.test(caller, call),
         }
     }
@@ -2848,6 +2959,528 @@ impl ExtensionApi {
         ExtensionApiReply::Value(StructuredValue::Bool(true))
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/debugger — the browser routes the extension-facing calls; the injected transport owns the protocol session.
+    fn debugger(
+        self: &Arc<Self>,
+        caller: &ExtensionCaller,
+        call: DebuggerApiCall,
+    ) -> ExtensionApiReply {
+        if let Err(reply) = self.require(caller.extension, Permission::Debugger) {
+            return reply;
+        }
+        let Some(transport) = self.debugger_transport() else {
+            return ExtensionApiReply::Error {
+                message: "Cannot attach to this target.".to_owned(),
+            };
+        };
+        match call {
+            DebuggerApiCall::Attach {
+                target,
+                required_version,
+            } => {
+                if let Err(message) = check_protocol_version(&required_version) {
+                    return ExtensionApiReply::Error { message };
+                }
+                let tab = match self.debugger_tab(&target) {
+                    Ok(tab) => tab,
+                    Err(message) => return ExtensionApiReply::Error { message },
+                };
+                let debuggee = debuggee_for_tab(tab);
+                let request_id = self.next_id();
+                let sink = Arc::new(super::ExtensionDebuggerSink::new(
+                    Arc::clone(self),
+                    caller.extension,
+                    debuggee,
+                ));
+                match transport.attach(tab, caller.extension, request_id, sink) {
+                    Ok(()) => ExtensionApiReply::Pending(request_id),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            DebuggerApiCall::Detach { target } => {
+                let tab = match self.debugger_tab(&target) {
+                    Ok(tab) => tab,
+                    Err(message) => return ExtensionApiReply::Error { message },
+                };
+                let request_id = self.next_id();
+                match transport.detach(tab, caller.extension, request_id) {
+                    Ok(()) => ExtensionApiReply::Pending(request_id),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            DebuggerApiCall::SendCommand {
+                target,
+                method,
+                params,
+            } => {
+                let tab = match self.debugger_tab(&target.debuggee) {
+                    Ok(tab) => tab,
+                    Err(message) => return ExtensionApiReply::Error { message },
+                };
+                let request_id = self.next_id();
+                let params = params.map(|params| params.to_json());
+                match transport.send(
+                    tab,
+                    caller.extension,
+                    request_id,
+                    target.session_id.as_deref(),
+                    &method,
+                    params.as_ref(),
+                ) {
+                    Ok(()) => ExtensionApiReply::Pending(request_id),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            DebuggerApiCall::GetTargets => {
+                let request_id = self.next_id();
+                let sink = Arc::new(super::ExtensionDebuggerSink::new(
+                    Arc::clone(self),
+                    caller.extension,
+                    Debuggee::default(),
+                ));
+                transport.targets(request_id, sink);
+                ExtensionApiReply::Pending(request_id)
+            }
+        }
+    }
+
+    fn debugger_tab(&self, target: &Debuggee) -> Result<crate::actor::TabId, String> {
+        if let Some(tab) = target.tab_id {
+            let tab = u64::try_from(tab)
+                .ok()
+                .map(crate::actor::TabId::new)
+                .ok_or_else(|| format!("No tab with given id {tab}."))?;
+            if !self.tabs.ids().contains(&tab) {
+                return Err(format!("No tab with given id {}.", tab.get()));
+            }
+            return Ok(tab);
+        }
+        if let Some(target_id) = &target.target_id {
+            let raw = target_id
+                .parse::<u64>()
+                .map_err(|_| format!("No target with given id {target_id}."))?;
+            let tab = crate::actor::TabId::new(raw);
+            if !self.tabs.ids().contains(&tab) {
+                return Err(format!("No target with given id {target_id}."));
+            }
+            return Ok(tab);
+        }
+        if target.extension_id.is_some() {
+            return Err("Cannot attach to this target.".to_owned());
+        }
+        Err("Either tab id or extension id must be specified.".to_owned())
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the query API reads the same document ids the events carry.
+    fn web_navigation_api(
+        &self,
+        caller: &ExtensionCaller,
+        call: WebNavigationApiCall,
+    ) -> ExtensionApiReply {
+        if let Err(reply) = self.require(caller.extension, Permission::WebNavigation) {
+            return reply;
+        }
+        match call {
+            WebNavigationApiCall::GetFrame { details } => {
+                if let Some(document_id) = &details.document_id {
+                    return self
+                        .navigation
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .find_document(document_id)
+                        .map_or(ExtensionApiReply::Value(StructuredValue::Null), |frame| {
+                            ExtensionApiReply::Value(frame.to_structured())
+                        });
+                }
+                let (Some(tab), Some(frame)) = (details.tab_id, details.frame_id) else {
+                    return ExtensionApiReply::Error {
+                        message: "Either documentId or both tabId and frameId must be specified."
+                            .to_owned(),
+                    };
+                };
+                let Ok(tab) = u64::try_from(tab) else {
+                    return ExtensionApiReply::Error {
+                        message: format!("No tab with given id {tab}."),
+                    };
+                };
+                let tab = crate::actor::TabId::new(tab);
+                if !self.tabs.ids().contains(&tab) {
+                    return ExtensionApiReply::Error {
+                        message: format!("No tab with id: {}.", tab.get()),
+                    };
+                }
+                let Ok(frame) = u64::try_from(frame) else {
+                    return ExtensionApiReply::Error {
+                        message: format!("No frame with id {frame}."),
+                    };
+                };
+                let frame = renderer::FrameId::new(frame);
+                let found = self
+                    .navigation
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .frame(tab, frame);
+                match found {
+                    Some(frame) => ExtensionApiReply::Value(frame.to_structured()),
+                    None => ExtensionApiReply::Value(StructuredValue::Null),
+                }
+            }
+            WebNavigationApiCall::GetAllFrames { tab_id } => {
+                let Ok(tab) = u64::try_from(tab_id) else {
+                    return ExtensionApiReply::Error {
+                        message: format!("No tab with id: {tab_id}."),
+                    };
+                };
+                let tab = crate::actor::TabId::new(tab);
+                if !self.tabs.ids().contains(&tab) {
+                    return ExtensionApiReply::Error {
+                        message: format!("No tab with id: {}.", tab.get()),
+                    };
+                }
+                let frames = self.navigation_frames(tab);
+                ExtensionApiReply::Value(StructuredValue::Array(
+                    frames
+                        .iter()
+                        .map(WebNavigationFrameInfo::to_structured)
+                        .collect(),
+                ))
+            }
+        }
+    }
+
+    fn navigation_frames(&self, tab: crate::actor::TabId) -> Vec<WebNavigationFrameInfo> {
+        let frames = self
+            .navigation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frames(tab);
+        if !frames.is_empty() {
+            return frames;
+        }
+        // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/web_navigation/frame_navigation_state.cc — a tab always has its top frame, even before the first navigation.
+        let Some(frame) = self
+            .tabs
+            .frame_snapshot(tab)
+            .into_iter()
+            .find(|frame| frame.id == renderer::FrameId::MAIN)
+        else {
+            return Vec::new();
+        };
+        vec![WebNavigationFrameInfo {
+            tab_id: i64::try_from(tab.get()).unwrap_or(i64::MAX),
+            frame_id: 0,
+            parent_frame_id: -1,
+            url: frame.url,
+            process_id: super::renderer_process_id(),
+            document_id: format!("tinybrowser-tab-{}", tab.get()),
+            parent_document_id: None,
+            frame_type: ::extensions::WebNavigationFrameType::OutermostFrame,
+            document_lifecycle: ::extensions::WebNavigationDocumentLifecycle::Active,
+            error_occurred: false,
+        }]
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/cookies — every call names a cookie store and a URL the extension may reach, and the browser re-checks both.
+    fn cookies_api(
+        self: &Arc<Self>,
+        caller: &ExtensionCaller,
+        call: CookiesApiCall,
+    ) -> ExtensionApiReply {
+        if let Err(reply) = self.require(caller.extension, Permission::Cookies) {
+            return reply;
+        }
+        let granted = self
+            .registry
+            .stored(caller.extension)
+            .map(|stored| stored.granted);
+        let Some(granted) = granted else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        let result = match call {
+            CookiesApiCall::Get(details) => self.cookie_get(&granted, &details),
+            CookiesApiCall::GetAll(details) => self.cookie_get_all(&granted, &details),
+            CookiesApiCall::Set(details) => self.cookie_set(&granted, &details),
+            CookiesApiCall::Remove(details) => self.cookie_remove(&granted, &details),
+            CookiesApiCall::GetAllCookieStores => Ok(self.cookie_stores()),
+        };
+        match result {
+            Ok(value) => ExtensionApiReply::Value(value),
+            Err(message) => ExtensionApiReply::Error { message },
+        }
+    }
+
+    fn cookie_get(
+        &self,
+        granted: &GrantedPermissions,
+        details: &CookieGetDetails,
+    ) -> Result<StructuredValue, String> {
+        let url = cookie_url(&details.url)?;
+        check_cookie_host(granted, &url)?;
+        let (store_id, store) = self.cookie_store(details.store_id.as_deref())?;
+        let partition = details
+            .partition_key
+            .as_ref()
+            .and_then(cookie_partition_site);
+        let cookie = store
+            .cookie_store_records(&url, partition.as_ref().map(ToString::to_string).as_deref())
+            .into_iter()
+            .find(|cookie| cookie.key.name == details.name)
+            .map(|cookie| api_script_cookie(&cookie, &store_id));
+        Ok(cookie.map_or(StructuredValue::Null, |cookie| cookie.to_structured()))
+    }
+
+    fn cookie_get_all(
+        &self,
+        granted: &GrantedPermissions,
+        details: &CookieGetAllDetails,
+    ) -> Result<StructuredValue, String> {
+        let (store_id, store) = self.cookie_store(details.store_id.as_deref())?;
+        let partition = details
+            .partition_key
+            .as_ref()
+            .and_then(cookie_partition_site);
+        let cookies: Vec<Cookie> = if let Some(raw) = &details.url {
+            let url = cookie_url(raw)?;
+            store
+                .cookie_store_records(&url, partition.as_ref().map(ToString::to_string).as_deref())
+                .into_iter()
+                .filter(|cookie| cookie_matches(&cookie.key, &cookie.state, details))
+                .map(|cookie| api_script_cookie(&cookie, &store_id))
+                .filter(|cookie| cookie_host_allowed(granted, cookie))
+                .collect()
+        } else {
+            store
+                .all_records()
+                .iter()
+                .filter(|cookie| cookie_matches(&cookie.key(), &cookie.state(), details))
+                .map(|cookie| api_net_cookie(cookie, &store_id))
+                .filter(|cookie| cookie_host_allowed(granted, cookie))
+                .collect()
+        };
+        Ok(StructuredValue::Array(
+            cookies.iter().map(Cookie::to_structured).collect(),
+        ))
+    }
+
+    fn cookie_set(
+        &self,
+        granted: &GrantedPermissions,
+        details: &CookieSetDetails,
+    ) -> Result<StructuredValue, String> {
+        let url = cookie_url(&details.url)?;
+        check_cookie_host(granted, &url)?;
+        let (store_id, store) = self.cookie_store(details.store_id.as_deref())?;
+        let Some(direct) = direct_cookie(details, &url) else {
+            return Err(format!(
+                "Failed to parse or set cookie named \"{}\".",
+                details.name
+            ));
+        };
+        let partition = details
+            .partition_key
+            .as_ref()
+            .and_then(cookie_partition_site);
+        let previous = store
+            .cookie_store_records(&url, partition.as_ref().map(ToString::to_string).as_deref())
+            .into_iter()
+            .find(|cookie| cookie.key.name == details.name)
+            .map(|cookie| api_script_cookie(&cookie, &store_id));
+        if !store.set_direct(direct) {
+            return Err(format!(
+                "Failed to parse or set cookie named \"{}\".",
+                details.name
+            ));
+        }
+        let cookie = store
+            .cookie_store_records(&url, partition.as_ref().map(ToString::to_string).as_deref())
+            .into_iter()
+            .find(|cookie| cookie.key.name == details.name)
+            .map(|cookie| api_script_cookie(&cookie, &store_id))
+            .or(previous.clone());
+        if let Some(cookie) = &cookie {
+            let cause = if previous.is_some() {
+                CookieChangeCause::Overwrite
+            } else {
+                CookieChangeCause::Explicit
+            };
+            self.broadcast_cookie_change(false, cookie, cause);
+        }
+        Ok(cookie.map_or(StructuredValue::Null, |cookie| cookie.to_structured()))
+    }
+
+    fn cookie_remove(
+        &self,
+        granted: &GrantedPermissions,
+        details: &CookieRemoveDetails,
+    ) -> Result<StructuredValue, String> {
+        let url = cookie_url(&details.url)?;
+        check_cookie_host(granted, &url)?;
+        let (store_id, store) = self.cookie_store(details.store_id.as_deref())?;
+        let partition = details
+            .partition_key
+            .as_ref()
+            .and_then(cookie_partition_site);
+        let partition_key = partition.as_ref().map(ToString::to_string);
+        let previous = store
+            .cookie_store_records(&url, partition_key.as_deref())
+            .into_iter()
+            .find(|cookie| cookie.key.name == details.name)
+            .map(|cookie| api_script_cookie(&cookie, &store_id));
+        store.delete_for_url(&url, Some(&details.name), partition_key.as_deref());
+        if let Some(cookie) = &previous {
+            self.broadcast_cookie_change(true, cookie, CookieChangeCause::Explicit);
+        }
+        Ok(previous.map_or(StructuredValue::Null, |cookie| {
+            cookie_removed(&cookie).to_structured()
+        }))
+    }
+
+    fn cookie_store(
+        &self,
+        store_id: Option<&str>,
+    ) -> Result<(String, Arc<crate::storage::CookieStore>), String> {
+        let store_id = store_id.unwrap_or(DEFAULT_COOKIE_STORE);
+        let store = self
+            .cookies
+            .store(store_id)
+            .ok_or_else(|| format!("Invalid cookie store id: \"{store_id}\"."))?;
+        Ok((store_id.to_owned(), store))
+    }
+
+    fn cookie_stores(&self) -> StructuredValue {
+        let stores: Vec<CookieStore> = self
+            .cookies
+            .entries()
+            .into_iter()
+            .map(|(store_id, context, _store)| {
+                let tab_ids = match crate::context::UserContextId::parse(context) {
+                    Some(context) => self
+                        .tabs
+                        .ids_in(&context)
+                        .into_iter()
+                        .map(|tab| i64::try_from(tab.get()).unwrap_or(i64::MAX))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                CookieStore {
+                    id: store_id,
+                    tab_ids,
+                }
+            })
+            .collect();
+        StructuredValue::Array(stores.iter().map(CookieStore::to_structured).collect())
+    }
+
+    fn broadcast_cookie_change(&self, removed: bool, cookie: &Cookie, cause: CookieChangeCause) {
+        let event = ExtensionApiEvent::Cookies(CookiesApiEvent::Changed {
+            removed,
+            cookie: cookie.clone(),
+            cause,
+        });
+        for installed in self.registry.installed() {
+            let Some(stored) = self.registry.stored(installed.id) else {
+                continue;
+            };
+            if stored.granted.allows_api(Permission::Cookies)
+                && cookie_host_allowed(&stored.granted, cookie)
+            {
+                let _delivered = self.broadcast(installed.id, None, &event);
+            }
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabGroups — the group model exists in the browser; creating a group belongs to chrome.tabs, which this tree does not yet expose.
+    fn tab_groups_api(
+        &self,
+        caller: &ExtensionCaller,
+        call: TabGroupsApiCall,
+    ) -> ExtensionApiReply {
+        if let Err(reply) = self.require(caller.extension, Permission::TabGroups) {
+            return reply;
+        }
+        let result = match call {
+            TabGroupsApiCall::Get { group_id } => match self.tab_groups_get(group_id) {
+                Ok(group) => Ok(group.to_structured()),
+                Err(message) => Err(message),
+            },
+            TabGroupsApiCall::Query { query } => Ok(StructuredValue::Array(
+                self.tab_groups
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .query(&query)
+                    .iter()
+                    .map(TabGroup::to_structured)
+                    .collect(),
+            )),
+            TabGroupsApiCall::Update { group_id, update } => {
+                let updated = self
+                    .tab_groups
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .update(group_id, &update);
+                match updated {
+                    Some(group) => {
+                        self.broadcast_tab_group(TabGroupsApiEvent::Updated {
+                            group: group.clone(),
+                        });
+                        Ok(group.to_structured())
+                    }
+                    None => Err(format!("No group with id: {group_id}.")),
+                }
+            }
+            TabGroupsApiCall::Move { group_id, mov } => {
+                if let Some(window_id) = mov.window_id
+                    && self.tabs.window_context(window_id).is_none()
+                {
+                    return ExtensionApiReply::Error {
+                        message: format!("No window with id: {window_id}."),
+                    };
+                }
+                let moved = self
+                    .tab_groups
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .move_group(group_id, mov.window_id, mov.index);
+                match moved {
+                    Some(group) => {
+                        self.broadcast_tab_group(TabGroupsApiEvent::Moved {
+                            group: group.clone(),
+                        });
+                        Ok(group.to_structured())
+                    }
+                    None => Err(format!("No group with id: {group_id}.")),
+                }
+            }
+        };
+        match result {
+            Ok(value) => ExtensionApiReply::Value(value),
+            Err(message) => ExtensionApiReply::Error { message },
+        }
+    }
+
+    fn tab_groups_get(&self, group_id: i64) -> Result<TabGroup, String> {
+        self.tab_groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(group_id)
+            .ok_or_else(|| format!("No group with id: {group_id}."))
+    }
+
+    fn broadcast_tab_group(&self, event: TabGroupsApiEvent) {
+        let event = ExtensionApiEvent::TabGroups(event);
+        for installed in self.registry.installed() {
+            if self
+                .registry
+                .stored(installed.id)
+                .is_some_and(|stored| stored.granted.allows_api(Permission::TabGroups))
+            {
+                let _delivered = self.broadcast(installed.id, None, &event);
+            }
+        }
+    }
+
     fn require(
         &self,
         extension: ExtensionId,
@@ -3283,7 +3916,11 @@ fn content_script_allows(call: &ExtensionApiCall) -> bool {
         | ExtensionApiCall::Action(_)
         | ExtensionApiCall::Scripting(_)
         | ExtensionApiCall::UserScripts(_)
-        | ExtensionApiCall::Offscreen(_) => false,
+        | ExtensionApiCall::Offscreen(_)
+        | ExtensionApiCall::Debugger(_)
+        | ExtensionApiCall::WebNavigation(_)
+        | ExtensionApiCall::Cookies(_)
+        | ExtensionApiCall::TabGroups(_) => false,
     }
 }
 
@@ -3503,6 +4140,206 @@ fn normalize_integral_numbers(value: &mut serde_json::Value) {
         }
         _ => {}
     }
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/debugger/debugger_api.cc — the protocol version is a major/minor pair; this engine speaks 1.3.
+fn check_protocol_version(required: &str) -> Result<(), String> {
+    let invalid = || format!("Requested protocol version is not supported: {required}.");
+    let (major, minor) = required.split_once('.').ok_or_else(invalid)?;
+    let major: u32 = major.parse().map_err(|_| invalid())?;
+    let minor: u32 = minor.parse().map_err(|_| invalid())?;
+    if major == 1 && minor <= 3 {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+fn debuggee_for_tab(tab: crate::actor::TabId) -> Debuggee {
+    Debuggee {
+        tab_id: i64::try_from(tab.get()).ok(),
+        extension_id: None,
+        target_id: None,
+    }
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/cookies/cookies_api.cc — the default profile store is "0".
+const DEFAULT_COOKIE_STORE: &str = "0";
+
+fn cookie_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw).map_err(|_| format!("Invalid url: \"{raw}\"."))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(format!("Invalid url: \"{raw}\"."));
+    }
+    Ok(url)
+}
+
+fn check_cookie_host(granted: &GrantedPermissions, url: &Url) -> Result<(), String> {
+    if granted.hosts().iter().any(|pattern| pattern.matches(url)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "No host permissions for cookies at url: \"{url}\"."
+        ))
+    }
+}
+
+fn cookie_host_allowed(granted: &GrantedPermissions, cookie: &Cookie) -> bool {
+    let scheme = if cookie.secure { "https" } else { "http" };
+    let Ok(url) = Url::parse(&format!("{scheme}://{}/", cookie.domain)) else {
+        return false;
+    };
+    granted.hosts().iter().any(|pattern| pattern.matches(&url))
+}
+
+fn cookie_partition_site(key: &CookiePartitionKey) -> Option<net::Site> {
+    key.top_level_site.as_deref().and_then(net::Site::parse)
+}
+
+fn direct_cookie(details: &CookieSetDetails, url: &Url) -> Option<net::DirectCookie> {
+    let domain = match &details.domain {
+        Some(domain) => net::CookieDomain::from_attribute(domain)?,
+        None => net::CookieDomain::HostOnly(url.host_str()?.to_owned()),
+    };
+    let expiry = details
+        .expiration_date
+        .filter(|seconds| *seconds > 0.0)
+        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs_f64(seconds)));
+    Some(net::DirectCookie {
+        name: details.name.clone(),
+        value: details.value.clone(),
+        domain,
+        path: details.path.clone().unwrap_or_else(|| "/".to_owned()),
+        secure: details.secure.unwrap_or(false),
+        http_only: details.http_only.unwrap_or(false),
+        same_site: details
+            .same_site
+            .map_or(net::SameSite::Default, net_same_site),
+        expiry,
+        partition_key: details
+            .partition_key
+            .as_ref()
+            .and_then(cookie_partition_site),
+    })
+}
+
+fn net_same_site(same_site: CookieSameSite) -> net::SameSite {
+    match same_site {
+        CookieSameSite::NoRestriction => net::SameSite::None,
+        CookieSameSite::Lax => net::SameSite::Lax,
+        CookieSameSite::Strict => net::SameSite::Strict,
+        CookieSameSite::Unspecified => net::SameSite::Default,
+    }
+}
+
+fn api_same_site(same_site: net::SameSite) -> CookieSameSite {
+    match same_site {
+        net::SameSite::None => CookieSameSite::NoRestriction,
+        net::SameSite::Lax => CookieSameSite::Lax,
+        net::SameSite::Strict => CookieSameSite::Strict,
+        net::SameSite::Default => CookieSameSite::Unspecified,
+    }
+}
+
+fn api_script_cookie(cookie: &renderer::ScriptCookie, store_id: &str) -> Cookie {
+    api_cookie_parts(&cookie.key, &cookie.state, store_id)
+}
+
+fn api_net_cookie(cookie: &net::Cookie, store_id: &str) -> Cookie {
+    api_cookie_parts(&cookie.key(), &cookie.state(), store_id)
+}
+
+fn api_cookie_parts(key: &net::CookieKey, state: &net::CookieState, store_id: &str) -> Cookie {
+    Cookie {
+        name: key.name.clone(),
+        value: state.value.clone(),
+        domain: key.domain.host().to_owned(),
+        host_only: key.domain.is_host_only(),
+        path: key.path.clone(),
+        secure: state.secure,
+        http_only: state.http_only,
+        same_site: api_same_site(state.same_site),
+        session: state.expiry.is_none(),
+        expiration_date: state.expiry.and_then(system_seconds),
+        store_id: store_id.to_owned(),
+        partition_key: key.partition_key.as_ref().map(|site| CookiePartitionKey {
+            top_level_site: Some(site.to_string()),
+            has_cross_site_ancestor: Some(false),
+        }),
+    }
+}
+
+fn system_seconds(time: std::time::SystemTime) -> Option<f64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs_f64())
+}
+
+fn cookie_matches(
+    key: &net::CookieKey,
+    state: &net::CookieState,
+    details: &CookieGetAllDetails,
+) -> bool {
+    if details.name.as_ref().is_some_and(|name| &key.name != name) {
+        return false;
+    }
+    if details
+        .domain
+        .as_ref()
+        .is_some_and(|domain| key.domain.host() != domain.trim_start_matches('.'))
+    {
+        return false;
+    }
+    if details.path.as_ref().is_some_and(|path| &key.path != path) {
+        return false;
+    }
+    if details.secure.is_some_and(|secure| state.secure != secure) {
+        return false;
+    }
+    if details
+        .session
+        .is_some_and(|session| state.expiry.is_none() != session)
+    {
+        return false;
+    }
+    if let Some(partition) = &details.partition_key
+        && let Some(site) = &partition.top_level_site
+    {
+        let Some(key_site) = key.partition_key.as_ref() else {
+            return false;
+        };
+        if key_site.to_string() != *site {
+            return false;
+        }
+    }
+    true
+}
+
+fn cookie_removed(cookie: &Cookie) -> ::extensions::CookieRemoved {
+    let scheme = if cookie.secure { "https" } else { "http" };
+    ::extensions::CookieRemoved {
+        name: cookie.name.clone(),
+        url: format!("{scheme}://{}{}", cookie.domain, cookie.path),
+        store_id: cookie.store_id.clone(),
+        partition_key: cookie.partition_key.clone(),
+    }
+}
+
+fn web_navigation_url(event: &WebNavigationApiEvent) -> &str {
+    match event {
+        WebNavigationApiEvent::BeforeNavigate { frame }
+        | WebNavigationApiEvent::DomContentLoaded { frame }
+        | WebNavigationApiEvent::Completed { frame }
+        | WebNavigationApiEvent::Committed { frame, .. }
+        | WebNavigationApiEvent::ErrorOccurred { frame, .. }
+        | WebNavigationApiEvent::HistoryStateUpdated { frame, .. }
+        | WebNavigationApiEvent::ReferenceFragmentUpdated { frame, .. } => &frame.url,
+        WebNavigationApiEvent::CreatedNavigationTarget { url, .. } => url,
+    }
+}
+
+fn url_host_allowed(granted: &GrantedPermissions, raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| granted.hosts().iter().any(|pattern| pattern.matches(&url)))
 }
 
 fn contains(granted: &GrantedPermissions, requested: &PermissionsSet) -> bool {
@@ -3872,6 +4709,8 @@ mod tests {
             permission_request,
             false,
             false,
+            crate::browser::TabRegistry::new(),
+            Arc::new(crate::storage::CookieStores::default()),
         )
         .expect("api");
         (api, id)
@@ -3914,6 +4753,8 @@ mod tests {
             None,
             false,
             false,
+            crate::browser::TabRegistry::new(),
+            Arc::new(crate::storage::CookieStores::default()),
         )
         .expect("api");
         (api, id)

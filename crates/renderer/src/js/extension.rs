@@ -10,15 +10,18 @@ use crate::js::World as JsWorld;
 use crate::js::bridge;
 use crate::{
     ActionApiCall, ActionColor, ActionIcon, ActionIconPath, AlarmCreateInfo, AlarmsApiCall,
-    CssInjection, DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall,
-    ExtensionApiReply, ExtensionContext, I18nApiCall, ImageFormat, InjectionTarget, Method,
+    CookieGetAllDetails, CookieGetDetails, CookiePartitionKey, CookieRemoveDetails,
+    CookieSetDetails, CookiesApiCall, CssInjection, Debuggee, DebuggerApiCall, DebuggerSession,
+    DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall, ExtensionApiReply,
+    ExtensionContext, GetFrameDetails, I18nApiCall, ImageFormat, InjectionTarget, Method,
     OffscreenApiCall, PermissionsApiCall, PermissionsSet, RegexOptions, RegisteredContentScript,
     RegisteredUserScript, ResourceType, RunAt, RuntimeApiCall, ScriptInjection, ScriptingApiCall,
     StorageApiCall, StorageAreaName, StorageQuery, StructuredValue, StyleOrigin,
-    TabActionCountUpdate, TabCreateProperties, TabMessageOptions, TabQuery, TabStatus,
-    TabUpdateProperties, TabsApiCall, TestApiCall, TestMatchRequest, UpdateRuleOptions,
-    UpdateRulesetOptions, UpdateStaticRulesOptions, UserScriptInjection, UserScriptSource,
-    UserScriptWorld, UserScriptsApiCall, WakeableEvent, World, WorldProperties,
+    TabActionCountUpdate, TabCreateProperties, TabGroupMove, TabGroupQuery, TabGroupUpdate,
+    TabGroupsApiCall, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
+    TestApiCall, TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions,
+    UpdateStaticRulesOptions, UserScriptInjection, UserScriptSource, UserScriptWorld,
+    UserScriptsApiCall, WakeableEvent, WebNavigationApiCall, World, WorldProperties,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -83,6 +86,10 @@ fn parse_call(
         "scripting" => parse_scripting(ctx, method, args),
         "userScripts" => parse_user_scripts(ctx, method, args),
         "offscreen" => parse_offscreen(ctx, method, args),
+        "debugger" => parse_debugger(ctx, method, args),
+        "webNavigation" => parse_web_navigation(ctx, method, args),
+        "cookies" => parse_cookies(ctx, method, args),
+        "tabGroups" => parse_tab_groups(ctx, method, args),
         "test" => parse_test(ctx, method, args),
         _ => Err(no_signature(ctx, namespace, method)),
     }
@@ -1119,6 +1126,314 @@ fn parse_test(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<E
             message: optional_string(args.get(4)),
         })),
         _ => Err(invalid()),
+    }
+}
+
+fn parse_debugger(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "debugger", method);
+    match method {
+        "attach" => {
+            let target = debuggee(args.first()).ok_or_else(invalid)?;
+            let required_version = string_arg(args, 1).ok_or_else(invalid)?;
+            Ok(ExtensionApiCall::Debugger(DebuggerApiCall::Attach {
+                target,
+                required_version,
+            }))
+        }
+        "detach" => {
+            let target = debuggee(args.first()).ok_or_else(invalid)?;
+            Ok(ExtensionApiCall::Debugger(DebuggerApiCall::Detach {
+                target,
+            }))
+        }
+        "sendCommand" => {
+            let target = debugger_session(args.first()).ok_or_else(invalid)?;
+            let method = string_arg(args, 1).ok_or_else(invalid)?;
+            let params = match args.get(2) {
+                None | Some(Value::Null) => None,
+                Some(value @ Value::Object(_)) => Some(structured(value)),
+                Some(_) => return Err(invalid()),
+            };
+            Ok(ExtensionApiCall::Debugger(DebuggerApiCall::SendCommand {
+                target,
+                method,
+                params,
+            }))
+        }
+        "getTargets" => Ok(ExtensionApiCall::Debugger(DebuggerApiCall::GetTargets)),
+        _ => Err(invalid()),
+    }
+}
+
+fn debuggee(value: Option<&Value>) -> Option<Debuggee> {
+    let object = object_fields(value)?;
+    Some(Debuggee {
+        tab_id: optional_i64_field(object.get("tabId"))?,
+        extension_id: optional_string_field(object.get("extensionId"))?,
+        target_id: optional_string_field(object.get("targetId"))?,
+    })
+}
+
+fn debugger_session(value: Option<&Value>) -> Option<DebuggerSession> {
+    let object = object_fields(value)?;
+    Some(DebuggerSession {
+        debuggee: debuggee(value)?,
+        session_id: optional_string_field(object.get("sessionId"))?,
+    })
+}
+
+fn parse_web_navigation(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "webNavigation", method);
+    match method {
+        "getFrame" => {
+            let details = frame_details(args.first()).ok_or_else(invalid)?;
+            Ok(ExtensionApiCall::WebNavigation(
+                WebNavigationApiCall::GetFrame { details },
+            ))
+        }
+        "getAllFrames" => {
+            let details = frame_details(args.first()).ok_or_else(invalid)?;
+            let tab_id = details.tab_id.ok_or_else(invalid)?;
+            Ok(ExtensionApiCall::WebNavigation(
+                WebNavigationApiCall::GetAllFrames { tab_id },
+            ))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn frame_details(value: Option<&Value>) -> Option<GetFrameDetails> {
+    let object = object_fields(value)?;
+    Some(GetFrameDetails {
+        document_id: optional_string_field(object.get("documentId"))?,
+        tab_id: optional_i64_field(object.get("tabId"))?,
+        frame_id: optional_i64_field(object.get("frameId"))?,
+    })
+}
+
+fn parse_cookies(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "cookies", method);
+    let call = match method {
+        "get" => {
+            let object = object_fields(args.first()).ok_or_else(invalid)?;
+            CookiesApiCall::Get(CookieGetDetails {
+                url: required_string(object.get("url")).ok_or_else(invalid)?,
+                name: required_string(object.get("name")).ok_or_else(invalid)?,
+                store_id: optional_string_field(object.get("storeId")).ok_or_else(invalid)?,
+                partition_key: optional_partition_key(object.get("partitionKey"))
+                    .ok_or_else(invalid)?,
+            })
+        }
+        "getAll" => {
+            let details = match args.first() {
+                None | Some(Value::Null) => CookieGetAllDetails::default(),
+                Some(_) => {
+                    let object = object_fields(args.first()).ok_or_else(invalid)?;
+                    CookieGetAllDetails {
+                        url: optional_string_field(object.get("url")).ok_or_else(invalid)?,
+                        name: optional_string_field(object.get("name")).ok_or_else(invalid)?,
+                        domain: optional_string_field(object.get("domain")).ok_or_else(invalid)?,
+                        path: optional_string_field(object.get("path")).ok_or_else(invalid)?,
+                        secure: optional_bool_field(object.get("secure")).ok_or_else(invalid)?,
+                        session: optional_bool_field(object.get("session")).ok_or_else(invalid)?,
+                        store_id: optional_string_field(object.get("storeId"))
+                            .ok_or_else(invalid)?,
+                        partition_key: optional_partition_key(object.get("partitionKey"))
+                            .ok_or_else(invalid)?,
+                    }
+                }
+            };
+            CookiesApiCall::GetAll(details)
+        }
+        "set" => {
+            let object = object_fields(args.first()).ok_or_else(invalid)?;
+            CookiesApiCall::Set(CookieSetDetails {
+                url: required_string(object.get("url")).ok_or_else(invalid)?,
+                name: required_string(object.get("name")).ok_or_else(invalid)?,
+                value: required_string(object.get("value")).ok_or_else(invalid)?,
+                domain: optional_string_field(object.get("domain")).ok_or_else(invalid)?,
+                path: optional_string_field(object.get("path")).ok_or_else(invalid)?,
+                secure: optional_bool_field(object.get("secure")).ok_or_else(invalid)?,
+                http_only: optional_bool_field(object.get("httpOnly")).ok_or_else(invalid)?,
+                same_site: optional_enum(object.get("sameSite")).ok_or_else(invalid)?,
+                expiration_date: optional_number(object.get("expirationDate"))
+                    .ok_or_else(invalid)?,
+                store_id: optional_string_field(object.get("storeId")).ok_or_else(invalid)?,
+                partition_key: optional_partition_key(object.get("partitionKey"))
+                    .ok_or_else(invalid)?,
+            })
+        }
+        "remove" => {
+            let object = object_fields(args.first()).ok_or_else(invalid)?;
+            CookiesApiCall::Remove(CookieRemoveDetails {
+                url: required_string(object.get("url")).ok_or_else(invalid)?,
+                name: required_string(object.get("name")).ok_or_else(invalid)?,
+                store_id: optional_string_field(object.get("storeId")).ok_or_else(invalid)?,
+                partition_key: optional_partition_key(object.get("partitionKey"))
+                    .ok_or_else(invalid)?,
+            })
+        }
+        "getAllCookieStores" => CookiesApiCall::GetAllCookieStores,
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::Cookies(call))
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
+)]
+fn optional_partition_key(value: Option<&Value>) -> Option<Option<CookiePartitionKey>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Object(object)) => Some(Some(CookiePartitionKey {
+            top_level_site: optional_string_field(object.get("topLevelSite"))?,
+            has_cross_site_ancestor: optional_bool_field(object.get("hasCrossSiteAncestor"))?,
+        })),
+        Some(_) => None,
+    }
+}
+
+fn parse_tab_groups(
+    ctx: &Ctx<'_>,
+    method: &str,
+    args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let invalid = || no_signature(ctx, "tabGroups", method);
+    let call = match method {
+        "get" => TabGroupsApiCall::Get {
+            group_id: i64_arg(args, 0).ok_or_else(invalid)?,
+        },
+        "query" => {
+            let query = match args.first() {
+                None | Some(Value::Null) => TabGroupQuery::default(),
+                Some(_) => {
+                    let object = object_fields(args.first()).ok_or_else(invalid)?;
+                    TabGroupQuery {
+                        collapsed: optional_bool_field(object.get("collapsed"))
+                            .ok_or_else(invalid)?,
+                        color: optional_enum(object.get("color")).ok_or_else(invalid)?,
+                        title: optional_string_field(object.get("title")).ok_or_else(invalid)?,
+                        window_id: optional_i64_field(object.get("windowId"))
+                            .ok_or_else(invalid)?,
+                        shared: optional_bool_field(object.get("shared")).ok_or_else(invalid)?,
+                    }
+                }
+            };
+            TabGroupsApiCall::Query { query }
+        }
+        "update" => {
+            let object = object_fields(args.get(1)).ok_or_else(invalid)?;
+            TabGroupsApiCall::Update {
+                group_id: i64_arg(args, 0).ok_or_else(invalid)?,
+                update: TabGroupUpdate {
+                    collapsed: optional_bool_field(object.get("collapsed")).ok_or_else(invalid)?,
+                    color: optional_enum(object.get("color")).ok_or_else(invalid)?,
+                    title: optional_string_field(object.get("title")).ok_or_else(invalid)?,
+                },
+            }
+        }
+        "move" => {
+            let object = object_fields(args.get(1)).ok_or_else(invalid)?;
+            TabGroupsApiCall::Move {
+                group_id: i64_arg(args, 0).ok_or_else(invalid)?,
+                mov: TabGroupMove {
+                    window_id: optional_i64_field(object.get("windowId")).ok_or_else(invalid)?,
+                    index: required_i64(object.get("index")).ok_or_else(invalid)?,
+                },
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(ExtensionApiCall::TabGroups(call))
+}
+
+fn object_fields(value: Option<&Value>) -> Option<&serde_json::Map<String, Value>> {
+    match value? {
+        Value::Object(object) => Some(object),
+        _ => None,
+    }
+}
+
+fn required_string(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn required_i64(value: Option<&Value>) -> Option<i64> {
+    value?.as_i64()
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
+)]
+fn optional_string_field(value: Option<&Value>) -> Option<Option<String>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(value)) => Some(Some(value.clone())),
+        Some(_) => None,
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
+)]
+fn optional_i64_field(value: Option<&Value>) -> Option<Option<i64>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Number(value)) => value.as_i64().map(Some),
+        Some(_) => None,
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
+)]
+fn optional_number(value: Option<&Value>) -> Option<Option<f64>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Number(value)) => value.as_f64().map(Some),
+        Some(_) => None,
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
+)]
+fn optional_bool_field(value: Option<&Value>) -> Option<Option<bool>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Bool(value)) => Some(Some(*value)),
+        Some(_) => None,
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the outer Option marks a supplied argument; the inner one a set field, so omitted and null both read as absent while a wrong type is a signature error"
+)]
+fn optional_enum<T: serde::de::DeserializeOwned>(value: Option<&Value>) -> Option<Option<T>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => serde_json::from_value(value.clone()).ok().map(Some),
     }
 }
 
