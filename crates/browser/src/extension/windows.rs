@@ -347,9 +347,14 @@ fn unsupported_bounds(
     width: Option<i64>,
     height: Option<i64>,
 ) -> Option<&'static str> {
-    [("left", left), ("top", top), ("width", width), ("height", height)]
-        .into_iter()
-        .find_map(|(name, value)| value.map(|_| name))
+    [
+        ("left", left),
+        ("top", top),
+        ("width", width),
+        ("height", height),
+    ]
+    .into_iter()
+    .find_map(|(name, value)| value.map(|_| name))
 }
 
 fn unsupported(method: &str, option: &str) -> ExtensionApiReply {

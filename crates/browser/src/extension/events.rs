@@ -165,15 +165,18 @@ impl ExtensionEventHub {
                 }
                 let receives = match (receivers, listener.kind) {
                     (Receivers::Every, _)
-                    | (Receivers::ExtensionContexts, ExtensionListenerKind::ExtensionContext) => true,
+                    | (Receivers::ExtensionContexts, ExtensionListenerKind::ExtensionContext) => {
+                        true
+                    }
                     (
                         Receivers::ContentScriptsInTab(tab),
                         ExtensionListenerKind::ContentScript { tab: hosted },
                     ) => hosted == Some(tab),
                     (Receivers::ExtensionContexts, ExtensionListenerKind::ContentScript { .. })
-                    | (Receivers::ContentScriptsInTab(_), ExtensionListenerKind::ExtensionContext) => {
-                        false
-                    }
+                    | (
+                        Receivers::ContentScriptsInTab(_),
+                        ExtensionListenerKind::ExtensionContext,
+                    ) => false,
                 };
                 if !receives {
                     continue;
