@@ -3284,7 +3284,7 @@ mod realm_tests {
         let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
         realm
             .eval(
-                r#"
+                r"
                 (async () => {
                   const hex = buffer => Array.from(new Uint8Array(buffer), byte =>
                     byte.toString(16).padStart(2, '0')).join('');
@@ -3297,8 +3297,9 @@ mod realm_tests {
                   results.push(hex(await crypto.subtle.sign(
                     'HMAC', hmacKey, text('The quick brown fox jumps over the lazy dog'))));
                   const pbkdf2Key = await crypto.subtle.importKey(
-                    'raw', text('password'), { name: 'PBKDF2', hash: 'SHA-256' }, false,
-                    ['deriveBits']);
+                    'raw', text('password'), 'PBKDF2', false, ['deriveBits']);
+                  results.push([pbkdf2Key.algorithm.name,
+                    pbkdf2Key.algorithm.hash === undefined].join(','));
                   results.push(hex(await crypto.subtle.deriveBits(
                     { name: 'PBKDF2', hash: 'SHA-256', salt: text('salt'), iterations: 4096 },
                     pbkdf2Key, 256)));
@@ -3332,7 +3333,7 @@ mod realm_tests {
                   return results.join(';');
                 })().then(value => { globalThis.__cryptoResults = value; },
                   error => { globalThis.__cryptoResults = 'rejected:' + error; });
-                "#,
+                ",
             )
             .expect("subtle crypto agreement");
         let outcome = realm
@@ -3340,7 +3341,7 @@ mod realm_tests {
             .expect("subtle crypto agreement results");
         assert_eq!(
             outcome,
-            "secret,HMAC,SHA-256,24;f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8;c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a;65,65,true,false,0,deriveBits;32,true;InvalidAccessError;SyntaxError"
+            "secret,HMAC,SHA-256,24;f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8;PBKDF2,true;c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a;65,65,true,false,0,deriveBits;32,true;InvalidAccessError;SyntaxError"
         );
     }
 
