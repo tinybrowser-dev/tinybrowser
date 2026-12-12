@@ -128,9 +128,7 @@ impl Engine {
         let options = state.options;
         let session_id = state.session_id;
         let Some(document) = self.frames.get(&FrameId::MAIN) else {
-            return Err(TabError::RendererUnavailable {
-                message: "no document to paint".into(),
-            });
+            return Ok(());
         };
         let viewport = document.viewport;
         let request = crate::ScreenshotRequest {
