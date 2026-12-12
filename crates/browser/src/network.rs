@@ -360,7 +360,7 @@ impl TabNetworkHandle {
         self.tab_id
     }
 
-    fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, dnr::EngineError> {
+    fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, crate::extension::DnrApiError> {
         self.extensions.dnr_engine()
     }
 

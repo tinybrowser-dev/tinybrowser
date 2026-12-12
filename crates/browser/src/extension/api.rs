@@ -1891,13 +1891,9 @@ impl ExtensionApi {
                 }
             }
             DeclarativeNetRequestApiCall::GetEnabledRulesets => {
-                match self.registry.static_rulesets(extension) {
+                match self.registry.enabled_static_rulesets(extension) {
                     Ok(rulesets) => ExtensionApiReply::Value(StructuredValue::Array(
-                        rulesets
-                            .iter()
-                            .filter(|ruleset| ruleset.enabled)
-                            .map(|ruleset| StructuredValue::String(ruleset.id.clone()))
-                            .collect(),
+                        rulesets.into_iter().map(StructuredValue::String).collect(),
                     )),
                     Err(error) => ExtensionApiReply::Error {
                         message: error.api_message(),

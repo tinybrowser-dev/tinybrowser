@@ -48,7 +48,7 @@ pub(crate) use api::{
 };
 pub(crate) use debugger::{DebuggerClient, ExtensionDebuggerSink};
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use dnr::ExtensionDnr;
+pub(crate) use dnr::{ExtensionDnr, StaticRulesetLoad};
 pub(crate) use events::{ExtensionEventSubscription, ExtensionListenerKind};
 pub(crate) use prefs::ExtensionPrefs;
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
@@ -167,8 +167,14 @@ pub(crate) mod test_support {
         granted: &super::GrantedPermissions,
     ) -> std::sync::Arc<super::ExtensionDnr> {
         std::sync::Arc::new(
-            super::ExtensionDnr::for_package(package, granted.api(), granted.hosts(), 0)
-                .expect("static rulesets"),
+            super::ExtensionDnr::for_package(
+                std::sync::Arc::new(package.clone()),
+                granted.api(),
+                granted.hosts(),
+                0,
+                super::StaticRulesetLoad::ValidateAll,
+            )
+            .expect("static rulesets"),
         )
     }
 
