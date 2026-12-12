@@ -362,9 +362,20 @@ const SURFACE_SCRIPT: &str = r"(async () => {
   await chrome.tabs.ungroup(before[0].id);
   const afterUngroup = await chrome.tabs.query({});
   const moved = await chrome.tabs.move(before[1].id, {index: 0});
+  const movedToEnd = await chrome.tabs.move(before[1].id, {index: -1});
+  let invalidIndex = '';
+  try {
+    chrome.tabs.move(before[1].id, {index: -2});
+  } catch (error) {
+    invalidIndex = error.message;
+  }
   const windows = await chrome.windows.getAll({populate: true});
   const lastFocused = await chrome.windows.getLastFocused({populate: true});
   const currentWindow = await chrome.windows.getCurrent();
+  const created = await Promise.race([
+    chrome.windows.create({url: ['about:blank', 'about:blank']}),
+    new Promise(resolve => setTimeout(() => resolve('pending'), 10000)),
+  ]);
   return {
     tabCount: before.length,
     groupId,
@@ -372,6 +383,9 @@ const SURFACE_SCRIPT: &str = r"(async () => {
     ungroupedId: afterUngroup.find(tab => tab.id === before[0].id).groupId,
     movedIndex: moved.index,
     movedId: moved.id,
+    movedToEndIndex: movedToEnd.index,
+    invalidIndex,
+    createdTabs: typeof created === 'string' ? created : created.tabs.length,
     windowCount: windows.length,
     windowId: lastFocused.id,
     windowTabCount: lastFocused.tabs.length,
@@ -426,6 +440,22 @@ fn the_windows_tab_groups_and_extension_namespace_read_browser_state() {
     assert_eq!(state["ungroupedId"], json!(-1));
     assert_eq!(state["movedIndex"], json!(0));
     assert!(state["movedId"].as_u64().is_some());
+    assert_eq!(
+        state["movedToEndIndex"].as_u64(),
+        tab_count.checked_sub(1),
+        "an index of -1 puts the tab at the end of the strip"
+    );
+    assert_eq!(
+        state["invalidIndex"],
+        json!(
+            "Error in invocation of tabs.move([integer|array] tabIds, object moveProperties, optional function callback): Error at parameter 'moveProperties': Error at property 'index': Value must be at least -1."
+        )
+    );
+    assert!(
+        state["createdTabs"].as_u64().is_some_and(|count| count >= 2),
+        "windows.create must answer the window with its new tabs, got {}",
+        state["createdTabs"]
+    );
     assert_eq!(state["windowCount"], json!(1));
     assert_eq!(state["windowId"], json!(1));
     assert_eq!(state["currentWindowId"], json!(1));
