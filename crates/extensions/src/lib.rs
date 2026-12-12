@@ -32,11 +32,11 @@ pub use api::{
     TabChangeInfo, TabCreateProperties, TabGroup, TabGroupColor, TabGroupMove, TabGroupQuery,
     TabGroupUpdate, TabGroupsApiCall, TabGroupsApiEvent, TabMessageOptions, TabQuery, TabStatus,
     TabUpdateProperties, TabsApiCall, TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest,
-    UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent, WebNavigationApiCall,
-    WebNavigationApiEvent, WebNavigationDocumentLifecycle, WebNavigationFrameDetails,
-    WebNavigationFrameInfo, WebNavigationFrameType, WebNavigationTransitionQualifier,
-    WebNavigationTransitionType, Window, WindowCreateData, WindowState, WindowType, WindowUpdateInfo,
-    WindowsApiCall,
+    UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
+    WebNavigationApiCall, WebNavigationApiEvent, WebNavigationDocumentLifecycle,
+    WebNavigationFrameDetails, WebNavigationFrameInfo, WebNavigationFrameType,
+    WebNavigationTransitionQualifier, WebNavigationTransitionType, Window, WindowCreateData,
+    WindowState, WindowType, WindowUpdateInfo, WindowsApiCall,
 };
 pub use content_script::{ContentScriptInjection, ContentScriptRequest};
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};

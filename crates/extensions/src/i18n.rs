@@ -122,7 +122,19 @@ fn is_right_to_left(language: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         primary.as_str(),
-        "ar" | "ckb" | "dv" | "fa" | "he" | "iw" | "ks" | "lrc" | "mzn" | "ps" | "sd" | "ug" | "ur" | "yi"
+        "ar" | "ckb"
+            | "dv"
+            | "fa"
+            | "he"
+            | "iw"
+            | "ks"
+            | "lrc"
+            | "mzn"
+            | "ps"
+            | "sd"
+            | "ug"
+            | "ur"
+            | "yi"
     )
 }
 
