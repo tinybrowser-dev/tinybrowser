@@ -47,6 +47,7 @@ const MODULE_DYNAMIC_PATH = "/module-dynamic";
 const MODULE_DYNAMIC_ROOT_PATH = "/dynamic-root.js";
 const MODULE_DYNAMIC_LEAF_PATH = "/dynamic-leaf.js";
 const ECHO_PATH = "/echo";
+const WORKER_PATH = "/worker";
 const MULTI_PATH = "/multi";
 const DEFER_PATH = "/defer";
 const DEFER_SCRIPT_PATH = "/defer.js";
@@ -75,6 +76,50 @@ const AX_HTML = `<!doctype html>
   shadow.style.width = "140px";
   shadow.style.height = "32px";
   root.appendChild(shadow);
+</script>
+</body>
+</html>`;
+
+const WORKER_HTML = `<!doctype html>
+<html>
+<body>
+<p id="mark">worker page</p>
+<script>
+  window.__workerEvents = [];
+  const source = \`
+    onmessage = (event) => {
+      if (event.data === "ping") { postMessage("pong"); return; }
+      if (event.data === "timer") { setTimeout(() => postMessage("tick"), 0); return; }
+      if (event.data === "fetch") {
+        fetch("/echo").then(
+          (response) => postMessage("status:" + response.status),
+          () => postMessage("fetch-error"),
+        );
+        return;
+      }
+      if (event.data === "close") { self.close(); }
+    };
+  \`;
+  const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+  worker.onmessage = (event) => { window.__workerEvents.push(event.data); };
+  worker.onerror = (event) => { window.__workerEvents.push("error:" + event.message); };
+  window.__workerSend = (data) => worker.postMessage(data);
+
+  window.__sharedEvents = [];
+  const sharedSource = \`
+    onconnect = (event) => {
+      const port = event.ports[0];
+      port.onmessage = (message) => port.postMessage("shared:" + message.data);
+      port.start();
+    };
+  \`;
+  const shared = new SharedWorker(
+    URL.createObjectURL(new Blob([sharedSource], { type: "text/javascript" })),
+    "tb-live-shared",
+  );
+  shared.port.onmessage = (event) => { window.__sharedEvents.push(event.data); };
+  shared.port.start();
+  window.__sharedSend = (data) => shared.port.postMessage(data);
 </script>
 </body>
 </html>`;
@@ -160,6 +205,11 @@ async function startLiveServer(): Promise<LiveServer> {
     if (url === AX_PATH) {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(AX_HTML);
+      return;
+    }
+    if (url === WORKER_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(WORKER_HTML);
       return;
     }
     if (url === MULTI_PATH) {
@@ -1546,6 +1596,66 @@ describe("live Wasm 0.9.0 surface", () => {
       }
     });
   });
+
+  test("a dedicated worker answers messages, fires timers, fetches, and closes", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      try {
+        const navigation = await tab.navigate(`${live.baseUrl}${WORKER_PATH}`, {
+          waitUntil: "load",
+        });
+        expect(navigation.ok).toBe(true);
+        settle(tab);
+
+        const sent = tab.evaluate("window.__workerSend('ping'); 'sent'");
+        expect(sent).toBe("sent");
+        expect(
+          await stepUntil(
+            tab,
+            "window.__workerEvents.join(',')",
+            (value) => value === "pong",
+          ),
+        ).toBe("pong");
+
+        tab.evaluate("window.__workerSend('timer')");
+        expect(
+          await stepUntil(
+            tab,
+            "window.__workerEvents.join(',')",
+            (value) => value === "pong,tick",
+          ),
+        ).toBe("pong,tick");
+
+        tab.evaluate("window.__workerSend('fetch')");
+        expect(
+          await stepUntil(
+            tab,
+            "window.__workerEvents.join(',')",
+            (value) => value === "pong,tick,status:200",
+          ),
+        ).toBe("pong,tick,status:200");
+
+        tab.evaluate("window.__workerSend('close'); window.__workerSend('ping')");
+        settle(tab);
+        expect(tab.evaluate("window.__workerEvents.join(',')")).toBe(
+          "pong,tick,status:200",
+        );
+
+        tab.evaluate("window.__sharedSend('ping')");
+        expect(
+          await stepUntil(
+            tab,
+            "window.__sharedEvents.join(',')",
+            (value) => value === "shared:ping",
+          ),
+        ).toBe("shared:ping");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
 });
 
 describe("live Wasm extensions", () => {
@@ -1606,6 +1716,73 @@ describe("live Wasm extensions", () => {
         expect(browser.getExtensions()).toEqual([]);
       } finally {
         tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — an MV3 background worker evaluates its script and answers chrome.runtime.sendMessage from an extension page
+  test("an MV3 background service worker answers a popup message", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-worker",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live Worker",
+                version: "1.0",
+                permissions: ["storage"],
+                background: { service_worker: "worker.js" },
+                action: { default_popup: "popup.html" },
+              }),
+            ),
+            "worker.js": encoder.encode(
+              'chrome.storage.local.set({ background: "ran" });\n' +
+                "chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {\n" +
+                '  sendResponse({ reply: "background:" + message });\n' +
+                "  return true;\n" +
+                "});\n",
+            ),
+            "popup.html": encoder.encode(
+              "<!doctype html><title>Live Worker</title><script>\n" +
+                'window.__reply = "pending";\n' +
+                'chrome.runtime.sendMessage("ping").then((reply) =>\n' +
+                '  chrome.storage.local.get("background").then((state) => {\n' +
+                "    window.__reply = JSON.stringify({ reply, state });\n" +
+                "  }),\n" +
+                '  (error) => { window.__reply = "error:" + error.message; },\n' +
+                ");\n" +
+                "</script>",
+            ),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const popup = context.createTab();
+      try {
+        const navigation = await popup.navigate(
+          `chrome-extension://${extension.id}/popup.html`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+        const reply = await stepUntil(
+          popup,
+          "String(window.__reply)",
+          (value) => !value.startsWith("pending"),
+        );
+        expect(JSON.parse(reply)).toEqual({
+          reply: { reply: "background:ping" },
+          state: { background: "ran" },
+        });
+        extension.uninstall();
+      } finally {
+        popup.dispose();
         context.dispose();
       }
     });
