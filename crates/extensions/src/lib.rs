@@ -9,6 +9,7 @@ mod match_pattern;
 mod net_request;
 mod package;
 mod permission;
+mod scripting;
 mod source;
 mod wire;
 mod zip;
@@ -18,15 +19,15 @@ mod fixture;
 
 pub use api::{
     ActionApiCall, ActionApiEvent, ActionColor, ActionIcon, ActionIconPath, Alarm, AlarmCreateInfo,
-    AlarmsApiCall, AlarmsApiEvent, DeclarativeNetRequestApiCall, ExtensionActionOptions,
-    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext, I18nApiCall,
-    ImageFormat, InstallReason, InstalledDetails, MessageSender, PermissionsApiCall,
-    PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent,
-    StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange,
-    StructuredValue, Tab, TabActionCountUpdate, TabChangeInfo, TabCreateProperties,
-    TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall, TabsApiEvent,
-    TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions,
-    UpdateStaticRulesOptions, WakeableEvent,
+    AlarmsApiCall, AlarmsApiEvent, ApiResultEvent, DeclarativeNetRequestApiCall,
+    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+    ExtensionContext, I18nApiCall, ImageFormat, InstallReason, InstalledDetails, MessageSender,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
+    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
+    StorageValueChange, StructuredValue, Tab, TabActionCountUpdate, TabChangeInfo,
+    TabCreateProperties, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
+    TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions,
+    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
 };
 pub use content_script::{ContentScriptInjection, ContentScriptRequest};
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};
@@ -45,4 +46,10 @@ pub use match_pattern::MatchPattern;
 pub use net_request::{Method, ResourceType};
 pub use package::{ExtensionPackage, FileMap, PackagePath};
 pub use permission::{ALL_PERMISSIONS, Permission};
+pub use scripting::{
+    CssInjection, InjectionResult, InjectionTarget, OffscreenApiCall, RegisteredContentScript,
+    RegisteredScript, RegisteredUserScript, ScriptInjection, ScriptingApiCall, StyleOrigin,
+    UserScriptInjection, UserScriptSource, UserScriptWorld, UserScriptsApiCall, WorldProperties,
+    filter_scripts, run_at_name, user_script_world_name, world_name,
+};
 pub use source::{ExtensionSource, UnpackedRootPath, WebStoreExtensionId, web_store_download_url};

@@ -12,6 +12,8 @@ pub struct BrowserConfig {
     pub log_level: logging::Level,
     pub renderer_call_policy: RendererCallPolicy,
     pub service_worker_idle_timeout: ServiceWorkerIdleTimeout,
+    // https://developer.chrome.com/docs/extensions/reference/api/userScripts — the API stays off until the embedder turns it on, and it defaults off.
+    pub allow_user_scripts: bool,
 }
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — Chrome terminates an extension worker after 30 seconds without an event or extension API call
@@ -60,6 +62,7 @@ impl Default for BrowserConfig {
             log_level: logging::Level::Info,
             renderer_call_policy: RendererCallPolicy::default(),
             service_worker_idle_timeout: ServiceWorkerIdleTimeout::default(),
+            allow_user_scripts: false,
         }
     }
 }

@@ -1445,7 +1445,7 @@ mod tests {
         let _entered = local.enter();
         let completed = rt::timeout(
             Duration::from_secs(20),
-            local.run_until(async {
+            Box::pin(local.run_until(async {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let handle = browser.handle();
                 let mut tabs = Vec::new();
@@ -1497,7 +1497,7 @@ mod tests {
                         .expect("the context closes");
                 }
                 browser.close().await.expect("browser closes");
-            }),
+            })),
         )
         .await;
         assert!(

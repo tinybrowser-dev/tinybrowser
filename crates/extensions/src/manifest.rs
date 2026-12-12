@@ -121,6 +121,8 @@ pub enum RunAt {
 pub enum World {
     Isolated,
     Main,
+    // https://developer.chrome.com/docs/extensions/reference/api/userScripts — a registered user script runs in its own world, which is neither the content script world nor the page world.
+    UserScript,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -665,6 +667,7 @@ fn parse_content_script(value: &Value) -> Result<ContentScript, ManifestError> {
     };
     let world = match fields.string("world")? {
         Some("MAIN") => World::Main,
+        Some("USER_SCRIPT") => World::UserScript,
         Some("ISOLATED") | None => World::Isolated,
         Some(other) => return Err(ManifestError::InvalidWorld(other.to_owned())),
     };

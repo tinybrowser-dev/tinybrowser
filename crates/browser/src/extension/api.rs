@@ -6,13 +6,15 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use ::extensions::{
     ActionApiCall, ActionApiEvent, ActionColor, Alarm, AlarmCreateInfo, AlarmsApiCall,
-    AlarmsApiEvent, ContentScriptInjection, ContentScriptRequest, DeclarativeNetRequestApiCall,
-    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionId, ExtensionPackage,
-    I18nApiCall, InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
-    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
-    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
-    StorageValueChange, StructuredValue, Tab, TabMessageOptions, TabsApiCall, TabsApiEvent,
-    TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, WakeableEvent,
+    AlarmsApiEvent, ApiResultEvent, ContentScript, ContentScriptInjection, ContentScriptRequest,
+    DeclarativeNetRequestApiCall, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+    ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails, MatchPattern,
+    MessageSender, Method, Permission, PermissionsApiCall, PermissionsApiEvent, PermissionsSet,
+    RegexOptions, RegisteredContentScript, RegisteredUserScript, RunAt, RuntimeApiCall,
+    RuntimeApiEvent, ScriptingApiCall, StorageApiCall, StorageApiEvent, StorageAreaName,
+    StorageQuery, StorageValueChange, StructuredValue, Tab, TabMessageOptions, TabsApiCall,
+    TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UserScriptSource,
+    UserScriptWorld, UserScriptsApiCall, WakeableEvent, World, WorldProperties, filter_scripts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -135,6 +137,8 @@ pub(crate) struct ExtensionApi {
     hub: Arc<ExtensionEventHub>,
     worker_broker: Mutex<Option<std::sync::Weak<crate::service_worker::ServiceWorkerBroker>>>,
     prefs: Mutex<ExtensionPrefs>,
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-registerContentScripts — a script registered without `persistAcrossSessions` lives only for this session, so the full list stays here and only the persistent part is written to prefs.
+    registrations: Mutex<BTreeMap<ExtensionId, Vec<RegisteredContentScript>>>,
     storage: Mutex<StorageData>,
     alarms: Mutex<BTreeMap<(ExtensionId, String), Alarm>>,
     uninstall_urls: Mutex<BTreeMap<ExtensionId, String>>,
@@ -145,6 +149,8 @@ pub(crate) struct ExtensionApi {
     dirty: AtomicBool,
     alarm_wake: Arc<Notify>,
     test_enabled: bool,
+    // https://developer.chrome.com/docs/extensions/reference/api/userScripts — the userScripts API stays off until the embedder enables it, default off.
+    user_scripts_enabled: bool,
     test: TestState,
     test_events: broadcast::Sender<ExtensionTestEvent>,
     actions: ExtensionActionState,
@@ -160,11 +166,13 @@ impl ExtensionApi {
         languages: Vec<String>,
         permission_request: Option<Arc<PermissionRequestHandler>>,
         test_enabled: bool,
+        user_scripts_enabled: bool,
     ) -> io::Result<Arc<Self>> {
         let mut storage = StorageData::default();
         profile.load_extension_storage(&mut storage)?;
         let mut prefs = ExtensionPrefs::default();
         profile.load_extension_prefs(&mut prefs)?;
+        let registrations = prefs.registered_content_scripts.clone();
         let (test_events, _) = broadcast::channel(64);
         let api = Arc::new(Self {
             registry,
@@ -175,6 +183,7 @@ impl ExtensionApi {
             hub: Arc::new(ExtensionEventHub::default()),
             worker_broker: Mutex::new(None),
             prefs: Mutex::new(prefs),
+            registrations: Mutex::new(registrations),
             storage: Mutex::new(storage),
             alarms: Mutex::new(BTreeMap::new()),
             uninstall_urls: Mutex::new(BTreeMap::new()),
@@ -185,6 +194,7 @@ impl ExtensionApi {
             dirty: AtomicBool::new(false),
             alarm_wake: Arc::new(Notify::new()),
             test_enabled,
+            user_scripts_enabled,
             test: TestState::default(),
             test_events,
             actions: ExtensionActionState::default(),
@@ -353,7 +363,7 @@ impl ExtensionApi {
             .insert((extension, tab), origin);
     }
 
-    fn active_tab_allows(&self, extension: ExtensionId, tab_id: i64, url: &str) -> bool {
+    pub(crate) fn active_tab_allows(&self, extension: ExtensionId, tab_id: i64, url: &str) -> bool {
         let Ok(raw) = u64::try_from(tab_id) else {
             return false;
         };
@@ -505,7 +515,9 @@ impl ExtensionApi {
             event,
             ExtensionApiEvent::Runtime(RuntimeApiEvent::Installed { .. })
         );
-        let listens = install_bootstrap || self.worker_listens(extension, event);
+        // https://developer.chrome.com/docs/extensions/reference/api/scripting — a pending result settles a promise the running worker is awaiting, so it is not gated on a registered listener.
+        let pending_result = matches!(event, ExtensionApiEvent::Scripting(_));
+        let listens = install_bootstrap || pending_result || self.worker_listens(extension, event);
         match self.worker_broker() {
             Some(broker) => {
                 delivered
@@ -549,6 +561,10 @@ impl ExtensionApi {
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DeactivateExtension forgets the worker's registration and listeners
     pub(crate) fn forget_extension(&self, extension: ExtensionId) {
+        self.registrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&extension);
         {
             let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
             if prefs.clear(extension)
@@ -616,12 +632,646 @@ impl ExtensionApi {
                     name: package.display_name(),
                     run_at: script.run_at,
                     world: script.world,
+                    world_id: None,
+                    js,
+                    css,
+                });
+            }
+            for script in self.registered_content_scripts(installed.id) {
+                let Some(declaration) = content_script_declaration(&script) else {
+                    continue;
+                };
+                if !request.matches(&declaration, initiator) {
+                    continue;
+                }
+                // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-registerContentScripts — a dynamically registered script needs a host grant for the document it runs in, unlike a manifest declaration.
+                let url = request.injection_url(&declaration, initiator);
+                if !scripting_host_allowed(&installed.granted, installed.id, &url) {
+                    continue;
+                }
+                let (Some(js), Some(css)) = (
+                    resolve_sources(&package, &declaration.js),
+                    resolve_sources(&package, &declaration.css),
+                ) else {
+                    continue;
+                };
+                if js.is_empty() && css.is_empty() {
+                    continue;
+                }
+                injections.push(ContentScriptInjection {
+                    extension: installed.id,
+                    name: package.display_name(),
+                    run_at: declaration.run_at,
+                    world: declaration.world,
+                    world_id: None,
+                    js,
+                    css,
+                });
+            }
+            for script in self.registered_user_scripts(installed.id) {
+                let Some(declaration) = user_script_declaration(&script) else {
+                    continue;
+                };
+                if !request.matches(&declaration, initiator) {
+                    continue;
+                }
+                // https://developer.chrome.com/docs/extensions/reference/api/userScripts — a user script also needs a host grant for the document it runs in.
+                let url = request.injection_url(&declaration, initiator);
+                if !scripting_host_allowed(&installed.granted, installed.id, &url) {
+                    continue;
+                }
+                let Ok(js) = user_script_bodies(&package, &script) else {
+                    continue;
+                };
+                let css = script.css.clone().unwrap_or_default();
+                if js.is_empty() && css.is_empty() {
+                    continue;
+                }
+                injections.push(ContentScriptInjection {
+                    extension: installed.id,
+                    name: package.display_name(),
+                    run_at: declaration.run_at,
+                    world: declaration.world,
+                    world_id: user_script_world_id(&script),
                     js,
                     css,
                 });
             }
         }
         injections
+    }
+
+    fn registered_content_scripts(&self, extension: ExtensionId) -> Vec<RegisteredContentScript> {
+        self.registrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&extension)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn registered_user_scripts(&self, extension: ExtensionId) -> Vec<RegisteredUserScript> {
+        self.prefs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .registered_user_scripts
+            .get(&extension)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub(crate) fn scripting_host_allowed(&self, extension: ExtensionId, url: &Url) -> bool {
+        let Some(stored) = self.registry.stored(extension) else {
+            return false;
+        };
+        scripting_host_allowed(&stored.granted, extension, url)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query — scripting and tabs share one browser-side host check, so an activeTab grant on the target tab counts like a matching host permission.
+    #[must_use]
+    pub(crate) fn scripting_frame_allowed(
+        &self,
+        extension: ExtensionId,
+        tab: TabId,
+        url: &Url,
+    ) -> bool {
+        if self.scripting_host_allowed(extension, url) {
+            return true;
+        }
+        let Ok(tab_id) = i64::try_from(tab.get()) else {
+            return false;
+        };
+        self.active_tab_allows(extension, tab_id, url.as_str())
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting — the browser answers a call from an extension context only when the manifest grants the API.
+    pub(crate) fn require_scripting(
+        &self,
+        caller: &ExtensionCaller,
+    ) -> Result<(), ExtensionApiReply> {
+        self.require(caller.extension, Permission::Scripting)
+    }
+
+    pub(crate) fn require_user_scripts(
+        &self,
+        caller: &ExtensionCaller,
+    ) -> Result<(), ExtensionApiReply> {
+        self.require(caller.extension, Permission::UserScripts)?;
+        if !self.user_scripts_enabled {
+            return Err(ExtensionApiReply::Error {
+                message: "The userScripts API is not available. The user must enable user scripts for this extension.".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_offscreen(
+        &self,
+        caller: &ExtensionCaller,
+    ) -> Result<(), ExtensionApiReply> {
+        self.require(caller.extension, Permission::Offscreen)
+    }
+
+    #[must_use]
+    pub(crate) fn extension_name(&self, extension: ExtensionId) -> String {
+        self.registry
+            .package(extension)
+            .map_or_else(String::new, |package| package.display_name())
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a declared file path is relative to the extension root.
+    pub(crate) fn resolve_script_files(
+        &self,
+        extension: ExtensionId,
+        paths: &[String],
+    ) -> Result<Vec<String>, String> {
+        let package = self.registry.package(extension).ok_or_else(|| {
+            "Could not load file: the extension is no longer installed.".to_owned()
+        })?;
+        paths
+            .iter()
+            .map(|path| {
+                let normalized = path.trim_start_matches('/');
+                package
+                    .resource(normalized)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| format!("Could not load file: '{path}'."))
+            })
+            .collect()
+    }
+
+    pub(crate) fn resolve_user_script_sources(
+        &self,
+        extension: ExtensionId,
+        sources: &[UserScriptSource],
+    ) -> Result<Vec<String>, String> {
+        validate_user_script_sources(None, sources)?;
+        let package = self.registry.package(extension).ok_or_else(|| {
+            "Could not load file: the extension is no longer installed.".to_owned()
+        })?;
+        user_script_bodies(
+            &package,
+            &RegisteredUserScript {
+                id: String::new(),
+                matches: None,
+                exclude_matches: None,
+                include_globs: None,
+                exclude_globs: None,
+                js: Some(sources.to_vec()),
+                css: None,
+                all_frames: None,
+                match_origin_as_fallback: None,
+                run_at: None,
+                world: None,
+                world_id: None,
+            },
+        )
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting — a call that must wait for another renderer answers its promise from an event once the work settles.
+    pub(crate) fn resolve_pending(
+        &self,
+        extension: ExtensionId,
+        request_id: u64,
+        value: Option<StructuredValue>,
+        error: Option<String>,
+    ) {
+        let event = ExtensionApiEvent::Scripting(ApiResultEvent {
+            request_id,
+            value,
+            error,
+        });
+        let _delivered = self.broadcast(extension, None, &event);
+    }
+
+    fn scripting(&self, caller: &ExtensionCaller, call: ScriptingApiCall) -> ExtensionApiReply {
+        if let Err(reply) = self.require_scripting(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        match call {
+            ScriptingApiCall::RegisterContentScripts { scripts } => {
+                match self.register_content_scripts(extension, scripts) {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            ScriptingApiCall::GetRegisteredContentScripts { ids } => {
+                ExtensionApiReply::Value(StructuredValue::Array(
+                    filter_scripts(self.registered_content_scripts(extension), ids.as_deref())
+                        .iter()
+                        .map(RegisteredContentScript::to_structured)
+                        .collect(),
+                ))
+            }
+            ScriptingApiCall::UpdateContentScripts { scripts } => {
+                match self.update_content_scripts(extension, scripts) {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            ScriptingApiCall::UnregisterContentScripts { ids } => {
+                match self.unregister_content_scripts(extension, ids.as_deref()) {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            ScriptingApiCall::ExecuteScript(_)
+            | ScriptingApiCall::InsertCss(_)
+            | ScriptingApiCall::RemoveCss(_) => ExtensionApiReply::Error {
+                message: "The browser answers this call from the tab registry.".to_owned(),
+            },
+        }
+    }
+
+    fn user_scripts(
+        &self,
+        caller: &ExtensionCaller,
+        call: UserScriptsApiCall,
+    ) -> ExtensionApiReply {
+        if let Err(reply) = self.require_user_scripts(caller) {
+            return reply;
+        }
+        let extension = caller.extension;
+        match call {
+            UserScriptsApiCall::Register { scripts } => {
+                match self.register_user_scripts(extension, scripts) {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            UserScriptsApiCall::GetScripts { ids } => {
+                ExtensionApiReply::Value(StructuredValue::Array(
+                    filter_scripts(self.registered_user_scripts(extension), ids.as_deref())
+                        .iter()
+                        .map(RegisteredUserScript::to_structured)
+                        .collect(),
+                ))
+            }
+            UserScriptsApiCall::Unregister { ids } => {
+                match self.unregister_user_scripts(extension, ids.as_deref()) {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            UserScriptsApiCall::Update { scripts } => {
+                match self.update_user_scripts(extension, scripts) {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            UserScriptsApiCall::ConfigureWorld { properties } => {
+                match self.configure_user_script_world(extension, properties) {
+                    Ok(count) => ExtensionApiReply::Value(count.into()),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            UserScriptsApiCall::GetWorldConfigurations => {
+                ExtensionApiReply::Value(StructuredValue::Array(
+                    self.user_script_worlds(extension)
+                        .iter()
+                        .map(WorldProperties::to_structured)
+                        .collect(),
+                ))
+            }
+            UserScriptsApiCall::ResetWorldConfiguration { world_id } => {
+                match self.reset_user_script_world(extension, world_id.as_deref()) {
+                    Ok(()) => ExtensionApiReply::Value(StructuredValue::Null),
+                    Err(message) => ExtensionApiReply::Error { message },
+                }
+            }
+            UserScriptsApiCall::Execute(_) => ExtensionApiReply::Error {
+                message: "The browser answers this call from the tab registry.".to_owned(),
+            },
+        }
+    }
+
+    fn register_content_scripts(
+        &self,
+        extension: ExtensionId,
+        scripts: Vec<RegisteredContentScript>,
+    ) -> Result<(), String> {
+        let package = self
+            .registry
+            .package(extension)
+            .ok_or_else(|| "The extension is no longer installed.".to_owned())?;
+        let mut incoming = Vec::with_capacity(scripts.len());
+        let mut seen = BTreeSet::new();
+        for script in scripts {
+            let script = normalized_content_script(&package, script)?;
+            if !seen.insert(script.id.clone()) {
+                return Err(format!("Duplicate script ID '{}'", script.id));
+            }
+            incoming.push(script);
+        }
+        let mut all = self.registered_content_scripts(extension);
+        for script in &incoming {
+            if all.iter().any(|existing| existing.id == script.id) {
+                return Err(format!("Duplicate script ID '{}'", script.id));
+            }
+        }
+        all.extend(incoming);
+        self.store_content_scripts(extension, all);
+        Ok(())
+    }
+
+    fn update_content_scripts(
+        &self,
+        extension: ExtensionId,
+        scripts: Vec<RegisteredContentScript>,
+    ) -> Result<(), String> {
+        let package = self
+            .registry
+            .package(extension)
+            .ok_or_else(|| "The extension is no longer installed.".to_owned())?;
+        let all = self.registered_content_scripts(extension);
+        let mut incoming = Vec::with_capacity(scripts.len());
+        let mut seen = BTreeSet::new();
+        for script in scripts {
+            if !seen.insert(script.id.clone()) {
+                return Err(format!("Duplicate script ID '{}'", script.id));
+            }
+            let Some(existing) = all.iter().find(|existing| existing.id == script.id) else {
+                return Err(format!(
+                    "Script with ID '{}' does not exist or is not fully registered",
+                    script.id
+                ));
+            };
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/scripting/scripting_api.cc — an update replaces the properties it names and keeps the rest.
+            let merged = RegisteredContentScript {
+                id: existing.id.clone(),
+                matches: script.matches.or_else(|| existing.matches.clone()),
+                exclude_matches: script
+                    .exclude_matches
+                    .or_else(|| existing.exclude_matches.clone()),
+                include_globs: script
+                    .include_globs
+                    .or_else(|| existing.include_globs.clone()),
+                exclude_globs: script
+                    .exclude_globs
+                    .or_else(|| existing.exclude_globs.clone()),
+                js: script.js.or_else(|| existing.js.clone()),
+                css: script.css.or_else(|| existing.css.clone()),
+                all_frames: script.all_frames.or(existing.all_frames),
+                match_origin_as_fallback: script
+                    .match_origin_as_fallback
+                    .or(existing.match_origin_as_fallback),
+                run_at: script.run_at.or(existing.run_at),
+                world: script.world.or(existing.world),
+                persist_across_sessions: script
+                    .persist_across_sessions
+                    .or(existing.persist_across_sessions),
+            };
+            incoming.push(normalized_content_script(&package, merged)?);
+        }
+        let mut updated = all;
+        for script in incoming {
+            if let Some(slot) = updated.iter_mut().find(|existing| existing.id == script.id) {
+                *slot = script;
+            }
+        }
+        self.store_content_scripts(extension, updated);
+        Ok(())
+    }
+
+    fn unregister_content_scripts(
+        &self,
+        extension: ExtensionId,
+        ids: Option<&[String]>,
+    ) -> Result<(), String> {
+        let all = self.registered_content_scripts(extension);
+        let Some(ids) = ids else {
+            self.store_content_scripts(extension, Vec::new());
+            return Ok(());
+        };
+        for id in ids {
+            validate_script_id(id)?;
+            if !all.iter().any(|script| script.id == *id) {
+                return Err(format!("Nonexistent script ID '{id}'"));
+            }
+        }
+        let remaining = all
+            .into_iter()
+            .filter(|script| !ids.contains(&script.id))
+            .collect();
+        self.store_content_scripts(extension, remaining);
+        Ok(())
+    }
+
+    fn store_content_scripts(&self, extension: ExtensionId, scripts: Vec<RegisteredContentScript>) {
+        let persisted: Vec<RegisteredContentScript> = scripts
+            .iter()
+            .filter(|script| script.persist_across_sessions.unwrap_or(true))
+            .cloned()
+            .collect();
+        {
+            let mut registrations = self
+                .registrations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if scripts.is_empty() {
+                registrations.remove(&extension);
+            } else {
+                registrations.insert(extension, scripts);
+            }
+        }
+        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        if persisted.is_empty() {
+            prefs.registered_content_scripts.remove(&extension);
+        } else {
+            prefs
+                .registered_content_scripts
+                .insert(extension, persisted);
+        }
+        if let Err(error) = self.profile.save_extension_prefs(&prefs) {
+            logging::warn!(
+                target: "browser::extension",
+                "could not persist the registered content scripts: {error}"
+            );
+        }
+    }
+
+    fn register_user_scripts(
+        &self,
+        extension: ExtensionId,
+        scripts: Vec<RegisteredUserScript>,
+    ) -> Result<(), String> {
+        let package = self
+            .registry
+            .package(extension)
+            .ok_or_else(|| "The extension is no longer installed.".to_owned())?;
+        let mut incoming = Vec::with_capacity(scripts.len());
+        let mut seen = BTreeSet::new();
+        for script in scripts {
+            let script = normalized_user_script(&package, script)?;
+            if !seen.insert(script.id.clone()) {
+                return Err(format!("Duplicate script ID '{}'", script.id));
+            }
+            incoming.push(script);
+        }
+        let mut all = self.registered_user_scripts(extension);
+        for script in &incoming {
+            if all.iter().any(|existing| existing.id == script.id) {
+                return Err(format!("Duplicate script ID '{}'", script.id));
+            }
+        }
+        all.extend(incoming);
+        self.store_user_scripts(extension, all);
+        Ok(())
+    }
+
+    fn update_user_scripts(
+        &self,
+        extension: ExtensionId,
+        scripts: Vec<RegisteredUserScript>,
+    ) -> Result<(), String> {
+        let package = self
+            .registry
+            .package(extension)
+            .ok_or_else(|| "The extension is no longer installed.".to_owned())?;
+        let all = self.registered_user_scripts(extension);
+        let mut incoming = Vec::with_capacity(scripts.len());
+        let mut seen = BTreeSet::new();
+        for script in scripts {
+            if !seen.insert(script.id.clone()) {
+                return Err(format!("Duplicate script ID '{}'", script.id));
+            }
+            let Some(existing) = all.iter().find(|existing| existing.id == script.id) else {
+                return Err(format!(
+                    "Script with ID '{}' does not exist or is not fully registered",
+                    script.id
+                ));
+            };
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/user_scripts/user_scripts_api.cc — an update replaces the properties it names and keeps the rest.
+            let merged = RegisteredUserScript {
+                id: existing.id.clone(),
+                matches: script.matches.or_else(|| existing.matches.clone()),
+                exclude_matches: script
+                    .exclude_matches
+                    .or_else(|| existing.exclude_matches.clone()),
+                include_globs: script
+                    .include_globs
+                    .or_else(|| existing.include_globs.clone()),
+                exclude_globs: script
+                    .exclude_globs
+                    .or_else(|| existing.exclude_globs.clone()),
+                js: script.js.or_else(|| existing.js.clone()),
+                css: script.css.or_else(|| existing.css.clone()),
+                all_frames: script.all_frames.or(existing.all_frames),
+                match_origin_as_fallback: script
+                    .match_origin_as_fallback
+                    .or(existing.match_origin_as_fallback),
+                run_at: script.run_at.or(existing.run_at),
+                world: script.world.or(existing.world),
+                world_id: script.world_id.or_else(|| existing.world_id.clone()),
+            };
+            incoming.push(normalized_user_script(&package, merged)?);
+        }
+        let mut updated = all;
+        for script in incoming {
+            if let Some(slot) = updated.iter_mut().find(|existing| existing.id == script.id) {
+                *slot = script;
+            }
+        }
+        self.store_user_scripts(extension, updated);
+        Ok(())
+    }
+
+    fn unregister_user_scripts(
+        &self,
+        extension: ExtensionId,
+        ids: Option<&[String]>,
+    ) -> Result<(), String> {
+        let all = self.registered_user_scripts(extension);
+        let Some(ids) = ids else {
+            self.store_user_scripts(extension, Vec::new());
+            return Ok(());
+        };
+        for id in ids {
+            validate_script_id(id)?;
+            if !all.iter().any(|script| script.id == *id) {
+                return Err(format!("Nonexistent script ID '{id}'"));
+            }
+        }
+        let remaining = all
+            .into_iter()
+            .filter(|script| !ids.contains(&script.id))
+            .collect();
+        self.store_user_scripts(extension, remaining);
+        Ok(())
+    }
+
+    fn store_user_scripts(&self, extension: ExtensionId, scripts: Vec<RegisteredUserScript>) {
+        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        if scripts.is_empty() {
+            prefs.registered_user_scripts.remove(&extension);
+        } else {
+            prefs.registered_user_scripts.insert(extension, scripts);
+        }
+        if let Err(error) = self.profile.save_extension_prefs(&prefs) {
+            logging::warn!(
+                target: "browser::extension",
+                "could not persist the user scripts: {error}"
+            );
+        }
+    }
+
+    fn user_script_worlds(&self, extension: ExtensionId) -> Vec<WorldProperties> {
+        self.prefs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .user_script_worlds
+            .get(&extension)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn configure_user_script_world(
+        &self,
+        extension: ExtensionId,
+        properties: WorldProperties,
+    ) -> Result<usize, String> {
+        validate_world_id(properties.world_id.as_deref())?;
+        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        let worlds = prefs.user_script_worlds.entry(extension).or_default();
+        if let Some(slot) = worlds
+            .iter_mut()
+            .find(|world| world.world_id == properties.world_id)
+        {
+            *slot = properties;
+        } else {
+            worlds.push(properties);
+        }
+        let count = worlds.len();
+        if let Err(error) = self.profile.save_extension_prefs(&prefs) {
+            logging::warn!(
+                target: "browser::extension",
+                "could not persist the user script worlds: {error}"
+            );
+        }
+        Ok(count)
+    }
+
+    fn reset_user_script_world(
+        &self,
+        extension: ExtensionId,
+        world_id: Option<&str>,
+    ) -> Result<(), String> {
+        let world_id = world_id.filter(|world_id| !world_id.is_empty());
+        validate_world_id(world_id)?;
+        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(worlds) = prefs.user_script_worlds.get_mut(&extension) {
+            worlds.retain(|world| world.world_id.as_deref() != world_id);
+        }
+        if let Err(error) = self.profile.save_extension_prefs(&prefs) {
+            logging::warn!(
+                target: "browser::extension",
+                "could not persist the user script worlds: {error}"
+            );
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -706,6 +1356,12 @@ impl ExtensionApi {
             }
             ExtensionApiCall::Tabs(call) => self.tabs(caller, call),
             ExtensionApiCall::Action(call) => self.action(caller, call),
+            ExtensionApiCall::Scripting(call) => self.scripting(caller, call),
+            ExtensionApiCall::UserScripts(call) => self.user_scripts(caller, call),
+            // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser owns the hidden document, so the surface dispatches it where it can reach the tab registry.
+            ExtensionApiCall::Offscreen(_) => ExtensionApiReply::Error {
+                message: "The offscreen API is not available in this context.".to_owned(),
+            },
             ExtensionApiCall::Test(call) => self.test(caller, call),
         }
     }
@@ -2317,6 +2973,293 @@ fn resolve_sources(package: &ExtensionPackage, paths: &[String]) -> Option<Vec<S
         .collect()
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/userScripts — a user script world is named after the extension and the configured world id.
+fn user_script_world_id(script: &RegisteredUserScript) -> Option<String> {
+    (script.world.unwrap_or(UserScriptWorld::UserScript) == UserScriptWorld::UserScript)
+        .then(|| script.world_id.clone())
+        .flatten()
+}
+
+fn content_script_declaration(script: &RegisteredContentScript) -> Option<ContentScript> {
+    Some(ContentScript {
+        matches: parse_patterns(script.matches.as_deref().unwrap_or_default())?,
+        exclude_matches: parse_patterns(script.exclude_matches.as_deref().unwrap_or_default())?,
+        include_globs: script.include_globs.clone().unwrap_or_default(),
+        exclude_globs: script.exclude_globs.clone().unwrap_or_default(),
+        js: script.js.clone().unwrap_or_default(),
+        css: script.css.clone().unwrap_or_default(),
+        all_frames: script.all_frames.unwrap_or(false),
+        match_about_blank: false,
+        match_origin_as_fallback: script.match_origin_as_fallback.unwrap_or(false),
+        run_at: script.run_at.unwrap_or(RunAt::DocumentIdle),
+        world: script.world.unwrap_or(World::Isolated),
+    })
+}
+
+fn user_script_declaration(script: &RegisteredUserScript) -> Option<ContentScript> {
+    Some(ContentScript {
+        matches: parse_patterns(script.matches.as_deref().unwrap_or_default())?,
+        exclude_matches: parse_patterns(script.exclude_matches.as_deref().unwrap_or_default())?,
+        include_globs: script.include_globs.clone().unwrap_or_default(),
+        exclude_globs: script.exclude_globs.clone().unwrap_or_default(),
+        js: Vec::new(),
+        css: Vec::new(),
+        all_frames: script.all_frames.unwrap_or(false),
+        match_about_blank: false,
+        match_origin_as_fallback: script.match_origin_as_fallback.unwrap_or(false),
+        run_at: script.run_at.unwrap_or(RunAt::DocumentIdle),
+        world: match script.world.unwrap_or(UserScriptWorld::UserScript) {
+            UserScriptWorld::Main => World::Main,
+            UserScriptWorld::UserScript => World::UserScript,
+        },
+    })
+}
+
+fn parse_patterns(patterns: &[String]) -> Option<Vec<MatchPattern>> {
+    patterns
+        .iter()
+        .map(|pattern| MatchPattern::parse(pattern).ok())
+        .collect()
+}
+
+fn validate_script_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("Script's ID must not be empty".to_owned());
+    }
+    if id.starts_with('_') {
+        return Err(format!("Script's ID '{id}' must not start with '_'"));
+    }
+    Ok(())
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/utils/content_script_utils.cc — a registered script names the failing pattern by property and index, then the URL pattern parser's reason.
+fn validate_match_patterns(
+    script_id: &str,
+    matches: &[String],
+    exclude_matches: &[String],
+) -> Result<(), String> {
+    for (property, patterns) in [("matches", matches), ("exclude_matches", exclude_matches)] {
+        for (index, pattern) in patterns.iter().enumerate() {
+            if let Err(error) = MatchPattern::parse_content_script(pattern) {
+                return Err(format!(
+                    "Script with ID '{script_id}' has invalid value for {property}[{index}]: {}",
+                    error.reason()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/manifest_constants.h — an origin has no path, so a pattern used for the fallback origin must match every path.
+fn validate_match_origin_as_fallback(matches: &[String], enabled: bool) -> Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    for pattern in matches {
+        if MatchPattern::parse_content_script(pattern).is_ok_and(|parsed| parsed.path() != "/*") {
+            return Err(
+                "The path component for scripts with 'match_origin_as_fallback' must be '*'."
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/userScripts#type-ScriptSource — a source carries inline code or one file, never both and never neither.
+fn validate_user_script_sources(
+    script_id: Option<&str>,
+    sources: &[UserScriptSource],
+) -> Result<(), String> {
+    let label = script_id.map_or_else(
+        || "User script".to_owned(),
+        |id| format!("User script with ID '{id}'"),
+    );
+    if sources.is_empty() {
+        return Err(format!("{label} must specify at least one js source."));
+    }
+    for source in sources {
+        if source.code.is_some() == source.file.is_some() {
+            return Err(format!(
+                "{label} must specify exactly one of 'code' or 'file' as a js source."
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_world_id(world_id: Option<&str>) -> Result<(), String> {
+    let Some(world_id) = world_id else {
+        return Ok(());
+    };
+    if world_id.starts_with('_') {
+        return Err("World IDs beginning with '_' are reserved.".to_owned());
+    }
+    if world_id.chars().count() > 256 {
+        return Err("World IDs must be at most 256 characters.".to_owned());
+    }
+    Ok(())
+}
+
+fn normalize_file_path(path: &str) -> String {
+    path.trim_start_matches('/').to_owned()
+}
+
+fn normalized_content_script(
+    package: &ExtensionPackage,
+    script: RegisteredContentScript,
+) -> Result<RegisteredContentScript, String> {
+    validate_script_id(&script.id)?;
+    let Some(matches) = script.matches.as_deref() else {
+        return Err(format!(
+            "Script with ID '{}' must specify 'matches'.",
+            script.id
+        ));
+    };
+    if matches.is_empty() {
+        return Err(format!(
+            "Script with ID '{}' must specify 'matches'.",
+            script.id
+        ));
+    }
+    validate_match_patterns(
+        &script.id,
+        matches,
+        script.exclude_matches.as_deref().unwrap_or_default(),
+    )?;
+    let match_origin_as_fallback = script.match_origin_as_fallback.unwrap_or(false);
+    validate_match_origin_as_fallback(matches, match_origin_as_fallback)?;
+    let js = script.js.clone().unwrap_or_default();
+    let css = script.css.clone().unwrap_or_default();
+    if js.is_empty() && css.is_empty() {
+        return Err(format!(
+            "Script with ID '{}' must specify at least one js or css file.",
+            script.id
+        ));
+    }
+    for file in &js {
+        if package.resource(&normalize_file_path(file)).is_none() {
+            return Err(format!("Could not load javascript '{file}' for script."));
+        }
+    }
+    for file in &css {
+        if package.resource(&normalize_file_path(file)).is_none() {
+            return Err(format!("Could not load css '{file}' for script."));
+        }
+    }
+    Ok(RegisteredContentScript {
+        id: script.id,
+        matches: Some(matches.to_vec()),
+        exclude_matches: script.exclude_matches,
+        include_globs: script.include_globs,
+        exclude_globs: script.exclude_globs,
+        js: Some(
+            js.into_iter()
+                .map(|file| normalize_file_path(&file))
+                .collect(),
+        ),
+        css: Some(
+            css.into_iter()
+                .map(|file| normalize_file_path(&file))
+                .collect(),
+        ),
+        all_frames: Some(script.all_frames.unwrap_or(false)),
+        match_origin_as_fallback: Some(match_origin_as_fallback),
+        run_at: Some(script.run_at.unwrap_or(RunAt::DocumentIdle)),
+        world: Some(script.world.unwrap_or(World::Isolated)),
+        persist_across_sessions: Some(script.persist_across_sessions.unwrap_or(true)),
+    })
+}
+
+fn normalized_user_script(
+    package: &ExtensionPackage,
+    script: RegisteredUserScript,
+) -> Result<RegisteredUserScript, String> {
+    validate_script_id(&script.id)?;
+    let Some(matches) = script.matches.as_deref() else {
+        return Err(format!(
+            "User script with ID '{}' must specify 'matches'.",
+            script.id
+        ));
+    };
+    if matches.is_empty() {
+        return Err(format!(
+            "User script with ID '{}' must specify 'matches'.",
+            script.id
+        ));
+    }
+    validate_match_patterns(
+        &script.id,
+        matches,
+        script.exclude_matches.as_deref().unwrap_or_default(),
+    )?;
+    let match_origin_as_fallback = script.match_origin_as_fallback.unwrap_or(false);
+    validate_match_origin_as_fallback(matches, match_origin_as_fallback)?;
+    validate_world_id(script.world_id.as_deref())?;
+    let world_id = script.world_id.clone().filter(|id| !id.is_empty());
+    let world = script.world.unwrap_or(UserScriptWorld::UserScript);
+    if world_id.is_some() && world != UserScriptWorld::UserScript {
+        return Err("World ID can only be specified for USER_SCRIPT worlds.".to_owned());
+    }
+    let js = script.js.clone().unwrap_or_default();
+    let css = script.css.clone().unwrap_or_default();
+    validate_user_script_sources(Some(&script.id), &js)?;
+    user_script_bodies(package, &script)?;
+    Ok(RegisteredUserScript {
+        id: script.id,
+        matches: Some(matches.to_vec()),
+        exclude_matches: script.exclude_matches,
+        include_globs: script.include_globs,
+        exclude_globs: script.exclude_globs,
+        js: Some(
+            js.into_iter()
+                .map(|source| UserScriptSource {
+                    code: source.code,
+                    file: source.file.map(|file| normalize_file_path(&file)),
+                })
+                .collect(),
+        ),
+        css: Some(css),
+        all_frames: Some(script.all_frames.unwrap_or(false)),
+        match_origin_as_fallback: Some(match_origin_as_fallback),
+        run_at: Some(script.run_at.unwrap_or(RunAt::DocumentIdle)),
+        world: Some(world),
+        world_id,
+    })
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/userScripts#type-ScriptSource — a source is either inline code or one file from the extension package.
+fn user_script_bodies(
+    package: &ExtensionPackage,
+    script: &RegisteredUserScript,
+) -> Result<Vec<String>, String> {
+    let sources = script.js.clone().unwrap_or_default();
+    sources
+        .iter()
+        .map(|source| match (&source.code, &source.file) {
+            (Some(code), None) => Ok(code.clone()),
+            (None, Some(file)) => package
+                .resource(&normalize_file_path(file))
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("Could not load javascript '{file}' for script.")),
+            (Some(_), Some(_)) | (None, None) => Err(
+                "User script must specify exactly one of 'code' or 'file' as a js source."
+                    .to_owned(),
+            ),
+        })
+        .collect()
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — one browser-side check decides whether a manifest declaration may touch a frame's committed URL.
+fn scripting_host_allowed(granted: &GrantedPermissions, extension: ExtensionId, url: &Url) -> bool {
+    if url.host_str() == Some(extension.host().as_str()) && url.scheme() == "chrome-extension" {
+        return true;
+    }
+    granted.hosts().iter().any(|pattern| pattern.matches(url))
+}
+
 // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script reaches runtime messaging and the extension's own storage, and nothing else.
 fn content_script_allows(call: &ExtensionApiCall) -> bool {
     match call {
@@ -2337,7 +3280,10 @@ fn content_script_allows(call: &ExtensionApiCall) -> bool {
         | ExtensionApiCall::Permissions(_)
         | ExtensionApiCall::DeclarativeNetRequest(_)
         | ExtensionApiCall::Tabs(_)
-        | ExtensionApiCall::Action(_) => false,
+        | ExtensionApiCall::Action(_)
+        | ExtensionApiCall::Scripting(_)
+        | ExtensionApiCall::UserScripts(_)
+        | ExtensionApiCall::Offscreen(_) => false,
     }
 }
 
@@ -2925,6 +3871,7 @@ mod tests {
             vec!["en-US".to_owned(), "en".to_owned()],
             permission_request,
             false,
+            false,
         )
         .expect("api");
         (api, id)
@@ -2965,6 +3912,7 @@ mod tests {
             rt::Clock::default(),
             vec!["en-US".to_owned(), "en".to_owned()],
             None,
+            false,
             false,
         )
         .expect("api");
@@ -3941,5 +4889,57 @@ mod tests {
                     if message == "Cannot increment action count unless displaying action count as badge text."
             ));
         });
+    }
+
+    #[test]
+    fn a_registered_script_names_the_pattern_that_failed() {
+        assert_eq!(
+            super::validate_match_patterns("s", &["invalid**match////".to_owned()], &[]),
+            Err(
+                "Script with ID 's' has invalid value for matches[0]: Missing scheme separator."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            super::validate_match_patterns(
+                "s",
+                &["chrome://newtab/".to_owned()],
+                &["https://example/*".to_owned()]
+            ),
+            Err("Script with ID 's' has invalid value for matches[0]: Invalid scheme.".to_owned())
+        );
+        assert_eq!(
+            super::validate_match_patterns(
+                "s",
+                &["https://example/*".to_owned()],
+                &["chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_owned()]
+            ),
+            Err(
+                "Script with ID 's' has invalid value for exclude_matches[0]: Invalid scheme."
+                    .to_owned()
+            )
+        );
+        assert!(
+            super::validate_match_patterns("s", &["*://example.com/*".to_owned()], &[]).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_fallback_origin_pattern_must_match_every_path() {
+        assert_eq!(
+            super::validate_match_origin_as_fallback(&["https://example/path".to_owned()], true),
+            Err(
+                "The path component for scripts with 'match_origin_as_fallback' must be '*'."
+                    .to_owned()
+            )
+        );
+        assert!(
+            super::validate_match_origin_as_fallback(&["https://example/*".to_owned()], true)
+                .is_ok()
+        );
+        assert!(
+            super::validate_match_origin_as_fallback(&["https://example/path".to_owned()], false)
+                .is_ok()
+        );
     }
 }

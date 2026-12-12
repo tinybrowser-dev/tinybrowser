@@ -21,6 +21,9 @@ const VALID_SCHEMES: [&str; 11] = [
 
 const PORT_SCHEMES: [&str; 5] = ["http", "https", "ftp", "ws", "wss"];
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/user_script.cc — `kValidUserScriptSchemes` without chrome:// URLs allowed.
+const CONTENT_SCRIPT_SCHEMES: [&str; 5] = ["http", "https", "file", "ftp", "uuid-in-package"];
+
 const ALL_URLS: &str = "<all_urls>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +53,7 @@ pub struct MatchPattern {
     host: Option<String>,
     match_subdomains: bool,
     port: Port,
+    path: String,
     matching_path: Vec<Glob>,
     raw_path: Vec<Glob>,
     source: String,
@@ -57,12 +61,22 @@ pub struct MatchPattern {
 
 impl MatchPattern {
     pub fn parse(value: &str) -> Result<Self, MatchPatternError> {
+        Self::parse_allowing(value, &VALID_SCHEMES)
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/user_script.cc — a content script pattern accepts only the schemes `ValidUserScriptSchemes` lists.
+    pub fn parse_content_script(value: &str) -> Result<Self, MatchPatternError> {
+        Self::parse_allowing(value, &CONTENT_SCRIPT_SCHEMES)
+    }
+
+    fn parse_allowing(value: &str, schemes: &[&str]) -> Result<Self, MatchPatternError> {
         if value == ALL_URLS {
             return Ok(Self {
                 scheme: Scheme::AllUrls,
                 host: None,
                 match_subdomains: true,
                 port: Port::Any,
+                path: "/*".to_owned(),
                 matching_path: compile_glob("/*"),
                 raw_path: compile_glob("/*"),
                 source: value.to_owned(),
@@ -79,7 +93,7 @@ impl MatchPattern {
         let scheme = if scheme_text == "*" {
             Scheme::Wildcard
         } else {
-            Scheme::Literal(valid_scheme(scheme_text)?)
+            Scheme::Literal(valid_scheme(scheme_text, schemes)?)
         };
         let standard = match scheme {
             Scheme::AllUrls | Scheme::Wildcard => true,
@@ -132,6 +146,7 @@ impl MatchPattern {
             host,
             match_subdomains,
             port,
+            path,
             matching_path,
             raw_path,
             source: value.to_owned(),
@@ -141,6 +156,12 @@ impl MatchPattern {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.source
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.cc — `path` is the pattern's path component, which `match_origin_as_fallback` requires to be `/*`.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.cc
@@ -222,9 +243,10 @@ impl fmt::Display for MatchPattern {
     }
 }
 
-fn valid_scheme(scheme: &str) -> Result<&'static str, MatchPatternError> {
+fn valid_scheme(scheme: &str, schemes: &[&str]) -> Result<&'static str, MatchPatternError> {
     VALID_SCHEMES
         .iter()
+        .filter(|valid| schemes.contains(valid))
         .find(|valid| **valid == scheme)
         .copied()
         .ok_or_else(|| MatchPatternError::InvalidScheme(scheme.to_owned()))

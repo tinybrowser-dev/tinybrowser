@@ -360,6 +360,11 @@ const DAEMON_RUN_OPTIONS: &[OptionGroup] = &[OptionGroup {
         },
         OptionSpec {
             short: None,
+            long: "--allow-user-scripts",
+            description: &["Enable the chrome.userScripts API for extensions"],
+        },
+        OptionSpec {
+            short: None,
             long: "--log-level <LEVEL>",
             description: &[
                 "Minimum log level: `error`, `warn`, `info`, `debug`, or `trace` [default: info]",
@@ -754,6 +759,7 @@ struct DaemonExtensionScan {
     grants: Vec<String>,
     grant_declared: bool,
     test_api: bool,
+    allow_user_scripts: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1205,20 +1211,18 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         inline: Option<&str>,
     ) -> Result<Option<Outcome>, CliError> {
         let flag_name = match name {
-            "extension-test-api" => {
-                if inline.is_some() {
-                    return Err(CliError::UnexpectedValue {
-                        flag: "extension-test-api",
-                    });
-                }
-                if self.daemon_extensions.test_api {
-                    return Err(CliError::Repeated {
-                        spelling: "--extension-test-api",
-                    });
-                }
-                self.daemon_extensions.test_api = true;
-                "extension-test-api"
-            }
+            "extension-test-api" => set_switch(
+                &mut self.daemon_extensions.test_api,
+                "extension-test-api",
+                "--extension-test-api",
+                inline,
+            )?,
+            "allow-user-scripts" => set_switch(
+                &mut self.daemon_extensions.allow_user_scripts,
+                "allow-user-scripts",
+                "--allow-user-scripts",
+                inline,
+            )?,
             "port" => {
                 let raw = self.value("port", "<PORT>", inline)?;
                 let port: u16 = raw
@@ -1529,6 +1533,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 log_level: log.level,
                 renderer_call_policy,
                 service_worker_idle_timeout: service_worker_idle_timeout_from_env()?,
+                allow_user_scripts: self.daemon_extensions.allow_user_scripts,
             },
             data_home: default_data_home()?,
             port: self.port,
@@ -1554,6 +1559,22 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             file: self.log_file.clone(),
         }
     }
+}
+
+fn set_switch(
+    slot: &mut bool,
+    name: &'static str,
+    spelling: &'static str,
+    inline: Option<&str>,
+) -> Result<&'static str, CliError> {
+    if inline.is_some() {
+        return Err(CliError::UnexpectedValue { flag: name });
+    }
+    if *slot {
+        return Err(CliError::Repeated { spelling });
+    }
+    *slot = true;
+    Ok(name)
 }
 
 fn env_level() -> Option<Level> {

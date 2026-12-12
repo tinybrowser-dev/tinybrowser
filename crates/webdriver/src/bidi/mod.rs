@@ -768,6 +768,7 @@ fn blank_root() -> FrameInfo {
         id: FrameId::MAIN,
         parent: None,
         url: "about:blank".to_owned(),
+        document_id: String::new(),
         name: None,
         content_scripts: Vec::new(),
     }
@@ -1432,6 +1433,7 @@ async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) 
         id: info.frame,
         parent: Some(info.parent),
         url: info.url.to_owned(),
+        document_id: String::new(),
         name: None,
         content_scripts: Vec::new(),
     };

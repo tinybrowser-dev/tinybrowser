@@ -52,6 +52,23 @@ pub enum MatchPatternError {
     InvalidHost(String),
 }
 
+impl MatchPatternError {
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.cc — `GetParseResultString` is the text the extension API reports after `matches[i]:`.
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::MissingSchemeSeparator => "Missing scheme separator.",
+            Self::InvalidScheme(_) => "Invalid scheme.",
+            Self::WrongSchemeSeparator(_) => "Wrong scheme type.",
+            Self::EmptyHost => "Host can not be empty.",
+            Self::InvalidHostWildcard(_) => "Invalid host wildcard.",
+            Self::EmptyPath => "Empty path.",
+            Self::InvalidPort(_) => "Invalid port.",
+            Self::InvalidHost(_) => "Invalid host.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WireError {
     #[error("truncated protobuf field")]

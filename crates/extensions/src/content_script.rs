@@ -17,6 +17,8 @@ pub struct ContentScriptInjection {
     pub name: String,
     pub run_at: RunAt,
     pub world: World,
+    // https://developer.chrome.com/docs/extensions/reference/api/userScripts — a registered user script names its world, and an absent id is the default USER_SCRIPT world.
+    pub world_id: Option<String>,
     pub js: Vec<String>,
     pub css: Vec<String>,
 }

@@ -41,6 +41,7 @@ impl TabNames {
 struct TabRecord {
     task: Option<TabTask>,
     user_context: UserContextId,
+    hidden: bool,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
     // https://w3c.github.io/webdriver-bidi/#original-opener
@@ -62,10 +63,11 @@ struct TabRecord {
 }
 
 impl TabRecord {
-    fn new(user_context: UserContextId, created: u64, index: i64) -> Self {
+    fn new(user_context: UserContextId, hidden: bool, created: u64, index: i64) -> Self {
         Self {
             task: None,
             user_context,
+            hidden,
             opener: None,
             opener_frame: None,
             original_opener: None,
@@ -300,6 +302,8 @@ pub(crate) struct TabRegistry {
     active: Arc<Mutex<HashMap<UserContextId, TabId>>>,
     changes: broadcast::Sender<TabChange>,
     next_created: Arc<std::sync::atomic::AtomicU64>,
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
+    offscreen: Arc<Mutex<std::collections::BTreeMap<::extensions::ExtensionId, TabId>>>,
 }
 
 impl TabRegistry {
@@ -316,6 +320,8 @@ impl TabRegistry {
             active: Arc::new(Mutex::new(HashMap::new())),
             changes,
             next_created: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
+            offscreen: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -650,6 +656,31 @@ impl TabRegistry {
         }
     }
 
+    pub(crate) fn offscreen_tab(&self, extension: ::extensions::ExtensionId) -> Option<TabId> {
+        self.offscreen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&extension)
+            .copied()
+    }
+
+    pub(crate) fn set_offscreen_tab(&self, extension: ::extensions::ExtensionId, tab: TabId) {
+        self.offscreen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(extension, tab);
+    }
+
+    pub(crate) fn remove_offscreen_tab(
+        &self,
+        extension: ::extensions::ExtensionId,
+    ) -> Option<TabId> {
+        self.offscreen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&extension)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<TabId, TabRecord>> {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -754,7 +785,7 @@ impl TabRegistry {
 
     #[cfg(test)]
     pub(crate) fn add_fixture(&self, id: TabId) {
-        self.create(id, UserContextId::default_context(), None);
+        self.create(id, UserContextId::default_context(), None, false);
         self.attach(id, TabTask::fixture(id))
             .expect("a fixture tab is registered");
     }
@@ -1032,14 +1063,16 @@ impl TabRegistry {
             })
     }
 
-    fn create(&self, tab: TabId, user_context: UserContextId, index: Option<i64>) {
+    fn create(&self, tab: TabId, user_context: UserContextId, index: Option<i64>, hidden: bool) {
         let created = self
             .next_created
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut records = self.lock();
         let mut order: Vec<(TabId, i64)> = records
             .iter()
-            .filter(|(_, record)| record.is_live() && record.user_context == user_context)
+            .filter(|(_, record)| {
+                record.is_live() && !record.hidden && record.user_context == user_context
+            })
             .map(|(id, record)| (*id, record.index))
             .collect();
         order.sort_by_key(|(_, index)| *index);
@@ -1055,7 +1088,7 @@ impl TabRegistry {
             }
         }
         let position = i64::try_from(position).unwrap_or(i64::MAX);
-        let previous = records.insert(tab, TabRecord::new(user_context, created, position));
+        let previous = records.insert(tab, TabRecord::new(user_context, hidden, created, position));
         debug_assert!(previous.is_none(), "tab {tab} is registered twice");
     }
 
@@ -1080,7 +1113,9 @@ impl TabRegistry {
         let mut ids: Vec<TabId> = self
             .lock()
             .iter()
-            .filter(|(_, record)| record.is_live() && &record.user_context == user_context)
+            .filter(|(_, record)| {
+                record.is_live() && !record.hidden && &record.user_context == user_context
+            })
             .map(|(id, _)| *id)
             .collect();
         ids.sort_unstable();
@@ -1237,7 +1272,7 @@ impl TabRegistry {
         let mut ids: Vec<TabId> = self
             .lock()
             .iter()
-            .filter(|(_, record)| record.is_live())
+            .filter(|(_, record)| record.is_live() && !record.hidden)
             .map(|(id, _)| *id)
             .collect();
         ids.sort_unstable();
@@ -1431,6 +1466,16 @@ impl BrowserTask {
                 Command::OpenWindow { options, reply } => {
                     let _ = reply.send(self.open_window(*options).await);
                 }
+                Command::CreateOffscreen {
+                    extension,
+                    url,
+                    reply,
+                } => {
+                    let _ = reply.send(self.create_offscreen(extension, url));
+                }
+                Command::CloseOffscreen { extension, reply } => {
+                    let _ = reply.send(self.close_offscreen(extension));
+                }
                 Command::Close { reply } => {
                     let result = self.shutdown().await;
                     let _ = self.closed.send(true);
@@ -1460,8 +1505,10 @@ impl BrowserTask {
         let id = TabId::new(raw);
         let opener = tab.opener;
         let original_opener = tab.original_opener;
+        let hidden = tab.hidden;
         self.context.create_tab(id);
-        self.tabs.create(id, user_context.clone(), tab.index);
+        self.tabs
+            .create(id, user_context.clone(), tab.index, tab.hidden);
         self.tabs.insert_name(id, tab.name.as_ref())?;
         self.tabs.set_sandbox(id, tab.popup_sandbox)?;
         self.tabs.set_time_zone(id, tab.time_zone.clone())?;
@@ -1494,19 +1541,21 @@ impl BrowserTask {
         self.tabs
             .attach(id, task)
             .expect("the tab was registered before its task spawned");
-        if active {
-            let _ = self.tabs.mark_active(id);
+        if !hidden {
+            if active {
+                let _ = self.tabs.mark_active(id);
+            }
+            self.tabs.tab_created(id);
+            if active {
+                self.tabs.announce_active(id);
+            }
+            self.lifecycle.notify(BrowserLifecycleEvent::TabCreated {
+                tab: id,
+                user_context,
+                opener,
+                original_opener,
+            });
         }
-        self.tabs.tab_created(id);
-        if active {
-            self.tabs.announce_active(id);
-        }
-        self.lifecycle.notify(BrowserLifecycleEvent::TabCreated {
-            tab: id,
-            user_context,
-            opener,
-            original_opener,
-        });
         Ok(handle)
     }
 
@@ -1592,6 +1641,7 @@ impl BrowserTask {
             creator_secure_context: Some(initiator.secure_context),
             time_zone: source.and_then(|tab| self.tabs.time_zone(tab)),
             initial_space,
+            hidden: false,
         })?;
         let id = handle.id();
         self.tabs.mark_script_created(id)?;
@@ -1612,6 +1662,39 @@ impl BrowserTask {
             });
         }
         Ok(crate::browser::OpenedTab { handle, local })
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the document is a hidden tab that never takes a tab id a user or automation can see, and it owns no opener.
+    fn create_offscreen(
+        &mut self,
+        extension: ::extensions::ExtensionId,
+        url: Url,
+    ) -> Result<TabId, BrowserError> {
+        if self.tabs.offscreen_tab(extension).is_some() {
+            return Err(BrowserError::OffscreenExists);
+        }
+        let mut new_tab = NewTab::browser_created(UserContextId::default_context());
+        new_tab.hidden = true;
+        // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the hidden page is an extension document, so its origin is the extension's, not an opaque one.
+        new_tab.document_origin = url.origin();
+        let handle = self.create_tab(new_tab)?;
+        let id = handle.id();
+        self.tabs.set_offscreen_tab(extension, id);
+        rt::spawn(async move {
+            let _result = handle.goto(url.as_str()).await;
+        });
+        Ok(id)
+    }
+
+    fn close_offscreen(
+        &mut self,
+        extension: ::extensions::ExtensionId,
+    ) -> Result<bool, BrowserError> {
+        let Some(id) = self.tabs.remove_offscreen_tab(extension) else {
+            return Ok(false);
+        };
+        self.close_tab(id)?;
+        Ok(true)
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#process-isolation

@@ -647,6 +647,8 @@ pub(crate) struct Document {
     extension_worlds: HashMap<::extensions::ExtensionId, crate::task_queue::RealmId>,
     content_scripts: Vec<::extensions::ContentScriptInjection>,
     content_style: Vec<::extensions::ContentScriptInjection>,
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS — the browser names each insertion, and removal rebuilds the aggregated sheet. Insertion order is kept because a later sheet wins a cascade tie.
+    injected_style: Vec<(u64, ::extensions::StyleOrigin, String)>,
     content_scripts_requested: bool,
     content_scripts_started: bool,
     js_timers: HashMap<(crate::task_queue::RealmId, PageTimerId), TimerId>,
@@ -969,6 +971,7 @@ impl Document {
             extension_worlds: HashMap::new(),
             content_scripts: Vec::new(),
             content_style: Vec::new(),
+            injected_style: Vec::new(),
             content_scripts_requested: false,
             content_scripts_started: false,
             js_timers: HashMap::new(),
@@ -2099,32 +2102,30 @@ impl Document {
         &mut self,
         extension: ::extensions::ExtensionId,
         name: &str,
+        default: bool,
     ) -> Result<crate::task_queue::RealmId, TabError> {
-        if let Some(realm) = self.extension_worlds.get(&extension) {
+        if default && let Some(realm) = self.extension_worlds.get(&extension) {
             return Ok(*realm);
         }
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld — a world already named this way (a sandbox or another extension) is reused instead of creating a second one.
-        let adopted = if let Some(&realm) = self.isolated_names.get(name) {
-            if let Some((world, js)) = self.isolated_js.get(&realm) {
-                if world.borrow().isolated_extension().is_none() {
-                    world.borrow_mut().set_isolated_extension(extension);
-                    js.install_extension_api(::extensions::ExtensionContext::ContentScript {
-                        extension,
-                    })
-                    .map_err(TabError::from)?;
-                    Some(realm)
-                } else {
-                    None
-                }
-            } else {
-                None
+        if let Some(&realm) = self.isolated_names.get(name)
+            && let Some((world, js)) = self.isolated_js.get(&realm)
+        {
+            let owner = world.borrow().isolated_extension();
+            let adopt = owner.is_none();
+            if adopt {
+                world.borrow_mut().set_isolated_extension(extension);
+                js.install_extension_api(::extensions::ExtensionContext::ContentScript {
+                    extension,
+                })
+                .map_err(TabError::from)?;
             }
-        } else {
-            None
-        };
-        if let Some(realm) = adopted {
-            self.extension_worlds.insert(extension, realm);
-            return Ok(realm);
+            if adopt || owner == Some(extension) {
+                if default {
+                    self.extension_worlds.insert(extension, realm);
+                }
+                return Ok(realm);
+            }
         }
         let isolated_world = Rc::new(RefCell::new(World::new_isolated(
             &self.world.borrow(),
@@ -2143,7 +2144,9 @@ impl Document {
         self.isolated_names
             .entry(name.to_owned())
             .or_insert(realm_id);
-        self.extension_worlds.insert(extension, realm_id);
+        if default {
+            self.extension_worlds.insert(extension, realm_id);
+        }
         self.isolated_js.insert(realm_id, (isolated_world, realm));
         Ok(realm_id)
     }
@@ -2172,27 +2175,88 @@ impl Document {
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS is installed before any script runs, in the user origin.
     fn inject_content_script_styles(&mut self) {
-        let styles = std::mem::take(&mut self.content_style);
-        if styles.is_empty() {
+        if self.content_style.is_empty() {
             return;
         }
-        // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — Chrome installs content script CSS as user-origin sheets; this document-level sheet keeps the user origin but attributes no owner.
-        let css = styles
+        self.rebuild_injected_styles(::extensions::StyleOrigin::User);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS
+    pub(crate) fn insert_content_css(
+        &mut self,
+        id: u64,
+        css: &str,
+        origin: ::extensions::StyleOrigin,
+    ) {
+        self.injected_style
+            .retain(|(existing, _, _)| *existing != id);
+        self.injected_style.push((id, origin, css.to_owned()));
+        self.rebuild_injected_styles(origin);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-removeCSS
+    pub(crate) fn remove_content_css(&mut self, id: u64) {
+        let Some(index) = self
+            .injected_style
             .iter()
-            .flat_map(|injection| &injection.css)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n");
+            .position(|(existing, _, _)| *existing == id)
+        else {
+            return;
+        };
+        let (_, origin, _) = self.injected_style.remove(index);
+        self.rebuild_injected_styles(origin);
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — Chrome installs content script CSS as user-origin sheets; this document-level sheet keeps the user origin but attributes no owner.
+    fn rebuild_injected_styles(&mut self, origin: ::extensions::StyleOrigin) {
+        let css = match origin {
+            ::extensions::StyleOrigin::User => self
+                .content_style
+                .iter()
+                .flat_map(|injection| &injection.css)
+                .map(String::as_str)
+                .chain(
+                    self.injected_style
+                        .iter()
+                        .filter(|(_, sheet_origin, _)| *sheet_origin == origin)
+                        .map(|(_, _, css)| css.as_str()),
+                )
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ::extensions::StyleOrigin::Author => self
+                .injected_style
+                .iter()
+                .filter(|(_, sheet_origin, _)| *sheet_origin == origin)
+                .map(|(_, _, css)| css.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        let style_origin = match origin {
+            ::extensions::StyleOrigin::User => style::stylesheets::Origin::User,
+            ::extensions::StyleOrigin::Author => style::stylesheets::Origin::Author,
+        };
         let world = self.world.borrow();
         let Some(mut parsed) = world.main_document_mut() else {
             return;
         };
         let root = parsed.document.base.root_node().id;
-        let sheet = parsed
-            .document
-            .base
-            .make_stylesheet(&css, style::stylesheets::Origin::User);
-        parsed.document.base.add_stylesheet_for_node(sheet, root);
+        // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS — an author sheet belongs after the document's own sheets, so it is owned by the document element.
+        let owner = match origin {
+            ::extensions::StyleOrigin::User => Some(root),
+            ::extensions::StyleOrigin::Author => crate::dom::namespaces::document_element_of(
+                &parsed.document,
+                crate::dom::tree::NodeId {
+                    document: parsed.id,
+                    node: root,
+                },
+            )
+            .map(|node| node.node),
+        };
+        let Some(owner) = owner else {
+            return;
+        };
+        let sheet = parsed.document.base.make_stylesheet(&css, style_origin);
+        parsed.document.base.add_stylesheet_for_node(sheet, owner);
     }
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — Chrome injects document_start when the parser creates the document element, before any page script.
@@ -2255,7 +2319,18 @@ impl Document {
             if !self.ensure_js_ok() {
                 return;
             }
-            let Ok(realm) = self.ensure_extension_world(injection.extension, &injection.name)
+            let (world, default) = match injection.world {
+                ::extensions::World::Isolated => (injection.name.clone(), true),
+                ::extensions::World::UserScript => (
+                    ::extensions::user_script_world_name(
+                        &injection.name,
+                        injection.world_id.as_deref(),
+                    ),
+                    false,
+                ),
+                ::extensions::World::Main => unreachable!("the page world ran above"),
+            };
+            let Ok(realm) = self.ensure_extension_world(injection.extension, &world, default)
             else {
                 self.record_event(RendererEvent::ScriptFailed);
                 continue;
@@ -2279,20 +2354,54 @@ impl Document {
         deadline: Option<WallClock>,
     ) -> Result<ScriptValue, TabError> {
         self.ensure_js()?;
-        if let crate::ScriptSource::Isolated {
-            world: name,
-            source,
-        } = source
-        {
-            self.ensure_isolated(name)?;
-            let Some(isolated_realm) = self.isolated_realm(name) else {
-                return Err(TabError::Script(ScriptFailure::HostMissing));
-            };
-            let out = isolated_realm
-                .eval_value_deadline(crate::ScriptSource::Browser(source), deadline)
-                .map_err(TabError::from);
-            self.adopt_js_work();
-            return out;
+        match source {
+            crate::ScriptSource::Isolated {
+                world: name,
+                source,
+            } => {
+                self.ensure_isolated(name)?;
+                let Some(isolated_realm) = self.isolated_realm(name) else {
+                    return Err(TabError::Script(ScriptFailure::HostMissing));
+                };
+                let out = isolated_realm
+                    .eval_value_deadline(crate::ScriptSource::Browser(source), deadline)
+                    .map_err(TabError::from);
+                self.adopt_js_work();
+                return out;
+            }
+            crate::ScriptSource::ExtensionIsolated {
+                extension,
+                world: name,
+                source,
+            } => {
+                let realm = self.ensure_extension_world(extension, name, true)?;
+                let Some((_, isolated_realm)) = self.isolated_js.get(&realm) else {
+                    return Err(TabError::Script(ScriptFailure::HostMissing));
+                };
+                let out = isolated_realm
+                    .eval_value_deadline(crate::ScriptSource::Browser(source), deadline)
+                    .map_err(TabError::from);
+                self.adopt_js_work();
+                return out;
+            }
+            crate::ScriptSource::ExtensionUserScript {
+                extension,
+                world: name,
+                source,
+            } => {
+                let realm = self.ensure_extension_world(extension, name, false)?;
+                let Some((_, isolated_realm)) = self.isolated_js.get(&realm) else {
+                    return Err(TabError::Script(ScriptFailure::HostMissing));
+                };
+                let out = isolated_realm
+                    .eval_value_deadline(crate::ScriptSource::Browser(source), deadline)
+                    .map_err(TabError::from);
+                self.adopt_js_work();
+                return out;
+            }
+            crate::ScriptSource::Page(_)
+            | crate::ScriptSource::Browser(_)
+            | crate::ScriptSource::BrowserStrict(_) => {}
         }
         let Some(js) = self.js.as_ref() else {
             return Err(TabError::Script(ScriptFailure::HostMissing));

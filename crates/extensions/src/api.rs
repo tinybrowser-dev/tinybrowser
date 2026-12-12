@@ -23,6 +23,9 @@ pub enum ExtensionApiCall {
     DeclarativeNetRequest(DeclarativeNetRequestApiCall),
     Tabs(TabsApiCall),
     Action(ActionApiCall),
+    Scripting(crate::scripting::ScriptingApiCall),
+    UserScripts(crate::scripting::UserScriptsApiCall),
+    Offscreen(crate::scripting::OffscreenApiCall),
     Test(TestApiCall),
 }
 
@@ -871,6 +874,14 @@ pub enum TestApiEvent {
     },
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/scripting — an execution that needs another renderer cannot answer the caller synchronously, so the browser answers the promise with an event that names the pending call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApiResultEvent {
+    pub request_id: u64,
+    pub value: Option<StructuredValue>,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtensionApiEvent {
     Runtime(RuntimeApiEvent),
@@ -879,6 +890,7 @@ pub enum ExtensionApiEvent {
     Permissions(PermissionsApiEvent),
     Tabs(TabsApiEvent),
     Action(ActionApiEvent),
+    Scripting(ApiResultEvent),
     Test(TestApiEvent),
 }
 
@@ -1036,75 +1048,81 @@ impl PermissionsSet {
     }
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/runtime#events
+fn runtime_event_json(event: &RuntimeApiEvent) -> serde_json::Value {
+    use serde_json::{Value, json};
+    match event {
+        RuntimeApiEvent::Startup => json!({"event": "runtime.startup"}),
+        RuntimeApiEvent::Installed { details } => json!({
+            "event": "runtime.installed",
+            "details": {
+                "reason": match details.reason {
+                    InstallReason::Install => "install",
+                    InstallReason::Update => "update",
+                },
+                "previousVersion": details.previous_version,
+            }
+        }),
+        RuntimeApiEvent::Message {
+            request_id,
+            message,
+            sender,
+        } => json!({
+            "event": "runtime.message",
+            "requestId": request_id,
+            "message": message.to_json(),
+            "sender": sender.to_structured().to_json(),
+        }),
+        RuntimeApiEvent::MessageResponse {
+            request_id,
+            response,
+            error,
+        } => json!({
+            "event": "runtime.messageResponse",
+            "requestId": request_id,
+            "response": response.as_ref().map_or(Value::Null, StructuredValue::to_json),
+            "error": error,
+        }),
+        RuntimeApiEvent::ApiResponse {
+            request_id,
+            response,
+            error,
+        } => json!({
+            "event": "runtime.apiResponse",
+            "requestId": request_id,
+            "response": response.as_ref().map_or(Value::Null, StructuredValue::to_json),
+            "error": error,
+        }),
+        RuntimeApiEvent::PortConnect {
+            endpoint,
+            name,
+            sender,
+        } => json!({
+            "event": "runtime.portConnect",
+            "endpoint": endpoint,
+            "name": name,
+            "sender": sender.to_structured().to_json(),
+        }),
+        RuntimeApiEvent::PortMessage { endpoint, message } => json!({
+            "event": "runtime.portMessage",
+            "endpoint": endpoint,
+            "message": message.to_json(),
+        }),
+        RuntimeApiEvent::PortDisconnect { endpoint, error } => json!({
+            "event": "runtime.portDisconnect",
+            "endpoint": endpoint,
+            "error": error,
+        }),
+    }
+}
+
 impl ExtensionApiEvent {
     // https://developer.chrome.com/docs/extensions/reference/api — a listener receives the event object Chrome documents, built once here so the renderer and the browser agree.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::{Value, json};
         match self {
-            Self::Runtime(event) => match event {
-                RuntimeApiEvent::Startup => json!({"event": "runtime.startup"}),
-                RuntimeApiEvent::Installed { details } => json!({
-                    "event": "runtime.installed",
-                    "details": {
-                        "reason": match details.reason {
-                            InstallReason::Install => "install",
-                            InstallReason::Update => "update",
-                        },
-                        "previousVersion": details.previous_version,
-                    }
-                }),
-                RuntimeApiEvent::Message {
-                    request_id,
-                    message,
-                    sender,
-                } => json!({
-                    "event": "runtime.message",
-                    "requestId": request_id,
-                    "message": message.to_json(),
-                    "sender": sender.to_structured().to_json(),
-                }),
-                RuntimeApiEvent::MessageResponse {
-                    request_id,
-                    response,
-                    error,
-                } => json!({
-                    "event": "runtime.messageResponse",
-                    "requestId": request_id,
-                    "response": response.as_ref().map_or(Value::Null, StructuredValue::to_json),
-                    "error": error,
-                }),
-                RuntimeApiEvent::ApiResponse {
-                    request_id,
-                    response,
-                    error,
-                } => json!({
-                    "event": "runtime.apiResponse",
-                    "requestId": request_id,
-                    "response": response.as_ref().map_or(Value::Null, StructuredValue::to_json),
-                    "error": error,
-                }),
-                RuntimeApiEvent::PortConnect {
-                    endpoint,
-                    name,
-                    sender,
-                } => json!({
-                    "event": "runtime.portConnect",
-                    "endpoint": endpoint,
-                    "name": name,
-                    "sender": sender.to_structured().to_json(),
-                }),
-                RuntimeApiEvent::PortMessage { endpoint, message } => json!({
-                    "event": "runtime.portMessage",
-                    "endpoint": endpoint,
-                    "message": message.to_json(),
-                }),
-                RuntimeApiEvent::PortDisconnect { endpoint, error } => json!({
-                    "event": "runtime.portDisconnect",
-                    "endpoint": endpoint,
-                    "error": error,
-                }),
-            },
+            Self::Runtime(event) => runtime_event_json(event),
             Self::Storage(StorageApiEvent::Changed { area, changes }) => {
                 let changes: serde_json::Map<String, Value> = changes
                     .iter()
@@ -1134,6 +1152,16 @@ impl ExtensionApiEvent {
             Self::Action(ActionApiEvent::Clicked { tab }) => {
                 json!({"event": "action.clicked", "tab": tab.to_structured().to_json()})
             }
+            Self::Scripting(ApiResultEvent {
+                request_id,
+                value,
+                error,
+            }) => json!({
+                "event": "api.result",
+                "requestId": request_id,
+                "value": value.as_ref().map_or(Value::Null, StructuredValue::to_json),
+                "error": error,
+            }),
             Self::Test(event) => test_event_json(event),
         }
     }

@@ -186,6 +186,8 @@ interface engine {
         renderer-request-timeout-ms: option<u64>,
         service-worker-idle-timeout-ms: option<u64>,
         extension-test-api: bool,
+        // https://developer.chrome.com/docs/extensions/reference/api/userScripts — the API stays off unless the embedder grants it.
+        allow-user-scripts: bool,
     }
 
     record user-context-options {

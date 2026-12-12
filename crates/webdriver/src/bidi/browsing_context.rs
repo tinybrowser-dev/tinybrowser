@@ -1181,6 +1181,7 @@ mod tests {
             id: FrameId::new(id),
             parent: parent.map(FrameId::new),
             url: url.to_owned(),
+            document_id: String::new(),
             name: None,
             content_scripts: Vec::new(),
         }
