@@ -5,6 +5,7 @@ use self::history::FrameHistoryEntry;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,6 +129,8 @@ pub struct Engine {
     worker_waiters_settled: Vec<u64>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
     inline_workers: BTreeMap<WorkerId, InlineWorker>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the next slice starts after the last worker stepped, so a worker that spends every slice cannot starve the others.
+    last_stepped_inline_worker: Option<WorkerId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
     scene: crate::render::ScenePainter,
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
@@ -236,6 +239,7 @@ impl Engine {
             worker_script_results: Vec::new(),
             worker_waiters_settled: Vec::new(),
             inline_workers: BTreeMap::new(),
+            last_stepped_inline_worker: None,
             scene: crate::render::ScenePainter::new(),
             last_rendering,
         }
@@ -343,6 +347,7 @@ impl Engine {
             worker_script_results: Vec::new(),
             worker_waiters_settled: Vec::new(),
             inline_workers: BTreeMap::new(),
+            last_stepped_inline_worker: None,
             scene: crate::render::ScenePainter::new(),
             last_rendering,
         }
@@ -431,17 +436,27 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
-    fn drain_inline_workers(&mut self, yield_deadline: Instant) -> bool {
-        let ids: Vec<WorkerId> = self.inline_workers.keys().copied().collect();
+    fn drain_inline_workers(&mut self, yield_deadline: Instant, script_deadline: Instant) -> bool {
+        let ids: Vec<WorkerId> = match self.last_stepped_inline_worker {
+            Some(last) => self
+                .inline_workers
+                .range((Bound::Excluded(last), Bound::Unbounded))
+                .chain(self.inline_workers.range(..=last))
+                .map(|(id, _)| *id)
+                .collect(),
+            None => self.inline_workers.keys().copied().collect(),
+        };
         let mut ran = false;
         for id in ids {
             if Instant::now() >= yield_deadline {
                 ran = true;
                 break;
             }
-            if let Some(worker) = self.inline_workers.get_mut(&id)
-                && worker.step(yield_deadline)
-            {
+            let Some(worker) = self.inline_workers.get_mut(&id) else {
+                continue;
+            };
+            self.last_stepped_inline_worker = Some(id);
+            if worker.step(script_deadline) {
                 ran = true;
             }
         }
@@ -1821,7 +1836,7 @@ impl Engine {
             if self.update_rendering_if_due() {
                 ran = true;
             }
-            let mut workers_ran = self.drain_inline_workers(yield_deadline);
+            let mut workers_ran = self.drain_inline_workers(yield_deadline, script_deadline);
             self.runtime.worker_dir.with_workers(|workers| {
                 for worker in workers.values_mut() {
                     if std::time::Instant::now() >= yield_deadline {
@@ -7039,6 +7054,67 @@ mod messaging_tests {
                 )),
             "terminate reports the worker stopped"
         );
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a worker task runs to the script deadline like a page task, not to the slice deadline.
+    #[test]
+    fn a_cooperative_worker_task_outlives_the_slice() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => { const t = Date.now(); while (Date.now() - t < 30) {} postMessage(\"done\"); };'\
+             ], {type: 'text/javascript'})));\
+             window.__w.onmessage = (event) => { window.__got = event.data; };\
+             window.__w.postMessage(\"go\");\
+             ''",
+        );
+        for _ in 0..200 {
+            let _more = engine.drain_ready_slice(
+                std::time::Instant::now() + std::time::Duration::from_millis(5),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            );
+            if evaluate(&mut engine, "String(window.__got)") == "done" {
+                return;
+            }
+        }
+        panic!("a worker task longer than the slice never finished");
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a worker whose tasks spend every slice still leaves a turn for the next worker.
+    #[test]
+    fn a_busy_cooperative_worker_does_not_starve_the_next_worker() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__busy = new Worker(URL.createObjectURL(new Blob([\
+               'onmessage = () => { const t = Date.now(); while (Date.now() - t < 20) {} };\\n' +\
+               'postMessage(\"spinning\");'\
+             ], {type: 'text/javascript'})));\
+             for (let i = 0; i < 500; i++) { window.__busy.postMessage(i); }\
+             window.__busy.onmessage = () => {\
+               window.__quiet = new Worker(URL.createObjectURL(new Blob([\
+                 'onmessage = () => postMessage(\"quiet\");'\
+               ], {type: 'text/javascript'})));\
+               window.__quiet.onmessage = (event) => { window.__got = event.data; };\
+               window.__quiet.postMessage(\"go\");\
+             };\
+             ''",
+        );
+        for _ in 0..200 {
+            let _more = engine.drain_ready_slice(
+                std::time::Instant::now() + std::time::Duration::from_millis(5),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            );
+            if evaluate(&mut engine, "String(window.__got)") == "quiet" {
+                return;
+            }
+        }
+        panic!("the quiet worker never ran while the busy worker spent every slice");
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a worker that keeps posting to itself must still yield the engine at the slice deadline.
