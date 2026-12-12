@@ -3263,6 +3263,87 @@ mod realm_tests {
         );
     }
 
+    // https://w3c.github.io/webcrypto/#hmac
+    // https://w3c.github.io/webcrypto/#pbkdf2
+    // https://w3c.github.io/webcrypto/#ecdh
+    #[test]
+    fn subtle_crypto_signs_hmac_derives_pbkdf2_and_agrees_ecdh() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        realm
+            .eval(
+                r#"
+                (async () => {
+                  const hex = buffer => Array.from(new Uint8Array(buffer), byte =>
+                    byte.toString(16).padStart(2, '0')).join('');
+                  const text = value => new TextEncoder().encode(value);
+                  const results = [];
+                  const hmacKey = await crypto.subtle.importKey(
+                    'raw', text('key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+                  results.push([hmacKey.type, hmacKey.algorithm.name, hmacKey.algorithm.hash.name,
+                    hmacKey.algorithm.length].join(','));
+                  results.push(hex(await crypto.subtle.sign(
+                    'HMAC', hmacKey, text('The quick brown fox jumps over the lazy dog'))));
+                  const pbkdf2Key = await crypto.subtle.importKey(
+                    'raw', text('password'), { name: 'PBKDF2', hash: 'SHA-256' }, false,
+                    ['deriveBits']);
+                  results.push(hex(await crypto.subtle.deriveBits(
+                    { name: 'PBKDF2', hash: 'SHA-256', salt: text('salt'), iterations: 4096 },
+                    pbkdf2Key, 256)));
+                  const a = await crypto.subtle.generateKey(
+                    { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+                  const b = await crypto.subtle.generateKey(
+                    { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+                  const aPublic = new Uint8Array(await crypto.subtle.exportKey('raw', a.publicKey));
+                  const bPublic = new Uint8Array(await crypto.subtle.exportKey('raw', b.publicKey));
+                  results.push([aPublic.length, bPublic.length, a.publicKey.extractable,
+                    a.privateKey.extractable, a.publicKey.usages.length,
+                    a.privateKey.usages.join('|')].join(','));
+                  const bPeer = await crypto.subtle.importKey(
+                    'raw', bPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+                  const aPeer = await crypto.subtle.importKey(
+                    'raw', aPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+                  const secretA = await crypto.subtle.deriveBits(
+                    { name: 'ECDH', public: bPeer }, a.privateKey, 256);
+                  const secretB = await crypto.subtle.deriveBits(
+                    { name: 'ECDH', public: aPeer }, b.privateKey, 256);
+                  results.push([secretA.byteLength, hex(secretA) === hex(secretB)].join(','));
+                  try {
+                    await crypto.subtle.exportKey('raw', a.privateKey);
+                    results.push('no throw');
+                  } catch (error) { results.push(error.name); }
+                  try {
+                    await crypto.subtle.importKey(
+                      'raw', aPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+                    results.push('no throw');
+                  } catch (error) { results.push(error.name); }
+                  return results.join(';');
+                })().then(value => { globalThis.__cryptoResults = value; },
+                  error => { globalThis.__cryptoResults = 'rejected:' + error; });
+                "#,
+            )
+            .expect("subtle crypto agreement");
+        let outcome = realm
+            .eval("globalThis.__cryptoResults")
+            .expect("subtle crypto agreement results");
+        assert_eq!(
+            outcome,
+            "secret,HMAC,SHA-256,24;f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8;c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a;65,65,true,false,0,deriveBits;32,true;InvalidAccessError;SyntaxError"
+        );
+    }
+
     // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
     #[test]
     fn a_constructed_js_interface_gets_the_generated_prototype() {
