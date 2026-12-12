@@ -53,7 +53,7 @@ impl ProfileLock {
         Ok(claim)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn file(&self) -> &File {
         self.file.as_ref().expect("an acquired lock holds its file")
     }
@@ -160,7 +160,7 @@ impl ProfileStore {
         &self.lock.root
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn lock_file(&self) -> &File {
         self.lock.file()
     }
