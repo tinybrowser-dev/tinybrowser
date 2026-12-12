@@ -1092,6 +1092,7 @@ const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callba
       referrerPolicy: cors.referrerPolicy === undefined || cors.referrerPolicy === '' ? null : String(cors.referrerPolicy),
       beacon: initiator === 'beacon',
       initiator: queuedInitiator,
+      hasBody: body !== null && body !== undefined,
     });
   }).catch(() => {
     const done = host.__tb_fetchCbs[id];

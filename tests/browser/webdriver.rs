@@ -1599,6 +1599,88 @@ fn bidi_script_requests_name_their_initiator_and_destination() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-network-getData
+#[test]
+fn bidi_request_bodies_are_recorded_for_get_data() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>body</title>")),
+            ("/upload", ok("text/plain", b"ok")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&["network.beforeRequestSent"]).await;
+        let collector = bidi
+            .ok(
+                "network.addDataCollector",
+                json!({
+                    "dataTypes": ["request"],
+                    "maxEncodedDataSize": 1024,
+                }),
+            )
+            .await["collector"]
+            .clone();
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "fetch('/upload', {method: 'POST', body: 'hello=world'}).then(r => r.text())",
+                "target": {"context": main},
+                "awaitPromise": true,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        let events = bidi
+            .events(&["network.beforeRequestSent"], Duration::from_secs(1))
+            .await;
+        let document = events
+            .iter()
+            .find(|(_, params)| params["request"]["url"] == json!(format!("{origin}/")))
+            .expect("the navigation request is reported");
+        assert_eq!(
+            document.1["request"]["bodySize"],
+            json!(null),
+            "a navigation without a body reports no body size: {}",
+            document.1
+        );
+        let upload = events
+            .iter()
+            .find(|(_, params)| params["request"]["url"] == json!(format!("{origin}/upload")))
+            .expect("the upload request is reported");
+        assert_eq!(
+            upload.1["request"]["bodySize"],
+            json!(11),
+            "the request reports the length of its body: {}",
+            upload.1
+        );
+        let request = upload.1["request"]["request"]
+            .as_str()
+            .expect("the request id is a string")
+            .to_owned();
+        let data = bidi
+            .ok(
+                "network.getData",
+                json!({
+                    "dataType": "request",
+                    "collector": collector,
+                    "request": request,
+                }),
+            )
+            .await;
+        assert_eq!(
+            data["bytes"],
+            json!({"type": "string", "value": "hello=world"}),
+            "getData returns the request body"
+        );
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#event-network-beforeRequestSent
 #[test]
 fn bidi_request_events_carry_the_final_request_headers() {
