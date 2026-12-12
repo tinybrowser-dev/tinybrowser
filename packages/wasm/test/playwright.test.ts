@@ -25,6 +25,7 @@ import type {
   RawBrowserOptions,
   RawCdpSession,
   RawEngine,
+  RawExtensionAction,
   RawExtensionGrant,
   RawExtensionSource,
   RawGotoOutcome,
@@ -1460,6 +1461,10 @@ class FakeBrowser implements RawBrowser {
   }
 
   triggerExtensionAction(_id: string, _tab: bigint): RawTab | undefined {
+    throw new Error("the Playwright fake does not install extensions");
+  }
+
+  extensionActionView(): RawExtensionAction {
     throw new Error("the Playwright fake does not install extensions");
   }
 
