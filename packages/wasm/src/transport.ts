@@ -75,6 +75,16 @@ const STRIPPED_REQUEST_HEADERS = new Set([
 ]);
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake — the DOM constructor has no handshake options, while Bun's has them
+interface HandshakeWebSocketConstructor {
+  new (
+    url: string,
+    options: { headers: Record<string, string>; protocols: string[] },
+  ): WebSocket;
+}
+
+const BunWebSocket = WebSocket as unknown as HandshakeWebSocketConstructor;
 const FETCH_ERRORS: ReadonlySet<string> = new Set([
   "dns",
   "connect",
@@ -637,7 +647,19 @@ export class HostBridge {
     if (this.#sockets.has(request.id)) return false;
     let socket: WebSocket;
     try {
-      socket = new WebSocket(request.url, request.protocols);
+      // https://websockets.spec.whatwg.org/#websocket-opening-handshake — the engine computes the Origin and Cookie headers; a browser WebSocket cannot set either, but Bun's host API takes both
+      socket =
+        typeof Bun === "undefined"
+          ? new WebSocket(request.url, request.protocols)
+          : new BunWebSocket(request.url, {
+              headers: {
+                Origin: request.origin,
+                ...(request.cookie === undefined
+                  ? {}
+                  : { Cookie: request.cookie }),
+              },
+              protocols: request.protocols,
+            });
     } catch {
       queueMicrotask(() => {
         this.#completeSocket(request.id, request.owner, { tag: "err", val: "connect" });
