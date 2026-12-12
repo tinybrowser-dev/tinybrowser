@@ -60,6 +60,7 @@ struct TabRecord {
     pinned: bool,
     muted: bool,
     auto_discardable: bool,
+    group_id: i64,
 }
 
 impl TabRecord {
@@ -83,6 +84,7 @@ impl TabRecord {
             pinned: false,
             muted: false,
             auto_discardable: true,
+            group_id: -1,
         }
     }
 
@@ -200,6 +202,7 @@ struct TabRecordView {
     pinned: bool,
     muted: bool,
     auto_discardable: bool,
+    group_id: i64,
     url: String,
 }
 
@@ -213,6 +216,7 @@ fn record_view(record: &TabRecord) -> TabRecordView {
         pinned: record.pinned,
         muted: record.muted,
         auto_discardable: record.auto_discardable,
+        group_id: record.group_id,
         url: record.frames.main_url(),
     }
 }
@@ -239,7 +243,7 @@ fn record_snapshot(
         frozen: false,
         discarded: false,
         auto_discardable: view.auto_discardable,
-        group_id: -1,
+        group_id: view.group_id,
         status: view.status,
         incognito: !view.window_context.is_default(),
         url: view.url,
@@ -372,6 +376,89 @@ impl TabRegistry {
         let mut ids: Vec<i64> = windows.ids.values().copied().collect();
         ids.sort_unstable();
         ids
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group — group membership is a tab property, so the registry records it with the tab.
+    pub(crate) fn set_group(
+        &self,
+        ids: &[TabId],
+        group_id: i64,
+    ) -> Result<Vec<TabSnapshot>, RegistryError> {
+        let mut snapshots = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (index, context, view) = {
+                let mut records = self.lock();
+                let record = live_record_mut(&mut records, *id)?;
+                record.group_id = group_id;
+                let view = record_view(record);
+                let context = record.user_context.clone();
+                (index_locked(&records, *id), context, view)
+            };
+            let window_id = self.window_id(&context);
+            let active = self.active_tab(&context) == Some(*id);
+            let snapshot = record_snapshot(*id, view, index, window_id, active);
+            self.publish(TabChange::Updated {
+                tab: snapshot.clone(),
+                change: TabChangeInfo {
+                    group_id: Some(group_id),
+                    ..TabChangeInfo::default()
+                },
+            });
+            snapshots.push(snapshot);
+        }
+        Ok(snapshots)
+    }
+
+    pub(crate) fn tabs_in_group(&self, group_id: i64) -> Vec<TabId> {
+        let records = self.lock();
+        records
+            .iter()
+            .filter(|(_, record)| record.is_live() && record.group_id == group_id)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move — this browser has one window per user context, so a move only ever reorders the tab strip.
+    pub(crate) fn move_tabs(
+        &self,
+        ids: &[TabId],
+        window_id: i64,
+        index: i64,
+    ) -> Result<Vec<TabSnapshot>, RegistryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let context = self
+            .window_context(window_id)
+            .ok_or(RegistryError::UnknownTab(ids[0]))?;
+        let mut records = self.lock();
+        for id in ids {
+            let record = records.get(id).ok_or(RegistryError::UnknownTab(*id))?;
+            if record.user_context != context {
+                return Err(RegistryError::UnknownTab(*id));
+            }
+        }
+        let mut ordered: Vec<TabId> = records
+            .iter()
+            .filter(|(_, record)| record.is_live() && record.user_context == context)
+            .map(|(id, _)| *id)
+            .collect();
+        ordered.sort_by_key(|id| records.get(id).map_or(i64::MAX, |record| record.index));
+        ordered.retain(|id| !ids.contains(id));
+        let position = usize::try_from(index.max(0))
+            .unwrap_or(usize::MAX)
+            .min(ordered.len());
+        ordered.splice(position..position, ids.iter().copied());
+        for (position, id) in ordered.iter().enumerate() {
+            if let Some(record) = records.get_mut(id) {
+                record.index = i64::try_from(position).unwrap_or(i64::MAX);
+            }
+        }
+        drop(records);
+        Ok(ids
+            .iter()
+            .filter_map(|id| self.snapshot(*id))
+            .collect::<Vec<_>>())
     }
 
     pub(crate) fn active_tab(&self, context: &UserContextId) -> Option<TabId> {

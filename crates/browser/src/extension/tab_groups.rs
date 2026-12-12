@@ -6,6 +6,7 @@ use ::extensions::{TabGroup, TabGroupColor, TabGroupQuery, TabGroupUpdate};
 #[derive(Default)]
 pub(crate) struct TabGroups {
     groups: BTreeMap<i64, TabGroupRecord>,
+    next: i64,
 }
 
 struct TabGroupRecord {
@@ -18,6 +19,30 @@ struct TabGroupRecord {
 }
 
 impl TabGroups {
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group — a group created from a tab starts with Chrome's default grey group.
+    pub(crate) fn create(&mut self, window_id: i64, index: i64) -> TabGroup {
+        self.next = self.next.saturating_add(1);
+        let group_id = self.next;
+        let record = TabGroupRecord {
+            collapsed: false,
+            color: TabGroupColor::Grey,
+            title: None,
+            window_id,
+            shared: false,
+            index,
+        };
+        let group = group(group_id, &record);
+        self.groups.insert(group_id, record);
+        group
+    }
+
+    pub(crate) fn remove(&mut self, group_id: i64) -> Option<TabGroup> {
+        let record = self.groups.remove(&group_id)?;
+        let group = group(group_id, &record);
+        self.resequence(record.window_id);
+        Some(group)
+    }
+
     pub(crate) fn get(&self, group_id: i64) -> Option<TabGroup> {
         self.groups
             .get(&group_id)

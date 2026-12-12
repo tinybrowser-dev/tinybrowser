@@ -146,7 +146,10 @@ pub(crate) fn event_listener_name(event: &ExtensionApiEvent) -> Option<WakeableE
             ::extensions::TabsApiEvent::Removed { .. } => Some(WakeableEvent::TabsRemoved),
             ::extensions::TabsApiEvent::Activated { .. } => Some(WakeableEvent::TabsActivated),
             ::extensions::TabsApiEvent::Replaced { .. } => Some(WakeableEvent::TabsReplaced),
+            ::extensions::TabsApiEvent::Attached { .. } => Some(WakeableEvent::TabsAttached),
+            ::extensions::TabsApiEvent::Detached { .. } => Some(WakeableEvent::TabsDetached),
         },
+        ExtensionApiEvent::Windows(_) => Some(WakeableEvent::WindowsFocusChanged),
         ExtensionApiEvent::Action(_) => Some(WakeableEvent::ActionClicked),
         // https://developer.chrome.com/docs/extensions/reference/api/scripting — a pending result is delivered to a running worker without a registered listener, so this name only feeds the persisted-listener lookup.
         ExtensionApiEvent::Scripting(_) => Some(WakeableEvent::RuntimeMessage),

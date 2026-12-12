@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use ::extensions::{
-    ExtensionApiReply, ExtensionId, StructuredValue, Tab, Window, WindowCreateData, WindowState,
-    WindowType, WindowUpdateInfo, WindowsApiCall,
+    ExtensionApiEvent, ExtensionApiReply, ExtensionId, StructuredValue, Tab, Window,
+    WindowCreateData, WindowState, WindowType, WindowUpdateInfo, WindowsApiCall, WindowsApiEvent,
 };
 
 use crate::actor::TabId;
@@ -122,32 +122,28 @@ impl WindowsService<'_> {
         let assignment = caller.assignment;
         let request_id = self.api.next_id();
         rt::spawn(async move {
-            let mut reply = ExtensionApiReply::Value(StructuredValue::Null);
-            for (index, url) in urls.iter().enumerate() {
+            for (index, url) in urls.into_iter().enumerate() {
                 let handle = match browser.create_tab_at(&context, index == 0, None).await {
                     Ok(handle) => handle,
                     Err(error) => {
-                        reply = ExtensionApiReply::Error {
+                        let reply = ExtensionApiReply::Error {
                             message: error.to_string(),
                         };
-                        break;
+                        api.respond(extension, assignment, request_id, reply);
+                        return;
                     }
                 };
-                let _ = registry.begin_navigation(handle.id(), url);
-                if let Err(error) = handle.goto(url).await {
-                    reply = ExtensionApiReply::Error {
-                        message: error.to_string(),
-                    };
-                    break;
-                }
+                // https://developer.chrome.com/docs/extensions/reference/api/windows#method-create — the reply describes a loading window, so each navigation continues after it is sent.
+                let _ = registry.begin_navigation(handle.id(), &url);
+                rt::spawn(async move {
+                    let _ = handle.goto(&url).await;
+                });
             }
-            if let ExtensionApiReply::Value(_) = reply {
-                let window_id = registry.window_id(&context);
-                reply = ExtensionApiReply::Value(
-                    window_view(&api, &registry, extension, window_id, &context, true, true)
-                        .to_structured(),
-                );
-            }
+            let window_id = registry.window_id(&context);
+            let reply = ExtensionApiReply::Value(
+                window_view(&api, &registry, extension, window_id, &context, true, true)
+                    .to_structured(),
+            );
             api.respond(extension, assignment, request_id, reply);
         });
         ExtensionApiReply::Pending(request_id)
@@ -177,6 +173,11 @@ impl WindowsService<'_> {
             return ExtensionApiReply::Error {
                 message: error.to_string(),
             };
+        }
+        // https://developer.chrome.com/docs/extensions/reference/api/windows#event-onFocusChanged — the embedder has one window per user context, so focusing a window focuses the browser.
+        if info.focused == Some(true) {
+            let event = ExtensionApiEvent::Windows(WindowsApiEvent::FocusChanged { window_id });
+            let _ = self.api.broadcast(caller.extension, None, &event);
         }
         ExtensionApiReply::Value(
             self.view(caller, window_id, &context, false)

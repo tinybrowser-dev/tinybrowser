@@ -2774,8 +2774,8 @@ impl ServiceContext {
             }
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#understand-content-script-capabilities — a content script never sees the browser's tab or window surface.
             ExtensionApiCall::Tabs(_)
-            | ExtensionApiCall::Action(_)
             | ExtensionApiCall::Windows(_)
+            | ExtensionApiCall::Action(_)
                 if kind == ExtensionContextKind::ContentScript =>
             {
                 ExtensionApiReply::Error {

@@ -372,7 +372,7 @@ impl Agent {
             .websocket(
                 crate::websocket::WireWebSocketRequest {
                     url: request.url.clone(),
-                    origin: request.origin.ascii_serialization(),
+                    origin: crate::serialize_origin(&request.origin),
                     protocols: request.protocols,
                     cookie_header,
                     header_modifications: request.header_modifications,

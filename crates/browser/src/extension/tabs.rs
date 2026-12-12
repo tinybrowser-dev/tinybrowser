@@ -23,9 +23,12 @@ pub(crate) struct TabsService<'a> {
 impl TabsService<'_> {
     pub(crate) fn call(&self, caller: &ExtensionCaller, call: TabsApiCall) -> ExtensionApiReply {
         match call {
-            TabsApiCall::SendMessage { .. } | TabsApiCall::Connect { .. } => {
-                self.api.dispatch(caller, ExtensionApiCall::Tabs(call))
-            }
+            // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group — messaging and group membership live with the extension state the API owns.
+            TabsApiCall::SendMessage { .. }
+            | TabsApiCall::Connect { .. }
+            | TabsApiCall::Group { .. }
+            | TabsApiCall::Ungroup { .. }
+            | TabsApiCall::Move { .. } => self.api.dispatch(caller, ExtensionApiCall::Tabs(call)),
             TabsApiCall::Get { tab_id } => self.get(caller, tab_id),
             TabsApiCall::GetCurrent => self.get_current(caller),
             TabsApiCall::Query { query } => self.query(caller, &query),

@@ -489,6 +489,8 @@
     onRemoved: new ChromeEvent('tabs.onRemoved'),
     onActivated: new ChromeEvent('tabs.onActivated'),
     onReplaced: new ChromeEvent('tabs.onReplaced'),
+    onAttached: new ChromeEvent('tabs.onAttached'),
+    onDetached: new ChromeEvent('tabs.onDetached'),
     get(tabId, callback) {
       if (typeof tabId !== 'number') {
         throw kNoSignature('tabs', 'get');
@@ -613,6 +615,28 @@
       port._attach(result.value);
       return port;
     },
+    group(options, callback) {
+      if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+        throw kNoSignature('tabs', 'group');
+      }
+      return invoke('tabs', 'group', [options], callback);
+    },
+    ungroup(tabIds, callback) {
+      if (typeof tabIds !== 'number' && !Array.isArray(tabIds)) {
+        throw kNoSignature('tabs', 'ungroup');
+      }
+      return invoke('tabs', 'ungroup', [tabIds], callback);
+    },
+    move(tabIds, moveProperties, callback) {
+      if (typeof tabIds !== 'number' && !Array.isArray(tabIds)) {
+        throw kNoSignature('tabs', 'move');
+      }
+      if (typeof moveProperties !== 'object' || moveProperties === null ||
+          Array.isArray(moveProperties) || typeof moveProperties.index !== 'number') {
+        throw kNoSignature('tabs', 'move');
+      }
+      return invoke('tabs', 'move', [tabIds, moveProperties], callback);
+    },
     captureVisibleTab(...args) {
       let callback;
       if (typeof args[args.length - 1] === 'function') {
@@ -649,6 +673,7 @@
   const windows = {
     WINDOW_ID_NONE: -1,
     WINDOW_ID_CURRENT: -2,
+    onFocusChanged: new ChromeEvent('windows.onFocusChanged'),
     get(windowId, getInfo, callback) {
       if (typeof getInfo === 'function') {
         callback = getInfo;
@@ -1015,6 +1040,16 @@
     },
   };
 
+  // https://developer.chrome.com/docs/extensions/reference/api/extension
+  const extensionNamespace = {
+    isAllowedFileSchemeAccess(callback) {
+      return invoke('extension', 'isAllowedFileSchemeAccess', [], callback);
+    },
+    isAllowedIncognitoAccess(callback) {
+      return invoke('extension', 'isAllowedIncognitoAccess', [], callback);
+    },
+  };
+
   const manifest = call('runtime', 'getManifest', []);
   const declaredPermissions =
       manifest.status === 'value' && Array.isArray(manifest.value.permissions)
@@ -1027,6 +1062,7 @@
     : { runtime, storage, i18n, alarms, permissions, tabs, windows, commands };
 
   if (!contentScript) {
+    chrome.extension = extensionNamespace;
     if (declares('debugger')) chrome.debugger = debuggerApi;
     if (declares('webNavigation')) chrome.webNavigation = webNavigation;
     if (declares('cookies')) chrome.cookies = cookies;
@@ -1829,6 +1865,15 @@
         return;
       case 'tabs.replaced':
         if (chrome.tabs !== undefined) dispatch(tabs.onReplaced, [event.addedTabId, event.removedTabId]);
+        return;
+      case 'tabs.attached':
+        if (chrome.tabs !== undefined) dispatch(tabs.onAttached, [event.tabId, event.attachInfo]);
+        return;
+      case 'tabs.detached':
+        if (chrome.tabs !== undefined) dispatch(tabs.onDetached, [event.tabId, event.detachInfo]);
+        return;
+      case 'windows.focusChanged':
+        if (chrome.windows !== undefined) dispatch(windows.onFocusChanged, [event.windowId]);
         return;
       case 'action.clicked':
         if (chrome.action !== undefined) dispatch(action.onClicked, [event.tab]);
