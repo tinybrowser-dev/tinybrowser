@@ -218,6 +218,7 @@ impl Browser {
         let renderer_call_policy = options.config.renderer_call_policy;
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
+        let tabs = TabRegistry::new();
         let context = Arc::new(
             BrowserContext::open(
                 store,
@@ -230,6 +231,7 @@ impl Browser {
                     allow_user_scripts: options.config.allow_user_scripts,
                 },
                 options.config.service_worker_idle_timeout.duration(),
+                tabs.clone(),
             )
             .map_err(BrowserOpenError::Profile)?,
         );
@@ -238,7 +240,6 @@ impl Browser {
         let (commands, commands_rx) = mpsc::channel(BROWSER_COMMAND_CAPACITY);
         let (closed_tx, closed) = watch::channel(false);
         let lifecycle = LifecycleNotifier::new();
-        let tabs = TabRegistry::new();
         let renderers_slot = Arc::new(OnceLock::new());
         let handle = BrowserHandle {
             commands,
@@ -958,6 +959,16 @@ impl BrowserHandle {
         }
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/debugger — the embedder supplies the CDP transport, because this crate cannot name the protocol engine that depends on it.
+    pub fn install_debugger_transport(
+        &self,
+        transport: Arc<dyn crate::extension::DebuggerTransport>,
+    ) {
+        self.context
+            .extension_api()
+            .attach_debugger_transport(transport);
+    }
+
     pub async fn renderer_health(&self) -> RendererState {
         if self.is_closed() {
             return RendererState::Failed(SpawnError::Stopped);
@@ -1356,6 +1367,7 @@ mod tests {
                     allow_user_scripts: false,
                 },
                 std::time::Duration::from_secs(30),
+                crate::browser::TabRegistry::new(),
             )
             .expect("open storage context"),
         );

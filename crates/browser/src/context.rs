@@ -323,6 +323,7 @@ pub(crate) struct BrowserContext {
     extensions: Arc<ExtensionRegistry>,
     extension_api: Arc<ExtensionApi>,
     default_partition: Arc<StoragePartition>,
+    cookie_stores: Arc<crate::storage::CookieStores>,
     ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
     next_user_context: AtomicU64,
     sessions: Arc<SessionStorage>,
@@ -333,6 +334,10 @@ pub(crate) struct BrowserContext {
 }
 
 impl BrowserContext {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the context owns every subsystem the browser opens before it serves a tab"
+    )]
     pub(crate) fn open(
         store: Arc<dyn ProfileStorage>,
         network_options: net::AgentOptions,
@@ -344,9 +349,15 @@ impl BrowserContext {
             allow_user_scripts,
         }: ExtensionOptions,
         service_worker_idle_timeout: std::time::Duration,
+        tabs: crate::browser::TabRegistry,
     ) -> io::Result<Self> {
         let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
         store.load_cookies(&cookies)?;
+        let cookie_stores = Arc::new(crate::storage::CookieStores::default());
+        cookie_stores.register(
+            UserContextId::default_context().as_str(),
+            Arc::clone(&cookies),
+        );
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
         let default_transport = transport.build();
@@ -369,6 +380,8 @@ impl BrowserContext {
             permission_request,
             test_enabled,
             allow_user_scripts,
+            tabs,
+            Arc::clone(&cookie_stores),
         )?;
         let config = Arc::new(RwLock::new(EmulationConfig::default()));
         let emulation = Arc::new(ContextEmulation::new(
@@ -419,6 +432,7 @@ impl BrowserContext {
                 },
             }),
             ephemeral: RwLock::new(HashMap::new()),
+            cookie_stores,
             next_user_context: AtomicU64::new(1),
             sessions: Arc::new(SessionStorage::default()),
             emulation: config,
@@ -484,6 +498,8 @@ impl BrowserContext {
             Arc::clone(&emulation),
             Arc::clone(&self.extensions),
         );
+        self.cookie_stores
+            .register(id.as_str(), Arc::clone(&cookies));
         self.ephemeral
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -526,6 +542,7 @@ impl BrowserContext {
         };
         // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — destroying a temporary profile destroys its storage partition, and that stops the partition's service workers before its services go away.
         partition.services.service_workers.shutdown();
+        self.cookie_stores.unregister(id.as_str());
         self.emulation
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -917,7 +934,7 @@ impl BrowserContext {
         name: Option<&str>,
     ) -> usize {
         self.partition(context).map_or(0, |partition| {
-            partition.services.cookies.delete_for_url(url, name)
+            partition.services.cookies.delete_for_url(url, name, None)
         })
     }
 
@@ -960,6 +977,7 @@ mod tests {
                 allow_user_scripts: false,
             },
             std::time::Duration::from_secs(30),
+            crate::browser::TabRegistry::new(),
         )
         .expect("context")
     }

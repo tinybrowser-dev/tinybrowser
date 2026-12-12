@@ -1,8 +1,10 @@
 mod action;
 mod api;
+mod debugger;
 mod dnr;
 mod events;
 mod grant;
+mod navigation;
 mod prefs;
 #[cfg(not(target_family = "wasm"))]
 mod profile;
@@ -10,6 +12,7 @@ mod protocol;
 mod registry;
 mod source;
 mod store;
+mod tab_groups;
 mod tabs;
 mod test;
 
@@ -19,6 +22,7 @@ pub use action::{
 };
 pub(crate) use api::validate_world_id;
 pub use api::{PermissionRequest, PermissionRequestHandler};
+pub use debugger::{DebuggerSink, DebuggerTransport};
 pub use dnr::{
     DYNAMIC_RULESET_ID, DnrApiError, GUARANTEED_MINIMUM_STATIC_RULES, MAX_NUMBER_OF_DYNAMIC_RULES,
     MAX_NUMBER_OF_ENABLED_STATIC_RULESETS, MAX_NUMBER_OF_REGEX_RULES, MAX_NUMBER_OF_SESSION_RULES,
@@ -41,6 +45,7 @@ pub use test::{ExtensionTestConfig, ExtensionTestEvent};
 pub(crate) use api::{
     ExtensionApi, ExtensionCaller, ExtensionContextKind, StorageData, extension_url,
 };
+pub(crate) use debugger::ExtensionDebuggerSink;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use dnr::ExtensionDnr;
 pub(crate) use events::ExtensionEventSubscription;
@@ -52,7 +57,20 @@ pub use source::read_unpacked_extension;
 pub(crate) use store::ExtensionState;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use store::{PersistentExtension, StoredExtension};
+pub(crate) use tab_groups::TabGroups;
 pub(crate) use tabs::TabsService;
+
+// https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details — a page's process is its renderer: the OS process natively, and the single Wasm process on the Wasm surface.
+pub(crate) fn renderer_process_id() -> i64 {
+    #[cfg(target_family = "wasm")]
+    {
+        0
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        i64::from(std::process::id())
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod test_support {

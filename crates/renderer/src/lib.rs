@@ -744,18 +744,22 @@ impl Fonts {
 
 pub use extensions::{
     ActionApiCall, ActionColor, ActionIcon, ActionIconPath, Alarm, AlarmCreateInfo, AlarmsApiCall,
-    AlarmsApiEvent, ApiResultEvent, ContentScriptInjection, ContentScriptRequest, CssInjection,
+    AlarmsApiEvent, ApiResultEvent, ContentScriptInjection, ContentScriptRequest,
+    CookieGetAllDetails, CookieGetDetails, CookiePartitionKey, CookieRemoveDetails,
+    CookieSetDetails, CookiesApiCall, CssInjection, Debuggee, DebuggerApiCall, DebuggerSession,
     DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent,
-    ExtensionApiReply, ExtensionContext, I18nApiCall, ImageFormat, InjectionTarget, InstallReason,
-    InstalledDetails, MessageSender, Method, OffscreenApiCall, PermissionsApiCall,
-    PermissionsApiEvent, PermissionsSet, RegexOptions, RegisteredContentScript,
+    ExtensionApiReply, ExtensionContext, GetFrameDetails, I18nApiCall, ImageFormat,
+    InjectionTarget, InstallReason, InstalledDetails, MessageSender, Method, OffscreenApiCall,
+    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RegisteredContentScript,
     RegisteredUserScript, ResourceType, RunAt, RuntimeApiCall, RuntimeApiEvent, ScriptInjection,
     ScriptingApiCall, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
     StorageValueChange, StructuredValue, StyleOrigin, Tab, TabActionCountUpdate, TabChangeInfo,
-    TabCreateProperties, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
+    TabCreateProperties, TabGroupColor, TabGroupMove, TabGroupQuery, TabGroupUpdate,
+    TabGroupsApiCall, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
     TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions,
     UpdateRulesetOptions, UpdateStaticRulesOptions, UserScriptInjection, UserScriptSource,
-    UserScriptWorld, UserScriptsApiCall, WakeableEvent, World, WorldProperties,
+    UserScriptWorld, UserScriptsApiCall, WakeableEvent, WebNavigationApiCall, World,
+    WorldProperties,
 };
 pub use js::{Stop, TURN_SCRIPT_BUDGET};
 pub use protocol::{

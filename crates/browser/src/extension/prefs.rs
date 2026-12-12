@@ -95,6 +95,44 @@ pub(crate) fn event_listener_name(event: &ExtensionApiEvent) -> Option<WakeableE
         ExtensionApiEvent::Action(_) => Some(WakeableEvent::ActionClicked),
         // https://developer.chrome.com/docs/extensions/reference/api/scripting — a pending result is delivered to a running worker without a registered listener, so this name only feeds the persisted-listener lookup.
         ExtensionApiEvent::Scripting(_) => Some(WakeableEvent::RuntimeMessage),
+        ExtensionApiEvent::Debugger(event) => Some(match event {
+            ::extensions::DebuggerApiEvent::Detach { .. } => WakeableEvent::DebuggerDetach,
+            ::extensions::DebuggerApiEvent::Event { .. }
+            | ::extensions::DebuggerApiEvent::CommandResult { .. } => WakeableEvent::DebuggerEvent,
+        }),
+        ExtensionApiEvent::WebNavigation(event) => Some(match event {
+            ::extensions::WebNavigationApiEvent::BeforeNavigate { .. } => {
+                WakeableEvent::WebNavigationBeforeNavigate
+            }
+            ::extensions::WebNavigationApiEvent::Committed { .. } => {
+                WakeableEvent::WebNavigationCommitted
+            }
+            ::extensions::WebNavigationApiEvent::DomContentLoaded { .. } => {
+                WakeableEvent::WebNavigationDomContentLoaded
+            }
+            ::extensions::WebNavigationApiEvent::Completed { .. } => {
+                WakeableEvent::WebNavigationCompleted
+            }
+            ::extensions::WebNavigationApiEvent::ErrorOccurred { .. } => {
+                WakeableEvent::WebNavigationErrorOccurred
+            }
+            ::extensions::WebNavigationApiEvent::HistoryStateUpdated { .. } => {
+                WakeableEvent::WebNavigationHistoryStateUpdated
+            }
+            ::extensions::WebNavigationApiEvent::ReferenceFragmentUpdated { .. } => {
+                WakeableEvent::WebNavigationReferenceFragmentUpdated
+            }
+            ::extensions::WebNavigationApiEvent::CreatedNavigationTarget { .. } => {
+                WakeableEvent::WebNavigationCreatedNavigationTarget
+            }
+        }),
+        ExtensionApiEvent::Cookies(_) => Some(WakeableEvent::CookiesChanged),
+        ExtensionApiEvent::TabGroups(event) => Some(match event {
+            ::extensions::TabGroupsApiEvent::Created { .. } => WakeableEvent::TabGroupsCreated,
+            ::extensions::TabGroupsApiEvent::Updated { .. } => WakeableEvent::TabGroupsUpdated,
+            ::extensions::TabGroupsApiEvent::Moved { .. } => WakeableEvent::TabGroupsMoved,
+            ::extensions::TabGroupsApiEvent::Removed { .. } => WakeableEvent::TabGroupsRemoved,
+        }),
         ExtensionApiEvent::Test(_) => Some(WakeableEvent::TestMessage),
     }
 }

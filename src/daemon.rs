@@ -394,6 +394,9 @@ async fn serve_inner(
         extension_test,
     })?;
     browser.handle().warm_spare_renderer();
+    browser
+        .handle()
+        .install_debugger_transport(cdp::debugger_transport(browser.handle().clone()));
     crate::extension::install_startup(browser.handle(), &extensions, extension_grant.as_ref())
         .await?;
     let result = start_serving(&browser, &runtime, &listener, &profile, handshake, signals).await;

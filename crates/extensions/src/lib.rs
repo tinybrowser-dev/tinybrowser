@@ -19,15 +19,23 @@ mod fixture;
 
 pub use api::{
     ActionApiCall, ActionApiEvent, ActionColor, ActionIcon, ActionIconPath, Alarm, AlarmCreateInfo,
-    AlarmsApiCall, AlarmsApiEvent, ApiResultEvent, DeclarativeNetRequestApiCall,
-    ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
-    ExtensionContext, I18nApiCall, ImageFormat, InstallReason, InstalledDetails, MessageSender,
-    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall,
-    RuntimeApiEvent, StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery,
-    StorageValueChange, StructuredValue, Tab, TabActionCountUpdate, TabChangeInfo,
-    TabCreateProperties, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
+    AlarmsApiCall, AlarmsApiEvent, ApiResultEvent, Cookie, CookieChangeCause, CookieGetAllDetails,
+    CookieGetDetails, CookiePartitionKey, CookieRemoveDetails, CookieRemoved, CookieSameSite,
+    CookieSetDetails, CookieStore, CookiesApiCall, CookiesApiEvent, Debuggee, DebuggerApiCall,
+    DebuggerApiEvent, DebuggerSession, DebuggerTargetInfo, DebuggerTargetType,
+    DeclarativeNetRequestApiCall, DetachReason, ExtensionActionOptions, ExtensionApiCall,
+    ExtensionApiEvent, ExtensionApiReply, ExtensionContext, GetFrameDetails, I18nApiCall,
+    ImageFormat, InstallReason, InstalledDetails, MessageSender, PermissionsApiCall,
+    PermissionsApiEvent, PermissionsSet, RegexOptions, RuntimeApiCall, RuntimeApiEvent,
+    StorageApiCall, StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange,
+    StructuredValue, Tab, TabActionCountUpdate, TabChangeInfo, TabCreateProperties, TabGroup,
+    TabGroupColor, TabGroupMove, TabGroupQuery, TabGroupUpdate, TabGroupsApiCall,
+    TabGroupsApiEvent, TabMessageOptions, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall,
     TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions,
-    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
+    UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent, WebNavigationApiCall,
+    WebNavigationApiEvent, WebNavigationDocumentLifecycle, WebNavigationFrameDetails,
+    WebNavigationFrameInfo, WebNavigationFrameType, WebNavigationTransitionQualifier,
+    WebNavigationTransitionType,
 };
 pub use content_script::{ContentScriptInjection, ContentScriptRequest};
 pub use crx::{CRX3_MAGIC, VerifiedCrx3, is_crx3, verify_crx3};

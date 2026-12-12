@@ -1109,7 +1109,7 @@ impl TabRegistry {
         Ok(())
     }
 
-    pub(super) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
+    pub(crate) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
         let mut ids: Vec<TabId> = self
             .lock()
             .iter()
@@ -1268,7 +1268,7 @@ impl TabRegistry {
         }
     }
 
-    pub(super) fn ids(&self) -> Vec<TabId> {
+    pub(crate) fn ids(&self) -> Vec<TabId> {
         let mut ids: Vec<TabId> = self
             .lock()
             .iter()
@@ -1571,6 +1571,7 @@ impl BrowserTask {
         self.renderers.registry().begin_tab_teardown(id);
         self.prompt_broker.dismiss_tab(id);
         self.network_broker.clear_tab(id);
+        self.context.extension_api().forget_navigation(id);
         rt::spawn(async move { task.shutdown().await });
         self.context.close_tab(id);
         self.tabs.tab_removed(id, window_id);
@@ -1647,6 +1648,14 @@ impl BrowserTask {
         self.tabs.mark_script_created(id)?;
         if let Some(opener_tab) = opener_tab {
             self.context.copy_session(opener_tab, id);
+        }
+        if let (Some(source_tab), Some(target_url)) = (source, url.as_ref()) {
+            self.context.extension_api().created_navigation_target(
+                source_tab,
+                source_frame,
+                id,
+                target_url,
+            );
         }
         // https://html.spec.whatwg.org/multipage/browsers.html#process-isolation
         let local = self

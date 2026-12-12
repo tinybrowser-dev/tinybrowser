@@ -1689,6 +1689,84 @@ globalThis.probe = undefined;
     });
   });
 
+  // https://developer.chrome.com/docs/extensions/reference/api/debugger — the extension debugger is a CDP session on one tab, and the cookies namespace reads the page jar.
+  test("drives a tab through chrome.debugger and reads chrome.cookies", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-debugger",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live Debugger",
+                version: "1.0",
+                permissions: ["debugger", "cookies"],
+                host_permissions: ["https://cookies.test/*"],
+              }),
+            ),
+            "page.html": encoder.encode(
+              '<!doctype html><title>Live Debugger</title><script src="page.js"></script>',
+            ),
+            "page.js": encoder.encode(`
+globalThis.probe = undefined;
+(async () => {
+  const targets = await chrome.debugger.getTargets();
+  const own = targets.find((target) => target.tabId !== undefined);
+  await chrome.debugger.attach({ tabId: own.tabId }, '1.3');
+  const evaluated = await chrome.debugger.sendCommand(
+    { tabId: own.tabId },
+    'Runtime.evaluate',
+    { expression: '6 * 7', returnByValue: true },
+  );
+  await chrome.debugger.detach({ tabId: own.tabId });
+  await chrome.cookies.set({ url: 'https://cookies.test/', name: 'a', value: '1' });
+  const cookie = await chrome.cookies.get({ url: 'https://cookies.test/', name: 'a' });
+  const removed = await chrome.cookies.remove({ url: 'https://cookies.test/', name: 'a' });
+  globalThis.probe = {
+    value: evaluated.result.value,
+    cookie: cookie === null ? null : cookie.value,
+    removed: removed !== null,
+  };
+})().catch((error) => {
+  globalThis.probe = { failed: String(error) };
+});
+`),
+          },
+        },
+        { grant: "declared" },
+      );
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      try {
+        const navigation = await tab.navigate(
+          `chrome-extension://${extension.id}/page.html`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+
+        const raw = await stepUntil(
+          tab,
+          "globalThis.probe === undefined ? '' : JSON.stringify(globalThis.probe)",
+          (value) => value !== "",
+        );
+        const probe = JSON.parse(raw) as {
+          value: number;
+          cookie: string | null;
+          removed: boolean;
+        };
+        expect(probe.value).toBe(42);
+        expect(probe.cookie).toBe("1");
+        expect(probe.removed).toBe(true);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
   test("refuses a manifest that asks for more than the explicit grant", async () => {    await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
       let error: unknown;
