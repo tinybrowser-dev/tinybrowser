@@ -2341,9 +2341,22 @@ impl JsRealm {
     }
 
     fn install_crypto_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
-        bridge::object(ctx)?.set(
+        let host = bridge::object(ctx)?;
+        host.set(
             "__tbRandomBytes",
             crate::js::host_fn::function(ctx, 1, wrap_random_bytes)?,
+        )?;
+        host.set(
+            "__tbCryptoDigest",
+            crate::js::host_fn::function(ctx, 2, wrap_crypto_digest)?,
+        )?;
+        host.set(
+            "__tbCryptoImportEcdsaP256",
+            crate::js::host_fn::function(ctx, 2, wrap_crypto_import_ecdsa_p256)?,
+        )?;
+        host.set(
+            "__tbCryptoVerifyEcdsaP256",
+            crate::js::host_fn::function(ctx, 4, wrap_crypto_verify_ecdsa_p256)?,
         )?;
         Ok(())
     }
@@ -3173,6 +3186,72 @@ fn random_bytes(ctx: Ctx<'_>, length: usize) -> rquickjs::Result<TypedArray<'_, 
     getrandom::fill(&mut bytes)
         .map_err(|error| Exception::throw_internal(&ctx, &error.to_string()))?;
     TypedArray::new(ctx, bytes)
+}
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-digest
+fn crypto_digest<'js>(
+    ctx: Ctx<'js>,
+    algorithm: String,
+    data: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    let bytes = crate::js::bindings::buffer_source_copy(&data);
+    let digest = match algorithm.as_str() {
+        "SHA-1" => Sha1::digest(&bytes).to_vec(),
+        "SHA-256" => Sha256::digest(&bytes).to_vec(),
+        "SHA-384" => Sha384::digest(&bytes).to_vec(),
+        "SHA-512" => Sha512::digest(&bytes).to_vec(),
+        _ => return Err(Exception::throw_range(&ctx, "unsupported digest algorithm")),
+    };
+    TypedArray::new(ctx, digest)
+}
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-importKey — this engine only imports ECDSA P-256 public keys, the one algorithm its verify supports.
+fn crypto_import_ecdsa_p256<'js>(
+    ctx: Ctx<'js>,
+    format: String,
+    data: TypedArray<'js, u8>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    use p256::ecdsa::VerifyingKey;
+    use p256::pkcs8::DecodePublicKey;
+    let bytes = crate::js::bindings::buffer_source_copy(&data);
+    let key = match format.as_str() {
+        "spki" => VerifyingKey::from_public_key_der(&bytes)
+            .map_err(|_| Exception::throw_type(&ctx, "invalid SPKI public key")),
+        "raw" => VerifyingKey::from_sec1_bytes(&bytes)
+            .map_err(|_| Exception::throw_type(&ctx, "invalid raw public key")),
+        _ => return Err(Exception::throw_range(&ctx, "unsupported key format")),
+    }?;
+    TypedArray::new(ctx, key.to_sec1_point(false).as_bytes().to_vec())
+}
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-verify
+fn crypto_verify_ecdsa_p256(
+    ctx: Ctx<'_>,
+    public_key: TypedArray<'_, u8>,
+    hash: String,
+    signature: TypedArray<'_, u8>,
+    data: TypedArray<'_, u8>,
+) -> rquickjs::Result<bool> {
+    use p256::ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier};
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    let key_bytes = crate::js::bindings::buffer_source_copy(&public_key);
+    let signature_bytes = crate::js::bindings::buffer_source_copy(&signature);
+    let data_bytes = crate::js::bindings::buffer_source_copy(&data);
+    let key = VerifyingKey::from_sec1_bytes(&key_bytes)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid public key"))?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| Exception::throw_type(&ctx, "invalid signature"))?;
+    let digest = match hash.as_str() {
+        "SHA-1" => Sha1::digest(&data_bytes).to_vec(),
+        "SHA-256" => Sha256::digest(&data_bytes).to_vec(),
+        "SHA-384" => Sha384::digest(&data_bytes).to_vec(),
+        "SHA-512" => Sha512::digest(&data_bytes).to_vec(),
+        _ => return Err(Exception::throw_range(&ctx, "unsupported hash algorithm")),
+    };
+    Ok(key.verify_prehash(&digest, &signature).is_ok())
 }
 
 // https://drafts.csswg.org/resize-observer/#html-event-loop
@@ -4623,6 +4702,9 @@ fn millis(delay: f64) -> u32 {
 }
 
 crate::js::host_fn::host_fn!(wrap_random_bytes = random_bytes(ctx, length: usize) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_digest = crypto_digest(ctx, algorithm: String, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_import_ecdsa_p256 = crypto_import_ecdsa_p256(ctx, format: String, data: TypedArray<'js, u8>) -> try TypedArray<'js, u8>);
+crate::js::host_fn::host_fn!(wrap_crypto_verify_ecdsa_p256 = crypto_verify_ecdsa_p256(ctx, public_key: TypedArray<'js, u8>, hash: String, signature: TypedArray<'js, u8>, data: TypedArray<'js, u8>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_cookie_averse = cookie_averse(ctx, document: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_window_global = window_global(ctx, window: u64) -> try Option<Object<'js>>);
 crate::js::host_fn::host_fn!(wrap_window_document = window_document(ctx, window: u64) -> try Value<'js>);

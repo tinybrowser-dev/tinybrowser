@@ -31,6 +31,7 @@ pub enum ExtensionApiCall {
     Cookies(CookiesApiCall),
     TabGroups(TabGroupsApiCall),
     Windows(WindowsApiCall),
+    ExtensionNamespace(ExtensionNamespaceApiCall),
     Commands(CommandsApiCall),
     Test(TestApiCall),
 }
@@ -64,6 +65,12 @@ pub enum WakeableEvent {
     TabsActivated,
     #[serde(rename = "tabs.onReplaced")]
     TabsReplaced,
+    #[serde(rename = "tabs.onAttached")]
+    TabsAttached,
+    #[serde(rename = "tabs.onDetached")]
+    TabsDetached,
+    #[serde(rename = "windows.onFocusChanged")]
+    WindowsFocusChanged,
     #[serde(rename = "action.onClicked")]
     ActionClicked,
     #[serde(rename = "debugger.onEvent")]
@@ -119,6 +126,9 @@ impl WakeableEvent {
             "tabs.onRemoved" => Some(Self::TabsRemoved),
             "tabs.onActivated" => Some(Self::TabsActivated),
             "tabs.onReplaced" => Some(Self::TabsReplaced),
+            "tabs.onAttached" => Some(Self::TabsAttached),
+            "tabs.onDetached" => Some(Self::TabsDetached),
+            "windows.onFocusChanged" => Some(Self::WindowsFocusChanged),
             "action.onClicked" => Some(Self::ActionClicked),
             "debugger.onEvent" => Some(Self::DebuggerEvent),
             "debugger.onDetach" => Some(Self::DebuggerDetach),
@@ -1520,6 +1530,37 @@ pub enum TabsApiCall {
         format: ImageFormat,
         quality: Option<u8>,
     },
+    Group {
+        options: TabGroupOptions,
+    },
+    Ungroup {
+        tab_ids: Vec<i64>,
+    },
+    Move {
+        tab_ids: Vec<i64>,
+        properties: TabMoveProperties,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabGroupOptions {
+    pub tab_ids: Vec<i64>,
+    pub group_id: Option<i64>,
+    pub create_properties: Option<TabGroupCreateProperties>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroupCreateProperties {
+    pub window_id: Option<i64>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabMoveProperties {
+    pub window_id: Option<i64>,
+    pub index: i64,
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/action
@@ -1934,6 +1975,29 @@ pub enum TabsApiEvent {
         added_tab_id: i64,
         removed_tab_id: i64,
     },
+    Attached {
+        tab_id: i64,
+        new_window_id: i64,
+        new_position: i64,
+    },
+    Detached {
+        tab_id: i64,
+        old_window_id: i64,
+        old_position: i64,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows#event-onFocusChanged
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowsApiEvent {
+    FocusChanged { window_id: i64 },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/extension
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtensionNamespaceApiCall {
+    IsAllowedFileSchemeAccess,
+    IsAllowedIncognitoAccess,
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/action#event-onClicked
@@ -1993,6 +2057,7 @@ pub enum ExtensionApiEvent {
     WebNavigation(WebNavigationApiEvent),
     Cookies(CookiesApiEvent),
     TabGroups(TabGroupsApiEvent),
+    Windows(WindowsApiEvent),
     Commands(CommandsApiEvent),
     Test(TestApiEvent),
 }
@@ -2033,8 +2098,10 @@ impl StructuredValue {
         match self {
             Self::Null => serde_json::Value::Null,
             Self::Bool(value) => serde_json::Value::Bool(*value),
-            Self::Number(value) => serde_json::Number::from_f64(*value)
-                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            // https://tc39.es/ecma262/#sec-numeric-types-number-tostring — an integral Number serializes without a fractional part, so a round trip through JSON keeps a CDP integer param an integer.
+            Self::Number(value) => {
+                json_number(*value).map_or(serde_json::Value::Null, serde_json::Value::Number)
+            }
             Self::String(value) => serde_json::Value::String(value.clone()),
             Self::Array(values) => {
                 serde_json::Value::Array(values.iter().map(Self::to_json).collect())
@@ -2055,6 +2122,20 @@ impl StructuredValue {
             Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_) | Self::Array(_) => None,
         }
     }
+}
+
+// https://tc39.es/ecma262/#sec-numeric-types-number-tostring — an integral Number serializes without a fractional part. Only safe integers take the integer path; larger doubles are already exact.
+fn json_number(value: f64) -> Option<serde_json::Number> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the bound keeps the value inside the exactly representable integer range"
+        )]
+        let integer = value as i64;
+        return Some(serde_json::Number::from(integer));
+    }
+    serde_json::Number::from_f64(value)
 }
 
 impl From<bool> for StructuredValue {
@@ -2288,6 +2369,7 @@ impl ExtensionApiEvent {
                 "cause": cause.name(),
             }),
             Self::TabGroups(event) => tab_groups_event_json(event),
+            Self::Windows(event) => windows_event_json(event),
             Self::Commands(CommandsApiEvent::Command { command, tab }) => json!({
                 "event": "commands.command",
                 "command": command,
@@ -2340,6 +2422,39 @@ fn tabs_event_json(event: &TabsApiEvent) -> serde_json::Value {
             "addedTabId": added_tab_id,
             "removedTabId": removed_tab_id,
         }),
+        TabsApiEvent::Attached {
+            tab_id,
+            new_window_id,
+            new_position,
+        } => json!({
+            "event": "tabs.attached",
+            "tabId": tab_id,
+            "attachInfo": {
+                "newWindowId": new_window_id,
+                "newPosition": new_position,
+            },
+        }),
+        TabsApiEvent::Detached {
+            tab_id,
+            old_window_id,
+            old_position,
+        } => json!({
+            "event": "tabs.detached",
+            "tabId": tab_id,
+            "detachInfo": {
+                "oldWindowId": old_window_id,
+                "oldPosition": old_position,
+            },
+        }),
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows#events
+fn windows_event_json(event: &WindowsApiEvent) -> serde_json::Value {
+    match event {
+        WindowsApiEvent::FocusChanged { window_id } => {
+            serde_json::json!({"event": "windows.focusChanged", "windowId": window_id})
+        }
     }
 }
 

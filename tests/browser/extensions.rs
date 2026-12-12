@@ -326,6 +326,119 @@ fn the_chrome_api_reads_the_browser_owned_state() {
     );
 }
 
+fn surface_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Surface Extension", "version": "1.0",
+            "permissions": ["tabs"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Surface</title>",
+    );
+    insert(
+        &mut files,
+        "receiver.html",
+        b"<!doctype html><title>Receiver</title><script src=\"receiver.js\"></script>",
+    );
+    insert(&mut files, "receiver.js", SENDER_TAB_SCRIPT.as_bytes());
+    files
+}
+
+const SENDER_TAB_SCRIPT: &str = r"chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  sendResponse({tab: sender.tab});
+});";
+
+const SURFACE_SCRIPT: &str = r"(async () => {
+  const before = await chrome.tabs.query({});
+  const current = await chrome.tabs.getCurrent();
+  const reply = await chrome.runtime.sendMessage({probe: 'sender'});
+  const groupId = await chrome.tabs.group({tabIds: before.map(tab => tab.id)});
+  const grouped = await chrome.tabs.query({});
+  await chrome.tabs.ungroup(before[0].id);
+  const afterUngroup = await chrome.tabs.query({});
+  const moved = await chrome.tabs.move(before[1].id, {index: 0});
+  const windows = await chrome.windows.getAll({populate: true});
+  const lastFocused = await chrome.windows.getLastFocused({populate: true});
+  const currentWindow = await chrome.windows.getCurrent();
+  return {
+    tabCount: before.length,
+    groupId,
+    groupedIds: grouped.map(tab => tab.groupId),
+    ungroupedId: afterUngroup.find(tab => tab.id === before[0].id).groupId,
+    movedIndex: moved.index,
+    movedId: moved.id,
+    windowCount: windows.length,
+    windowId: lastFocused.id,
+    windowTabCount: lastFocused.tabs.length,
+    windowFocused: lastFocused.focused,
+    currentWindowId: currentWindow.id,
+    fileAccess: await chrome.extension.isAllowedFileSchemeAccess(),
+    incognitoAccess: await chrome.extension.isAllowedIncognitoAccess(),
+    attachedEvent: typeof chrome.tabs.onAttached.addListener,
+    detachedEvent: typeof chrome.tabs.onDetached.addListener,
+    senderTabId: reply.tab.id,
+    senderTabUrl: reply.tab.url,
+    currentTabId: current.id,
+    currentTabUrl: current.url,
+  };
+})()";
+
+#[test]
+fn the_windows_tab_groups_and_extension_namespace_read_browser_state() {
+    let mut fixture = Fixture::new("tinybrowser-extension-surface");
+    let id = install_with(
+        &fixture,
+        surface_files(),
+        GrantedPermissions::new([Permission::Tabs], []),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let receiver = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/receiver.html"),
+        Duration::from_secs(10),
+    );
+    let page_url = format!("chrome-extension://{id}/page.html");
+    let page = load_page(&mut client, &page_url, Duration::from_secs(10));
+    let _ = receiver;
+
+    let state = evaluate(&mut client, &page, SURFACE_SCRIPT);
+    let tab_count = state["tabCount"].as_u64().expect("tab count");
+    assert!(tab_count >= 2, "the fixture has its own tab and two more");
+    assert!(
+        state["groupId"].as_i64().is_some_and(|id| id >= 0),
+        "a new group has a non-negative id, got {}",
+        state["groupId"]
+    );
+    let grouped = state["groupedIds"].as_array().expect("group ids");
+    assert_eq!(grouped.len() as u64, tab_count);
+    assert!(
+        grouped.iter().all(|id| *id == state["groupId"]),
+        "every grouped tab carries the new group id"
+    );
+    assert_eq!(state["ungroupedId"], json!(-1));
+    assert_eq!(state["movedIndex"], json!(0));
+    assert!(state["movedId"].as_u64().is_some());
+    assert_eq!(state["windowCount"], json!(1));
+    assert_eq!(state["windowId"], json!(1));
+    assert_eq!(state["currentWindowId"], json!(1));
+    assert_eq!(state["windowTabCount"].as_u64(), Some(tab_count));
+    assert_eq!(state["windowFocused"], json!(true));
+    assert_eq!(state["fileAccess"], json!(false));
+    assert_eq!(state["incognitoAccess"], json!(false));
+    assert_eq!(state["attachedEvent"], json!("function"));
+    assert_eq!(state["detachedEvent"], json!("function"));
+    assert_eq!(state["senderTabId"], state["currentTabId"]);
+    assert_eq!(state["senderTabUrl"], json!(page_url));
+    assert_eq!(state["currentTabUrl"], json!(page_url));
+}
+
 #[test]
 fn an_installed_extension_serves_its_pages_and_only_listed_resources() {
     let mut fixture = Fixture::new("tinybrowser-extension");

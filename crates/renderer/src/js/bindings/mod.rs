@@ -3169,6 +3169,96 @@ mod realm_tests {
         );
     }
 
+    // https://w3c.github.io/webcrypto/#SubtleCrypto-method-digest
+    // https://w3c.github.io/webcrypto/#SubtleCrypto-method-importKey
+    // https://w3c.github.io/webcrypto/#SubtleCrypto-method-verify
+    #[test]
+    fn subtle_crypto_digests_imports_and_verifies_ecdsa_p256() {
+        use std::fmt::Write as _;
+
+        use p256::ecdsa::signature::hazmat::PrehashSigner;
+        use p256::pkcs8::EncodePublicKey;
+        use sha2::{Digest, Sha256};
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).expect("signing key");
+        let spki = signing_key
+            .verifying_key()
+            .to_public_key_der()
+            .expect("public key DER");
+        let signature: p256::ecdsa::Signature = signing_key
+            .sign_prehash(&Sha256::digest(b"hello"))
+            .expect("signature");
+        let mut spki_hex = String::new();
+        for byte in spki.as_bytes() {
+            write!(spki_hex, "{byte:02x}").expect("write to String");
+        }
+        let mut signature_hex = String::new();
+        for byte in signature.to_bytes() {
+            write!(signature_hex, "{byte:02x}").expect("write to String");
+        }
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        realm
+            .eval(&format!(
+                "
+                (async () => {{
+                  const hex = buffer => Array.from(new Uint8Array(buffer), byte =>
+                    byte.toString(16).padStart(2, '0')).join('');
+                  const fromHex = text => new Uint8Array(text.match(/../g).map(pair =>
+                    parseInt(pair, 16)));
+                  const text = value => new TextEncoder().encode(value);
+                  const results = [];
+                  results.push(typeof crypto.subtle);
+                  results.push(typeof SubtleCrypto);
+                  results.push(typeof CryptoKey);
+                  results.push(await hex(await crypto.subtle.digest('SHA-256', text('abc'))));
+                  const key = await crypto.subtle.importKey(
+                    'spki', fromHex('{spki_hex}'),
+                    {{ name: 'ECDSA', namedCurve: 'P-256' }}, false, ['verify']);
+                  results.push([key.type, key.algorithm.name, key.algorithm.namedCurve,
+                    key.usages.join('|')].join(','));
+                  results.push(await crypto.subtle.verify(
+                    {{ name: 'ECDSA', hash: 'SHA-256' }}, key,
+                    fromHex('{signature_hex}'), text('hello')));
+                  results.push(await crypto.subtle.verify(
+                    {{ name: 'ECDSA', hash: 'SHA-256' }}, key,
+                    fromHex('{signature_hex}'), text('tampered')));
+                  try {{
+                    await crypto.subtle.verify({{ name: 'ECDSA', hash: 'MD5' }}, key,
+                      fromHex('{signature_hex}'), text('hello'));
+                    results.push('no throw');
+                  }} catch (error) {{ results.push(error.name); }}
+                  try {{
+                    await crypto.subtle.importKey('raw', new Uint8Array(1),
+                      {{ name: 'ECDSA', namedCurve: 'P-256' }}, false, ['verify']);
+                    results.push('no throw');
+                  }} catch (error) {{ results.push(error.name); }}
+                  return results.join(';');
+                }})().then(value => {{ globalThis.__cryptoResults = value; }},
+                  error => {{ globalThis.__cryptoResults = 'rejected:' + error; }});
+                "
+            ))
+            .expect("subtle crypto");
+        let outcome = realm
+            .eval("globalThis.__cryptoResults")
+            .expect("subtle crypto results");
+        assert_eq!(
+            outcome,
+            "object;function;function;ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad;public,ECDSA,P-256,verify;true;false;NotSupportedError;TypeError"
+        );
+    }
+
     // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
     #[test]
     fn a_constructed_js_interface_gets_the_generated_prototype() {

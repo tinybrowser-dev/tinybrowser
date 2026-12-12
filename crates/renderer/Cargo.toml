@@ -36,6 +36,10 @@ base64 = "0.23"
 wuff = { workspace = true }
 # CSP hash-source checks (`'sha256-'`, `'sha384-'`, `'sha512-'`).
 sha2 = "0.11"
+# Web Crypto SHA-1 digests (`crypto.subtle.digest('SHA-1', data)`).
+sha1 = "0.11"
+# Web Crypto ECDSA P-256 verification.
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "pkcs8"] }
 # Web Crypto entropy must come from the operating system, never the JS PRNG.
 getrandom = "0.4"
 # ECMA-402 formatting uses a locale-filtered ICU4X blob generated for the

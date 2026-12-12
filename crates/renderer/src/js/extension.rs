@@ -10,19 +10,20 @@ use crate::js::World as JsWorld;
 use crate::js::bridge;
 use crate::{
     ActionApiCall, ActionColor, ActionIcon, ActionIconPath, AlarmCreateInfo, AlarmsApiCall,
-    CommandsApiCall, CookieGetAllDetails, CookieGetDetails, CookiePartitionKey,
-    CookieRemoveDetails, CookieSetDetails, CookiesApiCall, CssInjection, Debuggee, DebuggerApiCall,
-    DebuggerSession, DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall,
-    ExtensionApiReply, ExtensionContext, GetFrameDetails, I18nApiCall, ImageFormat,
+    CommandsApiCall, CookieGetAllDetails, CookieGetDetails, CookiePartitionKey, CookieRemoveDetails,
+    CookieSetDetails, CookiesApiCall, CssInjection, Debuggee, DebuggerApiCall, DebuggerSession,
+    DeclarativeNetRequestApiCall, ExtensionActionOptions, ExtensionApiCall, ExtensionApiReply,
+    ExtensionContext, ExtensionNamespaceApiCall, GetFrameDetails, I18nApiCall, ImageFormat,
     InjectionTarget, Method, OffscreenApiCall, PermissionsApiCall, PermissionsSet, RegexOptions,
-    RegisteredContentScript, RegisteredUserScript, ResourceType, RunAt, RuntimeApiCall,
-    ScriptInjection, ScriptingApiCall, StorageAccessLevel, StorageApiCall, StorageAreaName,
-    StorageQuery, StructuredValue, StyleOrigin, TabActionCountUpdate, TabCreateProperties,
-    TabGroupMove, TabGroupQuery, TabGroupUpdate, TabGroupsApiCall, TabMessageOptions, TabQuery,
-    TabStatus, TabUpdateProperties, TabsApiCall, TestApiCall, TestMatchRequest, UpdateRuleOptions,
-    UpdateRulesetOptions, UpdateStaticRulesOptions, UserScriptInjection, UserScriptSource,
-    UserScriptWorld, UserScriptsApiCall, WakeableEvent, WebNavigationApiCall, WindowCreateData,
-    WindowState, WindowType, WindowUpdateInfo, WindowsApiCall, World, WorldProperties,
+    RegisteredContentScript, RegisteredUserScript, ResourceType, RunAt, RuntimeApiCall, ScriptInjection,
+    ScriptingApiCall, StorageAccessLevel, StorageApiCall, StorageAreaName, StorageQuery,
+    StructuredValue, StyleOrigin, TabActionCountUpdate, TabCreateProperties, TabGroupCreateProperties,
+    TabGroupMove, TabGroupOptions, TabGroupQuery, TabGroupUpdate, TabGroupsApiCall, TabMessageOptions,
+    TabMoveProperties, TabQuery, TabStatus, TabUpdateProperties, TabsApiCall, TestApiCall,
+    TestMatchRequest, UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions,
+    UserScriptInjection, UserScriptSource, UserScriptWorld, UserScriptsApiCall, WakeableEvent,
+    WebNavigationApiCall, WindowCreateData, WindowState, WindowType, WindowUpdateInfo, WindowsApiCall,
+    World, WorldProperties,
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
@@ -84,6 +85,7 @@ fn parse_call(
         "declarativeNetRequest" => parse_declarative_net_request(ctx, method, args),
         "tabs" => parse_tabs(ctx, method, args),
         "windows" => parse_windows(ctx, method, args),
+        "extension" => parse_extension_namespace(ctx, method, args),
         "commands" => parse_commands(ctx, method, args),
         "action" => parse_action(ctx, method, args),
         "scripting" => parse_scripting(ctx, method, args),
@@ -357,6 +359,16 @@ fn parse_tabs(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<E
                 .get(2)
                 .and_then(Value::as_f64)
                 .map(|value| js_u8(value.clamp(0.0, 100.0))),
+        },
+        "group" => TabsApiCall::Group {
+            options: tab_group_options(args.first()).ok_or_else(invalid)?,
+        },
+        "ungroup" => TabsApiCall::Ungroup {
+            tab_ids: i64_list(args.first()).ok_or_else(invalid)?,
+        },
+        "move" => TabsApiCall::Move {
+            tab_ids: i64_list(args.first()).ok_or_else(invalid)?,
+            properties: tab_move_properties(args.get(1)).ok_or_else(invalid)?,
         },
         _ => return Err(invalid()),
     };
@@ -685,6 +697,47 @@ fn tab_message_options(value: Option<&Value>) -> Option<TabMessageOptions> {
         }),
         Some(_) => None,
     }
+}
+
+fn tab_group_options(value: Option<&Value>) -> Option<TabGroupOptions> {
+    let Some(Value::Object(object)) = value else {
+        return None;
+    };
+    let create_properties = match object.get("createProperties") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(properties)) => Some(TabGroupCreateProperties {
+            window_id: optional_i64(properties.get("windowId")),
+        }),
+        Some(_) => return None,
+    };
+    Some(TabGroupOptions {
+        tab_ids: i64_list(object.get("tabIds"))?,
+        group_id: optional_i64(object.get("groupId")),
+        create_properties,
+    })
+}
+
+fn tab_move_properties(value: Option<&Value>) -> Option<TabMoveProperties> {
+    let Some(Value::Object(object)) = value else {
+        return None;
+    };
+    Some(TabMoveProperties {
+        window_id: optional_i64(object.get("windowId")),
+        index: optional_i64(object.get("index"))?,
+    })
+}
+
+fn parse_extension_namespace(
+    ctx: &Ctx<'_>,
+    method: &str,
+    _args: &[Value],
+) -> rquickjs::Result<ExtensionApiCall> {
+    let call = match method {
+        "isAllowedFileSchemeAccess" => ExtensionNamespaceApiCall::IsAllowedFileSchemeAccess,
+        "isAllowedIncognitoAccess" => ExtensionNamespaceApiCall::IsAllowedIncognitoAccess,
+        _ => return Err(no_signature(ctx, "extension", method)),
+    };
+    Ok(ExtensionApiCall::ExtensionNamespace(call))
 }
 
 fn image_format(value: Option<&Value>) -> Option<ImageFormat> {

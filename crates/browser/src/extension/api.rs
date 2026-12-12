@@ -11,13 +11,13 @@ use ::extensions::{
     CookieGetDetails, CookiePartitionKey, CookieRemoveDetails, CookieSameSite, CookieSetDetails,
     CookieStore, CookiesApiCall, CookiesApiEvent, Debuggee, DebuggerApiCall,
     DeclarativeNetRequestApiCall, DetachReason, ExtensionApiCall, ExtensionApiEvent,
-    ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails,
+    ExtensionApiReply, ExtensionId, ExtensionNamespaceApiCall, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails,
     MatchPattern, MessageSender, Method, Permission, PermissionsApiCall, PermissionsApiEvent,
     PermissionsSet, RegexOptions, RegisteredContentScript, RegisteredUserScript, RunAt,
     RuntimeApiCall, RuntimeApiEvent, ScriptingApiCall, StorageAccessLevel, StorageApiCall,
     StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, Tab,
-    TabGroup, TabGroupsApiCall, TabGroupsApiEvent, TabMessageOptions, TabsApiCall, TabsApiEvent,
-    TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UserScriptSource,
+    TabGroup, TabGroupOptions, TabGroupsApiCall, TabGroupsApiEvent, TabMessageOptions,
+    TabMoveProperties, TabsApiCall, TabsApiEvent, TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UserScriptSource,
     UserScriptWorld, UserScriptsApiCall, WakeableEvent, WebNavigationApiCall,
     WebNavigationApiEvent, WebNavigationFrameInfo, World, WorldProperties, filter_scripts,
 };
@@ -1518,6 +1518,7 @@ impl ExtensionApi {
             ExtensionApiCall::Windows(_) => ExtensionApiReply::Error {
                 message: "The windows API needs a browser tab surface.".to_owned(),
             },
+            ExtensionApiCall::ExtensionNamespace(call) => Self::extension_namespace(&call),
             ExtensionApiCall::Commands(call) => self.commands(caller, &call),
             ExtensionApiCall::Test(call) => self.test(caller, call),
         }
@@ -1570,6 +1571,12 @@ impl ExtensionApi {
                 frame_id,
                 document_id,
             } => self.tabs_connect(caller, tab_id, name, frame_id, document_id),
+            TabsApiCall::Group { options } => self.tabs_group(&options),
+            TabsApiCall::Ungroup { tab_ids } => self.tabs_ungroup(&tab_ids),
+            TabsApiCall::Move {
+                tab_ids,
+                properties,
+            } => self.tabs_move(caller, &tab_ids, &properties),
             TabsApiCall::Get { .. }
             | TabsApiCall::GetCurrent
             | TabsApiCall::Query { .. }
@@ -1580,6 +1587,176 @@ impl ExtensionApi {
             | TabsApiCall::CaptureVisibleTab { .. } => ExtensionApiReply::Error {
                 message: "Extension context invalidated.".to_owned(),
             },
+        }
+    }
+
+    fn extension_namespace(call: &ExtensionNamespaceApiCall) -> ExtensionApiReply {
+        match call {
+            ExtensionNamespaceApiCall::IsAllowedFileSchemeAccess
+            | ExtensionNamespaceApiCall::IsAllowedIncognitoAccess => {
+                ExtensionApiReply::Value(StructuredValue::Bool(false))
+            }
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group — every grouped tab must be in the group's window, and a new group starts at its first tab.
+    fn tabs_group(&self, options: &TabGroupOptions) -> ExtensionApiReply {
+        if options.tab_ids.is_empty() {
+            return ExtensionApiReply::Error {
+                message: "No tabs were passed to tabs.group".to_owned(),
+            };
+        }
+        let mut tabs = Vec::with_capacity(options.tab_ids.len());
+        for tab_id in &options.tab_ids {
+            let Some(raw) = u64::try_from(*tab_id).ok() else {
+                return Self::no_tab(*tab_id);
+            };
+            let id = TabId::new(raw);
+            let Some(snapshot) = self.tabs.snapshot(id) else {
+                return Self::no_tab(*tab_id);
+            };
+            if let Some(window_id) = options.create_properties.as_ref().and_then(|p| p.window_id)
+                && snapshot.window_id != window_id
+            {
+                return Self::no_tab(*tab_id);
+            }
+            tabs.push((id, snapshot));
+        }
+        let window_id = tabs[0].1.window_id;
+        if tabs
+            .iter()
+            .any(|(_, snapshot)| snapshot.window_id != window_id)
+        {
+            return ExtensionApiReply::Error {
+                message: "Tabs can only be grouped in the same window.".to_owned(),
+            };
+        }
+        let mut created = None;
+        let group_id = if let Some(group_id) = options.group_id {
+            let Ok(group) = self.tab_groups_get(group_id) else {
+                return ExtensionApiReply::Error {
+                    message: format!("No group with id: {group_id}."),
+                };
+            };
+            if group.window_id != window_id {
+                return ExtensionApiReply::Error {
+                    message: "Tabs can only be grouped in the same window.".to_owned(),
+                };
+            }
+            group_id
+        } else {
+            let index = tabs
+                .iter()
+                .map(|(_, snapshot)| snapshot.index)
+                .min()
+                .unwrap_or(0);
+            let group = self
+                .tab_groups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .create(window_id, index);
+            let group_id = group.id;
+            created = Some(group);
+            group_id
+        };
+        let ids: Vec<TabId> = tabs.iter().map(|(id, _)| *id).collect();
+        if let Err(error) = self.tabs.set_group(&ids, group_id) {
+            return ExtensionApiReply::Error {
+                message: error.to_string(),
+            };
+        }
+        if let Some(group) = created {
+            self.broadcast_tab_group(TabGroupsApiEvent::Created { group });
+        }
+        ExtensionApiReply::Value(StructuredValue::Number(id_number(group_id)))
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-ungroup — the last tab leaving a group removes it.
+    fn tabs_ungroup(&self, tab_ids: &[i64]) -> ExtensionApiReply {
+        let mut groups = BTreeSet::new();
+        for tab_id in tab_ids {
+            let Some(raw) = u64::try_from(*tab_id).ok() else {
+                return Self::no_tab(*tab_id);
+            };
+            let id = TabId::new(raw);
+            let Some(snapshot) = self.tabs.snapshot(id) else {
+                return Self::no_tab(*tab_id);
+            };
+            if snapshot.group_id != -1 {
+                groups.insert(snapshot.group_id);
+            }
+            if let Err(error) = self.tabs.set_group(&[id], -1) {
+                return ExtensionApiReply::Error {
+                    message: error.to_string(),
+                };
+            }
+        }
+        for group_id in groups {
+            if !self.tabs.tabs_in_group(group_id).is_empty() {
+                continue;
+            }
+            if let Some(group) = self
+                .tab_groups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(group_id)
+            {
+                self.broadcast_tab_group(TabGroupsApiEvent::Removed { group });
+            }
+        }
+        ExtensionApiReply::Value(StructuredValue::Null)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move
+    fn tabs_move(
+        &self,
+        caller: &ExtensionCaller,
+        tab_ids: &[i64],
+        properties: &TabMoveProperties,
+    ) -> ExtensionApiReply {
+        let mut ids = Vec::with_capacity(tab_ids.len());
+        let mut window_id = properties.window_id;
+        for tab_id in tab_ids {
+            let Some(raw) = u64::try_from(*tab_id).ok() else {
+                return Self::no_tab(*tab_id);
+            };
+            let id = TabId::new(raw);
+            let Some(snapshot) = self.tabs.snapshot(id) else {
+                return Self::no_tab(*tab_id);
+            };
+            window_id.get_or_insert(snapshot.window_id);
+            ids.push(id);
+        }
+        let Some(window_id) = window_id else {
+            return ExtensionApiReply::Value(StructuredValue::Null);
+        };
+        match self.tabs.move_tabs(&ids, window_id, properties.index) {
+            Ok(snapshots) => {
+                let views: Vec<StructuredValue> = snapshots
+                    .iter()
+                    .map(|snapshot| {
+                        self.tab_snapshot_view(caller.extension, snapshot)
+                            .to_structured()
+                    })
+                    .collect();
+                if tab_ids.len() == 1 {
+                    views
+                        .into_iter()
+                        .next()
+                        .map_or_else(|| Self::no_tab(tab_ids[0]), ExtensionApiReply::Value)
+                } else {
+                    ExtensionApiReply::Value(StructuredValue::Array(views))
+                }
+            }
+            Err(error) => ExtensionApiReply::Error {
+                message: error.to_string(),
+            },
+        }
+    }
+
+    fn no_tab(tab_id: i64) -> ExtensionApiReply {
+        ExtensionApiReply::Error {
+            message: format!("No tab with id: {tab_id}."),
         }
     }
 
@@ -4180,8 +4357,17 @@ fn content_script_allows(call: &ExtensionApiCall) -> bool {
         | ExtensionApiCall::Cookies(_)
         | ExtensionApiCall::TabGroups(_)
         | ExtensionApiCall::Windows(_)
+        | ExtensionApiCall::ExtensionNamespace(_)
         | ExtensionApiCall::Commands(_) => false,
     }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a tab, group or window id is far below the 2^53 a JavaScript number represents exactly"
+)]
+fn id_number(value: i64) -> f64 {
+    value as f64
 }
 
 fn tab_view_unscrubbed(snapshot: &TabSnapshot, url_visible: bool, pending_visible: bool) -> Tab {
