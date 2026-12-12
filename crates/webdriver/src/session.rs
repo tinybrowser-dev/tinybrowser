@@ -87,12 +87,44 @@ impl Default for MatchedCapabilities {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CapabilityFlavor {
+    WebDriver,
+    Bidi,
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-session-UserPromptHandler
+#[must_use]
+pub(crate) fn bidi_prompt_handler(behavior: PromptBehaviorMap) -> Value {
+    let mut map = Map::new();
+    for (name, handler) in [
+        ("alert", behavior.alert),
+        ("beforeUnload", behavior.before_unload),
+        ("confirm", behavior.confirm),
+        ("file", behavior.file),
+        ("prompt", behavior.prompt),
+        ("default", behavior.default.or(behavior.fallback_default)),
+    ] {
+        if let Some(handler) = handler {
+            map.insert(name.to_owned(), json!(handler.as_bidi_str()));
+        }
+    }
+    Value::Object(map)
+}
+
 impl MatchedCapabilities {
-    pub(crate) fn to_json(&self, session_id: &str, endpoint: &dyn Endpoint) -> Value {
+    pub(crate) fn to_json(
+        &self,
+        session_id: &str,
+        endpoint: &dyn Endpoint,
+        user_agent: &str,
+        flavor: CapabilityFlavor,
+    ) -> Value {
         let mut map = Map::new();
         map.insert("browserName".into(), json!("tinybrowser"));
         map.insert("browserVersion".into(), json!(env!("CARGO_PKG_VERSION")));
         map.insert("platformName".into(), json!(platform_name()));
+        map.insert("userAgent".into(), json!(user_agent));
         map.insert(
             "acceptInsecureCerts".into(),
             json!(self.accept_insecure_certs),
@@ -101,7 +133,7 @@ impl MatchedCapabilities {
             "pageLoadStrategy".into(),
             json!(self.page_load_strategy.as_str()),
         );
-        map.insert("proxy".into(), json!({}));
+        map.insert("proxy".into(), json!({ "proxyType": "direct" }));
         map.insert("setWindowRect".into(), json!(true));
         map.insert(
             "strictFileInteractability".into(),
@@ -117,7 +149,10 @@ impl MatchedCapabilities {
         );
         map.insert(
             "unhandledPromptBehavior".into(),
-            self.prompt_behavior_json.clone(),
+            match flavor {
+                CapabilityFlavor::WebDriver => self.prompt_behavior_json.clone(),
+                CapabilityFlavor::Bidi => bidi_prompt_handler(self.prompt_behavior),
+            },
         );
         if self.web_socket_url
             && let Some(url) = endpoint.web_socket_url(session_id)
@@ -853,6 +888,7 @@ pub(crate) enum SessionPolicy {
 pub(crate) async fn create_session(
     sessions: &tokio::sync::Mutex<Sessions>,
     caps: MatchedCapabilities,
+    flavor: CapabilityFlavor,
     policy: SessionPolicy,
 ) -> Result<(String, Value), String> {
     let (browser, endpoint) = {
@@ -898,7 +934,12 @@ pub(crate) async fn create_session(
         }
         return Err("failed to create initial window".into());
     };
-    let caps_json = caps.to_json(&id, endpoint.as_ref());
+    let caps_json = caps.to_json(
+        &id,
+        endpoint.as_ref(),
+        browser.identity().as_identity().user_agent.as_str(),
+        flavor,
+    );
     let automation = browser.open_automation_session();
     automation.set_default_prompt_behavior(Some(caps.prompt_behavior), !caps.web_socket_url);
     guard.open.insert(
@@ -1079,12 +1120,22 @@ mod tests {
     // https://w3c.github.io/webdriver/#dfn-matched-capabilities
     #[test]
     fn capabilities_report_the_browser_version_every_session_reports() {
-        let capabilities = MatchedCapabilities::default().to_json("session", &NoEndpoint);
+        let capabilities = MatchedCapabilities::default().to_json(
+            "session",
+            &NoEndpoint,
+            "tinybrowser/test",
+            CapabilityFlavor::WebDriver,
+        );
         assert_eq!(capabilities["browserName"], json!("tinybrowser"));
         assert_eq!(
             capabilities["browserVersion"],
             json!(env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(capabilities["platformName"], json!(platform_name()));
+        assert_eq!(capabilities["userAgent"], json!("tinybrowser/test"));
+        assert_eq!(
+            capabilities["unhandledPromptBehavior"],
+            json!("dismiss and notify")
+        );
     }
 }

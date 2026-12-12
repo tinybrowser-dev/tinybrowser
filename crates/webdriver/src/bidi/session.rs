@@ -36,6 +36,7 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let (id, capabilities) = crate::session::create_session(
         &state.sessions,
         matched,
+        crate::session::CapabilityFlavor::Bidi,
         crate::session::SessionPolicy::PerConnection,
     )
     .await
