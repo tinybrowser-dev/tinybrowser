@@ -963,7 +963,7 @@ impl InlineWorker {
         matches!(&self.phase, InlinePhase::Finished)
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the engine gives the worker the rest of its slice as the script deadline, so one worker turn cannot hold the host past the slice.
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a worker task gets the same script deadline as a page task; the engine yields between tasks at the slice.
     pub(crate) fn step(&mut self, deadline: Instant) -> bool {
         if matches!(&self.phase, InlinePhase::Finished) {
             return false;
