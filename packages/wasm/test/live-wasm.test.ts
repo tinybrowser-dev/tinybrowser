@@ -3417,7 +3417,7 @@ async function downloadBrowseExtension(): Promise<Uint8Array> {
 }
 
 class BrowseMcpClient {
-  readonly #child: ReturnType<typeof Bun.spawn>;
+  readonly #child: Bun.Subprocess<"pipe", "pipe", "ignore">;
   readonly #lines: OutputLines;
   #nextId = 1;
 
@@ -3594,7 +3594,7 @@ describe("live Wasm OpenCode Browse", () => {
         mkdirSync(join(home, directory), { recursive: true });
       }
       let serve: ReturnType<typeof Bun.spawn> | undefined;
-      let pair: ReturnType<typeof Bun.spawn> | undefined;
+      let pair: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
       let mcp: BrowseMcpClient | undefined;
       let browser: TinyBrowser | undefined;
       let target: ReturnType<typeof startMcpTarget> | undefined;
