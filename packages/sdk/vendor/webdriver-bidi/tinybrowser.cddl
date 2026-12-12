@@ -1,0 +1,220 @@
+; https://w3c.github.io/webdriver-bidi/#protocol-modules
+; Vendor-prefixed module commands and events implemented by the tinybrowser WebDriver core.
+
+tinybrowser.CommandData = (
+  tinybrowser.webExtension.Install //
+  tinybrowser.webExtension.GetExtensions //
+  tinybrowser.webExtension.TriggerAction //
+  tinybrowser.webExtension.ActionState //
+  tinybrowser.extensionTest.Configure //
+  tinybrowser.extensionTest.ReplyMessage //
+  tinybrowser.extensionTest.SendMessage
+)
+
+tinybrowser.EventData = (
+  tinybrowser.extensionTest.Result //
+  tinybrowser.extensionTest.Message //
+  tinybrowser.extensionTest.ScriptResult //
+  tinybrowser.extensionTest.Log //
+  tinybrowser.extensionTest.Started //
+  tinybrowser.extensionTest.Finished
+)
+
+tinybrowser.webExtension.Install = (
+  method: "tinybrowser:webExtension.install",
+  params: tinybrowser.webExtension.InstallParameters
+)
+
+tinybrowser.webExtension.InstallParameters = {
+  extensionData: tinybrowser.webExtension.ExtensionData,
+  grant: tinybrowser.webExtension.Grant,
+}
+
+tinybrowser.webExtension.ExtensionData = (
+  tinybrowser.webExtension.ExtensionPath /
+  tinybrowser.webExtension.ExtensionArchivePath /
+  tinybrowser.webExtension.ExtensionBase64 /
+  tinybrowser.webExtension.ExtensionWebStore
+)
+
+tinybrowser.webExtension.ExtensionPath = {
+  type: "path",
+  path: text,
+}
+
+tinybrowser.webExtension.ExtensionArchivePath = {
+  type: "archivePath",
+  path: text,
+}
+
+tinybrowser.webExtension.ExtensionBase64 = {
+  type: "base64",
+  value: text,
+}
+
+tinybrowser.webExtension.ExtensionWebStore = {
+  type: "webStore",
+  id: text,
+}
+
+tinybrowser.webExtension.Grant = "declared" / tinybrowser.webExtension.ListedGrant
+
+tinybrowser.webExtension.ListedGrant = {
+  permissions: [*text],
+  hostPermissions: [*text],
+}
+
+tinybrowser.webExtension.InstallResult = {
+  extension: text,
+}
+
+tinybrowser.webExtension.GetExtensions = (
+  method: "tinybrowser:webExtension.getExtensions",
+  params: EmptyParams
+)
+
+tinybrowser.webExtension.GetExtensionsResult = {
+  extensions: [*tinybrowser.webExtension.ExtensionInfo],
+}
+
+tinybrowser.webExtension.ExtensionInfo = {
+  id: text,
+  name: text,
+  version: text,
+  lifetime: "persistent" / "session",
+  source: "unpacked" / "archive" / "webStore",
+}
+
+tinybrowser.webExtension.TriggerAction = (
+  method: "tinybrowser:webExtension.triggerAction",
+  params: tinybrowser.webExtension.TriggerActionParameters
+)
+
+tinybrowser.webExtension.TriggerActionParameters = {
+  extension: text,
+  context: text,
+}
+
+tinybrowser.webExtension.TriggerActionResult = {
+  context: text / null,
+}
+
+tinybrowser.webExtension.ActionState = (
+  method: "tinybrowser:webExtension.actionState",
+  params: tinybrowser.webExtension.ActionStateParameters
+)
+
+tinybrowser.webExtension.ActionStateParameters = {
+  extension: text,
+  ? tab: js-uint,
+}
+
+tinybrowser.webExtension.ActionStateResult = {
+  extension: text,
+  tab: js-uint / null,
+  badgeText: text,
+  badgeBackgroundColor: [js-uint, js-uint, js-uint, js-uint] / null,
+  badgeTextColor: [js-uint, js-uint, js-uint, js-uint] / null,
+  title: text / null,
+  popup: text / null,
+  enabled: bool,
+}
+
+tinybrowser.extensionTest.Configure = (
+  method: "tinybrowser:extensionTest.configure",
+  params: tinybrowser.extensionTest.ConfigureParameters
+)
+
+tinybrowser.extensionTest.ConfigureParameters = {
+  ? customArg: text,
+  ? testServerPort: js-uint,
+  ? testDataDirectory: text,
+}
+
+tinybrowser.extensionTest.ConfigureResult = EmptyResult
+
+tinybrowser.extensionTest.ReplyMessage = (
+  method: "tinybrowser:extensionTest.replyMessage",
+  params: tinybrowser.extensionTest.ReplyMessageParameters
+)
+
+tinybrowser.extensionTest.ReplyMessageParameters = {
+  id: js-uint,
+  ? response: text,
+  ? error: text,
+}
+
+tinybrowser.extensionTest.ReplyMessageResult = EmptyResult
+
+tinybrowser.extensionTest.SendMessage = (
+  method: "tinybrowser:extensionTest.sendMessage",
+  params: tinybrowser.extensionTest.SendMessageParameters
+)
+
+tinybrowser.extensionTest.SendMessageParameters = {
+  extension: text,
+  message: text,
+  lastMessage: bool,
+}
+
+tinybrowser.extensionTest.SendMessageResult = EmptyResult
+
+tinybrowser.extensionTest.Result = (
+  method: "tinybrowser:extensionTest.result",
+  params: tinybrowser.extensionTest.ResultParameters
+)
+
+tinybrowser.extensionTest.ResultParameters = {
+  passed: bool,
+  message: text / null,
+}
+
+tinybrowser.extensionTest.Message = (
+  method: "tinybrowser:extensionTest.message",
+  params: tinybrowser.extensionTest.MessageParameters
+)
+
+tinybrowser.extensionTest.MessageParameters = {
+  id: js-uint,
+  message: text,
+}
+
+tinybrowser.extensionTest.ScriptResult = (
+  method: "tinybrowser:extensionTest.scriptResult",
+  params: tinybrowser.extensionTest.ScriptResultParameters
+)
+
+tinybrowser.extensionTest.ScriptResultParameters = {
+  result: any,
+}
+
+tinybrowser.extensionTest.Log = (
+  method: "tinybrowser:extensionTest.log",
+  params: tinybrowser.extensionTest.LogParameters
+)
+
+tinybrowser.extensionTest.LogParameters = {
+  message: text,
+}
+
+tinybrowser.extensionTest.Started = (
+  method: "tinybrowser:extensionTest.started",
+  params: tinybrowser.extensionTest.StartedParameters
+)
+
+tinybrowser.extensionTest.StartedParameters = {
+  testName: text,
+}
+
+tinybrowser.extensionTest.Finished = (
+  method: "tinybrowser:extensionTest.finished",
+  params: tinybrowser.extensionTest.FinishedParameters
+)
+
+tinybrowser.extensionTest.FinishedParameters = {
+  testName: text,
+  passed: bool,
+  remainingTests: js-uint,
+  assertionDescription: text,
+  message: text / null,
+}
