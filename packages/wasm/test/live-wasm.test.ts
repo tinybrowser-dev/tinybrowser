@@ -38,6 +38,8 @@ const HANG_PATH = "/hang";
 const AX_PATH = "/ax";
 const BLOCKED_PATH = "/blocked";
 const BLOCKED_SCRIPT_PATH = "/blocked.js";
+const AD_PAGE_PATH = "/ad-page";
+const ADS_SCRIPT_PATH = "/ads.js";
 const MODULE_PATH = "/module";
 const MODULE_SCRIPT_PATH = "/module.js";
 const MODULE_CHAIN_PATH = "/module-chain";
@@ -249,6 +251,19 @@ async function startLiveServer(): Promise<LiveServer> {
     if (url === BLOCKED_SCRIPT_PATH) {
       response.writeHead(200, { "content-type": "text/javascript" });
       response.end("window.__blockedScript = true;");
+      return;
+    }
+    if (url === AD_PAGE_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        '<!doctype html><html><body><div id="ad-banner-1" style="width:20px;height:20px;background:red">ad</div>' +
+          `<script src="${ADS_SCRIPT_PATH}"></script></body></html>`,
+      );
+      return;
+    }
+    if (url === ADS_SCRIPT_PATH) {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end("window.__adsScript = true;");
       return;
     }
     if (url === DEFER_PATH) {
@@ -2382,6 +2397,504 @@ globalThis.probe = undefined;
       } finally {
         target.dispose();
         page.dispose();
+        context.dispose();
+      }
+    }, { allowUserScripts: true });
+  });
+
+  // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#property-declarative_net_request — the browser enables a static rule resource at install, so uBOL's shipped rulesets filter without a background worker.
+  test("a static declarativeNetRequest rule resource blocks a subresource", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-static-dnr",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live Static DNR",
+                version: "1.0",
+                permissions: ["declarativeNetRequest"],
+                host_permissions: ["<all_urls>"],
+                declarative_net_request: {
+                  rule_resources: [
+                    { id: "main", enabled: true, path: "rules.json" },
+                  ],
+                },
+              }),
+            ),
+            "rules.json": encoder.encode(
+              JSON.stringify([
+                {
+                  id: 1,
+                  priority: 1,
+                  action: { type: "block" },
+                  condition: {
+                    urlFilter: ADS_SCRIPT_PATH,
+                    resourceTypes: ["script"],
+                  },
+                },
+              ]),
+            ),
+            "page.html": encoder.encode(
+              '<!doctype html><title>Live Static DNR</title><script src="page.js"></script>',
+            ),
+            "page.js": encoder.encode(`
+globalThis.probe = undefined;
+chrome.declarativeNetRequest.getEnabledRulesets().then(
+  (rulesets) => { globalThis.probe = JSON.stringify(rulesets); },
+  (error) => { globalThis.probe = 'error:' + error.message; },
+);
+`),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const page = context.createTab();
+      const target = context.createTab();
+      try {
+        const extensionPage = await page.navigate(
+          `chrome-extension://${extension.id}/page.html`,
+          { waitUntil: "load" },
+        );
+        expect(extensionPage.ok).toBe(true);
+        expect(
+          await stepUntil(
+            page,
+            "String(globalThis.probe ?? '')",
+            (value) => value !== "",
+          ),
+        ).toBe('["main"]');
+
+        const navigation = await target.navigate(
+          `${live.baseUrl}${AD_PAGE_PATH}`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+        settle(target);
+        expect(target.evaluate("typeof window.__adsScript")).toBe("undefined");
+        expect(live.requests).not.toContain(ADS_SCRIPT_PATH);
+      } finally {
+        target.dispose();
+        page.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  // https://developer.chrome.com/docs/extensions/reference/api/storage — uBOL keeps its settings in storage.local and its per-tab state in storage.session.
+  test("chrome.storage.local and chrome.storage.session round-trip in an extension page", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-storage",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live Storage",
+                version: "1.0",
+                permissions: ["storage"],
+              }),
+            ),
+            "page.html": encoder.encode(
+              '<!doctype html><title>Live Storage</title><script src="page.js"></script>',
+            ),
+            "page.js": encoder.encode(`
+globalThis.probe = undefined;
+(async () => {
+  await chrome.storage.local.set({ filteringLevel: 3, host: 'example.test' });
+  const local = await chrome.storage.local.get('filteringLevel');
+  const keys = (await chrome.storage.local.getKeys()).sort();
+  await chrome.storage.session.set({ tabLevels: { 1: 2 } });
+  await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+  const session = await chrome.storage.session.get('tabLevels');
+  await chrome.storage.local.remove('host');
+  const remaining = (await chrome.storage.local.getKeys()).sort();
+  globalThis.probe = JSON.stringify({ local, keys, session, remaining });
+})().catch((error) => {
+  globalThis.probe = 'error:' + error.message;
+});
+`),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const page = context.createTab();
+      try {
+        const navigation = await page.navigate(
+          `chrome-extension://${extension.id}/page.html`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+        const raw = await stepUntil(
+          page,
+          "String(globalThis.probe ?? '')",
+          (value) => value !== "",
+        );
+        expect(JSON.parse(raw)).toEqual({
+          local: { filteringLevel: 3 },
+          keys: ["filteringLevel", "host"],
+          session: { tabLevels: { 1: 2 } },
+          remaining: ["filteringLevel"],
+        });
+      } finally {
+        page.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-registerContentScripts — uBOL registers its cosmetic filters as a document_start content script.
+  test("a registered content script stylesheet hides a matching element", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-cosmetic",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live Cosmetic",
+                version: "1.0",
+                permissions: ["scripting"],
+                host_permissions: ["<all_urls>"],
+              }),
+            ),
+            "cosmetic.css": encoder.encode(
+              "#ad-banner-1 { display: none !important; }",
+            ),
+            "page.html": encoder.encode(
+              '<!doctype html><title>Live Cosmetic</title><script src="page.js"></script>',
+            ),
+            "page.js": encoder.encode(`
+globalThis.register = undefined;
+globalThis.unregister = undefined;
+globalThis.probe = undefined;
+globalThis.register = async () => {
+  await chrome.scripting.registerContentScripts([{
+    id: 'cosmetic',
+    matches: ['http://127.0.0.1/*'],
+    css: ['cosmetic.css'],
+    runAt: 'document_start',
+  }]);
+};
+globalThis.unregister = async () => {
+  await chrome.scripting.unregisterContentScripts();
+};
+globalThis.probe = 'ready';
+`),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const page = context.createTab();
+      const target = context.createTab();
+      try {
+        const extensionPage = await page.navigate(
+          `chrome-extension://${extension.id}/page.html`,
+          { waitUntil: "load" },
+        );
+        expect(extensionPage.ok).toBe(true);
+        expect(
+          await stepUntil(
+            page,
+            "String(globalThis.probe ?? '')",
+            (value) => value !== "",
+          ),
+        ).toBe("ready");
+
+        page.evaluate(`(() => {
+          globalThis.__state = 'pending';
+          globalThis.register().then(
+            () => { globalThis.__state = 'ok'; },
+            (error) => { globalThis.__state = 'error:' + error.message; },
+          );
+        })();`);
+        expect(
+          await stepUntil(
+            page,
+            "String(globalThis.__state)",
+            (value) => value !== "pending",
+          ),
+        ).toBe("ok");
+
+        const filtered = await target.navigate(
+          `${live.baseUrl}${AD_PAGE_PATH}`,
+          { waitUntil: "load" },
+        );
+        expect(filtered.ok).toBe(true);
+        expect(
+          await stepUntil(
+            target,
+            "getComputedStyle(document.getElementById('ad-banner-1')).display",
+            (value) => value === "none",
+          ),
+        ).toBe("none");
+
+        page.evaluate(`(() => {
+          globalThis.__state = 'pending';
+          globalThis.unregister().then(
+            () => { globalThis.__state = 'ok'; },
+            (error) => { globalThis.__state = 'error:' + error.message; },
+          );
+        })();`);
+        expect(
+          await stepUntil(
+            page,
+            "String(globalThis.__state)",
+            (value) => value !== "pending",
+          ),
+        ).toBe("ok");
+
+        const unfiltered = await target.navigate(
+          `${live.baseUrl}${AD_PAGE_PATH}`,
+          { waitUntil: "load" },
+        );
+        expect(unfiltered.ok).toBe(true);
+        expect(
+          target.evaluate(
+            "getComputedStyle(document.getElementById('ad-banner-1')).display",
+          ),
+        ).not.toBe("none");
+      } finally {
+        target.dispose();
+        page.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test.skip("a uBlock Origin Lite shaped extension blocks, hides, and turns off for the site — skipped because the Wasm surface cannot spawn workers yet (https://github.com/tinybrowser-dev/tinybrowser/issues/609)", async () => {
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/live-ubol",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "Live uBOL",
+                version: "1.0",
+                permissions: [
+                  "declarativeNetRequest",
+                  "scripting",
+                  "storage",
+                  "tabs",
+                ],
+                host_permissions: ["<all_urls>"],
+                background: { service_worker: "worker.js" },
+                action: { default_popup: "popup.html" },
+                declarative_net_request: {
+                  rule_resources: [
+                    { id: "main", enabled: true, path: "rules.json" },
+                  ],
+                },
+              }),
+            ),
+            "rules.json": encoder.encode(
+              JSON.stringify([
+                {
+                  id: 1,
+                  priority: 1,
+                  action: { type: "block" },
+                  condition: {
+                    urlFilter: ADS_SCRIPT_PATH,
+                    resourceTypes: ["script"],
+                  },
+                },
+              ]),
+            ),
+            "worker.js": encoder.encode(`
+async function setFilteringMode(host, level) {
+  const removeRuleIds = [8000000];
+  if (level === 0) {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds,
+      addRules: [{
+        id: 8000000,
+        priority: 100,
+        action: { type: 'allowAllRequests' },
+        condition: { requestDomains: [host], resourceTypes: ['main_frame'] },
+      }],
+    });
+    await chrome.scripting.unregisterContentScripts();
+  } else {
+    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds });
+    await chrome.scripting.registerContentScripts([{
+      id: 'cosmetic',
+      matches: ['http://' + host + '/*'],
+      css: ['cosmetic.css'],
+      runAt: 'document_start',
+    }]);
+  }
+  await chrome.storage.local.set({ filteringLevel: level });
+  return level;
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.what === 'getFilteringLevel') {
+    chrome.storage.local.get('filteringLevel').then(
+      ({ filteringLevel }) => sendResponse(filteringLevel ?? 2),
+      (error) => sendResponse('error:' + error.message),
+    );
+    return true;
+  }
+  if (message.what === 'setFilteringMode') {
+    setFilteringMode(message.host, message.level).then(
+      sendResponse,
+      (error) => sendResponse('error:' + error.message),
+    );
+    return true;
+  }
+  return false;
+});
+`),
+            "cosmetic.css": encoder.encode(
+              "#ad-banner-1 { display: none !important; }",
+            ),
+            "popup.html": encoder.encode(
+              '<!doctype html><title>Live uBOL</title><p id="hostname"></p><p id="level"></p><script src="popup.js"></script>',
+            ),
+            "popup.js": encoder.encode(`
+(async () => {
+  const tabs = await chrome.tabs.query({});
+  const tab = tabs.find((candidate) =>
+    typeof candidate.url === 'string' && candidate.url.startsWith('http://'),
+  );
+  globalThis.host = tab === undefined ? '' : new URL(tab.url).hostname;
+  document.getElementById('hostname').textContent = globalThis.host;
+  globalThis.getFilteringLevel = async () => {
+    const level = await chrome.runtime.sendMessage({ what: 'getFilteringLevel' });
+    document.getElementById('level').textContent = String(level);
+    return level;
+  };
+  globalThis.setFilteringMode = async (level) => {
+    const result = await chrome.runtime.sendMessage({
+      what: 'setFilteringMode',
+      host: globalThis.host,
+      level,
+    });
+    document.getElementById('level').textContent = String(result);
+    return result;
+  };
+  await globalThis.getFilteringLevel();
+})();
+`),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const popup = context.createTab();
+      try {
+        const first = context.createTab();
+        try {
+          await first.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
+            waitUntil: "load",
+          });
+          settle(first);
+          expect(first.evaluate("String(window.__adsScript)")).toBe("undefined");
+          expect(live.requests).not.toContain(ADS_SCRIPT_PATH);
+        } finally {
+          first.dispose();
+        }
+
+        await popup.navigate(`chrome-extension://${extension.id}/popup.html`, {
+          waitUntil: "load",
+        });
+        const host = await stepUntil(
+          popup,
+          "String(globalThis.host ?? '')",
+          (value) => value !== "",
+        );
+        expect(host).toBe("127.0.0.1");
+
+        popup.evaluate(`(() => {
+          globalThis.__mode = "pending";
+          globalThis.setFilteringMode(3).then(
+            (level) => { globalThis.__mode = String(level); },
+            (error) => { globalThis.__mode = "error:" + error.message; },
+          );
+        })();`);
+        expect(
+          await stepUntil(
+            popup,
+            "String(globalThis.__mode)",
+            (value) => value !== "pending",
+          ),
+        ).toBe("3");
+
+        const filtered = context.createTab();
+        try {
+          await filtered.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
+            waitUntil: "load",
+          });
+          settle(filtered);
+          expect(filtered.evaluate("String(window.__adsScript)")).toBe(
+            "undefined",
+          );
+          expect(
+            await stepUntil(
+              filtered,
+              "getComputedStyle(document.getElementById('ad-banner-1')).display",
+              (value) => value === "none",
+            ),
+          ).toBe("none");
+        } finally {
+          filtered.dispose();
+        }
+
+        popup.evaluate(`(() => {
+          globalThis.__mode = "pending";
+          globalThis.setFilteringMode(0).then(
+            (level) => { globalThis.__mode = String(level); },
+            (error) => { globalThis.__mode = "error:" + error.message; },
+          );
+        })();`);
+        expect(
+          await stepUntil(
+            popup,
+            "String(globalThis.__mode)",
+            (value) => value !== "pending",
+          ),
+        ).toBe("0");
+
+        const unfiltered = context.createTab();
+        try {
+          await unfiltered.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
+            waitUntil: "load",
+          });
+          settle(unfiltered);
+          expect(unfiltered.evaluate("String(window.__adsScript)")).toBe(
+            "true",
+          );
+          expect(live.requests).toContain(ADS_SCRIPT_PATH);
+          expect(
+            unfiltered.evaluate(
+              "getComputedStyle(document.getElementById('ad-banner-1')).display",
+            ),
+          ).not.toBe("none");
+        } finally {
+          unfiltered.dispose();
+        }
+      } finally {
+        popup.dispose();
         context.dispose();
       }
     });
