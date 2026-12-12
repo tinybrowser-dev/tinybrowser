@@ -257,6 +257,19 @@ opt-level = 2
 [profile.release.package.zune-core]
 opt-level = 2
 
+# Dev and test builds keep only line tables, so panics, backtraces and ASan
+# reports still name file and line, and split the rest out of the binaries
+# (https://doc.rust-lang.org/cargo/reference/profiles.html#split-debuginfo).
+# Full debuginfo made the browser test binary 800 MB and the edit-compile loop
+# link-bound. Three runs each, after a fresh edit: rebuilding every test binary
+# after a `renderer` edit took 102-134 s with full debuginfo, 30-40 s with line
+# tables only, and 25-29 s with line tables split out; rebuilding
+# `--test browser` after a `browser` edit took 44-48 s, 22-37 s and 17-22 s.
+# A debugger can no longer show local variables; raise `debug` locally for that.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
 # `[unstable] build-std` applies to every profile. In dev/test that means std
 # is built at `opt-level = 0` instead of the toolchain's release-optimized
 # prebuilt std, which measurably slowed the suite: `cargo test -p renderer`
@@ -288,7 +301,8 @@ opt-level = 2
 # budget, so pay for runtime speed: optimize, drop dev's assertions and
 # overflow checks, and let thin LTO fold calls across the harness, the engine,
 # and QuickJS's Rust glue. Line tables keep crash frames usable without the
-# full debuginfo that inflated the CI artifact to hundreds of MB.
+# full debuginfo that inflated the CI artifact to hundreds of MB. The artifact
+# is a single file, so the debuginfo stays inside it rather than split out.
 [profile.wpt]
 inherits = "dev"
 opt-level = 3
@@ -296,6 +310,7 @@ debug-assertions = false
 overflow-checks = false
 lto = "thin"
 debug = 1
+split-debuginfo = "off"
 
 # WPT does not inherit the dev package override, and keeps its global 3.
 [profile.wpt.package.rquickjs-sys]
