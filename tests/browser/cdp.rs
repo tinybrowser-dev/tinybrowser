@@ -1744,3 +1744,60 @@ fn each_frame_reports_its_own_execution_context() {
         .expect("evaluate in the main frame");
     assert_eq!(main["result"]["value"], json!("undefined"));
 }
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline
+#[test]
+fn a_refused_navigation_commits_an_error_page_and_fires_load() {
+    let (_fixture, mut client) = start();
+    let (target_id, session) = attach_enabled_target(&mut client);
+    let reply = client
+        .call(
+            "Page.navigate",
+            &json!({"url": "http://127.0.0.1:1/"}),
+            Some(&session),
+        )
+        .expect("navigate");
+    assert!(
+        reply["errorText"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("net::ERR_")),
+        "a refused navigation reports an error text: {reply}"
+    );
+    let loader = reply["loaderId"].clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut navigated = None;
+    let mut load_fired = false;
+    while Instant::now() < deadline {
+        let event = match client
+            .read_event(Duration::from_millis(200))
+            .expect("read event")
+        {
+            cdp::ClientEvent::Event(event) => event,
+            cdp::ClientEvent::Idle => continue,
+            cdp::ClientEvent::Closed => {
+                panic!("cdp connection closed during the refused navigation")
+            }
+        };
+        match event["method"].as_str() {
+            Some("Page.frameNavigated")
+                if event["params"]["frame"]["id"] == json!(target_id)
+                    && event["params"]["frame"]["loaderId"] == loader =>
+            {
+                navigated = Some(event["params"]["frame"].clone());
+            }
+            Some("Page.loadEventFired") if navigated.is_some() => {
+                load_fired = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let frame = navigated.expect("the error page commits");
+    assert_eq!(frame["url"], json!("about:blank"), "{frame}");
+    assert_eq!(
+        frame["securityOrigin"],
+        json!("null"),
+        "the error page has an opaque origin: {frame}"
+    );
+    assert!(load_fired, "the error page fires Page.loadEventFired");
+}
