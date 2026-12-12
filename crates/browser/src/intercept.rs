@@ -20,7 +20,7 @@ use crate::context::UserContextId;
 
 const NETWORK_EVENT_CAPACITY: usize = 1024;
 const MAX_CACHED_BODIES: usize = 64;
-const MAX_CACHED_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_CACHED_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NetworkRequestId(u64);
