@@ -54,6 +54,7 @@ impl ScenePainter {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn paint(
         &mut self,
         base: &mut blitz_dom::BaseDocument,
@@ -62,9 +63,31 @@ impl ScenePainter {
         scale: f64,
         omit_background: bool,
     ) -> Result<RgbaImage, RenderError> {
+        self.paint_with_sub_documents(base, width, height, scale, omit_background, None)
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
+    pub(crate) fn paint_with_sub_documents(
+        &mut self,
+        base: &mut blitz_dom::BaseDocument,
+        width: u32,
+        height: u32,
+        scale: f64,
+        omit_background: bool,
+        sub_documents: Option<&dyn blitz_paint::ExternalSubDocumentProvider>,
+    ) -> Result<RgbaImage, RenderError> {
         check_dims(width, height)?;
         self.painter.resize(width, height);
-        blitz_paint::paint_scene(&mut self.painter, base, scale, width, height, 0, 0);
+        blitz_paint::paint_scene_with_sub_documents(
+            &mut self.painter,
+            base,
+            scale,
+            width,
+            height,
+            0,
+            0,
+            sub_documents,
+        );
         Ok(convert(
             self.painter.pixmap(),
             width,

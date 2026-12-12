@@ -1191,6 +1191,69 @@ fn assert_device_metrics_survive_navigation(client: &mut cdp::Client, session: &
     );
 }
 
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — an iframe's content document is painted in its content box, so a CDP screenshot contains the child's pixels.
+#[test]
+fn capture_screenshot_paints_a_srcdoc_iframe() {
+    let (_fixture, mut client) = start();
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let target_id = created["targetId"].as_str().expect("target id").to_owned();
+    let attached = client
+        .call(
+            "Target.attachToTarget",
+            &json!({"targetId": target_id, "flatten": true}),
+            None,
+        )
+        .expect("attach");
+    let session = attached["sessionId"].as_str().expect("session").to_owned();
+
+    client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "expression": "document.body.style.margin='0'; document.body.style.background='rgb(255,255,255)'; document.body.innerHTML=`<iframe style=\"border:10px solid rgb(255,255,0);width:200px;height:100px\" srcdoc=\"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe>`; 'ready'",
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("setup");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pixel = loop {
+        let shot = client
+            .call("Page.captureScreenshot", &json!({}), Some(&session))
+            .expect("screenshot");
+        let data = shot["data"].as_str().expect("base64 png");
+        let (width, _, pixels) = decode_rgba(&base64_decode(data));
+        let offset = ((50 * width + 100) * 4) as usize;
+        let pixel: [u8; 4] = pixels[offset..offset + 4].try_into().expect("one pixel");
+        if pixel == [200, 0, 0, 255] || Instant::now() >= deadline {
+            break pixel;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        pixel,
+        [200, 0, 0, 255],
+        "the screenshot must contain the srcdoc document's red body"
+    );
+
+    client
+        .call("Target.closeTarget", &json!({"targetId": target_id}), None)
+        .expect("close target");
+}
+
+fn decode_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png));
+    let mut reader = decoder.read_info().expect("png header");
+    let mut buffer = vec![0; reader.output_buffer_size().expect("png buffer size")];
+    let info = reader.next_frame(&mut buffer).expect("png frame");
+    buffer.truncate(info.buffer_size());
+    (info.width, info.height, buffer)
+}
+
 fn png_dimensions(png: &[u8]) -> (u32, u32) {
     assert!(png.len() >= 24, "a truncated PNG");
     (

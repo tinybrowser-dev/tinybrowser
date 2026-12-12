@@ -1,4 +1,5 @@
 mod history;
+mod paint;
 mod rendering;
 mod screencast;
 
@@ -974,6 +975,7 @@ impl Engine {
             let Some(size) = self.frame_container_size(parent, container) else {
                 continue;
             };
+            self.apply_frame_margins(parent, child, container);
             let parent_epoch = self
                 .frames
                 .get(&parent)
@@ -995,11 +997,120 @@ impl Engine {
         }
     }
 
+    // https://drafts.csswg.org/css-viewport/#effective-zoom — the effective zoom of an element is the product of its computed zoom and all its flat tree ancestors' computed zoom.
+    fn frame_container_zoom(&self, parent: FrameId, container: crate::dom::tree::NodeId) -> f32 {
+        let Some(document) = self.frames.get(&parent) else {
+            return 1.0;
+        };
+        let world = document.world();
+        let world = world.borrow();
+        let Some(parsed) = world.document(container) else {
+            return 1.0;
+        };
+        parsed
+            .document
+            .base
+            .get_node(container.node)
+            .and_then(|node| {
+                node.primary_styles()
+                    .map(|styles| styles.effective_zoom.value())
+            })
+            .unwrap_or(1.0)
+    }
+
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-page — the container frame element's marginwidth and marginheight supply the body's margins when the body has no margin attribute of its own.
+    fn apply_frame_margins(
+        &mut self,
+        parent: FrameId,
+        child: FrameId,
+        container: crate::dom::tree::NodeId,
+    ) {
+        let (width, height) = {
+            let Some(document) = self.frames.get(&parent) else {
+                return;
+            };
+            let world = document.world();
+            let world = world.borrow();
+            let Some(parsed) = world.document(container) else {
+                return;
+            };
+            let Some(node) = parsed.document.base.get_node(container.node) else {
+                return;
+            };
+            (
+                node.attr(markup5ever::LocalName::from("marginwidth"))
+                    .map(str::to_owned),
+                node.attr(markup5ever::LocalName::from("marginheight"))
+                    .map(str::to_owned),
+            )
+        };
+        if width.is_none() && height.is_none() {
+            return;
+        }
+        let Some(document) = self.frames.get_mut(&child) else {
+            return;
+        };
+        let world = document.world();
+        let world = world.borrow();
+        let Some(mut parsed) = world.main_document_mut() else {
+            return;
+        };
+        let base = &mut parsed.document.base;
+        let Some(body) = base
+            .try_root_element()
+            .and_then(|html| {
+                html.children
+                    .iter()
+                    .filter_map(|id| base.get_node(*id))
+                    .find(|node| {
+                        node.data
+                            .is_element_with_tag_name(&markup5ever::local_name!("body"))
+                    })
+            })
+            .map(|body| body.id)
+        else {
+            return;
+        };
+        let has = |name: &str| {
+            base.get_node(body)
+                .is_some_and(|node| node.attr(markup5ever::LocalName::from(name)).is_some())
+        };
+        let set_width = width.is_some() && !has("marginwidth") && !has("leftmargin");
+        let set_height = height.is_some() && !has("marginheight") && !has("topmargin");
+        if !set_width && !set_height {
+            return;
+        }
+        let mut mutator = base.mutate();
+        if let (true, Some(value)) = (set_width, width) {
+            mutator.set_attribute(
+                body,
+                markup5ever::QualName::new(
+                    None,
+                    markup5ever::ns!(),
+                    markup5ever::LocalName::from("marginwidth"),
+                ),
+                &value,
+            );
+        }
+        if let (true, Some(value)) = (set_height, height) {
+            mutator.set_attribute(
+                body,
+                markup5ever::QualName::new(
+                    None,
+                    markup5ever::ns!(),
+                    markup5ever::LocalName::from("marginheight"),
+                ),
+                &value,
+            );
+        }
+    }
+
     fn frame_container_size(
         &mut self,
         parent: FrameId,
         container: crate::dom::tree::NodeId,
     ) -> Option<(u32, u32)> {
+        let zoom = self.frame_container_zoom(parent, container);
         let document = self.frames.get(&parent)?;
         let world = document.world();
         let world = world.borrow();
@@ -1010,16 +1121,19 @@ impl Engine {
         );
         let node = parsed.document.base.get_node(container.node)?;
         let layout = node.final_layout();
-        let width = layout.size.width
+        // https://drafts.csswg.org/css-viewport/#effective-zoom — the child viewport takes the content box's unscaled CSS length, so the layout size is divided by the effective zoom.
+        let width = (layout.size.width
             - layout.border.left
             - layout.border.right
             - layout.padding.left
-            - layout.padding.right;
-        let height = layout.size.height
+            - layout.padding.right)
+            / zoom;
+        let height = (layout.size.height
             - layout.border.top
             - layout.border.bottom
             - layout.padding.top
-            - layout.padding.bottom;
+            - layout.padding.bottom)
+            / zoom;
         #[expect(
             clippy::cast_sign_loss,
             clippy::cast_possible_truncation,
@@ -1616,6 +1730,8 @@ impl Engine {
         let viewport = Viewport::new(css_width, css_height, document.viewport.device_scale_factor);
         let previous = document.viewport;
         let (width, height) = viewport.physical_size();
+        let sub_document_scenes =
+            self.sub_document_scenes(frame, viewport.device_scale_factor.get());
         let world = document.world();
         let (image, passes) = {
             let world = world.borrow();
@@ -1636,12 +1752,14 @@ impl Engine {
                 &mut parsed.document.base,
                 world.runtime.animation_seconds(),
             );
-            let painted = self.scene.paint(
+            let provider = sub_document_scenes.provider(frame);
+            let painted = self.scene.paint_with_sub_documents(
                 &mut parsed.document.base,
                 width,
                 height,
                 viewport.device_scale_factor.get(),
                 request.omit_background,
+                Some(&provider),
             );
             if resized {
                 parsed
@@ -6655,9 +6773,9 @@ mod messaging_tests {
         assert_eq!(frames[0].session_id, 7);
     }
 
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — an iframe's nested document is not composited into a captured frame yet, so only the iframe element's own box paints.
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — the content document is rendered in the iframe's content box, over the element's own background.
     #[test]
-    fn iframe_content_is_not_painted_into_screenshots_yet() {
+    fn iframe_content_paints_into_screenshots() {
         let mut engine = engine();
         engine
             .mount_frame(
@@ -6687,10 +6805,62 @@ mod messaging_tests {
         };
         assert_eq!(
             at(10, 10),
-            [255, 255, 0, 255],
-            "the iframe box must show the element background, not its red child document"
+            [255, 0, 0, 255],
+            "the child document's red body covers the iframe's yellow element background"
+        );
+        assert_eq!(
+            at(199, 99),
+            [255, 0, 0, 255],
+            "the child paints through the far corner of the content box"
         );
         assert_eq!(at(10, 120), [0, 255, 0, 255]);
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — a paint of the captured frame includes its nested documents, so a change in a child document is damage the screencast must report.
+    #[test]
+    fn a_child_frame_change_produces_a_screencast_frame() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/screencast-iframe",
+                    "<!doctype html><body style=\"margin:0\"><iframe style=\"border:0;width:64px;height:64px\" srcdoc=\"<!doctype html><body style='margin:0;background:#ff0000'></body>\"></iframe></body>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine.update_rendering();
+        engine
+            .start_screencast(&crate::ScreencastOptions {
+                session_id: 3,
+                format: crate::ScreencastFormat::Png,
+                max_width: None,
+                max_height: None,
+                every_nth_frame: std::num::NonZeroU32::MIN,
+            })
+            .expect("start screencast");
+        assert_eq!(
+            engine.take_screencast_frames().len(),
+            1,
+            "starting the screencast paints the page"
+        );
+        engine.screencast_frame_ack(3);
+        let child = engine
+            .frames
+            .keys()
+            .copied()
+            .find(|frame| *frame != FrameId::MAIN)
+            .expect("the iframe document");
+        engine
+            .eval_in(child, "document.body.style.background = '#00ff00'")
+            .expect("change the child document");
+        engine.update_rendering();
+        assert_eq!(
+            engine.take_screencast_frames().len(),
+            1,
+            "a change in the iframe document must produce a screencast frame"
+        );
     }
 
     #[test]
@@ -7676,6 +7846,226 @@ mod emulation_tests {
                  GeolocationPositionError.POSITION_UNAVAILABLE"
             ),
             "function:2"
+        );
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
+#[cfg(test)]
+mod paint_tests {
+    use super::{Engine, FrameId, Mount, ResponseHead};
+    use crate::ScreenshotRequest;
+    use crate::test_services::NullServices;
+    use std::sync::Arc;
+    use url::Url;
+
+    fn engine() -> Engine {
+        Engine::new(
+            Arc::new(NullServices::default()),
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        )
+    }
+
+    fn mount(engine: &mut Engine, body: &str) {
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &Mount {
+                    head: ResponseHead::local(
+                        Url::parse("https://example.test/").expect("URL"),
+                        Some("text/html".to_owned()),
+                        None,
+                    ),
+                    tab: crate::protocol::TabState::default(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .expect("mount");
+    }
+
+    fn settle(engine: &mut Engine) {
+        for _ in 0..5 {
+            let _ = engine.drain_ready();
+        }
+    }
+
+    fn evaluate(engine: &mut Engine, source: &str) {
+        engine.eval_in(FrameId::MAIN, source).expect("evaluate");
+    }
+
+    fn screenshot(engine: &mut Engine, width: u32, height: u32) -> crate::RgbaImage {
+        engine
+            .render_frame(
+                FrameId::MAIN,
+                &ScreenshotRequest {
+                    viewport_width: width,
+                    viewport_height: height,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
+            .expect("render")
+    }
+
+    fn pixel(image: &crate::RgbaImage, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * image.width + x) * 4) as usize;
+        image.data[offset..offset + 4]
+            .try_into()
+            .expect("one pixel")
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — the child document paints into the iframe's content box, between its borders.
+    #[test]
+    fn srcdoc_iframe_paints_the_child_document_inside_the_content_box() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0;background:rgb(255,255,255)\">\
+             <iframe style=\"border:10px solid rgb(255,255,0);width:100px;height:60px\" \
+             srcdoc=\"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 140, 100);
+        assert_eq!(pixel(&image, 5, 30), [255, 255, 0, 255], "left border");
+        assert_eq!(
+            pixel(&image, 50, 30),
+            [200, 0, 0, 255],
+            "the child body paints inside the iframe"
+        );
+        assert_eq!(pixel(&image, 110, 30), [255, 255, 0, 255], "right border");
+        assert_eq!(
+            pixel(&image, 50, 5),
+            [255, 255, 0, 255],
+            "top border covers the child at the edge"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a nested iframe's document is painted into its own content box, recursively.
+    #[test]
+    fn nested_iframes_paint_their_documents() {
+        let mut engine = engine();
+        let child = "<!doctype html><body style=\"margin:0;background:rgb(200,0,0)\">\
+             <iframe style=\"border:0;width:60px;height:40px\" srcdoc=\"<!doctype html><body style='margin:0;background:rgb(0,200,0)'></body>\"></iframe>\
+             </body>";
+        mount(
+            &mut engine,
+            &format!(
+                "<!doctype html><body style=\"margin:0;background:rgb(255,255,255)\">\
+                 <iframe style=\"border:0;width:120px;height:80px\" srcdoc=\"{}\"></iframe></body>",
+                child.replace('"', "&quot;")
+            ),
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 140, 100);
+        assert_eq!(
+            pixel(&image, 30, 20),
+            [0, 200, 0, 255],
+            "the grandchild paints inside the nested content box"
+        );
+        assert_eq!(
+            pixel(&image, 100, 60),
+            [200, 0, 0, 255],
+            "the child document paints around the nested iframe"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — the child has its own viewport scroll offset.
+    #[test]
+    fn iframe_paints_the_childs_scroll_offset() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0\">\
+             <iframe id=f style=\"border:0;width:100px;height:60px\" srcdoc=\"\
+             <!doctype html><body style='margin:0'>\
+             <div style='height:20px;background:rgb(0,200,0)'></div>\
+             <div style='height:180px;background:rgb(200,0,0)'></div>\
+             </body>\"></iframe></body>",
+        );
+        settle(&mut engine);
+        let before = screenshot(&mut engine, 100, 60);
+        assert_eq!(pixel(&before, 50, 10), [0, 200, 0, 255], "unscrolled top");
+        evaluate(
+            &mut engine,
+            "document.getElementById('f').contentWindow.scrollTo(0, 30)",
+        );
+        settle(&mut engine);
+        let after = screenshot(&mut engine, 100, 60);
+        assert_eq!(
+            pixel(&after, 50, 10),
+            [200, 0, 0, 255],
+            "the child viewport scrolls its own content"
+        );
+        assert_eq!(pixel(&after, 50, 50), [200, 0, 0, 255], "unscrolled bottom");
+    }
+
+    // https://drafts.csswg.org/css-overflow/#overflow-clip — an ancestor's clip clips the iframe's painted content.
+    #[test]
+    fn iframe_content_is_clipped_by_an_ancestor_overflow() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0;background:rgb(255,255,255)\">\
+             <div style=\"width:100px;height:40px;overflow:hidden\">\
+             <iframe style=\"display:block;border:0;width:100px;height:100px\" \
+             srcdoc=\"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe>\
+             </div></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 100, 100);
+        assert_eq!(pixel(&image, 50, 20), [200, 0, 0, 255], "inside the clip");
+        assert_eq!(
+            pixel(&image, 50, 60),
+            [255, 255, 255, 255],
+            "the clipped part of the child must not paint"
+        );
+    }
+
+    // https://drafts.csswg.org/css2/#propdef-visibility — a hidden iframe paints neither its box nor its child document.
+    #[test]
+    fn visibility_hidden_iframe_paints_nothing() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0;background:rgb(255,255,0)\">\
+             <iframe style=\"border:0;width:100px;height:60px;visibility:hidden\" \
+             srcdoc=\"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 100, 60);
+        assert_eq!(
+            pixel(&image, 50, 30),
+            [255, 255, 0, 255],
+            "the hidden iframe's child must not paint"
+        );
+    }
+
+    // https://drafts.csswg.org/css-viewport/#effective-zoom — a zoomed iframe lays its child out in unscaled CSS pixels and magnifies the painted scene.
+    #[test]
+    fn zoomed_iframe_scales_the_child_scene() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0\">\
+             <iframe style=\"border:0;width:10px;height:10px;zoom:2\" \
+             srcdoc=\"<!doctype html><body style='margin:0;background:rgb(0,200,0)'>\
+             <div style='width:5px;height:5px;background:rgb(200,0,0)'></div></body>\"></iframe></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 40, 40);
+        assert_eq!(
+            pixel(&image, 7, 7),
+            [200, 0, 0, 255],
+            "the 5px child box covers 10 device pixels at zoom 2"
+        );
+        assert_eq!(
+            pixel(&image, 15, 15),
+            [0, 200, 0, 255],
+            "the child viewport itself is 20 device pixels wide"
         );
     }
 }

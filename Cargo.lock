@@ -4101,6 +4101,7 @@ dependencies = [
  "logging",
  "native-tls",
  "net",
+ "png",
  "rustix",
  "serde",
  "serde_json",

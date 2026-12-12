@@ -5,11 +5,10 @@ use crate::protocol::{FrameId, ScreencastFrame, ScreencastMetadata, ScreencastOp
 
 use super::Engine;
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — everything a paint reads: the tree geometry (style, layout, scroll, animation, decoded images) and the canvas bitmaps, which change without a style or layout pass.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — everything a paint reads: the tree geometry (style, layout, scroll, animation, decoded images) and the canvas bitmaps, which change without a style or layout pass. A capture paints the main document and every nested document inside it, so each painted frame contributes its own pair.
+#[derive(Clone, PartialEq, Eq)]
 struct PaintGeneration {
-    geometry: u64,
-    canvas: u64,
+    frames: Vec<(FrameId, u64, u64)>,
 }
 
 pub(crate) struct Screencast {
@@ -89,13 +88,32 @@ impl Engine {
     }
 
     fn paint_generation(&self) -> Option<PaintGeneration> {
-        let document = self.frames.get(&FrameId::MAIN)?;
-        let world = document.world();
-        let world = world.borrow();
-        let parsed = world.main_document()?;
+        let main = self.frames.get(&FrameId::MAIN)?;
+        {
+            let world = main.world();
+            let world = world.borrow();
+            world.main_document()?;
+        }
+        let mut frames = self.contained_frames(FrameId::MAIN);
+        frames.sort_unstable_by_key(|frame| frame.get());
+        let mut generations = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let Some(document) = self.frames.get(&frame) else {
+                continue;
+            };
+            let world = document.world();
+            let world = world.borrow();
+            let Some(parsed) = world.main_document() else {
+                continue;
+            };
+            generations.push((
+                frame,
+                parsed.document.base.tree().geometry_generation(),
+                world.canvas_generation(),
+            ));
+        }
         Some(PaintGeneration {
-            geometry: parsed.document.base.tree().geometry_generation(),
-            canvas: world.canvas_generation(),
+            frames: generations,
         })
     }
 
