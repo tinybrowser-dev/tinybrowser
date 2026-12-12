@@ -169,8 +169,6 @@ pub(crate) struct ExtensionApi {
     actions: ExtensionActionState,
     // https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — invoking the action grants one tab's origin until that tab navigates elsewhere.
     active_tabs: Mutex<BTreeMap<(ExtensionId, TabId), String>>,
-    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a sender in a tab carries that tab, read from the browser registry attached after the context opens.
-    tabs: std::sync::OnceLock<TabRegistry>,
 }
 
 impl Drop for ExtensionApi {
@@ -231,7 +229,6 @@ impl ExtensionApi {
             test_events,
             actions: ExtensionActionState::default(),
             active_tabs: Mutex::new(BTreeMap::new()),
-            tabs: std::sync::OnceLock::new(),
         });
         api.spawn_alarm_loop();
         Ok(api)
@@ -406,7 +403,6 @@ impl ExtensionApi {
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#events — every installed extension receives the change it is allowed to read.
     pub(crate) fn attach_tabs(self: &Arc<Self>, tabs: &TabRegistry) {
-        let _ = self.tabs.set(tabs.clone());
         let api = Arc::downgrade(self);
         let mut changes = tabs.changes();
         rt::spawn(async move {
@@ -535,29 +531,12 @@ impl ExtensionApi {
             .pending_url
             .as_ref()
             .is_some_and(|pending| self.tab_url_visible(extension, &granted, snapshot, pending));
-        Tab {
-            id: i64::try_from(snapshot.id.get()).unwrap_or(i64::MAX),
-            index: snapshot.index,
-            window_id: snapshot.window_id,
-            opener_tab_id: snapshot.opener_tab_id,
-            active: snapshot.active,
-            highlighted: snapshot.highlighted,
-            pinned: snapshot.pinned,
-            audible: snapshot.audible,
-            muted: snapshot.muted,
-            frozen: snapshot.frozen,
-            discarded: snapshot.discarded,
-            auto_discardable: snapshot.auto_discardable,
-            group_id: snapshot.group_id,
-            status: snapshot.status,
-            incognito: snapshot.incognito,
-            url: url_visible.then(|| snapshot.url.clone()),
-            pending_url: pending_visible
-                .then(|| snapshot.pending_url.clone())
-                .flatten(),
-            title: url_visible.then(|| snapshot.title.clone()),
-            favicon_url: url_visible.then(|| snapshot.favicon_url.clone()).flatten(),
-        }
+        tab_view_unscrubbed(snapshot, url_visible, pending_visible)
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/messaging/chrome_messaging_delegate.cc — MaybeGetTabInfo creates the sender tab with kDontScrubTab so the extension can validate who messages it.
+    fn sender_tab_view(snapshot: &TabSnapshot) -> Tab {
+        tab_view_unscrubbed(snapshot, true, true)
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/tabs/tabs_api.cc — "title" and "url" are privileged data, readable only through the tabs permission, a matching host permission, or an activeTab grant.
@@ -2532,8 +2511,8 @@ impl ExtensionApi {
             .tab
             .map(TabId::new)
             .filter(|tab| self.actions.tied_tab(*tab).is_none())
-            .and_then(|tab| self.tabs.get()?.snapshot(tab))
-            .map(|snapshot| self.tab_view(caller.extension, &snapshot));
+            .and_then(|tab| self.tabs.snapshot(tab))
+            .map(|snapshot| Self::sender_tab_view(&snapshot));
         MessageSender {
             id: caller.extension,
             url: caller.url.clone(),
@@ -3057,9 +3036,8 @@ impl ExtensionApi {
             };
         }
         // https://developer.chrome.com/docs/extensions/reference/api/permissions#event-onAdded — the event names the permissions that were just added.
-        let event = ExtensionApiEvent::Permissions(PermissionsApiEvent::Added {
-            permissions: added,
-        });
+        let event =
+            ExtensionApiEvent::Permissions(PermissionsApiEvent::Added { permissions: added });
         let _delivered = self.broadcast(extension, None, &event);
         ExtensionApiReply::Value(StructuredValue::Bool(true))
     }
@@ -4203,6 +4181,32 @@ fn content_script_allows(call: &ExtensionApiCall) -> bool {
         | ExtensionApiCall::TabGroups(_)
         | ExtensionApiCall::Windows(_)
         | ExtensionApiCall::Commands(_) => false,
+    }
+}
+
+fn tab_view_unscrubbed(snapshot: &TabSnapshot, url_visible: bool, pending_visible: bool) -> Tab {
+    Tab {
+        id: i64::try_from(snapshot.id.get()).unwrap_or(i64::MAX),
+        index: snapshot.index,
+        window_id: snapshot.window_id,
+        opener_tab_id: snapshot.opener_tab_id,
+        active: snapshot.active,
+        highlighted: snapshot.highlighted,
+        pinned: snapshot.pinned,
+        audible: snapshot.audible,
+        muted: snapshot.muted,
+        frozen: snapshot.frozen,
+        discarded: snapshot.discarded,
+        auto_discardable: snapshot.auto_discardable,
+        group_id: snapshot.group_id,
+        status: snapshot.status,
+        incognito: snapshot.incognito,
+        url: url_visible.then(|| snapshot.url.clone()),
+        pending_url: pending_visible
+            .then(|| snapshot.pending_url.clone())
+            .flatten(),
+        title: url_visible.then(|| snapshot.title.clone()),
+        favicon_url: url_visible.then(|| snapshot.favicon_url.clone()).flatten(),
     }
 }
 
