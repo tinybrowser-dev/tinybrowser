@@ -152,6 +152,8 @@ export type {
 
 export { CdpAdapter, CdpSession } from "./cdp.js";
 export type { CdpAdapterHost } from "./cdp.js";
+export { createCdpSocket } from "./cdp-socket.js";
+export type { CdpSocketHost } from "./cdp-socket.js";
 export { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
 export type { WebDriverAdapterHost } from "./webdriver.js";
 export type {

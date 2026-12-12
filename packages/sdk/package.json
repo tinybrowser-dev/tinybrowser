@@ -1,0 +1,64 @@
+{
+  "name": "@tinybrowser/sdk",
+  "version": "0.0.20",
+  "description": "Typed Chrome DevTools Protocol clients for tinybrowser, as an Effect service and a Promise wrapper.",
+  "license": "MIT",
+  "funding": [
+    {
+      "type": "github",
+      "url": "https://github.com/sponsors/ericc-ch"
+    },
+    {
+      "type": "ko-fi",
+      "url": "https://ko-fi.com/ericc_ch"
+    }
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tinybrowser-dev/tinybrowser.git"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist/",
+    "README.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./promise": {
+      "types": "./dist/promise/index.d.ts",
+      "import": "./dist/promise/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "generate": "bun run scripts/generate.ts",
+    "check:generated": "bun run scripts/check-generated.ts",
+    "test": "bun test --path-ignore-patterns 'test/live-wasm.test.ts'",
+    "test:live": "bun test test/live-wasm.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "bun run check:generated && bun run typecheck && bun run test",
+    "check:ci": "tsc -p tsconfig.ci.json && bun test --path-ignore-patterns 'test/live-wasm.test.ts'"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.1"
+  },
+  "devDependencies": {
+    "@tinybrowser/wasm": "workspace:*",
+    "bun-types": "^1.4.5",
+    "effect": "4.2.1",
+    "typescript": "7.1.0-beta"
+  }
+}

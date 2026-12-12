@@ -121,19 +121,26 @@ jobs:
           ' Cargo.toml)"
           cli_version="$(node -p "require('./packages/cli/package.json').version")"
           wasm_version="$(node -p "require('./packages/wasm/package.json').version")"
+          sdk_version="$(node -p "require('./packages/sdk/package.json').version")"
           executor_wasm="$(node -p "require('./apps/executor/package.json').dependencies['@tinybrowser/wasm'] || ''")"
           if [[ -z "$cargo_version" ]]; then
             echo "::error::Cargo.toml has no [workspace.package] version"
             exit 1
           fi
-          if [[ "$cli_version" != "$cargo_version" || "$wasm_version" != "$cargo_version" || "$executor_wasm" != "^$cargo_version" ]]; then
-            echo "::error::version mismatch: Cargo.toml $cargo_version, packages/cli $cli_version, packages/wasm $wasm_version, apps/executor @tinybrowser/wasm=$executor_wasm; bump all four together"
+          if [[ "$cli_version" != "$cargo_version" || "$wasm_version" != "$cargo_version" || "$sdk_version" != "$cargo_version" || "$executor_wasm" != "^$cargo_version" ]]; then
+            echo "::error::version mismatch: Cargo.toml $cargo_version, packages/cli $cli_version, packages/wasm $wasm_version, packages/sdk $sdk_version, apps/executor @tinybrowser/wasm=$executor_wasm; bump all of them together"
             exit 1
           fi
       - name: CLI tests
         run: node --test packages/cli/test/cli.test.mjs
       - name: Wasm package check
         working-directory: packages/wasm
+        run: bun run check:ci
+      - name: SDK generated protocol check
+        working-directory: packages/sdk
+        run: bun run check:generated
+      - name: SDK package check
+        working-directory: packages/sdk
         run: bun run check:ci
       - name: Executor tests
         working-directory: apps/executor

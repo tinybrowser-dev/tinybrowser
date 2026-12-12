@@ -7,11 +7,14 @@
     "build:wasm": "bun run --cwd packages/wasm build",
     "check:wasm": "bun run --cwd packages/wasm check",
     "check:wasm:ci": "bun run --cwd packages/wasm check:ci",
+    "build:sdk": "bun run --cwd packages/sdk build",
+    "check:sdk": "bun run --cwd packages/sdk check",
+    "check:sdk:ci": "bun run --cwd packages/sdk check:generated && bun run --cwd packages/sdk check:ci",
     "test:executor": "bun run --cwd apps/executor test",
     "typecheck:executor": "bun run --cwd apps/executor typecheck",
     "check:website": "bun run --cwd apps/website check",
     "dev:website": "bun run --cwd apps/website dev",
     "build:website": "bun run --cwd apps/website build",
-    "test": "bun run test:cli && bun run check:wasm:ci && bun run test:executor"
+    "test": "bun run test:cli && bun run check:wasm:ci && bun run check:sdk:ci && bun run test:executor"
   }
 }

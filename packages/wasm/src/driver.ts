@@ -1,3 +1,5 @@
+import type { Socket as CdpSocket } from "effect/socket/Socket";
+
 import {
   cookieFromWit,
   decodeDomString,
@@ -7,6 +9,7 @@ import {
   tabStateToWit,
 } from "./state.js";
 import { CdpAdapter, CdpSession } from "./cdp.js";
+import { createCdpSocket } from "./cdp-socket.js";
 import { BrowserDisposedError, DomNodeError, resourceDispose } from "./types.js";
 import type {
   AxNode,
@@ -782,6 +785,11 @@ export class TinyBrowser {
   createCdpSession(targetTab?: bigint): CdpSession {
     this.#assertLive();
     return new CdpSession(this.#protocolSurface().createCdpSession(targetTab));
+  }
+
+  cdpSocket(targetTab?: bigint): CdpSocket {
+    this.#assertLive();
+    return createCdpSocket(this, targetTab);
   }
 
   createWebDriverSession(wsBaseUrl?: string): WebDriverCore {
