@@ -158,6 +158,7 @@ pub(crate) struct PersistedDnr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StaticRulesetLoad {
     ValidateAll,
+    #[cfg(not(target_family = "wasm"))]
     EnabledOnly,
 }
 
