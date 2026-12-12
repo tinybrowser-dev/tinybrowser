@@ -163,7 +163,7 @@ impl ExtensionEventHub {
                 if Some(listener.assignment) == source {
                     continue;
                 }
-                let receives = match (receivers, listener.kind) {
+                let accepts = match (receivers, listener.kind) {
                     (Receivers::Every, _)
                     | (Receivers::ExtensionContexts, ExtensionListenerKind::ExtensionContext) => {
                         true
@@ -178,7 +178,7 @@ impl ExtensionEventHub {
                         ExtensionListenerKind::ExtensionContext,
                     ) => false,
                 };
-                if !receives {
+                if !accepts {
                     continue;
                 }
                 delivered += 1;

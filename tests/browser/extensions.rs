@@ -629,10 +629,19 @@ fn web_store_reachable() -> bool {
         .any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok())
 }
 
+const UBOL: &str = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+
+struct Ubol {
+    client: cdp::Client,
+    server: TestServer,
+    tab: String,
+    web: String,
+    page_url: String,
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — uBlock Origin Lite installs from the Web Store, its rules block an ad request, its complete mode hides a generic ad element, and its popup turns filtering off for the site.
 #[test]
 fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
-    const UBOL: &str = "ddkjiahejlhfcafbddmgiahcphecmpfh";
     if !web_store_reachable() {
         eprintln!(
             "skipping the live uBlock Origin Lite test: clients2.google.com:443 is unreachable"
@@ -640,8 +649,15 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
         return;
     }
     let mut fixture = Fixture::new("tinybrowser-extension-ubol");
+    let mut run = ubol_start(&mut fixture);
+    ubol_ad_blocked(&mut run);
+    let popup = ubol_enable_complete(&mut run);
+    ubol_turn_off(&mut run, &popup);
+}
+
+fn ubol_start(fixture: &mut Fixture) -> Ubol {
     let install = run_cli(
-        &fixture,
+        fixture,
         &[
             "extension",
             "install",
@@ -710,25 +726,37 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
         .expect("navigate");
     crate::fixture::wait_for_load(&mut client, &web, Duration::from_secs(15));
 
+    Ubol {
+        client,
+        server,
+        tab,
+        web,
+        page_url,
+    }
+}
+
+fn ubol_ad_blocked(run: &mut Ubol) {
     let ad = poll_until("the uBlock Origin Lite ad request outcome", || {
         let value = evaluate(
-            &mut client,
-            &web,
+            &mut run.client,
+            &run.web,
             "document.documentElement.dataset.ad || ''",
         );
         (value.as_str() == Some("blocked")).then_some(value)
     });
     assert_eq!(ad, json!("blocked"), "uBOL never blocked the ad script");
     assert_eq!(
-        server.history("/ads.js").len(),
+        run.server.history("/ads.js").len(),
         0,
         "the blocked ad script reached the network"
     );
+}
 
-    let (_, popup) = trigger_popup(&mut client, UBOL, &tab);
+fn ubol_enable_complete(run: &mut Ubol) -> String {
+    let (_, popup) = trigger_popup(&mut run.client, UBOL, &run.tab);
     let level = poll_until("the uBlock Origin Lite popup toggle", || {
         let value = evaluate(
-            &mut client,
+            &mut run.client,
             &popup,
             "(() => { const s = document.querySelector('.filteringModeSlider'); return s ? s.dataset.level : null; })()",
         );
@@ -740,7 +768,7 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
     );
     assert_eq!(
         evaluate(
-            &mut client,
+            &mut run.client,
             &popup,
             "document.querySelector('#hostname').textContent"
         ),
@@ -748,10 +776,10 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
         "the popup did not show the site"
     );
 
-    click_popup_level(&mut client, &popup, 3);
+    click_popup_level(&mut run.client, &popup, 3);
     poll_until("uBlock Origin Lite complete filtering", || {
         let value = evaluate(
-            &mut client,
+            &mut run.client,
             &popup,
             "chrome.runtime.sendMessage({ what: 'getFilteringMode', hostname: '127.0.0.1' })",
         );
@@ -760,7 +788,7 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
     // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-registerContentScripts — uBOL injects cosmetic filters through a registered content script, so wait for the registration before loading the page.
     poll_until("uBlock Origin Lite registered content scripts", || {
         let value = evaluate(
-            &mut client,
+            &mut run.client,
             &popup,
             "chrome.runtime.sendMessage({ what: 'getRegisteredContentScripts' })",
         );
@@ -769,10 +797,10 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
             .is_some_and(|scripts| scripts.contains(&json!("css-generic-some")))
             .then_some(value)
     });
-    let filtered = load_page(&mut client, &page_url, Duration::from_secs(15));
+    let filtered = load_page(&mut run.client, &run.page_url, Duration::from_secs(15));
     assert_eq!(
         evaluate(
-            &mut client,
+            &mut run.client,
             &filtered,
             "document.documentElement.dataset.ad"
         ),
@@ -781,19 +809,22 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
     );
     poll_until("the uBlock Origin Lite cosmetic filter", || {
         let value = evaluate(
-            &mut client,
+            &mut run.client,
             &filtered,
             "getComputedStyle(document.getElementById('ad-banner-1')).display",
         );
         (value == json!("none")).then_some(value)
     });
+    popup
+}
 
-    let requested = server.history("/ads.js").len();
-    click_popup_level(&mut client, &popup, 0);
+fn ubol_turn_off(run: &mut Ubol, popup: &str) {
+    let requested = run.server.history("/ads.js").len();
+    click_popup_level(&mut run.client, popup, 0);
     poll_until("uBlock Origin Lite filtering off for the site", || {
         let value = evaluate(
-            &mut client,
-            &popup,
+            &mut run.client,
+            popup,
             "chrome.runtime.sendMessage({ what: 'getFilteringMode', hostname: '127.0.0.1' })",
         );
         (value == json!(0)).then_some(value)
@@ -803,8 +834,8 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
         "uBlock Origin Lite to drop the site's cosmetic injector",
         || {
             let value = evaluate(
-                &mut client,
-                &popup,
+                &mut run.client,
+                popup,
                 "chrome.runtime.sendMessage({ what: 'getRegisteredContentScripts' })",
             );
             value
@@ -813,10 +844,10 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
                 .then_some(value)
         },
     );
-    let unfiltered = load_page(&mut client, &page_url, Duration::from_secs(15));
+    let unfiltered = load_page(&mut run.client, &run.page_url, Duration::from_secs(15));
     let ad = poll_until("the unfiltered ad request", || {
         let value = evaluate(
-            &mut client,
+            &mut run.client,
             &unfiltered,
             "document.documentElement.dataset.ad",
         );
@@ -828,12 +859,12 @@ fn ublock_origin_lite_blocks_ads_hides_elements_and_disables_the_site() {
         "the ad still failed after filtering was off"
     );
     assert!(
-        server.history("/ads.js").len() > requested,
+        run.server.history("/ads.js").len() > requested,
         "the unfiltered ad script never reached the network"
     );
     assert_ne!(
         evaluate(
-            &mut client,
+            &mut run.client,
             &unfiltered,
             "getComputedStyle(document.getElementById('ad-banner-1')).display"
         ),
@@ -1470,13 +1501,8 @@ fn declarative_allow_all_requests_rules_allow_a_frames_subresources() {
     let page = format!("http://{}/page", server.address());
     let host = server.address().ip().to_string();
 
-    let blocked = load_page(&mut client, &page, Duration::from_secs(10));
     assert_eq!(
-        evaluate(
-            &mut client,
-            &blocked,
-            "document.documentElement.dataset.blocked || 'blocked'"
-        ),
+        allow_all_page_state(&mut client, &page),
         json!("blocked"),
         "the static rule blocks the script"
     );
@@ -1497,13 +1523,8 @@ fn declarative_allow_all_requests_rules_allow_a_frames_subresources() {
     );
     assert_eq!(added, json!("ok"), "the allow-all rule was rejected");
 
-    let allowed = load_page(&mut client, &page, Duration::from_secs(10));
     assert_eq!(
-        evaluate(
-            &mut client,
-            &allowed,
-            "document.documentElement.dataset.blocked || 'blocked'"
-        ),
+        allow_all_page_state(&mut client, &page),
         json!("loaded"),
         "the frame's allow list did not reach its script request"
     );
@@ -1518,13 +1539,8 @@ fn declarative_allow_all_requests_rules_allow_a_frames_subresources() {
         &popup,
         "chrome.declarativeNetRequest.updateDynamicRules({removeRuleIds: [1]})",
     );
-    let blocked = load_page(&mut client, &page, Duration::from_secs(10));
     assert_eq!(
-        evaluate(
-            &mut client,
-            &blocked,
-            "document.documentElement.dataset.blocked || 'blocked'"
-        ),
+        allow_all_page_state(&mut client, &page),
         json!("blocked"),
         "removing the allow-all rule restores the block"
     );
@@ -1533,6 +1549,15 @@ fn declarative_allow_all_requests_rules_allow_a_frames_subresources() {
         1,
         "the script loaded again after the allow-all rule was removed"
     );
+}
+
+fn allow_all_page_state(client: &mut cdp::Client, page: &str) -> serde_json::Value {
+    let session = load_page(client, page, Duration::from_secs(10));
+    evaluate(
+        client,
+        &session,
+        "document.documentElement.dataset.blocked || 'blocked'",
+    )
 }
 
 fn write_allow_all_extension(root: &Path) {

@@ -2951,7 +2951,7 @@ impl ExtensionApi {
             PermissionsApiCall::Request {
                 requested,
                 user_gesture,
-            } => self.request_permissions(caller.extension, requested, user_gesture),
+            } => self.request_permissions(caller.extension, &requested, user_gesture),
             PermissionsApiCall::Remove { requested } => {
                 self.remove_permissions(caller.extension, &requested)
             }
@@ -2962,7 +2962,7 @@ impl ExtensionApi {
     fn request_permissions(
         &self,
         extension: ExtensionId,
-        requested: PermissionsSet,
+        requested: &PermissionsSet,
         user_gesture: bool,
     ) -> ExtensionApiReply {
         if !user_gesture {
