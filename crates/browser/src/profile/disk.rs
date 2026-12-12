@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use net::{Cookie, CookieDomain, SameSite, Site};
@@ -23,6 +24,10 @@ const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v2";
 const EXTENSION_STORAGE_VERSION: &str = "tinybrowser-extension-storage-v1";
 const EXTENSION_PREFS_VERSION: &str = "tinybrowser-extension-prefs-v1";
 static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html — a record lock belongs to the process, so a forked child never inherits the profile lock; this registry keeps the same process from opening one profile twice.
+static OPEN_PROFILES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 impl ProfileStorage for ProfileStore {
     fn load_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
@@ -79,8 +84,35 @@ impl ProfileStorage for ProfileStore {
 
 pub(crate) struct ProfileStore {
     root: PathBuf,
-    _lock: File,
+    lock: Option<File>,
     disk: Mutex<()>,
+}
+
+impl Drop for ProfileStore {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        OPEN_PROFILES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.root);
+    }
+}
+
+fn open_lock(root: &Path) -> io::Result<File> {
+    let lock = private_fs::file_options()
+        .create(true)
+        .open(root.join("lock"))?;
+    #[cfg(unix)]
+    match rustix::fs::fcntl_lock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::ACCESS) => {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(not(unix))]
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
 }
 
 impl ProfileStore {
@@ -90,13 +122,27 @@ impl ProfileStore {
             .join("profiles")
             .join(profile.name().as_str());
         private_fs::create_dir(&root)?;
-        let lock = private_fs::file_options()
-            .create(true)
-            .open(root.join("lock"))?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let root = fs::canonicalize(root)?;
+        if !OPEN_PROFILES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root.clone())
+        {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let lock = match open_lock(&root) {
+            Ok(lock) => lock,
+            Err(error) => {
+                OPEN_PROFILES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&root);
+                return Err(error);
+            }
+        };
         Ok(Self {
             root,
-            _lock: lock,
+            lock: Some(lock),
             disk: Mutex::new(()),
         })
     }
@@ -910,6 +956,18 @@ mod tests {
             lifetime,
             source: ExtensionSourceKind::Unpacked,
         }
+    }
+
+    #[test]
+    fn one_profile_is_open_once_per_process() {
+        let temp = TempDir::new("profile-once");
+        let first = store(&temp);
+        let error = ProfileStore::open_in(temp.path(), &Profile::default_named())
+            .err()
+            .expect("a second open is refused");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        drop(first);
+        store(&temp);
     }
 
     #[test]

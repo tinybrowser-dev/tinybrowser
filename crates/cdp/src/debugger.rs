@@ -51,6 +51,7 @@ enum Step {
     Command(Option<Command>),
     Messages(Vec<String>),
     Lifecycle(Result<BrowserLifecycleEvent, tokio::sync::broadcast::error::RecvError>),
+    Closed,
 }
 
 impl DebuggerTransport for CdpDebuggerTransport {
@@ -301,10 +302,12 @@ async fn session_loop(
             command = commands.recv() => Step::Command(command),
             messages = session.wait() => Step::Messages(messages),
             event = lifecycle.recv() => Step::Lifecycle(event),
+            () = browser.wait_closed() => Step::Closed,
         };
         match step {
             Step::Control(None | Some(Control::Close))
             | Step::Command(None)
+            | Step::Closed
             | Step::Lifecycle(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                 return Ending::Closed;
             }

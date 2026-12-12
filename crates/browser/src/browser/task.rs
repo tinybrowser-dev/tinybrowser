@@ -1774,6 +1774,7 @@ impl BrowserTask {
             }
             let _ = rt::timeout(remaining, task.shutdown()).await;
         }
+        self.context.extension_api().detach_debugger_transport();
         // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — a running service worker holds its renderer assignment, so shutdown stops the workers before the renderers, whatever the tab deadline spent.
         self.context.shutdown_service_workers();
         let remaining = deadline.saturating_duration_since(Instant::now());

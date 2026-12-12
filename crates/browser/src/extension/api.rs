@@ -170,6 +170,12 @@ pub(crate) struct ExtensionApi {
     active_tabs: Mutex<BTreeMap<(ExtensionId, TabId), String>>,
 }
 
+impl Drop for ExtensionApi {
+    fn drop(&mut self) {
+        self.alarm_wake.notify_one();
+    }
+}
+
 impl ExtensionApi {
     #[expect(
         clippy::too_many_arguments,
@@ -246,6 +252,15 @@ impl ExtensionApi {
     // https://developer.chrome.com/docs/extensions/reference/api/debugger — the CDP transport lives outside this crate so the browser keeps owning the extension-facing checks.
     pub(crate) fn attach_debugger_transport(&self, transport: Arc<dyn super::DebuggerTransport>) {
         *self.debugger.lock().unwrap_or_else(PoisonError::into_inner) = Some(transport);
+    }
+
+    pub(crate) fn detach_debugger_transport(&self) {
+        let transport = self
+            .debugger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(transport);
     }
 
     fn debugger_transport(&self) -> Option<Arc<dyn super::DebuggerTransport>> {
@@ -387,10 +402,13 @@ impl ExtensionApi {
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#events — every installed extension receives the change it is allowed to read.
     pub(crate) fn attach_tabs(self: &Arc<Self>, tabs: &TabRegistry) {
-        let api = Arc::clone(self);
+        let api = Arc::downgrade(self);
         let mut changes = tabs.changes();
         rt::spawn(async move {
             while let Ok(change) = changes.recv().await {
+                let Some(api) = api.upgrade() else {
+                    return;
+                };
                 api.publish_tab_change(&change);
             }
         });
@@ -2807,10 +2825,8 @@ impl ExtensionApi {
         let wake = Arc::clone(&self.alarm_wake);
         rt::spawn(async move {
             loop {
-                let Some(api) = weak.upgrade() else {
-                    return;
-                };
-                match api.next_alarm_deadline() {
+                let deadline = weak.upgrade().and_then(|api| api.next_alarm_deadline());
+                match deadline {
                     Some(deadline) => {
                         tokio::select! {
                             () = rt::sleep_until(deadline) => {}
@@ -2819,11 +2835,10 @@ impl ExtensionApi {
                     }
                     None => wake.notified().await,
                 }
-                if let Some(api) = weak.upgrade() {
-                    api.fire_due();
-                } else {
+                let Some(api) = weak.upgrade() else {
                     return;
-                }
+                };
+                api.fire_due();
             }
         });
     }
