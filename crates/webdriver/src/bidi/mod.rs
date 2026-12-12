@@ -732,10 +732,14 @@ async fn forward_tab_events(
 ) {
     // https://w3c.github.io/webdriver-bidi/#module-log — a dedicated worker keeps log serialization off the tab event loop.
     let (log_tx, log_rx) = mpsc::unbounded_channel();
-    let worker = log::forward_log_entries(Arc::clone(state), tab.clone(), log_rx);
-    let forwarder = forward_tab_event_loop(state, tab_id, &tab, rx, cancel, log_tx);
-    tokio::pin!(worker);
-    tokio::pin!(forwarder);
+    let worker: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(log::forward_log_entries(
+        Arc::clone(state),
+        tab.clone(),
+        log_rx,
+    ));
+    let forwarder: Pin<Box<dyn Future<Output = ()> + Send + '_>> = Box::pin(
+        forward_tab_event_loop(state, tab_id, &tab, rx, cancel, log_tx),
+    );
     tokio::select! {
         () = forwarder => {}
         () = worker => {}

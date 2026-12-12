@@ -45,7 +45,7 @@ pub use test::{ExtensionTestConfig, ExtensionTestEvent};
 pub(crate) use api::{
     ExtensionApi, ExtensionCaller, ExtensionContextKind, StorageData, extension_url,
 };
-pub(crate) use debugger::ExtensionDebuggerSink;
+pub(crate) use debugger::{DebuggerClient, ExtensionDebuggerSink};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use dnr::ExtensionDnr;
 pub(crate) use events::ExtensionEventSubscription;

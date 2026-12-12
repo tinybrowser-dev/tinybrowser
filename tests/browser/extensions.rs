@@ -64,6 +64,28 @@ fn try_install_with(
     files: FileMap,
     granted: GrantedPermissions,
 ) -> Result<ExtensionId, ExtensionInstallError> {
+    try_install_all(
+        fixture,
+        vec![UnpackedInstall {
+            root: ROOT,
+            files,
+            granted,
+        }],
+    )
+    .pop()
+    .expect("one install result")
+}
+
+struct UnpackedInstall {
+    root: &'static str,
+    files: FileMap,
+    granted: GrantedPermissions,
+}
+
+fn try_install_all(
+    fixture: &Fixture,
+    installs: Vec<UnpackedInstall>,
+) -> Vec<Result<ExtensionId, ExtensionInstallError>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -89,14 +111,19 @@ fn try_install_with(
             extension_test: false,
         })
         .expect("browser");
-        let source = ExtensionInstallSource::UnpackedFiles {
-            root_path_for_id: UnpackedRootPath::new(ROOT.into()).expect("root"),
-            files,
-        };
-        let installed = browser
-            .handle()
-            .install_extension(source, granted, InstallLifetime::Persistent)
-            .await;
+        let mut installed = Vec::with_capacity(installs.len());
+        for install in installs {
+            let source = ExtensionInstallSource::UnpackedFiles {
+                root_path_for_id: UnpackedRootPath::new(install.root.into()).expect("root"),
+                files: install.files,
+            };
+            installed.push(
+                browser
+                    .handle()
+                    .install_extension(source, install.granted, InstallLifetime::Persistent)
+                    .await,
+            );
+        }
         browser.close().await.expect("close");
         installed
     });
@@ -3704,6 +3731,247 @@ fn the_debugger_namespace_drives_a_tab_through_the_protocol() {
         "(async () => await chrome.debugger.attach({tabId: 999999}, '1.3').then(() => null, error => error.message))()",
     );
     assert_eq!(missing, json!("No tab with given id 999999."));
+}
+
+const OTHER_ROOT: &str = "/tmp/tinybrowser-e2e-extension-other";
+
+fn other_extension_files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Other Extension", "version": "1.0",
+            "permissions": ["storage"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Other page</title>",
+    );
+    files
+}
+
+struct AttachedDebugger {
+    client: cdp::Client,
+    web: String,
+    web_session: String,
+    extension: String,
+    other: ExtensionId,
+    tab_id: i64,
+    _server: TestServer,
+    _fixture: Fixture,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger — one extension attaches to an ordinary page while a second extension is installed beside it.
+fn attach_debugger_beside_another_extension(name: &str) -> AttachedDebugger {
+    let mut fixture = Fixture::new(name);
+    let installed: Vec<ExtensionId> = try_install_all(
+        &fixture,
+        vec![
+            UnpackedInstall {
+                root: ROOT,
+                files: debugger_files(),
+                granted: GrantedPermissions::new([Permission::Debugger], []),
+            },
+            UnpackedInstall {
+                root: OTHER_ROOT,
+                files: other_extension_files(),
+                granted: GrantedPermissions::new([Permission::Storage], []),
+            },
+        ],
+    )
+    .into_iter()
+    .map(|installed| installed.expect("install"))
+    .collect();
+    let [id, other] = installed[..] else {
+        panic!("two installs answer two ids: {installed:?}");
+    };
+    assert_ne!(id, other, "the two extensions have their own ids");
+    fixture.spawn_daemon_args(&["--no-sandbox"], &[]);
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>Debug target</title>"),
+        )],
+        None,
+    );
+    let web = format!("http://{}/", server.address());
+    let web_session = load_page(&mut client, &web, Duration::from_secs(10));
+    let extension = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let targets = evaluate(
+        &mut client,
+        &extension,
+        "(async () => await chrome.debugger.getTargets())()",
+    );
+    let tab_id = targets
+        .as_array()
+        .expect("target list")
+        .iter()
+        .find(|target| target["url"].as_str() == Some(web.as_str()))
+        .and_then(|target| target["tabId"].as_i64())
+        .expect("the page target");
+    let attached = evaluate(
+        &mut client,
+        &extension,
+        &format!(
+            r"(async () => {{
+  globalThis.__detached = [];
+  chrome.debugger.onDetach.addListener((source, reason) => globalThis.__detached.push({{source, reason}}));
+  return await chrome.debugger.attach({{tabId: {tab_id}}}, '1.3');
+}})()"
+        ),
+    );
+    assert_eq!(attached, json!({}));
+    AttachedDebugger {
+        _fixture: fixture,
+        client,
+        web,
+        web_session,
+        extension,
+        other,
+        tab_id,
+        _server: server,
+    }
+}
+
+impl AttachedDebugger {
+    fn send_command(&mut self, method: &str, params: &serde_json::Value) -> serde_json::Value {
+        evaluate(
+            &mut self.client,
+            &self.extension,
+            &format!(
+                r"(async () => await chrome.debugger.sendCommand({{tabId: {}}}, {}, {})
+                    .then(result => ({{result}}), error => ({{error: error.message}})))()",
+                self.tab_id,
+                json!(method),
+                params,
+            ),
+        )
+    }
+
+    fn wait_for_detach(&mut self) -> serde_json::Value {
+        let client = &mut self.client;
+        let extension = self.extension.as_str();
+        poll_until("chrome.debugger.onDetach", || {
+            let detached = evaluate(client, extension, "globalThis.__detached");
+            detached
+                .as_array()
+                .is_some_and(|events| !events.is_empty())
+                .then_some(detached)
+        })
+    }
+
+    fn assert_still_attached(&mut self) {
+        let href = self.send_command(
+            "Runtime.evaluate",
+            &json!({"expression": "location.href", "returnByValue": true}),
+        );
+        assert_eq!(
+            href["result"]["result"]["value"],
+            json!(self.web),
+            "the session stays on the page it was allowed to debug: {href}"
+        );
+        assert_eq!(
+            evaluate(&mut self.client, &self.extension, "globalThis.__detached"),
+            json!([]),
+            "a refused command does not end the session"
+        );
+    }
+
+    fn assert_detached_from_tab(&mut self) {
+        let detached = self.wait_for_detach();
+        assert_eq!(
+            detached,
+            json!([{"source": {"tabId": self.tab_id}, "reason": "target_closed"}]),
+            "the client hears onDetach once, with target_closed"
+        );
+        let after = self.send_command(
+            "Runtime.evaluate",
+            &json!({"expression": "1", "returnByValue": true}),
+        );
+        assert_eq!(
+            after,
+            json!({"error": format!("Debugger is not attached to the tab with id: {}.", self.tab_id)}),
+            "the detached session answers no more commands"
+        );
+    }
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/render_frame_devtools_agent_host.cc — a navigation to a URL the client may not attach to detaches it before the document can answer.
+#[test]
+fn a_debugger_detaches_when_its_tab_navigates_to_another_extension() {
+    let mut debugger =
+        attach_debugger_beside_another_extension("tinybrowser-extension-debugger-navigation");
+    let other_page = format!("chrome-extension://{}/page.html", debugger.other);
+    let web_session = debugger.web_session.clone();
+    debugger
+        .client
+        .call(
+            "Page.navigate",
+            &json!({"url": other_page}),
+            Some(&web_session),
+        )
+        .expect("navigate the debugged tab");
+    debugger.assert_detached_from_tab();
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/protocol/page_handler.cc — PageHandler::CheckNavigationAllowed refuses the command before the navigation starts; target_handler.cc refuses Target commands to an untrusted client.
+#[test]
+fn a_debugger_cannot_navigate_or_open_targets_into_another_extension() {
+    let mut debugger =
+        attach_debugger_beside_another_extension("tinybrowser-extension-debugger-navigate-command");
+    let other_page = format!("chrome-extension://{}/page.html", debugger.other);
+    let navigated = debugger.send_command("Page.navigate", &json!({"url": other_page}));
+    assert_eq!(
+        navigated,
+        json!({"error": r#"{"code":-32000,"message":"Not allowed"}"#}),
+        "Page.navigate to another extension's page is refused"
+    );
+    let created = debugger.send_command("Target.createTarget", &json!({"url": other_page}));
+    assert_eq!(
+        created,
+        json!({"error": r#"{"code":-32000,"message":"Not allowed"}"#}),
+        "an extension client cannot open targets"
+    );
+    let attached = debugger.send_command(
+        "Target.attachToTarget",
+        &json!({"targetId": debugger.tab_id.to_string(), "flatten": true}),
+    );
+    assert_eq!(
+        attached,
+        json!({"error": r#"{"code":-32000,"message":"Not allowed"}"#}),
+        "an extension client cannot attach to other targets"
+    );
+    debugger.assert_still_attached();
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/debugger/debugger_api.cc — MayReadLocalFiles is util::AllowFileAccess, which this engine never grants.
+#[test]
+fn a_debugger_never_reaches_file_urls() {
+    let mut debugger =
+        attach_debugger_beside_another_extension("tinybrowser-extension-debugger-file");
+    let navigated = debugger.send_command("Page.navigate", &json!({"url": "file:///etc/hosts"}));
+    assert_eq!(
+        navigated,
+        json!({"error": r#"{"code":-32000,"message":"Navigating to local URL is not allowed"}"#}),
+        "Page.navigate to a file URL is refused"
+    );
+    let view_source = debugger.send_command(
+        "Page.navigate",
+        &json!({"url": "view-source:file:///etc/hosts"}),
+    );
+    assert_eq!(
+        view_source,
+        json!({"error": r#"{"code":-32000,"message":"Navigating to local URL is not allowed"}"#}),
+        "view-source: is checked by the URL it wraps"
+    );
+    debugger.assert_still_attached();
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the events the extension hears follow the frame tree.

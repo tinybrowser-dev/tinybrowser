@@ -3281,6 +3281,20 @@ impl Tab {
 
     async fn record_event(&self, event: TabEvent) {
         self.note_tab_change(&event);
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/render_frame_devtools_agent_host.cc — a navigation request and every commit revalidate the debugger client attached to the tab.
+        let debugger_request = match &event {
+            TabEvent::NavigationBegan { url, .. }
+            | TabEvent::FrameAttached { url, .. }
+            | TabEvent::FrameNavigated { url, .. }
+            | TabEvent::SameDocumentNavigation { url, .. } => Some(Some(url.as_str())),
+            TabEvent::Navigated => Some(None),
+            _ => None,
+        };
+        if let Some(request) = debugger_request {
+            self.partition
+                .extensions
+                .debugger_navigation(self.id, request);
+        }
         // https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the tab reports the navigation steps the page sees; timer and console events never reach this API.
         if matches!(
             event,

@@ -9,9 +9,9 @@ use ::extensions::{
     AlarmsApiEvent, ApiResultEvent, ContentScript, ContentScriptInjection, ContentScriptRequest,
     Cookie, CookieChangeCause, CookieGetAllDetails, CookieGetDetails, CookiePartitionKey,
     CookieRemoveDetails, CookieSameSite, CookieSetDetails, CookieStore, CookiesApiCall,
-    CookiesApiEvent, Debuggee, DebuggerApiCall, DeclarativeNetRequestApiCall, ExtensionApiCall,
-    ExtensionApiEvent, ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall,
-    InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
+    CookiesApiEvent, Debuggee, DebuggerApiCall, DeclarativeNetRequestApiCall, DetachReason,
+    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionId, ExtensionPackage,
+    I18nApiCall, InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
     PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RegisteredContentScript,
     RegisteredUserScript, RunAt, RuntimeApiCall, RuntimeApiEvent, ScriptingApiCall, StorageApiCall,
     StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, Tab,
@@ -253,6 +253,28 @@ impl ExtensionApi {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/render_frame_devtools_agent_host.cc — OnNavigationRequestWillBeSent checks the request URL, and ReadyToCommitNavigation, DidFinishNavigation and same-document commits re-run ShouldAllowSession; a client that may no longer attach is detached with target_closed.
+    pub(crate) fn debugger_navigation(&self, tab: crate::actor::TabId, request: Option<&str>) {
+        let Some(transport) = self.debugger_transport() else {
+            return;
+        };
+        let Some(extension) = transport.attached_client(tab) else {
+            return;
+        };
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/render_frame_devtools_agent_host.cc — a javascript: request runs in the committed document, so the committed URL is what is checked.
+        let request = request
+            .filter(|url| Url::parse(url).map_or(true, |parsed| parsed.scheme() != "javascript"));
+        let allowed = self.debugger_client(extension).is_some_and(|client| {
+            request
+                .map_or(Ok(()), |url| client.may_attach_to_url_or_inner_url(url))
+                .and_then(|()| self.debugger_may_attach_to_tab(&client, tab))
+                .is_ok()
+        });
+        if !allowed {
+            transport.force_detach(tab, extension, DetachReason::TargetClosed);
+        }
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/webNavigation — the tab actor reports each navigation step; every extension that registered the event, running or stopped, sees it.
@@ -2985,6 +3007,14 @@ impl ExtensionApi {
                     Ok(tab) => tab,
                     Err(message) => return ExtensionApiReply::Error { message },
                 };
+                let Some(client) = self.debugger_client(caller.extension) else {
+                    return ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    };
+                };
+                if let Err(message) = self.debugger_may_attach_to_tab(&client, tab) {
+                    return ExtensionApiReply::Error { message };
+                }
                 let debuggee = debuggee_for_tab(tab);
                 let request_id = self.next_id();
                 let sink = Arc::new(super::ExtensionDebuggerSink::new(
@@ -3017,8 +3047,18 @@ impl ExtensionApi {
                     Ok(tab) => tab,
                     Err(message) => return ExtensionApiReply::Error { message },
                 };
-                let request_id = self.next_id();
                 let params = params.map(|params| params.to_json());
+                let Some(client) = self.debugger_client(caller.extension) else {
+                    return ExtensionApiReply::Error {
+                        message: "Extension context invalidated.".to_owned(),
+                    };
+                };
+                if let Err(message) =
+                    client.check_command(&tab.get().to_string(), &method, params.as_ref())
+                {
+                    return ExtensionApiReply::Error { message };
+                }
+                let request_id = self.next_id();
                 match transport.send(
                     tab,
                     caller.extension,
@@ -3042,6 +3082,31 @@ impl ExtensionApi {
                 ExtensionApiReply::Pending(request_id)
             }
         }
+    }
+
+    fn debugger_client(&self, extension: ExtensionId) -> Option<super::DebuggerClient> {
+        let stored = self.registry.stored(extension)?;
+        Some(super::DebuggerClient::new(
+            extension,
+            stored.granted.allows_api(Permission::Tabs),
+        ))
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/debugger/debugger_api.cc — ExtensionMayAttachToWebContents
+    fn debugger_may_attach_to_tab(
+        &self,
+        client: &super::DebuggerClient,
+        tab: crate::actor::TabId,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.tabs.snapshot(tab) else {
+            return Err(format!("No tab with given id {}.", tab.get()));
+        };
+        let frames = self.tabs.frame_snapshot(tab);
+        client.may_attach_to_tab(
+            &snapshot.url,
+            snapshot.pending_url.as_deref(),
+            frames.iter().map(|frame| frame.url.as_str()),
+        )
     }
 
     fn debugger_tab(&self, target: &Debuggee) -> Result<crate::actor::TabId, String> {
