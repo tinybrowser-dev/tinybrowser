@@ -1423,6 +1423,143 @@ fn declarative_rules_block_redirect_and_strip_headers_before_the_network() {
     );
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-RuleAction — an allowAllRequests rule covers every subresource request made from the frame it matched.
+#[test]
+fn declarative_allow_all_requests_rules_allow_a_frames_subresources() {
+    let mut fixture = Fixture::new("tinybrowser-extension-dnr-allow-all");
+    let server = TestServer::start(
+        vec![
+            (
+                "/page",
+                ok(
+                    "text/html",
+                    b"<!doctype html><title>Allow all</title><script src=\"/blocked.js\"></script>",
+                ),
+            ),
+            (
+                "/blocked.js",
+                ok(
+                    "text/javascript",
+                    b"document.documentElement.dataset.blocked = 'loaded';",
+                ),
+            ),
+        ],
+        None,
+    );
+    let root = fixture.data().join("allow-all-extension");
+    write_allow_all_extension(&root);
+    fixture.spawn_daemon_args(
+        &[
+            "--extension",
+            root.to_str().expect("utf8 path"),
+            "--extension-grant-declared",
+        ],
+        &[],
+    );
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let id = extension_ids(&mut client)
+        .into_iter()
+        .next()
+        .expect("the extension id");
+    let popup = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/popup.html"),
+        Duration::from_secs(10),
+    );
+    let page = format!("http://{}/page", server.address());
+    let host = server.address().ip().to_string();
+
+    let blocked = load_page(&mut client, &page, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &blocked,
+            "document.documentElement.dataset.blocked || 'blocked'"
+        ),
+        json!("blocked"),
+        "the static rule blocks the script"
+    );
+    assert!(
+        !server.requested("/blocked.js"),
+        "the blocked script reached the server"
+    );
+
+    let added = evaluate(
+        &mut client,
+        &popup,
+        &format!(
+            "chrome.declarativeNetRequest.updateDynamicRules({{addRules: [{{
+                id: 1, priority: 2, action: {{type: 'allowAllRequests'}},
+                condition: {{requestDomains: ['{host}'], resourceTypes: ['main_frame']}}
+            }}]}}).then(() => 'ok', error => error.message)"
+        ),
+    );
+    assert_eq!(added, json!("ok"), "the allow-all rule was rejected");
+
+    let allowed = load_page(&mut client, &page, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &allowed,
+            "document.documentElement.dataset.blocked || 'blocked'"
+        ),
+        json!("loaded"),
+        "the frame's allow list did not reach its script request"
+    );
+    assert_eq!(
+        server.history("/blocked.js").len(),
+        1,
+        "the allowed script did not reach the server"
+    );
+
+    evaluate(
+        &mut client,
+        &popup,
+        "chrome.declarativeNetRequest.updateDynamicRules({removeRuleIds: [1]})",
+    );
+    let blocked = load_page(&mut client, &page, Duration::from_secs(10));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &blocked,
+            "document.documentElement.dataset.blocked || 'blocked'"
+        ),
+        json!("blocked"),
+        "removing the allow-all rule restores the block"
+    );
+    assert_eq!(
+        server.history("/blocked.js").len(),
+        1,
+        "the script loaded again after the allow-all rule was removed"
+    );
+}
+
+fn write_allow_all_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Allow All Extension", "version": "1.0",
+            "permissions": ["declarativeNetRequest"],
+            "host_permissions": ["<all_urls>"],
+            "action": {"default_popup": "popup.html"},
+            "declarative_net_request": {"rule_resources": [
+                {"id": "main", "enabled": true, "path": "rules.json"}]}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("rules.json"),
+        br#"[{"id": 2, "priority": 1, "action": {"type": "block"},
+             "condition": {"urlFilter": "/blocked.js", "resourceTypes": ["script"]}}]"#,
+    )
+    .expect("rules");
+    std::fs::write(
+        root.join("popup.html"),
+        b"<!doctype html><title>Allow All popup</title>",
+    )
+    .expect("popup");
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
 #[test]
 fn declarative_net_request_api_updates_rulesets_and_the_namespace_needs_the_permission() {
