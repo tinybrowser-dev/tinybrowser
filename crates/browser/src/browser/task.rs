@@ -354,6 +354,26 @@ impl TabRegistry {
             .map(|(context, _)| context.clone())
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-remove — a removed window is forgotten, and asking for its context again allocates a fresh id.
+    pub(crate) fn remove_window(&self, window_id: i64) -> Option<UserContextId> {
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let context = windows
+            .ids
+            .iter()
+            .find(|(_, id)| **id == window_id)
+            .map(|(context, _)| context.clone())?;
+        windows.ids.remove(&context);
+        Some(context)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-getAll — the window map is the single source of window ids, and a context keeps its id for its lifetime.
+    pub(crate) fn window_ids(&self) -> Vec<i64> {
+        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ids: Vec<i64> = windows.ids.values().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(crate) fn active_tab(&self, context: &UserContextId) -> Option<TabId> {
         self.active
             .lock()
@@ -1432,6 +1452,8 @@ impl BrowserTask {
     pub(super) async fn run(mut self) {
         // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the profile load restores each extension worker before it considers an event
         self.context.restore_extension_workers();
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_registrar.cc — an install recorded while the browser was closed delivers onInstalled on the next load
+        self.context.extension_api().wake_pending_installs();
         self.context.extension_api().wake_workers_for_startup();
         while let Some(command) = self.commands.recv().await {
             match command {

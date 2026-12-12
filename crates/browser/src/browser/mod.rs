@@ -653,6 +653,22 @@ impl BrowserHandle {
         self.context.extension_api().actions().tied_tab(popup)
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand — an embedder reports a keyboard shortcut, and Chrome hands the listener the tab that was active when it fired.
+    #[must_use]
+    pub fn dispatch_extension_command(
+        &self,
+        id: ::extensions::ExtensionId,
+        command: &str,
+        tab: Option<TabId>,
+    ) -> bool {
+        let snapshot = tab
+            .or_else(|| self.tabs.active_tab(&UserContextId::default_context()))
+            .and_then(|tab| self.tabs.snapshot(tab));
+        self.context
+            .extension_api()
+            .dispatch_extension_command(id, command, snapshot.as_ref())
+    }
+
     #[must_use]
     pub fn take_extension_action_clicks(&self) -> Vec<crate::extension::ExtensionActionClick> {
         self.context.extension_api().actions().take_clicks()

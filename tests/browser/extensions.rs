@@ -388,6 +388,311 @@ fn an_installed_extension_serves_its_pages_and_only_listed_resources() {
     );
 }
 
+const SURFACE_POPUP_SCRIPT: &str = r"
+globalThis.surface = (async () => {
+  const probe = {
+    windows: typeof chrome.windows,
+    commands: typeof chrome.commands,
+    hasOnCommand: chrome.commands !== undefined &&
+      chrome.commands.onCommand instanceof Object,
+  };
+  const all = await chrome.windows.getAll({ populate: true });
+  probe.windowCount = all.length;
+  probe.populated = all.every((window) => Array.isArray(window.tabs));
+  probe.types = all.map((window) => window.type);
+  const current = await chrome.windows.getCurrent();
+  probe.currentType = current.type;
+  probe.currentFocused = current.focused;
+  probe.getById = (await chrome.windows.get(current.id)).id === current.id;
+  probe.missing = await chrome.windows.get(999).then(() => null, (error) => error.message);
+  probe.badUpdate = await chrome.windows.update(current.id, { state: 'maximized' })
+    .then(() => null, (error) => error.message);
+  const commands = await chrome.commands.getAll();
+  probe.commandNames = commands.map((command) => command.name);
+  probe.commandDescriptions = commands.map((command) => command.description);
+  probe.commandShortcut = commands[0] ? commands[0].shortcut : null;
+  const level = await chrome.storage.session.setAccessLevel({
+    accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS',
+  });
+  probe.setAccessLevel = level === undefined || level === null;
+  probe.popupUrl = chrome.runtime.getURL('popup.html');
+  const allTabs = await chrome.tabs.query({});
+  const active = await chrome.tabs.query({ active: true, currentWindow: true });
+  probe.tabUrls = allTabs.map((tab) => tab.url);
+  probe.activeUrls = active.map((tab) => tab.url);
+  probe.activeCount = active.length;
+  probe.popupWindows = (await chrome.windows.getAll({ windowTypes: ['popup'] })).length;
+  probe.normalWindows = (await chrome.windows.getAll({ windowTypes: ['normal'] })).length;
+  const created = await chrome.windows.create({ url: ['about:blank'] });
+  probe.createdType = created.type;
+  probe.createdHasTabs = Array.isArray(created.tabs) && created.tabs.length >= 1;
+  probe.removeMissing = await chrome.windows.remove(999)
+    .then(() => null, (error) => error.message);
+  return JSON.stringify(probe);
+})().catch((error) => JSON.stringify({ failed: String(error) }));
+";
+
+const SURFACE_BACKGROUND_SCRIPT: &str = r"
+chrome.commands.onCommand.addListener((command) => {
+  chrome.storage.session.set({ command });
+});
+chrome.runtime.onInstalled.addListener((details) => {
+  chrome.storage.session.set({ installedReason: details.reason });
+});
+";
+
+fn write_api_surface_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "API Surface Extension", "version": "1.0",
+            "permissions": ["storage", "tabs"],
+            "background": {"service_worker": "background.js", "type": "module"},
+            "commands": {"probe-command": {
+                "suggested_key": {"default": "Ctrl+Shift+Y"},
+                "description": "Run the probe"
+            }},
+            "action": {"default_popup": "popup.html"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("popup.html"),
+        b"<!doctype html><title>Surface popup</title><script src=\"popup.js\"></script>",
+    )
+    .expect("popup");
+    std::fs::write(root.join("popup.js"), SURFACE_POPUP_SCRIPT.as_bytes()).expect("popup script");
+    std::fs::write(
+        root.join("background.js"),
+        SURFACE_BACKGROUND_SCRIPT.as_bytes(),
+    )
+    .expect("background script");
+}
+
+fn trigger_popup(client: &mut cdp::Client, extension: &str, tab: &str) -> (String, String) {
+    let triggered = client
+        .call(
+            "Extensions.triggerAction",
+            &json!({"id": extension, "targetId": tab}),
+            None,
+        )
+        .expect("triggerAction");
+    let popup = triggered["targetId"]
+        .as_str()
+        .expect("popup target id")
+        .to_owned();
+    let session = attach(client, &popup);
+    wait_for_page_url(
+        client,
+        &session,
+        &format!("chrome-extension://{extension}/popup.html"),
+        Duration::from_secs(10),
+    );
+    (popup, session)
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows — uBOL reads every window, and its popup asks tabs.query for the tab that opened it.
+#[test]
+fn the_windows_and_commands_namespaces_answer_and_the_popup_queries_its_source_tab() {
+    let mut fixture = Fixture::new("tinybrowser-extension-surface");
+    let root = fixture.data().join("surface-extension");
+    write_api_surface_extension(&root);
+    fixture.spawn_daemon_args(
+        &[
+            "--extension",
+            root.to_str().expect("utf8 path"),
+            "--extension-grant-declared",
+        ],
+        &[],
+    );
+    fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let ids = extension_ids(&mut client);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let extension = ids[0].clone();
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let tab = created["targetId"].as_str().expect("target id").to_owned();
+    let (_, session) = trigger_popup(&mut client, &extension, &tab);
+
+    let probe = poll_until("the API surface probe", || {
+        let value = evaluate(
+            &mut client,
+            &session,
+            "globalThis.surface === undefined ? null : globalThis.surface",
+        );
+        let probe: serde_json::Value = serde_json::from_str(value.as_str()?).expect("probe json");
+        probe["failed"].is_null().then_some(probe)
+    });
+    assert_eq!(probe["windows"], json!("object"), "{probe}");
+    assert_eq!(probe["commands"], json!("object"), "{probe}");
+    assert_eq!(probe["hasOnCommand"], json!(true), "{probe}");
+    assert!(probe["windowCount"].as_i64().unwrap_or(0) >= 1, "{probe}");
+    assert_eq!(probe["populated"], json!(true), "{probe}");
+    assert_eq!(probe["types"], json!(["normal"]), "{probe}");
+    assert_eq!(probe["currentType"], json!("normal"), "{probe}");
+    assert_eq!(probe["currentFocused"], json!(true), "{probe}");
+    assert_eq!(probe["getById"], json!(true), "{probe}");
+    assert_eq!(
+        probe["missing"],
+        json!("No window with id: 999."),
+        "{probe}"
+    );
+    assert!(
+        probe["badUpdate"]
+            .as_str()
+            .is_some_and(|message| message.contains("state")),
+        "{probe}"
+    );
+    assert_eq!(probe["commandNames"], json!(["probe-command"]), "{probe}");
+    assert_eq!(
+        probe["commandDescriptions"],
+        json!(["Run the probe"]),
+        "{probe}"
+    );
+    assert_eq!(probe["commandShortcut"], json!(""), "{probe}");
+    assert_eq!(probe["setAccessLevel"], json!(true), "{probe}");
+    assert_eq!(probe["activeCount"], json!(1), "{probe}");
+    assert_eq!(probe["activeUrls"], json!(["about:blank"]), "{probe}");
+    let popup_url = probe["popupUrl"].as_str().expect("popup url");
+    assert!(
+        probe["tabUrls"]
+            .as_array()
+            .expect("tab urls")
+            .iter()
+            .all(|url| url.as_str() != Some(popup_url)),
+        "a popup is not a tab: {probe}"
+    );
+    assert_eq!(probe["popupWindows"], json!(0), "{probe}");
+    assert_eq!(probe["normalWindows"], json!(1), "{probe}");
+    assert_eq!(probe["createdType"], json!("normal"), "{probe}");
+    assert_eq!(probe["createdHasTabs"], json!(true), "{probe}");
+    assert_eq!(
+        probe["removeMissing"],
+        json!("No window with id: 999."),
+        "{probe}"
+    );
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand — an install recorded while the browser was stopped delivers onInstalled when the profile loads.
+#[test]
+fn a_cli_install_activates_on_the_next_daemon_start() {
+    let mut fixture = Fixture::new("tinybrowser-extension-pending-install");
+    let root = fixture.data().join("pending-extension");
+    write_api_surface_extension(&root);
+
+    let id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            root.to_str().expect("utf8 path"),
+            "--grant-declared",
+        ],
+    ));
+    assert_eq!(id.len(), 32, "{id}");
+
+    fixture.spawn_daemon();
+    fixture.wait_json();
+    let mut client = fixture.connect();
+    let ids = extension_ids(&mut client);
+    assert!(ids.contains(&id), "{ids:?}");
+
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let tab = created["targetId"].as_str().expect("target id").to_owned();
+    let (_, session) = trigger_popup(&mut client, &id, &tab);
+
+    let stored = poll_until("the pending install", || {
+        let value = evaluate(
+            &mut client,
+            &session,
+            "chrome.storage.session.get(null).then((items) => JSON.stringify(items))",
+        );
+        let items: serde_json::Value = serde_json::from_str(value.as_str()?).expect("storage json");
+        (items["installedReason"] == json!("install")).then_some(items)
+    });
+    assert_eq!(stored["installedReason"], json!("install"));
+}
+
+fn web_store_reachable() -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Ok(addresses) = "clients2.google.com:443".to_socket_addrs() else {
+        return false;
+    };
+    addresses
+        .into_iter()
+        .any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok())
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — uBlock Origin Lite installs from the Web Store and its static rules load and match on the native binary.
+#[test]
+fn ublock_origin_lite_installs_and_its_static_rules_load() {
+    const UBOL: &str = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+    if !web_store_reachable() {
+        eprintln!(
+            "skipping the live uBlock Origin Lite test: clients2.google.com:443 is unreachable"
+        );
+        return;
+    }
+    let mut fixture = Fixture::new("tinybrowser-extension-ubol");
+    let install = run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--web-store",
+            UBOL,
+            "--grant-declared",
+        ],
+    );
+    assert!(
+        install.status.success(),
+        "the Web Store install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert_eq!(cli_stdout(&install), UBOL);
+
+    fixture.spawn_daemon();
+    fixture.wait_json();
+    let mut client = fixture.connect();
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let tab = created["targetId"].as_str().expect("target id").to_owned();
+    let (_, session) = trigger_popup(&mut client, UBOL, &tab);
+
+    let probe = poll_until("the uBlock Origin Lite rulesets", || {
+        let value = evaluate(
+            &mut client,
+            &session,
+            "Promise.all([
+                chrome.declarativeNetRequest.getEnabledRulesets(),
+                chrome.declarativeNetRequest.testMatchOutcome({
+                    url: 'https://doubleclick.net/ads.js',
+                    type: 'script',
+                }),
+            ]).then(([rulesets, outcome]) => JSON.stringify({
+                rulesets,
+                matched: outcome.matchedRules.length,
+            })).catch((error) => JSON.stringify({ failed: String(error) }))",
+        );
+        let probe: serde_json::Value =
+            serde_json::from_str(value.as_str()?).expect("uBlock Origin Lite probe");
+        (probe["failed"].is_null() && probe["matched"].as_u64().unwrap_or(0) > 0).then_some(probe)
+    });
+    assert!(
+        probe["rulesets"]
+            .as_array()
+            .is_some_and(|rulesets| !rulesets.is_empty()),
+        "{probe}"
+    );
+}
+
 fn write_popup_extension(root: &Path) {
     std::fs::create_dir_all(root).expect("extension dir");
     std::fs::write(

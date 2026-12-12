@@ -1533,6 +1533,7 @@ mod tests {
                             scope: None,
                             worker_type: service_workers::WorkerType::Classic,
                             update_via_cache: service_workers::UpdateViaCache::Imports,
+                            service_worker_allowed: None,
                         },
                     )
                     .await

@@ -123,6 +123,8 @@ pub struct RegisterInput {
     pub scope: Option<Url>,
     pub worker_type: WorkerType,
     pub update_via_cache: UpdateViaCache,
+    // https://w3c.github.io/ServiceWorker/#register-algorithm — serviceWorkerAllowed defaults to the script URL's directory; the Service-Worker-Allowed header, or a browser-owned registration that owns its entire origin, widens it.
+    pub service_worker_allowed: Option<Url>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,8 +365,18 @@ impl Registry {
         {
             return Err(RegisterError::Security);
         }
-        // https://w3c.github.io/ServiceWorker/#path-restriction — the register algorithm carries only the origin checks; browsers reject a scope outside the script's directory. The `Service-Worker-Allowed` header is not fetched yet.
-        if !scope_within_directory(script_url.path(), scope.path()) {
+        // https://w3c.github.io/ServiceWorker/#path-restriction — the register algorithm carries only the origin checks; browsers reject a scope outside serviceWorkerAllowed, which defaults to the script's directory and is otherwise the header the server sent. Fetching that header is not implemented.
+        let allowed = match input.service_worker_allowed {
+            Some(allowed) => {
+                validate_url(&allowed).filter(|allowed| same_origin(allowed, &script_url))
+            }
+            None => None,
+        };
+        let scope_allowed = match &allowed {
+            Some(allowed) => scope.path().starts_with(allowed.path()),
+            None => scope_within_directory(script_url.path(), scope.path()),
+        };
+        if !scope_allowed {
             return Err(RegisterError::Security);
         }
         let key = (storage_key.clone(), scope_key(&scope));

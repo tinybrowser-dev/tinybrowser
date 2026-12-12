@@ -287,8 +287,8 @@
         if (callback !== undefined && typeof callback !== 'function') {
           throw new TypeError('callback must be a function');
         }
-        if (keys !== undefined && typeof keys !== 'string' && !Array.isArray(keys) &&
-            (typeof keys !== 'object' || keys === null)) {
+        if (keys !== undefined && keys !== null && typeof keys !== 'string' &&
+            typeof keys !== 'object') {
           throw kNoSignature('storage', 'get');
         }
         return invoke('storage', 'get', [area, keys === undefined ? null : keys], callback);
@@ -326,6 +326,19 @@
       },
       getKeys(callback) {
         return invoke('storage', 'getKeys', [area], callback);
+      },
+      // https://developer.chrome.com/docs/extensions/reference/api/storage/StorageArea#method-StorageArea-setAccessLevel
+      setAccessLevel(accessOptions, callback) {
+        if (typeof accessOptions !== 'object' || accessOptions === null ||
+            Array.isArray(accessOptions)) {
+          throw kNoSignature('storage', 'setAccessLevel');
+        }
+        const accessLevel = accessOptions.accessLevel;
+        if (accessLevel !== 'TRUSTED_CONTEXTS' &&
+            accessLevel !== 'TRUSTED_AND_UNTRUSTED_CONTEXTS') {
+          throw kNoSignature('storage', 'setAccessLevel');
+        }
+        return invoke('storage', 'setAccessLevel', [area, accessLevel], callback);
       },
     };
     return object;
@@ -632,6 +645,96 @@
     },
   };
 
+  // https://developer.chrome.com/docs/extensions/reference/api/windows — the embedder owns one window per user context, and WINDOW_ID_CURRENT is resolved by the browser.
+  const windows = {
+    WINDOW_ID_NONE: -1,
+    WINDOW_ID_CURRENT: -2,
+    get(windowId, getInfo, callback) {
+      if (typeof getInfo === 'function') {
+        callback = getInfo;
+        getInfo = undefined;
+      }
+      if (typeof windowId !== 'number') {
+        throw kNoSignature('windows', 'get');
+      }
+      const info = windowGetInfo(getInfo, 'get');
+      return invoke('windows', 'get', [windowId, info], callback);
+    },
+    getCurrent(getInfo, callback) {
+      if (typeof getInfo === 'function') {
+        callback = getInfo;
+        getInfo = undefined;
+      }
+      return invoke('windows', 'getCurrent', [windowGetInfo(getInfo, 'getCurrent')], callback);
+    },
+    getLastFocused(getInfo, callback) {
+      if (typeof getInfo === 'function') {
+        callback = getInfo;
+        getInfo = undefined;
+      }
+      return invoke('windows', 'getLastFocused', [windowGetInfo(getInfo, 'getLastFocused')], callback);
+    },
+    getAll(getInfo, callback) {
+      if (typeof getInfo === 'function') {
+        callback = getInfo;
+        getInfo = undefined;
+      }
+      const info = windowGetInfo(getInfo, 'getAll');
+      if (info.windowTypes !== undefined) {
+        if (!Array.isArray(info.windowTypes) ||
+            info.windowTypes.some(type => typeof type !== 'string')) {
+          throw kNoSignature('windows', 'getAll');
+        }
+      }
+      return invoke('windows', 'getAll', [info], callback);
+    },
+    create(createData, callback) {
+      if (typeof createData === 'function') {
+        callback = createData;
+        createData = undefined;
+      }
+      if (createData !== undefined && createData !== null &&
+          (typeof createData !== 'object' || Array.isArray(createData))) {
+        throw kNoSignature('windows', 'create');
+      }
+      return invoke('windows', 'create', [createData === undefined ? null : createData], callback);
+    },
+    update(windowId, updateInfo, callback) {
+      if (typeof windowId !== 'number') {
+        throw kNoSignature('windows', 'update');
+      }
+      if (updateInfo === undefined || updateInfo === null ||
+          typeof updateInfo !== 'object' || Array.isArray(updateInfo)) {
+        throw kNoSignature('windows', 'update');
+      }
+      return invoke('windows', 'update', [windowId, updateInfo], callback);
+    },
+    remove(windowId, callback) {
+      if (typeof windowId !== 'number') {
+        throw kNoSignature('windows', 'remove');
+      }
+      return invoke('windows', 'remove', [windowId], callback);
+    },
+  };
+
+  function windowGetInfo(value, method) {
+    if (value === undefined || value === null) {
+      return {};
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      throw kNoSignature('windows', method);
+    }
+    return value;
+  }
+
+  // https://developer.chrome.com/docs/extensions/reference/api/commands
+  const commands = {
+    onCommand: new ChromeEvent('commands.onCommand'),
+    getAll(callback) {
+      return invoke('commands', 'getAll', [], callback);
+    },
+  };
+
   // https://developer.chrome.com/docs/extensions/reference/api/action
   const action = {
     onClicked: new ChromeEvent('action.onClicked'),
@@ -921,7 +1024,7 @@
 
   const chrome = contentScript
     ? { runtime, storage, i18n }
-    : { runtime, storage, i18n, alarms, permissions, tabs };
+    : { runtime, storage, i18n, alarms, permissions, tabs, windows, commands };
 
   if (!contentScript) {
     if (declares('debugger')) chrome.debugger = debuggerApi;
@@ -1794,6 +1897,10 @@
         return;
       case 'tabGroups.removed':
         dispatch(tabGroups.onRemoved, [event.group]);
+        return;
+      // https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand
+      case 'commands.command':
+        dispatch(commands.onCommand, [event.command, event.tab === null ? undefined : event.tab]);
         return;
       case 'test.message':
         if (testApi !== null) {

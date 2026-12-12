@@ -6,14 +6,15 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use ::extensions::{
     ActionApiCall, ActionApiEvent, ActionColor, Alarm, AlarmCreateInfo, AlarmsApiCall,
-    AlarmsApiEvent, ApiResultEvent, ContentScript, ContentScriptInjection, ContentScriptRequest,
-    Cookie, CookieChangeCause, CookieGetAllDetails, CookieGetDetails, CookiePartitionKey,
-    CookieRemoveDetails, CookieSameSite, CookieSetDetails, CookieStore, CookiesApiCall,
-    CookiesApiEvent, Debuggee, DebuggerApiCall, DeclarativeNetRequestApiCall, DetachReason,
-    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionId, ExtensionPackage,
-    I18nApiCall, InstallReason, InstalledDetails, MatchPattern, MessageSender, Method, Permission,
-    PermissionsApiCall, PermissionsApiEvent, PermissionsSet, RegexOptions, RegisteredContentScript,
-    RegisteredUserScript, RunAt, RuntimeApiCall, RuntimeApiEvent, ScriptingApiCall, StorageApiCall,
+    AlarmsApiEvent, ApiResultEvent, CommandInfo, CommandsApiCall, CommandsApiEvent, ContentScript,
+    ContentScriptInjection, ContentScriptRequest, Cookie, CookieChangeCause, CookieGetAllDetails,
+    CookieGetDetails, CookiePartitionKey, CookieRemoveDetails, CookieSameSite, CookieSetDetails,
+    CookieStore, CookiesApiCall, CookiesApiEvent, Debuggee, DebuggerApiCall,
+    DeclarativeNetRequestApiCall, DetachReason, ExtensionApiCall, ExtensionApiEvent,
+    ExtensionApiReply, ExtensionId, ExtensionPackage, I18nApiCall, InstallReason, InstalledDetails,
+    MatchPattern, MessageSender, Method, Permission, PermissionsApiCall, PermissionsApiEvent,
+    PermissionsSet, RegexOptions, RegisteredContentScript, RegisteredUserScript, RunAt,
+    RuntimeApiCall, RuntimeApiEvent, ScriptingApiCall, StorageAccessLevel, StorageApiCall,
     StorageApiEvent, StorageAreaName, StorageQuery, StorageValueChange, StructuredValue, Tab,
     TabGroup, TabGroupsApiCall, TabGroupsApiEvent, TabMessageOptions, TabsApiCall, TabsApiEvent,
     TestApiCall, TestApiEvent, TestMatchRequest, UpdateRuleOptions, UserScriptSource,
@@ -1513,7 +1514,45 @@ impl ExtensionApi {
             ExtensionApiCall::WebNavigation(call) => self.web_navigation_api(caller, call),
             ExtensionApiCall::Cookies(call) => self.cookies_api(caller, call),
             ExtensionApiCall::TabGroups(call) => self.tab_groups_api(caller, call),
+            // https://developer.chrome.com/docs/extensions/reference/api/windows — windows need the tab registry, so the link answers them before this point.
+            ExtensionApiCall::Windows(_) => ExtensionApiReply::Error {
+                message: "The windows API needs a browser tab surface.".to_owned(),
+            },
+            ExtensionApiCall::Commands(call) => self.commands(caller, &call),
             ExtensionApiCall::Test(call) => self.test(caller, call),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/commands#method-getAll — the manifest names each command, and an embedder without extension keyboard shortcuts reports an empty active shortcut.
+    fn commands(&self, caller: &ExtensionCaller, call: &CommandsApiCall) -> ExtensionApiReply {
+        let Some(package) = self.registry.package(caller.extension) else {
+            return ExtensionApiReply::Error {
+                message: "Extension context invalidated.".to_owned(),
+            };
+        };
+        match call {
+            CommandsApiCall::GetAll => {
+                let commands = package
+                    .manifest()
+                    .commands
+                    .iter()
+                    .map(|(name, command)| {
+                        CommandInfo {
+                            name: name.clone(),
+                            description: command
+                                .description
+                                .as_ref()
+                                .map_or_else(String::new, |description| {
+                                    description.resolve(package.messages())
+                                }),
+                            shortcut: String::new(),
+                            global: false,
+                        }
+                        .to_structured()
+                    })
+                    .collect();
+                ExtensionApiReply::Value(StructuredValue::Array(commands))
+            }
         }
     }
 
@@ -2482,11 +2521,35 @@ impl ExtensionApi {
         if let Err(reply) = self.require(caller.extension, Permission::Storage) {
             return reply;
         }
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/storage/storage_api.cc — a content script may not change an access level, and it reads an area only when the extension widened it to untrusted contexts
+        if caller.kind.is_content_script() {
+            if matches!(call, StorageApiCall::SetAccessLevel { .. }) {
+                return ExtensionApiReply::Error {
+                    message: "This API is not available to content scripts.".to_owned(),
+                };
+            }
+            let area = storage_area(&call);
+            let allowed = self
+                .prefs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .access_level(caller.extension, area)
+                == StorageAccessLevel::TrustedAndUntrustedContexts;
+            if !allowed {
+                return ExtensionApiReply::Error {
+                    message: "Access to storage is not allowed from this context.".to_owned(),
+                };
+            }
+        }
         let Some(package) = self.registry.package(caller.extension) else {
             return ExtensionApiReply::Error {
                 message: "Extension context invalidated.".to_owned(),
             };
         };
+        // https://developer.chrome.com/docs/extensions/reference/api/storage/StorageArea#method-StorageArea-setAccessLevel — every area answers the access level, including the read-only managed area.
+        if let StorageApiCall::SetAccessLevel { area, access_level } = call {
+            return self.set_storage_access_level(caller.extension, area, access_level);
+        }
         if let StorageApiCall::Get { area, .. }
         | StorageApiCall::Set { area, .. }
         | StorageApiCall::Remove { area, .. }
@@ -2510,6 +2573,9 @@ impl ExtensionApi {
                 | StorageApiCall::Clear { .. } => ExtensionApiReply::Error {
                     message: "This is not allowed for the managed storage area.".to_owned(),
                 },
+                StorageApiCall::SetAccessLevel { .. } => {
+                    ExtensionApiReply::Value(StructuredValue::Null)
+                }
             };
         }
         match call {
@@ -2543,7 +2609,28 @@ impl ExtensionApi {
                         .collect(),
                 ))
             }
+            StorageApiCall::SetAccessLevel { area, access_level } => {
+                self.set_storage_access_level(caller.extension, area, access_level)
+            }
         }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/storage#method-StorageArea-setAccessLevel
+    fn set_storage_access_level(
+        &self,
+        extension: ExtensionId,
+        area: StorageAreaName,
+        access_level: StorageAccessLevel,
+    ) -> ExtensionApiReply {
+        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        if prefs.set_access_level(extension, area, access_level)
+            && let Err(error) = self.profile.save_extension_prefs(&prefs)
+        {
+            return ExtensionApiReply::Error {
+                message: error.to_string(),
+            };
+        }
+        ExtensionApiReply::Value(StructuredValue::Null)
     }
 
     fn storage_write(
@@ -3624,6 +3711,75 @@ impl ExtensionApi {
             },
         });
         let _delivered = self.broadcast(extension, None, &event);
+        self.record_activation(extension);
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_registrar.cc — the running install records that the version received its event, so a later profile load does not deliver it twice
+    fn record_activation(&self, extension: ExtensionId) {
+        let Some(package) = self.registry.package(extension) else {
+            return;
+        };
+        let version = package.manifest().version.to_string();
+        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        if prefs.record_activation(extension, &version)
+            && let Err(error) = self.profile.save_extension_prefs(&prefs)
+        {
+            logging::warn!(
+                target: "browser::extension",
+                "could not persist the extension activation: {error}"
+            );
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_registrar.cc — an install or update recorded in a profile the browser was not running for activates on the next profile load, and a worker starts to hear onInstalled
+    pub(crate) fn wake_pending_installs(&self) {
+        let mut pending = Vec::new();
+        for installed in self.registry.installed() {
+            let Some(package) = self.registry.package(installed.id) else {
+                continue;
+            };
+            if package.manifest().background.is_none() {
+                continue;
+            }
+            let version = package.manifest().version.to_string();
+            let activation = self
+                .prefs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .activation(installed.id)
+                .map(ToOwned::to_owned);
+            let pending_install = match activation {
+                Some(activated) if activated == version => None,
+                Some(previous) => Some((installed.id, InstallReason::Update, Some(previous))),
+                None => Some((installed.id, InstallReason::Install, None)),
+            };
+            if let Some(pending_install) = pending_install {
+                pending.push(pending_install);
+            }
+        }
+        for (extension, reason, previous_version) in pending {
+            self.installed(extension, reason, previous_version);
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand — the embedder reports a shortcut press, and only a command the manifest declares reaches the extension.
+    pub(crate) fn dispatch_extension_command(
+        &self,
+        extension: ExtensionId,
+        command: &str,
+        snapshot: Option<&TabSnapshot>,
+    ) -> bool {
+        let Some(package) = self.registry.package(extension) else {
+            return false;
+        };
+        if !package.manifest().commands.contains_key(command) {
+            return false;
+        }
+        let event = ExtensionApiEvent::Commands(CommandsApiEvent::Command {
+            command: command.to_owned(),
+            tab: snapshot.map(|snapshot| self.tab_view(extension, snapshot)),
+        });
+        self.broadcast(extension, None, &event) != 0
     }
 
     pub(crate) fn release_assignment(&self, assignment: RendererAssignmentId) {
@@ -4000,7 +4156,9 @@ fn content_script_allows(call: &ExtensionApiCall) -> bool {
         | ExtensionApiCall::Debugger(_)
         | ExtensionApiCall::WebNavigation(_)
         | ExtensionApiCall::Cookies(_)
-        | ExtensionApiCall::TabGroups(_) => false,
+        | ExtensionApiCall::TabGroups(_)
+        | ExtensionApiCall::Windows(_)
+        | ExtensionApiCall::Commands(_) => false,
     }
 }
 
@@ -4461,6 +4619,19 @@ fn granted_value_set(granted: &GrantedPermissions) -> PermissionsSet {
     }
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/storage — every StorageArea method names the area it operates on.
+fn storage_area(call: &StorageApiCall) -> StorageAreaName {
+    match call {
+        StorageApiCall::Get { area, .. }
+        | StorageApiCall::Set { area, .. }
+        | StorageApiCall::Remove { area, .. }
+        | StorageApiCall::Clear { area }
+        | StorageApiCall::GetBytesInUse { area, .. }
+        | StorageApiCall::GetKeys { area }
+        | StorageApiCall::SetAccessLevel { area, .. } => *area,
+    }
+}
+
 fn area_map(
     data: &StorageData,
     extension: ExtensionId,
@@ -4595,12 +4766,13 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use ::extensions::{
-        AlarmCreateInfo, AlarmsApiCall, DeclarativeNetRequestApiCall, ExtensionActionOptions,
-        ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionId, FileMap, I18nApiCall,
-        InstallReason, Method, PackagePath, PermissionsApiCall, PermissionsSet, RegexOptions,
-        ResourceType, RuntimeApiCall, RuntimeApiEvent, StorageApiCall, StorageAreaName,
-        StorageQuery, StructuredValue, TabActionCountUpdate, TestMatchRequest, UnpackedRootPath,
-        UpdateRuleOptions, UpdateRulesetOptions, UpdateStaticRulesOptions, WakeableEvent,
+        AlarmCreateInfo, AlarmsApiCall, CommandsApiCall, DeclarativeNetRequestApiCall,
+        ExtensionActionOptions, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+        ExtensionId, FileMap, I18nApiCall, InstallReason, Method, PackagePath, PermissionsApiCall,
+        PermissionsSet, RegexOptions, ResourceType, RuntimeApiCall, RuntimeApiEvent,
+        StorageApiCall, StorageAreaName, StorageQuery, StructuredValue, TabActionCountUpdate,
+        TestMatchRequest, UnpackedRootPath, UpdateRuleOptions, UpdateRulesetOptions,
+        UpdateStaticRulesOptions, WakeableEvent,
     };
 
     use super::{
@@ -4680,6 +4852,7 @@ mod tests {
             "permissions": ["storage", "alarms"],
             "optional_permissions": ["tabs"],
             "optional_host_permissions": ["https://b.test/*"],
+            "commands": {"probe": {"description": "Probe command"}},
             "options_page": "options.html"}"#
             .to_vec()
     }
@@ -4858,6 +5031,36 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), value.clone()))
                 .collect(),
         )
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/commands — getAll reports the manifest's commands, and onCommand carries the declared name.
+    #[tokio::test]
+    async fn commands_get_all_reports_the_manifest_and_on_command_reaches_the_extension() {
+        let (api, id) = api().await;
+        let caller = caller(id, 1);
+        assert_eq!(
+            value(api.dispatch(&caller, ExtensionApiCall::Commands(CommandsApiCall::GetAll))),
+            StructuredValue::Array(vec![object(&[
+                ("name", StructuredValue::String("probe".to_owned())),
+                (
+                    "description",
+                    StructuredValue::String("Probe command".to_owned())
+                ),
+                ("shortcut", StructuredValue::String(String::new())),
+                ("global", StructuredValue::Bool(false)),
+            ])])
+        );
+
+        let seen = events(&api, id);
+        assert!(api.dispatch_extension_command(id, "probe", None));
+        assert!(!api.dispatch_extension_command(id, "unknown", None));
+        let seen = seen.lock();
+        assert!(matches!(
+            seen.as_slice(),
+            [ExtensionApiEvent::Commands(
+                ::extensions::CommandsApiEvent::Command { command, tab }
+            )] if command == "probe" && tab.is_none()
+        ));
     }
 
     #[tokio::test]

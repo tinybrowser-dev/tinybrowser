@@ -30,6 +30,8 @@ pub enum ExtensionApiCall {
     WebNavigation(WebNavigationApiCall),
     Cookies(CookiesApiCall),
     TabGroups(TabGroupsApiCall),
+    Windows(WindowsApiCall),
+    Commands(CommandsApiCall),
     Test(TestApiCall),
 }
 
@@ -94,6 +96,8 @@ pub enum WakeableEvent {
     TabGroupsMoved,
     #[serde(rename = "tabGroups.onRemoved")]
     TabGroupsRemoved,
+    #[serde(rename = "commands.onCommand")]
+    CommandsOnCommand,
     #[serde(rename = "test.onMessage")]
     TestMessage,
 }
@@ -135,6 +139,7 @@ impl WakeableEvent {
             "tabGroups.onUpdated" => Some(Self::TabGroupsUpdated),
             "tabGroups.onMoved" => Some(Self::TabGroupsMoved),
             "tabGroups.onRemoved" => Some(Self::TabGroupsRemoved),
+            "commands.onCommand" => Some(Self::CommandsOnCommand),
             "test.onMessage" => Some(Self::TestMessage),
             _ => None,
         }
@@ -237,6 +242,30 @@ pub enum StorageApiCall {
     GetKeys {
         area: StorageAreaName,
     },
+    // https://developer.chrome.com/docs/extensions/reference/api/storage#method-StorageArea-setAccessLevel — the level decides whether a content script may read the area, and only trusted contexts may change it.
+    SetAccessLevel {
+        area: StorageAreaName,
+        access_level: StorageAccessLevel,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/storage#type-AccessLevel — local, sync and managed default to both kinds of context; session defaults to trusted contexts only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StorageAccessLevel {
+    TrustedContexts,
+    TrustedAndUntrustedContexts,
+}
+
+impl StorageAccessLevel {
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "TRUSTED_CONTEXTS" => Some(Self::TrustedContexts),
+            "TRUSTED_AND_UNTRUSTED_CONTEXTS" => Some(Self::TrustedAndUntrustedContexts),
+            _ => None,
+        }
+    }
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/storage#method-StorageArea-get
@@ -1550,6 +1579,214 @@ pub enum ActionApiCall {
     },
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/windows#type-WindowType
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowType {
+    Normal,
+    Popup,
+    Panel,
+    App,
+    Devtools,
+}
+
+impl WindowType {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Popup => "popup",
+            Self::Panel => "panel",
+            Self::App => "app",
+            Self::Devtools => "devtools",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "normal" => Some(Self::Normal),
+            "popup" => Some(Self::Popup),
+            "panel" => Some(Self::Panel),
+            "app" => Some(Self::App),
+            "devtools" => Some(Self::Devtools),
+            _ => None,
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows#type-WindowState
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowState {
+    Normal,
+    Minimized,
+    Maximized,
+    Fullscreen,
+    LockedFullscreen,
+}
+
+impl WindowState {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Minimized => "minimized",
+            Self::Maximized => "maximized",
+            Self::Fullscreen => "fullscreen",
+            Self::LockedFullscreen => "locked-fullscreen",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "normal" => Some(Self::Normal),
+            "minimized" => Some(Self::Minimized),
+            "maximized" => Some(Self::Maximized),
+            "fullscreen" => Some(Self::Fullscreen),
+            "locked-fullscreen" => Some(Self::LockedFullscreen),
+            _ => None,
+        }
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows#type-Window — a window is a top-level tab group; the embedder has no on-screen frame, so the geometry properties are absent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    pub id: i64,
+    pub focused: bool,
+    pub incognito: bool,
+    pub kind: WindowType,
+    pub state: WindowState,
+    pub always_on_top: bool,
+    pub tabs: Option<Vec<Tab>>,
+}
+
+impl Window {
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#type-Window
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        object.insert("id".to_owned(), tab_number(self.id));
+        object.insert("focused".to_owned(), StructuredValue::Bool(self.focused));
+        object.insert(
+            "incognito".to_owned(),
+            StructuredValue::Bool(self.incognito),
+        );
+        object.insert(
+            "type".to_owned(),
+            StructuredValue::String(self.kind.name().to_owned()),
+        );
+        object.insert(
+            "state".to_owned(),
+            StructuredValue::String(self.state.name().to_owned()),
+        );
+        object.insert(
+            "alwaysOnTop".to_owned(),
+            StructuredValue::Bool(self.always_on_top),
+        );
+        if let Some(tabs) = &self.tabs {
+            object.insert(
+                "tabs".to_owned(),
+                StructuredValue::Array(tabs.iter().map(Tab::to_structured).collect()),
+            );
+        }
+        StructuredValue::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows#method-create
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowCreateData {
+    pub tab_id: Option<i64>,
+    pub kind: Option<WindowType>,
+    pub url: Vec<String>,
+    pub focused: Option<bool>,
+    pub incognito: Option<bool>,
+    pub left: Option<i64>,
+    pub top: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub state: Option<WindowState>,
+    pub set_self_as_opener: Option<bool>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows#method-update
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowUpdateInfo {
+    pub focused: Option<bool>,
+    pub draw_attention: Option<bool>,
+    pub state: Option<WindowState>,
+    pub left: Option<i64>,
+    pub top: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WindowsApiCall {
+    Get {
+        window_id: i64,
+        populate: bool,
+    },
+    GetCurrent {
+        populate: bool,
+    },
+    GetLastFocused {
+        populate: bool,
+    },
+    GetAll {
+        populate: bool,
+        window_types: Vec<WindowType>,
+    },
+    Create(WindowCreateData),
+    Update {
+        window_id: i64,
+        info: WindowUpdateInfo,
+    },
+    Remove {
+        window_id: i64,
+    },
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/commands#type-Command — shortcut is the active key binding, and an embedder without extension keyboard shortcuts leaves it empty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+    pub shortcut: String,
+    pub global: bool,
+}
+
+impl CommandInfo {
+    #[must_use]
+    pub fn to_structured(&self) -> StructuredValue {
+        let mut object = BTreeMap::new();
+        object.insert(
+            "name".to_owned(),
+            StructuredValue::String(self.name.clone()),
+        );
+        object.insert(
+            "description".to_owned(),
+            StructuredValue::String(self.description.clone()),
+        );
+        object.insert(
+            "shortcut".to_owned(),
+            StructuredValue::String(self.shortcut.clone()),
+        );
+        object.insert("global".to_owned(), StructuredValue::Bool(self.global));
+        StructuredValue::Object(object)
+    }
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/commands
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CommandsApiCall {
+    GetAll,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TestApiCall {
     IsEnabled,
@@ -1705,6 +1942,12 @@ pub enum ActionApiEvent {
     Clicked { tab: Tab },
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand — the listener receives the command name and the tab that was active when the shortcut fired.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CommandsApiEvent {
+    Command { command: String, tab: Option<Tab> },
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/test
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TestApiEvent {
@@ -1750,6 +1993,7 @@ pub enum ExtensionApiEvent {
     WebNavigation(WebNavigationApiEvent),
     Cookies(CookiesApiEvent),
     TabGroups(TabGroupsApiEvent),
+    Commands(CommandsApiEvent),
     Test(TestApiEvent),
 }
 
@@ -2044,6 +2288,11 @@ impl ExtensionApiEvent {
                 "cause": cause.name(),
             }),
             Self::TabGroups(event) => tab_groups_event_json(event),
+            Self::Commands(CommandsApiEvent::Command { command, tab }) => json!({
+                "event": "commands.command",
+                "command": command,
+                "tab": tab.as_ref().map(|tab| tab.to_structured().to_json()),
+            }),
             Self::Test(event) => test_event_json(event),
         }
     }
@@ -2353,6 +2602,7 @@ mod tests {
             (WakeableEvent::TabsActivated, "tabs.onActivated"),
             (WakeableEvent::TabsReplaced, "tabs.onReplaced"),
             (WakeableEvent::ActionClicked, "action.onClicked"),
+            (WakeableEvent::CommandsOnCommand, "commands.onCommand"),
             (WakeableEvent::TestMessage, "test.onMessage"),
         ];
         for (event, name) in events {

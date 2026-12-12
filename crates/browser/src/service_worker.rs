@@ -705,6 +705,9 @@ impl ServiceWorkerBroker {
         worker_type: WorkerType,
     ) -> Result<RegistrationSnapshot, JobError> {
         let key = extension_storage_key(extension);
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an extension owns its whole origin, so its worker's scope may sit above the script's directory
+        let service_worker_allowed =
+            Url::parse(&crate::extension::extension_url(extension, "/")).ok();
         self.register_clientless(
             &key,
             RegisterInput {
@@ -712,6 +715,7 @@ impl ServiceWorkerBroker {
                 scope: Some(scope),
                 worker_type,
                 update_via_cache: UpdateViaCache::Imports,
+                service_worker_allowed,
             },
         )
         .await

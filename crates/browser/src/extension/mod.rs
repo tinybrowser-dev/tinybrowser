@@ -15,6 +15,7 @@ mod store;
 mod tab_groups;
 mod tabs;
 mod test;
+mod windows;
 
 pub use action::{
     ExtensionActionChange, ExtensionActionClick, ExtensionActionResult, ExtensionActionView,
@@ -59,6 +60,7 @@ pub(crate) use store::ExtensionState;
 pub(crate) use store::{PersistentExtension, StoredExtension};
 pub(crate) use tab_groups::TabGroups;
 pub(crate) use tabs::TabsService;
+pub(crate) use windows::WindowsService;
 
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details — a page's process is its renderer: the OS process natively, and the single Wasm process on the Wasm surface.
 pub(crate) fn renderer_process_id() -> i64 {
