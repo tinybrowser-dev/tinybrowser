@@ -1629,16 +1629,19 @@ describe("live Wasm extensions", () => {
               '<!doctype html><title>Live Tabs</title><script src="page.js"></script>',
             ),
             "page.js": encoder.encode(`
-globalThis.probe = (async () => {
+globalThis.probe = undefined;
+(async () => {
   const tabs = await chrome.tabs.query({});
   await chrome.action.setBadgeText({ text: '7' });
   await chrome.action.setBadgeBackgroundColor({ color: '#00ff00' });
-  return {
+  globalThis.probe = {
     ids: tabs.map((tab) => tab.id),
     urls: tabs.map((tab) => (tab.url === undefined ? null : tab.url)),
     badge: await chrome.action.getBadgeText({}),
   };
-})();
+})().catch((error) => {
+  globalThis.probe = { failed: String(error) };
+});
 `),
           },
         },
