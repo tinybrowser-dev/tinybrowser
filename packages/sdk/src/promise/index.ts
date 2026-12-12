@@ -1,4 +1,7 @@
+export * as Bidi from "./bidi/client.ts"
 export * as Cdp from "./client.ts"
-export { CdpError } from "../errors.ts"
+export { BidiTransportError, CdpError } from "../errors.ts"
+export type { BidiError } from "../generated/bidi-errors.ts"
 export type { ConnectOptions } from "./client.ts"
 export type * from "./generated/cdp.ts"
+export type * from "./generated/bidi.ts"

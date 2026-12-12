@@ -6,7 +6,7 @@ export interface Occurrence {
   readonly max: number | null
 }
 
-export type NativeName = "any" | "bool" | "int" | "uint" | "float" | "text" | "null"
+export type NativeName = "any" | "bool" | "int" | "uint" | "float" | "number" | "text" | "null"
 
 export interface Bound {
   readonly value: number
@@ -46,7 +46,7 @@ type Token =
 
 const PUNCTUATION = new Set(["{", "}", "(", ")", "[", "]", ",", ":", "/", "*", "+", "?", "="])
 
-const NATIVE_NAMES = new Set<NativeName>(["any", "bool", "int", "uint", "float", "text", "null"])
+const NATIVE_NAMES = new Set<NativeName>(["any", "bool", "int", "uint", "float", "number", "text", "null"])
 
 const BOUND_OPERATORS = new Map([
   [".ge", true],

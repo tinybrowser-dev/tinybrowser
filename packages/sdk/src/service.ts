@@ -6,13 +6,13 @@ import { Socket } from "effect/socket/Socket"
 
 import { CdpError } from "./errors.ts"
 import { makeCdpClient, type Interface } from "./generated/cdp.ts"
-import { makeCdpRuntime } from "./runtime.ts"
+import { makeCdpRuntime } from "./cdp-runtime.ts"
 
 export type { Interface }
 
 export const create: Effect.Effect<Interface, CdpError, Socket | Scope> = Effect.gen(
   function* () {
-    const runtime = yield* makeCdpRuntime()
+    const runtime = yield* makeCdpRuntime
     yield* Effect.addFinalizer(() => runtime.close)
     return makeCdpClient(runtime, undefined)
   },

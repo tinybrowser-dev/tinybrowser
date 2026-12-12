@@ -3,7 +3,7 @@
 import * as Effect from "effect/Effect"
 import * as Stream from "effect/Stream"
 import { CdpError } from "../errors.ts"
-import { decodeReceived, type CdpRuntimeService } from "../runtime.ts"
+import { decodeCdpResult, type CdpRuntimeService } from "../cdp-runtime.ts"
 import * as Schema from "effect/Schema"
 
 /**
@@ -29423,49 +29423,49 @@ const makeAccessibilityClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Accessibility.disable", {}, sessionId),
-      decodeReceived(AccessibilityDisableResult, "Accessibility.disable"),
+      decodeCdpResult(AccessibilityDisableResult, "Accessibility.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Accessibility.enable", {}, sessionId),
-      decodeReceived(AccessibilityEnableResult, "Accessibility.enable"),
+      decodeCdpResult(AccessibilityEnableResult, "Accessibility.enable"),
     )
   }),
   getPartialAXTree: Effect.fnUntraced(function*(params?: AccessibilityGetPartialAXTreeParams) {
     return yield* Effect.flatMap(
       runtime.call("Accessibility.getPartialAXTree", params ?? {}, sessionId),
-      decodeReceived(AccessibilityGetPartialAXTreeResult, "Accessibility.getPartialAXTree"),
+      decodeCdpResult(AccessibilityGetPartialAXTreeResult, "Accessibility.getPartialAXTree"),
     )
   }),
   getFullAXTree: Effect.fnUntraced(function*(params?: AccessibilityGetFullAXTreeParams) {
     return yield* Effect.flatMap(
       runtime.call("Accessibility.getFullAXTree", params ?? {}, sessionId),
-      decodeReceived(AccessibilityGetFullAXTreeResult, "Accessibility.getFullAXTree"),
+      decodeCdpResult(AccessibilityGetFullAXTreeResult, "Accessibility.getFullAXTree"),
     )
   }),
   getRootAXNode: Effect.fnUntraced(function*(params?: AccessibilityGetRootAXNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("Accessibility.getRootAXNode", params ?? {}, sessionId),
-      decodeReceived(AccessibilityGetRootAXNodeResult, "Accessibility.getRootAXNode"),
+      decodeCdpResult(AccessibilityGetRootAXNodeResult, "Accessibility.getRootAXNode"),
     )
   }),
   getAXNodeAndAncestors: Effect.fnUntraced(function*(params?: AccessibilityGetAXNodeAndAncestorsParams) {
     return yield* Effect.flatMap(
       runtime.call("Accessibility.getAXNodeAndAncestors", params ?? {}, sessionId),
-      decodeReceived(AccessibilityGetAXNodeAndAncestorsResult, "Accessibility.getAXNodeAndAncestors"),
+      decodeCdpResult(AccessibilityGetAXNodeAndAncestorsResult, "Accessibility.getAXNodeAndAncestors"),
     )
   }),
   getChildAXNodes: Effect.fnUntraced(function*(params: AccessibilityGetChildAXNodesParams) {
     return yield* Effect.flatMap(
       runtime.call("Accessibility.getChildAXNodes", params, sessionId),
-      decodeReceived(AccessibilityGetChildAXNodesResult, "Accessibility.getChildAXNodes"),
+      decodeCdpResult(AccessibilityGetChildAXNodesResult, "Accessibility.getChildAXNodes"),
     )
   }),
   queryAXTree: Effect.fnUntraced(function*(params?: AccessibilityQueryAXTreeParams) {
     return yield* Effect.flatMap(
       runtime.call("Accessibility.queryAXTree", params ?? {}, sessionId),
-      decodeReceived(AccessibilityQueryAXTreeResult, "Accessibility.queryAXTree"),
+      decodeCdpResult(AccessibilityQueryAXTreeResult, "Accessibility.queryAXTree"),
     )
   }),
 })
@@ -29477,13 +29477,13 @@ const makeAdsClient = (
   getAdMetrics: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Ads.getAdMetrics", {}, sessionId),
-      decodeReceived(AdsGetAdMetricsResult, "Ads.getAdMetrics"),
+      decodeCdpResult(AdsGetAdMetricsResult, "Ads.getAdMetrics"),
     )
   }),
   getAdScripts: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Ads.getAdScripts", {}, sessionId),
-      decodeReceived(AdsGetAdScriptsResult, "Ads.getAdScripts"),
+      decodeCdpResult(AdsGetAdScriptsResult, "Ads.getAdScripts"),
     )
   }),
 })
@@ -29495,61 +29495,61 @@ const makeAnimationClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Animation.disable", {}, sessionId),
-      decodeReceived(AnimationDisableResult, "Animation.disable"),
+      decodeCdpResult(AnimationDisableResult, "Animation.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Animation.enable", {}, sessionId),
-      decodeReceived(AnimationEnableResult, "Animation.enable"),
+      decodeCdpResult(AnimationEnableResult, "Animation.enable"),
     )
   }),
   getCurrentTime: Effect.fnUntraced(function*(params: AnimationGetCurrentTimeParams) {
     return yield* Effect.flatMap(
       runtime.call("Animation.getCurrentTime", params, sessionId),
-      decodeReceived(AnimationGetCurrentTimeResult, "Animation.getCurrentTime"),
+      decodeCdpResult(AnimationGetCurrentTimeResult, "Animation.getCurrentTime"),
     )
   }),
   getPlaybackRate: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Animation.getPlaybackRate", {}, sessionId),
-      decodeReceived(AnimationGetPlaybackRateResult, "Animation.getPlaybackRate"),
+      decodeCdpResult(AnimationGetPlaybackRateResult, "Animation.getPlaybackRate"),
     )
   }),
   releaseAnimations: Effect.fnUntraced(function*(params: AnimationReleaseAnimationsParams) {
     return yield* Effect.flatMap(
       runtime.call("Animation.releaseAnimations", params, sessionId),
-      decodeReceived(AnimationReleaseAnimationsResult, "Animation.releaseAnimations"),
+      decodeCdpResult(AnimationReleaseAnimationsResult, "Animation.releaseAnimations"),
     )
   }),
   resolveAnimation: Effect.fnUntraced(function*(params: AnimationResolveAnimationParams) {
     return yield* Effect.flatMap(
       runtime.call("Animation.resolveAnimation", params, sessionId),
-      decodeReceived(AnimationResolveAnimationResult, "Animation.resolveAnimation"),
+      decodeCdpResult(AnimationResolveAnimationResult, "Animation.resolveAnimation"),
     )
   }),
   seekAnimations: Effect.fnUntraced(function*(params: AnimationSeekAnimationsParams) {
     return yield* Effect.flatMap(
       runtime.call("Animation.seekAnimations", params, sessionId),
-      decodeReceived(AnimationSeekAnimationsResult, "Animation.seekAnimations"),
+      decodeCdpResult(AnimationSeekAnimationsResult, "Animation.seekAnimations"),
     )
   }),
   setPaused: Effect.fnUntraced(function*(params: AnimationSetPausedParams) {
     return yield* Effect.flatMap(
       runtime.call("Animation.setPaused", params, sessionId),
-      decodeReceived(AnimationSetPausedResult, "Animation.setPaused"),
+      decodeCdpResult(AnimationSetPausedResult, "Animation.setPaused"),
     )
   }),
   setPlaybackRate: Effect.fnUntraced(function*(params: AnimationSetPlaybackRateParams) {
     return yield* Effect.flatMap(
       runtime.call("Animation.setPlaybackRate", params, sessionId),
-      decodeReceived(AnimationSetPlaybackRateResult, "Animation.setPlaybackRate"),
+      decodeCdpResult(AnimationSetPlaybackRateResult, "Animation.setPlaybackRate"),
     )
   }),
   setTiming: Effect.fnUntraced(function*(params: AnimationSetTimingParams) {
     return yield* Effect.flatMap(
       runtime.call("Animation.setTiming", params, sessionId),
-      decodeReceived(AnimationSetTimingResult, "Animation.setTiming"),
+      decodeCdpResult(AnimationSetTimingResult, "Animation.setTiming"),
     )
   }),
 })
@@ -29561,25 +29561,25 @@ const makeAuditsClient = (
   getEncodedResponse: Effect.fnUntraced(function*(params: AuditsGetEncodedResponseParams) {
     return yield* Effect.flatMap(
       runtime.call("Audits.getEncodedResponse", params, sessionId),
-      decodeReceived(AuditsGetEncodedResponseResult, "Audits.getEncodedResponse"),
+      decodeCdpResult(AuditsGetEncodedResponseResult, "Audits.getEncodedResponse"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Audits.disable", {}, sessionId),
-      decodeReceived(AuditsDisableResult, "Audits.disable"),
+      decodeCdpResult(AuditsDisableResult, "Audits.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Audits.enable", {}, sessionId),
-      decodeReceived(AuditsEnableResult, "Audits.enable"),
+      decodeCdpResult(AuditsEnableResult, "Audits.enable"),
     )
   }),
   checkFormsIssues: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Audits.checkFormsIssues", {}, sessionId),
-      decodeReceived(AuditsCheckFormsIssuesResult, "Audits.checkFormsIssues"),
+      decodeCdpResult(AuditsCheckFormsIssuesResult, "Audits.checkFormsIssues"),
     )
   }),
 })
@@ -29591,25 +29591,25 @@ const makeAutofillClient = (
   trigger: Effect.fnUntraced(function*(params: AutofillTriggerParams) {
     return yield* Effect.flatMap(
       runtime.call("Autofill.trigger", params, sessionId),
-      decodeReceived(AutofillTriggerResult, "Autofill.trigger"),
+      decodeCdpResult(AutofillTriggerResult, "Autofill.trigger"),
     )
   }),
   setAddresses: Effect.fnUntraced(function*(params: AutofillSetAddressesParams) {
     return yield* Effect.flatMap(
       runtime.call("Autofill.setAddresses", params, sessionId),
-      decodeReceived(AutofillSetAddressesResult, "Autofill.setAddresses"),
+      decodeCdpResult(AutofillSetAddressesResult, "Autofill.setAddresses"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Autofill.disable", {}, sessionId),
-      decodeReceived(AutofillDisableResult, "Autofill.disable"),
+      decodeCdpResult(AutofillDisableResult, "Autofill.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Autofill.enable", {}, sessionId),
-      decodeReceived(AutofillEnableResult, "Autofill.enable"),
+      decodeCdpResult(AutofillEnableResult, "Autofill.enable"),
     )
   }),
 })
@@ -29621,25 +29621,25 @@ const makeBackgroundServiceClient = (
   startObserving: Effect.fnUntraced(function*(params: BackgroundServiceStartObservingParams) {
     return yield* Effect.flatMap(
       runtime.call("BackgroundService.startObserving", params, sessionId),
-      decodeReceived(BackgroundServiceStartObservingResult, "BackgroundService.startObserving"),
+      decodeCdpResult(BackgroundServiceStartObservingResult, "BackgroundService.startObserving"),
     )
   }),
   stopObserving: Effect.fnUntraced(function*(params: BackgroundServiceStopObservingParams) {
     return yield* Effect.flatMap(
       runtime.call("BackgroundService.stopObserving", params, sessionId),
-      decodeReceived(BackgroundServiceStopObservingResult, "BackgroundService.stopObserving"),
+      decodeCdpResult(BackgroundServiceStopObservingResult, "BackgroundService.stopObserving"),
     )
   }),
   setRecording: Effect.fnUntraced(function*(params: BackgroundServiceSetRecordingParams) {
     return yield* Effect.flatMap(
       runtime.call("BackgroundService.setRecording", params, sessionId),
-      decodeReceived(BackgroundServiceSetRecordingResult, "BackgroundService.setRecording"),
+      decodeCdpResult(BackgroundServiceSetRecordingResult, "BackgroundService.setRecording"),
     )
   }),
   clearEvents: Effect.fnUntraced(function*(params: BackgroundServiceClearEventsParams) {
     return yield* Effect.flatMap(
       runtime.call("BackgroundService.clearEvents", params, sessionId),
-      decodeReceived(BackgroundServiceClearEventsResult, "BackgroundService.clearEvents"),
+      decodeCdpResult(BackgroundServiceClearEventsResult, "BackgroundService.clearEvents"),
     )
   }),
 })
@@ -29651,97 +29651,97 @@ const makeBluetoothEmulationClient = (
   enable: Effect.fnUntraced(function*(params: BluetoothEmulationEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.enable", params, sessionId),
-      decodeReceived(BluetoothEmulationEnableResult, "BluetoothEmulation.enable"),
+      decodeCdpResult(BluetoothEmulationEnableResult, "BluetoothEmulation.enable"),
     )
   }),
   setSimulatedCentralState: Effect.fnUntraced(function*(params: BluetoothEmulationSetSimulatedCentralStateParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.setSimulatedCentralState", params, sessionId),
-      decodeReceived(BluetoothEmulationSetSimulatedCentralStateResult, "BluetoothEmulation.setSimulatedCentralState"),
+      decodeCdpResult(BluetoothEmulationSetSimulatedCentralStateResult, "BluetoothEmulation.setSimulatedCentralState"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.disable", {}, sessionId),
-      decodeReceived(BluetoothEmulationDisableResult, "BluetoothEmulation.disable"),
+      decodeCdpResult(BluetoothEmulationDisableResult, "BluetoothEmulation.disable"),
     )
   }),
   simulatePreconnectedPeripheral: Effect.fnUntraced(function*(params: BluetoothEmulationSimulatePreconnectedPeripheralParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.simulatePreconnectedPeripheral", params, sessionId),
-      decodeReceived(BluetoothEmulationSimulatePreconnectedPeripheralResult, "BluetoothEmulation.simulatePreconnectedPeripheral"),
+      decodeCdpResult(BluetoothEmulationSimulatePreconnectedPeripheralResult, "BluetoothEmulation.simulatePreconnectedPeripheral"),
     )
   }),
   simulateAdvertisement: Effect.fnUntraced(function*(params: BluetoothEmulationSimulateAdvertisementParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.simulateAdvertisement", params, sessionId),
-      decodeReceived(BluetoothEmulationSimulateAdvertisementResult, "BluetoothEmulation.simulateAdvertisement"),
+      decodeCdpResult(BluetoothEmulationSimulateAdvertisementResult, "BluetoothEmulation.simulateAdvertisement"),
     )
   }),
   simulateGATTOperationResponse: Effect.fnUntraced(function*(params: BluetoothEmulationSimulateGATTOperationResponseParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.simulateGATTOperationResponse", params, sessionId),
-      decodeReceived(BluetoothEmulationSimulateGATTOperationResponseResult, "BluetoothEmulation.simulateGATTOperationResponse"),
+      decodeCdpResult(BluetoothEmulationSimulateGATTOperationResponseResult, "BluetoothEmulation.simulateGATTOperationResponse"),
     )
   }),
   simulateCharacteristicOperationResponse: Effect.fnUntraced(function*(params: BluetoothEmulationSimulateCharacteristicOperationResponseParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.simulateCharacteristicOperationResponse", params, sessionId),
-      decodeReceived(BluetoothEmulationSimulateCharacteristicOperationResponseResult, "BluetoothEmulation.simulateCharacteristicOperationResponse"),
+      decodeCdpResult(BluetoothEmulationSimulateCharacteristicOperationResponseResult, "BluetoothEmulation.simulateCharacteristicOperationResponse"),
     )
   }),
   simulateDescriptorOperationResponse: Effect.fnUntraced(function*(params: BluetoothEmulationSimulateDescriptorOperationResponseParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.simulateDescriptorOperationResponse", params, sessionId),
-      decodeReceived(BluetoothEmulationSimulateDescriptorOperationResponseResult, "BluetoothEmulation.simulateDescriptorOperationResponse"),
+      decodeCdpResult(BluetoothEmulationSimulateDescriptorOperationResponseResult, "BluetoothEmulation.simulateDescriptorOperationResponse"),
     )
   }),
   addService: Effect.fnUntraced(function*(params: BluetoothEmulationAddServiceParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.addService", params, sessionId),
-      decodeReceived(BluetoothEmulationAddServiceResult, "BluetoothEmulation.addService"),
+      decodeCdpResult(BluetoothEmulationAddServiceResult, "BluetoothEmulation.addService"),
     )
   }),
   removeService: Effect.fnUntraced(function*(params: BluetoothEmulationRemoveServiceParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.removeService", params, sessionId),
-      decodeReceived(BluetoothEmulationRemoveServiceResult, "BluetoothEmulation.removeService"),
+      decodeCdpResult(BluetoothEmulationRemoveServiceResult, "BluetoothEmulation.removeService"),
     )
   }),
   addCharacteristic: Effect.fnUntraced(function*(params: BluetoothEmulationAddCharacteristicParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.addCharacteristic", params, sessionId),
-      decodeReceived(BluetoothEmulationAddCharacteristicResult, "BluetoothEmulation.addCharacteristic"),
+      decodeCdpResult(BluetoothEmulationAddCharacteristicResult, "BluetoothEmulation.addCharacteristic"),
     )
   }),
   removeCharacteristic: Effect.fnUntraced(function*(params: BluetoothEmulationRemoveCharacteristicParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.removeCharacteristic", params, sessionId),
-      decodeReceived(BluetoothEmulationRemoveCharacteristicResult, "BluetoothEmulation.removeCharacteristic"),
+      decodeCdpResult(BluetoothEmulationRemoveCharacteristicResult, "BluetoothEmulation.removeCharacteristic"),
     )
   }),
   addDescriptor: Effect.fnUntraced(function*(params: BluetoothEmulationAddDescriptorParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.addDescriptor", params, sessionId),
-      decodeReceived(BluetoothEmulationAddDescriptorResult, "BluetoothEmulation.addDescriptor"),
+      decodeCdpResult(BluetoothEmulationAddDescriptorResult, "BluetoothEmulation.addDescriptor"),
     )
   }),
   removeDescriptor: Effect.fnUntraced(function*(params: BluetoothEmulationRemoveDescriptorParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.removeDescriptor", params, sessionId),
-      decodeReceived(BluetoothEmulationRemoveDescriptorResult, "BluetoothEmulation.removeDescriptor"),
+      decodeCdpResult(BluetoothEmulationRemoveDescriptorResult, "BluetoothEmulation.removeDescriptor"),
     )
   }),
   simulateGATTDisconnection: Effect.fnUntraced(function*(params: BluetoothEmulationSimulateGATTDisconnectionParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.simulateGATTDisconnection", params, sessionId),
-      decodeReceived(BluetoothEmulationSimulateGATTDisconnectionResult, "BluetoothEmulation.simulateGATTDisconnection"),
+      decodeCdpResult(BluetoothEmulationSimulateGATTDisconnectionResult, "BluetoothEmulation.simulateGATTDisconnection"),
     )
   }),
   simulateGATTMtuChange: Effect.fnUntraced(function*(params: BluetoothEmulationSimulateGATTMtuChangeParams) {
     return yield* Effect.flatMap(
       runtime.call("BluetoothEmulation.simulateGATTMtuChange", params, sessionId),
-      decodeReceived(BluetoothEmulationSimulateGATTMtuChangeResult, "BluetoothEmulation.simulateGATTMtuChange"),
+      decodeCdpResult(BluetoothEmulationSimulateGATTMtuChangeResult, "BluetoothEmulation.simulateGATTMtuChange"),
     )
   }),
 })
@@ -29753,127 +29753,127 @@ const makeBrowserClient = (
   setPermission: Effect.fnUntraced(function*(params: BrowserSetPermissionParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.setPermission", params, sessionId),
-      decodeReceived(BrowserSetPermissionResult, "Browser.setPermission"),
+      decodeCdpResult(BrowserSetPermissionResult, "Browser.setPermission"),
     )
   }),
   grantPermissions: Effect.fnUntraced(function*(params: BrowserGrantPermissionsParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.grantPermissions", params, sessionId),
-      decodeReceived(BrowserGrantPermissionsResult, "Browser.grantPermissions"),
+      decodeCdpResult(BrowserGrantPermissionsResult, "Browser.grantPermissions"),
     )
   }),
   resetPermissions: Effect.fnUntraced(function*(params?: BrowserResetPermissionsParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.resetPermissions", params ?? {}, sessionId),
-      decodeReceived(BrowserResetPermissionsResult, "Browser.resetPermissions"),
+      decodeCdpResult(BrowserResetPermissionsResult, "Browser.resetPermissions"),
     )
   }),
   setDownloadBehavior: Effect.fnUntraced(function*(params: BrowserSetDownloadBehaviorParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.setDownloadBehavior", params, sessionId),
-      decodeReceived(BrowserSetDownloadBehaviorResult, "Browser.setDownloadBehavior"),
+      decodeCdpResult(BrowserSetDownloadBehaviorResult, "Browser.setDownloadBehavior"),
     )
   }),
   cancelDownload: Effect.fnUntraced(function*(params: BrowserCancelDownloadParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.cancelDownload", params, sessionId),
-      decodeReceived(BrowserCancelDownloadResult, "Browser.cancelDownload"),
+      decodeCdpResult(BrowserCancelDownloadResult, "Browser.cancelDownload"),
     )
   }),
   close: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Browser.close", {}, sessionId),
-      decodeReceived(BrowserCloseResult, "Browser.close"),
+      decodeCdpResult(BrowserCloseResult, "Browser.close"),
     )
   }),
   crash: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Browser.crash", {}, sessionId),
-      decodeReceived(BrowserCrashResult, "Browser.crash"),
+      decodeCdpResult(BrowserCrashResult, "Browser.crash"),
     )
   }),
   crashGpuProcess: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Browser.crashGpuProcess", {}, sessionId),
-      decodeReceived(BrowserCrashGpuProcessResult, "Browser.crashGpuProcess"),
+      decodeCdpResult(BrowserCrashGpuProcessResult, "Browser.crashGpuProcess"),
     )
   }),
   getVersion: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Browser.getVersion", {}, sessionId),
-      decodeReceived(BrowserGetVersionResult, "Browser.getVersion"),
+      decodeCdpResult(BrowserGetVersionResult, "Browser.getVersion"),
     )
   }),
   getBrowserCommandLine: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Browser.getBrowserCommandLine", {}, sessionId),
-      decodeReceived(BrowserGetBrowserCommandLineResult, "Browser.getBrowserCommandLine"),
+      decodeCdpResult(BrowserGetBrowserCommandLineResult, "Browser.getBrowserCommandLine"),
     )
   }),
   addMockCamera: Effect.fnUntraced(function*(params: BrowserAddMockCameraParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.addMockCamera", params, sessionId),
-      decodeReceived(BrowserAddMockCameraResult, "Browser.addMockCamera"),
+      decodeCdpResult(BrowserAddMockCameraResult, "Browser.addMockCamera"),
     )
   }),
   getHistograms: Effect.fnUntraced(function*(params?: BrowserGetHistogramsParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.getHistograms", params ?? {}, sessionId),
-      decodeReceived(BrowserGetHistogramsResult, "Browser.getHistograms"),
+      decodeCdpResult(BrowserGetHistogramsResult, "Browser.getHistograms"),
     )
   }),
   getHistogram: Effect.fnUntraced(function*(params: BrowserGetHistogramParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.getHistogram", params, sessionId),
-      decodeReceived(BrowserGetHistogramResult, "Browser.getHistogram"),
+      decodeCdpResult(BrowserGetHistogramResult, "Browser.getHistogram"),
     )
   }),
   getWindowBounds: Effect.fnUntraced(function*(params: BrowserGetWindowBoundsParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.getWindowBounds", params, sessionId),
-      decodeReceived(BrowserGetWindowBoundsResult, "Browser.getWindowBounds"),
+      decodeCdpResult(BrowserGetWindowBoundsResult, "Browser.getWindowBounds"),
     )
   }),
   getWindowForTarget: Effect.fnUntraced(function*(params?: BrowserGetWindowForTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.getWindowForTarget", params ?? {}, sessionId),
-      decodeReceived(BrowserGetWindowForTargetResult, "Browser.getWindowForTarget"),
+      decodeCdpResult(BrowserGetWindowForTargetResult, "Browser.getWindowForTarget"),
     )
   }),
   setWindowBounds: Effect.fnUntraced(function*(params: BrowserSetWindowBoundsParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.setWindowBounds", params, sessionId),
-      decodeReceived(BrowserSetWindowBoundsResult, "Browser.setWindowBounds"),
+      decodeCdpResult(BrowserSetWindowBoundsResult, "Browser.setWindowBounds"),
     )
   }),
   setContentsSize: Effect.fnUntraced(function*(params: BrowserSetContentsSizeParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.setContentsSize", params, sessionId),
-      decodeReceived(BrowserSetContentsSizeResult, "Browser.setContentsSize"),
+      decodeCdpResult(BrowserSetContentsSizeResult, "Browser.setContentsSize"),
     )
   }),
   setDockTile: Effect.fnUntraced(function*(params?: BrowserSetDockTileParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.setDockTile", params ?? {}, sessionId),
-      decodeReceived(BrowserSetDockTileResult, "Browser.setDockTile"),
+      decodeCdpResult(BrowserSetDockTileResult, "Browser.setDockTile"),
     )
   }),
   executeBrowserCommand: Effect.fnUntraced(function*(params: BrowserExecuteBrowserCommandParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.executeBrowserCommand", params, sessionId),
-      decodeReceived(BrowserExecuteBrowserCommandResult, "Browser.executeBrowserCommand"),
+      decodeCdpResult(BrowserExecuteBrowserCommandResult, "Browser.executeBrowserCommand"),
     )
   }),
   getGlobalPrivacyControl: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Browser.getGlobalPrivacyControl", {}, sessionId),
-      decodeReceived(BrowserGetGlobalPrivacyControlResult, "Browser.getGlobalPrivacyControl"),
+      decodeCdpResult(BrowserGetGlobalPrivacyControlResult, "Browser.getGlobalPrivacyControl"),
     )
   }),
   setGlobalPrivacyControl: Effect.fnUntraced(function*(params: BrowserSetGlobalPrivacyControlParams) {
     return yield* Effect.flatMap(
       runtime.call("Browser.setGlobalPrivacyControl", params, sessionId),
-      decodeReceived(BrowserSetGlobalPrivacyControlResult, "Browser.setGlobalPrivacyControl"),
+      decodeCdpResult(BrowserSetGlobalPrivacyControlResult, "Browser.setGlobalPrivacyControl"),
     )
   }),
 })
@@ -29885,241 +29885,241 @@ const makeCSSClient = (
   addRule: Effect.fnUntraced(function*(params: CSSAddRuleParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.addRule", params, sessionId),
-      decodeReceived(CSSAddRuleResult, "CSS.addRule"),
+      decodeCdpResult(CSSAddRuleResult, "CSS.addRule"),
     )
   }),
   collectClassNames: Effect.fnUntraced(function*(params: CSSCollectClassNamesParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.collectClassNames", params, sessionId),
-      decodeReceived(CSSCollectClassNamesResult, "CSS.collectClassNames"),
+      decodeCdpResult(CSSCollectClassNamesResult, "CSS.collectClassNames"),
     )
   }),
   createStyleSheet: Effect.fnUntraced(function*(params: CSSCreateStyleSheetParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.createStyleSheet", params, sessionId),
-      decodeReceived(CSSCreateStyleSheetResult, "CSS.createStyleSheet"),
+      decodeCdpResult(CSSCreateStyleSheetResult, "CSS.createStyleSheet"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CSS.disable", {}, sessionId),
-      decodeReceived(CSSDisableResult, "CSS.disable"),
+      decodeCdpResult(CSSDisableResult, "CSS.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CSS.enable", {}, sessionId),
-      decodeReceived(CSSEnableResult, "CSS.enable"),
+      decodeCdpResult(CSSEnableResult, "CSS.enable"),
     )
   }),
   forcePseudoState: Effect.fnUntraced(function*(params: CSSForcePseudoStateParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.forcePseudoState", params, sessionId),
-      decodeReceived(CSSForcePseudoStateResult, "CSS.forcePseudoState"),
+      decodeCdpResult(CSSForcePseudoStateResult, "CSS.forcePseudoState"),
     )
   }),
   forceStartingStyle: Effect.fnUntraced(function*(params: CSSForceStartingStyleParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.forceStartingStyle", params, sessionId),
-      decodeReceived(CSSForceStartingStyleResult, "CSS.forceStartingStyle"),
+      decodeCdpResult(CSSForceStartingStyleResult, "CSS.forceStartingStyle"),
     )
   }),
   forcePositionTryOption: Effect.fnUntraced(function*(params: CSSForcePositionTryOptionParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.forcePositionTryOption", params, sessionId),
-      decodeReceived(CSSForcePositionTryOptionResult, "CSS.forcePositionTryOption"),
+      decodeCdpResult(CSSForcePositionTryOptionResult, "CSS.forcePositionTryOption"),
     )
   }),
   getBackgroundColors: Effect.fnUntraced(function*(params: CSSGetBackgroundColorsParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getBackgroundColors", params, sessionId),
-      decodeReceived(CSSGetBackgroundColorsResult, "CSS.getBackgroundColors"),
+      decodeCdpResult(CSSGetBackgroundColorsResult, "CSS.getBackgroundColors"),
     )
   }),
   getComputedStyleForNode: Effect.fnUntraced(function*(params: CSSGetComputedStyleForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getComputedStyleForNode", params, sessionId),
-      decodeReceived(CSSGetComputedStyleForNodeResult, "CSS.getComputedStyleForNode"),
+      decodeCdpResult(CSSGetComputedStyleForNodeResult, "CSS.getComputedStyleForNode"),
     )
   }),
   resolveValues: Effect.fnUntraced(function*(params: CSSResolveValuesParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.resolveValues", params, sessionId),
-      decodeReceived(CSSResolveValuesResult, "CSS.resolveValues"),
+      decodeCdpResult(CSSResolveValuesResult, "CSS.resolveValues"),
     )
   }),
   getLonghandProperties: Effect.fnUntraced(function*(params: CSSGetLonghandPropertiesParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getLonghandProperties", params, sessionId),
-      decodeReceived(CSSGetLonghandPropertiesResult, "CSS.getLonghandProperties"),
+      decodeCdpResult(CSSGetLonghandPropertiesResult, "CSS.getLonghandProperties"),
     )
   }),
   getInlineStylesForNode: Effect.fnUntraced(function*(params: CSSGetInlineStylesForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getInlineStylesForNode", params, sessionId),
-      decodeReceived(CSSGetInlineStylesForNodeResult, "CSS.getInlineStylesForNode"),
+      decodeCdpResult(CSSGetInlineStylesForNodeResult, "CSS.getInlineStylesForNode"),
     )
   }),
   getAnimatedStylesForNode: Effect.fnUntraced(function*(params: CSSGetAnimatedStylesForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getAnimatedStylesForNode", params, sessionId),
-      decodeReceived(CSSGetAnimatedStylesForNodeResult, "CSS.getAnimatedStylesForNode"),
+      decodeCdpResult(CSSGetAnimatedStylesForNodeResult, "CSS.getAnimatedStylesForNode"),
     )
   }),
   getMatchedStylesForNode: Effect.fnUntraced(function*(params: CSSGetMatchedStylesForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getMatchedStylesForNode", params, sessionId),
-      decodeReceived(CSSGetMatchedStylesForNodeResult, "CSS.getMatchedStylesForNode"),
+      decodeCdpResult(CSSGetMatchedStylesForNodeResult, "CSS.getMatchedStylesForNode"),
     )
   }),
   getEnvironmentVariables: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CSS.getEnvironmentVariables", {}, sessionId),
-      decodeReceived(CSSGetEnvironmentVariablesResult, "CSS.getEnvironmentVariables"),
+      decodeCdpResult(CSSGetEnvironmentVariablesResult, "CSS.getEnvironmentVariables"),
     )
   }),
   getMediaQueries: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CSS.getMediaQueries", {}, sessionId),
-      decodeReceived(CSSGetMediaQueriesResult, "CSS.getMediaQueries"),
+      decodeCdpResult(CSSGetMediaQueriesResult, "CSS.getMediaQueries"),
     )
   }),
   getPlatformFontsForNode: Effect.fnUntraced(function*(params: CSSGetPlatformFontsForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getPlatformFontsForNode", params, sessionId),
-      decodeReceived(CSSGetPlatformFontsForNodeResult, "CSS.getPlatformFontsForNode"),
+      decodeCdpResult(CSSGetPlatformFontsForNodeResult, "CSS.getPlatformFontsForNode"),
     )
   }),
   getStyleSheetText: Effect.fnUntraced(function*(params: CSSGetStyleSheetTextParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getStyleSheetText", params, sessionId),
-      decodeReceived(CSSGetStyleSheetTextResult, "CSS.getStyleSheetText"),
+      decodeCdpResult(CSSGetStyleSheetTextResult, "CSS.getStyleSheetText"),
     )
   }),
   getLayersForNode: Effect.fnUntraced(function*(params: CSSGetLayersForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getLayersForNode", params, sessionId),
-      decodeReceived(CSSGetLayersForNodeResult, "CSS.getLayersForNode"),
+      decodeCdpResult(CSSGetLayersForNodeResult, "CSS.getLayersForNode"),
     )
   }),
   getLocationForSelector: Effect.fnUntraced(function*(params: CSSGetLocationForSelectorParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.getLocationForSelector", params, sessionId),
-      decodeReceived(CSSGetLocationForSelectorResult, "CSS.getLocationForSelector"),
+      decodeCdpResult(CSSGetLocationForSelectorResult, "CSS.getLocationForSelector"),
     )
   }),
   trackComputedStyleUpdatesForNode: Effect.fnUntraced(function*(params?: CSSTrackComputedStyleUpdatesForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.trackComputedStyleUpdatesForNode", params ?? {}, sessionId),
-      decodeReceived(CSSTrackComputedStyleUpdatesForNodeResult, "CSS.trackComputedStyleUpdatesForNode"),
+      decodeCdpResult(CSSTrackComputedStyleUpdatesForNodeResult, "CSS.trackComputedStyleUpdatesForNode"),
     )
   }),
   trackComputedStyleUpdates: Effect.fnUntraced(function*(params: CSSTrackComputedStyleUpdatesParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.trackComputedStyleUpdates", params, sessionId),
-      decodeReceived(CSSTrackComputedStyleUpdatesResult, "CSS.trackComputedStyleUpdates"),
+      decodeCdpResult(CSSTrackComputedStyleUpdatesResult, "CSS.trackComputedStyleUpdates"),
     )
   }),
   takeComputedStyleUpdates: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CSS.takeComputedStyleUpdates", {}, sessionId),
-      decodeReceived(CSSTakeComputedStyleUpdatesResult, "CSS.takeComputedStyleUpdates"),
+      decodeCdpResult(CSSTakeComputedStyleUpdatesResult, "CSS.takeComputedStyleUpdates"),
     )
   }),
   setEffectivePropertyValueForNode: Effect.fnUntraced(function*(params: CSSSetEffectivePropertyValueForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setEffectivePropertyValueForNode", params, sessionId),
-      decodeReceived(CSSSetEffectivePropertyValueForNodeResult, "CSS.setEffectivePropertyValueForNode"),
+      decodeCdpResult(CSSSetEffectivePropertyValueForNodeResult, "CSS.setEffectivePropertyValueForNode"),
     )
   }),
   setPropertyRulePropertyName: Effect.fnUntraced(function*(params: CSSSetPropertyRulePropertyNameParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setPropertyRulePropertyName", params, sessionId),
-      decodeReceived(CSSSetPropertyRulePropertyNameResult, "CSS.setPropertyRulePropertyName"),
+      decodeCdpResult(CSSSetPropertyRulePropertyNameResult, "CSS.setPropertyRulePropertyName"),
     )
   }),
   setKeyframeKey: Effect.fnUntraced(function*(params: CSSSetKeyframeKeyParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setKeyframeKey", params, sessionId),
-      decodeReceived(CSSSetKeyframeKeyResult, "CSS.setKeyframeKey"),
+      decodeCdpResult(CSSSetKeyframeKeyResult, "CSS.setKeyframeKey"),
     )
   }),
   setMediaText: Effect.fnUntraced(function*(params: CSSSetMediaTextParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setMediaText", params, sessionId),
-      decodeReceived(CSSSetMediaTextResult, "CSS.setMediaText"),
+      decodeCdpResult(CSSSetMediaTextResult, "CSS.setMediaText"),
     )
   }),
   setContainerQueryText: Effect.fnUntraced(function*(params: CSSSetContainerQueryTextParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setContainerQueryText", params, sessionId),
-      decodeReceived(CSSSetContainerQueryTextResult, "CSS.setContainerQueryText"),
+      decodeCdpResult(CSSSetContainerQueryTextResult, "CSS.setContainerQueryText"),
     )
   }),
   setContainerQueryConditionText: Effect.fnUntraced(function*(params: CSSSetContainerQueryConditionTextParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setContainerQueryConditionText", params, sessionId),
-      decodeReceived(CSSSetContainerQueryConditionTextResult, "CSS.setContainerQueryConditionText"),
+      decodeCdpResult(CSSSetContainerQueryConditionTextResult, "CSS.setContainerQueryConditionText"),
     )
   }),
   setSupportsText: Effect.fnUntraced(function*(params: CSSSetSupportsTextParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setSupportsText", params, sessionId),
-      decodeReceived(CSSSetSupportsTextResult, "CSS.setSupportsText"),
+      decodeCdpResult(CSSSetSupportsTextResult, "CSS.setSupportsText"),
     )
   }),
   setNavigationText: Effect.fnUntraced(function*(params: CSSSetNavigationTextParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setNavigationText", params, sessionId),
-      decodeReceived(CSSSetNavigationTextResult, "CSS.setNavigationText"),
+      decodeCdpResult(CSSSetNavigationTextResult, "CSS.setNavigationText"),
     )
   }),
   setScopeText: Effect.fnUntraced(function*(params: CSSSetScopeTextParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setScopeText", params, sessionId),
-      decodeReceived(CSSSetScopeTextResult, "CSS.setScopeText"),
+      decodeCdpResult(CSSSetScopeTextResult, "CSS.setScopeText"),
     )
   }),
   setRuleSelector: Effect.fnUntraced(function*(params: CSSSetRuleSelectorParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setRuleSelector", params, sessionId),
-      decodeReceived(CSSSetRuleSelectorResult, "CSS.setRuleSelector"),
+      decodeCdpResult(CSSSetRuleSelectorResult, "CSS.setRuleSelector"),
     )
   }),
   setStyleSheetText: Effect.fnUntraced(function*(params: CSSSetStyleSheetTextParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setStyleSheetText", params, sessionId),
-      decodeReceived(CSSSetStyleSheetTextResult, "CSS.setStyleSheetText"),
+      decodeCdpResult(CSSSetStyleSheetTextResult, "CSS.setStyleSheetText"),
     )
   }),
   setStyleTexts: Effect.fnUntraced(function*(params: CSSSetStyleTextsParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setStyleTexts", params, sessionId),
-      decodeReceived(CSSSetStyleTextsResult, "CSS.setStyleTexts"),
+      decodeCdpResult(CSSSetStyleTextsResult, "CSS.setStyleTexts"),
     )
   }),
   startRuleUsageTracking: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CSS.startRuleUsageTracking", {}, sessionId),
-      decodeReceived(CSSStartRuleUsageTrackingResult, "CSS.startRuleUsageTracking"),
+      decodeCdpResult(CSSStartRuleUsageTrackingResult, "CSS.startRuleUsageTracking"),
     )
   }),
   stopRuleUsageTracking: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CSS.stopRuleUsageTracking", {}, sessionId),
-      decodeReceived(CSSStopRuleUsageTrackingResult, "CSS.stopRuleUsageTracking"),
+      decodeCdpResult(CSSStopRuleUsageTrackingResult, "CSS.stopRuleUsageTracking"),
     )
   }),
   takeCoverageDelta: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CSS.takeCoverageDelta", {}, sessionId),
-      decodeReceived(CSSTakeCoverageDeltaResult, "CSS.takeCoverageDelta"),
+      decodeCdpResult(CSSTakeCoverageDeltaResult, "CSS.takeCoverageDelta"),
     )
   }),
   setLocalFontsEnabled: Effect.fnUntraced(function*(params: CSSSetLocalFontsEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("CSS.setLocalFontsEnabled", params, sessionId),
-      decodeReceived(CSSSetLocalFontsEnabledResult, "CSS.setLocalFontsEnabled"),
+      decodeCdpResult(CSSSetLocalFontsEnabledResult, "CSS.setLocalFontsEnabled"),
     )
   }),
 })
@@ -30131,31 +30131,31 @@ const makeCacheStorageClient = (
   deleteCache: Effect.fnUntraced(function*(params: CacheStorageDeleteCacheParams) {
     return yield* Effect.flatMap(
       runtime.call("CacheStorage.deleteCache", params, sessionId),
-      decodeReceived(CacheStorageDeleteCacheResult, "CacheStorage.deleteCache"),
+      decodeCdpResult(CacheStorageDeleteCacheResult, "CacheStorage.deleteCache"),
     )
   }),
   deleteEntry: Effect.fnUntraced(function*(params: CacheStorageDeleteEntryParams) {
     return yield* Effect.flatMap(
       runtime.call("CacheStorage.deleteEntry", params, sessionId),
-      decodeReceived(CacheStorageDeleteEntryResult, "CacheStorage.deleteEntry"),
+      decodeCdpResult(CacheStorageDeleteEntryResult, "CacheStorage.deleteEntry"),
     )
   }),
   requestCacheNames: Effect.fnUntraced(function*(params?: CacheStorageRequestCacheNamesParams) {
     return yield* Effect.flatMap(
       runtime.call("CacheStorage.requestCacheNames", params ?? {}, sessionId),
-      decodeReceived(CacheStorageRequestCacheNamesResult, "CacheStorage.requestCacheNames"),
+      decodeCdpResult(CacheStorageRequestCacheNamesResult, "CacheStorage.requestCacheNames"),
     )
   }),
   requestCachedResponse: Effect.fnUntraced(function*(params: CacheStorageRequestCachedResponseParams) {
     return yield* Effect.flatMap(
       runtime.call("CacheStorage.requestCachedResponse", params, sessionId),
-      decodeReceived(CacheStorageRequestCachedResponseResult, "CacheStorage.requestCachedResponse"),
+      decodeCdpResult(CacheStorageRequestCachedResponseResult, "CacheStorage.requestCachedResponse"),
     )
   }),
   requestEntries: Effect.fnUntraced(function*(params: CacheStorageRequestEntriesParams) {
     return yield* Effect.flatMap(
       runtime.call("CacheStorage.requestEntries", params, sessionId),
-      decodeReceived(CacheStorageRequestEntriesResult, "CacheStorage.requestEntries"),
+      decodeCdpResult(CacheStorageRequestEntriesResult, "CacheStorage.requestEntries"),
     )
   }),
 })
@@ -30167,37 +30167,37 @@ const makeCastClient = (
   enable: Effect.fnUntraced(function*(params?: CastEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("Cast.enable", params ?? {}, sessionId),
-      decodeReceived(CastEnableResult, "Cast.enable"),
+      decodeCdpResult(CastEnableResult, "Cast.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Cast.disable", {}, sessionId),
-      decodeReceived(CastDisableResult, "Cast.disable"),
+      decodeCdpResult(CastDisableResult, "Cast.disable"),
     )
   }),
   setSinkToUse: Effect.fnUntraced(function*(params: CastSetSinkToUseParams) {
     return yield* Effect.flatMap(
       runtime.call("Cast.setSinkToUse", params, sessionId),
-      decodeReceived(CastSetSinkToUseResult, "Cast.setSinkToUse"),
+      decodeCdpResult(CastSetSinkToUseResult, "Cast.setSinkToUse"),
     )
   }),
   startDesktopMirroring: Effect.fnUntraced(function*(params: CastStartDesktopMirroringParams) {
     return yield* Effect.flatMap(
       runtime.call("Cast.startDesktopMirroring", params, sessionId),
-      decodeReceived(CastStartDesktopMirroringResult, "Cast.startDesktopMirroring"),
+      decodeCdpResult(CastStartDesktopMirroringResult, "Cast.startDesktopMirroring"),
     )
   }),
   startTabMirroring: Effect.fnUntraced(function*(params: CastStartTabMirroringParams) {
     return yield* Effect.flatMap(
       runtime.call("Cast.startTabMirroring", params, sessionId),
-      decodeReceived(CastStartTabMirroringResult, "Cast.startTabMirroring"),
+      decodeCdpResult(CastStartTabMirroringResult, "Cast.startTabMirroring"),
     )
   }),
   stopCasting: Effect.fnUntraced(function*(params: CastStopCastingParams) {
     return yield* Effect.flatMap(
       runtime.call("Cast.stopCasting", params, sessionId),
-      decodeReceived(CastStopCastingResult, "Cast.stopCasting"),
+      decodeCdpResult(CastStopCastingResult, "Cast.stopCasting"),
     )
   }),
 })
@@ -30209,7 +30209,7 @@ const makeCrashReportContextClient = (
   getEntries: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("CrashReportContext.getEntries", {}, sessionId),
-      decodeReceived(CrashReportContextGetEntriesResult, "CrashReportContext.getEntries"),
+      decodeCdpResult(CrashReportContextGetEntriesResult, "CrashReportContext.getEntries"),
     )
   }),
 })
@@ -30221,343 +30221,343 @@ const makeDOMClient = (
   collectClassNamesFromSubtree: Effect.fnUntraced(function*(params: DOMCollectClassNamesFromSubtreeParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.collectClassNamesFromSubtree", params, sessionId),
-      decodeReceived(DOMCollectClassNamesFromSubtreeResult, "DOM.collectClassNamesFromSubtree"),
+      decodeCdpResult(DOMCollectClassNamesFromSubtreeResult, "DOM.collectClassNamesFromSubtree"),
     )
   }),
   copyTo: Effect.fnUntraced(function*(params: DOMCopyToParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.copyTo", params, sessionId),
-      decodeReceived(DOMCopyToResult, "DOM.copyTo"),
+      decodeCdpResult(DOMCopyToResult, "DOM.copyTo"),
     )
   }),
   describeNode: Effect.fnUntraced(function*(params?: DOMDescribeNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.describeNode", params ?? {}, sessionId),
-      decodeReceived(DOMDescribeNodeResult, "DOM.describeNode"),
+      decodeCdpResult(DOMDescribeNodeResult, "DOM.describeNode"),
     )
   }),
   scrollIntoViewIfNeeded: Effect.fnUntraced(function*(params?: DOMScrollIntoViewIfNeededParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.scrollIntoViewIfNeeded", params ?? {}, sessionId),
-      decodeReceived(DOMScrollIntoViewIfNeededResult, "DOM.scrollIntoViewIfNeeded"),
+      decodeCdpResult(DOMScrollIntoViewIfNeededResult, "DOM.scrollIntoViewIfNeeded"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.disable", {}, sessionId),
-      decodeReceived(DOMDisableResult, "DOM.disable"),
+      decodeCdpResult(DOMDisableResult, "DOM.disable"),
     )
   }),
   discardSearchResults: Effect.fnUntraced(function*(params: DOMDiscardSearchResultsParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.discardSearchResults", params, sessionId),
-      decodeReceived(DOMDiscardSearchResultsResult, "DOM.discardSearchResults"),
+      decodeCdpResult(DOMDiscardSearchResultsResult, "DOM.discardSearchResults"),
     )
   }),
   enable: Effect.fnUntraced(function*(params?: DOMEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.enable", params ?? {}, sessionId),
-      decodeReceived(DOMEnableResult, "DOM.enable"),
+      decodeCdpResult(DOMEnableResult, "DOM.enable"),
     )
   }),
   focus: Effect.fnUntraced(function*(params?: DOMFocusParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.focus", params ?? {}, sessionId),
-      decodeReceived(DOMFocusResult, "DOM.focus"),
+      decodeCdpResult(DOMFocusResult, "DOM.focus"),
     )
   }),
   getAttributes: Effect.fnUntraced(function*(params: DOMGetAttributesParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getAttributes", params, sessionId),
-      decodeReceived(DOMGetAttributesResult, "DOM.getAttributes"),
+      decodeCdpResult(DOMGetAttributesResult, "DOM.getAttributes"),
     )
   }),
   getBoxModel: Effect.fnUntraced(function*(params?: DOMGetBoxModelParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getBoxModel", params ?? {}, sessionId),
-      decodeReceived(DOMGetBoxModelResult, "DOM.getBoxModel"),
+      decodeCdpResult(DOMGetBoxModelResult, "DOM.getBoxModel"),
     )
   }),
   getContentQuads: Effect.fnUntraced(function*(params?: DOMGetContentQuadsParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getContentQuads", params ?? {}, sessionId),
-      decodeReceived(DOMGetContentQuadsResult, "DOM.getContentQuads"),
+      decodeCdpResult(DOMGetContentQuadsResult, "DOM.getContentQuads"),
     )
   }),
   getDocument: Effect.fnUntraced(function*(params?: DOMGetDocumentParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getDocument", params ?? {}, sessionId),
-      decodeReceived(DOMGetDocumentResult, "DOM.getDocument"),
+      decodeCdpResult(DOMGetDocumentResult, "DOM.getDocument"),
     )
   }),
   getFlattenedDocument: Effect.fnUntraced(function*(params?: DOMGetFlattenedDocumentParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getFlattenedDocument", params ?? {}, sessionId),
-      decodeReceived(DOMGetFlattenedDocumentResult, "DOM.getFlattenedDocument"),
+      decodeCdpResult(DOMGetFlattenedDocumentResult, "DOM.getFlattenedDocument"),
     )
   }),
   getNodesForSubtreeByStyle: Effect.fnUntraced(function*(params: DOMGetNodesForSubtreeByStyleParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getNodesForSubtreeByStyle", params, sessionId),
-      decodeReceived(DOMGetNodesForSubtreeByStyleResult, "DOM.getNodesForSubtreeByStyle"),
+      decodeCdpResult(DOMGetNodesForSubtreeByStyleResult, "DOM.getNodesForSubtreeByStyle"),
     )
   }),
   getNodeForLocation: Effect.fnUntraced(function*(params: DOMGetNodeForLocationParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getNodeForLocation", params, sessionId),
-      decodeReceived(DOMGetNodeForLocationResult, "DOM.getNodeForLocation"),
+      decodeCdpResult(DOMGetNodeForLocationResult, "DOM.getNodeForLocation"),
     )
   }),
   getOuterHTML: Effect.fnUntraced(function*(params?: DOMGetOuterHTMLParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getOuterHTML", params ?? {}, sessionId),
-      decodeReceived(DOMGetOuterHTMLResult, "DOM.getOuterHTML"),
+      decodeCdpResult(DOMGetOuterHTMLResult, "DOM.getOuterHTML"),
     )
   }),
   getRelayoutBoundary: Effect.fnUntraced(function*(params: DOMGetRelayoutBoundaryParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getRelayoutBoundary", params, sessionId),
-      decodeReceived(DOMGetRelayoutBoundaryResult, "DOM.getRelayoutBoundary"),
+      decodeCdpResult(DOMGetRelayoutBoundaryResult, "DOM.getRelayoutBoundary"),
     )
   }),
   getSearchResults: Effect.fnUntraced(function*(params: DOMGetSearchResultsParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getSearchResults", params, sessionId),
-      decodeReceived(DOMGetSearchResultsResult, "DOM.getSearchResults"),
+      decodeCdpResult(DOMGetSearchResultsResult, "DOM.getSearchResults"),
     )
   }),
   hideHighlight: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.hideHighlight", {}, sessionId),
-      decodeReceived(DOMHideHighlightResult, "DOM.hideHighlight"),
+      decodeCdpResult(DOMHideHighlightResult, "DOM.hideHighlight"),
     )
   }),
   highlightNode: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.highlightNode", {}, sessionId),
-      decodeReceived(DOMHighlightNodeResult, "DOM.highlightNode"),
+      decodeCdpResult(DOMHighlightNodeResult, "DOM.highlightNode"),
     )
   }),
   highlightRect: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.highlightRect", {}, sessionId),
-      decodeReceived(DOMHighlightRectResult, "DOM.highlightRect"),
+      decodeCdpResult(DOMHighlightRectResult, "DOM.highlightRect"),
     )
   }),
   markUndoableState: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.markUndoableState", {}, sessionId),
-      decodeReceived(DOMMarkUndoableStateResult, "DOM.markUndoableState"),
+      decodeCdpResult(DOMMarkUndoableStateResult, "DOM.markUndoableState"),
     )
   }),
   moveTo: Effect.fnUntraced(function*(params: DOMMoveToParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.moveTo", params, sessionId),
-      decodeReceived(DOMMoveToResult, "DOM.moveTo"),
+      decodeCdpResult(DOMMoveToResult, "DOM.moveTo"),
     )
   }),
   performSearch: Effect.fnUntraced(function*(params: DOMPerformSearchParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.performSearch", params, sessionId),
-      decodeReceived(DOMPerformSearchResult, "DOM.performSearch"),
+      decodeCdpResult(DOMPerformSearchResult, "DOM.performSearch"),
     )
   }),
   pushNodeByPathToFrontend: Effect.fnUntraced(function*(params: DOMPushNodeByPathToFrontendParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.pushNodeByPathToFrontend", params, sessionId),
-      decodeReceived(DOMPushNodeByPathToFrontendResult, "DOM.pushNodeByPathToFrontend"),
+      decodeCdpResult(DOMPushNodeByPathToFrontendResult, "DOM.pushNodeByPathToFrontend"),
     )
   }),
   pushNodesByBackendIdsToFrontend: Effect.fnUntraced(function*(params: DOMPushNodesByBackendIdsToFrontendParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.pushNodesByBackendIdsToFrontend", params, sessionId),
-      decodeReceived(DOMPushNodesByBackendIdsToFrontendResult, "DOM.pushNodesByBackendIdsToFrontend"),
+      decodeCdpResult(DOMPushNodesByBackendIdsToFrontendResult, "DOM.pushNodesByBackendIdsToFrontend"),
     )
   }),
   querySelector: Effect.fnUntraced(function*(params: DOMQuerySelectorParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.querySelector", params, sessionId),
-      decodeReceived(DOMQuerySelectorResult, "DOM.querySelector"),
+      decodeCdpResult(DOMQuerySelectorResult, "DOM.querySelector"),
     )
   }),
   querySelectorAll: Effect.fnUntraced(function*(params: DOMQuerySelectorAllParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.querySelectorAll", params, sessionId),
-      decodeReceived(DOMQuerySelectorAllResult, "DOM.querySelectorAll"),
+      decodeCdpResult(DOMQuerySelectorAllResult, "DOM.querySelectorAll"),
     )
   }),
   getTopLayerElements: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.getTopLayerElements", {}, sessionId),
-      decodeReceived(DOMGetTopLayerElementsResult, "DOM.getTopLayerElements"),
+      decodeCdpResult(DOMGetTopLayerElementsResult, "DOM.getTopLayerElements"),
     )
   }),
   getElementByRelation: Effect.fnUntraced(function*(params: DOMGetElementByRelationParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getElementByRelation", params, sessionId),
-      decodeReceived(DOMGetElementByRelationResult, "DOM.getElementByRelation"),
+      decodeCdpResult(DOMGetElementByRelationResult, "DOM.getElementByRelation"),
     )
   }),
   redo: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.redo", {}, sessionId),
-      decodeReceived(DOMRedoResult, "DOM.redo"),
+      decodeCdpResult(DOMRedoResult, "DOM.redo"),
     )
   }),
   removeAttribute: Effect.fnUntraced(function*(params: DOMRemoveAttributeParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.removeAttribute", params, sessionId),
-      decodeReceived(DOMRemoveAttributeResult, "DOM.removeAttribute"),
+      decodeCdpResult(DOMRemoveAttributeResult, "DOM.removeAttribute"),
     )
   }),
   removeNode: Effect.fnUntraced(function*(params: DOMRemoveNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.removeNode", params, sessionId),
-      decodeReceived(DOMRemoveNodeResult, "DOM.removeNode"),
+      decodeCdpResult(DOMRemoveNodeResult, "DOM.removeNode"),
     )
   }),
   requestChildNodes: Effect.fnUntraced(function*(params: DOMRequestChildNodesParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.requestChildNodes", params, sessionId),
-      decodeReceived(DOMRequestChildNodesResult, "DOM.requestChildNodes"),
+      decodeCdpResult(DOMRequestChildNodesResult, "DOM.requestChildNodes"),
     )
   }),
   requestNode: Effect.fnUntraced(function*(params: DOMRequestNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.requestNode", params, sessionId),
-      decodeReceived(DOMRequestNodeResult, "DOM.requestNode"),
+      decodeCdpResult(DOMRequestNodeResult, "DOM.requestNode"),
     )
   }),
   resolveNode: Effect.fnUntraced(function*(params?: DOMResolveNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.resolveNode", params ?? {}, sessionId),
-      decodeReceived(DOMResolveNodeResult, "DOM.resolveNode"),
+      decodeCdpResult(DOMResolveNodeResult, "DOM.resolveNode"),
     )
   }),
   setAttributeValue: Effect.fnUntraced(function*(params: DOMSetAttributeValueParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setAttributeValue", params, sessionId),
-      decodeReceived(DOMSetAttributeValueResult, "DOM.setAttributeValue"),
+      decodeCdpResult(DOMSetAttributeValueResult, "DOM.setAttributeValue"),
     )
   }),
   setAttributesAsText: Effect.fnUntraced(function*(params: DOMSetAttributesAsTextParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setAttributesAsText", params, sessionId),
-      decodeReceived(DOMSetAttributesAsTextResult, "DOM.setAttributesAsText"),
+      decodeCdpResult(DOMSetAttributesAsTextResult, "DOM.setAttributesAsText"),
     )
   }),
   setFileInputFiles: Effect.fnUntraced(function*(params: DOMSetFileInputFilesParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setFileInputFiles", params, sessionId),
-      decodeReceived(DOMSetFileInputFilesResult, "DOM.setFileInputFiles"),
+      decodeCdpResult(DOMSetFileInputFilesResult, "DOM.setFileInputFiles"),
     )
   }),
   setNodeStackTracesEnabled: Effect.fnUntraced(function*(params: DOMSetNodeStackTracesEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setNodeStackTracesEnabled", params, sessionId),
-      decodeReceived(DOMSetNodeStackTracesEnabledResult, "DOM.setNodeStackTracesEnabled"),
+      decodeCdpResult(DOMSetNodeStackTracesEnabledResult, "DOM.setNodeStackTracesEnabled"),
     )
   }),
   getNodeStackTraces: Effect.fnUntraced(function*(params: DOMGetNodeStackTracesParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getNodeStackTraces", params, sessionId),
-      decodeReceived(DOMGetNodeStackTracesResult, "DOM.getNodeStackTraces"),
+      decodeCdpResult(DOMGetNodeStackTracesResult, "DOM.getNodeStackTraces"),
     )
   }),
   getFileInfo: Effect.fnUntraced(function*(params: DOMGetFileInfoParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getFileInfo", params, sessionId),
-      decodeReceived(DOMGetFileInfoResult, "DOM.getFileInfo"),
+      decodeCdpResult(DOMGetFileInfoResult, "DOM.getFileInfo"),
     )
   }),
   getDetachedDomNodes: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.getDetachedDomNodes", {}, sessionId),
-      decodeReceived(DOMGetDetachedDomNodesResult, "DOM.getDetachedDomNodes"),
+      decodeCdpResult(DOMGetDetachedDomNodesResult, "DOM.getDetachedDomNodes"),
     )
   }),
   setInspectedNode: Effect.fnUntraced(function*(params: DOMSetInspectedNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setInspectedNode", params, sessionId),
-      decodeReceived(DOMSetInspectedNodeResult, "DOM.setInspectedNode"),
+      decodeCdpResult(DOMSetInspectedNodeResult, "DOM.setInspectedNode"),
     )
   }),
   setNodeName: Effect.fnUntraced(function*(params: DOMSetNodeNameParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setNodeName", params, sessionId),
-      decodeReceived(DOMSetNodeNameResult, "DOM.setNodeName"),
+      decodeCdpResult(DOMSetNodeNameResult, "DOM.setNodeName"),
     )
   }),
   setNodeValue: Effect.fnUntraced(function*(params: DOMSetNodeValueParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setNodeValue", params, sessionId),
-      decodeReceived(DOMSetNodeValueResult, "DOM.setNodeValue"),
+      decodeCdpResult(DOMSetNodeValueResult, "DOM.setNodeValue"),
     )
   }),
   setOuterHTML: Effect.fnUntraced(function*(params: DOMSetOuterHTMLParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setOuterHTML", params, sessionId),
-      decodeReceived(DOMSetOuterHTMLResult, "DOM.setOuterHTML"),
+      decodeCdpResult(DOMSetOuterHTMLResult, "DOM.setOuterHTML"),
     )
   }),
   undo: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.undo", {}, sessionId),
-      decodeReceived(DOMUndoResult, "DOM.undo"),
+      decodeCdpResult(DOMUndoResult, "DOM.undo"),
     )
   }),
   getFrameOwner: Effect.fnUntraced(function*(params: DOMGetFrameOwnerParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getFrameOwner", params, sessionId),
-      decodeReceived(DOMGetFrameOwnerResult, "DOM.getFrameOwner"),
+      decodeCdpResult(DOMGetFrameOwnerResult, "DOM.getFrameOwner"),
     )
   }),
   getContainerForNode: Effect.fnUntraced(function*(params: DOMGetContainerForNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getContainerForNode", params, sessionId),
-      decodeReceived(DOMGetContainerForNodeResult, "DOM.getContainerForNode"),
+      decodeCdpResult(DOMGetContainerForNodeResult, "DOM.getContainerForNode"),
     )
   }),
   getQueryingDescendantsForContainer: Effect.fnUntraced(function*(params: DOMGetQueryingDescendantsForContainerParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getQueryingDescendantsForContainer", params, sessionId),
-      decodeReceived(DOMGetQueryingDescendantsForContainerResult, "DOM.getQueryingDescendantsForContainer"),
+      decodeCdpResult(DOMGetQueryingDescendantsForContainerResult, "DOM.getQueryingDescendantsForContainer"),
     )
   }),
   getAnchorElement: Effect.fnUntraced(function*(params: DOMGetAnchorElementParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getAnchorElement", params, sessionId),
-      decodeReceived(DOMGetAnchorElementResult, "DOM.getAnchorElement"),
+      decodeCdpResult(DOMGetAnchorElementResult, "DOM.getAnchorElement"),
     )
   }),
   forceShowPopover: Effect.fnUntraced(function*(params: DOMForceShowPopoverParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.forceShowPopover", params, sessionId),
-      decodeReceived(DOMForceShowPopoverResult, "DOM.forceShowPopover"),
+      decodeCdpResult(DOMForceShowPopoverResult, "DOM.forceShowPopover"),
     )
   }),
   getImplicitAnchorCandidates: Effect.fnUntraced(function*(params: DOMGetImplicitAnchorCandidatesParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.getImplicitAnchorCandidates", params, sessionId),
-      decodeReceived(DOMGetImplicitAnchorCandidatesResult, "DOM.getImplicitAnchorCandidates"),
+      decodeCdpResult(DOMGetImplicitAnchorCandidatesResult, "DOM.getImplicitAnchorCandidates"),
     )
   }),
   forceShowInterest: Effect.fnUntraced(function*(params: DOMForceShowInterestParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.forceShowInterest", params, sessionId),
-      decodeReceived(DOMForceShowInterestResult, "DOM.forceShowInterest"),
+      decodeCdpResult(DOMForceShowInterestResult, "DOM.forceShowInterest"),
     )
   }),
   setTextMarker: Effect.fnUntraced(function*(params: DOMSetTextMarkerParams) {
     return yield* Effect.flatMap(
       runtime.call("DOM.setTextMarker", params, sessionId),
-      decodeReceived(DOMSetTextMarkerResult, "DOM.setTextMarker"),
+      decodeCdpResult(DOMSetTextMarkerResult, "DOM.setTextMarker"),
     )
   }),
   clearTextMarkers: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOM.clearTextMarkers", {}, sessionId),
-      decodeReceived(DOMClearTextMarkersResult, "DOM.clearTextMarkers"),
+      decodeCdpResult(DOMClearTextMarkersResult, "DOM.clearTextMarkers"),
     )
   }),
 })
@@ -30569,61 +30569,61 @@ const makeDOMDebuggerClient = (
   getEventListeners: Effect.fnUntraced(function*(params: DOMDebuggerGetEventListenersParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.getEventListeners", params, sessionId),
-      decodeReceived(DOMDebuggerGetEventListenersResult, "DOMDebugger.getEventListeners"),
+      decodeCdpResult(DOMDebuggerGetEventListenersResult, "DOMDebugger.getEventListeners"),
     )
   }),
   removeDOMBreakpoint: Effect.fnUntraced(function*(params: DOMDebuggerRemoveDOMBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.removeDOMBreakpoint", params, sessionId),
-      decodeReceived(DOMDebuggerRemoveDOMBreakpointResult, "DOMDebugger.removeDOMBreakpoint"),
+      decodeCdpResult(DOMDebuggerRemoveDOMBreakpointResult, "DOMDebugger.removeDOMBreakpoint"),
     )
   }),
   removeEventListenerBreakpoint: Effect.fnUntraced(function*(params: DOMDebuggerRemoveEventListenerBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.removeEventListenerBreakpoint", params, sessionId),
-      decodeReceived(DOMDebuggerRemoveEventListenerBreakpointResult, "DOMDebugger.removeEventListenerBreakpoint"),
+      decodeCdpResult(DOMDebuggerRemoveEventListenerBreakpointResult, "DOMDebugger.removeEventListenerBreakpoint"),
     )
   }),
   removeInstrumentationBreakpoint: Effect.fnUntraced(function*(params: DOMDebuggerRemoveInstrumentationBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.removeInstrumentationBreakpoint", params, sessionId),
-      decodeReceived(DOMDebuggerRemoveInstrumentationBreakpointResult, "DOMDebugger.removeInstrumentationBreakpoint"),
+      decodeCdpResult(DOMDebuggerRemoveInstrumentationBreakpointResult, "DOMDebugger.removeInstrumentationBreakpoint"),
     )
   }),
   removeXHRBreakpoint: Effect.fnUntraced(function*(params: DOMDebuggerRemoveXHRBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.removeXHRBreakpoint", params, sessionId),
-      decodeReceived(DOMDebuggerRemoveXHRBreakpointResult, "DOMDebugger.removeXHRBreakpoint"),
+      decodeCdpResult(DOMDebuggerRemoveXHRBreakpointResult, "DOMDebugger.removeXHRBreakpoint"),
     )
   }),
   setBreakOnCSPViolation: Effect.fnUntraced(function*(params: DOMDebuggerSetBreakOnCSPViolationParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.setBreakOnCSPViolation", params, sessionId),
-      decodeReceived(DOMDebuggerSetBreakOnCSPViolationResult, "DOMDebugger.setBreakOnCSPViolation"),
+      decodeCdpResult(DOMDebuggerSetBreakOnCSPViolationResult, "DOMDebugger.setBreakOnCSPViolation"),
     )
   }),
   setDOMBreakpoint: Effect.fnUntraced(function*(params: DOMDebuggerSetDOMBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.setDOMBreakpoint", params, sessionId),
-      decodeReceived(DOMDebuggerSetDOMBreakpointResult, "DOMDebugger.setDOMBreakpoint"),
+      decodeCdpResult(DOMDebuggerSetDOMBreakpointResult, "DOMDebugger.setDOMBreakpoint"),
     )
   }),
   setEventListenerBreakpoint: Effect.fnUntraced(function*(params: DOMDebuggerSetEventListenerBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.setEventListenerBreakpoint", params, sessionId),
-      decodeReceived(DOMDebuggerSetEventListenerBreakpointResult, "DOMDebugger.setEventListenerBreakpoint"),
+      decodeCdpResult(DOMDebuggerSetEventListenerBreakpointResult, "DOMDebugger.setEventListenerBreakpoint"),
     )
   }),
   setInstrumentationBreakpoint: Effect.fnUntraced(function*(params: DOMDebuggerSetInstrumentationBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.setInstrumentationBreakpoint", params, sessionId),
-      decodeReceived(DOMDebuggerSetInstrumentationBreakpointResult, "DOMDebugger.setInstrumentationBreakpoint"),
+      decodeCdpResult(DOMDebuggerSetInstrumentationBreakpointResult, "DOMDebugger.setInstrumentationBreakpoint"),
     )
   }),
   setXHRBreakpoint: Effect.fnUntraced(function*(params: DOMDebuggerSetXHRBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMDebugger.setXHRBreakpoint", params, sessionId),
-      decodeReceived(DOMDebuggerSetXHRBreakpointResult, "DOMDebugger.setXHRBreakpoint"),
+      decodeCdpResult(DOMDebuggerSetXHRBreakpointResult, "DOMDebugger.setXHRBreakpoint"),
     )
   }),
 })
@@ -30635,25 +30635,25 @@ const makeDOMSnapshotClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOMSnapshot.disable", {}, sessionId),
-      decodeReceived(DOMSnapshotDisableResult, "DOMSnapshot.disable"),
+      decodeCdpResult(DOMSnapshotDisableResult, "DOMSnapshot.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOMSnapshot.enable", {}, sessionId),
-      decodeReceived(DOMSnapshotEnableResult, "DOMSnapshot.enable"),
+      decodeCdpResult(DOMSnapshotEnableResult, "DOMSnapshot.enable"),
     )
   }),
   getSnapshot: Effect.fnUntraced(function*(params: DOMSnapshotGetSnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMSnapshot.getSnapshot", params, sessionId),
-      decodeReceived(DOMSnapshotGetSnapshotResult, "DOMSnapshot.getSnapshot"),
+      decodeCdpResult(DOMSnapshotGetSnapshotResult, "DOMSnapshot.getSnapshot"),
     )
   }),
   captureSnapshot: Effect.fnUntraced(function*(params: DOMSnapshotCaptureSnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMSnapshot.captureSnapshot", params, sessionId),
-      decodeReceived(DOMSnapshotCaptureSnapshotResult, "DOMSnapshot.captureSnapshot"),
+      decodeCdpResult(DOMSnapshotCaptureSnapshotResult, "DOMSnapshot.captureSnapshot"),
     )
   }),
 })
@@ -30665,37 +30665,37 @@ const makeDOMStorageClient = (
   clear: Effect.fnUntraced(function*(params: DOMStorageClearParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMStorage.clear", params, sessionId),
-      decodeReceived(DOMStorageClearResult, "DOMStorage.clear"),
+      decodeCdpResult(DOMStorageClearResult, "DOMStorage.clear"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOMStorage.disable", {}, sessionId),
-      decodeReceived(DOMStorageDisableResult, "DOMStorage.disable"),
+      decodeCdpResult(DOMStorageDisableResult, "DOMStorage.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DOMStorage.enable", {}, sessionId),
-      decodeReceived(DOMStorageEnableResult, "DOMStorage.enable"),
+      decodeCdpResult(DOMStorageEnableResult, "DOMStorage.enable"),
     )
   }),
   getDOMStorageItems: Effect.fnUntraced(function*(params: DOMStorageGetDOMStorageItemsParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMStorage.getDOMStorageItems", params, sessionId),
-      decodeReceived(DOMStorageGetDOMStorageItemsResult, "DOMStorage.getDOMStorageItems"),
+      decodeCdpResult(DOMStorageGetDOMStorageItemsResult, "DOMStorage.getDOMStorageItems"),
     )
   }),
   removeDOMStorageItem: Effect.fnUntraced(function*(params: DOMStorageRemoveDOMStorageItemParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMStorage.removeDOMStorageItem", params, sessionId),
-      decodeReceived(DOMStorageRemoveDOMStorageItemResult, "DOMStorage.removeDOMStorageItem"),
+      decodeCdpResult(DOMStorageRemoveDOMStorageItemResult, "DOMStorage.removeDOMStorageItem"),
     )
   }),
   setDOMStorageItem: Effect.fnUntraced(function*(params: DOMStorageSetDOMStorageItemParams) {
     return yield* Effect.flatMap(
       runtime.call("DOMStorage.setDOMStorageItem", params, sessionId),
-      decodeReceived(DOMStorageSetDOMStorageItemResult, "DOMStorage.setDOMStorageItem"),
+      decodeCdpResult(DOMStorageSetDOMStorageItemResult, "DOMStorage.setDOMStorageItem"),
     )
   }),
 })
@@ -30707,25 +30707,25 @@ const makeDeviceAccessClient = (
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DeviceAccess.enable", {}, sessionId),
-      decodeReceived(DeviceAccessEnableResult, "DeviceAccess.enable"),
+      decodeCdpResult(DeviceAccessEnableResult, "DeviceAccess.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DeviceAccess.disable", {}, sessionId),
-      decodeReceived(DeviceAccessDisableResult, "DeviceAccess.disable"),
+      decodeCdpResult(DeviceAccessDisableResult, "DeviceAccess.disable"),
     )
   }),
   selectPrompt: Effect.fnUntraced(function*(params: DeviceAccessSelectPromptParams) {
     return yield* Effect.flatMap(
       runtime.call("DeviceAccess.selectPrompt", params, sessionId),
-      decodeReceived(DeviceAccessSelectPromptResult, "DeviceAccess.selectPrompt"),
+      decodeCdpResult(DeviceAccessSelectPromptResult, "DeviceAccess.selectPrompt"),
     )
   }),
   cancelPrompt: Effect.fnUntraced(function*(params: DeviceAccessCancelPromptParams) {
     return yield* Effect.flatMap(
       runtime.call("DeviceAccess.cancelPrompt", params, sessionId),
-      decodeReceived(DeviceAccessCancelPromptResult, "DeviceAccess.cancelPrompt"),
+      decodeCdpResult(DeviceAccessCancelPromptResult, "DeviceAccess.cancelPrompt"),
     )
   }),
 })
@@ -30737,13 +30737,13 @@ const makeDeviceOrientationClient = (
   clearDeviceOrientationOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("DeviceOrientation.clearDeviceOrientationOverride", {}, sessionId),
-      decodeReceived(DeviceOrientationClearDeviceOrientationOverrideResult, "DeviceOrientation.clearDeviceOrientationOverride"),
+      decodeCdpResult(DeviceOrientationClearDeviceOrientationOverrideResult, "DeviceOrientation.clearDeviceOrientationOverride"),
     )
   }),
   setDeviceOrientationOverride: Effect.fnUntraced(function*(params: DeviceOrientationSetDeviceOrientationOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("DeviceOrientation.setDeviceOrientationOverride", params, sessionId),
-      decodeReceived(DeviceOrientationSetDeviceOrientationOverrideResult, "DeviceOrientation.setDeviceOrientationOverride"),
+      decodeCdpResult(DeviceOrientationSetDeviceOrientationOverrideResult, "DeviceOrientation.setDeviceOrientationOverride"),
     )
   }),
 })
@@ -30755,7 +30755,7 @@ const makeDigitalCredentialsClient = (
   setVirtualWalletBehavior: Effect.fnUntraced(function*(params: DigitalCredentialsSetVirtualWalletBehaviorParams) {
     return yield* Effect.flatMap(
       runtime.call("DigitalCredentials.setVirtualWalletBehavior", params, sessionId),
-      decodeReceived(DigitalCredentialsSetVirtualWalletBehaviorResult, "DigitalCredentials.setVirtualWalletBehavior"),
+      decodeCdpResult(DigitalCredentialsSetVirtualWalletBehaviorResult, "DigitalCredentials.setVirtualWalletBehavior"),
     )
   }),
 })
@@ -30767,289 +30767,289 @@ const makeEmulationClient = (
   canEmulate: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Emulation.canEmulate", {}, sessionId),
-      decodeReceived(EmulationCanEmulateResult, "Emulation.canEmulate"),
+      decodeCdpResult(EmulationCanEmulateResult, "Emulation.canEmulate"),
     )
   }),
   clearDeviceMetricsOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Emulation.clearDeviceMetricsOverride", {}, sessionId),
-      decodeReceived(EmulationClearDeviceMetricsOverrideResult, "Emulation.clearDeviceMetricsOverride"),
+      decodeCdpResult(EmulationClearDeviceMetricsOverrideResult, "Emulation.clearDeviceMetricsOverride"),
     )
   }),
   clearGeolocationOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Emulation.clearGeolocationOverride", {}, sessionId),
-      decodeReceived(EmulationClearGeolocationOverrideResult, "Emulation.clearGeolocationOverride"),
+      decodeCdpResult(EmulationClearGeolocationOverrideResult, "Emulation.clearGeolocationOverride"),
     )
   }),
   resetPageScaleFactor: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Emulation.resetPageScaleFactor", {}, sessionId),
-      decodeReceived(EmulationResetPageScaleFactorResult, "Emulation.resetPageScaleFactor"),
+      decodeCdpResult(EmulationResetPageScaleFactorResult, "Emulation.resetPageScaleFactor"),
     )
   }),
   setFocusEmulationEnabled: Effect.fnUntraced(function*(params: EmulationSetFocusEmulationEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setFocusEmulationEnabled", params, sessionId),
-      decodeReceived(EmulationSetFocusEmulationEnabledResult, "Emulation.setFocusEmulationEnabled"),
+      decodeCdpResult(EmulationSetFocusEmulationEnabledResult, "Emulation.setFocusEmulationEnabled"),
     )
   }),
   setAutoDarkModeOverride: Effect.fnUntraced(function*(params?: EmulationSetAutoDarkModeOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setAutoDarkModeOverride", params ?? {}, sessionId),
-      decodeReceived(EmulationSetAutoDarkModeOverrideResult, "Emulation.setAutoDarkModeOverride"),
+      decodeCdpResult(EmulationSetAutoDarkModeOverrideResult, "Emulation.setAutoDarkModeOverride"),
     )
   }),
   setCPUThrottlingRate: Effect.fnUntraced(function*(params: EmulationSetCPUThrottlingRateParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setCPUThrottlingRate", params, sessionId),
-      decodeReceived(EmulationSetCPUThrottlingRateResult, "Emulation.setCPUThrottlingRate"),
+      decodeCdpResult(EmulationSetCPUThrottlingRateResult, "Emulation.setCPUThrottlingRate"),
     )
   }),
   setDefaultBackgroundColorOverride: Effect.fnUntraced(function*(params?: EmulationSetDefaultBackgroundColorOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setDefaultBackgroundColorOverride", params ?? {}, sessionId),
-      decodeReceived(EmulationSetDefaultBackgroundColorOverrideResult, "Emulation.setDefaultBackgroundColorOverride"),
+      decodeCdpResult(EmulationSetDefaultBackgroundColorOverrideResult, "Emulation.setDefaultBackgroundColorOverride"),
     )
   }),
   setSafeAreaInsetsOverride: Effect.fnUntraced(function*(params: EmulationSetSafeAreaInsetsOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setSafeAreaInsetsOverride", params, sessionId),
-      decodeReceived(EmulationSetSafeAreaInsetsOverrideResult, "Emulation.setSafeAreaInsetsOverride"),
+      decodeCdpResult(EmulationSetSafeAreaInsetsOverrideResult, "Emulation.setSafeAreaInsetsOverride"),
     )
   }),
   setDeviceMetricsOverride: Effect.fnUntraced(function*(params: EmulationSetDeviceMetricsOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setDeviceMetricsOverride", params, sessionId),
-      decodeReceived(EmulationSetDeviceMetricsOverrideResult, "Emulation.setDeviceMetricsOverride"),
+      decodeCdpResult(EmulationSetDeviceMetricsOverrideResult, "Emulation.setDeviceMetricsOverride"),
     )
   }),
   setDevicePostureOverride: Effect.fnUntraced(function*(params: EmulationSetDevicePostureOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setDevicePostureOverride", params, sessionId),
-      decodeReceived(EmulationSetDevicePostureOverrideResult, "Emulation.setDevicePostureOverride"),
+      decodeCdpResult(EmulationSetDevicePostureOverrideResult, "Emulation.setDevicePostureOverride"),
     )
   }),
   clearDevicePostureOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Emulation.clearDevicePostureOverride", {}, sessionId),
-      decodeReceived(EmulationClearDevicePostureOverrideResult, "Emulation.clearDevicePostureOverride"),
+      decodeCdpResult(EmulationClearDevicePostureOverrideResult, "Emulation.clearDevicePostureOverride"),
     )
   }),
   setDisplayFeaturesOverride: Effect.fnUntraced(function*(params: EmulationSetDisplayFeaturesOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setDisplayFeaturesOverride", params, sessionId),
-      decodeReceived(EmulationSetDisplayFeaturesOverrideResult, "Emulation.setDisplayFeaturesOverride"),
+      decodeCdpResult(EmulationSetDisplayFeaturesOverrideResult, "Emulation.setDisplayFeaturesOverride"),
     )
   }),
   clearDisplayFeaturesOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Emulation.clearDisplayFeaturesOverride", {}, sessionId),
-      decodeReceived(EmulationClearDisplayFeaturesOverrideResult, "Emulation.clearDisplayFeaturesOverride"),
+      decodeCdpResult(EmulationClearDisplayFeaturesOverrideResult, "Emulation.clearDisplayFeaturesOverride"),
     )
   }),
   setScrollbarsHidden: Effect.fnUntraced(function*(params: EmulationSetScrollbarsHiddenParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setScrollbarsHidden", params, sessionId),
-      decodeReceived(EmulationSetScrollbarsHiddenResult, "Emulation.setScrollbarsHidden"),
+      decodeCdpResult(EmulationSetScrollbarsHiddenResult, "Emulation.setScrollbarsHidden"),
     )
   }),
   setDocumentCookieDisabled: Effect.fnUntraced(function*(params: EmulationSetDocumentCookieDisabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setDocumentCookieDisabled", params, sessionId),
-      decodeReceived(EmulationSetDocumentCookieDisabledResult, "Emulation.setDocumentCookieDisabled"),
+      decodeCdpResult(EmulationSetDocumentCookieDisabledResult, "Emulation.setDocumentCookieDisabled"),
     )
   }),
   setEmitTouchEventsForMouse: Effect.fnUntraced(function*(params: EmulationSetEmitTouchEventsForMouseParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setEmitTouchEventsForMouse", params, sessionId),
-      decodeReceived(EmulationSetEmitTouchEventsForMouseResult, "Emulation.setEmitTouchEventsForMouse"),
+      decodeCdpResult(EmulationSetEmitTouchEventsForMouseResult, "Emulation.setEmitTouchEventsForMouse"),
     )
   }),
   setEmulatedMedia: Effect.fnUntraced(function*(params?: EmulationSetEmulatedMediaParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setEmulatedMedia", params ?? {}, sessionId),
-      decodeReceived(EmulationSetEmulatedMediaResult, "Emulation.setEmulatedMedia"),
+      decodeCdpResult(EmulationSetEmulatedMediaResult, "Emulation.setEmulatedMedia"),
     )
   }),
   setEmulatedVisionDeficiency: Effect.fnUntraced(function*(params: EmulationSetEmulatedVisionDeficiencyParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setEmulatedVisionDeficiency", params, sessionId),
-      decodeReceived(EmulationSetEmulatedVisionDeficiencyResult, "Emulation.setEmulatedVisionDeficiency"),
+      decodeCdpResult(EmulationSetEmulatedVisionDeficiencyResult, "Emulation.setEmulatedVisionDeficiency"),
     )
   }),
   setEmulatedOSTextScale: Effect.fnUntraced(function*(params?: EmulationSetEmulatedOSTextScaleParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setEmulatedOSTextScale", params ?? {}, sessionId),
-      decodeReceived(EmulationSetEmulatedOSTextScaleResult, "Emulation.setEmulatedOSTextScale"),
+      decodeCdpResult(EmulationSetEmulatedOSTextScaleResult, "Emulation.setEmulatedOSTextScale"),
     )
   }),
   setGeolocationOverride: Effect.fnUntraced(function*(params?: EmulationSetGeolocationOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setGeolocationOverride", params ?? {}, sessionId),
-      decodeReceived(EmulationSetGeolocationOverrideResult, "Emulation.setGeolocationOverride"),
+      decodeCdpResult(EmulationSetGeolocationOverrideResult, "Emulation.setGeolocationOverride"),
     )
   }),
   getOverriddenSensorInformation: Effect.fnUntraced(function*(params: EmulationGetOverriddenSensorInformationParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.getOverriddenSensorInformation", params, sessionId),
-      decodeReceived(EmulationGetOverriddenSensorInformationResult, "Emulation.getOverriddenSensorInformation"),
+      decodeCdpResult(EmulationGetOverriddenSensorInformationResult, "Emulation.getOverriddenSensorInformation"),
     )
   }),
   setSensorOverrideEnabled: Effect.fnUntraced(function*(params: EmulationSetSensorOverrideEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setSensorOverrideEnabled", params, sessionId),
-      decodeReceived(EmulationSetSensorOverrideEnabledResult, "Emulation.setSensorOverrideEnabled"),
+      decodeCdpResult(EmulationSetSensorOverrideEnabledResult, "Emulation.setSensorOverrideEnabled"),
     )
   }),
   setSensorOverrideReadings: Effect.fnUntraced(function*(params: EmulationSetSensorOverrideReadingsParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setSensorOverrideReadings", params, sessionId),
-      decodeReceived(EmulationSetSensorOverrideReadingsResult, "Emulation.setSensorOverrideReadings"),
+      decodeCdpResult(EmulationSetSensorOverrideReadingsResult, "Emulation.setSensorOverrideReadings"),
     )
   }),
   setPressureSourceOverrideEnabled: Effect.fnUntraced(function*(params: EmulationSetPressureSourceOverrideEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setPressureSourceOverrideEnabled", params, sessionId),
-      decodeReceived(EmulationSetPressureSourceOverrideEnabledResult, "Emulation.setPressureSourceOverrideEnabled"),
+      decodeCdpResult(EmulationSetPressureSourceOverrideEnabledResult, "Emulation.setPressureSourceOverrideEnabled"),
     )
   }),
   setPressureStateOverride: Effect.fnUntraced(function*(params: EmulationSetPressureStateOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setPressureStateOverride", params, sessionId),
-      decodeReceived(EmulationSetPressureStateOverrideResult, "Emulation.setPressureStateOverride"),
+      decodeCdpResult(EmulationSetPressureStateOverrideResult, "Emulation.setPressureStateOverride"),
     )
   }),
   setIdleOverride: Effect.fnUntraced(function*(params: EmulationSetIdleOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setIdleOverride", params, sessionId),
-      decodeReceived(EmulationSetIdleOverrideResult, "Emulation.setIdleOverride"),
+      decodeCdpResult(EmulationSetIdleOverrideResult, "Emulation.setIdleOverride"),
     )
   }),
   clearIdleOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Emulation.clearIdleOverride", {}, sessionId),
-      decodeReceived(EmulationClearIdleOverrideResult, "Emulation.clearIdleOverride"),
+      decodeCdpResult(EmulationClearIdleOverrideResult, "Emulation.clearIdleOverride"),
     )
   }),
   setNavigatorOverrides: Effect.fnUntraced(function*(params: EmulationSetNavigatorOverridesParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setNavigatorOverrides", params, sessionId),
-      decodeReceived(EmulationSetNavigatorOverridesResult, "Emulation.setNavigatorOverrides"),
+      decodeCdpResult(EmulationSetNavigatorOverridesResult, "Emulation.setNavigatorOverrides"),
     )
   }),
   setPageScaleFactor: Effect.fnUntraced(function*(params: EmulationSetPageScaleFactorParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setPageScaleFactor", params, sessionId),
-      decodeReceived(EmulationSetPageScaleFactorResult, "Emulation.setPageScaleFactor"),
+      decodeCdpResult(EmulationSetPageScaleFactorResult, "Emulation.setPageScaleFactor"),
     )
   }),
   setScriptExecutionDisabled: Effect.fnUntraced(function*(params: EmulationSetScriptExecutionDisabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setScriptExecutionDisabled", params, sessionId),
-      decodeReceived(EmulationSetScriptExecutionDisabledResult, "Emulation.setScriptExecutionDisabled"),
+      decodeCdpResult(EmulationSetScriptExecutionDisabledResult, "Emulation.setScriptExecutionDisabled"),
     )
   }),
   setTouchEmulationEnabled: Effect.fnUntraced(function*(params: EmulationSetTouchEmulationEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setTouchEmulationEnabled", params, sessionId),
-      decodeReceived(EmulationSetTouchEmulationEnabledResult, "Emulation.setTouchEmulationEnabled"),
+      decodeCdpResult(EmulationSetTouchEmulationEnabledResult, "Emulation.setTouchEmulationEnabled"),
     )
   }),
   setVirtualTimePolicy: Effect.fnUntraced(function*(params: EmulationSetVirtualTimePolicyParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setVirtualTimePolicy", params, sessionId),
-      decodeReceived(EmulationSetVirtualTimePolicyResult, "Emulation.setVirtualTimePolicy"),
+      decodeCdpResult(EmulationSetVirtualTimePolicyResult, "Emulation.setVirtualTimePolicy"),
     )
   }),
   setLocaleOverride: Effect.fnUntraced(function*(params?: EmulationSetLocaleOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setLocaleOverride", params ?? {}, sessionId),
-      decodeReceived(EmulationSetLocaleOverrideResult, "Emulation.setLocaleOverride"),
+      decodeCdpResult(EmulationSetLocaleOverrideResult, "Emulation.setLocaleOverride"),
     )
   }),
   setTimezoneOverride: Effect.fnUntraced(function*(params: EmulationSetTimezoneOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setTimezoneOverride", params, sessionId),
-      decodeReceived(EmulationSetTimezoneOverrideResult, "Emulation.setTimezoneOverride"),
+      decodeCdpResult(EmulationSetTimezoneOverrideResult, "Emulation.setTimezoneOverride"),
     )
   }),
   setVisibleSize: Effect.fnUntraced(function*(params: EmulationSetVisibleSizeParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setVisibleSize", params, sessionId),
-      decodeReceived(EmulationSetVisibleSizeResult, "Emulation.setVisibleSize"),
+      decodeCdpResult(EmulationSetVisibleSizeResult, "Emulation.setVisibleSize"),
     )
   }),
   setDisabledImageTypes: Effect.fnUntraced(function*(params: EmulationSetDisabledImageTypesParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setDisabledImageTypes", params, sessionId),
-      decodeReceived(EmulationSetDisabledImageTypesResult, "Emulation.setDisabledImageTypes"),
+      decodeCdpResult(EmulationSetDisabledImageTypesResult, "Emulation.setDisabledImageTypes"),
     )
   }),
   setDataSaverOverride: Effect.fnUntraced(function*(params?: EmulationSetDataSaverOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setDataSaverOverride", params ?? {}, sessionId),
-      decodeReceived(EmulationSetDataSaverOverrideResult, "Emulation.setDataSaverOverride"),
+      decodeCdpResult(EmulationSetDataSaverOverrideResult, "Emulation.setDataSaverOverride"),
     )
   }),
   setHardwareConcurrencyOverride: Effect.fnUntraced(function*(params: EmulationSetHardwareConcurrencyOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setHardwareConcurrencyOverride", params, sessionId),
-      decodeReceived(EmulationSetHardwareConcurrencyOverrideResult, "Emulation.setHardwareConcurrencyOverride"),
+      decodeCdpResult(EmulationSetHardwareConcurrencyOverrideResult, "Emulation.setHardwareConcurrencyOverride"),
     )
   }),
   setCPUPerformanceOverride: Effect.fnUntraced(function*(params?: EmulationSetCPUPerformanceOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setCPUPerformanceOverride", params ?? {}, sessionId),
-      decodeReceived(EmulationSetCPUPerformanceOverrideResult, "Emulation.setCPUPerformanceOverride"),
+      decodeCdpResult(EmulationSetCPUPerformanceOverrideResult, "Emulation.setCPUPerformanceOverride"),
     )
   }),
   setUserAgentOverride: Effect.fnUntraced(function*(params: EmulationSetUserAgentOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setUserAgentOverride", params, sessionId),
-      decodeReceived(EmulationSetUserAgentOverrideResult, "Emulation.setUserAgentOverride"),
+      decodeCdpResult(EmulationSetUserAgentOverrideResult, "Emulation.setUserAgentOverride"),
     )
   }),
   setAutomationOverride: Effect.fnUntraced(function*(params: EmulationSetAutomationOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setAutomationOverride", params, sessionId),
-      decodeReceived(EmulationSetAutomationOverrideResult, "Emulation.setAutomationOverride"),
+      decodeCdpResult(EmulationSetAutomationOverrideResult, "Emulation.setAutomationOverride"),
     )
   }),
   setSmallViewportHeightDifferenceOverride: Effect.fnUntraced(function*(params: EmulationSetSmallViewportHeightDifferenceOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setSmallViewportHeightDifferenceOverride", params, sessionId),
-      decodeReceived(EmulationSetSmallViewportHeightDifferenceOverrideResult, "Emulation.setSmallViewportHeightDifferenceOverride"),
+      decodeCdpResult(EmulationSetSmallViewportHeightDifferenceOverrideResult, "Emulation.setSmallViewportHeightDifferenceOverride"),
     )
   }),
   getScreenInfos: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Emulation.getScreenInfos", {}, sessionId),
-      decodeReceived(EmulationGetScreenInfosResult, "Emulation.getScreenInfos"),
+      decodeCdpResult(EmulationGetScreenInfosResult, "Emulation.getScreenInfos"),
     )
   }),
   addScreen: Effect.fnUntraced(function*(params: EmulationAddScreenParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.addScreen", params, sessionId),
-      decodeReceived(EmulationAddScreenResult, "Emulation.addScreen"),
+      decodeCdpResult(EmulationAddScreenResult, "Emulation.addScreen"),
     )
   }),
   updateScreen: Effect.fnUntraced(function*(params: EmulationUpdateScreenParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.updateScreen", params, sessionId),
-      decodeReceived(EmulationUpdateScreenResult, "Emulation.updateScreen"),
+      decodeCdpResult(EmulationUpdateScreenResult, "Emulation.updateScreen"),
     )
   }),
   removeScreen: Effect.fnUntraced(function*(params: EmulationRemoveScreenParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.removeScreen", params, sessionId),
-      decodeReceived(EmulationRemoveScreenResult, "Emulation.removeScreen"),
+      decodeCdpResult(EmulationRemoveScreenResult, "Emulation.removeScreen"),
     )
   }),
   setPrimaryScreen: Effect.fnUntraced(function*(params: EmulationSetPrimaryScreenParams) {
     return yield* Effect.flatMap(
       runtime.call("Emulation.setPrimaryScreen", params, sessionId),
-      decodeReceived(EmulationSetPrimaryScreenResult, "Emulation.setPrimaryScreen"),
+      decodeCdpResult(EmulationSetPrimaryScreenResult, "Emulation.setPrimaryScreen"),
     )
   }),
 })
@@ -31061,19 +31061,19 @@ const makeEventBreakpointsClient = (
   setInstrumentationBreakpoint: Effect.fnUntraced(function*(params: EventBreakpointsSetInstrumentationBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("EventBreakpoints.setInstrumentationBreakpoint", params, sessionId),
-      decodeReceived(EventBreakpointsSetInstrumentationBreakpointResult, "EventBreakpoints.setInstrumentationBreakpoint"),
+      decodeCdpResult(EventBreakpointsSetInstrumentationBreakpointResult, "EventBreakpoints.setInstrumentationBreakpoint"),
     )
   }),
   removeInstrumentationBreakpoint: Effect.fnUntraced(function*(params: EventBreakpointsRemoveInstrumentationBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("EventBreakpoints.removeInstrumentationBreakpoint", params, sessionId),
-      decodeReceived(EventBreakpointsRemoveInstrumentationBreakpointResult, "EventBreakpoints.removeInstrumentationBreakpoint"),
+      decodeCdpResult(EventBreakpointsRemoveInstrumentationBreakpointResult, "EventBreakpoints.removeInstrumentationBreakpoint"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("EventBreakpoints.disable", {}, sessionId),
-      decodeReceived(EventBreakpointsDisableResult, "EventBreakpoints.disable"),
+      decodeCdpResult(EventBreakpointsDisableResult, "EventBreakpoints.disable"),
     )
   }),
 })
@@ -31085,49 +31085,49 @@ const makeExtensionsClient = (
   triggerAction: Effect.fnUntraced(function*(params: ExtensionsTriggerActionParams) {
     return yield* Effect.flatMap(
       runtime.call("Extensions.triggerAction", params, sessionId),
-      decodeReceived(ExtensionsTriggerActionResult, "Extensions.triggerAction"),
+      decodeCdpResult(ExtensionsTriggerActionResult, "Extensions.triggerAction"),
     )
   }),
   loadUnpacked: Effect.fnUntraced(function*(params: ExtensionsLoadUnpackedParams) {
     return yield* Effect.flatMap(
       runtime.call("Extensions.loadUnpacked", params, sessionId),
-      decodeReceived(ExtensionsLoadUnpackedResult, "Extensions.loadUnpacked"),
+      decodeCdpResult(ExtensionsLoadUnpackedResult, "Extensions.loadUnpacked"),
     )
   }),
   getExtensions: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Extensions.getExtensions", {}, sessionId),
-      decodeReceived(ExtensionsGetExtensionsResult, "Extensions.getExtensions"),
+      decodeCdpResult(ExtensionsGetExtensionsResult, "Extensions.getExtensions"),
     )
   }),
   uninstall: Effect.fnUntraced(function*(params: ExtensionsUninstallParams) {
     return yield* Effect.flatMap(
       runtime.call("Extensions.uninstall", params, sessionId),
-      decodeReceived(ExtensionsUninstallResult, "Extensions.uninstall"),
+      decodeCdpResult(ExtensionsUninstallResult, "Extensions.uninstall"),
     )
   }),
   getStorageItems: Effect.fnUntraced(function*(params: ExtensionsGetStorageItemsParams) {
     return yield* Effect.flatMap(
       runtime.call("Extensions.getStorageItems", params, sessionId),
-      decodeReceived(ExtensionsGetStorageItemsResult, "Extensions.getStorageItems"),
+      decodeCdpResult(ExtensionsGetStorageItemsResult, "Extensions.getStorageItems"),
     )
   }),
   removeStorageItems: Effect.fnUntraced(function*(params: ExtensionsRemoveStorageItemsParams) {
     return yield* Effect.flatMap(
       runtime.call("Extensions.removeStorageItems", params, sessionId),
-      decodeReceived(ExtensionsRemoveStorageItemsResult, "Extensions.removeStorageItems"),
+      decodeCdpResult(ExtensionsRemoveStorageItemsResult, "Extensions.removeStorageItems"),
     )
   }),
   clearStorageItems: Effect.fnUntraced(function*(params: ExtensionsClearStorageItemsParams) {
     return yield* Effect.flatMap(
       runtime.call("Extensions.clearStorageItems", params, sessionId),
-      decodeReceived(ExtensionsClearStorageItemsResult, "Extensions.clearStorageItems"),
+      decodeCdpResult(ExtensionsClearStorageItemsResult, "Extensions.clearStorageItems"),
     )
   }),
   setStorageItems: Effect.fnUntraced(function*(params: ExtensionsSetStorageItemsParams) {
     return yield* Effect.flatMap(
       runtime.call("Extensions.setStorageItems", params, sessionId),
-      decodeReceived(ExtensionsSetStorageItemsResult, "Extensions.setStorageItems"),
+      decodeCdpResult(ExtensionsSetStorageItemsResult, "Extensions.setStorageItems"),
     )
   }),
 })
@@ -31139,43 +31139,43 @@ const makeFedCmClient = (
   enable: Effect.fnUntraced(function*(params?: FedCmEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("FedCm.enable", params ?? {}, sessionId),
-      decodeReceived(FedCmEnableResult, "FedCm.enable"),
+      decodeCdpResult(FedCmEnableResult, "FedCm.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("FedCm.disable", {}, sessionId),
-      decodeReceived(FedCmDisableResult, "FedCm.disable"),
+      decodeCdpResult(FedCmDisableResult, "FedCm.disable"),
     )
   }),
   selectAccount: Effect.fnUntraced(function*(params: FedCmSelectAccountParams) {
     return yield* Effect.flatMap(
       runtime.call("FedCm.selectAccount", params, sessionId),
-      decodeReceived(FedCmSelectAccountResult, "FedCm.selectAccount"),
+      decodeCdpResult(FedCmSelectAccountResult, "FedCm.selectAccount"),
     )
   }),
   clickDialogButton: Effect.fnUntraced(function*(params: FedCmClickDialogButtonParams) {
     return yield* Effect.flatMap(
       runtime.call("FedCm.clickDialogButton", params, sessionId),
-      decodeReceived(FedCmClickDialogButtonResult, "FedCm.clickDialogButton"),
+      decodeCdpResult(FedCmClickDialogButtonResult, "FedCm.clickDialogButton"),
     )
   }),
   openUrl: Effect.fnUntraced(function*(params: FedCmOpenUrlParams) {
     return yield* Effect.flatMap(
       runtime.call("FedCm.openUrl", params, sessionId),
-      decodeReceived(FedCmOpenUrlResult, "FedCm.openUrl"),
+      decodeCdpResult(FedCmOpenUrlResult, "FedCm.openUrl"),
     )
   }),
   dismissDialog: Effect.fnUntraced(function*(params: FedCmDismissDialogParams) {
     return yield* Effect.flatMap(
       runtime.call("FedCm.dismissDialog", params, sessionId),
-      decodeReceived(FedCmDismissDialogResult, "FedCm.dismissDialog"),
+      decodeCdpResult(FedCmDismissDialogResult, "FedCm.dismissDialog"),
     )
   }),
   resetCooldown: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("FedCm.resetCooldown", {}, sessionId),
-      decodeReceived(FedCmResetCooldownResult, "FedCm.resetCooldown"),
+      decodeCdpResult(FedCmResetCooldownResult, "FedCm.resetCooldown"),
     )
   }),
 })
@@ -31187,55 +31187,55 @@ const makeFetchClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Fetch.disable", {}, sessionId),
-      decodeReceived(FetchDisableResult, "Fetch.disable"),
+      decodeCdpResult(FetchDisableResult, "Fetch.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*(params?: FetchEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("Fetch.enable", params ?? {}, sessionId),
-      decodeReceived(FetchEnableResult, "Fetch.enable"),
+      decodeCdpResult(FetchEnableResult, "Fetch.enable"),
     )
   }),
   failRequest: Effect.fnUntraced(function*(params: FetchFailRequestParams) {
     return yield* Effect.flatMap(
       runtime.call("Fetch.failRequest", params, sessionId),
-      decodeReceived(FetchFailRequestResult, "Fetch.failRequest"),
+      decodeCdpResult(FetchFailRequestResult, "Fetch.failRequest"),
     )
   }),
   fulfillRequest: Effect.fnUntraced(function*(params: FetchFulfillRequestParams) {
     return yield* Effect.flatMap(
       runtime.call("Fetch.fulfillRequest", params, sessionId),
-      decodeReceived(FetchFulfillRequestResult, "Fetch.fulfillRequest"),
+      decodeCdpResult(FetchFulfillRequestResult, "Fetch.fulfillRequest"),
     )
   }),
   continueRequest: Effect.fnUntraced(function*(params: FetchContinueRequestParams) {
     return yield* Effect.flatMap(
       runtime.call("Fetch.continueRequest", params, sessionId),
-      decodeReceived(FetchContinueRequestResult, "Fetch.continueRequest"),
+      decodeCdpResult(FetchContinueRequestResult, "Fetch.continueRequest"),
     )
   }),
   continueWithAuth: Effect.fnUntraced(function*(params: FetchContinueWithAuthParams) {
     return yield* Effect.flatMap(
       runtime.call("Fetch.continueWithAuth", params, sessionId),
-      decodeReceived(FetchContinueWithAuthResult, "Fetch.continueWithAuth"),
+      decodeCdpResult(FetchContinueWithAuthResult, "Fetch.continueWithAuth"),
     )
   }),
   continueResponse: Effect.fnUntraced(function*(params: FetchContinueResponseParams) {
     return yield* Effect.flatMap(
       runtime.call("Fetch.continueResponse", params, sessionId),
-      decodeReceived(FetchContinueResponseResult, "Fetch.continueResponse"),
+      decodeCdpResult(FetchContinueResponseResult, "Fetch.continueResponse"),
     )
   }),
   getResponseBody: Effect.fnUntraced(function*(params: FetchGetResponseBodyParams) {
     return yield* Effect.flatMap(
       runtime.call("Fetch.getResponseBody", params, sessionId),
-      decodeReceived(FetchGetResponseBodyResult, "Fetch.getResponseBody"),
+      decodeCdpResult(FetchGetResponseBodyResult, "Fetch.getResponseBody"),
     )
   }),
   takeResponseBodyAsStream: Effect.fnUntraced(function*(params: FetchTakeResponseBodyAsStreamParams) {
     return yield* Effect.flatMap(
       runtime.call("Fetch.takeResponseBodyAsStream", params, sessionId),
-      decodeReceived(FetchTakeResponseBodyAsStreamResult, "Fetch.takeResponseBodyAsStream"),
+      decodeCdpResult(FetchTakeResponseBodyAsStreamResult, "Fetch.takeResponseBodyAsStream"),
     )
   }),
 })
@@ -31247,7 +31247,7 @@ const makeFileSystemClient = (
   getDirectory: Effect.fnUntraced(function*(params: FileSystemGetDirectoryParams) {
     return yield* Effect.flatMap(
       runtime.call("FileSystem.getDirectory", params, sessionId),
-      decodeReceived(FileSystemGetDirectoryResult, "FileSystem.getDirectory"),
+      decodeCdpResult(FileSystemGetDirectoryResult, "FileSystem.getDirectory"),
     )
   }),
 })
@@ -31259,25 +31259,25 @@ const makeFindInPageClient = (
   findFirst: Effect.fnUntraced(function*(params: FindInPageFindFirstParams) {
     return yield* Effect.flatMap(
       runtime.call("FindInPage.findFirst", params, sessionId),
-      decodeReceived(FindInPageFindFirstResult, "FindInPage.findFirst"),
+      decodeCdpResult(FindInPageFindFirstResult, "FindInPage.findFirst"),
     )
   }),
   findNext: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("FindInPage.findNext", {}, sessionId),
-      decodeReceived(FindInPageFindNextResult, "FindInPage.findNext"),
+      decodeCdpResult(FindInPageFindNextResult, "FindInPage.findNext"),
     )
   }),
   findPrev: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("FindInPage.findPrev", {}, sessionId),
-      decodeReceived(FindInPageFindPrevResult, "FindInPage.findPrev"),
+      decodeCdpResult(FindInPageFindPrevResult, "FindInPage.findPrev"),
     )
   }),
   stop: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("FindInPage.stop", {}, sessionId),
-      decodeReceived(FindInPageStopResult, "FindInPage.stop"),
+      decodeCdpResult(FindInPageStopResult, "FindInPage.stop"),
     )
   }),
 })
@@ -31289,19 +31289,19 @@ const makeHeadlessExperimentalClient = (
   beginFrame: Effect.fnUntraced(function*(params?: HeadlessExperimentalBeginFrameParams) {
     return yield* Effect.flatMap(
       runtime.call("HeadlessExperimental.beginFrame", params ?? {}, sessionId),
-      decodeReceived(HeadlessExperimentalBeginFrameResult, "HeadlessExperimental.beginFrame"),
+      decodeCdpResult(HeadlessExperimentalBeginFrameResult, "HeadlessExperimental.beginFrame"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("HeadlessExperimental.disable", {}, sessionId),
-      decodeReceived(HeadlessExperimentalDisableResult, "HeadlessExperimental.disable"),
+      decodeCdpResult(HeadlessExperimentalDisableResult, "HeadlessExperimental.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("HeadlessExperimental.enable", {}, sessionId),
-      decodeReceived(HeadlessExperimentalEnableResult, "HeadlessExperimental.enable"),
+      decodeCdpResult(HeadlessExperimentalEnableResult, "HeadlessExperimental.enable"),
     )
   }),
 })
@@ -31313,19 +31313,19 @@ const makeIOClient = (
   close: Effect.fnUntraced(function*(params: IOCloseParams) {
     return yield* Effect.flatMap(
       runtime.call("IO.close", params, sessionId),
-      decodeReceived(IOCloseResult, "IO.close"),
+      decodeCdpResult(IOCloseResult, "IO.close"),
     )
   }),
   read: Effect.fnUntraced(function*(params: IOReadParams) {
     return yield* Effect.flatMap(
       runtime.call("IO.read", params, sessionId),
-      decodeReceived(IOReadResult, "IO.read"),
+      decodeCdpResult(IOReadResult, "IO.read"),
     )
   }),
   resolveBlob: Effect.fnUntraced(function*(params: IOResolveBlobParams) {
     return yield* Effect.flatMap(
       runtime.call("IO.resolveBlob", params, sessionId),
-      decodeReceived(IOResolveBlobResult, "IO.resolveBlob"),
+      decodeCdpResult(IOResolveBlobResult, "IO.resolveBlob"),
     )
   }),
 })
@@ -31337,55 +31337,55 @@ const makeIndexedDBClient = (
   clearObjectStore: Effect.fnUntraced(function*(params: IndexedDBClearObjectStoreParams) {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.clearObjectStore", params, sessionId),
-      decodeReceived(IndexedDBClearObjectStoreResult, "IndexedDB.clearObjectStore"),
+      decodeCdpResult(IndexedDBClearObjectStoreResult, "IndexedDB.clearObjectStore"),
     )
   }),
   deleteDatabase: Effect.fnUntraced(function*(params: IndexedDBDeleteDatabaseParams) {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.deleteDatabase", params, sessionId),
-      decodeReceived(IndexedDBDeleteDatabaseResult, "IndexedDB.deleteDatabase"),
+      decodeCdpResult(IndexedDBDeleteDatabaseResult, "IndexedDB.deleteDatabase"),
     )
   }),
   deleteObjectStoreEntries: Effect.fnUntraced(function*(params: IndexedDBDeleteObjectStoreEntriesParams) {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.deleteObjectStoreEntries", params, sessionId),
-      decodeReceived(IndexedDBDeleteObjectStoreEntriesResult, "IndexedDB.deleteObjectStoreEntries"),
+      decodeCdpResult(IndexedDBDeleteObjectStoreEntriesResult, "IndexedDB.deleteObjectStoreEntries"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.disable", {}, sessionId),
-      decodeReceived(IndexedDBDisableResult, "IndexedDB.disable"),
+      decodeCdpResult(IndexedDBDisableResult, "IndexedDB.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.enable", {}, sessionId),
-      decodeReceived(IndexedDBEnableResult, "IndexedDB.enable"),
+      decodeCdpResult(IndexedDBEnableResult, "IndexedDB.enable"),
     )
   }),
   requestData: Effect.fnUntraced(function*(params: IndexedDBRequestDataParams) {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.requestData", params, sessionId),
-      decodeReceived(IndexedDBRequestDataResult, "IndexedDB.requestData"),
+      decodeCdpResult(IndexedDBRequestDataResult, "IndexedDB.requestData"),
     )
   }),
   getMetadata: Effect.fnUntraced(function*(params: IndexedDBGetMetadataParams) {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.getMetadata", params, sessionId),
-      decodeReceived(IndexedDBGetMetadataResult, "IndexedDB.getMetadata"),
+      decodeCdpResult(IndexedDBGetMetadataResult, "IndexedDB.getMetadata"),
     )
   }),
   requestDatabase: Effect.fnUntraced(function*(params: IndexedDBRequestDatabaseParams) {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.requestDatabase", params, sessionId),
-      decodeReceived(IndexedDBRequestDatabaseResult, "IndexedDB.requestDatabase"),
+      decodeCdpResult(IndexedDBRequestDatabaseResult, "IndexedDB.requestDatabase"),
     )
   }),
   requestDatabaseNames: Effect.fnUntraced(function*(params?: IndexedDBRequestDatabaseNamesParams) {
     return yield* Effect.flatMap(
       runtime.call("IndexedDB.requestDatabaseNames", params ?? {}, sessionId),
-      decodeReceived(IndexedDBRequestDatabaseNamesResult, "IndexedDB.requestDatabaseNames"),
+      decodeCdpResult(IndexedDBRequestDatabaseNamesResult, "IndexedDB.requestDatabaseNames"),
     )
   }),
 })
@@ -31397,79 +31397,79 @@ const makeInputClient = (
   dispatchDragEvent: Effect.fnUntraced(function*(params: InputDispatchDragEventParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.dispatchDragEvent", params, sessionId),
-      decodeReceived(InputDispatchDragEventResult, "Input.dispatchDragEvent"),
+      decodeCdpResult(InputDispatchDragEventResult, "Input.dispatchDragEvent"),
     )
   }),
   dispatchKeyEvent: Effect.fnUntraced(function*(params: InputDispatchKeyEventParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.dispatchKeyEvent", params, sessionId),
-      decodeReceived(InputDispatchKeyEventResult, "Input.dispatchKeyEvent"),
+      decodeCdpResult(InputDispatchKeyEventResult, "Input.dispatchKeyEvent"),
     )
   }),
   insertText: Effect.fnUntraced(function*(params: InputInsertTextParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.insertText", params, sessionId),
-      decodeReceived(InputInsertTextResult, "Input.insertText"),
+      decodeCdpResult(InputInsertTextResult, "Input.insertText"),
     )
   }),
   imeSetComposition: Effect.fnUntraced(function*(params: InputImeSetCompositionParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.imeSetComposition", params, sessionId),
-      decodeReceived(InputImeSetCompositionResult, "Input.imeSetComposition"),
+      decodeCdpResult(InputImeSetCompositionResult, "Input.imeSetComposition"),
     )
   }),
   dispatchMouseEvent: Effect.fnUntraced(function*(params: InputDispatchMouseEventParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.dispatchMouseEvent", params, sessionId),
-      decodeReceived(InputDispatchMouseEventResult, "Input.dispatchMouseEvent"),
+      decodeCdpResult(InputDispatchMouseEventResult, "Input.dispatchMouseEvent"),
     )
   }),
   dispatchTouchEvent: Effect.fnUntraced(function*(params: InputDispatchTouchEventParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.dispatchTouchEvent", params, sessionId),
-      decodeReceived(InputDispatchTouchEventResult, "Input.dispatchTouchEvent"),
+      decodeCdpResult(InputDispatchTouchEventResult, "Input.dispatchTouchEvent"),
     )
   }),
   cancelDragging: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Input.cancelDragging", {}, sessionId),
-      decodeReceived(InputCancelDraggingResult, "Input.cancelDragging"),
+      decodeCdpResult(InputCancelDraggingResult, "Input.cancelDragging"),
     )
   }),
   emulateTouchFromMouseEvent: Effect.fnUntraced(function*(params: InputEmulateTouchFromMouseEventParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.emulateTouchFromMouseEvent", params, sessionId),
-      decodeReceived(InputEmulateTouchFromMouseEventResult, "Input.emulateTouchFromMouseEvent"),
+      decodeCdpResult(InputEmulateTouchFromMouseEventResult, "Input.emulateTouchFromMouseEvent"),
     )
   }),
   setIgnoreInputEvents: Effect.fnUntraced(function*(params: InputSetIgnoreInputEventsParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.setIgnoreInputEvents", params, sessionId),
-      decodeReceived(InputSetIgnoreInputEventsResult, "Input.setIgnoreInputEvents"),
+      decodeCdpResult(InputSetIgnoreInputEventsResult, "Input.setIgnoreInputEvents"),
     )
   }),
   setInterceptDrags: Effect.fnUntraced(function*(params: InputSetInterceptDragsParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.setInterceptDrags", params, sessionId),
-      decodeReceived(InputSetInterceptDragsResult, "Input.setInterceptDrags"),
+      decodeCdpResult(InputSetInterceptDragsResult, "Input.setInterceptDrags"),
     )
   }),
   synthesizePinchGesture: Effect.fnUntraced(function*(params: InputSynthesizePinchGestureParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.synthesizePinchGesture", params, sessionId),
-      decodeReceived(InputSynthesizePinchGestureResult, "Input.synthesizePinchGesture"),
+      decodeCdpResult(InputSynthesizePinchGestureResult, "Input.synthesizePinchGesture"),
     )
   }),
   synthesizeScrollGesture: Effect.fnUntraced(function*(params: InputSynthesizeScrollGestureParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.synthesizeScrollGesture", params, sessionId),
-      decodeReceived(InputSynthesizeScrollGestureResult, "Input.synthesizeScrollGesture"),
+      decodeCdpResult(InputSynthesizeScrollGestureResult, "Input.synthesizeScrollGesture"),
     )
   }),
   synthesizeTapGesture: Effect.fnUntraced(function*(params: InputSynthesizeTapGestureParams) {
     return yield* Effect.flatMap(
       runtime.call("Input.synthesizeTapGesture", params, sessionId),
-      decodeReceived(InputSynthesizeTapGestureResult, "Input.synthesizeTapGesture"),
+      decodeCdpResult(InputSynthesizeTapGestureResult, "Input.synthesizeTapGesture"),
     )
   }),
 })
@@ -31481,13 +31481,13 @@ const makeInspectorClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Inspector.disable", {}, sessionId),
-      decodeReceived(InspectorDisableResult, "Inspector.disable"),
+      decodeCdpResult(InspectorDisableResult, "Inspector.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Inspector.enable", {}, sessionId),
-      decodeReceived(InspectorEnableResult, "Inspector.enable"),
+      decodeCdpResult(InspectorEnableResult, "Inspector.enable"),
     )
   }),
 })
@@ -31499,55 +31499,55 @@ const makeLayerTreeClient = (
   compositingReasons: Effect.fnUntraced(function*(params: LayerTreeCompositingReasonsParams) {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.compositingReasons", params, sessionId),
-      decodeReceived(LayerTreeCompositingReasonsResult, "LayerTree.compositingReasons"),
+      decodeCdpResult(LayerTreeCompositingReasonsResult, "LayerTree.compositingReasons"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.disable", {}, sessionId),
-      decodeReceived(LayerTreeDisableResult, "LayerTree.disable"),
+      decodeCdpResult(LayerTreeDisableResult, "LayerTree.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.enable", {}, sessionId),
-      decodeReceived(LayerTreeEnableResult, "LayerTree.enable"),
+      decodeCdpResult(LayerTreeEnableResult, "LayerTree.enable"),
     )
   }),
   loadSnapshot: Effect.fnUntraced(function*(params: LayerTreeLoadSnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.loadSnapshot", params, sessionId),
-      decodeReceived(LayerTreeLoadSnapshotResult, "LayerTree.loadSnapshot"),
+      decodeCdpResult(LayerTreeLoadSnapshotResult, "LayerTree.loadSnapshot"),
     )
   }),
   makeSnapshot: Effect.fnUntraced(function*(params: LayerTreeMakeSnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.makeSnapshot", params, sessionId),
-      decodeReceived(LayerTreeMakeSnapshotResult, "LayerTree.makeSnapshot"),
+      decodeCdpResult(LayerTreeMakeSnapshotResult, "LayerTree.makeSnapshot"),
     )
   }),
   profileSnapshot: Effect.fnUntraced(function*(params: LayerTreeProfileSnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.profileSnapshot", params, sessionId),
-      decodeReceived(LayerTreeProfileSnapshotResult, "LayerTree.profileSnapshot"),
+      decodeCdpResult(LayerTreeProfileSnapshotResult, "LayerTree.profileSnapshot"),
     )
   }),
   releaseSnapshot: Effect.fnUntraced(function*(params: LayerTreeReleaseSnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.releaseSnapshot", params, sessionId),
-      decodeReceived(LayerTreeReleaseSnapshotResult, "LayerTree.releaseSnapshot"),
+      decodeCdpResult(LayerTreeReleaseSnapshotResult, "LayerTree.releaseSnapshot"),
     )
   }),
   replaySnapshot: Effect.fnUntraced(function*(params: LayerTreeReplaySnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.replaySnapshot", params, sessionId),
-      decodeReceived(LayerTreeReplaySnapshotResult, "LayerTree.replaySnapshot"),
+      decodeCdpResult(LayerTreeReplaySnapshotResult, "LayerTree.replaySnapshot"),
     )
   }),
   snapshotCommandLog: Effect.fnUntraced(function*(params: LayerTreeSnapshotCommandLogParams) {
     return yield* Effect.flatMap(
       runtime.call("LayerTree.snapshotCommandLog", params, sessionId),
-      decodeReceived(LayerTreeSnapshotCommandLogResult, "LayerTree.snapshotCommandLog"),
+      decodeCdpResult(LayerTreeSnapshotCommandLogResult, "LayerTree.snapshotCommandLog"),
     )
   }),
 })
@@ -31559,31 +31559,31 @@ const makeLogClient = (
   clear: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Log.clear", {}, sessionId),
-      decodeReceived(LogClearResult, "Log.clear"),
+      decodeCdpResult(LogClearResult, "Log.clear"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Log.disable", {}, sessionId),
-      decodeReceived(LogDisableResult, "Log.disable"),
+      decodeCdpResult(LogDisableResult, "Log.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Log.enable", {}, sessionId),
-      decodeReceived(LogEnableResult, "Log.enable"),
+      decodeCdpResult(LogEnableResult, "Log.enable"),
     )
   }),
   startViolationsReport: Effect.fnUntraced(function*(params: LogStartViolationsReportParams) {
     return yield* Effect.flatMap(
       runtime.call("Log.startViolationsReport", params, sessionId),
-      decodeReceived(LogStartViolationsReportResult, "Log.startViolationsReport"),
+      decodeCdpResult(LogStartViolationsReportResult, "Log.startViolationsReport"),
     )
   }),
   stopViolationsReport: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Log.stopViolationsReport", {}, sessionId),
-      decodeReceived(LogStopViolationsReportResult, "Log.stopViolationsReport"),
+      decodeCdpResult(LogStopViolationsReportResult, "Log.stopViolationsReport"),
     )
   }),
 })
@@ -31595,13 +31595,13 @@ const makeMediaClient = (
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Media.enable", {}, sessionId),
-      decodeReceived(MediaEnableResult, "Media.enable"),
+      decodeCdpResult(MediaEnableResult, "Media.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Media.disable", {}, sessionId),
-      decodeReceived(MediaDisableResult, "Media.disable"),
+      decodeCdpResult(MediaDisableResult, "Media.disable"),
     )
   }),
 })
@@ -31613,67 +31613,67 @@ const makeMemoryClient = (
   getDOMCounters: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Memory.getDOMCounters", {}, sessionId),
-      decodeReceived(MemoryGetDOMCountersResult, "Memory.getDOMCounters"),
+      decodeCdpResult(MemoryGetDOMCountersResult, "Memory.getDOMCounters"),
     )
   }),
   getDOMCountersForLeakDetection: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Memory.getDOMCountersForLeakDetection", {}, sessionId),
-      decodeReceived(MemoryGetDOMCountersForLeakDetectionResult, "Memory.getDOMCountersForLeakDetection"),
+      decodeCdpResult(MemoryGetDOMCountersForLeakDetectionResult, "Memory.getDOMCountersForLeakDetection"),
     )
   }),
   prepareForLeakDetection: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Memory.prepareForLeakDetection", {}, sessionId),
-      decodeReceived(MemoryPrepareForLeakDetectionResult, "Memory.prepareForLeakDetection"),
+      decodeCdpResult(MemoryPrepareForLeakDetectionResult, "Memory.prepareForLeakDetection"),
     )
   }),
   forciblyPurgeJavaScriptMemory: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Memory.forciblyPurgeJavaScriptMemory", {}, sessionId),
-      decodeReceived(MemoryForciblyPurgeJavaScriptMemoryResult, "Memory.forciblyPurgeJavaScriptMemory"),
+      decodeCdpResult(MemoryForciblyPurgeJavaScriptMemoryResult, "Memory.forciblyPurgeJavaScriptMemory"),
     )
   }),
   setPressureNotificationsSuppressed: Effect.fnUntraced(function*(params: MemorySetPressureNotificationsSuppressedParams) {
     return yield* Effect.flatMap(
       runtime.call("Memory.setPressureNotificationsSuppressed", params, sessionId),
-      decodeReceived(MemorySetPressureNotificationsSuppressedResult, "Memory.setPressureNotificationsSuppressed"),
+      decodeCdpResult(MemorySetPressureNotificationsSuppressedResult, "Memory.setPressureNotificationsSuppressed"),
     )
   }),
   simulatePressureNotification: Effect.fnUntraced(function*(params: MemorySimulatePressureNotificationParams) {
     return yield* Effect.flatMap(
       runtime.call("Memory.simulatePressureNotification", params, sessionId),
-      decodeReceived(MemorySimulatePressureNotificationResult, "Memory.simulatePressureNotification"),
+      decodeCdpResult(MemorySimulatePressureNotificationResult, "Memory.simulatePressureNotification"),
     )
   }),
   startSampling: Effect.fnUntraced(function*(params?: MemoryStartSamplingParams) {
     return yield* Effect.flatMap(
       runtime.call("Memory.startSampling", params ?? {}, sessionId),
-      decodeReceived(MemoryStartSamplingResult, "Memory.startSampling"),
+      decodeCdpResult(MemoryStartSamplingResult, "Memory.startSampling"),
     )
   }),
   stopSampling: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Memory.stopSampling", {}, sessionId),
-      decodeReceived(MemoryStopSamplingResult, "Memory.stopSampling"),
+      decodeCdpResult(MemoryStopSamplingResult, "Memory.stopSampling"),
     )
   }),
   getAllTimeSamplingProfile: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Memory.getAllTimeSamplingProfile", {}, sessionId),
-      decodeReceived(MemoryGetAllTimeSamplingProfileResult, "Memory.getAllTimeSamplingProfile"),
+      decodeCdpResult(MemoryGetAllTimeSamplingProfileResult, "Memory.getAllTimeSamplingProfile"),
     )
   }),
   getBrowserSamplingProfile: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Memory.getBrowserSamplingProfile", {}, sessionId),
-      decodeReceived(MemoryGetBrowserSamplingProfileResult, "Memory.getBrowserSamplingProfile"),
+      decodeCdpResult(MemoryGetBrowserSamplingProfileResult, "Memory.getBrowserSamplingProfile"),
     )
   }),
   getSamplingProfile: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Memory.getSamplingProfile", {}, sessionId),
-      decodeReceived(MemoryGetSamplingProfileResult, "Memory.getSamplingProfile"),
+      decodeCdpResult(MemoryGetSamplingProfileResult, "Memory.getSamplingProfile"),
     )
   }),
 })
@@ -31685,211 +31685,211 @@ const makeNetworkClient = (
   canClearBrowserCache: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Network.canClearBrowserCache", {}, sessionId),
-      decodeReceived(NetworkCanClearBrowserCacheResult, "Network.canClearBrowserCache"),
+      decodeCdpResult(NetworkCanClearBrowserCacheResult, "Network.canClearBrowserCache"),
     )
   }),
   canClearBrowserCookies: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Network.canClearBrowserCookies", {}, sessionId),
-      decodeReceived(NetworkCanClearBrowserCookiesResult, "Network.canClearBrowserCookies"),
+      decodeCdpResult(NetworkCanClearBrowserCookiesResult, "Network.canClearBrowserCookies"),
     )
   }),
   canEmulateNetworkConditions: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Network.canEmulateNetworkConditions", {}, sessionId),
-      decodeReceived(NetworkCanEmulateNetworkConditionsResult, "Network.canEmulateNetworkConditions"),
+      decodeCdpResult(NetworkCanEmulateNetworkConditionsResult, "Network.canEmulateNetworkConditions"),
     )
   }),
   clearBrowserCache: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Network.clearBrowserCache", {}, sessionId),
-      decodeReceived(NetworkClearBrowserCacheResult, "Network.clearBrowserCache"),
+      decodeCdpResult(NetworkClearBrowserCacheResult, "Network.clearBrowserCache"),
     )
   }),
   clearBrowserCookies: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Network.clearBrowserCookies", {}, sessionId),
-      decodeReceived(NetworkClearBrowserCookiesResult, "Network.clearBrowserCookies"),
+      decodeCdpResult(NetworkClearBrowserCookiesResult, "Network.clearBrowserCookies"),
     )
   }),
   deleteCookies: Effect.fnUntraced(function*(params: NetworkDeleteCookiesParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.deleteCookies", params, sessionId),
-      decodeReceived(NetworkDeleteCookiesResult, "Network.deleteCookies"),
+      decodeCdpResult(NetworkDeleteCookiesResult, "Network.deleteCookies"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Network.disable", {}, sessionId),
-      decodeReceived(NetworkDisableResult, "Network.disable"),
+      decodeCdpResult(NetworkDisableResult, "Network.disable"),
     )
   }),
   emulateNetworkConditions: Effect.fnUntraced(function*(params: NetworkEmulateNetworkConditionsParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.emulateNetworkConditions", params, sessionId),
-      decodeReceived(NetworkEmulateNetworkConditionsResult, "Network.emulateNetworkConditions"),
+      decodeCdpResult(NetworkEmulateNetworkConditionsResult, "Network.emulateNetworkConditions"),
     )
   }),
   emulateNetworkConditionsByRule: Effect.fnUntraced(function*(params: NetworkEmulateNetworkConditionsByRuleParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.emulateNetworkConditionsByRule", params, sessionId),
-      decodeReceived(NetworkEmulateNetworkConditionsByRuleResult, "Network.emulateNetworkConditionsByRule"),
+      decodeCdpResult(NetworkEmulateNetworkConditionsByRuleResult, "Network.emulateNetworkConditionsByRule"),
     )
   }),
   overrideNetworkState: Effect.fnUntraced(function*(params: NetworkOverrideNetworkStateParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.overrideNetworkState", params, sessionId),
-      decodeReceived(NetworkOverrideNetworkStateResult, "Network.overrideNetworkState"),
+      decodeCdpResult(NetworkOverrideNetworkStateResult, "Network.overrideNetworkState"),
     )
   }),
   enable: Effect.fnUntraced(function*(params?: NetworkEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.enable", params ?? {}, sessionId),
-      decodeReceived(NetworkEnableResult, "Network.enable"),
+      decodeCdpResult(NetworkEnableResult, "Network.enable"),
     )
   }),
   configureDurableMessages: Effect.fnUntraced(function*(params?: NetworkConfigureDurableMessagesParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.configureDurableMessages", params ?? {}, sessionId),
-      decodeReceived(NetworkConfigureDurableMessagesResult, "Network.configureDurableMessages"),
+      decodeCdpResult(NetworkConfigureDurableMessagesResult, "Network.configureDurableMessages"),
     )
   }),
   getAllCookies: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Network.getAllCookies", {}, sessionId),
-      decodeReceived(NetworkGetAllCookiesResult, "Network.getAllCookies"),
+      decodeCdpResult(NetworkGetAllCookiesResult, "Network.getAllCookies"),
     )
   }),
   getCertificate: Effect.fnUntraced(function*(params: NetworkGetCertificateParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.getCertificate", params, sessionId),
-      decodeReceived(NetworkGetCertificateResult, "Network.getCertificate"),
+      decodeCdpResult(NetworkGetCertificateResult, "Network.getCertificate"),
     )
   }),
   getCookies: Effect.fnUntraced(function*(params?: NetworkGetCookiesParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.getCookies", params ?? {}, sessionId),
-      decodeReceived(NetworkGetCookiesResult, "Network.getCookies"),
+      decodeCdpResult(NetworkGetCookiesResult, "Network.getCookies"),
     )
   }),
   getResponseBody: Effect.fnUntraced(function*(params: NetworkGetResponseBodyParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.getResponseBody", params, sessionId),
-      decodeReceived(NetworkGetResponseBodyResult, "Network.getResponseBody"),
+      decodeCdpResult(NetworkGetResponseBodyResult, "Network.getResponseBody"),
     )
   }),
   getRequestPostData: Effect.fnUntraced(function*(params: NetworkGetRequestPostDataParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.getRequestPostData", params, sessionId),
-      decodeReceived(NetworkGetRequestPostDataResult, "Network.getRequestPostData"),
+      decodeCdpResult(NetworkGetRequestPostDataResult, "Network.getRequestPostData"),
     )
   }),
   replayXHR: Effect.fnUntraced(function*(params: NetworkReplayXHRParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.replayXHR", params, sessionId),
-      decodeReceived(NetworkReplayXHRResult, "Network.replayXHR"),
+      decodeCdpResult(NetworkReplayXHRResult, "Network.replayXHR"),
     )
   }),
   searchInResponseBody: Effect.fnUntraced(function*(params: NetworkSearchInResponseBodyParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.searchInResponseBody", params, sessionId),
-      decodeReceived(NetworkSearchInResponseBodyResult, "Network.searchInResponseBody"),
+      decodeCdpResult(NetworkSearchInResponseBodyResult, "Network.searchInResponseBody"),
     )
   }),
   setBlockedURLs: Effect.fnUntraced(function*(params?: NetworkSetBlockedURLsParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setBlockedURLs", params ?? {}, sessionId),
-      decodeReceived(NetworkSetBlockedURLsResult, "Network.setBlockedURLs"),
+      decodeCdpResult(NetworkSetBlockedURLsResult, "Network.setBlockedURLs"),
     )
   }),
   setBypassServiceWorker: Effect.fnUntraced(function*(params: NetworkSetBypassServiceWorkerParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setBypassServiceWorker", params, sessionId),
-      decodeReceived(NetworkSetBypassServiceWorkerResult, "Network.setBypassServiceWorker"),
+      decodeCdpResult(NetworkSetBypassServiceWorkerResult, "Network.setBypassServiceWorker"),
     )
   }),
   setCacheDisabled: Effect.fnUntraced(function*(params: NetworkSetCacheDisabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setCacheDisabled", params, sessionId),
-      decodeReceived(NetworkSetCacheDisabledResult, "Network.setCacheDisabled"),
+      decodeCdpResult(NetworkSetCacheDisabledResult, "Network.setCacheDisabled"),
     )
   }),
   setCookie: Effect.fnUntraced(function*(params: NetworkSetCookieParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setCookie", params, sessionId),
-      decodeReceived(NetworkSetCookieResult, "Network.setCookie"),
+      decodeCdpResult(NetworkSetCookieResult, "Network.setCookie"),
     )
   }),
   setCookies: Effect.fnUntraced(function*(params: NetworkSetCookiesParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setCookies", params, sessionId),
-      decodeReceived(NetworkSetCookiesResult, "Network.setCookies"),
+      decodeCdpResult(NetworkSetCookiesResult, "Network.setCookies"),
     )
   }),
   setExtraHTTPHeaders: Effect.fnUntraced(function*(params: NetworkSetExtraHTTPHeadersParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setExtraHTTPHeaders", params, sessionId),
-      decodeReceived(NetworkSetExtraHTTPHeadersResult, "Network.setExtraHTTPHeaders"),
+      decodeCdpResult(NetworkSetExtraHTTPHeadersResult, "Network.setExtraHTTPHeaders"),
     )
   }),
   setAttachDebugStack: Effect.fnUntraced(function*(params: NetworkSetAttachDebugStackParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setAttachDebugStack", params, sessionId),
-      decodeReceived(NetworkSetAttachDebugStackResult, "Network.setAttachDebugStack"),
+      decodeCdpResult(NetworkSetAttachDebugStackResult, "Network.setAttachDebugStack"),
     )
   }),
   setUserAgentOverride: Effect.fnUntraced(function*(params: NetworkSetUserAgentOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setUserAgentOverride", params, sessionId),
-      decodeReceived(NetworkSetUserAgentOverrideResult, "Network.setUserAgentOverride"),
+      decodeCdpResult(NetworkSetUserAgentOverrideResult, "Network.setUserAgentOverride"),
     )
   }),
   streamResourceContent: Effect.fnUntraced(function*(params: NetworkStreamResourceContentParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.streamResourceContent", params, sessionId),
-      decodeReceived(NetworkStreamResourceContentResult, "Network.streamResourceContent"),
+      decodeCdpResult(NetworkStreamResourceContentResult, "Network.streamResourceContent"),
     )
   }),
   getSecurityIsolationStatus: Effect.fnUntraced(function*(params?: NetworkGetSecurityIsolationStatusParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.getSecurityIsolationStatus", params ?? {}, sessionId),
-      decodeReceived(NetworkGetSecurityIsolationStatusResult, "Network.getSecurityIsolationStatus"),
+      decodeCdpResult(NetworkGetSecurityIsolationStatusResult, "Network.getSecurityIsolationStatus"),
     )
   }),
   enableReportingApi: Effect.fnUntraced(function*(params: NetworkEnableReportingApiParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.enableReportingApi", params, sessionId),
-      decodeReceived(NetworkEnableReportingApiResult, "Network.enableReportingApi"),
+      decodeCdpResult(NetworkEnableReportingApiResult, "Network.enableReportingApi"),
     )
   }),
   enableDeviceBoundSessions: Effect.fnUntraced(function*(params: NetworkEnableDeviceBoundSessionsParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.enableDeviceBoundSessions", params, sessionId),
-      decodeReceived(NetworkEnableDeviceBoundSessionsResult, "Network.enableDeviceBoundSessions"),
+      decodeCdpResult(NetworkEnableDeviceBoundSessionsResult, "Network.enableDeviceBoundSessions"),
     )
   }),
   deleteDeviceBoundSession: Effect.fnUntraced(function*(params: NetworkDeleteDeviceBoundSessionParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.deleteDeviceBoundSession", params, sessionId),
-      decodeReceived(NetworkDeleteDeviceBoundSessionResult, "Network.deleteDeviceBoundSession"),
+      decodeCdpResult(NetworkDeleteDeviceBoundSessionResult, "Network.deleteDeviceBoundSession"),
     )
   }),
   fetchSchemefulSite: Effect.fnUntraced(function*(params: NetworkFetchSchemefulSiteParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.fetchSchemefulSite", params, sessionId),
-      decodeReceived(NetworkFetchSchemefulSiteResult, "Network.fetchSchemefulSite"),
+      decodeCdpResult(NetworkFetchSchemefulSiteResult, "Network.fetchSchemefulSite"),
     )
   }),
   loadNetworkResource: Effect.fnUntraced(function*(params: NetworkLoadNetworkResourceParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.loadNetworkResource", params, sessionId),
-      decodeReceived(NetworkLoadNetworkResourceResult, "Network.loadNetworkResource"),
+      decodeCdpResult(NetworkLoadNetworkResourceResult, "Network.loadNetworkResource"),
     )
   }),
   setCookieControls: Effect.fnUntraced(function*(params: NetworkSetCookieControlsParams) {
     return yield* Effect.flatMap(
       runtime.call("Network.setCookieControls", params, sessionId),
-      decodeReceived(NetworkSetCookieControlsResult, "Network.setCookieControls"),
+      decodeCdpResult(NetworkSetCookieControlsResult, "Network.setCookieControls"),
     )
   }),
 })
@@ -31901,187 +31901,187 @@ const makeOverlayClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Overlay.disable", {}, sessionId),
-      decodeReceived(OverlayDisableResult, "Overlay.disable"),
+      decodeCdpResult(OverlayDisableResult, "Overlay.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Overlay.enable", {}, sessionId),
-      decodeReceived(OverlayEnableResult, "Overlay.enable"),
+      decodeCdpResult(OverlayEnableResult, "Overlay.enable"),
     )
   }),
   getHighlightObjectForTest: Effect.fnUntraced(function*(params: OverlayGetHighlightObjectForTestParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.getHighlightObjectForTest", params, sessionId),
-      decodeReceived(OverlayGetHighlightObjectForTestResult, "Overlay.getHighlightObjectForTest"),
+      decodeCdpResult(OverlayGetHighlightObjectForTestResult, "Overlay.getHighlightObjectForTest"),
     )
   }),
   getGridHighlightObjectsForTest: Effect.fnUntraced(function*(params: OverlayGetGridHighlightObjectsForTestParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.getGridHighlightObjectsForTest", params, sessionId),
-      decodeReceived(OverlayGetGridHighlightObjectsForTestResult, "Overlay.getGridHighlightObjectsForTest"),
+      decodeCdpResult(OverlayGetGridHighlightObjectsForTestResult, "Overlay.getGridHighlightObjectsForTest"),
     )
   }),
   getSourceOrderHighlightObjectForTest: Effect.fnUntraced(function*(params: OverlayGetSourceOrderHighlightObjectForTestParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.getSourceOrderHighlightObjectForTest", params, sessionId),
-      decodeReceived(OverlayGetSourceOrderHighlightObjectForTestResult, "Overlay.getSourceOrderHighlightObjectForTest"),
+      decodeCdpResult(OverlayGetSourceOrderHighlightObjectForTestResult, "Overlay.getSourceOrderHighlightObjectForTest"),
     )
   }),
   hideHighlight: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Overlay.hideHighlight", {}, sessionId),
-      decodeReceived(OverlayHideHighlightResult, "Overlay.hideHighlight"),
+      decodeCdpResult(OverlayHideHighlightResult, "Overlay.hideHighlight"),
     )
   }),
   highlightFrame: Effect.fnUntraced(function*(params: OverlayHighlightFrameParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.highlightFrame", params, sessionId),
-      decodeReceived(OverlayHighlightFrameResult, "Overlay.highlightFrame"),
+      decodeCdpResult(OverlayHighlightFrameResult, "Overlay.highlightFrame"),
     )
   }),
   highlightNode: Effect.fnUntraced(function*(params: OverlayHighlightNodeParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.highlightNode", params, sessionId),
-      decodeReceived(OverlayHighlightNodeResult, "Overlay.highlightNode"),
+      decodeCdpResult(OverlayHighlightNodeResult, "Overlay.highlightNode"),
     )
   }),
   highlightQuad: Effect.fnUntraced(function*(params: OverlayHighlightQuadParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.highlightQuad", params, sessionId),
-      decodeReceived(OverlayHighlightQuadResult, "Overlay.highlightQuad"),
+      decodeCdpResult(OverlayHighlightQuadResult, "Overlay.highlightQuad"),
     )
   }),
   highlightRect: Effect.fnUntraced(function*(params: OverlayHighlightRectParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.highlightRect", params, sessionId),
-      decodeReceived(OverlayHighlightRectResult, "Overlay.highlightRect"),
+      decodeCdpResult(OverlayHighlightRectResult, "Overlay.highlightRect"),
     )
   }),
   highlightSourceOrder: Effect.fnUntraced(function*(params: OverlayHighlightSourceOrderParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.highlightSourceOrder", params, sessionId),
-      decodeReceived(OverlayHighlightSourceOrderResult, "Overlay.highlightSourceOrder"),
+      decodeCdpResult(OverlayHighlightSourceOrderResult, "Overlay.highlightSourceOrder"),
     )
   }),
   setInspectMode: Effect.fnUntraced(function*(params: OverlaySetInspectModeParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setInspectMode", params, sessionId),
-      decodeReceived(OverlaySetInspectModeResult, "Overlay.setInspectMode"),
+      decodeCdpResult(OverlaySetInspectModeResult, "Overlay.setInspectMode"),
     )
   }),
   setShowAdHighlights: Effect.fnUntraced(function*(params: OverlaySetShowAdHighlightsParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowAdHighlights", params, sessionId),
-      decodeReceived(OverlaySetShowAdHighlightsResult, "Overlay.setShowAdHighlights"),
+      decodeCdpResult(OverlaySetShowAdHighlightsResult, "Overlay.setShowAdHighlights"),
     )
   }),
   setPausedInDebuggerMessage: Effect.fnUntraced(function*(params?: OverlaySetPausedInDebuggerMessageParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setPausedInDebuggerMessage", params ?? {}, sessionId),
-      decodeReceived(OverlaySetPausedInDebuggerMessageResult, "Overlay.setPausedInDebuggerMessage"),
+      decodeCdpResult(OverlaySetPausedInDebuggerMessageResult, "Overlay.setPausedInDebuggerMessage"),
     )
   }),
   setShowDebugBorders: Effect.fnUntraced(function*(params: OverlaySetShowDebugBordersParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowDebugBorders", params, sessionId),
-      decodeReceived(OverlaySetShowDebugBordersResult, "Overlay.setShowDebugBorders"),
+      decodeCdpResult(OverlaySetShowDebugBordersResult, "Overlay.setShowDebugBorders"),
     )
   }),
   setShowFPSCounter: Effect.fnUntraced(function*(params: OverlaySetShowFPSCounterParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowFPSCounter", params, sessionId),
-      decodeReceived(OverlaySetShowFPSCounterResult, "Overlay.setShowFPSCounter"),
+      decodeCdpResult(OverlaySetShowFPSCounterResult, "Overlay.setShowFPSCounter"),
     )
   }),
   setShowGridOverlays: Effect.fnUntraced(function*(params: OverlaySetShowGridOverlaysParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowGridOverlays", params, sessionId),
-      decodeReceived(OverlaySetShowGridOverlaysResult, "Overlay.setShowGridOverlays"),
+      decodeCdpResult(OverlaySetShowGridOverlaysResult, "Overlay.setShowGridOverlays"),
     )
   }),
   setShowFlexOverlays: Effect.fnUntraced(function*(params: OverlaySetShowFlexOverlaysParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowFlexOverlays", params, sessionId),
-      decodeReceived(OverlaySetShowFlexOverlaysResult, "Overlay.setShowFlexOverlays"),
+      decodeCdpResult(OverlaySetShowFlexOverlaysResult, "Overlay.setShowFlexOverlays"),
     )
   }),
   setShowScrollSnapOverlays: Effect.fnUntraced(function*(params: OverlaySetShowScrollSnapOverlaysParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowScrollSnapOverlays", params, sessionId),
-      decodeReceived(OverlaySetShowScrollSnapOverlaysResult, "Overlay.setShowScrollSnapOverlays"),
+      decodeCdpResult(OverlaySetShowScrollSnapOverlaysResult, "Overlay.setShowScrollSnapOverlays"),
     )
   }),
   setShowContainerQueryOverlays: Effect.fnUntraced(function*(params: OverlaySetShowContainerQueryOverlaysParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowContainerQueryOverlays", params, sessionId),
-      decodeReceived(OverlaySetShowContainerQueryOverlaysResult, "Overlay.setShowContainerQueryOverlays"),
+      decodeCdpResult(OverlaySetShowContainerQueryOverlaysResult, "Overlay.setShowContainerQueryOverlays"),
     )
   }),
   setShowInspectedElementAnchor: Effect.fnUntraced(function*(params: OverlaySetShowInspectedElementAnchorParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowInspectedElementAnchor", params, sessionId),
-      decodeReceived(OverlaySetShowInspectedElementAnchorResult, "Overlay.setShowInspectedElementAnchor"),
+      decodeCdpResult(OverlaySetShowInspectedElementAnchorResult, "Overlay.setShowInspectedElementAnchor"),
     )
   }),
   setShowPaintRects: Effect.fnUntraced(function*(params: OverlaySetShowPaintRectsParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowPaintRects", params, sessionId),
-      decodeReceived(OverlaySetShowPaintRectsResult, "Overlay.setShowPaintRects"),
+      decodeCdpResult(OverlaySetShowPaintRectsResult, "Overlay.setShowPaintRects"),
     )
   }),
   setShowLayoutShiftRegions: Effect.fnUntraced(function*(params: OverlaySetShowLayoutShiftRegionsParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowLayoutShiftRegions", params, sessionId),
-      decodeReceived(OverlaySetShowLayoutShiftRegionsResult, "Overlay.setShowLayoutShiftRegions"),
+      decodeCdpResult(OverlaySetShowLayoutShiftRegionsResult, "Overlay.setShowLayoutShiftRegions"),
     )
   }),
   setShowScrollBottleneckRects: Effect.fnUntraced(function*(params: OverlaySetShowScrollBottleneckRectsParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowScrollBottleneckRects", params, sessionId),
-      decodeReceived(OverlaySetShowScrollBottleneckRectsResult, "Overlay.setShowScrollBottleneckRects"),
+      decodeCdpResult(OverlaySetShowScrollBottleneckRectsResult, "Overlay.setShowScrollBottleneckRects"),
     )
   }),
   setShowHitTestBorders: Effect.fnUntraced(function*(params: OverlaySetShowHitTestBordersParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowHitTestBorders", params, sessionId),
-      decodeReceived(OverlaySetShowHitTestBordersResult, "Overlay.setShowHitTestBorders"),
+      decodeCdpResult(OverlaySetShowHitTestBordersResult, "Overlay.setShowHitTestBorders"),
     )
   }),
   setShowWebVitals: Effect.fnUntraced(function*(params: OverlaySetShowWebVitalsParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowWebVitals", params, sessionId),
-      decodeReceived(OverlaySetShowWebVitalsResult, "Overlay.setShowWebVitals"),
+      decodeCdpResult(OverlaySetShowWebVitalsResult, "Overlay.setShowWebVitals"),
     )
   }),
   setShowViewportSizeOnResize: Effect.fnUntraced(function*(params: OverlaySetShowViewportSizeOnResizeParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowViewportSizeOnResize", params, sessionId),
-      decodeReceived(OverlaySetShowViewportSizeOnResizeResult, "Overlay.setShowViewportSizeOnResize"),
+      decodeCdpResult(OverlaySetShowViewportSizeOnResizeResult, "Overlay.setShowViewportSizeOnResize"),
     )
   }),
   setShowHinge: Effect.fnUntraced(function*(params?: OverlaySetShowHingeParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowHinge", params ?? {}, sessionId),
-      decodeReceived(OverlaySetShowHingeResult, "Overlay.setShowHinge"),
+      decodeCdpResult(OverlaySetShowHingeResult, "Overlay.setShowHinge"),
     )
   }),
   setShowDisplayCutout: Effect.fnUntraced(function*(params?: OverlaySetShowDisplayCutoutParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowDisplayCutout", params ?? {}, sessionId),
-      decodeReceived(OverlaySetShowDisplayCutoutResult, "Overlay.setShowDisplayCutout"),
+      decodeCdpResult(OverlaySetShowDisplayCutoutResult, "Overlay.setShowDisplayCutout"),
     )
   }),
   setShowIsolatedElements: Effect.fnUntraced(function*(params: OverlaySetShowIsolatedElementsParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowIsolatedElements", params, sessionId),
-      decodeReceived(OverlaySetShowIsolatedElementsResult, "Overlay.setShowIsolatedElements"),
+      decodeCdpResult(OverlaySetShowIsolatedElementsResult, "Overlay.setShowIsolatedElements"),
     )
   }),
   setShowWindowControlsOverlay: Effect.fnUntraced(function*(params?: OverlaySetShowWindowControlsOverlayParams) {
     return yield* Effect.flatMap(
       runtime.call("Overlay.setShowWindowControlsOverlay", params ?? {}, sessionId),
-      decodeReceived(OverlaySetShowWindowControlsOverlayResult, "Overlay.setShowWindowControlsOverlay"),
+      decodeCdpResult(OverlaySetShowWindowControlsOverlayResult, "Overlay.setShowWindowControlsOverlay"),
     )
   }),
 })
@@ -32093,43 +32093,43 @@ const makePWAClient = (
   getOsAppState: Effect.fnUntraced(function*(params: PWAGetOsAppStateParams) {
     return yield* Effect.flatMap(
       runtime.call("PWA.getOsAppState", params, sessionId),
-      decodeReceived(PWAGetOsAppStateResult, "PWA.getOsAppState"),
+      decodeCdpResult(PWAGetOsAppStateResult, "PWA.getOsAppState"),
     )
   }),
   install: Effect.fnUntraced(function*(params: PWAInstallParams) {
     return yield* Effect.flatMap(
       runtime.call("PWA.install", params, sessionId),
-      decodeReceived(PWAInstallResult, "PWA.install"),
+      decodeCdpResult(PWAInstallResult, "PWA.install"),
     )
   }),
   uninstall: Effect.fnUntraced(function*(params: PWAUninstallParams) {
     return yield* Effect.flatMap(
       runtime.call("PWA.uninstall", params, sessionId),
-      decodeReceived(PWAUninstallResult, "PWA.uninstall"),
+      decodeCdpResult(PWAUninstallResult, "PWA.uninstall"),
     )
   }),
   launch: Effect.fnUntraced(function*(params: PWALaunchParams) {
     return yield* Effect.flatMap(
       runtime.call("PWA.launch", params, sessionId),
-      decodeReceived(PWALaunchResult, "PWA.launch"),
+      decodeCdpResult(PWALaunchResult, "PWA.launch"),
     )
   }),
   launchFilesInApp: Effect.fnUntraced(function*(params: PWALaunchFilesInAppParams) {
     return yield* Effect.flatMap(
       runtime.call("PWA.launchFilesInApp", params, sessionId),
-      decodeReceived(PWALaunchFilesInAppResult, "PWA.launchFilesInApp"),
+      decodeCdpResult(PWALaunchFilesInAppResult, "PWA.launchFilesInApp"),
     )
   }),
   openCurrentPageInApp: Effect.fnUntraced(function*(params: PWAOpenCurrentPageInAppParams) {
     return yield* Effect.flatMap(
       runtime.call("PWA.openCurrentPageInApp", params, sessionId),
-      decodeReceived(PWAOpenCurrentPageInAppResult, "PWA.openCurrentPageInApp"),
+      decodeCdpResult(PWAOpenCurrentPageInAppResult, "PWA.openCurrentPageInApp"),
     )
   }),
   changeAppUserSettings: Effect.fnUntraced(function*(params: PWAChangeAppUserSettingsParams) {
     return yield* Effect.flatMap(
       runtime.call("PWA.changeAppUserSettings", params, sessionId),
-      decodeReceived(PWAChangeAppUserSettingsResult, "PWA.changeAppUserSettings"),
+      decodeCdpResult(PWAChangeAppUserSettingsResult, "PWA.changeAppUserSettings"),
     )
   }),
 })
@@ -32141,409 +32141,409 @@ const makePageClient = (
   addScriptToEvaluateOnLoad: Effect.fnUntraced(function*(params: PageAddScriptToEvaluateOnLoadParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.addScriptToEvaluateOnLoad", params, sessionId),
-      decodeReceived(PageAddScriptToEvaluateOnLoadResult, "Page.addScriptToEvaluateOnLoad"),
+      decodeCdpResult(PageAddScriptToEvaluateOnLoadResult, "Page.addScriptToEvaluateOnLoad"),
     )
   }),
   addScriptToEvaluateOnNewDocument: Effect.fnUntraced(function*(params: PageAddScriptToEvaluateOnNewDocumentParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.addScriptToEvaluateOnNewDocument", params, sessionId),
-      decodeReceived(PageAddScriptToEvaluateOnNewDocumentResult, "Page.addScriptToEvaluateOnNewDocument"),
+      decodeCdpResult(PageAddScriptToEvaluateOnNewDocumentResult, "Page.addScriptToEvaluateOnNewDocument"),
     )
   }),
   bringToFront: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.bringToFront", {}, sessionId),
-      decodeReceived(PageBringToFrontResult, "Page.bringToFront"),
+      decodeCdpResult(PageBringToFrontResult, "Page.bringToFront"),
     )
   }),
   captureScreenshot: Effect.fnUntraced(function*(params?: PageCaptureScreenshotParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.captureScreenshot", params ?? {}, sessionId),
-      decodeReceived(PageCaptureScreenshotResult, "Page.captureScreenshot"),
+      decodeCdpResult(PageCaptureScreenshotResult, "Page.captureScreenshot"),
     )
   }),
   captureSnapshot: Effect.fnUntraced(function*(params?: PageCaptureSnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.captureSnapshot", params ?? {}, sessionId),
-      decodeReceived(PageCaptureSnapshotResult, "Page.captureSnapshot"),
+      decodeCdpResult(PageCaptureSnapshotResult, "Page.captureSnapshot"),
     )
   }),
   clearDeviceMetricsOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.clearDeviceMetricsOverride", {}, sessionId),
-      decodeReceived(PageClearDeviceMetricsOverrideResult, "Page.clearDeviceMetricsOverride"),
+      decodeCdpResult(PageClearDeviceMetricsOverrideResult, "Page.clearDeviceMetricsOverride"),
     )
   }),
   clearDeviceOrientationOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.clearDeviceOrientationOverride", {}, sessionId),
-      decodeReceived(PageClearDeviceOrientationOverrideResult, "Page.clearDeviceOrientationOverride"),
+      decodeCdpResult(PageClearDeviceOrientationOverrideResult, "Page.clearDeviceOrientationOverride"),
     )
   }),
   clearGeolocationOverride: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.clearGeolocationOverride", {}, sessionId),
-      decodeReceived(PageClearGeolocationOverrideResult, "Page.clearGeolocationOverride"),
+      decodeCdpResult(PageClearGeolocationOverrideResult, "Page.clearGeolocationOverride"),
     )
   }),
   createIsolatedWorld: Effect.fnUntraced(function*(params: PageCreateIsolatedWorldParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.createIsolatedWorld", params, sessionId),
-      decodeReceived(PageCreateIsolatedWorldResult, "Page.createIsolatedWorld"),
+      decodeCdpResult(PageCreateIsolatedWorldResult, "Page.createIsolatedWorld"),
     )
   }),
   deleteCookie: Effect.fnUntraced(function*(params: PageDeleteCookieParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.deleteCookie", params, sessionId),
-      decodeReceived(PageDeleteCookieResult, "Page.deleteCookie"),
+      decodeCdpResult(PageDeleteCookieResult, "Page.deleteCookie"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.disable", {}, sessionId),
-      decodeReceived(PageDisableResult, "Page.disable"),
+      decodeCdpResult(PageDisableResult, "Page.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*(params?: PageEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.enable", params ?? {}, sessionId),
-      decodeReceived(PageEnableResult, "Page.enable"),
+      decodeCdpResult(PageEnableResult, "Page.enable"),
     )
   }),
   getAppManifest: Effect.fnUntraced(function*(params?: PageGetAppManifestParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.getAppManifest", params ?? {}, sessionId),
-      decodeReceived(PageGetAppManifestResult, "Page.getAppManifest"),
+      decodeCdpResult(PageGetAppManifestResult, "Page.getAppManifest"),
     )
   }),
   getInstallabilityErrors: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getInstallabilityErrors", {}, sessionId),
-      decodeReceived(PageGetInstallabilityErrorsResult, "Page.getInstallabilityErrors"),
+      decodeCdpResult(PageGetInstallabilityErrorsResult, "Page.getInstallabilityErrors"),
     )
   }),
   getManifestIcons: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getManifestIcons", {}, sessionId),
-      decodeReceived(PageGetManifestIconsResult, "Page.getManifestIcons"),
+      decodeCdpResult(PageGetManifestIconsResult, "Page.getManifestIcons"),
     )
   }),
   getAppId: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getAppId", {}, sessionId),
-      decodeReceived(PageGetAppIdResult, "Page.getAppId"),
+      decodeCdpResult(PageGetAppIdResult, "Page.getAppId"),
     )
   }),
   getSubApps: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getSubApps", {}, sessionId),
-      decodeReceived(PageGetSubAppsResult, "Page.getSubApps"),
+      decodeCdpResult(PageGetSubAppsResult, "Page.getSubApps"),
     )
   }),
   getSiblingSubApps: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getSiblingSubApps", {}, sessionId),
-      decodeReceived(PageGetSiblingSubAppsResult, "Page.getSiblingSubApps"),
+      decodeCdpResult(PageGetSiblingSubAppsResult, "Page.getSiblingSubApps"),
     )
   }),
   getAdScriptAncestry: Effect.fnUntraced(function*(params: PageGetAdScriptAncestryParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.getAdScriptAncestry", params, sessionId),
-      decodeReceived(PageGetAdScriptAncestryResult, "Page.getAdScriptAncestry"),
+      decodeCdpResult(PageGetAdScriptAncestryResult, "Page.getAdScriptAncestry"),
     )
   }),
   getSpellCheckCustomDictionary: Effect.fnUntraced(function*(params: PageGetSpellCheckCustomDictionaryParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.getSpellCheckCustomDictionary", params, sessionId),
-      decodeReceived(PageGetSpellCheckCustomDictionaryResult, "Page.getSpellCheckCustomDictionary"),
+      decodeCdpResult(PageGetSpellCheckCustomDictionaryResult, "Page.getSpellCheckCustomDictionary"),
     )
   }),
   getFrameTree: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getFrameTree", {}, sessionId),
-      decodeReceived(PageGetFrameTreeResult, "Page.getFrameTree"),
+      decodeCdpResult(PageGetFrameTreeResult, "Page.getFrameTree"),
     )
   }),
   getLayoutMetrics: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getLayoutMetrics", {}, sessionId),
-      decodeReceived(PageGetLayoutMetricsResult, "Page.getLayoutMetrics"),
+      decodeCdpResult(PageGetLayoutMetricsResult, "Page.getLayoutMetrics"),
     )
   }),
   getNavigationHistory: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getNavigationHistory", {}, sessionId),
-      decodeReceived(PageGetNavigationHistoryResult, "Page.getNavigationHistory"),
+      decodeCdpResult(PageGetNavigationHistoryResult, "Page.getNavigationHistory"),
     )
   }),
   resetNavigationHistory: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.resetNavigationHistory", {}, sessionId),
-      decodeReceived(PageResetNavigationHistoryResult, "Page.resetNavigationHistory"),
+      decodeCdpResult(PageResetNavigationHistoryResult, "Page.resetNavigationHistory"),
     )
   }),
   getResourceContent: Effect.fnUntraced(function*(params: PageGetResourceContentParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.getResourceContent", params, sessionId),
-      decodeReceived(PageGetResourceContentResult, "Page.getResourceContent"),
+      decodeCdpResult(PageGetResourceContentResult, "Page.getResourceContent"),
     )
   }),
   getResourceTree: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.getResourceTree", {}, sessionId),
-      decodeReceived(PageGetResourceTreeResult, "Page.getResourceTree"),
+      decodeCdpResult(PageGetResourceTreeResult, "Page.getResourceTree"),
     )
   }),
   handleJavaScriptDialog: Effect.fnUntraced(function*(params: PageHandleJavaScriptDialogParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.handleJavaScriptDialog", params, sessionId),
-      decodeReceived(PageHandleJavaScriptDialogResult, "Page.handleJavaScriptDialog"),
+      decodeCdpResult(PageHandleJavaScriptDialogResult, "Page.handleJavaScriptDialog"),
     )
   }),
   navigate: Effect.fnUntraced(function*(params: PageNavigateParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.navigate", params, sessionId),
-      decodeReceived(PageNavigateResult, "Page.navigate"),
+      decodeCdpResult(PageNavigateResult, "Page.navigate"),
     )
   }),
   navigateToHistoryEntry: Effect.fnUntraced(function*(params: PageNavigateToHistoryEntryParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.navigateToHistoryEntry", params, sessionId),
-      decodeReceived(PageNavigateToHistoryEntryResult, "Page.navigateToHistoryEntry"),
+      decodeCdpResult(PageNavigateToHistoryEntryResult, "Page.navigateToHistoryEntry"),
     )
   }),
   printToPDF: Effect.fnUntraced(function*(params?: PagePrintToPDFParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.printToPDF", params ?? {}, sessionId),
-      decodeReceived(PagePrintToPDFResult, "Page.printToPDF"),
+      decodeCdpResult(PagePrintToPDFResult, "Page.printToPDF"),
     )
   }),
   reload: Effect.fnUntraced(function*(params?: PageReloadParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.reload", params ?? {}, sessionId),
-      decodeReceived(PageReloadResult, "Page.reload"),
+      decodeCdpResult(PageReloadResult, "Page.reload"),
     )
   }),
   removeScriptToEvaluateOnLoad: Effect.fnUntraced(function*(params: PageRemoveScriptToEvaluateOnLoadParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.removeScriptToEvaluateOnLoad", params, sessionId),
-      decodeReceived(PageRemoveScriptToEvaluateOnLoadResult, "Page.removeScriptToEvaluateOnLoad"),
+      decodeCdpResult(PageRemoveScriptToEvaluateOnLoadResult, "Page.removeScriptToEvaluateOnLoad"),
     )
   }),
   removeScriptToEvaluateOnNewDocument: Effect.fnUntraced(function*(params: PageRemoveScriptToEvaluateOnNewDocumentParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.removeScriptToEvaluateOnNewDocument", params, sessionId),
-      decodeReceived(PageRemoveScriptToEvaluateOnNewDocumentResult, "Page.removeScriptToEvaluateOnNewDocument"),
+      decodeCdpResult(PageRemoveScriptToEvaluateOnNewDocumentResult, "Page.removeScriptToEvaluateOnNewDocument"),
     )
   }),
   screencastFrameAck: Effect.fnUntraced(function*(params: PageScreencastFrameAckParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.screencastFrameAck", params, sessionId),
-      decodeReceived(PageScreencastFrameAckResult, "Page.screencastFrameAck"),
+      decodeCdpResult(PageScreencastFrameAckResult, "Page.screencastFrameAck"),
     )
   }),
   searchInResource: Effect.fnUntraced(function*(params: PageSearchInResourceParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.searchInResource", params, sessionId),
-      decodeReceived(PageSearchInResourceResult, "Page.searchInResource"),
+      decodeCdpResult(PageSearchInResourceResult, "Page.searchInResource"),
     )
   }),
   setAdBlockingEnabled: Effect.fnUntraced(function*(params: PageSetAdBlockingEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setAdBlockingEnabled", params, sessionId),
-      decodeReceived(PageSetAdBlockingEnabledResult, "Page.setAdBlockingEnabled"),
+      decodeCdpResult(PageSetAdBlockingEnabledResult, "Page.setAdBlockingEnabled"),
     )
   }),
   setBypassCSP: Effect.fnUntraced(function*(params: PageSetBypassCSPParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setBypassCSP", params, sessionId),
-      decodeReceived(PageSetBypassCSPResult, "Page.setBypassCSP"),
+      decodeCdpResult(PageSetBypassCSPResult, "Page.setBypassCSP"),
     )
   }),
   getPermissionsPolicyState: Effect.fnUntraced(function*(params: PageGetPermissionsPolicyStateParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.getPermissionsPolicyState", params, sessionId),
-      decodeReceived(PageGetPermissionsPolicyStateResult, "Page.getPermissionsPolicyState"),
+      decodeCdpResult(PageGetPermissionsPolicyStateResult, "Page.getPermissionsPolicyState"),
     )
   }),
   getOriginTrials: Effect.fnUntraced(function*(params: PageGetOriginTrialsParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.getOriginTrials", params, sessionId),
-      decodeReceived(PageGetOriginTrialsResult, "Page.getOriginTrials"),
+      decodeCdpResult(PageGetOriginTrialsResult, "Page.getOriginTrials"),
     )
   }),
   setDeviceMetricsOverride: Effect.fnUntraced(function*(params: PageSetDeviceMetricsOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setDeviceMetricsOverride", params, sessionId),
-      decodeReceived(PageSetDeviceMetricsOverrideResult, "Page.setDeviceMetricsOverride"),
+      decodeCdpResult(PageSetDeviceMetricsOverrideResult, "Page.setDeviceMetricsOverride"),
     )
   }),
   setDeviceOrientationOverride: Effect.fnUntraced(function*(params: PageSetDeviceOrientationOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setDeviceOrientationOverride", params, sessionId),
-      decodeReceived(PageSetDeviceOrientationOverrideResult, "Page.setDeviceOrientationOverride"),
+      decodeCdpResult(PageSetDeviceOrientationOverrideResult, "Page.setDeviceOrientationOverride"),
     )
   }),
   setFontFamilies: Effect.fnUntraced(function*(params: PageSetFontFamiliesParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setFontFamilies", params, sessionId),
-      decodeReceived(PageSetFontFamiliesResult, "Page.setFontFamilies"),
+      decodeCdpResult(PageSetFontFamiliesResult, "Page.setFontFamilies"),
     )
   }),
   setFontSizes: Effect.fnUntraced(function*(params: PageSetFontSizesParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setFontSizes", params, sessionId),
-      decodeReceived(PageSetFontSizesResult, "Page.setFontSizes"),
+      decodeCdpResult(PageSetFontSizesResult, "Page.setFontSizes"),
     )
   }),
   setDocumentContent: Effect.fnUntraced(function*(params: PageSetDocumentContentParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setDocumentContent", params, sessionId),
-      decodeReceived(PageSetDocumentContentResult, "Page.setDocumentContent"),
+      decodeCdpResult(PageSetDocumentContentResult, "Page.setDocumentContent"),
     )
   }),
   setDownloadBehavior: Effect.fnUntraced(function*(params: PageSetDownloadBehaviorParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setDownloadBehavior", params, sessionId),
-      decodeReceived(PageSetDownloadBehaviorResult, "Page.setDownloadBehavior"),
+      decodeCdpResult(PageSetDownloadBehaviorResult, "Page.setDownloadBehavior"),
     )
   }),
   setGeolocationOverride: Effect.fnUntraced(function*(params?: PageSetGeolocationOverrideParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setGeolocationOverride", params ?? {}, sessionId),
-      decodeReceived(PageSetGeolocationOverrideResult, "Page.setGeolocationOverride"),
+      decodeCdpResult(PageSetGeolocationOverrideResult, "Page.setGeolocationOverride"),
     )
   }),
   setLifecycleEventsEnabled: Effect.fnUntraced(function*(params: PageSetLifecycleEventsEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setLifecycleEventsEnabled", params, sessionId),
-      decodeReceived(PageSetLifecycleEventsEnabledResult, "Page.setLifecycleEventsEnabled"),
+      decodeCdpResult(PageSetLifecycleEventsEnabledResult, "Page.setLifecycleEventsEnabled"),
     )
   }),
   setTouchEmulationEnabled: Effect.fnUntraced(function*(params: PageSetTouchEmulationEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setTouchEmulationEnabled", params, sessionId),
-      decodeReceived(PageSetTouchEmulationEnabledResult, "Page.setTouchEmulationEnabled"),
+      decodeCdpResult(PageSetTouchEmulationEnabledResult, "Page.setTouchEmulationEnabled"),
     )
   }),
   startScreencast: Effect.fnUntraced(function*(params?: PageStartScreencastParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.startScreencast", params ?? {}, sessionId),
-      decodeReceived(PageStartScreencastResult, "Page.startScreencast"),
+      decodeCdpResult(PageStartScreencastResult, "Page.startScreencast"),
     )
   }),
   startScreenRecording: Effect.fnUntraced(function*(params?: PageStartScreenRecordingParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.startScreenRecording", params ?? {}, sessionId),
-      decodeReceived(PageStartScreenRecordingResult, "Page.startScreenRecording"),
+      decodeCdpResult(PageStartScreenRecordingResult, "Page.startScreenRecording"),
     )
   }),
   stopScreenRecording: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.stopScreenRecording", {}, sessionId),
-      decodeReceived(PageStopScreenRecordingResult, "Page.stopScreenRecording"),
+      decodeCdpResult(PageStopScreenRecordingResult, "Page.stopScreenRecording"),
     )
   }),
   stopLoading: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.stopLoading", {}, sessionId),
-      decodeReceived(PageStopLoadingResult, "Page.stopLoading"),
+      decodeCdpResult(PageStopLoadingResult, "Page.stopLoading"),
     )
   }),
   crash: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.crash", {}, sessionId),
-      decodeReceived(PageCrashResult, "Page.crash"),
+      decodeCdpResult(PageCrashResult, "Page.crash"),
     )
   }),
   close: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.close", {}, sessionId),
-      decodeReceived(PageCloseResult, "Page.close"),
+      decodeCdpResult(PageCloseResult, "Page.close"),
     )
   }),
   setWebLifecycleState: Effect.fnUntraced(function*(params: PageSetWebLifecycleStateParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setWebLifecycleState", params, sessionId),
-      decodeReceived(PageSetWebLifecycleStateResult, "Page.setWebLifecycleState"),
+      decodeCdpResult(PageSetWebLifecycleStateResult, "Page.setWebLifecycleState"),
     )
   }),
   stopScreencast: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.stopScreencast", {}, sessionId),
-      decodeReceived(PageStopScreencastResult, "Page.stopScreencast"),
+      decodeCdpResult(PageStopScreencastResult, "Page.stopScreencast"),
     )
   }),
   produceCompilationCache: Effect.fnUntraced(function*(params: PageProduceCompilationCacheParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.produceCompilationCache", params, sessionId),
-      decodeReceived(PageProduceCompilationCacheResult, "Page.produceCompilationCache"),
+      decodeCdpResult(PageProduceCompilationCacheResult, "Page.produceCompilationCache"),
     )
   }),
   addCompilationCache: Effect.fnUntraced(function*(params: PageAddCompilationCacheParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.addCompilationCache", params, sessionId),
-      decodeReceived(PageAddCompilationCacheResult, "Page.addCompilationCache"),
+      decodeCdpResult(PageAddCompilationCacheResult, "Page.addCompilationCache"),
     )
   }),
   clearCompilationCache: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.clearCompilationCache", {}, sessionId),
-      decodeReceived(PageClearCompilationCacheResult, "Page.clearCompilationCache"),
+      decodeCdpResult(PageClearCompilationCacheResult, "Page.clearCompilationCache"),
     )
   }),
   setSPCTransactionMode: Effect.fnUntraced(function*(params: PageSetSPCTransactionModeParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setSPCTransactionMode", params, sessionId),
-      decodeReceived(PageSetSPCTransactionModeResult, "Page.setSPCTransactionMode"),
+      decodeCdpResult(PageSetSPCTransactionModeResult, "Page.setSPCTransactionMode"),
     )
   }),
   setRPHRegistrationMode: Effect.fnUntraced(function*(params: PageSetRPHRegistrationModeParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setRPHRegistrationMode", params, sessionId),
-      decodeReceived(PageSetRPHRegistrationModeResult, "Page.setRPHRegistrationMode"),
+      decodeCdpResult(PageSetRPHRegistrationModeResult, "Page.setRPHRegistrationMode"),
     )
   }),
   generateTestReport: Effect.fnUntraced(function*(params: PageGenerateTestReportParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.generateTestReport", params, sessionId),
-      decodeReceived(PageGenerateTestReportResult, "Page.generateTestReport"),
+      decodeCdpResult(PageGenerateTestReportResult, "Page.generateTestReport"),
     )
   }),
   waitForDebugger: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Page.waitForDebugger", {}, sessionId),
-      decodeReceived(PageWaitForDebuggerResult, "Page.waitForDebugger"),
+      decodeCdpResult(PageWaitForDebuggerResult, "Page.waitForDebugger"),
     )
   }),
   setInterceptFileChooserDialog: Effect.fnUntraced(function*(params: PageSetInterceptFileChooserDialogParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setInterceptFileChooserDialog", params, sessionId),
-      decodeReceived(PageSetInterceptFileChooserDialogResult, "Page.setInterceptFileChooserDialog"),
+      decodeCdpResult(PageSetInterceptFileChooserDialogResult, "Page.setInterceptFileChooserDialog"),
     )
   }),
   handleFileChooser: Effect.fnUntraced(function*(params: PageHandleFileChooserParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.handleFileChooser", params, sessionId),
-      decodeReceived(PageHandleFileChooserResult, "Page.handleFileChooser"),
+      decodeCdpResult(PageHandleFileChooserResult, "Page.handleFileChooser"),
     )
   }),
   setPrerenderingAllowed: Effect.fnUntraced(function*(params: PageSetPrerenderingAllowedParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setPrerenderingAllowed", params, sessionId),
-      decodeReceived(PageSetPrerenderingAllowedResult, "Page.setPrerenderingAllowed"),
+      decodeCdpResult(PageSetPrerenderingAllowedResult, "Page.setPrerenderingAllowed"),
     )
   }),
   getAnnotatedPageContent: Effect.fnUntraced(function*(params?: PageGetAnnotatedPageContentParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.getAnnotatedPageContent", params ?? {}, sessionId),
-      decodeReceived(PageGetAnnotatedPageContentResult, "Page.getAnnotatedPageContent"),
+      decodeCdpResult(PageGetAnnotatedPageContentResult, "Page.getAnnotatedPageContent"),
     )
   }),
   setInputVisualization: Effect.fnUntraced(function*(params?: PageSetInputVisualizationParams) {
     return yield* Effect.flatMap(
       runtime.call("Page.setInputVisualization", params ?? {}, sessionId),
-      decodeReceived(PageSetInputVisualizationResult, "Page.setInputVisualization"),
+      decodeCdpResult(PageSetInputVisualizationResult, "Page.setInputVisualization"),
     )
   }),
 })
@@ -32555,25 +32555,25 @@ const makePerformanceClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Performance.disable", {}, sessionId),
-      decodeReceived(PerformanceDisableResult, "Performance.disable"),
+      decodeCdpResult(PerformanceDisableResult, "Performance.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*(params?: PerformanceEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("Performance.enable", params ?? {}, sessionId),
-      decodeReceived(PerformanceEnableResult, "Performance.enable"),
+      decodeCdpResult(PerformanceEnableResult, "Performance.enable"),
     )
   }),
   setTimeDomain: Effect.fnUntraced(function*(params: PerformanceSetTimeDomainParams) {
     return yield* Effect.flatMap(
       runtime.call("Performance.setTimeDomain", params, sessionId),
-      decodeReceived(PerformanceSetTimeDomainResult, "Performance.setTimeDomain"),
+      decodeCdpResult(PerformanceSetTimeDomainResult, "Performance.setTimeDomain"),
     )
   }),
   getMetrics: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Performance.getMetrics", {}, sessionId),
-      decodeReceived(PerformanceGetMetricsResult, "Performance.getMetrics"),
+      decodeCdpResult(PerformanceGetMetricsResult, "Performance.getMetrics"),
     )
   }),
 })
@@ -32585,7 +32585,7 @@ const makePerformanceTimelineClient = (
   enable: Effect.fnUntraced(function*(params: PerformanceTimelineEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("PerformanceTimeline.enable", params, sessionId),
-      decodeReceived(PerformanceTimelineEnableResult, "PerformanceTimeline.enable"),
+      decodeCdpResult(PerformanceTimelineEnableResult, "PerformanceTimeline.enable"),
     )
   }),
 })
@@ -32597,13 +32597,13 @@ const makePreloadClient = (
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Preload.enable", {}, sessionId),
-      decodeReceived(PreloadEnableResult, "Preload.enable"),
+      decodeCdpResult(PreloadEnableResult, "Preload.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Preload.disable", {}, sessionId),
-      decodeReceived(PreloadDisableResult, "Preload.disable"),
+      decodeCdpResult(PreloadDisableResult, "Preload.disable"),
     )
   }),
 })
@@ -32615,31 +32615,31 @@ const makeSecurityClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Security.disable", {}, sessionId),
-      decodeReceived(SecurityDisableResult, "Security.disable"),
+      decodeCdpResult(SecurityDisableResult, "Security.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Security.enable", {}, sessionId),
-      decodeReceived(SecurityEnableResult, "Security.enable"),
+      decodeCdpResult(SecurityEnableResult, "Security.enable"),
     )
   }),
   setIgnoreCertificateErrors: Effect.fnUntraced(function*(params: SecuritySetIgnoreCertificateErrorsParams) {
     return yield* Effect.flatMap(
       runtime.call("Security.setIgnoreCertificateErrors", params, sessionId),
-      decodeReceived(SecuritySetIgnoreCertificateErrorsResult, "Security.setIgnoreCertificateErrors"),
+      decodeCdpResult(SecuritySetIgnoreCertificateErrorsResult, "Security.setIgnoreCertificateErrors"),
     )
   }),
   handleCertificateError: Effect.fnUntraced(function*(params: SecurityHandleCertificateErrorParams) {
     return yield* Effect.flatMap(
       runtime.call("Security.handleCertificateError", params, sessionId),
-      decodeReceived(SecurityHandleCertificateErrorResult, "Security.handleCertificateError"),
+      decodeCdpResult(SecurityHandleCertificateErrorResult, "Security.handleCertificateError"),
     )
   }),
   setOverrideCertificateErrors: Effect.fnUntraced(function*(params: SecuritySetOverrideCertificateErrorsParams) {
     return yield* Effect.flatMap(
       runtime.call("Security.setOverrideCertificateErrors", params, sessionId),
-      decodeReceived(SecuritySetOverrideCertificateErrorsResult, "Security.setOverrideCertificateErrors"),
+      decodeCdpResult(SecuritySetOverrideCertificateErrorsResult, "Security.setOverrideCertificateErrors"),
     )
   }),
 })
@@ -32651,73 +32651,73 @@ const makeServiceWorkerClient = (
   deliverPushMessage: Effect.fnUntraced(function*(params: ServiceWorkerDeliverPushMessageParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.deliverPushMessage", params, sessionId),
-      decodeReceived(ServiceWorkerDeliverPushMessageResult, "ServiceWorker.deliverPushMessage"),
+      decodeCdpResult(ServiceWorkerDeliverPushMessageResult, "ServiceWorker.deliverPushMessage"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.disable", {}, sessionId),
-      decodeReceived(ServiceWorkerDisableResult, "ServiceWorker.disable"),
+      decodeCdpResult(ServiceWorkerDisableResult, "ServiceWorker.disable"),
     )
   }),
   dispatchSyncEvent: Effect.fnUntraced(function*(params: ServiceWorkerDispatchSyncEventParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.dispatchSyncEvent", params, sessionId),
-      decodeReceived(ServiceWorkerDispatchSyncEventResult, "ServiceWorker.dispatchSyncEvent"),
+      decodeCdpResult(ServiceWorkerDispatchSyncEventResult, "ServiceWorker.dispatchSyncEvent"),
     )
   }),
   dispatchPeriodicSyncEvent: Effect.fnUntraced(function*(params: ServiceWorkerDispatchPeriodicSyncEventParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.dispatchPeriodicSyncEvent", params, sessionId),
-      decodeReceived(ServiceWorkerDispatchPeriodicSyncEventResult, "ServiceWorker.dispatchPeriodicSyncEvent"),
+      decodeCdpResult(ServiceWorkerDispatchPeriodicSyncEventResult, "ServiceWorker.dispatchPeriodicSyncEvent"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.enable", {}, sessionId),
-      decodeReceived(ServiceWorkerEnableResult, "ServiceWorker.enable"),
+      decodeCdpResult(ServiceWorkerEnableResult, "ServiceWorker.enable"),
     )
   }),
   setForceUpdateOnPageLoad: Effect.fnUntraced(function*(params: ServiceWorkerSetForceUpdateOnPageLoadParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.setForceUpdateOnPageLoad", params, sessionId),
-      decodeReceived(ServiceWorkerSetForceUpdateOnPageLoadResult, "ServiceWorker.setForceUpdateOnPageLoad"),
+      decodeCdpResult(ServiceWorkerSetForceUpdateOnPageLoadResult, "ServiceWorker.setForceUpdateOnPageLoad"),
     )
   }),
   skipWaiting: Effect.fnUntraced(function*(params: ServiceWorkerSkipWaitingParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.skipWaiting", params, sessionId),
-      decodeReceived(ServiceWorkerSkipWaitingResult, "ServiceWorker.skipWaiting"),
+      decodeCdpResult(ServiceWorkerSkipWaitingResult, "ServiceWorker.skipWaiting"),
     )
   }),
   startWorker: Effect.fnUntraced(function*(params: ServiceWorkerStartWorkerParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.startWorker", params, sessionId),
-      decodeReceived(ServiceWorkerStartWorkerResult, "ServiceWorker.startWorker"),
+      decodeCdpResult(ServiceWorkerStartWorkerResult, "ServiceWorker.startWorker"),
     )
   }),
   stopAllWorkers: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.stopAllWorkers", {}, sessionId),
-      decodeReceived(ServiceWorkerStopAllWorkersResult, "ServiceWorker.stopAllWorkers"),
+      decodeCdpResult(ServiceWorkerStopAllWorkersResult, "ServiceWorker.stopAllWorkers"),
     )
   }),
   stopWorker: Effect.fnUntraced(function*(params: ServiceWorkerStopWorkerParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.stopWorker", params, sessionId),
-      decodeReceived(ServiceWorkerStopWorkerResult, "ServiceWorker.stopWorker"),
+      decodeCdpResult(ServiceWorkerStopWorkerResult, "ServiceWorker.stopWorker"),
     )
   }),
   unregister: Effect.fnUntraced(function*(params: ServiceWorkerUnregisterParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.unregister", params, sessionId),
-      decodeReceived(ServiceWorkerUnregisterResult, "ServiceWorker.unregister"),
+      decodeCdpResult(ServiceWorkerUnregisterResult, "ServiceWorker.unregister"),
     )
   }),
   updateRegistration: Effect.fnUntraced(function*(params: ServiceWorkerUpdateRegistrationParams) {
     return yield* Effect.flatMap(
       runtime.call("ServiceWorker.updateRegistration", params, sessionId),
-      decodeReceived(ServiceWorkerUpdateRegistrationResult, "ServiceWorker.updateRegistration"),
+      decodeCdpResult(ServiceWorkerUpdateRegistrationResult, "ServiceWorker.updateRegistration"),
     )
   }),
 })
@@ -32729,73 +32729,73 @@ const makeSmartCardEmulationClient = (
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.enable", {}, sessionId),
-      decodeReceived(SmartCardEmulationEnableResult, "SmartCardEmulation.enable"),
+      decodeCdpResult(SmartCardEmulationEnableResult, "SmartCardEmulation.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.disable", {}, sessionId),
-      decodeReceived(SmartCardEmulationDisableResult, "SmartCardEmulation.disable"),
+      decodeCdpResult(SmartCardEmulationDisableResult, "SmartCardEmulation.disable"),
     )
   }),
   reportEstablishContextResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportEstablishContextResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportEstablishContextResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportEstablishContextResultResult, "SmartCardEmulation.reportEstablishContextResult"),
+      decodeCdpResult(SmartCardEmulationReportEstablishContextResultResult, "SmartCardEmulation.reportEstablishContextResult"),
     )
   }),
   reportReleaseContextResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportReleaseContextResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportReleaseContextResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportReleaseContextResultResult, "SmartCardEmulation.reportReleaseContextResult"),
+      decodeCdpResult(SmartCardEmulationReportReleaseContextResultResult, "SmartCardEmulation.reportReleaseContextResult"),
     )
   }),
   reportListReadersResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportListReadersResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportListReadersResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportListReadersResultResult, "SmartCardEmulation.reportListReadersResult"),
+      decodeCdpResult(SmartCardEmulationReportListReadersResultResult, "SmartCardEmulation.reportListReadersResult"),
     )
   }),
   reportGetStatusChangeResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportGetStatusChangeResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportGetStatusChangeResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportGetStatusChangeResultResult, "SmartCardEmulation.reportGetStatusChangeResult"),
+      decodeCdpResult(SmartCardEmulationReportGetStatusChangeResultResult, "SmartCardEmulation.reportGetStatusChangeResult"),
     )
   }),
   reportBeginTransactionResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportBeginTransactionResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportBeginTransactionResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportBeginTransactionResultResult, "SmartCardEmulation.reportBeginTransactionResult"),
+      decodeCdpResult(SmartCardEmulationReportBeginTransactionResultResult, "SmartCardEmulation.reportBeginTransactionResult"),
     )
   }),
   reportPlainResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportPlainResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportPlainResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportPlainResultResult, "SmartCardEmulation.reportPlainResult"),
+      decodeCdpResult(SmartCardEmulationReportPlainResultResult, "SmartCardEmulation.reportPlainResult"),
     )
   }),
   reportConnectResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportConnectResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportConnectResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportConnectResultResult, "SmartCardEmulation.reportConnectResult"),
+      decodeCdpResult(SmartCardEmulationReportConnectResultResult, "SmartCardEmulation.reportConnectResult"),
     )
   }),
   reportDataResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportDataResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportDataResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportDataResultResult, "SmartCardEmulation.reportDataResult"),
+      decodeCdpResult(SmartCardEmulationReportDataResultResult, "SmartCardEmulation.reportDataResult"),
     )
   }),
   reportStatusResult: Effect.fnUntraced(function*(params: SmartCardEmulationReportStatusResultParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportStatusResult", params, sessionId),
-      decodeReceived(SmartCardEmulationReportStatusResultResult, "SmartCardEmulation.reportStatusResult"),
+      decodeCdpResult(SmartCardEmulationReportStatusResultResult, "SmartCardEmulation.reportStatusResult"),
     )
   }),
   reportError: Effect.fnUntraced(function*(params: SmartCardEmulationReportErrorParams) {
     return yield* Effect.flatMap(
       runtime.call("SmartCardEmulation.reportError", params, sessionId),
-      decodeReceived(SmartCardEmulationReportErrorResult, "SmartCardEmulation.reportError"),
+      decodeCdpResult(SmartCardEmulationReportErrorResult, "SmartCardEmulation.reportError"),
     )
   }),
 })
@@ -32807,163 +32807,163 @@ const makeStorageClient = (
   getStorageKeyForFrame: Effect.fnUntraced(function*(params: StorageGetStorageKeyForFrameParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.getStorageKeyForFrame", params, sessionId),
-      decodeReceived(StorageGetStorageKeyForFrameResult, "Storage.getStorageKeyForFrame"),
+      decodeCdpResult(StorageGetStorageKeyForFrameResult, "Storage.getStorageKeyForFrame"),
     )
   }),
   getStorageKey: Effect.fnUntraced(function*(params?: StorageGetStorageKeyParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.getStorageKey", params ?? {}, sessionId),
-      decodeReceived(StorageGetStorageKeyResult, "Storage.getStorageKey"),
+      decodeCdpResult(StorageGetStorageKeyResult, "Storage.getStorageKey"),
     )
   }),
   clearDataForOrigin: Effect.fnUntraced(function*(params: StorageClearDataForOriginParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.clearDataForOrigin", params, sessionId),
-      decodeReceived(StorageClearDataForOriginResult, "Storage.clearDataForOrigin"),
+      decodeCdpResult(StorageClearDataForOriginResult, "Storage.clearDataForOrigin"),
     )
   }),
   clearDataForStorageKey: Effect.fnUntraced(function*(params: StorageClearDataForStorageKeyParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.clearDataForStorageKey", params, sessionId),
-      decodeReceived(StorageClearDataForStorageKeyResult, "Storage.clearDataForStorageKey"),
+      decodeCdpResult(StorageClearDataForStorageKeyResult, "Storage.clearDataForStorageKey"),
     )
   }),
   getCookies: Effect.fnUntraced(function*(params?: StorageGetCookiesParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.getCookies", params ?? {}, sessionId),
-      decodeReceived(StorageGetCookiesResult, "Storage.getCookies"),
+      decodeCdpResult(StorageGetCookiesResult, "Storage.getCookies"),
     )
   }),
   setCookies: Effect.fnUntraced(function*(params: StorageSetCookiesParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.setCookies", params, sessionId),
-      decodeReceived(StorageSetCookiesResult, "Storage.setCookies"),
+      decodeCdpResult(StorageSetCookiesResult, "Storage.setCookies"),
     )
   }),
   clearCookies: Effect.fnUntraced(function*(params?: StorageClearCookiesParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.clearCookies", params ?? {}, sessionId),
-      decodeReceived(StorageClearCookiesResult, "Storage.clearCookies"),
+      decodeCdpResult(StorageClearCookiesResult, "Storage.clearCookies"),
     )
   }),
   getUsageAndQuota: Effect.fnUntraced(function*(params: StorageGetUsageAndQuotaParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.getUsageAndQuota", params, sessionId),
-      decodeReceived(StorageGetUsageAndQuotaResult, "Storage.getUsageAndQuota"),
+      decodeCdpResult(StorageGetUsageAndQuotaResult, "Storage.getUsageAndQuota"),
     )
   }),
   overrideQuotaForOrigin: Effect.fnUntraced(function*(params: StorageOverrideQuotaForOriginParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.overrideQuotaForOrigin", params, sessionId),
-      decodeReceived(StorageOverrideQuotaForOriginResult, "Storage.overrideQuotaForOrigin"),
+      decodeCdpResult(StorageOverrideQuotaForOriginResult, "Storage.overrideQuotaForOrigin"),
     )
   }),
   trackCacheStorageForOrigin: Effect.fnUntraced(function*(params: StorageTrackCacheStorageForOriginParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.trackCacheStorageForOrigin", params, sessionId),
-      decodeReceived(StorageTrackCacheStorageForOriginResult, "Storage.trackCacheStorageForOrigin"),
+      decodeCdpResult(StorageTrackCacheStorageForOriginResult, "Storage.trackCacheStorageForOrigin"),
     )
   }),
   trackCacheStorageForStorageKey: Effect.fnUntraced(function*(params: StorageTrackCacheStorageForStorageKeyParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.trackCacheStorageForStorageKey", params, sessionId),
-      decodeReceived(StorageTrackCacheStorageForStorageKeyResult, "Storage.trackCacheStorageForStorageKey"),
+      decodeCdpResult(StorageTrackCacheStorageForStorageKeyResult, "Storage.trackCacheStorageForStorageKey"),
     )
   }),
   trackIndexedDBForOrigin: Effect.fnUntraced(function*(params: StorageTrackIndexedDBForOriginParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.trackIndexedDBForOrigin", params, sessionId),
-      decodeReceived(StorageTrackIndexedDBForOriginResult, "Storage.trackIndexedDBForOrigin"),
+      decodeCdpResult(StorageTrackIndexedDBForOriginResult, "Storage.trackIndexedDBForOrigin"),
     )
   }),
   trackIndexedDBForStorageKey: Effect.fnUntraced(function*(params: StorageTrackIndexedDBForStorageKeyParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.trackIndexedDBForStorageKey", params, sessionId),
-      decodeReceived(StorageTrackIndexedDBForStorageKeyResult, "Storage.trackIndexedDBForStorageKey"),
+      decodeCdpResult(StorageTrackIndexedDBForStorageKeyResult, "Storage.trackIndexedDBForStorageKey"),
     )
   }),
   untrackCacheStorageForOrigin: Effect.fnUntraced(function*(params: StorageUntrackCacheStorageForOriginParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.untrackCacheStorageForOrigin", params, sessionId),
-      decodeReceived(StorageUntrackCacheStorageForOriginResult, "Storage.untrackCacheStorageForOrigin"),
+      decodeCdpResult(StorageUntrackCacheStorageForOriginResult, "Storage.untrackCacheStorageForOrigin"),
     )
   }),
   untrackCacheStorageForStorageKey: Effect.fnUntraced(function*(params: StorageUntrackCacheStorageForStorageKeyParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.untrackCacheStorageForStorageKey", params, sessionId),
-      decodeReceived(StorageUntrackCacheStorageForStorageKeyResult, "Storage.untrackCacheStorageForStorageKey"),
+      decodeCdpResult(StorageUntrackCacheStorageForStorageKeyResult, "Storage.untrackCacheStorageForStorageKey"),
     )
   }),
   untrackIndexedDBForOrigin: Effect.fnUntraced(function*(params: StorageUntrackIndexedDBForOriginParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.untrackIndexedDBForOrigin", params, sessionId),
-      decodeReceived(StorageUntrackIndexedDBForOriginResult, "Storage.untrackIndexedDBForOrigin"),
+      decodeCdpResult(StorageUntrackIndexedDBForOriginResult, "Storage.untrackIndexedDBForOrigin"),
     )
   }),
   untrackIndexedDBForStorageKey: Effect.fnUntraced(function*(params: StorageUntrackIndexedDBForStorageKeyParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.untrackIndexedDBForStorageKey", params, sessionId),
-      decodeReceived(StorageUntrackIndexedDBForStorageKeyResult, "Storage.untrackIndexedDBForStorageKey"),
+      decodeCdpResult(StorageUntrackIndexedDBForStorageKeyResult, "Storage.untrackIndexedDBForStorageKey"),
     )
   }),
   getTrustTokens: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Storage.getTrustTokens", {}, sessionId),
-      decodeReceived(StorageGetTrustTokensResult, "Storage.getTrustTokens"),
+      decodeCdpResult(StorageGetTrustTokensResult, "Storage.getTrustTokens"),
     )
   }),
   clearTrustTokens: Effect.fnUntraced(function*(params: StorageClearTrustTokensParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.clearTrustTokens", params, sessionId),
-      decodeReceived(StorageClearTrustTokensResult, "Storage.clearTrustTokens"),
+      decodeCdpResult(StorageClearTrustTokensResult, "Storage.clearTrustTokens"),
     )
   }),
   getPrivateVerificationTokens: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Storage.getPrivateVerificationTokens", {}, sessionId),
-      decodeReceived(StorageGetPrivateVerificationTokensResult, "Storage.getPrivateVerificationTokens"),
+      decodeCdpResult(StorageGetPrivateVerificationTokensResult, "Storage.getPrivateVerificationTokens"),
     )
   }),
   getPrivateVerificationTokensIssuerConfigs: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Storage.getPrivateVerificationTokensIssuerConfigs", {}, sessionId),
-      decodeReceived(StorageGetPrivateVerificationTokensIssuerConfigsResult, "Storage.getPrivateVerificationTokensIssuerConfigs"),
+      decodeCdpResult(StorageGetPrivateVerificationTokensIssuerConfigsResult, "Storage.getPrivateVerificationTokensIssuerConfigs"),
     )
   }),
   clearPrivateVerificationTokens: Effect.fnUntraced(function*(params: StorageClearPrivateVerificationTokensParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.clearPrivateVerificationTokens", params, sessionId),
-      decodeReceived(StorageClearPrivateVerificationTokensResult, "Storage.clearPrivateVerificationTokens"),
+      decodeCdpResult(StorageClearPrivateVerificationTokensResult, "Storage.clearPrivateVerificationTokens"),
     )
   }),
   deletePrivateVerificationToken: Effect.fnUntraced(function*(params: StorageDeletePrivateVerificationTokenParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.deletePrivateVerificationToken", params, sessionId),
-      decodeReceived(StorageDeletePrivateVerificationTokenResult, "Storage.deletePrivateVerificationToken"),
+      decodeCdpResult(StorageDeletePrivateVerificationTokenResult, "Storage.deletePrivateVerificationToken"),
     )
   }),
   setPrivateVerificationTokensTracking: Effect.fnUntraced(function*(params: StorageSetPrivateVerificationTokensTrackingParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.setPrivateVerificationTokensTracking", params, sessionId),
-      decodeReceived(StorageSetPrivateVerificationTokensTrackingResult, "Storage.setPrivateVerificationTokensTracking"),
+      decodeCdpResult(StorageSetPrivateVerificationTokensTrackingResult, "Storage.setPrivateVerificationTokensTracking"),
     )
   }),
   setStorageBucketTracking: Effect.fnUntraced(function*(params: StorageSetStorageBucketTrackingParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.setStorageBucketTracking", params, sessionId),
-      decodeReceived(StorageSetStorageBucketTrackingResult, "Storage.setStorageBucketTracking"),
+      decodeCdpResult(StorageSetStorageBucketTrackingResult, "Storage.setStorageBucketTracking"),
     )
   }),
   deleteStorageBucket: Effect.fnUntraced(function*(params: StorageDeleteStorageBucketParams) {
     return yield* Effect.flatMap(
       runtime.call("Storage.deleteStorageBucket", params, sessionId),
-      decodeReceived(StorageDeleteStorageBucketResult, "Storage.deleteStorageBucket"),
+      decodeCdpResult(StorageDeleteStorageBucketResult, "Storage.deleteStorageBucket"),
     )
   }),
   runBounceTrackingMitigations: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Storage.runBounceTrackingMitigations", {}, sessionId),
-      decodeReceived(StorageRunBounceTrackingMitigationsResult, "Storage.runBounceTrackingMitigations"),
+      decodeCdpResult(StorageRunBounceTrackingMitigationsResult, "Storage.runBounceTrackingMitigations"),
     )
   }),
 })
@@ -32975,19 +32975,19 @@ const makeSystemInfoClient = (
   getInfo: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("SystemInfo.getInfo", {}, sessionId),
-      decodeReceived(SystemInfoGetInfoResult, "SystemInfo.getInfo"),
+      decodeCdpResult(SystemInfoGetInfoResult, "SystemInfo.getInfo"),
     )
   }),
   getFeatureState: Effect.fnUntraced(function*(params: SystemInfoGetFeatureStateParams) {
     return yield* Effect.flatMap(
       runtime.call("SystemInfo.getFeatureState", params, sessionId),
-      decodeReceived(SystemInfoGetFeatureStateResult, "SystemInfo.getFeatureState"),
+      decodeCdpResult(SystemInfoGetFeatureStateResult, "SystemInfo.getFeatureState"),
     )
   }),
   getProcessInfo: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("SystemInfo.getProcessInfo", {}, sessionId),
-      decodeReceived(SystemInfoGetProcessInfoResult, "SystemInfo.getProcessInfo"),
+      decodeCdpResult(SystemInfoGetProcessInfoResult, "SystemInfo.getProcessInfo"),
     )
   }),
 })
@@ -32999,121 +32999,121 @@ const makeTargetClient = (
   activateTarget: Effect.fnUntraced(function*(params: TargetActivateTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.activateTarget", params, sessionId),
-      decodeReceived(TargetActivateTargetResult, "Target.activateTarget"),
+      decodeCdpResult(TargetActivateTargetResult, "Target.activateTarget"),
     )
   }),
   loadTarget: Effect.fnUntraced(function*(params: TargetLoadTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.loadTarget", params, sessionId),
-      decodeReceived(TargetLoadTargetResult, "Target.loadTarget"),
+      decodeCdpResult(TargetLoadTargetResult, "Target.loadTarget"),
     )
   }),
   attachToTarget: Effect.fnUntraced(function*(params: TargetAttachToTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.attachToTarget", params, sessionId),
-      decodeReceived(TargetAttachToTargetResult, "Target.attachToTarget"),
+      decodeCdpResult(TargetAttachToTargetResult, "Target.attachToTarget"),
     )
   }),
   attachToBrowserTarget: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Target.attachToBrowserTarget", {}, sessionId),
-      decodeReceived(TargetAttachToBrowserTargetResult, "Target.attachToBrowserTarget"),
+      decodeCdpResult(TargetAttachToBrowserTargetResult, "Target.attachToBrowserTarget"),
     )
   }),
   closeTarget: Effect.fnUntraced(function*(params: TargetCloseTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.closeTarget", params, sessionId),
-      decodeReceived(TargetCloseTargetResult, "Target.closeTarget"),
+      decodeCdpResult(TargetCloseTargetResult, "Target.closeTarget"),
     )
   }),
   exposeDevToolsProtocol: Effect.fnUntraced(function*(params: TargetExposeDevToolsProtocolParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.exposeDevToolsProtocol", params, sessionId),
-      decodeReceived(TargetExposeDevToolsProtocolResult, "Target.exposeDevToolsProtocol"),
+      decodeCdpResult(TargetExposeDevToolsProtocolResult, "Target.exposeDevToolsProtocol"),
     )
   }),
   createBrowserContext: Effect.fnUntraced(function*(params?: TargetCreateBrowserContextParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.createBrowserContext", params ?? {}, sessionId),
-      decodeReceived(TargetCreateBrowserContextResult, "Target.createBrowserContext"),
+      decodeCdpResult(TargetCreateBrowserContextResult, "Target.createBrowserContext"),
     )
   }),
   getBrowserContexts: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Target.getBrowserContexts", {}, sessionId),
-      decodeReceived(TargetGetBrowserContextsResult, "Target.getBrowserContexts"),
+      decodeCdpResult(TargetGetBrowserContextsResult, "Target.getBrowserContexts"),
     )
   }),
   createTarget: Effect.fnUntraced(function*(params: TargetCreateTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.createTarget", params, sessionId),
-      decodeReceived(TargetCreateTargetResult, "Target.createTarget"),
+      decodeCdpResult(TargetCreateTargetResult, "Target.createTarget"),
     )
   }),
   detachFromTarget: Effect.fnUntraced(function*(params?: TargetDetachFromTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.detachFromTarget", params ?? {}, sessionId),
-      decodeReceived(TargetDetachFromTargetResult, "Target.detachFromTarget"),
+      decodeCdpResult(TargetDetachFromTargetResult, "Target.detachFromTarget"),
     )
   }),
   disposeBrowserContext: Effect.fnUntraced(function*(params: TargetDisposeBrowserContextParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.disposeBrowserContext", params, sessionId),
-      decodeReceived(TargetDisposeBrowserContextResult, "Target.disposeBrowserContext"),
+      decodeCdpResult(TargetDisposeBrowserContextResult, "Target.disposeBrowserContext"),
     )
   }),
   getTargetInfo: Effect.fnUntraced(function*(params?: TargetGetTargetInfoParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.getTargetInfo", params ?? {}, sessionId),
-      decodeReceived(TargetGetTargetInfoResult, "Target.getTargetInfo"),
+      decodeCdpResult(TargetGetTargetInfoResult, "Target.getTargetInfo"),
     )
   }),
   getTargets: Effect.fnUntraced(function*(params?: TargetGetTargetsParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.getTargets", params ?? {}, sessionId),
-      decodeReceived(TargetGetTargetsResult, "Target.getTargets"),
+      decodeCdpResult(TargetGetTargetsResult, "Target.getTargets"),
     )
   }),
   sendMessageToTarget: Effect.fnUntraced(function*(params: TargetSendMessageToTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.sendMessageToTarget", params, sessionId),
-      decodeReceived(TargetSendMessageToTargetResult, "Target.sendMessageToTarget"),
+      decodeCdpResult(TargetSendMessageToTargetResult, "Target.sendMessageToTarget"),
     )
   }),
   setAutoAttach: Effect.fnUntraced(function*(params: TargetSetAutoAttachParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.setAutoAttach", params, sessionId),
-      decodeReceived(TargetSetAutoAttachResult, "Target.setAutoAttach"),
+      decodeCdpResult(TargetSetAutoAttachResult, "Target.setAutoAttach"),
     )
   }),
   autoAttachRelated: Effect.fnUntraced(function*(params: TargetAutoAttachRelatedParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.autoAttachRelated", params, sessionId),
-      decodeReceived(TargetAutoAttachRelatedResult, "Target.autoAttachRelated"),
+      decodeCdpResult(TargetAutoAttachRelatedResult, "Target.autoAttachRelated"),
     )
   }),
   setDiscoverTargets: Effect.fnUntraced(function*(params: TargetSetDiscoverTargetsParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.setDiscoverTargets", params, sessionId),
-      decodeReceived(TargetSetDiscoverTargetsResult, "Target.setDiscoverTargets"),
+      decodeCdpResult(TargetSetDiscoverTargetsResult, "Target.setDiscoverTargets"),
     )
   }),
   setRemoteLocations: Effect.fnUntraced(function*(params: TargetSetRemoteLocationsParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.setRemoteLocations", params, sessionId),
-      decodeReceived(TargetSetRemoteLocationsResult, "Target.setRemoteLocations"),
+      decodeCdpResult(TargetSetRemoteLocationsResult, "Target.setRemoteLocations"),
     )
   }),
   getDevToolsTarget: Effect.fnUntraced(function*(params: TargetGetDevToolsTargetParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.getDevToolsTarget", params, sessionId),
-      decodeReceived(TargetGetDevToolsTargetResult, "Target.getDevToolsTarget"),
+      decodeCdpResult(TargetGetDevToolsTargetResult, "Target.getDevToolsTarget"),
     )
   }),
   openDevTools: Effect.fnUntraced(function*(params: TargetOpenDevToolsParams) {
     return yield* Effect.flatMap(
       runtime.call("Target.openDevTools", params, sessionId),
-      decodeReceived(TargetOpenDevToolsResult, "Target.openDevTools"),
+      decodeCdpResult(TargetOpenDevToolsResult, "Target.openDevTools"),
     )
   }),
 })
@@ -33125,13 +33125,13 @@ const makeTetheringClient = (
   bind: Effect.fnUntraced(function*(params: TetheringBindParams) {
     return yield* Effect.flatMap(
       runtime.call("Tethering.bind", params, sessionId),
-      decodeReceived(TetheringBindResult, "Tethering.bind"),
+      decodeCdpResult(TetheringBindResult, "Tethering.bind"),
     )
   }),
   unbind: Effect.fnUntraced(function*(params: TetheringUnbindParams) {
     return yield* Effect.flatMap(
       runtime.call("Tethering.unbind", params, sessionId),
-      decodeReceived(TetheringUnbindResult, "Tethering.unbind"),
+      decodeCdpResult(TetheringUnbindResult, "Tethering.unbind"),
     )
   }),
 })
@@ -33143,49 +33143,49 @@ const makeTracingClient = (
   clone: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Tracing.clone", {}, sessionId),
-      decodeReceived(TracingCloneResult, "Tracing.clone"),
+      decodeCdpResult(TracingCloneResult, "Tracing.clone"),
     )
   }),
   end: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Tracing.end", {}, sessionId),
-      decodeReceived(TracingEndResult, "Tracing.end"),
+      decodeCdpResult(TracingEndResult, "Tracing.end"),
     )
   }),
   flush: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Tracing.flush", {}, sessionId),
-      decodeReceived(TracingFlushResult, "Tracing.flush"),
+      decodeCdpResult(TracingFlushResult, "Tracing.flush"),
     )
   }),
   getCategories: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Tracing.getCategories", {}, sessionId),
-      decodeReceived(TracingGetCategoriesResult, "Tracing.getCategories"),
+      decodeCdpResult(TracingGetCategoriesResult, "Tracing.getCategories"),
     )
   }),
   getTrackEventDescriptor: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Tracing.getTrackEventDescriptor", {}, sessionId),
-      decodeReceived(TracingGetTrackEventDescriptorResult, "Tracing.getTrackEventDescriptor"),
+      decodeCdpResult(TracingGetTrackEventDescriptorResult, "Tracing.getTrackEventDescriptor"),
     )
   }),
   recordClockSyncMarker: Effect.fnUntraced(function*(params: TracingRecordClockSyncMarkerParams) {
     return yield* Effect.flatMap(
       runtime.call("Tracing.recordClockSyncMarker", params, sessionId),
-      decodeReceived(TracingRecordClockSyncMarkerResult, "Tracing.recordClockSyncMarker"),
+      decodeCdpResult(TracingRecordClockSyncMarkerResult, "Tracing.recordClockSyncMarker"),
     )
   }),
   requestMemoryDump: Effect.fnUntraced(function*(params?: TracingRequestMemoryDumpParams) {
     return yield* Effect.flatMap(
       runtime.call("Tracing.requestMemoryDump", params ?? {}, sessionId),
-      decodeReceived(TracingRequestMemoryDumpResult, "Tracing.requestMemoryDump"),
+      decodeCdpResult(TracingRequestMemoryDumpResult, "Tracing.requestMemoryDump"),
     )
   }),
   start: Effect.fnUntraced(function*(params?: TracingStartParams) {
     return yield* Effect.flatMap(
       runtime.call("Tracing.start", params ?? {}, sessionId),
-      decodeReceived(TracingStartResult, "Tracing.start"),
+      decodeCdpResult(TracingStartResult, "Tracing.start"),
     )
   }),
 })
@@ -33197,19 +33197,19 @@ const makeWebAudioClient = (
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("WebAudio.enable", {}, sessionId),
-      decodeReceived(WebAudioEnableResult, "WebAudio.enable"),
+      decodeCdpResult(WebAudioEnableResult, "WebAudio.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("WebAudio.disable", {}, sessionId),
-      decodeReceived(WebAudioDisableResult, "WebAudio.disable"),
+      decodeCdpResult(WebAudioDisableResult, "WebAudio.disable"),
     )
   }),
   getRealtimeData: Effect.fnUntraced(function*(params: WebAudioGetRealtimeDataParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAudio.getRealtimeData", params, sessionId),
-      decodeReceived(WebAudioGetRealtimeDataResult, "WebAudio.getRealtimeData"),
+      decodeCdpResult(WebAudioGetRealtimeDataResult, "WebAudio.getRealtimeData"),
     )
   }),
 })
@@ -33221,79 +33221,79 @@ const makeWebAuthnClient = (
   enable: Effect.fnUntraced(function*(params?: WebAuthnEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.enable", params ?? {}, sessionId),
-      decodeReceived(WebAuthnEnableResult, "WebAuthn.enable"),
+      decodeCdpResult(WebAuthnEnableResult, "WebAuthn.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.disable", {}, sessionId),
-      decodeReceived(WebAuthnDisableResult, "WebAuthn.disable"),
+      decodeCdpResult(WebAuthnDisableResult, "WebAuthn.disable"),
     )
   }),
   addVirtualAuthenticator: Effect.fnUntraced(function*(params: WebAuthnAddVirtualAuthenticatorParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.addVirtualAuthenticator", params, sessionId),
-      decodeReceived(WebAuthnAddVirtualAuthenticatorResult, "WebAuthn.addVirtualAuthenticator"),
+      decodeCdpResult(WebAuthnAddVirtualAuthenticatorResult, "WebAuthn.addVirtualAuthenticator"),
     )
   }),
   setResponseOverrideBits: Effect.fnUntraced(function*(params: WebAuthnSetResponseOverrideBitsParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.setResponseOverrideBits", params, sessionId),
-      decodeReceived(WebAuthnSetResponseOverrideBitsResult, "WebAuthn.setResponseOverrideBits"),
+      decodeCdpResult(WebAuthnSetResponseOverrideBitsResult, "WebAuthn.setResponseOverrideBits"),
     )
   }),
   removeVirtualAuthenticator: Effect.fnUntraced(function*(params: WebAuthnRemoveVirtualAuthenticatorParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.removeVirtualAuthenticator", params, sessionId),
-      decodeReceived(WebAuthnRemoveVirtualAuthenticatorResult, "WebAuthn.removeVirtualAuthenticator"),
+      decodeCdpResult(WebAuthnRemoveVirtualAuthenticatorResult, "WebAuthn.removeVirtualAuthenticator"),
     )
   }),
   addCredential: Effect.fnUntraced(function*(params: WebAuthnAddCredentialParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.addCredential", params, sessionId),
-      decodeReceived(WebAuthnAddCredentialResult, "WebAuthn.addCredential"),
+      decodeCdpResult(WebAuthnAddCredentialResult, "WebAuthn.addCredential"),
     )
   }),
   getCredential: Effect.fnUntraced(function*(params: WebAuthnGetCredentialParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.getCredential", params, sessionId),
-      decodeReceived(WebAuthnGetCredentialResult, "WebAuthn.getCredential"),
+      decodeCdpResult(WebAuthnGetCredentialResult, "WebAuthn.getCredential"),
     )
   }),
   getCredentials: Effect.fnUntraced(function*(params: WebAuthnGetCredentialsParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.getCredentials", params, sessionId),
-      decodeReceived(WebAuthnGetCredentialsResult, "WebAuthn.getCredentials"),
+      decodeCdpResult(WebAuthnGetCredentialsResult, "WebAuthn.getCredentials"),
     )
   }),
   removeCredential: Effect.fnUntraced(function*(params: WebAuthnRemoveCredentialParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.removeCredential", params, sessionId),
-      decodeReceived(WebAuthnRemoveCredentialResult, "WebAuthn.removeCredential"),
+      decodeCdpResult(WebAuthnRemoveCredentialResult, "WebAuthn.removeCredential"),
     )
   }),
   clearCredentials: Effect.fnUntraced(function*(params: WebAuthnClearCredentialsParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.clearCredentials", params, sessionId),
-      decodeReceived(WebAuthnClearCredentialsResult, "WebAuthn.clearCredentials"),
+      decodeCdpResult(WebAuthnClearCredentialsResult, "WebAuthn.clearCredentials"),
     )
   }),
   setUserVerified: Effect.fnUntraced(function*(params: WebAuthnSetUserVerifiedParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.setUserVerified", params, sessionId),
-      decodeReceived(WebAuthnSetUserVerifiedResult, "WebAuthn.setUserVerified"),
+      decodeCdpResult(WebAuthnSetUserVerifiedResult, "WebAuthn.setUserVerified"),
     )
   }),
   setAutomaticPresenceSimulation: Effect.fnUntraced(function*(params: WebAuthnSetAutomaticPresenceSimulationParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.setAutomaticPresenceSimulation", params, sessionId),
-      decodeReceived(WebAuthnSetAutomaticPresenceSimulationResult, "WebAuthn.setAutomaticPresenceSimulation"),
+      decodeCdpResult(WebAuthnSetAutomaticPresenceSimulationResult, "WebAuthn.setAutomaticPresenceSimulation"),
     )
   }),
   setCredentialProperties: Effect.fnUntraced(function*(params: WebAuthnSetCredentialPropertiesParams) {
     return yield* Effect.flatMap(
       runtime.call("WebAuthn.setCredentialProperties", params, sessionId),
-      decodeReceived(WebAuthnSetCredentialPropertiesResult, "WebAuthn.setCredentialProperties"),
+      decodeCdpResult(WebAuthnSetCredentialPropertiesResult, "WebAuthn.setCredentialProperties"),
     )
   }),
 })
@@ -33305,25 +33305,25 @@ const makeWebMCPClient = (
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("WebMCP.enable", {}, sessionId),
-      decodeReceived(WebMCPEnableResult, "WebMCP.enable"),
+      decodeCdpResult(WebMCPEnableResult, "WebMCP.enable"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("WebMCP.disable", {}, sessionId),
-      decodeReceived(WebMCPDisableResult, "WebMCP.disable"),
+      decodeCdpResult(WebMCPDisableResult, "WebMCP.disable"),
     )
   }),
   invokeTool: Effect.fnUntraced(function*(params: WebMCPInvokeToolParams) {
     return yield* Effect.flatMap(
       runtime.call("WebMCP.invokeTool", params, sessionId),
-      decodeReceived(WebMCPInvokeToolResult, "WebMCP.invokeTool"),
+      decodeCdpResult(WebMCPInvokeToolResult, "WebMCP.invokeTool"),
     )
   }),
   cancelInvocation: Effect.fnUntraced(function*(params: WebMCPCancelInvocationParams) {
     return yield* Effect.flatMap(
       runtime.call("WebMCP.cancelInvocation", params, sessionId),
-      decodeReceived(WebMCPCancelInvocationResult, "WebMCP.cancelInvocation"),
+      decodeCdpResult(WebMCPCancelInvocationResult, "WebMCP.cancelInvocation"),
     )
   }),
 })
@@ -33335,19 +33335,19 @@ const makeConsoleClient = (
   clearMessages: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Console.clearMessages", {}, sessionId),
-      decodeReceived(ConsoleClearMessagesResult, "Console.clearMessages"),
+      decodeCdpResult(ConsoleClearMessagesResult, "Console.clearMessages"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Console.disable", {}, sessionId),
-      decodeReceived(ConsoleDisableResult, "Console.disable"),
+      decodeCdpResult(ConsoleDisableResult, "Console.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Console.enable", {}, sessionId),
-      decodeReceived(ConsoleEnableResult, "Console.enable"),
+      decodeCdpResult(ConsoleEnableResult, "Console.enable"),
     )
   }),
 })
@@ -33359,205 +33359,205 @@ const makeDebuggerClient = (
   continueToLocation: Effect.fnUntraced(function*(params: DebuggerContinueToLocationParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.continueToLocation", params, sessionId),
-      decodeReceived(DebuggerContinueToLocationResult, "Debugger.continueToLocation"),
+      decodeCdpResult(DebuggerContinueToLocationResult, "Debugger.continueToLocation"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Debugger.disable", {}, sessionId),
-      decodeReceived(DebuggerDisableResult, "Debugger.disable"),
+      decodeCdpResult(DebuggerDisableResult, "Debugger.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*(params?: DebuggerEnableParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.enable", params ?? {}, sessionId),
-      decodeReceived(DebuggerEnableResult, "Debugger.enable"),
+      decodeCdpResult(DebuggerEnableResult, "Debugger.enable"),
     )
   }),
   evaluateOnCallFrame: Effect.fnUntraced(function*(params: DebuggerEvaluateOnCallFrameParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.evaluateOnCallFrame", params, sessionId),
-      decodeReceived(DebuggerEvaluateOnCallFrameResult, "Debugger.evaluateOnCallFrame"),
+      decodeCdpResult(DebuggerEvaluateOnCallFrameResult, "Debugger.evaluateOnCallFrame"),
     )
   }),
   getPossibleBreakpoints: Effect.fnUntraced(function*(params: DebuggerGetPossibleBreakpointsParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.getPossibleBreakpoints", params, sessionId),
-      decodeReceived(DebuggerGetPossibleBreakpointsResult, "Debugger.getPossibleBreakpoints"),
+      decodeCdpResult(DebuggerGetPossibleBreakpointsResult, "Debugger.getPossibleBreakpoints"),
     )
   }),
   getScopeChain: Effect.fnUntraced(function*(params: DebuggerGetScopeChainParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.getScopeChain", params, sessionId),
-      decodeReceived(DebuggerGetScopeChainResult, "Debugger.getScopeChain"),
+      decodeCdpResult(DebuggerGetScopeChainResult, "Debugger.getScopeChain"),
     )
   }),
   getScriptSource: Effect.fnUntraced(function*(params: DebuggerGetScriptSourceParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.getScriptSource", params, sessionId),
-      decodeReceived(DebuggerGetScriptSourceResult, "Debugger.getScriptSource"),
+      decodeCdpResult(DebuggerGetScriptSourceResult, "Debugger.getScriptSource"),
     )
   }),
   disassembleWasmModule: Effect.fnUntraced(function*(params: DebuggerDisassembleWasmModuleParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.disassembleWasmModule", params, sessionId),
-      decodeReceived(DebuggerDisassembleWasmModuleResult, "Debugger.disassembleWasmModule"),
+      decodeCdpResult(DebuggerDisassembleWasmModuleResult, "Debugger.disassembleWasmModule"),
     )
   }),
   nextWasmDisassemblyChunk: Effect.fnUntraced(function*(params: DebuggerNextWasmDisassemblyChunkParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.nextWasmDisassemblyChunk", params, sessionId),
-      decodeReceived(DebuggerNextWasmDisassemblyChunkResult, "Debugger.nextWasmDisassemblyChunk"),
+      decodeCdpResult(DebuggerNextWasmDisassemblyChunkResult, "Debugger.nextWasmDisassemblyChunk"),
     )
   }),
   getWasmBytecode: Effect.fnUntraced(function*(params: DebuggerGetWasmBytecodeParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.getWasmBytecode", params, sessionId),
-      decodeReceived(DebuggerGetWasmBytecodeResult, "Debugger.getWasmBytecode"),
+      decodeCdpResult(DebuggerGetWasmBytecodeResult, "Debugger.getWasmBytecode"),
     )
   }),
   getStackTrace: Effect.fnUntraced(function*(params: DebuggerGetStackTraceParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.getStackTrace", params, sessionId),
-      decodeReceived(DebuggerGetStackTraceResult, "Debugger.getStackTrace"),
+      decodeCdpResult(DebuggerGetStackTraceResult, "Debugger.getStackTrace"),
     )
   }),
   pause: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Debugger.pause", {}, sessionId),
-      decodeReceived(DebuggerPauseResult, "Debugger.pause"),
+      decodeCdpResult(DebuggerPauseResult, "Debugger.pause"),
     )
   }),
   pauseOnAsyncCall: Effect.fnUntraced(function*(params: DebuggerPauseOnAsyncCallParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.pauseOnAsyncCall", params, sessionId),
-      decodeReceived(DebuggerPauseOnAsyncCallResult, "Debugger.pauseOnAsyncCall"),
+      decodeCdpResult(DebuggerPauseOnAsyncCallResult, "Debugger.pauseOnAsyncCall"),
     )
   }),
   removeBreakpoint: Effect.fnUntraced(function*(params: DebuggerRemoveBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.removeBreakpoint", params, sessionId),
-      decodeReceived(DebuggerRemoveBreakpointResult, "Debugger.removeBreakpoint"),
+      decodeCdpResult(DebuggerRemoveBreakpointResult, "Debugger.removeBreakpoint"),
     )
   }),
   restartFrame: Effect.fnUntraced(function*(params: DebuggerRestartFrameParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.restartFrame", params, sessionId),
-      decodeReceived(DebuggerRestartFrameResult, "Debugger.restartFrame"),
+      decodeCdpResult(DebuggerRestartFrameResult, "Debugger.restartFrame"),
     )
   }),
   resume: Effect.fnUntraced(function*(params?: DebuggerResumeParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.resume", params ?? {}, sessionId),
-      decodeReceived(DebuggerResumeResult, "Debugger.resume"),
+      decodeCdpResult(DebuggerResumeResult, "Debugger.resume"),
     )
   }),
   searchInContent: Effect.fnUntraced(function*(params: DebuggerSearchInContentParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.searchInContent", params, sessionId),
-      decodeReceived(DebuggerSearchInContentResult, "Debugger.searchInContent"),
+      decodeCdpResult(DebuggerSearchInContentResult, "Debugger.searchInContent"),
     )
   }),
   setAsyncCallStackDepth: Effect.fnUntraced(function*(params: DebuggerSetAsyncCallStackDepthParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setAsyncCallStackDepth", params, sessionId),
-      decodeReceived(DebuggerSetAsyncCallStackDepthResult, "Debugger.setAsyncCallStackDepth"),
+      decodeCdpResult(DebuggerSetAsyncCallStackDepthResult, "Debugger.setAsyncCallStackDepth"),
     )
   }),
   setBlackboxExecutionContexts: Effect.fnUntraced(function*(params: DebuggerSetBlackboxExecutionContextsParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setBlackboxExecutionContexts", params, sessionId),
-      decodeReceived(DebuggerSetBlackboxExecutionContextsResult, "Debugger.setBlackboxExecutionContexts"),
+      decodeCdpResult(DebuggerSetBlackboxExecutionContextsResult, "Debugger.setBlackboxExecutionContexts"),
     )
   }),
   setBlackboxPatterns: Effect.fnUntraced(function*(params: DebuggerSetBlackboxPatternsParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setBlackboxPatterns", params, sessionId),
-      decodeReceived(DebuggerSetBlackboxPatternsResult, "Debugger.setBlackboxPatterns"),
+      decodeCdpResult(DebuggerSetBlackboxPatternsResult, "Debugger.setBlackboxPatterns"),
     )
   }),
   setBlackboxedRanges: Effect.fnUntraced(function*(params: DebuggerSetBlackboxedRangesParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setBlackboxedRanges", params, sessionId),
-      decodeReceived(DebuggerSetBlackboxedRangesResult, "Debugger.setBlackboxedRanges"),
+      decodeCdpResult(DebuggerSetBlackboxedRangesResult, "Debugger.setBlackboxedRanges"),
     )
   }),
   setBreakpoint: Effect.fnUntraced(function*(params: DebuggerSetBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setBreakpoint", params, sessionId),
-      decodeReceived(DebuggerSetBreakpointResult, "Debugger.setBreakpoint"),
+      decodeCdpResult(DebuggerSetBreakpointResult, "Debugger.setBreakpoint"),
     )
   }),
   setInstrumentationBreakpoint: Effect.fnUntraced(function*(params: DebuggerSetInstrumentationBreakpointParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setInstrumentationBreakpoint", params, sessionId),
-      decodeReceived(DebuggerSetInstrumentationBreakpointResult, "Debugger.setInstrumentationBreakpoint"),
+      decodeCdpResult(DebuggerSetInstrumentationBreakpointResult, "Debugger.setInstrumentationBreakpoint"),
     )
   }),
   setBreakpointByUrl: Effect.fnUntraced(function*(params: DebuggerSetBreakpointByUrlParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setBreakpointByUrl", params, sessionId),
-      decodeReceived(DebuggerSetBreakpointByUrlResult, "Debugger.setBreakpointByUrl"),
+      decodeCdpResult(DebuggerSetBreakpointByUrlResult, "Debugger.setBreakpointByUrl"),
     )
   }),
   setBreakpointOnFunctionCall: Effect.fnUntraced(function*(params: DebuggerSetBreakpointOnFunctionCallParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setBreakpointOnFunctionCall", params, sessionId),
-      decodeReceived(DebuggerSetBreakpointOnFunctionCallResult, "Debugger.setBreakpointOnFunctionCall"),
+      decodeCdpResult(DebuggerSetBreakpointOnFunctionCallResult, "Debugger.setBreakpointOnFunctionCall"),
     )
   }),
   setBreakpointsActive: Effect.fnUntraced(function*(params: DebuggerSetBreakpointsActiveParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setBreakpointsActive", params, sessionId),
-      decodeReceived(DebuggerSetBreakpointsActiveResult, "Debugger.setBreakpointsActive"),
+      decodeCdpResult(DebuggerSetBreakpointsActiveResult, "Debugger.setBreakpointsActive"),
     )
   }),
   setPauseOnExceptions: Effect.fnUntraced(function*(params: DebuggerSetPauseOnExceptionsParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setPauseOnExceptions", params, sessionId),
-      decodeReceived(DebuggerSetPauseOnExceptionsResult, "Debugger.setPauseOnExceptions"),
+      decodeCdpResult(DebuggerSetPauseOnExceptionsResult, "Debugger.setPauseOnExceptions"),
     )
   }),
   setReturnValue: Effect.fnUntraced(function*(params: DebuggerSetReturnValueParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setReturnValue", params, sessionId),
-      decodeReceived(DebuggerSetReturnValueResult, "Debugger.setReturnValue"),
+      decodeCdpResult(DebuggerSetReturnValueResult, "Debugger.setReturnValue"),
     )
   }),
   setScriptSource: Effect.fnUntraced(function*(params: DebuggerSetScriptSourceParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setScriptSource", params, sessionId),
-      decodeReceived(DebuggerSetScriptSourceResult, "Debugger.setScriptSource"),
+      decodeCdpResult(DebuggerSetScriptSourceResult, "Debugger.setScriptSource"),
     )
   }),
   setSkipAllPauses: Effect.fnUntraced(function*(params: DebuggerSetSkipAllPausesParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setSkipAllPauses", params, sessionId),
-      decodeReceived(DebuggerSetSkipAllPausesResult, "Debugger.setSkipAllPauses"),
+      decodeCdpResult(DebuggerSetSkipAllPausesResult, "Debugger.setSkipAllPauses"),
     )
   }),
   setVariableValue: Effect.fnUntraced(function*(params: DebuggerSetVariableValueParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.setVariableValue", params, sessionId),
-      decodeReceived(DebuggerSetVariableValueResult, "Debugger.setVariableValue"),
+      decodeCdpResult(DebuggerSetVariableValueResult, "Debugger.setVariableValue"),
     )
   }),
   stepInto: Effect.fnUntraced(function*(params?: DebuggerStepIntoParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.stepInto", params ?? {}, sessionId),
-      decodeReceived(DebuggerStepIntoResult, "Debugger.stepInto"),
+      decodeCdpResult(DebuggerStepIntoResult, "Debugger.stepInto"),
     )
   }),
   stepOut: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Debugger.stepOut", {}, sessionId),
-      decodeReceived(DebuggerStepOutResult, "Debugger.stepOut"),
+      decodeCdpResult(DebuggerStepOutResult, "Debugger.stepOut"),
     )
   }),
   stepOver: Effect.fnUntraced(function*(params?: DebuggerStepOverParams) {
     return yield* Effect.flatMap(
       runtime.call("Debugger.stepOver", params ?? {}, sessionId),
-      decodeReceived(DebuggerStepOverResult, "Debugger.stepOver"),
+      decodeCdpResult(DebuggerStepOverResult, "Debugger.stepOver"),
     )
   }),
 })
@@ -33569,73 +33569,73 @@ const makeHeapProfilerClient = (
   addInspectedHeapObject: Effect.fnUntraced(function*(params: HeapProfilerAddInspectedHeapObjectParams) {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.addInspectedHeapObject", params, sessionId),
-      decodeReceived(HeapProfilerAddInspectedHeapObjectResult, "HeapProfiler.addInspectedHeapObject"),
+      decodeCdpResult(HeapProfilerAddInspectedHeapObjectResult, "HeapProfiler.addInspectedHeapObject"),
     )
   }),
   collectGarbage: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.collectGarbage", {}, sessionId),
-      decodeReceived(HeapProfilerCollectGarbageResult, "HeapProfiler.collectGarbage"),
+      decodeCdpResult(HeapProfilerCollectGarbageResult, "HeapProfiler.collectGarbage"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.disable", {}, sessionId),
-      decodeReceived(HeapProfilerDisableResult, "HeapProfiler.disable"),
+      decodeCdpResult(HeapProfilerDisableResult, "HeapProfiler.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.enable", {}, sessionId),
-      decodeReceived(HeapProfilerEnableResult, "HeapProfiler.enable"),
+      decodeCdpResult(HeapProfilerEnableResult, "HeapProfiler.enable"),
     )
   }),
   getHeapObjectId: Effect.fnUntraced(function*(params: HeapProfilerGetHeapObjectIdParams) {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.getHeapObjectId", params, sessionId),
-      decodeReceived(HeapProfilerGetHeapObjectIdResult, "HeapProfiler.getHeapObjectId"),
+      decodeCdpResult(HeapProfilerGetHeapObjectIdResult, "HeapProfiler.getHeapObjectId"),
     )
   }),
   getObjectByHeapObjectId: Effect.fnUntraced(function*(params: HeapProfilerGetObjectByHeapObjectIdParams) {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.getObjectByHeapObjectId", params, sessionId),
-      decodeReceived(HeapProfilerGetObjectByHeapObjectIdResult, "HeapProfiler.getObjectByHeapObjectId"),
+      decodeCdpResult(HeapProfilerGetObjectByHeapObjectIdResult, "HeapProfiler.getObjectByHeapObjectId"),
     )
   }),
   getSamplingProfile: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.getSamplingProfile", {}, sessionId),
-      decodeReceived(HeapProfilerGetSamplingProfileResult, "HeapProfiler.getSamplingProfile"),
+      decodeCdpResult(HeapProfilerGetSamplingProfileResult, "HeapProfiler.getSamplingProfile"),
     )
   }),
   startSampling: Effect.fnUntraced(function*(params?: HeapProfilerStartSamplingParams) {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.startSampling", params ?? {}, sessionId),
-      decodeReceived(HeapProfilerStartSamplingResult, "HeapProfiler.startSampling"),
+      decodeCdpResult(HeapProfilerStartSamplingResult, "HeapProfiler.startSampling"),
     )
   }),
   startTrackingHeapObjects: Effect.fnUntraced(function*(params?: HeapProfilerStartTrackingHeapObjectsParams) {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.startTrackingHeapObjects", params ?? {}, sessionId),
-      decodeReceived(HeapProfilerStartTrackingHeapObjectsResult, "HeapProfiler.startTrackingHeapObjects"),
+      decodeCdpResult(HeapProfilerStartTrackingHeapObjectsResult, "HeapProfiler.startTrackingHeapObjects"),
     )
   }),
   stopSampling: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.stopSampling", {}, sessionId),
-      decodeReceived(HeapProfilerStopSamplingResult, "HeapProfiler.stopSampling"),
+      decodeCdpResult(HeapProfilerStopSamplingResult, "HeapProfiler.stopSampling"),
     )
   }),
   stopTrackingHeapObjects: Effect.fnUntraced(function*(params?: HeapProfilerStopTrackingHeapObjectsParams) {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.stopTrackingHeapObjects", params ?? {}, sessionId),
-      decodeReceived(HeapProfilerStopTrackingHeapObjectsResult, "HeapProfiler.stopTrackingHeapObjects"),
+      decodeCdpResult(HeapProfilerStopTrackingHeapObjectsResult, "HeapProfiler.stopTrackingHeapObjects"),
     )
   }),
   takeHeapSnapshot: Effect.fnUntraced(function*(params?: HeapProfilerTakeHeapSnapshotParams) {
     return yield* Effect.flatMap(
       runtime.call("HeapProfiler.takeHeapSnapshot", params ?? {}, sessionId),
-      decodeReceived(HeapProfilerTakeHeapSnapshotResult, "HeapProfiler.takeHeapSnapshot"),
+      decodeCdpResult(HeapProfilerTakeHeapSnapshotResult, "HeapProfiler.takeHeapSnapshot"),
     )
   }),
 })
@@ -33647,55 +33647,55 @@ const makeProfilerClient = (
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Profiler.disable", {}, sessionId),
-      decodeReceived(ProfilerDisableResult, "Profiler.disable"),
+      decodeCdpResult(ProfilerDisableResult, "Profiler.disable"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Profiler.enable", {}, sessionId),
-      decodeReceived(ProfilerEnableResult, "Profiler.enable"),
+      decodeCdpResult(ProfilerEnableResult, "Profiler.enable"),
     )
   }),
   getBestEffortCoverage: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Profiler.getBestEffortCoverage", {}, sessionId),
-      decodeReceived(ProfilerGetBestEffortCoverageResult, "Profiler.getBestEffortCoverage"),
+      decodeCdpResult(ProfilerGetBestEffortCoverageResult, "Profiler.getBestEffortCoverage"),
     )
   }),
   setSamplingInterval: Effect.fnUntraced(function*(params: ProfilerSetSamplingIntervalParams) {
     return yield* Effect.flatMap(
       runtime.call("Profiler.setSamplingInterval", params, sessionId),
-      decodeReceived(ProfilerSetSamplingIntervalResult, "Profiler.setSamplingInterval"),
+      decodeCdpResult(ProfilerSetSamplingIntervalResult, "Profiler.setSamplingInterval"),
     )
   }),
   start: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Profiler.start", {}, sessionId),
-      decodeReceived(ProfilerStartResult, "Profiler.start"),
+      decodeCdpResult(ProfilerStartResult, "Profiler.start"),
     )
   }),
   startPreciseCoverage: Effect.fnUntraced(function*(params?: ProfilerStartPreciseCoverageParams) {
     return yield* Effect.flatMap(
       runtime.call("Profiler.startPreciseCoverage", params ?? {}, sessionId),
-      decodeReceived(ProfilerStartPreciseCoverageResult, "Profiler.startPreciseCoverage"),
+      decodeCdpResult(ProfilerStartPreciseCoverageResult, "Profiler.startPreciseCoverage"),
     )
   }),
   stop: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Profiler.stop", {}, sessionId),
-      decodeReceived(ProfilerStopResult, "Profiler.stop"),
+      decodeCdpResult(ProfilerStopResult, "Profiler.stop"),
     )
   }),
   stopPreciseCoverage: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Profiler.stopPreciseCoverage", {}, sessionId),
-      decodeReceived(ProfilerStopPreciseCoverageResult, "Profiler.stopPreciseCoverage"),
+      decodeCdpResult(ProfilerStopPreciseCoverageResult, "Profiler.stopPreciseCoverage"),
     )
   }),
   takePreciseCoverage: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Profiler.takePreciseCoverage", {}, sessionId),
-      decodeReceived(ProfilerTakePreciseCoverageResult, "Profiler.takePreciseCoverage"),
+      decodeCdpResult(ProfilerTakePreciseCoverageResult, "Profiler.takePreciseCoverage"),
     )
   }),
 })
@@ -33707,139 +33707,139 @@ const makeRuntimeClient = (
   awaitPromise: Effect.fnUntraced(function*(params: RuntimeAwaitPromiseParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.awaitPromise", params, sessionId),
-      decodeReceived(RuntimeAwaitPromiseResult, "Runtime.awaitPromise"),
+      decodeCdpResult(RuntimeAwaitPromiseResult, "Runtime.awaitPromise"),
     )
   }),
   callFunctionOn: Effect.fnUntraced(function*(params: RuntimeCallFunctionOnParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.callFunctionOn", params, sessionId),
-      decodeReceived(RuntimeCallFunctionOnResult, "Runtime.callFunctionOn"),
+      decodeCdpResult(RuntimeCallFunctionOnResult, "Runtime.callFunctionOn"),
     )
   }),
   compileScript: Effect.fnUntraced(function*(params: RuntimeCompileScriptParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.compileScript", params, sessionId),
-      decodeReceived(RuntimeCompileScriptResult, "Runtime.compileScript"),
+      decodeCdpResult(RuntimeCompileScriptResult, "Runtime.compileScript"),
     )
   }),
   disable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Runtime.disable", {}, sessionId),
-      decodeReceived(RuntimeDisableResult, "Runtime.disable"),
+      decodeCdpResult(RuntimeDisableResult, "Runtime.disable"),
     )
   }),
   discardConsoleEntries: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Runtime.discardConsoleEntries", {}, sessionId),
-      decodeReceived(RuntimeDiscardConsoleEntriesResult, "Runtime.discardConsoleEntries"),
+      decodeCdpResult(RuntimeDiscardConsoleEntriesResult, "Runtime.discardConsoleEntries"),
     )
   }),
   enable: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Runtime.enable", {}, sessionId),
-      decodeReceived(RuntimeEnableResult, "Runtime.enable"),
+      decodeCdpResult(RuntimeEnableResult, "Runtime.enable"),
     )
   }),
   evaluate: Effect.fnUntraced(function*(params: RuntimeEvaluateParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.evaluate", params, sessionId),
-      decodeReceived(RuntimeEvaluateResult, "Runtime.evaluate"),
+      decodeCdpResult(RuntimeEvaluateResult, "Runtime.evaluate"),
     )
   }),
   getIsolateId: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Runtime.getIsolateId", {}, sessionId),
-      decodeReceived(RuntimeGetIsolateIdResult, "Runtime.getIsolateId"),
+      decodeCdpResult(RuntimeGetIsolateIdResult, "Runtime.getIsolateId"),
     )
   }),
   getHeapUsage: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Runtime.getHeapUsage", {}, sessionId),
-      decodeReceived(RuntimeGetHeapUsageResult, "Runtime.getHeapUsage"),
+      decodeCdpResult(RuntimeGetHeapUsageResult, "Runtime.getHeapUsage"),
     )
   }),
   getProperties: Effect.fnUntraced(function*(params: RuntimeGetPropertiesParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.getProperties", params, sessionId),
-      decodeReceived(RuntimeGetPropertiesResult, "Runtime.getProperties"),
+      decodeCdpResult(RuntimeGetPropertiesResult, "Runtime.getProperties"),
     )
   }),
   globalLexicalScopeNames: Effect.fnUntraced(function*(params?: RuntimeGlobalLexicalScopeNamesParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.globalLexicalScopeNames", params ?? {}, sessionId),
-      decodeReceived(RuntimeGlobalLexicalScopeNamesResult, "Runtime.globalLexicalScopeNames"),
+      decodeCdpResult(RuntimeGlobalLexicalScopeNamesResult, "Runtime.globalLexicalScopeNames"),
     )
   }),
   queryObjects: Effect.fnUntraced(function*(params: RuntimeQueryObjectsParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.queryObjects", params, sessionId),
-      decodeReceived(RuntimeQueryObjectsResult, "Runtime.queryObjects"),
+      decodeCdpResult(RuntimeQueryObjectsResult, "Runtime.queryObjects"),
     )
   }),
   releaseObject: Effect.fnUntraced(function*(params: RuntimeReleaseObjectParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.releaseObject", params, sessionId),
-      decodeReceived(RuntimeReleaseObjectResult, "Runtime.releaseObject"),
+      decodeCdpResult(RuntimeReleaseObjectResult, "Runtime.releaseObject"),
     )
   }),
   releaseObjectGroup: Effect.fnUntraced(function*(params: RuntimeReleaseObjectGroupParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.releaseObjectGroup", params, sessionId),
-      decodeReceived(RuntimeReleaseObjectGroupResult, "Runtime.releaseObjectGroup"),
+      decodeCdpResult(RuntimeReleaseObjectGroupResult, "Runtime.releaseObjectGroup"),
     )
   }),
   runIfWaitingForDebugger: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Runtime.runIfWaitingForDebugger", {}, sessionId),
-      decodeReceived(RuntimeRunIfWaitingForDebuggerResult, "Runtime.runIfWaitingForDebugger"),
+      decodeCdpResult(RuntimeRunIfWaitingForDebuggerResult, "Runtime.runIfWaitingForDebugger"),
     )
   }),
   runScript: Effect.fnUntraced(function*(params: RuntimeRunScriptParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.runScript", params, sessionId),
-      decodeReceived(RuntimeRunScriptResult, "Runtime.runScript"),
+      decodeCdpResult(RuntimeRunScriptResult, "Runtime.runScript"),
     )
   }),
   setAsyncCallStackDepth: Effect.fnUntraced(function*(params: RuntimeSetAsyncCallStackDepthParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.setAsyncCallStackDepth", params, sessionId),
-      decodeReceived(RuntimeSetAsyncCallStackDepthResult, "Runtime.setAsyncCallStackDepth"),
+      decodeCdpResult(RuntimeSetAsyncCallStackDepthResult, "Runtime.setAsyncCallStackDepth"),
     )
   }),
   setCustomObjectFormatterEnabled: Effect.fnUntraced(function*(params: RuntimeSetCustomObjectFormatterEnabledParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.setCustomObjectFormatterEnabled", params, sessionId),
-      decodeReceived(RuntimeSetCustomObjectFormatterEnabledResult, "Runtime.setCustomObjectFormatterEnabled"),
+      decodeCdpResult(RuntimeSetCustomObjectFormatterEnabledResult, "Runtime.setCustomObjectFormatterEnabled"),
     )
   }),
   setMaxCallStackSizeToCapture: Effect.fnUntraced(function*(params: RuntimeSetMaxCallStackSizeToCaptureParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.setMaxCallStackSizeToCapture", params, sessionId),
-      decodeReceived(RuntimeSetMaxCallStackSizeToCaptureResult, "Runtime.setMaxCallStackSizeToCapture"),
+      decodeCdpResult(RuntimeSetMaxCallStackSizeToCaptureResult, "Runtime.setMaxCallStackSizeToCapture"),
     )
   }),
   terminateExecution: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Runtime.terminateExecution", {}, sessionId),
-      decodeReceived(RuntimeTerminateExecutionResult, "Runtime.terminateExecution"),
+      decodeCdpResult(RuntimeTerminateExecutionResult, "Runtime.terminateExecution"),
     )
   }),
   addBinding: Effect.fnUntraced(function*(params: RuntimeAddBindingParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.addBinding", params, sessionId),
-      decodeReceived(RuntimeAddBindingResult, "Runtime.addBinding"),
+      decodeCdpResult(RuntimeAddBindingResult, "Runtime.addBinding"),
     )
   }),
   removeBinding: Effect.fnUntraced(function*(params: RuntimeRemoveBindingParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.removeBinding", params, sessionId),
-      decodeReceived(RuntimeRemoveBindingResult, "Runtime.removeBinding"),
+      decodeCdpResult(RuntimeRemoveBindingResult, "Runtime.removeBinding"),
     )
   }),
   getExceptionDetails: Effect.fnUntraced(function*(params: RuntimeGetExceptionDetailsParams) {
     return yield* Effect.flatMap(
       runtime.call("Runtime.getExceptionDetails", params, sessionId),
-      decodeReceived(RuntimeGetExceptionDetailsResult, "Runtime.getExceptionDetails"),
+      decodeCdpResult(RuntimeGetExceptionDetailsResult, "Runtime.getExceptionDetails"),
     )
   }),
 })
@@ -33851,7 +33851,7 @@ const makeSchemaClient = (
   getDomains: Effect.fnUntraced(function*() {
     return yield* Effect.flatMap(
       runtime.call("Schema.getDomains", {}, sessionId),
-      decodeReceived(SchemaGetDomainsResult, "Schema.getDomains"),
+      decodeCdpResult(SchemaGetDomainsResult, "Schema.getDomains"),
     )
   }),
 })
@@ -33923,7 +33923,7 @@ export const makeCdpClient = (
     runtime.events.pipe(
       Stream.filter((event) => event.sessionId === sessionId && event.method === name),
       Stream.mapEffect((event) =>
-        decodeReceived(eventSchemas[name] as Schema.Decoder<CdpEventMap[Name]>, name)(event.params ?? {}),
+        decodeCdpResult(eventSchemas[name] as Schema.Decoder<CdpEventMap[Name]>, name)(event.params ?? {}),
       ),
     ),
   session: (next) => makeCdpClient(runtime, next),

@@ -1,28 +1,28 @@
 import type * as Effect from "effect/Effect"
 import type * as ManagedRuntime from "effect/ManagedRuntime"
 
-import { CdpError } from "../../errors.ts"
-import type { Cdp } from "../../service.ts"
-
-export interface State {
+export interface State<Service, Error> {
   closed: boolean
-  readonly runtime: ManagedRuntime.ManagedRuntime<Cdp, CdpError>
+  readonly runtime: ManagedRuntime.ManagedRuntime<Service, Error>
   readonly closeRuntime: Effect.Effect<void>
+  readonly closedError: (method: string) => Error
 }
 
-export const makeState = (
-  runtime: ManagedRuntime.ManagedRuntime<Cdp, CdpError>,
+export const makeState = <Service, Error>(
+  runtime: ManagedRuntime.ManagedRuntime<Service, Error>,
   closeRuntime: Effect.Effect<void>,
-): State => ({ closed: false, runtime, closeRuntime })
+  closedError: (method: string) => Error,
+): State<Service, Error> => ({ closed: false, runtime, closeRuntime, closedError })
 
-export const call = <A>(state: State, method: string, run: () => Promise<A>): Promise<A> =>
-  state.closed
-    ? Promise.reject(
-        new CdpError({ code: -32000, message: "CDP connection closed", method }),
-      )
-    : run()
+export const call = <A, Service, Error>(
+  state: State<Service, Error>,
+  method: string,
+  run: () => Promise<A>,
+): Promise<A> => (state.closed ? Promise.reject(state.closedError(method)) : run())
 
-export const closeState = async (state: State): Promise<void> => {
+export const closeState = async <Service, Error>(
+  state: State<Service, Error>,
+): Promise<void> => {
   if (state.closed) return
   state.closed = true
   try {

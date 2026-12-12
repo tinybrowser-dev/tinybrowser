@@ -149,7 +149,7 @@ function clientMaker(domain: Domain, names: Names): string {
       `  ${command.name}: Effect.fnUntraced(function*(${signature}) {
     return yield* Effect.flatMap(
       runtime.call("${key}", ${argument}, sessionId),
-      decodeReceived(${resultName}, "${key}"),
+      decodeCdpResult(${resultName}, "${key}"),
     )
   })`,
     )
@@ -204,7 +204,7 @@ function emitClient(domains: ReadonlyArray<Domain>, names: Names): string {
     runtime.events.pipe(
       Stream.filter((event) => event.sessionId === sessionId && event.method === name),
       Stream.mapEffect((event) =>
-        decodeReceived(eventSchemas[name] as Schema.Decoder<CdpEventMap[Name]>, name)(event.params ?? {}),
+        decodeCdpResult(eventSchemas[name] as Schema.Decoder<CdpEventMap[Name]>, name)(event.params ?? {}),
       ),
     )`
   const clientMembers = [
@@ -307,7 +307,7 @@ export function emitEffectModule(
     "import * as Effect from \"effect/Effect\"",
     "import * as Stream from \"effect/Stream\"",
     "import { CdpError } from \"../errors.ts\"",
-    "import { decodeReceived, type CdpRuntimeService } from \"../runtime.ts\"",
+    "import { decodeCdpResult, type CdpRuntimeService } from \"../cdp-runtime.ts\"",
   ].join("\n")
   return `${header}\n${injectDocs(module.print(), roots)}\n${emitClient(domains, names)}`
 }
@@ -361,7 +361,7 @@ export function emitPromiseModule(
       })
       return `const make${domain.name}Client = (
   client: Generated.${domain.name}Client,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): ${domain.name}Client => ({
 ${methods.join(",\n")},
 })`
@@ -390,18 +390,18 @@ ${methods.join(",\n")},
   ]
   sections.push(`const makeClientWithState = (
   client: Generated.Interface,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): Interface => ({
 ${clientMembers.join(",\n")},
 })
 
 export const makeClient = (client: Generated.Interface, runtime: Runtime): Interface =>
-  makeClientWithState(client, makeState(runtime, client.close()))`)
+  makeClientWithState(client, makeState(runtime, client.close(), (method) => new CdpError({ code: -32000, message: "CDP connection closed", method })))`)
 
   const header = [
     "import * as Effect from \"effect/Effect\"",
     "import type { ManagedRuntime } from \"effect/ManagedRuntime\"",
-    "import type { CdpError } from \"../../errors.ts\"",
+    "import { CdpError } from \"../../errors.ts\"",
     "import * as Stream from \"effect/Stream\"",
     "import type * as Generated from \"../../generated/cdp.ts\"",
     "import { call, closeState, makeState, type State } from \"../internal/state.ts\"",

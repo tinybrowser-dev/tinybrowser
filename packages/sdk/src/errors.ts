@@ -5,3 +5,11 @@ export class CdpError extends Schema.TaggedError<CdpError>()("CdpError", {
   message: Schema.String,
   method: Schema.String,
 }) {}
+
+export class BidiTransportError extends Schema.TaggedError<BidiTransportError>()(
+  "BidiTransportError",
+  {
+    message: Schema.String,
+    method: Schema.String,
+  },
+) {}

@@ -2,7 +2,7 @@
 
 import * as Effect from "effect/Effect"
 import type { ManagedRuntime } from "effect/ManagedRuntime"
-import type { CdpError } from "../../errors.ts"
+import { CdpError } from "../../errors.ts"
 import * as Stream from "effect/Stream"
 import type * as Generated from "../../generated/cdp.ts"
 import { call, closeState, makeState, type State } from "../internal/state.ts"
@@ -4098,7 +4098,7 @@ export interface SchemaClient {
 
 const makeAccessibilityClient = (
   client: Generated.AccessibilityClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): AccessibilityClient => ({
   disable: () => call(state, "Accessibility.disable", () => state.runtime.runPromise(client.disable())),
   enable: () => call(state, "Accessibility.enable", () => state.runtime.runPromise(client.enable())),
@@ -4112,7 +4112,7 @@ const makeAccessibilityClient = (
 
 const makeAdsClient = (
   client: Generated.AdsClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): AdsClient => ({
   getAdMetrics: () => call(state, "Ads.getAdMetrics", () => state.runtime.runPromise(client.getAdMetrics())),
   getAdScripts: () => call(state, "Ads.getAdScripts", () => state.runtime.runPromise(client.getAdScripts())),
@@ -4120,7 +4120,7 @@ const makeAdsClient = (
 
 const makeAnimationClient = (
   client: Generated.AnimationClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): AnimationClient => ({
   disable: () => call(state, "Animation.disable", () => state.runtime.runPromise(client.disable())),
   enable: () => call(state, "Animation.enable", () => state.runtime.runPromise(client.enable())),
@@ -4136,7 +4136,7 @@ const makeAnimationClient = (
 
 const makeAuditsClient = (
   client: Generated.AuditsClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): AuditsClient => ({
   getEncodedResponse: (params: Generated.AuditsGetEncodedResponseParams) => call(state, "Audits.getEncodedResponse", () => state.runtime.runPromise(client.getEncodedResponse(params))),
   disable: () => call(state, "Audits.disable", () => state.runtime.runPromise(client.disable())),
@@ -4146,7 +4146,7 @@ const makeAuditsClient = (
 
 const makeAutofillClient = (
   client: Generated.AutofillClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): AutofillClient => ({
   trigger: (params: Generated.AutofillTriggerParams) => call(state, "Autofill.trigger", () => state.runtime.runPromise(client.trigger(params))),
   setAddresses: (params: Generated.AutofillSetAddressesParams) => call(state, "Autofill.setAddresses", () => state.runtime.runPromise(client.setAddresses(params))),
@@ -4156,7 +4156,7 @@ const makeAutofillClient = (
 
 const makeBackgroundServiceClient = (
   client: Generated.BackgroundServiceClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): BackgroundServiceClient => ({
   startObserving: (params: Generated.BackgroundServiceStartObservingParams) => call(state, "BackgroundService.startObserving", () => state.runtime.runPromise(client.startObserving(params))),
   stopObserving: (params: Generated.BackgroundServiceStopObservingParams) => call(state, "BackgroundService.stopObserving", () => state.runtime.runPromise(client.stopObserving(params))),
@@ -4166,7 +4166,7 @@ const makeBackgroundServiceClient = (
 
 const makeBluetoothEmulationClient = (
   client: Generated.BluetoothEmulationClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): BluetoothEmulationClient => ({
   enable: (params: Generated.BluetoothEmulationEnableParams) => call(state, "BluetoothEmulation.enable", () => state.runtime.runPromise(client.enable(params))),
   setSimulatedCentralState: (params: Generated.BluetoothEmulationSetSimulatedCentralStateParams) => call(state, "BluetoothEmulation.setSimulatedCentralState", () => state.runtime.runPromise(client.setSimulatedCentralState(params))),
@@ -4188,7 +4188,7 @@ const makeBluetoothEmulationClient = (
 
 const makeBrowserClient = (
   client: Generated.BrowserClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): BrowserClient => ({
   setPermission: (params: Generated.BrowserSetPermissionParams) => call(state, "Browser.setPermission", () => state.runtime.runPromise(client.setPermission(params))),
   grantPermissions: (params: Generated.BrowserGrantPermissionsParams) => call(state, "Browser.grantPermissions", () => state.runtime.runPromise(client.grantPermissions(params))),
@@ -4215,7 +4215,7 @@ const makeBrowserClient = (
 
 const makeCSSClient = (
   client: Generated.CSSClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): CSSClient => ({
   addRule: (params: Generated.CSSAddRuleParams) => call(state, "CSS.addRule", () => state.runtime.runPromise(client.addRule(params))),
   collectClassNames: (params: Generated.CSSCollectClassNamesParams) => call(state, "CSS.collectClassNames", () => state.runtime.runPromise(client.collectClassNames(params))),
@@ -4261,7 +4261,7 @@ const makeCSSClient = (
 
 const makeCacheStorageClient = (
   client: Generated.CacheStorageClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): CacheStorageClient => ({
   deleteCache: (params: Generated.CacheStorageDeleteCacheParams) => call(state, "CacheStorage.deleteCache", () => state.runtime.runPromise(client.deleteCache(params))),
   deleteEntry: (params: Generated.CacheStorageDeleteEntryParams) => call(state, "CacheStorage.deleteEntry", () => state.runtime.runPromise(client.deleteEntry(params))),
@@ -4272,7 +4272,7 @@ const makeCacheStorageClient = (
 
 const makeCastClient = (
   client: Generated.CastClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): CastClient => ({
   enable: (params?: Generated.CastEnableParams) => call(state, "Cast.enable", () => state.runtime.runPromise(client.enable(params))),
   disable: () => call(state, "Cast.disable", () => state.runtime.runPromise(client.disable())),
@@ -4284,14 +4284,14 @@ const makeCastClient = (
 
 const makeCrashReportContextClient = (
   client: Generated.CrashReportContextClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): CrashReportContextClient => ({
   getEntries: () => call(state, "CrashReportContext.getEntries", () => state.runtime.runPromise(client.getEntries())),
 })
 
 const makeDOMClient = (
   client: Generated.DOMClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): DOMClient => ({
   collectClassNamesFromSubtree: (params: Generated.DOMCollectClassNamesFromSubtreeParams) => call(state, "DOM.collectClassNamesFromSubtree", () => state.runtime.runPromise(client.collectClassNamesFromSubtree(params))),
   copyTo: (params: Generated.DOMCopyToParams) => call(state, "DOM.copyTo", () => state.runtime.runPromise(client.copyTo(params))),
@@ -4354,7 +4354,7 @@ const makeDOMClient = (
 
 const makeDOMDebuggerClient = (
   client: Generated.DOMDebuggerClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): DOMDebuggerClient => ({
   getEventListeners: (params: Generated.DOMDebuggerGetEventListenersParams) => call(state, "DOMDebugger.getEventListeners", () => state.runtime.runPromise(client.getEventListeners(params))),
   removeDOMBreakpoint: (params: Generated.DOMDebuggerRemoveDOMBreakpointParams) => call(state, "DOMDebugger.removeDOMBreakpoint", () => state.runtime.runPromise(client.removeDOMBreakpoint(params))),
@@ -4370,7 +4370,7 @@ const makeDOMDebuggerClient = (
 
 const makeDOMSnapshotClient = (
   client: Generated.DOMSnapshotClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): DOMSnapshotClient => ({
   disable: () => call(state, "DOMSnapshot.disable", () => state.runtime.runPromise(client.disable())),
   enable: () => call(state, "DOMSnapshot.enable", () => state.runtime.runPromise(client.enable())),
@@ -4380,7 +4380,7 @@ const makeDOMSnapshotClient = (
 
 const makeDOMStorageClient = (
   client: Generated.DOMStorageClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): DOMStorageClient => ({
   clear: (params: Generated.DOMStorageClearParams) => call(state, "DOMStorage.clear", () => state.runtime.runPromise(client.clear(params))),
   disable: () => call(state, "DOMStorage.disable", () => state.runtime.runPromise(client.disable())),
@@ -4392,7 +4392,7 @@ const makeDOMStorageClient = (
 
 const makeDeviceAccessClient = (
   client: Generated.DeviceAccessClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): DeviceAccessClient => ({
   enable: () => call(state, "DeviceAccess.enable", () => state.runtime.runPromise(client.enable())),
   disable: () => call(state, "DeviceAccess.disable", () => state.runtime.runPromise(client.disable())),
@@ -4402,7 +4402,7 @@ const makeDeviceAccessClient = (
 
 const makeDeviceOrientationClient = (
   client: Generated.DeviceOrientationClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): DeviceOrientationClient => ({
   clearDeviceOrientationOverride: () => call(state, "DeviceOrientation.clearDeviceOrientationOverride", () => state.runtime.runPromise(client.clearDeviceOrientationOverride())),
   setDeviceOrientationOverride: (params: Generated.DeviceOrientationSetDeviceOrientationOverrideParams) => call(state, "DeviceOrientation.setDeviceOrientationOverride", () => state.runtime.runPromise(client.setDeviceOrientationOverride(params))),
@@ -4410,14 +4410,14 @@ const makeDeviceOrientationClient = (
 
 const makeDigitalCredentialsClient = (
   client: Generated.DigitalCredentialsClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): DigitalCredentialsClient => ({
   setVirtualWalletBehavior: (params: Generated.DigitalCredentialsSetVirtualWalletBehaviorParams) => call(state, "DigitalCredentials.setVirtualWalletBehavior", () => state.runtime.runPromise(client.setVirtualWalletBehavior(params))),
 })
 
 const makeEmulationClient = (
   client: Generated.EmulationClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): EmulationClient => ({
   canEmulate: () => call(state, "Emulation.canEmulate", () => state.runtime.runPromise(client.canEmulate())),
   clearDeviceMetricsOverride: () => call(state, "Emulation.clearDeviceMetricsOverride", () => state.runtime.runPromise(client.clearDeviceMetricsOverride())),
@@ -4471,7 +4471,7 @@ const makeEmulationClient = (
 
 const makeEventBreakpointsClient = (
   client: Generated.EventBreakpointsClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): EventBreakpointsClient => ({
   setInstrumentationBreakpoint: (params: Generated.EventBreakpointsSetInstrumentationBreakpointParams) => call(state, "EventBreakpoints.setInstrumentationBreakpoint", () => state.runtime.runPromise(client.setInstrumentationBreakpoint(params))),
   removeInstrumentationBreakpoint: (params: Generated.EventBreakpointsRemoveInstrumentationBreakpointParams) => call(state, "EventBreakpoints.removeInstrumentationBreakpoint", () => state.runtime.runPromise(client.removeInstrumentationBreakpoint(params))),
@@ -4480,7 +4480,7 @@ const makeEventBreakpointsClient = (
 
 const makeExtensionsClient = (
   client: Generated.ExtensionsClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): ExtensionsClient => ({
   triggerAction: (params: Generated.ExtensionsTriggerActionParams) => call(state, "Extensions.triggerAction", () => state.runtime.runPromise(client.triggerAction(params))),
   loadUnpacked: (params: Generated.ExtensionsLoadUnpackedParams) => call(state, "Extensions.loadUnpacked", () => state.runtime.runPromise(client.loadUnpacked(params))),
@@ -4494,7 +4494,7 @@ const makeExtensionsClient = (
 
 const makeFedCmClient = (
   client: Generated.FedCmClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): FedCmClient => ({
   enable: (params?: Generated.FedCmEnableParams) => call(state, "FedCm.enable", () => state.runtime.runPromise(client.enable(params))),
   disable: () => call(state, "FedCm.disable", () => state.runtime.runPromise(client.disable())),
@@ -4507,7 +4507,7 @@ const makeFedCmClient = (
 
 const makeFetchClient = (
   client: Generated.FetchClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): FetchClient => ({
   disable: () => call(state, "Fetch.disable", () => state.runtime.runPromise(client.disable())),
   enable: (params?: Generated.FetchEnableParams) => call(state, "Fetch.enable", () => state.runtime.runPromise(client.enable(params))),
@@ -4522,14 +4522,14 @@ const makeFetchClient = (
 
 const makeFileSystemClient = (
   client: Generated.FileSystemClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): FileSystemClient => ({
   getDirectory: (params: Generated.FileSystemGetDirectoryParams) => call(state, "FileSystem.getDirectory", () => state.runtime.runPromise(client.getDirectory(params))),
 })
 
 const makeFindInPageClient = (
   client: Generated.FindInPageClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): FindInPageClient => ({
   findFirst: (params: Generated.FindInPageFindFirstParams) => call(state, "FindInPage.findFirst", () => state.runtime.runPromise(client.findFirst(params))),
   findNext: () => call(state, "FindInPage.findNext", () => state.runtime.runPromise(client.findNext())),
@@ -4539,7 +4539,7 @@ const makeFindInPageClient = (
 
 const makeHeadlessExperimentalClient = (
   client: Generated.HeadlessExperimentalClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): HeadlessExperimentalClient => ({
   beginFrame: (params?: Generated.HeadlessExperimentalBeginFrameParams) => call(state, "HeadlessExperimental.beginFrame", () => state.runtime.runPromise(client.beginFrame(params))),
   disable: () => call(state, "HeadlessExperimental.disable", () => state.runtime.runPromise(client.disable())),
@@ -4548,7 +4548,7 @@ const makeHeadlessExperimentalClient = (
 
 const makeIOClient = (
   client: Generated.IOClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): IOClient => ({
   close: (params: Generated.IOCloseParams) => call(state, "IO.close", () => state.runtime.runPromise(client.close(params))),
   read: (params: Generated.IOReadParams) => call(state, "IO.read", () => state.runtime.runPromise(client.read(params))),
@@ -4557,7 +4557,7 @@ const makeIOClient = (
 
 const makeIndexedDBClient = (
   client: Generated.IndexedDBClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): IndexedDBClient => ({
   clearObjectStore: (params: Generated.IndexedDBClearObjectStoreParams) => call(state, "IndexedDB.clearObjectStore", () => state.runtime.runPromise(client.clearObjectStore(params))),
   deleteDatabase: (params: Generated.IndexedDBDeleteDatabaseParams) => call(state, "IndexedDB.deleteDatabase", () => state.runtime.runPromise(client.deleteDatabase(params))),
@@ -4572,7 +4572,7 @@ const makeIndexedDBClient = (
 
 const makeInputClient = (
   client: Generated.InputClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): InputClient => ({
   dispatchDragEvent: (params: Generated.InputDispatchDragEventParams) => call(state, "Input.dispatchDragEvent", () => state.runtime.runPromise(client.dispatchDragEvent(params))),
   dispatchKeyEvent: (params: Generated.InputDispatchKeyEventParams) => call(state, "Input.dispatchKeyEvent", () => state.runtime.runPromise(client.dispatchKeyEvent(params))),
@@ -4591,7 +4591,7 @@ const makeInputClient = (
 
 const makeInspectorClient = (
   client: Generated.InspectorClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): InspectorClient => ({
   disable: () => call(state, "Inspector.disable", () => state.runtime.runPromise(client.disable())),
   enable: () => call(state, "Inspector.enable", () => state.runtime.runPromise(client.enable())),
@@ -4599,7 +4599,7 @@ const makeInspectorClient = (
 
 const makeLayerTreeClient = (
   client: Generated.LayerTreeClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): LayerTreeClient => ({
   compositingReasons: (params: Generated.LayerTreeCompositingReasonsParams) => call(state, "LayerTree.compositingReasons", () => state.runtime.runPromise(client.compositingReasons(params))),
   disable: () => call(state, "LayerTree.disable", () => state.runtime.runPromise(client.disable())),
@@ -4614,7 +4614,7 @@ const makeLayerTreeClient = (
 
 const makeLogClient = (
   client: Generated.LogClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): LogClient => ({
   clear: () => call(state, "Log.clear", () => state.runtime.runPromise(client.clear())),
   disable: () => call(state, "Log.disable", () => state.runtime.runPromise(client.disable())),
@@ -4625,7 +4625,7 @@ const makeLogClient = (
 
 const makeMediaClient = (
   client: Generated.MediaClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): MediaClient => ({
   enable: () => call(state, "Media.enable", () => state.runtime.runPromise(client.enable())),
   disable: () => call(state, "Media.disable", () => state.runtime.runPromise(client.disable())),
@@ -4633,7 +4633,7 @@ const makeMediaClient = (
 
 const makeMemoryClient = (
   client: Generated.MemoryClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): MemoryClient => ({
   getDOMCounters: () => call(state, "Memory.getDOMCounters", () => state.runtime.runPromise(client.getDOMCounters())),
   getDOMCountersForLeakDetection: () => call(state, "Memory.getDOMCountersForLeakDetection", () => state.runtime.runPromise(client.getDOMCountersForLeakDetection())),
@@ -4650,7 +4650,7 @@ const makeMemoryClient = (
 
 const makeNetworkClient = (
   client: Generated.NetworkClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): NetworkClient => ({
   canClearBrowserCache: () => call(state, "Network.canClearBrowserCache", () => state.runtime.runPromise(client.canClearBrowserCache())),
   canClearBrowserCookies: () => call(state, "Network.canClearBrowserCookies", () => state.runtime.runPromise(client.canClearBrowserCookies())),
@@ -4691,7 +4691,7 @@ const makeNetworkClient = (
 
 const makeOverlayClient = (
   client: Generated.OverlayClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): OverlayClient => ({
   disable: () => call(state, "Overlay.disable", () => state.runtime.runPromise(client.disable())),
   enable: () => call(state, "Overlay.enable", () => state.runtime.runPromise(client.enable())),
@@ -4728,7 +4728,7 @@ const makeOverlayClient = (
 
 const makePWAClient = (
   client: Generated.PWAClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): PWAClient => ({
   getOsAppState: (params: Generated.PWAGetOsAppStateParams) => call(state, "PWA.getOsAppState", () => state.runtime.runPromise(client.getOsAppState(params))),
   install: (params: Generated.PWAInstallParams) => call(state, "PWA.install", () => state.runtime.runPromise(client.install(params))),
@@ -4741,7 +4741,7 @@ const makePWAClient = (
 
 const makePageClient = (
   client: Generated.PageClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): PageClient => ({
   addScriptToEvaluateOnLoad: (params: Generated.PageAddScriptToEvaluateOnLoadParams) => call(state, "Page.addScriptToEvaluateOnLoad", () => state.runtime.runPromise(client.addScriptToEvaluateOnLoad(params))),
   addScriptToEvaluateOnNewDocument: (params: Generated.PageAddScriptToEvaluateOnNewDocumentParams) => call(state, "Page.addScriptToEvaluateOnNewDocument", () => state.runtime.runPromise(client.addScriptToEvaluateOnNewDocument(params))),
@@ -4815,7 +4815,7 @@ const makePageClient = (
 
 const makePerformanceClient = (
   client: Generated.PerformanceClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): PerformanceClient => ({
   disable: () => call(state, "Performance.disable", () => state.runtime.runPromise(client.disable())),
   enable: (params?: Generated.PerformanceEnableParams) => call(state, "Performance.enable", () => state.runtime.runPromise(client.enable(params))),
@@ -4825,14 +4825,14 @@ const makePerformanceClient = (
 
 const makePerformanceTimelineClient = (
   client: Generated.PerformanceTimelineClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): PerformanceTimelineClient => ({
   enable: (params: Generated.PerformanceTimelineEnableParams) => call(state, "PerformanceTimeline.enable", () => state.runtime.runPromise(client.enable(params))),
 })
 
 const makePreloadClient = (
   client: Generated.PreloadClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): PreloadClient => ({
   enable: () => call(state, "Preload.enable", () => state.runtime.runPromise(client.enable())),
   disable: () => call(state, "Preload.disable", () => state.runtime.runPromise(client.disable())),
@@ -4840,7 +4840,7 @@ const makePreloadClient = (
 
 const makeSecurityClient = (
   client: Generated.SecurityClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): SecurityClient => ({
   disable: () => call(state, "Security.disable", () => state.runtime.runPromise(client.disable())),
   enable: () => call(state, "Security.enable", () => state.runtime.runPromise(client.enable())),
@@ -4851,7 +4851,7 @@ const makeSecurityClient = (
 
 const makeServiceWorkerClient = (
   client: Generated.ServiceWorkerClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): ServiceWorkerClient => ({
   deliverPushMessage: (params: Generated.ServiceWorkerDeliverPushMessageParams) => call(state, "ServiceWorker.deliverPushMessage", () => state.runtime.runPromise(client.deliverPushMessage(params))),
   disable: () => call(state, "ServiceWorker.disable", () => state.runtime.runPromise(client.disable())),
@@ -4869,7 +4869,7 @@ const makeServiceWorkerClient = (
 
 const makeSmartCardEmulationClient = (
   client: Generated.SmartCardEmulationClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): SmartCardEmulationClient => ({
   enable: () => call(state, "SmartCardEmulation.enable", () => state.runtime.runPromise(client.enable())),
   disable: () => call(state, "SmartCardEmulation.disable", () => state.runtime.runPromise(client.disable())),
@@ -4887,7 +4887,7 @@ const makeSmartCardEmulationClient = (
 
 const makeStorageClient = (
   client: Generated.StorageClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): StorageClient => ({
   getStorageKeyForFrame: (params: Generated.StorageGetStorageKeyForFrameParams) => call(state, "Storage.getStorageKeyForFrame", () => state.runtime.runPromise(client.getStorageKeyForFrame(params))),
   getStorageKey: (params?: Generated.StorageGetStorageKeyParams) => call(state, "Storage.getStorageKey", () => state.runtime.runPromise(client.getStorageKey(params))),
@@ -4920,7 +4920,7 @@ const makeStorageClient = (
 
 const makeSystemInfoClient = (
   client: Generated.SystemInfoClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): SystemInfoClient => ({
   getInfo: () => call(state, "SystemInfo.getInfo", () => state.runtime.runPromise(client.getInfo())),
   getFeatureState: (params: Generated.SystemInfoGetFeatureStateParams) => call(state, "SystemInfo.getFeatureState", () => state.runtime.runPromise(client.getFeatureState(params))),
@@ -4929,7 +4929,7 @@ const makeSystemInfoClient = (
 
 const makeTargetClient = (
   client: Generated.TargetClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): TargetClient => ({
   activateTarget: (params: Generated.TargetActivateTargetParams) => call(state, "Target.activateTarget", () => state.runtime.runPromise(client.activateTarget(params))),
   loadTarget: (params: Generated.TargetLoadTargetParams) => call(state, "Target.loadTarget", () => state.runtime.runPromise(client.loadTarget(params))),
@@ -4955,7 +4955,7 @@ const makeTargetClient = (
 
 const makeTetheringClient = (
   client: Generated.TetheringClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): TetheringClient => ({
   bind: (params: Generated.TetheringBindParams) => call(state, "Tethering.bind", () => state.runtime.runPromise(client.bind(params))),
   unbind: (params: Generated.TetheringUnbindParams) => call(state, "Tethering.unbind", () => state.runtime.runPromise(client.unbind(params))),
@@ -4963,7 +4963,7 @@ const makeTetheringClient = (
 
 const makeTracingClient = (
   client: Generated.TracingClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): TracingClient => ({
   clone: () => call(state, "Tracing.clone", () => state.runtime.runPromise(client.clone())),
   end: () => call(state, "Tracing.end", () => state.runtime.runPromise(client.end())),
@@ -4977,7 +4977,7 @@ const makeTracingClient = (
 
 const makeWebAudioClient = (
   client: Generated.WebAudioClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): WebAudioClient => ({
   enable: () => call(state, "WebAudio.enable", () => state.runtime.runPromise(client.enable())),
   disable: () => call(state, "WebAudio.disable", () => state.runtime.runPromise(client.disable())),
@@ -4986,7 +4986,7 @@ const makeWebAudioClient = (
 
 const makeWebAuthnClient = (
   client: Generated.WebAuthnClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): WebAuthnClient => ({
   enable: (params?: Generated.WebAuthnEnableParams) => call(state, "WebAuthn.enable", () => state.runtime.runPromise(client.enable(params))),
   disable: () => call(state, "WebAuthn.disable", () => state.runtime.runPromise(client.disable())),
@@ -5005,7 +5005,7 @@ const makeWebAuthnClient = (
 
 const makeWebMCPClient = (
   client: Generated.WebMCPClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): WebMCPClient => ({
   enable: () => call(state, "WebMCP.enable", () => state.runtime.runPromise(client.enable())),
   disable: () => call(state, "WebMCP.disable", () => state.runtime.runPromise(client.disable())),
@@ -5015,7 +5015,7 @@ const makeWebMCPClient = (
 
 const makeConsoleClient = (
   client: Generated.ConsoleClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): ConsoleClient => ({
   clearMessages: () => call(state, "Console.clearMessages", () => state.runtime.runPromise(client.clearMessages())),
   disable: () => call(state, "Console.disable", () => state.runtime.runPromise(client.disable())),
@@ -5024,7 +5024,7 @@ const makeConsoleClient = (
 
 const makeDebuggerClient = (
   client: Generated.DebuggerClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): DebuggerClient => ({
   continueToLocation: (params: Generated.DebuggerContinueToLocationParams) => call(state, "Debugger.continueToLocation", () => state.runtime.runPromise(client.continueToLocation(params))),
   disable: () => call(state, "Debugger.disable", () => state.runtime.runPromise(client.disable())),
@@ -5064,7 +5064,7 @@ const makeDebuggerClient = (
 
 const makeHeapProfilerClient = (
   client: Generated.HeapProfilerClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): HeapProfilerClient => ({
   addInspectedHeapObject: (params: Generated.HeapProfilerAddInspectedHeapObjectParams) => call(state, "HeapProfiler.addInspectedHeapObject", () => state.runtime.runPromise(client.addInspectedHeapObject(params))),
   collectGarbage: () => call(state, "HeapProfiler.collectGarbage", () => state.runtime.runPromise(client.collectGarbage())),
@@ -5082,7 +5082,7 @@ const makeHeapProfilerClient = (
 
 const makeProfilerClient = (
   client: Generated.ProfilerClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): ProfilerClient => ({
   disable: () => call(state, "Profiler.disable", () => state.runtime.runPromise(client.disable())),
   enable: () => call(state, "Profiler.enable", () => state.runtime.runPromise(client.enable())),
@@ -5097,7 +5097,7 @@ const makeProfilerClient = (
 
 const makeRuntimeClient = (
   client: Generated.RuntimeClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): RuntimeClient => ({
   awaitPromise: (params: Generated.RuntimeAwaitPromiseParams) => call(state, "Runtime.awaitPromise", () => state.runtime.runPromise(client.awaitPromise(params))),
   callFunctionOn: (params: Generated.RuntimeCallFunctionOnParams) => call(state, "Runtime.callFunctionOn", () => state.runtime.runPromise(client.callFunctionOn(params))),
@@ -5126,7 +5126,7 @@ const makeRuntimeClient = (
 
 const makeSchemaClient = (
   client: Generated.SchemaClient,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): SchemaClient => ({
   getDomains: () => call(state, "Schema.getDomains", () => state.runtime.runPromise(client.getDomains())),
 })
@@ -5199,7 +5199,7 @@ export interface Interface {
 
 const makeClientWithState = (
   client: Generated.Interface,
-  state: State,
+  state: State<Cdp, CdpError>,
 ): Interface => ({
   Accessibility: makeAccessibilityClient(client.Accessibility, state),
   Ads: makeAdsClient(client.Ads, state),
@@ -5267,4 +5267,4 @@ const makeClientWithState = (
 })
 
 export const makeClient = (client: Generated.Interface, runtime: Runtime): Interface =>
-  makeClientWithState(client, makeState(runtime, client.close()))
+  makeClientWithState(client, makeState(runtime, client.close(), (method) => new CdpError({ code: -32000, message: "CDP connection closed", method })))
