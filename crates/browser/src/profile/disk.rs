@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use net::{Cookie, CookieDomain, SameSite, Site};
@@ -23,6 +24,66 @@ const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v2";
 const EXTENSION_STORAGE_VERSION: &str = "tinybrowser-extension-storage-v1";
 const EXTENSION_PREFS_VERSION: &str = "tinybrowser-extension-prefs-v1";
 static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html — record locks never conflict within one process, so this registry refuses a second open of a profile.
+static OPEN_PROFILES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn open_profiles() -> MutexGuard<'static, HashSet<PathBuf>> {
+    OPEN_PROFILES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct ProfileLock {
+    root: PathBuf,
+    file: Option<File>,
+}
+
+impl ProfileLock {
+    fn acquire(root: &Path) -> io::Result<Self> {
+        let root = fs::canonicalize(root)?;
+        if !open_profiles().insert(root.clone()) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let mut claim = Self { root, file: None };
+        let file = private_fs::file_options()
+            .create(true)
+            .open(claim.root.join("lock"))?;
+        lock_exclusive(&file)?;
+        claim.file = Some(file);
+        Ok(claim)
+    }
+
+    #[cfg(test)]
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("an acquired lock holds its file")
+    }
+}
+
+impl Drop for ProfileLock {
+    // https://pubs.opengroup.org/onlinepubs/9799919799/functions/close.html — closing any descriptor of the file drops this process's record locks on it, so the file closes before another open in this process may begin.
+    fn drop(&mut self) {
+        drop(self.file.take());
+        open_profiles().remove(&self.root);
+    }
+}
+
+// https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html — a record lock belongs to the process, so a renderer forked before its exec never keeps the profile locked.
+#[cfg(unix)]
+fn lock_exclusive(file: &File) -> io::Result<()> {
+    match rustix::fs::fcntl_lock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::ACCESS) => {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex — the lock belongs to the handle, and std opens handles that children do not inherit.
+#[cfg(not(unix))]
+fn lock_exclusive(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(io::Error::from)
+}
 
 impl ProfileStorage for ProfileStore {
     fn load_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
@@ -78,8 +139,7 @@ impl ProfileStorage for ProfileStore {
 }
 
 pub(crate) struct ProfileStore {
-    root: PathBuf,
-    _lock: File,
+    lock: ProfileLock,
     disk: Mutex<()>,
 }
 
@@ -90,15 +150,19 @@ impl ProfileStore {
             .join("profiles")
             .join(profile.name().as_str());
         private_fs::create_dir(&root)?;
-        let lock = private_fs::file_options()
-            .create(true)
-            .open(root.join("lock"))?;
-        lock.try_lock().map_err(io::Error::from)?;
         Ok(Self {
-            root,
-            _lock: lock,
+            lock: ProfileLock::acquire(&root)?,
             disk: Mutex::new(()),
         })
+    }
+
+    fn root(&self) -> &Path {
+        &self.lock.root
+    }
+
+    #[cfg(test)]
+    fn lock_file(&self) -> &File {
+        self.lock.file()
     }
 
     pub(crate) fn load_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
@@ -131,7 +195,7 @@ impl ProfileStore {
         let _disk = self.lock_disk();
         let encoded = encode_cookies(&cookies.export());
         let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(&self.root, "cookies", seq, &encoded)
+        private_fs::write_atomically(self.root(), "cookies", seq, &encoded)
     }
 
     fn lock_disk(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -149,7 +213,7 @@ impl ProfileStore {
     }
 
     fn load_areas(&self, file: &str, version: &str, storage: &StorageAreas) -> io::Result<()> {
-        let path = self.root.join(file);
+        let path = self.root().join(file);
         let _disk = self.lock_disk();
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -189,17 +253,17 @@ impl ProfileStore {
         }
         let encoded = encode_areas(&storage.export(), version);
         let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(&self.root, file, seq, &encoded)?;
+        private_fs::write_atomically(self.root(), file, seq, &encoded)?;
         storage.mark_clean();
         Ok(())
     }
 
     fn cookies_path(&self) -> PathBuf {
-        self.root.join("cookies")
+        self.root().join("cookies")
     }
 
     pub(crate) fn load_extensions(&self, state: &ExtensionState) -> io::Result<()> {
-        let root = self.root.join("extensions");
+        let root = self.root().join("extensions");
         let _disk = self.lock_disk();
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
@@ -246,7 +310,7 @@ impl ProfileStore {
         if !state.is_dirty() {
             return Ok(());
         }
-        let root = self.root.join("extensions");
+        let root = self.root().join("extensions");
         let _disk = self.lock_disk();
         let persistent = state.persistent();
         let live: std::collections::HashSet<_> =
@@ -283,7 +347,7 @@ impl ProfileStore {
         &self,
         storage: &mut crate::extension::StorageData,
     ) -> io::Result<()> {
-        let path = self.root.join("extension_storage");
+        let path = self.root().join("extension_storage");
         let _disk = self.lock_disk();
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -320,7 +384,7 @@ impl ProfileStore {
         };
         let encoded = serde_json::to_string(&stored).map_err(io::Error::other)?;
         let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(&self.root, "extension_storage", seq, &encoded)
+        private_fs::write_atomically(self.root(), "extension_storage", seq, &encoded)
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — kRegisteredServiceWorkerEvents outlives the worker, so a profile load knows which events may start it
@@ -328,7 +392,7 @@ impl ProfileStore {
         &self,
         prefs: &mut crate::extension::ExtensionPrefs,
     ) -> io::Result<()> {
-        let path = self.root.join("extension_prefs");
+        let path = self.root().join("extension_prefs");
         let _disk = self.lock_disk();
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -365,7 +429,7 @@ impl ProfileStore {
         };
         let encoded = serde_json::to_string(&stored).map_err(io::Error::other)?;
         let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(&self.root, "extension_prefs", seq, &encoded)
+        private_fs::write_atomically(self.root(), "extension_prefs", seq, &encoded)
     }
 }
 
@@ -946,6 +1010,24 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         drop(first);
         store(&temp);
+    }
+
+    // https://pubs.opengroup.org/onlinepubs/9799919799/functions/fork.html — a child holds a copy of every descriptor until exec closes the close-on-exec ones.
+    #[test]
+    fn a_child_holding_the_lock_file_does_not_keep_a_closed_profile_locked() {
+        let temp = TempDir::new("profile-child");
+        let first = store(&temp);
+        let inherited = rustix::io::dup(first.lock_file()).expect("dup without close-on-exec");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a child that inherits the lock file");
+        drop(inherited);
+        drop(first);
+        let reopened = ProfileStore::open_in(temp.path(), &Profile::default_named());
+        child.kill().expect("kill the child");
+        child.wait().expect("reap the child");
+        reopened.expect("a closed profile reopens while a child still holds its lock file");
     }
 
     #[test]
