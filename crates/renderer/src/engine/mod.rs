@@ -6613,6 +6613,86 @@ mod messaging_tests {
         );
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck — Chromium drops a frame it could not produce, keeps the screencast active, and waits for the next damage (page_handler.cc: ScreencastFrameEncoded decrements frames_in_flight_ and returns).
+    #[test]
+    fn screencast_recovers_from_a_failed_first_paint() {
+        let mut engine = engine();
+        engine
+            .start_screencast(&crate::ScreencastOptions {
+                session_id: 7,
+                format: crate::ScreencastFormat::Png,
+                max_width: None,
+                max_height: None,
+                every_nth_frame: std::num::NonZeroU32::MIN,
+            })
+            .expect("starting without a document must keep the screencast");
+        assert_eq!(
+            engine.take_screencast_frames().len(),
+            0,
+            "starting without a document must not produce a frame"
+        );
+
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/screencast-recover",
+                    "<!doctype html><body style=\"margin:0\"><div style=\"width:32px;height:32px;background:rgb(1,2,3)\"></div>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let mut frames = engine.take_screencast_frames();
+        if frames.is_empty() {
+            engine.update_rendering();
+            frames = engine.take_screencast_frames();
+        }
+        assert_eq!(
+            frames.len(),
+            1,
+            "the next paint after a failed first paint must produce the frame"
+        );
+        assert_eq!(frames[0].session_id, 7);
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — an iframe's nested document is not composited into a captured frame yet, so only the iframe element's own box paints.
+    #[test]
+    fn iframe_content_is_not_painted_into_screenshots_yet() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/iframe-paint",
+                    "<!doctype html><body style=\"margin:0\"><iframe style=\"background:#ffff00;width:200px;height:100px;border:0\" srcdoc=\"<!doctype html><body style='margin:0;background:#ff0000'></body>\"></iframe><div style=\"width:400px;height:200px;background:#00ff00\"></div>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let frame = engine
+            .render_frame(
+                FrameId::MAIN,
+                &crate::ScreenshotRequest {
+                    viewport_width: 400,
+                    viewport_height: 300,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
+            .expect("render");
+        let at = |x: u32, y: u32| {
+            let i = ((y * 400 + x) * 4) as usize;
+            frame.data[i..i + 4].to_vec()
+        };
+        assert_eq!(
+            at(10, 10),
+            [255, 255, 0, 255],
+            "the iframe box must show the element background, not its red child document"
+        );
+        assert_eq!(at(10, 120), [0, 255, 0, 255]);
+    }
+
     #[test]
     fn canvas_2d_paints_into_screenshot() {
         let mut engine = engine();

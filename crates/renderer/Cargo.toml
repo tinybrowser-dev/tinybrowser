@@ -16,6 +16,7 @@ web-origin = { workspace = true }
 enumerated = { workspace = true }
 net = { workspace = true }
 rt = { workspace = true }
+logging = { workspace = true }
 secure-context = { workspace = true }
 service-workers = { workspace = true }
 # Parser QualNames flow into Blitz as one type, no conversion layer.
