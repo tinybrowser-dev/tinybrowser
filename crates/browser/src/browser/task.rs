@@ -419,7 +419,9 @@ impl TabRegistry {
     pub(crate) fn snapshot(&self, id: TabId) -> Option<TabSnapshot> {
         let (view, index, context) = {
             let records = self.lock();
-            let record = records.get(&id).filter(|record| record.is_live())?;
+            let record = records
+                .get(&id)
+                .filter(|record| record.is_live() && !record.hidden)?;
             let view = record_view(record);
             let context = record.user_context.clone();
             (view, index_locked(&records, id), context)
@@ -434,7 +436,7 @@ impl TabRegistry {
             let records = self.lock();
             records
                 .iter()
-                .filter(|(_, record)| record.is_live())
+                .filter(|(_, record)| record.is_live() && !record.hidden)
                 .map(|(id, _)| *id)
                 .collect()
         };

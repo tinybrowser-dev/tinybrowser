@@ -652,13 +652,13 @@ fn parse_content_script(value: &Value) -> Result<ContentScript, ManifestError> {
         });
     };
     let mut fields = Fields::new(object, "content_scripts".to_owned());
-    let matches = parse_patterns(&mut fields, "matches")?;
+    let matches = parse_content_script_patterns(&mut fields, "matches")?;
     if matches.is_empty() {
         return Err(ManifestError::MissingKey(
             "content_scripts.matches".to_owned(),
         ));
     }
-    let exclude_matches = parse_patterns(&mut fields, "exclude_matches")?;
+    let exclude_matches = parse_content_script_patterns(&mut fields, "exclude_matches")?;
     let run_at = match fields.string("run_at")? {
         Some("document_start") => RunAt::DocumentStart,
         Some("document_end") => RunAt::DocumentEnd,
@@ -692,6 +692,21 @@ fn parse_patterns(fields: &mut Fields<'_>, key: &str) -> Result<Vec<MatchPattern
         .iter()
         .map(|value| {
             MatchPattern::parse(value)
+                .map_err(|error| ManifestError::MatchPattern(value.clone(), "manifest", error))
+        })
+        .collect()
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/utils/content_script_utils.cc — ParseMatchPatterns parses content script matches with UserScript::ValidUserScriptSchemes.
+fn parse_content_script_patterns(
+    fields: &mut Fields<'_>,
+    key: &str,
+) -> Result<Vec<MatchPattern>, ManifestError> {
+    let values = fields.string_array(key)?;
+    values
+        .iter()
+        .map(|value| {
+            MatchPattern::parse_content_script(value)
                 .map_err(|error| ManifestError::MatchPattern(value.clone(), "manifest", error))
         })
         .collect()
