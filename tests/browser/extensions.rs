@@ -472,6 +472,57 @@ fn the_windows_tab_groups_and_extension_namespace_read_browser_state() {
     assert_eq!(state["currentTabUrl"], json!(page_url));
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/windows#event-onRemoved — closing a window tells every extension context which window went away.
+#[test]
+fn closing_a_window_announces_it() {
+    let mut fixture = Fixture::new("tinybrowser-extension-window-removed");
+    let id = install_with(
+        &fixture,
+        surface_files(),
+        GrantedPermissions::new([Permission::Tabs], []),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let context = client
+        .call("Target.createBrowserContext", &json!({}), None)
+        .expect("browser context");
+    let context_id = context["browserContextId"]
+        .as_str()
+        .expect("browser context id")
+        .to_owned();
+    client
+        .call(
+            "Target.createTarget",
+            &json!({"url": "about:blank", "browserContextId": context_id}),
+            None,
+        )
+        .expect("a tab in the other window");
+
+    let page = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let state = evaluate(
+        &mut client,
+        &page,
+        r"(async () => {
+          const current = await chrome.windows.getCurrent();
+          const others = (await chrome.windows.getAll()).map(window => window.id).filter(id => id !== current.id);
+          const removed = [];
+          chrome.windows.onRemoved.addListener(windowId => removed.push(windowId));
+          if (others.length > 0) await chrome.windows.remove(others[0]);
+          await new Promise(resolve => setTimeout(resolve, 500));
+          return { others, removed };
+        })()",
+    );
+    let others = state["others"].as_array().expect("other windows");
+    assert_eq!(others.len(), 1, "{state}");
+    assert_eq!(state["removed"], json!([others[0].clone()]), "{state}");
+}
+
 // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — the worker's top-level code runs before the browser records it as running, so the reply it awaits must still arrive.
 const WINDOW_CREATE_WORKER: &str = r"chrome.windows.create({url: ['about:blank', 'about:blank']})
   .then(reply => chrome.storage.local.set({windowProbe: {id: reply.id, tabs: reply.tabs.length}}))
@@ -885,6 +936,88 @@ fn an_installed_extension_serves_its_pages_and_only_listed_resources() {
         json!("blocked"),
         "a web page cannot read an unlisted extension resource"
     );
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension origin whose manifest grants the host reads a cross-origin response that has no Access-Control-Allow-Origin, while a web page cannot
+#[test]
+fn an_extension_with_host_permission_reads_a_cross_origin_response() {
+    let mut fixture = Fixture::new("tinybrowser-extension-cors");
+    let api = TestServer::start_without_cors(vec![
+        ("/data", ok("text/plain", b"ok")),
+        ("/web", ok("text/plain", b"ok")),
+    ]);
+    let api_url = format!("http://{}/data", api.address());
+    let web_url = format!("http://{}/web", api.address());
+    let web_page = format!(
+        "<!doctype html><script>fetch('{web_url}').then(response => response.text()).then(\
+         text => {{ document.documentElement.dataset.result = text; }}, () => {{\
+         document.documentElement.dataset.result = 'blocked'; }});</script>"
+    );
+    let web = TestServer::start(vec![("/", ok("text/html", web_page.as_bytes()))], None);
+
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "CORS Extension", "version": "1.0",
+            "host_permissions": ["http://127.0.0.1/*"]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>CORS</title><script src=\"page.js\"></script>",
+    );
+    insert(
+        &mut files,
+        "page.js",
+        format!(
+            "fetch('{api_url}').then(response => response.text()).then(text => {{\
+             document.documentElement.dataset.result = text; }}, () => {{\
+             document.documentElement.dataset.result = 'blocked'; }});"
+        )
+        .as_bytes(),
+    );
+    let id = install_with(
+        &fixture,
+        files,
+        GrantedPermissions::new(
+            [],
+            [MatchPattern::parse("http://127.0.0.1/*").expect("host pattern")],
+        ),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+
+    let page = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let result = poll_until("the extension fetch", || {
+        let result = evaluate(
+            &mut client,
+            &page,
+            "document.documentElement.dataset.result",
+        );
+        (result == json!("ok")).then_some(result)
+    });
+    assert_eq!(result, json!("ok"), "the host grant admits the response");
+
+    let session = load_page(
+        &mut client,
+        &format!("http://{}/", web.address()),
+        Duration::from_secs(10),
+    );
+    let result = poll_until("the web page fetch", || {
+        let result = evaluate(
+            &mut client,
+            &session,
+            "document.documentElement.dataset.result",
+        );
+        (result == json!("blocked")).then_some(result)
+    });
+    assert_eq!(result, json!("blocked"), "a web page still needs CORS");
 }
 
 const SURFACE_POPUP_SCRIPT: &str = r"
@@ -5602,7 +5735,13 @@ fn a_namespace_the_manifest_does_not_declare_is_absent() {
     );
     assert_eq!(
         types,
-        json!(["undefined", "undefined", "undefined", "undefined", "undefined"]),
+        json!([
+            "undefined",
+            "undefined",
+            "undefined",
+            "undefined",
+            "undefined"
+        ]),
         "an undeclared namespace is not installed"
     );
 }
@@ -5636,7 +5775,7 @@ fn the_notifications_namespace_creates_and_clears_notifications() {
     let results = evaluate(
         &mut client,
         &extension,
-        r#"(async () => {
+        r"(async () => {
           const results = [];
           results.push(await chrome.notifications.getPermissionLevel());
           const generated = await chrome.notifications.create({
@@ -5665,10 +5804,10 @@ fn the_notifications_namespace_creates_and_clears_notifications() {
             results.push(error.message.includes('iconUrl'));
           }
           return JSON.stringify(results);
-        })()"#,
+        })()",
     );
-    let results: Vec<serde_json::Value> = serde_json::from_str(results.as_str().expect("JSON text"))
-        .expect("notification results");
+    let results: Vec<serde_json::Value> =
+        serde_json::from_str(results.as_str().expect("JSON text")).expect("notification results");
     assert_eq!(
         results,
         vec![
@@ -5683,4 +5822,432 @@ fn the_notifications_namespace_creates_and_clears_notifications() {
         ],
         "notifications answer as Chrome does"
     );
+}
+
+const OPENCODE_BROWSE: &str = "mfnicocicmmlkpjnaffgihfjhdgjkdjg";
+const OPENCODE_BROWSE_VERSION: &str = "0.3.1";
+const MCP_PROTOCOL: &str = "2026-07-28";
+
+fn tcp_reachable(host: &str, port: u16) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Ok(addresses) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    addresses
+        .into_iter()
+        .any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_ok())
+}
+
+// https://www.npmjs.com/package/@opencode/browse — the relay only takes a port in its own range from a pairing link.
+fn free_browse_port() -> u16 {
+    (19990..=19997)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free browse relay port")
+}
+
+fn browse_command(binary: &Path, home: &Path, port: u16) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("OPENCODE_BROWSER_HOME", home.join("browse"))
+        .env("OPENCODE_BROWSER_PORT", port.to_string())
+        .env("OPENCODE_BROWSER_AUTOSTART", "0")
+        .env("OPENCODE_BROWSER_AUTO_UPDATE", "off")
+        .env("OPENCODE_BROWSER_UPDATE_CHECK", "0")
+        .env("OPENCODE_BROWSER_FILE_ROOTS", home.join("files"));
+    command
+}
+
+fn browse_binary(home: &Path) -> PathBuf {
+    let prefix = home.join("npm");
+    let installed = Command::new("npm")
+        .arg("install")
+        .arg("--prefix")
+        .arg(&prefix)
+        .args(["--no-audit", "--no-fund", "--loglevel=error"])
+        .arg(format!("@opencode/browse@{OPENCODE_BROWSE_VERSION}"))
+        .env("HOME", home)
+        .env("npm_config_cache", home.join("npm-cache"))
+        .env("npm_config_update_notifier", "false")
+        .stdin(Stdio::null())
+        .output()
+        .expect("npm is installed");
+    assert!(
+        installed.status.success(),
+        "npm install @opencode/browse@{OPENCODE_BROWSE_VERSION} failed: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let native = prefix.join("node_modules/@opencode/browse-linux-x64/bin/browse");
+    if native.is_file() {
+        return native;
+    }
+    let launcher = prefix.join("node_modules/.bin/browse");
+    assert!(
+        launcher.exists(),
+        "the npm install has no browse executable"
+    );
+    launcher
+}
+
+struct BrowseLines {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl BrowseLines {
+    fn spawn(binary: &Path, args: &[&str], home: &Path, port: u16) -> Self {
+        let mut command = browse_command(binary, home, port);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("browse starts");
+        let stdout = child.stdout.take().expect("browse stdout");
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn wait_for(&self, prefix: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(remaining)
+                .unwrap_or_else(|_| panic!("browse never printed a line starting {prefix:?}"));
+            if let Some(rest) = line.trim().strip_prefix(prefix) {
+                return rest.trim().to_owned();
+            }
+        }
+    }
+}
+
+impl Drop for BrowseLines {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct BrowseMcp {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+    next_id: u64,
+}
+
+impl BrowseMcp {
+    fn start(binary: &Path, home: &Path, port: u16) -> Self {
+        let mut command = browse_command(binary, home, port);
+        command
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("browse mcp starts");
+        let stdin = child.stdin.take().expect("mcp stdin");
+        let stdout = child.stdout.take().expect("mcp stdout");
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+            next_id: 1,
+        }
+    }
+
+    fn meta() -> serde_json::Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "opencode", "version": "test"},
+        })
+    }
+
+    fn request(&mut self, method: &str, params: &serde_json::Value) -> serde_json::Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let reply = mcp_send(&mut self.stdin, &self.lines, id, method, params);
+        assert!(reply.get("error").is_none(), "{method} failed: {reply}");
+        reply["result"].clone()
+    }
+
+    fn call(&mut self, tool: &str, arguments: &serde_json::Value) -> serde_json::Value {
+        let mut params = json!({"name": tool, "arguments": arguments});
+        params["_meta"] = Self::meta();
+        let result = self.request("tools/call", &params);
+        assert_ne!(result["isError"], json!(true), "{tool} failed: {result}");
+        result
+    }
+
+    fn text(&mut self, tool: &str, arguments: &serde_json::Value) -> String {
+        let result = self.call(tool, arguments);
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tool} returned no text: {result}"))
+            .to_owned()
+    }
+
+    fn json(&mut self, tool: &str, arguments: &serde_json::Value) -> serde_json::Value {
+        let text = self.text(tool, arguments);
+        serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("{tool} did not return JSON ({error}): {text}"))
+    }
+}
+
+impl Drop for BrowseMcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn snapshot_ref(snapshot: &str, needle: &str) -> String {
+    let line = snapshot
+        .lines()
+        .find(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("no {needle:?} in the snapshot:\n{snapshot}"));
+    let start = line
+        .find("[ref=")
+        .unwrap_or_else(|| panic!("no ref on the {needle:?} line: {line}"));
+    let rest = &line[start + 5..];
+    rest[..rest.find(']').expect("a ref ends with ]")].to_owned()
+}
+
+fn browse_mcp_surface(mcp: &mut BrowseMcp) {
+    let discover = mcp.request("server/discover", &json!({"_meta": BrowseMcp::meta()}));
+    assert_eq!(discover["resultType"], json!("complete"), "{discover}");
+    let tools = mcp.request("tools/list", &json!({"_meta": BrowseMcp::meta()}));
+    let names: Vec<&str> = tools["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for tool in [
+        "navigate",
+        "snapshot",
+        "click",
+        "type",
+        "screenshot",
+        "network",
+        "eval",
+    ] {
+        assert!(
+            names.contains(&tool),
+            "the MCP surface is missing {tool}: {names:?}"
+        );
+    }
+    let status = poll_until("the paired browse extension", || {
+        let status = mcp.json("status", &json!({}));
+        (status["connected"] == json!(true)).then_some(status)
+    });
+    assert_eq!(status["pairingState"], json!("connected"), "{status}");
+}
+
+fn browse_drives_page(
+    mcp: &mut BrowseMcp,
+    page_url: &str,
+    server: &TestServer,
+) -> serde_json::Value {
+    let opened = mcp.json("navigate", &json!({"url": page_url}));
+    let tab = opened["tab"].clone();
+    assert!(tab.is_i64(), "navigate returned no tab id: {opened}");
+    assert_eq!(opened["url"], json!(page_url), "{opened}");
+
+    let network = mcp.json(
+        "network",
+        &json!({"tab": tab, "action": "start", "urlFilter": "/api/"}),
+    );
+    assert_eq!(network["active"], json!(true), "{network}");
+    let reloaded = mcp.json("navigate", &json!({"tab": tab, "url": page_url}));
+    assert_eq!(reloaded["tab"], tab, "{reloaded}");
+    let captured = mcp.json("network", &json!({"tab": tab, "action": "stop"}));
+    let exchanges = captured["exchanges"].as_array().expect("exchanges");
+    let api = exchanges
+        .iter()
+        .find(|exchange| {
+            exchange["request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/api/data"))
+        })
+        .unwrap_or_else(|| panic!("the network capture missed /api/data: {captured}"));
+    assert_eq!(api["response"]["status"], json!(200), "{captured}");
+
+    let snapshot = mcp.text("snapshot", &json!({"tab": tab}));
+    assert!(snapshot.contains("Browse MCP target"), "{snapshot}");
+    let name = snapshot_ref(&snapshot, "\"Your name\"");
+    let save = snapshot_ref(&snapshot, "\"Save answer\"");
+    mcp.json("type", &json!({"tab": tab, "ref": name, "text": "Ada"}));
+    mcp.json("click", &json!({"tab": tab, "ref": save}));
+
+    let state = poll_until("the clicked button", || {
+        let state = mcp.json(
+            "eval",
+            &json!({
+                "tab": tab,
+                "expression": "({out: document.getElementById('out').textContent, name: document.getElementById('name').value, api: document.getElementById('api').textContent})",
+                "world": "main",
+            }),
+        );
+        (state["out"] == json!("saved Ada")).then_some(state)
+    });
+    assert_eq!(state["name"], json!("Ada"), "{state}");
+    assert_eq!(state["api"], json!("from the api"), "{state}");
+    assert!(
+        server.history("/api/data").len() >= 2,
+        "the page fetched /api/data on every load"
+    );
+    tab
+}
+
+fn browse_screenshot(mcp: &mut BrowseMcp, tab: &serde_json::Value) -> Vec<u8> {
+    use base64::Engine as _;
+    let shot = mcp.call("screenshot", &json!({"tab": tab, "format": "png"}));
+    let image = shot["content"]
+        .as_array()
+        .and_then(|content| {
+            content
+                .iter()
+                .find(|item| item["type"] == json!("image"))
+                .cloned()
+        })
+        .unwrap_or_else(|| panic!("screenshot returned no image: {shot}"));
+    assert_eq!(image["mimeType"], json!("image/png"), "{shot}");
+    let data = image["data"].as_str().expect("image data");
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .expect("base64 image")
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/debugger — the OpenCode Browse extension pairs with the pinned npm relay and its MCP server drives the browser through chrome.debugger, so the native browser has to answer the CDP the relay sends and serve a real page.
+#[test]
+fn opencode_browse_pairs_and_drives_a_page_through_mcp() {
+    if !web_store_reachable() {
+        eprintln!("skipping the live OpenCode Browse flow: clients2.google.com:443 is unreachable");
+        return;
+    }
+    if !tcp_reachable("registry.npmjs.org", 443) {
+        eprintln!("skipping the live OpenCode Browse flow: registry.npmjs.org:443 is unreachable");
+        return;
+    }
+
+    let mut fixture = Fixture::new("tinybrowser-extension-browse");
+    let home = fixture.data().join("browse-home");
+    std::fs::create_dir_all(home.join("files")).expect("browse home");
+    let binary = browse_binary(&home);
+    let port = free_browse_port();
+
+    let mut serve = browse_command(&binary, &home, port);
+    serve
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    fixture.append_child(serve.spawn().expect("browse serve starts"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "the browse relay never listened");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let pair = BrowseLines::spawn(&binary, &["pair", "--wait-seconds", "180"], &home, port);
+    let code = pair.wait_for("Pairing code: ", Duration::from_secs(90));
+
+    let id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--web-store",
+            OPENCODE_BROWSE,
+            "--grant-declared",
+        ],
+    ));
+    assert_eq!(id, OPENCODE_BROWSE);
+
+    fixture.spawn_daemon();
+    fixture.wait_json();
+    let mut client = fixture.connect();
+    let onboarding = format!("chrome-extension://{id}/onboarding.html#code={code}&port={port}");
+    let _ = load_page(&mut client, &onboarding, Duration::from_secs(15));
+    pair.wait_for("✓ Paired", Duration::from_secs(180));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test server");
+    let page_url = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().expect("test server address").port()
+    );
+    let page = br#"<!doctype html><title>Browse MCP target</title>
+<h1>Browse MCP target</h1>
+<label>Your name <input id="name" aria-label="Your name"></label>
+<button id="save" type="button">Save answer</button>
+<p id="api">loading</p>
+<p id="out"></p>
+<script>
+  document.getElementById('save').addEventListener('click', () => {
+    document.getElementById('out').textContent = 'saved ' + document.getElementById('name').value;
+  });
+  fetch('/api/data').then((response) => response.json()).then((data) => {
+    document.getElementById('api').textContent = data.value;
+  });
+</script>"#;
+    let server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", page)),
+            (
+                "/api/data",
+                ok("application/json", br#"{"value":"from the api"}"#),
+            ),
+        ],
+    );
+
+    let mut mcp = BrowseMcp::start(&binary, &home, port);
+    browse_mcp_surface(&mut mcp);
+    let tab = browse_drives_page(&mut mcp, &page_url, &server);
+    assert!(
+        browse_screenshot(&mut mcp, &tab).starts_with(&[0x89, b'P', b'N', b'G']),
+        "not a PNG"
+    );
+
+    let closed = mcp.json("tabs", &json!({"action": "close", "tab": tab}));
+    assert!(
+        closed["closed"]
+            .as_array()
+            .is_some_and(|closed| !closed.is_empty()),
+        "{closed}"
+    );
+    drop(mcp);
+    drop(pair);
+    drop(server);
+    let _ = std::fs::remove_dir_all(home);
 }
