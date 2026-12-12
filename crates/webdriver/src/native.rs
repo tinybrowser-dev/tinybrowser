@@ -1,9 +1,11 @@
 // https://w3c.github.io/webdriver/#protocol
 // https://w3c.github.io/webdriver-bidi/#transport
 
+use std::future::Future;
 use std::io::{self, Read as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -158,13 +160,14 @@ impl Router {
     }
 
     pub async fn handle(&self, request: Request) -> Response {
-        serve_request(
-            request,
-            Arc::clone(&self.core),
-            self.shutdown.clone(),
-            &self.sockets,
-        )
-        .await
+        let response: Pin<Box<dyn Future<Output = Response> + Send + '_>> =
+            Box::pin(serve_request(
+                request,
+                Arc::clone(&self.core),
+                self.shutdown.clone(),
+                &self.sockets,
+            ));
+        response.await
     }
 
     pub async fn shutdown(&self) {
@@ -248,7 +251,9 @@ async fn serve_request(
             let Some(socket) = server::ws::accept(upgraded).await else {
                 return;
             };
-            serve_websocket(socket, core, initial_session, shutdown).await;
+            let session: Pin<Box<dyn Future<Output = ()> + Send>> =
+                Box::pin(serve_websocket(socket, core, initial_session, shutdown));
+            session.await;
         });
         return response;
     }
