@@ -573,8 +573,100 @@ impl Agent {
         Ok(())
     }
 
-    // https://fetch.spec.whatwg.org/#http-fetch
+    // https://w3c.github.io/webdriver-bidi/#type-network-RequestData
+    #[must_use]
+    pub fn preview_request_headers(&self, request: &Request) -> Option<Vec<(String, String)>> {
+        let identity = request
+            .overrides
+            .identity
+            .as_ref()
+            .unwrap_or(&self.identity);
+        let mut hop = hop(
+            request.method.clone(),
+            request.headers.clone(),
+            None,
+            request.referrer_policy,
+            request.cookie_header.clone(),
+        );
+        layer_standard_headers(
+            identity,
+            &mut hop.headers,
+            &request.method,
+            request.body.as_ref().is_none_or(Vec::is_empty),
+            &request.overrides.extra_headers,
+        );
+        layer_metadata_headers(
+            &mut hop.headers,
+            request.initiator.as_ref(),
+            &request.url,
+            &request.referrer,
+            request.referrer_policy,
+        )
+        .ok()?;
+        let dial = Dial {
+            cors: &request.cors,
+            identity,
+            destination: request.destination,
+            initiator_space: request.initiator_space,
+            initiator: request.initiator.as_ref(),
+            on_redirect: None,
+            same_site_cookie_policy: request.same_site_cookie_policy,
+            partition_key: request.partition_key.as_deref(),
+            owner: request.owner,
+        };
+        apply_tainting(&dial, &request.url, &mut hop).ok()?;
+        let mut headers = hop.headers.clone();
+        let mut wire = request.url.clone();
+        wire.set_fragment(None);
+        let cross_origin = dial.cors.origin != wire.origin();
+        let operation = self.cookie_operation(&CookieContext {
+            url: &request.url,
+            method: &hop.method,
+            destination: dial.destination,
+            initiator: dial.initiator,
+            same_site_policy: dial.same_site_cookie_policy,
+            partition_key: dial.partition_key,
+            cross_site_redirect: false,
+        });
+        Self::apply_origin(&dial, &hop, &wire, &mut headers).ok()?;
+        self.prepare_outbound(identity, &mut headers, &operation)
+            .ok()?;
+        apply_cookie_override(&mut headers, hop.cookie_override.take()).ok()?;
+        prepare_credentials(
+            &dial,
+            &wire,
+            cross_origin,
+            request.credentials.as_ref(),
+            &mut headers,
+        )
+        .ok()?;
+        Some(
+            headers
+                .iter()
+                .map(|(name, value)| (name.to_owned(), String::from_utf8_lossy(value).into_owned()))
+                .collect(),
+        )
+    }
+
     // https://fetch.spec.whatwg.org/#append-a-request-origin-header — step 3 keeps Origin on a same-origin cors POST after 307/308; Chrome and Firefox fail the same WPT subtests
+    fn apply_origin(
+        dial: &Dial<'_>,
+        hop: &Hop,
+        wire: &Url,
+        headers: &mut HeaderMap,
+    ) -> Result<HeaderValue, NetError> {
+        let serialized_origin = hop.append_origin(dial.cors, wire);
+        let origin_header =
+            HeaderValue::from_str(&serialized_origin).map_err(|_| NetError::RejectedRequest)?;
+        if hop.response_type == crate::cors::ResponseType::Cors
+            || !matches!(hop.method.as_str(), "GET" | "HEAD")
+        {
+            headers.set(header::ORIGIN, origin_header.clone());
+        }
+        Ok(origin_header)
+    }
+
+    // https://fetch.spec.whatwg.org/#http-fetch
     async fn apply_cors_request(
         &self,
         dial: &Dial<'_>,
@@ -583,19 +675,11 @@ impl Agent {
         headers: &mut HeaderMap,
         budget: HopBudget,
     ) -> Result<(), NetError> {
-        let serialized_origin = hop.append_origin(dial.cors, wire);
-        let origin_header =
-            HeaderValue::from_str(&serialized_origin).map_err(|_| NetError::RejectedRequest)?;
+        let origin_header = Self::apply_origin(dial, hop, wire, headers)?;
         // https://fetch.spec.whatwg.org/#main-fetch — CSP report-uri sends no-cors with redirect mode "error" and refuses 3xx on response, matching Chromium
         if hop.response_type == crate::cors::ResponseType::Cors {
             self.cors_preflight(dial, &origin_header, hop, headers, wire, budget)
                 .await?;
-        }
-        // https://fetch.spec.whatwg.org/#append-a-request-origin-header — step 3 keeps Origin on a same-origin cors POST after 307/308; Chrome and Firefox fail the same WPT subtests
-        if hop.response_type == crate::cors::ResponseType::Cors
-            || !matches!(hop.method.as_str(), "GET" | "HEAD")
-        {
-            headers.set(header::ORIGIN, origin_header);
         }
         Ok(())
     }
@@ -621,11 +705,47 @@ impl Agent {
         stored
     }
 
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    fn start_hop(
+        &self,
+        request: &mut Request,
+    ) -> Result<(Hop, Option<FetchSite>, FetchMetadata, Option<Url>), NetError> {
+        let identity = request
+            .overrides
+            .identity
+            .as_ref()
+            .unwrap_or(&self.identity);
+        let mut hop = hop(
+            request.method.clone(),
+            std::mem::take(&mut request.headers),
+            request.body.take().map(Bytes::from),
+            request.referrer_policy,
+            request.cookie_header.take(),
+        );
+        layer_standard_headers(
+            identity,
+            &mut hop.headers,
+            &hop.method,
+            hop.body.as_ref().is_none_or(Bytes::is_empty),
+            &request.overrides.extra_headers,
+        );
+        let (fetch_site, fetch_metadata, determined) = layer_metadata_headers(
+            &mut hop.headers,
+            request.initiator.as_ref(),
+            &request.url,
+            &request.referrer,
+            request.referrer_policy,
+        )?;
+        Ok((hop, fetch_site, fetch_metadata, determined))
+    }
+
     // https://fetch.spec.whatwg.org/#http-redirect-fetch
-    pub async fn send(&self, request: Request) -> Result<Response, NetError> {
+    pub async fn send(&self, mut request: Request) -> Result<Response, NetError> {
         if !matches!(request.url.scheme(), "http" | "https") {
             return Err(NetError::RejectedRequest);
         }
+        let (mut hop, mut fetch_site, fetch_metadata, mut determined) =
+            self.start_hop(&mut request)?;
         let identity = request
             .overrides
             .identity
@@ -642,54 +762,10 @@ impl Agent {
             partition_key: request.partition_key.as_deref(),
             owner: request.owner,
         };
-        let mut hop = Hop {
-            method: request.method,
-            headers: request.headers,
-            body: request.body.map(Bytes::from),
-            // https://fetch.spec.whatwg.org/#main-fetch — CSP report-uri sends no-cors with redirect mode "error" and refuses 3xx on response, matching Chromium
-            response_type: crate::cors::ResponseType::Basic,
-            previous_url: None,
-            origin_tainted: false,
-            crossed_origin: false,
-            referrer_policy: request.referrer_policy,
-            cookie_override: request.cookie_header,
-        };
-        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
-        for (name, value) in request.overrides.extra_headers {
-            hop.headers.set(name, value);
-        }
-        if hop.headers.value("accept").is_none() {
-            hop.headers
-                .append_header(header::ACCEPT, HeaderValue::from_static("*/*"));
-        }
-        if hop.headers.value("accept-language").is_none() {
-            hop.headers
-                .append_header(header::ACCEPT_LANGUAGE, identity.accept_language().clone());
-        }
-        let empty_body = hop.body.as_ref().is_none_or(Bytes::is_empty);
-        if empty_body
-            && (hop.method == Method::POST
-                || hop.method == Method::PUT
-                || hop.method == Method::PATCH)
-            && hop.headers.value("content-length").is_none()
-        {
-            hop.headers
-                .append_header(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        }
-        // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
-        let mut fetch_site = request
-            .initiator
-            .as_ref()
-            .map(|origin| FetchSite::between(origin, &request.url));
-        let fetch_metadata = FetchMetadata::capture(&hop.headers);
-        fetch_metadata.append(&mut hop.headers, &request.url, fetch_site);
         let mut url = request.url;
         // https://fetch.spec.whatwg.org/#main-fetch — CSP report-uri sends no-cors with redirect mode "error" and refuses 3xx on response, matching Chromium
-        // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-        let mut referrer = request.referrer;
+        let mut referrer;
         let mut referrer_policy = request.referrer_policy;
-        let mut determined = determine_referrer(referrer_policy, &referrer, &url);
-        Self::write_referer(&mut hop.headers, determined.as_ref())?;
         let mut followed = 0u32;
         let mut cross_site_redirect = false;
         // https://www.rfc-editor.org/rfc/rfc6265bis.html#section-5.2
@@ -892,8 +968,72 @@ pub enum RedirectDecision {
 
 pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + Sync>;
 
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+fn layer_standard_headers(
+    identity: &crate::ValidIdentity,
+    headers: &mut HeaderMap,
+    method: &Method,
+    empty_body: bool,
+    extra: &[(HeaderName, HeaderValue)],
+) {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
+    for (name, value) in extra {
+        headers.set(name.clone(), value.clone());
+    }
+    if headers.value("accept").is_none() {
+        headers.append_header(header::ACCEPT, HeaderValue::from_static("*/*"));
+    }
+    if headers.value("accept-language").is_none() {
+        headers.append_header(header::ACCEPT_LANGUAGE, identity.accept_language().clone());
+    }
+    if empty_body
+        && (*method == Method::POST || *method == Method::PUT || *method == Method::PATCH)
+        && headers.value("content-length").is_none()
+    {
+        headers.append_header(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
+}
+
+// https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
+// https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
+fn layer_metadata_headers(
+    headers: &mut HeaderMap,
+    initiator: Option<&url::Origin>,
+    url: &Url,
+    referrer: &Referrer,
+    referrer_policy: ReferrerPolicy,
+) -> Result<(Option<FetchSite>, FetchMetadata, Option<Url>), NetError> {
+    let fetch_site = initiator.map(|origin| FetchSite::between(origin, url));
+    let fetch_metadata = FetchMetadata::capture(headers);
+    fetch_metadata.append(headers, url, fetch_site);
+    let determined = determine_referrer(referrer_policy, referrer, url);
+    Agent::write_referer(headers, determined.as_ref())?;
+    Ok((fetch_site, fetch_metadata, determined))
+}
+
 // https://fetch.spec.whatwg.org/#concept-request-response-tainting
 // https://fetch.spec.whatwg.org/#concept-request-tainted-origin
+fn hop(
+    method: Method,
+    headers: HeaderMap,
+    body: Option<Bytes>,
+    referrer_policy: ReferrerPolicy,
+    cookie_override: Option<String>,
+) -> Hop {
+    Hop {
+        method,
+        headers,
+        body,
+        // https://fetch.spec.whatwg.org/#main-fetch — CSP report-uri sends no-cors with redirect mode "error" and refuses 3xx on response, matching Chromium
+        response_type: crate::cors::ResponseType::Basic,
+        previous_url: None,
+        origin_tainted: false,
+        crossed_origin: false,
+        referrer_policy,
+        cookie_override,
+    }
+}
+
 fn apply_tainting(dial: &Dial<'_>, url: &Url, hop: &mut Hop) -> Result<(), NetError> {
     let taint = hop_taint(dial.cors, url)?;
     if taint != crate::cors::ResponseType::Basic {
@@ -2090,6 +2230,55 @@ mod transport_port_tests {
         };
         request.initiator = Some(initiator);
         request
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-network-RequestData
+    #[tokio::test]
+    async fn preview_request_headers_match_the_wire_request() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(FakeTransport {
+                allow_origin: Some("http://a.test"),
+                seen: Arc::clone(&seen),
+            }),
+        );
+        let mut request = cross_origin_request();
+        let page = Url::parse("http://a.test/page").expect("referrer");
+        request.referrer = crate::Referrer::Client(crate::ReferrerClient {
+            origin: page.origin(),
+            url: page,
+        });
+        agent
+            .send(request.clone())
+            .await
+            .expect("the fake transport answers");
+        let preview: Vec<(String, String)> = agent
+            .preview_request_headers(&request)
+            .expect("the headers preview")
+            .into_iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+            .collect();
+        let wire = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(preview, wire, "the preview names every wire header once");
+        for name in [
+            "user-agent",
+            "accept",
+            "accept-language",
+            "origin",
+            "referer",
+        ] {
+            assert!(
+                wire.iter().any(|(header, _)| header == name),
+                "the wire request carries {name}: {wire:?}"
+            );
+        }
+        assert_eq!(
+            wire.iter()
+                .find(|(name, _)| name == "origin")
+                .map(|(_, value)| value.as_str()),
+            Some("http://a.test")
+        );
     }
 
     // https://fetch.spec.whatwg.org/#cors-check

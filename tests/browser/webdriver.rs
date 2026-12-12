@@ -1537,6 +1537,93 @@ fn bidi_a_network_error_fails_the_navigate_command_and_commits_an_error_page() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-network-beforeRequestSent
+#[test]
+fn bidi_request_events_carry_the_final_request_headers() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok("text/html", b"<!doctype html><title>headers</title>"),
+            ),
+            ("/data.json", ok("application/json", b"{\"ok\":true}")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&["network.beforeRequestSent"]).await;
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "document.cookie = 'sid=1'; fetch('/data.json').then(r => r.text())",
+                "target": {"context": main},
+                "awaitPromise": true,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        let events = bidi
+            .events(&["network.beforeRequestSent"], Duration::from_secs(1))
+            .await;
+        let document = events
+            .iter()
+            .find(|(_, params)| params["request"]["url"] == json!(format!("{origin}/")))
+            .expect("the navigation request is reported");
+        let fetch = events
+            .iter()
+            .find(|(_, params)| params["request"]["url"] == json!(format!("{origin}/data.json")))
+            .expect("the script request is reported");
+        for (what, params) in [("navigation", &document.1), ("fetch", &fetch.1)] {
+            assert!(
+                header(params, "user-agent").is_some_and(|value| value.contains("tinybrowser")),
+                "the {what} carries the user agent it sends: {params}"
+            );
+            assert!(
+                header(params, "accept").is_some(),
+                "the {what} carries an accept header: {params}"
+            );
+            assert!(
+                header(params, "accept-language").is_some(),
+                "the {what} carries an accept-language header: {params}"
+            );
+            assert!(
+                params["request"]["headersSize"].as_i64().unwrap_or(0) > 0,
+                "the {what} reports the header size: {params}"
+            );
+        }
+        assert_eq!(
+            header(&document.1, "sec-fetch-dest").as_deref(),
+            Some("document"),
+            "{}",
+            document.1
+        );
+        assert_eq!(
+            header(&fetch.1, "cookie").as_deref(),
+            Some("sid=1"),
+            "the fetch carries the cookie the page set: {}",
+            fetch.1
+        );
+    });
+}
+
+fn header(params: &Value, name: &str) -> Option<String> {
+    params["request"]["headers"]
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|header| header.eq_ignore_ascii_case(name))
+        })
+        .and_then(|entry| entry["value"]["value"].as_str())
+        .map(str::to_owned)
+}
+
 struct Bidi {
     socket: BidiSocket,
     next_id: u64,

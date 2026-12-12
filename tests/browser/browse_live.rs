@@ -216,7 +216,7 @@ fn assert_network_capture(env: &[(&str, String)], tab: &str) {
         env,
         &[
             "eval",
-            "Promise.all([fetch('/data.json').then(r => r.text()), new Promise(resolve => { \
+            "document.cookie = 'a=1'; Promise.all([fetch('/data.json').then(r => r.text()), new Promise(resolve => { \
              const image = new Image(); image.onload = resolve; image.onerror = resolve; \
              image.src = '/pixel.png'; })]).then(() => 'fetched')",
             "--tab",
@@ -237,6 +237,33 @@ fn assert_network_capture(env: &[(&str, String)], tab: &str) {
     assert_eq!(
         data["response"]["body"]["text"], "{\"ok\":true}",
         "a streamed response body is collected: {data}"
+    );
+    // https://w3c.github.io/webdriver-bidi/#type-network-RequestData — the request events name the headers the network stack actually sends.
+    let headers = data["request"]["headers"]
+        .as_array()
+        .expect("the captured request headers");
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|entry| {
+                entry["name"]
+                    .as_str()
+                    .is_some_and(|header| header.eq_ignore_ascii_case(name))
+            })
+            .and_then(|entry| entry["value"].as_str())
+            .map(str::to_owned)
+    };
+    assert!(
+        header("User-Agent").is_some_and(|value| value.contains("tinybrowser")),
+        "the request carries the user agent it sends: {data}"
+    );
+    assert!(
+        header("Accept").is_some(),
+        "the request carries an accept header: {data}"
+    );
+    assert!(
+        header("Cookie").is_some_and(|value| value.starts_with("a=")),
+        "the request carries the cookie the page set: {data}"
     );
     let image = exchanges
         .iter()

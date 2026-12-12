@@ -838,8 +838,10 @@ impl TabNetworkHandle {
         ) else {
             return None;
         };
-        if let Some((cookie, records)) = self.dialer.agent().outbound_cookies(&probe) {
-            set_cookie_header(&mut meta.headers, &cookie);
+        if let Some(headers) = self.dialer.agent().preview_request_headers(&probe) {
+            meta.headers = headers;
+        }
+        if let Some((_, records)) = self.dialer.agent().outbound_cookies(&probe) {
             meta.cookies = records;
         }
         Some(meta)
@@ -1669,14 +1671,18 @@ impl TabNetworkHandle {
         initiator: dial::Initiator<'_>,
         started: Instant,
     ) {
-        if let Ok(probe) = dial::outbound_request(
+        let Ok(probe) = dial::outbound_request(
             request,
             initiator,
             started + dial::PAGE_FETCH_TIMEOUT,
             &HashMap::new(),
-        ) && let Some((cookie, records)) = self.dialer.agent().outbound_cookies(&probe)
-        {
-            set_cookie_header(&mut meta.headers, &cookie);
+        ) else {
+            return;
+        };
+        if let Some(headers) = self.dialer.agent().preview_request_headers(&probe) {
+            meta.headers = headers;
+        }
+        if let Some((_, records)) = self.dialer.agent().outbound_cookies(&probe) {
             meta.cookies = records;
         }
     }
