@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use ::extensions::{ExtensionId, ExtensionPackage, MatchPattern, Permission};
 use dnr::{
@@ -86,6 +86,8 @@ pub enum DnrApiError {
     Persist(#[source] std::io::Error),
     #[error("declarative net request engine: {0}")]
     Engine(#[from] dnr::EngineError),
+    #[error(transparent)]
+    StaticRuleset(#[from] StaticRulesetError),
 }
 
 impl DnrApiError {
@@ -120,7 +122,7 @@ impl DnrApiError {
                 "The number of disabled static rules exceeds the disabled rule count limit."
                     .to_owned()
             }
-            Self::Persist(_) | Self::Engine(_) => {
+            Self::Persist(_) | Self::Engine(_) | Self::StaticRuleset(_) => {
                 "Internal error while updating dynamic rules.".to_owned()
             }
         }
@@ -129,7 +131,9 @@ impl DnrApiError {
     #[must_use]
     pub(crate) fn enabled_rulesets_message(&self) -> String {
         match self {
-            Self::Persist(_) | Self::Engine(_) => "Internal error.".to_owned(),
+            Self::Persist(_) | Self::Engine(_) | Self::StaticRuleset(_) => {
+                "Internal error.".to_owned()
+            }
             other => other.api_message(),
         }
     }
@@ -151,11 +155,55 @@ pub(crate) struct PersistedDnr {
     pub(crate) disabled_static_rules: BTreeMap<String, Vec<u32>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaticRulesetLoad {
+    ValidateAll,
+    EnabledOnly,
+}
+
 struct StaticRuleset {
     id: RulesetId,
-    rules: Vec<Rule>,
+    path: String,
+    rules: Option<Vec<Rule>>,
     enabled: bool,
     disabled: BTreeSet<RuleId>,
+}
+
+impl StaticRuleset {
+    fn parsed(
+        &mut self,
+        package: &ExtensionPackage,
+        base_url: &Url,
+    ) -> Result<&[Rule], StaticRulesetError> {
+        if self.rules.is_none() {
+            let bytes =
+                package
+                    .resource(&self.path)
+                    .ok_or_else(|| StaticRulesetError::InvalidRule {
+                        ruleset: self.id.as_str().to_owned(),
+                        reason: format!("missing file {}", self.path),
+                    })?;
+            let outcome = parse_ruleset(RulesetKind::Static, base_url, bytes);
+            if outcome.ruleset_error == Some(dnr::RulesetError::InvalidJson) {
+                return Err(StaticRulesetError::InvalidJson {
+                    ruleset: self.id.as_str().to_owned(),
+                });
+            }
+            if outcome.ruleset_error == Some(dnr::RulesetError::NotAnArray) {
+                return Err(StaticRulesetError::NotAnArray {
+                    ruleset: self.id.as_str().to_owned(),
+                });
+            }
+            if let Some(error) = outcome.errors.first() {
+                return Err(StaticRulesetError::InvalidRule {
+                    ruleset: self.id.as_str().to_owned(),
+                    reason: error.to_string(),
+                });
+            }
+            self.rules = Some(outcome.rules);
+        }
+        Ok(self.rules.as_deref().unwrap_or_default())
+    }
 }
 
 #[derive(Default)]
@@ -186,6 +234,7 @@ struct DnrRules {
 
 pub(crate) struct ExtensionDnr {
     id: ExtensionId,
+    package: Arc<ExtensionPackage>,
     base_url: Url,
     install_order: AtomicU64,
     enabled: bool,
@@ -197,19 +246,21 @@ pub(crate) struct ExtensionDnr {
 impl ExtensionDnr {
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/rules_monitor_service.cc;l=156 — `declarativeNetRequest` grants implicit block and allow access; `declarativeNetRequestWithHostAccess` requires host access for every action
     pub(crate) fn for_package(
-        package: &ExtensionPackage,
+        package: Arc<ExtensionPackage>,
         api_permissions: impl Iterator<Item = Permission>,
         host_permissions: &[MatchPattern],
         install_order: u64,
+        load: StaticRulesetLoad,
     ) -> Result<Self, StaticRulesetError> {
         let permissions: Vec<Permission> = api_permissions.collect();
         let plain = permissions.contains(&Permission::DeclarativeNetRequest);
         let host_access = permissions.contains(&Permission::DeclarativeNetRequestWithHostAccess);
         let base_url = Url::parse(&format!("{}/", package.id().host()))
             .expect("an extension host is a valid url");
-        let static_rulesets = static_rulesets(package, &base_url)?;
+        let static_rulesets = static_rulesets(&package, &base_url, load)?;
         Ok(Self {
             id: package.id(),
+            package,
             base_url,
             install_order: AtomicU64::new(install_order),
             enabled: plain || host_access,
@@ -235,22 +286,25 @@ impl ExtensionDnr {
         self.enabled
     }
 
-    pub(crate) fn extension(&self) -> Extension {
-        let rules = self.rules.read().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn extension(&self) -> Result<Extension, StaticRulesetError> {
+        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
         let mut rulesets = Vec::new();
-        for static_ruleset in &rules.static_rulesets {
-            if static_ruleset.enabled {
-                rulesets.push(Ruleset::new(
-                    static_ruleset.id.clone(),
-                    RulesetKind::Static,
-                    static_ruleset
-                        .rules
-                        .iter()
-                        .filter(|rule| !static_ruleset.disabled.contains(&rule.id()))
-                        .cloned()
-                        .collect(),
-                ));
+        for static_ruleset in &mut rules.static_rulesets {
+            if !static_ruleset.enabled {
+                continue;
             }
+            static_ruleset.parsed(&self.package, &self.base_url)?;
+            let parsed = static_ruleset.rules.as_deref().unwrap_or_default();
+            let disabled = &static_ruleset.disabled;
+            rulesets.push(Ruleset::new(
+                static_ruleset.id.clone(),
+                RulesetKind::Static,
+                parsed
+                    .iter()
+                    .filter(|rule| !disabled.contains(&rule.id()))
+                    .cloned()
+                    .collect(),
+            ));
         }
         if !rules.dynamic.entries.is_empty() {
             rulesets.push(Ruleset::new(
@@ -266,7 +320,7 @@ impl ExtensionDnr {
                 rules.session.rules(),
             ));
         }
-        Extension::new(
+        Ok(Extension::new(
             self.id,
             self.install_order(),
             rulesets,
@@ -274,7 +328,7 @@ impl ExtensionDnr {
                 self.host_permissions_always_required,
                 self.host_permissions.clone(),
             ),
-        )
+        ))
     }
 
     pub(crate) fn get_dynamic_rules(&self) -> Vec<dnr::Rule> {
@@ -401,17 +455,28 @@ impl ExtensionDnr {
         Ok(())
     }
 
-    pub(crate) fn static_rulesets(&self) -> Vec<RulesetSummary> {
+    pub(crate) fn static_rulesets(&self) -> Result<Vec<RulesetSummary>, StaticRulesetError> {
+        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut summaries = Vec::with_capacity(rules.static_rulesets.len());
+        for ruleset in &mut rules.static_rulesets {
+            ruleset.parsed(&self.package, &self.base_url)?;
+            summaries.push(RulesetSummary {
+                id: ruleset.id.as_str().to_owned(),
+                enabled: ruleset.enabled,
+                rule_count: ruleset.rules.as_ref().map_or(0, Vec::len),
+            });
+        }
+        Ok(summaries)
+    }
+
+    pub(crate) fn enabled_static_ruleset_ids(&self) -> Vec<String> {
         self.rules
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .static_rulesets
             .iter()
-            .map(|ruleset| RulesetSummary {
-                id: ruleset.id.as_str().to_owned(),
-                enabled: ruleset.enabled,
-                rule_count: ruleset.rules.len(),
-            })
+            .filter(|ruleset| ruleset.enabled)
+            .map(|ruleset| ruleset.id.as_str().to_owned())
             .collect()
     }
 
@@ -447,6 +512,11 @@ impl ExtensionDnr {
             .count();
         if enabled_after > MAX_NUMBER_OF_ENABLED_STATIC_RULESETS {
             return Err(DnrApiError::TooManyEnabledRulesets);
+        }
+        for ruleset in &mut rules.static_rulesets {
+            if enable.iter().any(|id| id == ruleset.id.as_str()) {
+                ruleset.parsed(&self.package, &self.base_url)?;
+            }
         }
         for ruleset in &mut rules.static_rulesets {
             if enable.iter().any(|id| id == ruleset.id.as_str()) {
@@ -511,15 +581,17 @@ impl ExtensionDnr {
             .ok_or_else(|| DnrApiError::UnknownRuleset(ruleset_id.to_owned()))
     }
 
-    pub(crate) fn enabled_static_rule_count(&self) -> usize {
-        self.rules
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .static_rulesets
-            .iter()
-            .filter(|ruleset| ruleset.enabled)
-            .map(|ruleset| ruleset.rules.len().saturating_sub(ruleset.disabled.len()))
-            .sum()
+    pub(crate) fn enabled_static_rule_count(&self) -> Result<usize, StaticRulesetError> {
+        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut total = 0;
+        for ruleset in &mut rules.static_rulesets {
+            if !ruleset.enabled {
+                continue;
+            }
+            let parsed = ruleset.parsed(&self.package, &self.base_url)?.len();
+            total += parsed.saturating_sub(ruleset.disabled.len());
+        }
+        Ok(total)
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/declarative_net_request_api.cc;l=937
@@ -528,7 +600,7 @@ impl ExtensionDnr {
         request: &Request,
         response_headers: Option<&ResponseHeaders>,
     ) -> Result<Vec<MatchedRule>, DnrApiError> {
-        let engine = dnr::Engine::new(vec![self.extension()])?;
+        let engine = dnr::Engine::new(vec![self.extension()?])?;
         let frames = dnr::FrameState::new();
         let mut state = dnr::RequestState::new();
         let before = StageRules::new(engine.evaluate(request, &frames, &mut state));
@@ -668,6 +740,7 @@ fn parse_added_rules(
 fn static_rulesets(
     package: &ExtensionPackage,
     base_url: &Url,
+    load: StaticRulesetLoad,
 ) -> Result<Vec<StaticRuleset>, StaticRulesetError> {
     let resources = &package.manifest().declarative_net_request;
     if resources.len() > MAX_NUMBER_OF_STATIC_RULESETS {
@@ -688,36 +761,23 @@ fn static_rulesets(
                 ruleset: resource.id.clone(),
             });
         }
-        let bytes =
-            package
-                .resource(&resource.path)
-                .ok_or_else(|| StaticRulesetError::InvalidRule {
-                    ruleset: resource.id.clone(),
-                    reason: format!("missing file {}", resource.path),
-                })?;
-        let outcome = parse_ruleset(RulesetKind::Static, base_url, bytes);
-        if outcome.ruleset_error == Some(dnr::RulesetError::InvalidJson) {
-            return Err(StaticRulesetError::InvalidJson {
-                ruleset: resource.id.clone(),
-            });
-        }
-        if outcome.ruleset_error == Some(dnr::RulesetError::NotAnArray) {
-            return Err(StaticRulesetError::NotAnArray {
-                ruleset: resource.id.clone(),
-            });
-        }
-        if let Some(error) = outcome.errors.first() {
+        if package.resource(&resource.path).is_none() {
             return Err(StaticRulesetError::InvalidRule {
                 ruleset: resource.id.clone(),
-                reason: error.to_string(),
+                reason: format!("missing file {}", resource.path),
             });
         }
-        parsed.push(StaticRuleset {
+        let mut ruleset = StaticRuleset {
             id: RulesetId::new(resource.id.clone()),
-            rules: outcome.rules,
+            path: resource.path.clone(),
+            rules: None,
             enabled: resource.enabled,
             disabled: BTreeSet::new(),
-        });
+        };
+        if load == StaticRulesetLoad::ValidateAll || ruleset.enabled {
+            ruleset.parsed(package, base_url)?;
+        }
+        parsed.push(ruleset);
     }
     Ok(parsed)
 }

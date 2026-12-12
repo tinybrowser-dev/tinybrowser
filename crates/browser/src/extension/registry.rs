@@ -12,7 +12,7 @@ use url::Url;
 
 use super::dnr::{
     DnrApiError, ExtensionDnr, GUARANTEED_MINIMUM_STATIC_RULES, MAX_STATIC_RULES_PER_PROFILE,
-    RulesetSummary, StaticRulesetError,
+    RulesetSummary, StaticRulesetError, StaticRulesetLoad,
 };
 use super::grant::GrantedPermissions;
 use super::protocol::{
@@ -315,10 +315,17 @@ impl ExtensionRegistry {
             .get(id)
             .map(|stored| stored.package.manifest().version.to_string());
         let order = self.next_install_order.fetch_add(1, Ordering::AcqRel);
-        let dnr = ExtensionDnr::for_package(&package, granted.api(), granted.hosts(), order)?;
+        let package = Arc::new(package);
+        let dnr = ExtensionDnr::for_package(
+            Arc::clone(&package),
+            granted.api(),
+            granted.hosts(),
+            order,
+            StaticRulesetLoad::ValidateAll,
+        )?;
         self.state.insert(StoredExtension {
             dnr: Arc::new(dnr),
-            package: Arc::new(package),
+            package,
             granted,
             lifetime,
             source,
@@ -500,7 +507,14 @@ impl ExtensionRegistry {
         &self,
         id: ExtensionId,
     ) -> Result<Vec<RulesetSummary>, DnrApiError> {
-        Ok(self.stored_dnr(id)?.static_rulesets())
+        Ok(self.stored_dnr(id)?.static_rulesets()?)
+    }
+
+    pub(crate) fn enabled_static_rulesets(
+        &self,
+        id: ExtensionId,
+    ) -> Result<Vec<String>, DnrApiError> {
+        Ok(self.stored_dnr(id)?.enabled_static_ruleset_ids())
     }
 
     pub(crate) fn update_enabled_rulesets(
@@ -561,20 +575,17 @@ impl ExtensionRegistry {
         &self,
         id: ExtensionId,
     ) -> Result<usize, DnrApiError> {
-        let own = self.stored_dnr(id)?.enabled_static_rule_count();
+        let own = self.stored_dnr(id)?.enabled_static_rule_count()?;
         // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/global_rules_tracker.cc;l=113 — the global pool only tracks each extension's count above the guaranteed minimum
-        let allocated: usize = self
-            .state
-            .installed()
-            .iter()
-            .filter(|stored| stored.dnr.is_declarative())
-            .map(|stored| {
-                stored
+        let mut allocated = 0;
+        for stored in self.state.installed() {
+            if stored.dnr.is_declarative() {
+                allocated += stored
                     .dnr
-                    .enabled_static_rule_count()
-                    .saturating_sub(GUARANTEED_MINIMUM_STATIC_RULES)
-            })
-            .sum();
+                    .enabled_static_rule_count()?
+                    .saturating_sub(GUARANTEED_MINIMUM_STATIC_RULES);
+            }
+        }
         let own_allocation = own.saturating_sub(GUARANTEED_MINIMUM_STATIC_RULES);
         let available_allocation = MAX_STATIC_RULES_PER_PROFILE
             .saturating_sub(allocated)
@@ -597,7 +608,7 @@ impl ExtensionRegistry {
             .test_match_outcome(request, response_headers)
     }
 
-    pub(crate) fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, dnr::EngineError> {
+    pub(crate) fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, DnrApiError> {
         let revision = self.dnr_revision.load(Ordering::Acquire);
         {
             let cached = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
@@ -607,13 +618,12 @@ impl ExtensionRegistry {
                 return Ok(Arc::clone(engine));
             }
         }
-        let extensions: Vec<_> = self
-            .state
-            .installed()
-            .into_iter()
-            .filter(|stored| stored.dnr.is_declarative())
-            .map(|stored| stored.dnr.extension())
-            .collect();
+        let mut extensions = Vec::new();
+        for stored in self.state.installed() {
+            if stored.dnr.is_declarative() {
+                extensions.push(stored.dnr.extension()?);
+            }
+        }
         let engine = Arc::new(dnr::Engine::new(extensions)?);
         let mut cached = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
         *cached = Some((revision, Arc::clone(&engine)));

@@ -385,13 +385,16 @@ struct StoredExtensionStorage {
 fn load_extension(directory: &std::path::Path) -> io::Result<StoredExtension> {
     let metadata = parse_extension_meta(&fs::read_to_string(directory.join("meta"))?)?;
     let files = read_extension_files(&directory.join("files"))?;
-    let package = ::extensions::ExtensionPackage::from_installed_files(metadata.id, files)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let package = std::sync::Arc::new(
+        ::extensions::ExtensionPackage::from_installed_files(metadata.id, files)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    );
     let dnr = crate::extension::ExtensionDnr::for_package(
-        &package,
+        std::sync::Arc::clone(&package),
         metadata.granted.api(),
         metadata.granted.hosts(),
         0,
+        crate::extension::StaticRulesetLoad::EnabledOnly,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     match fs::read(directory.join("dnr")) {
@@ -405,7 +408,7 @@ fn load_extension(directory: &std::path::Path) -> io::Result<StoredExtension> {
     }
     Ok(StoredExtension {
         dnr: std::sync::Arc::new(dnr),
-        package: std::sync::Arc::new(package),
+        package,
         granted: metadata.granted,
         lifetime: InstallLifetime::Persistent,
         source: metadata.source,

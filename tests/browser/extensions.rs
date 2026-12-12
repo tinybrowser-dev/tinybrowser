@@ -1681,6 +1681,17 @@ fn assert_dnr_api_state(state: &serde_json::Value) {
     );
     assert_eq!(state["filtered"], state["dynamicRules"]);
     assert_eq!(state["emptyFilter"], json!([]));
+    assert_eq!(state["beforeEnable"], json!(["main"]));
+    assert_eq!(
+        state["afterEnable"],
+        json!(["extra", "main"]),
+        "a manifest-disabled ruleset enables and reads back"
+    );
+    assert_eq!(
+        state["extraMatched"],
+        json!({"matchedRules": [{"ruleId": 1, "rulesetId": "extra"}]}),
+        "the rules of a ruleset that was disabled at load are applied once it is enabled"
+    );
     assert_eq!(state["disabled"], json!([1]));
     assert_eq!(
         state["unknownRuleset"],
@@ -1718,7 +1729,8 @@ fn write_dnr_api_extension(root: &Path) {
             "host_permissions": ["<all_urls>"],
             "action": {"default_popup": "popup.html"},
             "declarative_net_request": {"rule_resources": [
-                {"id": "main", "enabled": true, "path": "rules.json"}]}}"#,
+                {"id": "main", "enabled": true, "path": "rules.json"},
+                {"id": "extra", "enabled": false, "path": "extra-rules.json"}]}}"#,
     )
     .expect("manifest");
     std::fs::write(
@@ -1727,6 +1739,12 @@ fn write_dnr_api_extension(root: &Path) {
              "condition": {"urlFilter": "/static-blocked", "resourceTypes": ["image"]}}]"#,
     )
     .expect("rules");
+    std::fs::write(
+        root.join("extra-rules.json"),
+        br#"[{"id": 1, "priority": 1, "action": {"type": "block"},
+             "condition": {"urlFilter": "/extra-blocked", "resourceTypes": ["image"]}}]"#,
+    )
+    .expect("extra rules");
     std::fs::write(
         root.join("popup.html"),
         b"<!doctype html><title>DNR popup</title>",
@@ -1759,11 +1777,19 @@ const DNR_API_SCRIPT: &str = r"(async () => {
   const dynamicRules = await dnr.getDynamicRules();
   const filtered = await dnr.getDynamicRules({ruleIds: [1]});
   const emptyFilter = await dnr.getDynamicRules({ruleIds: []});
+  const beforeEnable = await dnr.getEnabledRulesets();
+  await dnr.updateEnabledRulesets({enableRulesetIds: ['extra']});
+  const afterEnable = (await dnr.getEnabledRulesets()).sort();
+  const extraMatched = await dnr.testMatchOutcome({
+    url: 'https://extra-blocked.example/path',
+    type: 'image',
+    method: 'get',
+  });
   await dnr.updateStaticRules({rulesetId: 'main', disableRuleIds: [1]});
   const disabled = await dnr.getDisabledRuleIds({rulesetId: 'main'});
   const unknownRuleset = await dnr.getDisabledRuleIds({rulesetId: 'missing'})
       .then(() => null, error => error.message);
-  await dnr.updateEnabledRulesets({disableRulesetIds: ['main']});
+  await dnr.updateEnabledRulesets({disableRulesetIds: ['main', 'extra']});
   const enabled = await dnr.getEnabledRulesets();
   const available = await dnr.getAvailableStaticRuleCount();
   const supported = await dnr.isRegexSupported({regex: '[0-9]+'});
@@ -1794,6 +1820,9 @@ const DNR_API_SCRIPT: &str = r"(async () => {
     dynamicRules,
     filtered,
     emptyFilter,
+    beforeEnable,
+    afterEnable,
+    extraMatched,
     disabled,
     unknownRuleset,
     enabled,
