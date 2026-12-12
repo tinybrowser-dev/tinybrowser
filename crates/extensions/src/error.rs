@@ -170,6 +170,8 @@ pub enum I18nError {
     MissingMessage(String),
     #[error("messages.json placeholder {0:?} has no content string")]
     InvalidPlaceholder(String),
+    #[error("messages.json declares the reserved message {0:?}")]
+    ReservedMessage(String),
 }
 
 #[derive(Debug, thiserror::Error)]

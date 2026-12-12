@@ -43,6 +43,7 @@ impl WindowsService<'_> {
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#method-get
     fn get(&self, caller: &ExtensionCaller, window_id: i64, populate: bool) -> ExtensionApiReply {
+        let window_id = self.resolve_window(caller, window_id);
         let Some(context) = self.registry.window_context(window_id) else {
             return no_window(window_id);
         };
@@ -162,6 +163,7 @@ impl WindowsService<'_> {
         if let Some(option) = unsupported_update_option(info) {
             return unsupported("update", option);
         }
+        let window_id = self.resolve_window(caller, window_id);
         let Some(context) = self.registry.window_context(window_id) else {
             return no_window(window_id);
         };
@@ -182,8 +184,12 @@ impl WindowsService<'_> {
         )
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-remove — closing a window closes every tab it holds, and Chrome closes the browser when it was the last one.
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-remove — closing a window closes every tab it holds.
     fn remove(&self, caller: &ExtensionCaller, window_id: i64) -> ExtensionApiReply {
+        let window_id = self.resolve_window(caller, window_id);
+        if self.registry.window_context(window_id).is_none() {
+            return no_window(window_id);
+        }
         let tabs: Vec<TabId> = self
             .registry
             .snapshots()
@@ -191,11 +197,9 @@ impl WindowsService<'_> {
             .filter(|snapshot| snapshot.window_id == window_id)
             .map(|snapshot| snapshot.id)
             .collect();
-        let Some(_context) = self.registry.remove_window(window_id) else {
-            return no_window(window_id);
-        };
         let extension = caller.extension;
         let browser = self.browser.clone();
+        let registry = self.registry.clone();
         let api = Arc::clone(self.api);
         let assignment = caller.assignment;
         let request_id = self.api.next_id();
@@ -208,6 +212,9 @@ impl WindowsService<'_> {
                     };
                     break;
                 }
+            }
+            if matches!(reply, ExtensionApiReply::Value(_)) {
+                registry.remove_window(window_id);
             }
             api.respond(extension, assignment, request_id, reply);
         });
@@ -241,6 +248,15 @@ impl WindowsService<'_> {
                 let tab = self.browser.extension_popup_tied_tab(tab).unwrap_or(tab);
                 self.registry.user_context(tab)
             })
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#property-WINDOW_ID_CURRENT — the renderer cannot know the caller's window, so the browser resolves it here for every method.
+    fn resolve_window(&self, caller: &ExtensionCaller, window_id: i64) -> i64 {
+        if window_id == -2 {
+            self.registry.window_id(&self.caller_context(caller))
+        } else {
+            window_id
+        }
     }
 }
 
@@ -286,16 +302,19 @@ fn unsupported_create_option(data: &WindowCreateData) -> Option<&'static str> {
     if data.tab_id.is_some() {
         return Some("tabId");
     }
+    if data.kind.is_some_and(|kind| kind != WindowType::Normal) {
+        return Some("type");
+    }
     if data.incognito == Some(true) {
         return Some("incognito");
     }
     if data.focused == Some(false) {
         return Some("focused");
     }
-    if data.left.is_some() || data.top.is_some() || data.width.is_some() || data.height.is_some() {
-        return Some("bounds");
+    if let Some(option) = unsupported_bounds(data.left, data.top, data.width, data.height) {
+        return Some(option);
     }
-    if data.state.is_some() {
+    if data.state.is_some_and(|state| state != WindowState::Normal) {
         return Some("state");
     }
     if data.set_self_as_opener == Some(true) {
@@ -306,19 +325,31 @@ fn unsupported_create_option(data: &WindowCreateData) -> Option<&'static str> {
 
 // https://developer.chrome.com/docs/extensions/reference/api/windows#method-update — only focus is meaningful without an on-screen frame.
 fn unsupported_update_option(info: &WindowUpdateInfo) -> Option<&'static str> {
-    if info.draw_attention.is_some() {
+    if info.draw_attention == Some(true) {
         return Some("drawAttention");
     }
-    if info.state.is_some() {
+    if info.state.is_some_and(|state| state != WindowState::Normal) {
         return Some("state");
     }
-    if info.left.is_some() || info.top.is_some() || info.width.is_some() || info.height.is_some() {
-        return Some("bounds");
+    if let Some(option) = unsupported_bounds(info.left, info.top, info.width, info.height) {
+        return Some(option);
     }
     if info.focused == Some(false) {
         return Some("focused");
     }
     None
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/windows#type-Window — left, top, width and height place an on-screen frame.
+fn unsupported_bounds(
+    left: Option<i64>,
+    top: Option<i64>,
+    width: Option<i64>,
+    height: Option<i64>,
+) -> Option<&'static str> {
+    [("left", left), ("top", top), ("width", width), ("height", height)]
+        .into_iter()
+        .find_map(|(name, value)| value.map(|_| name))
 }
 
 fn unsupported(method: &str, option: &str) -> ExtensionApiReply {
