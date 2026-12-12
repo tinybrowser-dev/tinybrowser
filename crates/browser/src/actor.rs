@@ -4620,8 +4620,8 @@ mod tests {
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
     // https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts#frames — the child's content scripts match the URL its commit recorded, so a late frame-added event must not rewind it to about:blank.
-    #[test]
-    fn a_frame_added_event_after_the_commit_keeps_the_committed_url() {
+    #[tokio::test]
+    async fn a_frame_added_event_after_the_commit_keeps_the_committed_url() {
         let tab = TabId::new(1);
         let tabs = TabRegistry::new();
         tabs.add_fixture(tab);
