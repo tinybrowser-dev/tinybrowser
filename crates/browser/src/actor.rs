@@ -2979,26 +2979,14 @@ impl Tab {
             .ok()
             .and_then(|url| NavigableUrl::from_url(url).ok())
             .unwrap_or_else(NavigableUrl::about_blank);
-        let url_str = parsed.to_string();
-        if let Err(error) = self
-            .tabs
-            .set_child_frame_url(self.id, frame, url_str.clone())
-        {
-            logging::debug!(target: "browser::tab", "child frame url skipped: {error}");
+        let Some(attached) =
+            seed_child_navigable(&self.tabs, &mut self.history, self.id, frame, parsed, entry)
+        else {
+            logging::debug!(target: "browser::tab", "frame {frame:?} added after it left the tab");
             return;
-        }
-        self.history.add_frame(frame, parsed, entry, None);
+        };
         self.sync_histories().await;
-        let parent = self
-            .tabs
-            .frame_parent(self.id, frame)
-            .unwrap_or(FrameId::MAIN);
-        self.record_event(TabEvent::FrameAttached {
-            frame,
-            parent,
-            url: url_str,
-        })
-        .await;
+        self.record_event(attached).await;
     }
 
     async fn apply_history_update(
@@ -4365,6 +4353,26 @@ fn reply_document_state(reply: Reply) -> Result<renderer::DocumentLoadState, Tab
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable — the frame registered with the initial about:blank document, and a network commit may already have replaced its URL by the time this event arrives.
+// https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts#frames — a late frame-added event must not overwrite the committed URL the frame's content scripts are matched against, so only history is seeded.
+fn seed_child_navigable(
+    tabs: &TabRegistry,
+    history: &mut SessionHistory,
+    tab: TabId,
+    frame: FrameId,
+    url: NavigableUrl,
+    entry: EntryId,
+) -> Option<TabEvent> {
+    let parent = tabs.frame_parent(tab, frame)?;
+    let attached = TabEvent::FrameAttached {
+        frame,
+        parent,
+        url: url.to_string(),
+    };
+    history.add_frame(frame, url, entry, None);
+    Some(attached)
+}
+
 // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
 // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
 fn frame_document_origin(
@@ -4442,8 +4450,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        MainNavigationReports, TabError, TabId, TabTask, frame_document_origin,
-        history_url_matches_origin, same_document, unmounted_document_origin,
+        MainNavigationReports, TabError, TabEvent, TabId, TabTask, frame_document_origin,
+        history_url_matches_origin, same_document, seed_child_navigable, unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
@@ -4607,6 +4615,69 @@ mod tests {
             origin(unsandboxed),
             Some("https://parent.test".to_owned()),
             "an unsandboxed about:blank child inherits the parent origin"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
+    // https://developer.chrome.com/docs/extensions/reference/manifest/content-scripts#frames — the child's content scripts match the URL its commit recorded, so a late frame-added event must not rewind it to about:blank.
+    #[test]
+    fn a_frame_added_event_after_the_commit_keeps_the_committed_url() {
+        let tab = TabId::new(1);
+        let tabs = TabRegistry::new();
+        tabs.add_fixture(tab);
+        let host = crate::wire::RendererAssignmentId::new(1);
+        let child = FrameId::new(2);
+        assert!(
+            tabs.register_frame(
+                tab,
+                child,
+                FrameId::MAIN,
+                FrameKind::Child,
+                SandboxFlags::empty(),
+                host,
+            )
+            .expect("a fixture tab registers frames")
+        );
+        let committed = Url::parse("http://127.0.0.1/frame.html").expect("frame url");
+        tabs.commit_child_frame(
+            tab,
+            child,
+            &committed,
+            SandboxFlags::empty(),
+            net::AddressSpace::Local,
+        )
+        .expect("a fixture tab commits frames");
+        let mut history = SessionHistory::new(NavigableUrl::about_blank(), None);
+        let attached = seed_child_navigable(
+            &tabs,
+            &mut history,
+            tab,
+            child,
+            NavigableUrl::about_blank(),
+            EntryId::new(1),
+        );
+        assert_eq!(
+            attached,
+            Some(TabEvent::FrameAttached {
+                frame: child,
+                parent: FrameId::MAIN,
+                url: "about:blank".to_owned(),
+            }),
+            "the attach event still names the initial about:blank document"
+        );
+        assert_eq!(
+            tabs.hosted_frame(tab, host, child)
+                .and_then(|hosted| hosted.url),
+            Some(committed.to_string()),
+            "the frame keeps the URL its network commit recorded"
+        );
+        assert_eq!(
+            history
+                .active_entry(child)
+                .and_then(|entry| history.entry_url(entry))
+                .map(Url::as_str),
+            Some("about:blank"),
+            "history is seeded with the initial about:blank entry"
         );
     }
 
