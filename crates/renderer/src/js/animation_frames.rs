@@ -45,6 +45,10 @@ impl AnimationFrames {
     fn remove(&mut self, handle: u64) -> Option<Persistent<Function<'static>>> {
         self.callbacks.remove(&handle)
     }
+
+    pub(crate) fn clear(&mut self) {
+        self.callbacks.clear();
+    }
 }
 
 impl JsRealm {

@@ -5990,6 +5990,38 @@ mod messaging_tests {
         assert!(leaked.is_empty(), "released worlds still alive: {leaked:?}");
     }
 
+    // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+    #[test]
+    fn releasing_the_engine_with_a_pending_animation_frame_does_not_leak_the_realm() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/pending-frame",
+                    "<!doctype html><p>x</p>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        engine
+            .eval_in(FrameId::MAIN, "requestAnimationFrame(() => {})")
+            .expect("schedule an animation frame");
+        let world = std::rc::Rc::downgrade(
+            &engine
+                .frames
+                .get(&FrameId::MAIN)
+                .expect("main frame")
+                .world(),
+        );
+        engine.release();
+        drop(engine);
+        assert!(
+            world.upgrade().is_none(),
+            "a pending animation frame callback must not keep the realm alive"
+        );
+    }
+
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
     #[test]
     fn navigating_frees_the_previous_isolated_world() {
