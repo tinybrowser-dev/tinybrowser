@@ -145,66 +145,71 @@ fn extension_id(raw: &str) -> Result<ExtensionId, String> {
     ExtensionId::parse(raw).map_err(|error| format!("extension id {raw:?}: {error}"))
 }
 
+fn browser_config(options: WireBrowserOptions) -> Result<browser::BrowserConfig, String> {
+    let WireBrowserOptions {
+        profile,
+        identity: identity_spec,
+        user_agent,
+        proxy,
+        resolve,
+        tls_ca,
+        log_level: level,
+        renderer_request_timeout_ms,
+        service_worker_idle_timeout_ms,
+        extension_test_api,
+        allow_user_scripts,
+    } = options;
+    let profile = Profile::parse(&profile).map_err(|error| format!("profile: {error}"))?;
+    if extension_test_api {
+        return Err("extensionTestApi is not supported by the wasm surface".to_owned());
+    }
+    let identity = identity(identity_spec, user_agent)?;
+    let proxy = proxy
+        .map(|spec| spec.parse::<net::Proxy>().map(net::ProxyConfig::All))
+        .transpose()
+        .map_err(|error| format!("proxy: {error}"))?
+        .unwrap_or(net::ProxyConfig::None);
+    let resolve = resolve
+        .into_iter()
+        .map(|spec| spec.parse::<net::ResolveRule>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("resolve: {error}"))?;
+    let tls_ca = tls_ca
+        .into_iter()
+        .map(|pem| net::TrustedCa::from_pem(pem.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("tlsCa: {error}"))?;
+    let level = log_level(&level)?;
+    let renderer_call_policy = renderer_request_timeout_ms
+        .map(RendererCallPolicy::with_request_timeout_millis)
+        .transpose()
+        .map_err(|error| format!("rendererRequestTimeoutMs: {error}"))?
+        .unwrap_or_default();
+    let service_worker_idle_timeout = service_worker_idle_timeout_ms
+        .map(ServiceWorkerIdleTimeout::with_millis)
+        .transpose()
+        .map_err(|error| format!("serviceWorkerIdleTimeoutMs: {error}"))?
+        .unwrap_or_default();
+    Ok(browser::BrowserConfig {
+        profile,
+        network: net::AgentOptions {
+            identity,
+            ..net::AgentOptions::default()
+        },
+        proxy,
+        resolve,
+        tls_ca,
+        log_level: level,
+        renderer_call_policy,
+        service_worker_idle_timeout,
+        allow_user_scripts,
+    })
+}
+
 impl GuestBrowser for BrowserResource {
     fn new(options: WireBrowserOptions) -> Result<Self, String> {
-        let WireBrowserOptions {
-            profile,
-            identity: identity_spec,
-            user_agent,
-            proxy,
-            resolve,
-            tls_ca,
-            log_level: level,
-            renderer_request_timeout_ms,
-            service_worker_idle_timeout_ms,
-            extension_test_api,
-            allow_user_scripts,
-        } = options;
-        let profile = Profile::parse(&profile).map_err(|error| format!("profile: {error}"))?;
-        if extension_test_api {
-            return Err("extensionTestApi is not supported by the wasm surface".to_owned());
-        }
-        let identity = identity(identity_spec, user_agent)?;
-        let proxy = proxy
-            .map(|spec| spec.parse::<net::Proxy>().map(net::ProxyConfig::All))
-            .transpose()
-            .map_err(|error| format!("proxy: {error}"))?
-            .unwrap_or(net::ProxyConfig::None);
-        let resolve = resolve
-            .into_iter()
-            .map(|spec| spec.parse::<net::ResolveRule>())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("resolve: {error}"))?;
-        let tls_ca = tls_ca
-            .into_iter()
-            .map(|pem| net::TrustedCa::from_pem(pem.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("tlsCa: {error}"))?;
-        let level = log_level(&level)?;
-        let renderer_call_policy = renderer_request_timeout_ms
-            .map(RendererCallPolicy::with_request_timeout_millis)
-            .transpose()
-            .map_err(|error| format!("rendererRequestTimeoutMs: {error}"))?
-            .unwrap_or_default();
-        let service_worker_idle_timeout = service_worker_idle_timeout_ms
-            .map(ServiceWorkerIdleTimeout::with_millis)
-            .transpose()
-            .map_err(|error| format!("serviceWorkerIdleTimeoutMs: {error}"))?
-            .unwrap_or_default();
-        let config = browser::BrowserConfig {
-            profile,
-            network: net::AgentOptions {
-                identity,
-                ..net::AgentOptions::default()
-            },
-            proxy,
-            resolve,
-            tls_ca,
-            log_level: level,
-            renderer_call_policy,
-            service_worker_idle_timeout,
-            allow_user_scripts,
-        };
+        let config = browser_config(options)?;
+        let level = config.log_level;
         let transport = Arc::new(HostTransport::new(
             u64::try_from(renderer::MAX_RESPONSE_BODY_BYTES).unwrap_or(u64::MAX),
         ));
