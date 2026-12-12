@@ -632,8 +632,15 @@
         throw kNoSignature('tabs', 'move');
       }
       if (typeof moveProperties !== 'object' || moveProperties === null ||
-          Array.isArray(moveProperties) || typeof moveProperties.index !== 'number') {
+          Array.isArray(moveProperties) || !Number.isInteger(moveProperties.index)) {
         throw kNoSignature('tabs', 'move');
+      }
+      // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move — the IDL bounds index at -1, so a smaller index is rejected before the call.
+      if (moveProperties.index < -1) {
+        throw new TypeError(
+            'Error in invocation of tabs.move([integer|array] tabIds, object moveProperties, ' +
+            "optional function callback): Error at parameter 'moveProperties': Error at property " +
+            "'index': Value must be at least -1.");
       }
       return invoke('tabs', 'move', [tabIds, moveProperties], callback);
     },

@@ -445,9 +445,12 @@ impl TabRegistry {
             .collect();
         ordered.sort_by_key(|id| records.get(id).map_or(i64::MAX, |record| record.index));
         ordered.retain(|id| !ids.contains(id));
-        let position = usize::try_from(index.max(0))
-            .unwrap_or(usize::MAX)
-            .min(ordered.len());
+        // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move — a negative index means the end of the strip.
+        let position = if index < 0 {
+            ordered.len()
+        } else {
+            usize::try_from(index).unwrap_or(usize::MAX).min(ordered.len())
+        };
         ordered.splice(position..position, ids.iter().copied());
         for (position, id) in ordered.iter().enumerate() {
             if let Some(record) = records.get_mut(id) {
