@@ -8,8 +8,8 @@ pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
     BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest, FrameId,
-    MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestPolicy, ResponseBody,
-    SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
+    MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestInitiator, RequestPolicy,
+    ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
 };
 pub use webstorage::{
     BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,

@@ -104,9 +104,10 @@ pub use renderer::{
     DomRemoteNode, DomReply, DomRequest, DomStyleSheet, EventOverflow, FiniteF64, FontConfig,
     ForcedColorsTheme, FrameId, GeolocationCoordinates, GeolocationEmulation, MediaFeature,
     MediaFeatureValue, MediaKeyword, MediaMatch, OrientationType, Override, PromptKind,
-    PromptOutcome, RemoteValue, ResourceLimit, ScreenOrientation, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, ScriptFailure, ScriptInstallTiming, ScriptSource, SerializedOrigin,
-    StackFrame, TabError, TimeZone, Viewport, WorkerStart, is_structurally_valid_language_tag,
+    PromptOutcome, RemoteValue, RequestInitiator, ResourceLimit, ScreenOrientation, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, ScriptFailure, ScriptInstallTiming, ScriptSource,
+    SerializedOrigin, StackFrame, TabError, TimeZone, Viewport, WorkerStart,
+    is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use service_workers::{

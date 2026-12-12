@@ -1537,6 +1537,68 @@ fn bidi_a_network_error_fails_the_navigate_command_and_commits_an_error_page() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#type-network-request-data
+#[test]
+fn bidi_script_requests_name_their_initiator_and_destination() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok("text/html", b"<!doctype html><title>initiator</title>"),
+            ),
+            ("/fetch.json", ok("application/json", b"{}")),
+            ("/xhr.json", ok("application/json", b"{}")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.subscribe(&["network.beforeRequestSent"]).await;
+        bidi.navigate(&main, &format!("{origin}/")).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "Promise.all([fetch('/fetch.json').then(r => r.text()), \
+                 new Promise(resolve => { const x = new XMLHttpRequest(); \
+                 x.open('GET', '/xhr.json'); x.onloadend = () => resolve(x.status); \
+                 x.send(); })]).then(() => 'done')",
+                "target": {"context": main},
+                "awaitPromise": true,
+                "resultOwnership": "none",
+            }),
+        )
+        .await;
+        let events = bidi
+            .events(&["network.beforeRequestSent"], Duration::from_secs(1))
+            .await;
+        for (path, initiator) in [("/fetch.json", "fetch"), ("/xhr.json", "xmlhttprequest")] {
+            let request = events
+                .iter()
+                .find(|(_, params)| {
+                    params["request"]["url"]
+                        .as_str()
+                        .is_some_and(|url| url.ends_with(path))
+                })
+                .unwrap_or_else(|| panic!("the {path} request is reported: {events:?}"));
+            assert_eq!(
+                request.1["request"]["initiatorType"],
+                json!(initiator),
+                "{path}: {}",
+                request.1
+            );
+            assert_eq!(
+                request.1["request"]["destination"],
+                json!("empty"),
+                "{path}: a script request has the empty fetch destination: {}",
+                request.1
+            );
+        }
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#event-network-beforeRequestSent
 #[test]
 fn bidi_request_events_carry_the_final_request_headers() {

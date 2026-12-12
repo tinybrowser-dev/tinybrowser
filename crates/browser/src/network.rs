@@ -822,6 +822,7 @@ impl TabNetworkHandle {
             headers: Vec::new(),
             cookies: Vec::new(),
             resource_type: "Document".to_owned(),
+            initiator_type: None,
         })?;
         let Ok(probe) = self.build_nav_request(
             PreparedNavRequest {
@@ -1448,6 +1449,7 @@ impl TabNetworkHandle {
             headers: request.headers.clone(),
             cookies: Vec::new(),
             resource_type: resource_type_for(request.policy.kind()).to_owned(),
+            initiator_type: request.initiator_type,
         });
         if self.broker.is_blocked_url(tab, request.url.as_str()) {
             if let Some(ref meta) = request_meta {

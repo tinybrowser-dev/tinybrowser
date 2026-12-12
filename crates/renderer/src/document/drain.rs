@@ -876,6 +876,7 @@ impl Document {
             .referrer_policy
             .or(self.world.borrow().doc().policy.referrer_policy)
             .unwrap_or_default();
+        dial.req.initiator_type = fetch.options.initiator_type;
         dial.req.keepalive = fetch.options.keepalive;
         dial.req.body_len = fetch.options.body_len;
         dial.req.integrity = fetch.options.integrity;

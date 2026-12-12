@@ -296,6 +296,8 @@ pub(crate) struct DialOptions {
     pub(crate) cache: crate::protocol::RequestCache,
     pub(crate) delivery: crate::protocol::BodyDelivery,
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
+    // https://w3c.github.io/webdriver-bidi/#type-network-request-data
+    pub(crate) initiator_type: Option<net::RequestInitiator>,
     // https://w3c.github.io/beacon/#sec-sendBeacon-method
     pub(crate) beacon: bool,
 }
@@ -375,6 +377,12 @@ impl DialOptions {
             cache,
             delivery,
             referrer_policy,
+            initiator_type: nullable_enum_member(
+                ctx,
+                options,
+                "initiator",
+                net::RequestInitiator::from_idl,
+            )?,
             beacon: options.get::<_, Option<bool>>("beacon")?.unwrap_or(false),
         })
     }
