@@ -13,8 +13,9 @@ use url::Url;
 
 use crate::actor::{NavigationInitiator, TabId};
 use crate::intercept::{
-    AuthCredentials, AuthOutcome, AuthPromptEligibility, BeforeRequestAction, NetworkBroker,
-    RequestMeta, ResponseAction, ResponseMeta,
+    AuthCredentials, AuthOutcome, AuthPromptEligibility, BeforeRequestAction,
+    MAX_CACHED_BODY_BYTES, NetworkBroker, NetworkRequestId, RequestMeta, ResponseAction,
+    ResponseMeta,
 };
 use crate::wire::RendererAssignmentId;
 
@@ -99,6 +100,17 @@ impl Admission for TabAdmission<'_> {
 struct TabBodySink<'a> {
     handle: &'a TabNetworkHandle,
     owner: RendererAssignmentId,
+    request_id: Option<NetworkRequestId>,
+}
+
+struct StreamStart<'a> {
+    request: &'a DialRequest,
+    sent: &'a [(String, String)],
+    initiator: &'a url::Origin,
+    owner: RendererAssignmentId,
+    response: net::Response,
+    permits: DialPermits,
+    request_id: Option<NetworkRequestId>,
 }
 
 fn dial_delivery<'a>(
@@ -113,14 +125,15 @@ fn dial_delivery<'a>(
 
 impl BodyStream<DialPermits> for TabBodySink<'_> {
     fn start(&self, input: StreamInput<'_, DialPermits>) -> DialOutcome {
-        self.handle.start_stream(
-            input.request,
-            input.sent,
-            input.initiator,
-            self.owner,
-            *input.response,
-            input.permit,
-        )
+        self.handle.start_stream(StreamStart {
+            request: input.request,
+            sent: input.sent,
+            initiator: input.initiator,
+            owner: self.owner,
+            response: *input.response,
+            permits: input.permit,
+            request_id: self.request_id,
+        })
     }
 }
 
@@ -1572,6 +1585,7 @@ impl TabNetworkHandle {
         let sink = TabBodySink {
             handle: self,
             owner,
+            request_id: request_meta.as_ref().map(|meta| meta.request_id),
         };
         let mut retry: Option<DialRequest> = None;
         let mut credentials: Option<AuthCredentials> = None;
@@ -2027,15 +2041,16 @@ impl TabNetworkHandle {
                 .store_response_cookies(request, url, &added)
     }
 
-    fn start_stream(
-        &self,
-        request: &DialRequest,
-        sent: &[(String, String)],
-        initiator: &url::Origin,
-        owner: RendererAssignmentId,
-        response: net::Response,
-        permits: DialPermits,
-    ) -> DialOutcome {
+    fn start_stream(&self, start: StreamStart<'_>) -> DialOutcome {
+        let StreamStart {
+            request,
+            sent,
+            initiator,
+            owner,
+            response,
+            permits,
+            request_id,
+        } = start;
         let cache = self.dialer.cache();
         let head = DialHead::for_policy(request.policy, &response);
         let opaque = head.null_body();
@@ -2065,6 +2080,10 @@ impl TabNetworkHandle {
             kind: request.policy.kind(),
             url: crate::actor::log_url(&request.url),
             tx,
+            broker: Arc::clone(&self.broker),
+            record: request_id
+                .filter(|_| self.broker.is_active())
+                .map(|request_id| (request_id, self.tab_id)),
         });
         let id = StreamId::mint(self.next_stream.fetch_add(1, Ordering::Relaxed));
         self.streams
@@ -2177,6 +2196,8 @@ struct StreamJob {
     kind: DialKind,
     url: String,
     tx: tokio::sync::mpsc::Sender<StreamMessage>,
+    broker: Arc<NetworkBroker>,
+    record: Option<(NetworkRequestId, Option<TabId>)>,
 }
 
 fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
@@ -2188,6 +2209,8 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
         kind,
         url,
         tx,
+        broker,
+        record,
     } = job;
     rt::spawn(async move {
         let _permits = permits;
@@ -2197,15 +2220,26 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
         } else {
             BodyMode::Stream
         };
+        let mut recorded = record.map(|_| Vec::new());
         let mut reader = BodyReader::new(response, mode).await;
         loop {
             match reader.next().await {
                 BodyEvent::Chunk(chunk) => {
+                    if let Some(bytes) = recorded.as_mut() {
+                        if bytes.len().saturating_add(chunk.len()) <= MAX_CACHED_BODY_BYTES {
+                            bytes.extend_from_slice(&chunk);
+                        } else {
+                            recorded = None;
+                        }
+                    }
                     if tx.send(StreamMessage::Chunk(chunk)).await.is_err() {
                         return;
                     }
                 }
                 BodyEvent::Done(body) => {
+                    if let (Some(bytes), Some((request_id, tab))) = (recorded, record) {
+                        broker.record_body(request_id, tab, &bytes);
+                    }
                     if let Some(mut store) = store {
                         store.outcome.body = ResponseBody::Bytes(body);
                         store.cache.remember(
@@ -3205,6 +3239,76 @@ mod tests {
             matches!(&next.body, ResponseBody::Bytes(body) if body == b"ok"),
             "the next dial reads its body"
         );
+        server.abort();
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-network-addDataCollector
+    #[tokio::test]
+    async fn a_streamed_response_body_is_recorded_for_network_data() {
+        let context = context();
+        let handle = context.tab_handle();
+        let mut events = handle.broker().subscribe();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let origin = format!("http://{address}");
+        let server = rt::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+                )
+                .await
+                .expect("response");
+        });
+        let initiator = Url::parse(&format!("{origin}/page")).expect("page URL");
+        let owner = RendererAssignmentId::new(1);
+        let mut request = js_fetch(
+            renderer::CorsMode::SameOrigin,
+            &format!("{origin}/data.json"),
+        );
+        request.initiator = renderer::SerializedOrigin::from(&initiator.origin());
+        request.referrer = renderer::ReferrerRequest::Client {
+            url: initiator.clone(),
+        };
+        request.delivery = BodyDelivery::Stream;
+        let outcome = handle
+            .dial_request(
+                &request,
+                &initiator.origin(),
+                net::AddressSpace::Local,
+                owner,
+                None,
+                None,
+            )
+            .await
+            .expect("stream head");
+        let ResponseBody::Streamed(stream) = outcome.body else {
+            panic!("the outcome is a stream");
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = handle
+            .read_stream(owner, stream)
+            .await
+            .expect("stream chunk")
+        {
+            body.extend_from_slice(&chunk);
+        }
+        assert_eq!(body, b"{\"ok\":true}");
+        let request_id = loop {
+            if let NetworkEvent::BeforeRequestSent { request_id, .. } =
+                events.try_recv().expect("network event")
+            {
+                break request_id;
+            }
+        };
+        let (tab, recorded) = handle
+            .broker()
+            .response_body_with_tab(request_id)
+            .expect("the streamed body is recorded");
+        assert_eq!(recorded, b"{\"ok\":true}");
+        assert_eq!(tab, handle.tab_id());
         server.abort();
     }
 

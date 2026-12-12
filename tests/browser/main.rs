@@ -1,3 +1,4 @@
+mod browse_live;
 mod canvas;
 mod cdp;
 mod cookies;
