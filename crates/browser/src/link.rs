@@ -2516,7 +2516,8 @@ impl ServiceContext {
                 route_service_worker_call(self, &authority, call).ok()?,
             )),
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
-            ServiceCall::WebSocket(call) => websocket_control(self, &authority, call).ok(),
+            // https://websockets.spec.whatwg.org/#concept-websocket-establish — establishment spawns on the browser runtime, so a synchronous host call leaves it to the asynchronous service path.
+            ServiceCall::WebSocket(_) => None,
             ServiceCall::Extension {
                 context: extension_context,
                 frame,
