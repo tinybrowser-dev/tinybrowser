@@ -1594,7 +1594,8 @@ impl BrowserTask {
                 }
                 Command::Close { reply } => {
                     let result = self.shutdown().await;
-                    let _ = self.closed.send(true);
+                    let closed = self.release();
+                    let _ = closed.send(true);
                     let _ = reply.send(result);
                     return;
                 }
@@ -1602,7 +1603,12 @@ impl BrowserTask {
             }
         }
         let _result = self.shutdown().await;
-        let _ = self.closed.send(true);
+        let _ = self.release().send(true);
+    }
+
+    fn release(self) -> watch::Sender<bool> {
+        let Self { closed, .. } = self;
+        closed
     }
 
     fn create_tab(&mut self, tab: NewTab) -> Result<TabHandle, BrowserError> {
