@@ -234,11 +234,15 @@ jobs:
           cargo check -p browser --features vendored-tls --target aarch64-linux-android
 
   asan:
-    name: rust tests (asan & lsan)
+    name: rust tests (asan & lsan, ${{ matrix.part }})
     needs: [changes]
     if: ${{ needs.changes.outputs.engine == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [units, browser]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-env
@@ -246,11 +250,17 @@ jobs:
           apt: libssl-dev pkg-config
           submodules: wpt
           cache: asan
+      # https://clang.llvm.org/docs/AddressSanitizer.html#symbolizing-the-reports
+      - name: Symbolizer
+        run: test -x "$ASAN_SYMBOLIZER_PATH"
+        env:
+          ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
       - name: AddressSanitizer and LeakSanitizer
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
-        run: tools/check asan
+          ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
+        run: tools/check asan-${{ matrix.part }}
 
   blitz-fork-tests:
     name: third_party/blitz tests

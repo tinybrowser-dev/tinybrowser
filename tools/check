@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-  echo "usage: tools/check [clippy|lint|build|asan [crate...]|valgrind [crate...]]" >&2
+  echo "usage: tools/check [clippy|lint|build|asan [crate...]|asan-units|asan-browser|valgrind [crate...]]" >&2
   exit 2
 }
 
@@ -109,11 +109,21 @@ asan_test() {
 }
 
 # https://github.com/google/sanitizers/wiki/AddressSanitizerLeakSanitizer
-asan_workspace() {
+asan_units() {
   local status=0
   asan_test 1 --workspace --exclude tinybrowser --lib --bins --tests || status=1
   asan_test 1 -p tinybrowser --lib --bins || status=1
-  asan_test 0 -p tinybrowser --test browser -- --test-threads=2 || status=1
+  return "$status"
+}
+
+asan_browser() {
+  asan_test 0 -p tinybrowser --test browser -- --test-threads=2
+}
+
+asan_workspace() {
+  local status=0
+  asan_units || status=1
+  asan_browser || status=1
   return "$status"
 }
 
@@ -348,6 +358,12 @@ case "${1:-clippy}" in
       mapfile -t args < <(crate_args "$@")
       asan_test 1 "${args[@]}" --lib --bins --tests
     fi
+    ;;
+  asan-units)
+    asan_units
+    ;;
+  asan-browser)
+    asan_browser
     ;;
   valgrind)
     shift
