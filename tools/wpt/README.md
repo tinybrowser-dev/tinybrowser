@@ -289,8 +289,12 @@ Four workflows split fast feedback, conformance, and platform checks:
   (pull requests from forks get a read-only token and no secrets).
 
 On pushes to `main`, `wpt.yml` publishes the record to
-`tinybrowser-dev/tinybrowser-wpt-results`. Each harness and WebDriver chunk
-retries a file whose result was unexpected up to three more times in a fresh
+`tinybrowser-dev/tinybrowser-wpt-results`. The plan job downloads that repo's
+`history.jsonl.gz` once and every harness and WebDriver chunk reuses it. A chunk
+retries only a file whose result is new against the runs of the same WPT
+revision in that history; a status already seen is not retried, and a file no
+history run measured is. With no usable history the chunk logs that and retries
+nothing. Each selected file is retried up to three more times in a fresh
 harness process; identical outcomes keep the failure, and different outcomes
 become `FLAKY` rather than a regression. A file that hits the fixed
 infrastructure list (`renderer unavailable: ...` including the renderer budget,

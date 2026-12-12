@@ -190,6 +190,24 @@ pub struct PublishSummary {
     pub diff: Regression,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetryHistoryState {
+    Ok,
+    NoHistory,
+    RevisionMismatch,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RetrySelection {
+    pub state: RetryHistoryState,
+    pub wpt_revision: Option<String>,
+    pub history_runs: usize,
+    pub comparable_runs: usize,
+    pub new_results: Vec<Failure>,
+    pub files: Vec<String>,
+}
+
 #[must_use]
 pub fn is_hard_status(status: &str) -> bool {
     matches!(status, "TIMEOUT" | "CRASH" | "ERROR")
@@ -1008,6 +1026,71 @@ pub fn diff_history(
         fixes,
         flaky,
     }
+}
+
+pub fn retry_selection(
+    report_path: &Path,
+    history_path: &Path,
+    sha: Option<&str>,
+    wpt_revision: Option<&str>,
+) -> Result<RetrySelection, String> {
+    let report = load_report(report_path)?;
+    let mut record = build_record(&report, sha.map(str::to_owned), None);
+    if let Some(revision) = wpt_revision {
+        record.wpt_revision = Some(revision.to_owned());
+    }
+    let revision = record.wpt_revision.clone();
+    let empty = |state: RetryHistoryState, history_runs: usize| RetrySelection {
+        state,
+        wpt_revision: revision.clone(),
+        history_runs,
+        comparable_runs: 0,
+        new_results: Vec::new(),
+        files: Vec::new(),
+    };
+    if !history_path.is_file() {
+        return Ok(empty(RetryHistoryState::NoHistory, 0));
+    }
+    let mut history = read_history(history_path)?;
+    if history.is_empty() {
+        return Ok(empty(RetryHistoryState::NoHistory, 0));
+    }
+    history.sort_by(|left, right| left.date.cmp(&right.date));
+    let history_runs = history.len();
+    let product_revision = record.product_revision.as_deref();
+    let relevant: Vec<HistoryRun> = history
+        .into_iter()
+        .filter(|run| run.sha.as_deref() != product_revision)
+        .filter(|run| run.wpt_revision == record.wpt_revision)
+        .collect();
+    if relevant.is_empty() {
+        return Ok(empty(RetryHistoryState::RevisionMismatch, history_runs));
+    }
+    let failures = record.failures.take().unwrap_or_default();
+    let measured = record.measured.take().unwrap_or_default();
+    let diff = diff_history(&relevant, &failures, &measured, true);
+    let mut new_results = diff.regressions;
+    new_results.extend(diff.new_timeouts);
+    new_results.extend(diff.newly_measured);
+    new_results.sort_by(|left, right| {
+        (left.test.as_str(), left.subtest.as_str())
+            .cmp(&(right.test.as_str(), right.subtest.as_str()))
+    });
+    new_results.dedup_by(|left, right| left.test == right.test && left.subtest == right.subtest);
+    let files = new_results
+        .iter()
+        .map(|entry| entry.test.clone())
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    Ok(RetrySelection {
+        state: RetryHistoryState::Ok,
+        wpt_revision: revision,
+        history_runs,
+        comparable_runs: relevant.len(),
+        new_results,
+        files,
+    })
 }
 
 #[must_use]

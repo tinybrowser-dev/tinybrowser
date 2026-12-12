@@ -6,11 +6,11 @@ use std::process::ExitCode;
 use serde_json::Value;
 use wpt_report::record::{
     Regression, build_record, emit_typescript, fold_reports, format_regression_summary,
-    format_results_table, load_report, publish, read_corpus,
+    format_results_table, load_report, publish, read_corpus, retry_selection,
 };
 
 fn usage() -> &'static str {
-    "usage: wpt-report <summarize|merge|publish|summary|emit-ts> [args...]"
+    "usage: wpt-report <summarize|merge|publish|summary|retry-selection|emit-ts> [args...]"
 }
 
 fn die(scope: &str, message: &str, code: u8) -> ExitCode {
@@ -345,6 +345,72 @@ fn cmd_publish(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_retry_selection(args: &[String]) -> ExitCode {
+    let mut report: Option<PathBuf> = None;
+    let mut history: Option<PathBuf> = None;
+    let mut sha: Option<String> = None;
+    let mut wpt_revision: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let name = arg.split('=').next().unwrap_or(arg);
+        match name {
+            "--report" => match take_value(args, &mut i, arg) {
+                Ok(value) if !value.is_empty() => report = Some(PathBuf::from(value)),
+                _ => return die("retry-selection", "--report needs a value", 2),
+            },
+            "--history" => match take_value(args, &mut i, arg) {
+                Ok(value) if !value.is_empty() => history = Some(PathBuf::from(value)),
+                _ => return die("retry-selection", "--history needs a value", 2),
+            },
+            "--sha" => match take_value(args, &mut i, arg) {
+                Ok(value) => sha = if value.is_empty() { None } else { Some(value) },
+                Err(error) => return die("retry-selection", &error, 2),
+            },
+            "--wpt-revision" => match take_value(args, &mut i, arg) {
+                Ok(value) => {
+                    wpt_revision = if value.is_empty() { None } else { Some(value) };
+                }
+                Err(error) => return die("retry-selection", &error, 2),
+            },
+            "--out" => match take_value(args, &mut i, arg) {
+                Ok(value) if !value.is_empty() => out = Some(PathBuf::from(value)),
+                _ => return die("retry-selection", "--out needs a value", 2),
+            },
+            _ => return die("retry-selection", &format!("unexpected argument {arg}"), 2),
+        }
+        i += 1;
+    }
+
+    let (Some(report), Some(history), Some(out)) = (report, history, out) else {
+        return die("retry-selection", "need --report, --history and --out", 2);
+    };
+
+    match retry_selection(&report, &history, sha.as_deref(), wpt_revision.as_deref()) {
+        Ok(selection) => {
+            let body = match serde_json::to_string(&selection) {
+                Ok(body) => body,
+                Err(error) => return die("retry-selection", &error.to_string(), 2),
+            };
+            if let Err(error) = write_json_file(&out, &body) {
+                return die("retry-selection", &error, 2);
+            }
+            eprintln!(
+                "retry-selection: {:?} ({} new results, {} files, {} of {} history runs)",
+                selection.state,
+                selection.new_results.len(),
+                selection.files.len(),
+                selection.comparable_runs,
+                selection.history_runs
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => die("retry-selection", &error, 2),
+    }
+}
+
 fn cmd_summary(args: &[String]) -> ExitCode {
     let mut data_dir: Option<PathBuf> = None;
     let mut i = 0;
@@ -455,6 +521,7 @@ fn main() -> ExitCode {
         "merge" => cmd_merge(rest),
         "publish" => cmd_publish(rest),
         "summary" => cmd_summary(rest),
+        "retry-selection" => cmd_retry_selection(rest),
         "emit-ts" => cmd_emit_ts(rest),
         "-h" | "--help" => {
             println!("{}", usage());

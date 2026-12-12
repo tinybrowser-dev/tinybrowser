@@ -107,6 +107,23 @@ jobs:
           name: wpt-manifest
           path: wpt-manifest/
           retention-days: 3
+      - name: Fetch the published WPT history
+        run: |
+          set -euo pipefail
+          mkdir -p wpt-history
+          url="https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser-wpt-results/main/history.jsonl.gz"
+          if curl -fsSL "$url" -o wpt-history/history.jsonl.gz; then
+            echo "history: $(zcat wpt-history/history.jsonl.gz | wc -l) scored runs"
+          else
+            rm -f wpt-history/history.jsonl.gz
+            echo "::warning::no published history at $url; chunk retries are skipped"
+            echo "unavailable" > wpt-history/UNAVAILABLE
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wpt-history
+          path: wpt-history/
+          retention-days: 3
 
   build-browser-wpt:
     name: "build: tinybrowser (wpt)"
@@ -223,6 +240,10 @@ jobs:
         with:
           name: wpt-manifest
           path: wpt-manifest
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-history
+          path: wpt-history
       - name: Shared manifest
         run: |
           if [[ -f wpt-manifest/MANIFEST.json ]]; then
@@ -243,6 +264,9 @@ jobs:
           last=$(( ${{ matrix.chunk }} * WPT_SHARDS_PER_CHUNK ))
           python3 tools/wpt/cli.py run in-process / \
             --fast-binary "$PWD/wpt-harness" \
+            --history "$PWD/wpt-history/history.jsonl.gz" \
+            --sha "$GITHUB_SHA" \
+            --wpt-revision "${{ steps.wpt.outputs.rev }}" \
             --jobs 1 \
             --workers 3 \
             --shards "$(( WPT_HARNESS_CHUNKS * WPT_SHARDS_PER_CHUNK ))" \
@@ -280,7 +304,7 @@ jobs:
 
   wpt-webdriver:
     name: "wpt: webdriver #${{ matrix.chunk }}"
-    needs: [wpt-plan, build-browser-wpt]
+    needs: [wpt-plan, wpt-build-tools, build-browser-wpt]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -306,6 +330,14 @@ jobs:
         with:
           name: wpt-manifest
           path: wpt-manifest
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-report-bin
+          path: bin
+      - uses: actions/download-artifact@v8
+        with:
+          name: wpt-history
+          path: wpt-history
       - name: Shared manifest
         run: |
           if [[ -f wpt-manifest/MANIFEST.json ]]; then
@@ -319,9 +351,10 @@ jobs:
           BINARY: ${{ github.workspace }}/tinybrowser-wpt
           REPORT: ${{ github.workspace }}/wpt-report-webdriver-${{ matrix.chunk }}.json
           RAW: ${{ github.workspace }}/wpt-report-webdriver-${{ matrix.chunk }}.raw.log
+          WPT_REPORT_BIN: ${{ github.workspace }}/bin/wpt-report
         run: |
           set -euo pipefail
-          chmod +x "$BINARY"
+          chmod +x "$BINARY" bin/wpt-report
           excludes=()
           for value in $WPT_EXCLUDE; do excludes+=("--exclude=$value"); done
           types=()
@@ -334,6 +367,9 @@ jobs:
             --exclude-in-process \
             --shard "${{ matrix.chunk }}" \
             --shards "$WPT_WEBDRIVER_CHUNKS" \
+            --history "$PWD/wpt-history/history.jsonl.gz" \
+            --sha "$GITHUB_SHA" \
+            --wpt-revision "${{ steps.wpt.outputs.rev }}" \
             -- \
             --no-manifest-update \
             --log-wptreport "$REPORT" \
