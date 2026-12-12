@@ -2469,6 +2469,7 @@ mod realm_tests {
         let worker_dir = Arc::new(crate::worker::WorkerDirectory::new(
             Arc::clone(&common),
             js_runtime.time_zone(),
+            crate::worker::WorkerHosting::Threads,
         ));
         let runtime = crate::js::FrameRuntime {
             common,

@@ -310,7 +310,12 @@ async fn run(
     stop: &Arc<Stop>,
     wake: Arc<Notify>,
 ) {
-    let mut session = Session::new(Arc::clone(stop), Arc::clone(&wake), client);
+    let mut session = Session::new(
+        Arc::clone(stop),
+        Arc::clone(&wake),
+        client,
+        renderer::WorkerHosting::Threads,
+    );
     let mut out = |message: FromRenderer| {
         let queue = message.queue();
         outbox.try_send(message, queue).is_ok()

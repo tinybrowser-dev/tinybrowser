@@ -91,13 +91,35 @@ const WORKER_HTML = `<!doctype html>
       if (event.data === "ping") { postMessage("pong"); return; }
       if (event.data === "timer") { setTimeout(() => postMessage("tick"), 0); return; }
       if (event.data === "fetch") {
-        fetch("/echo").then(
+        fetch(location.origin + "/echo").then(
           (response) => postMessage("status:" + response.status),
-          () => postMessage("fetch-error"),
+          (error) => postMessage("fetch-error:" + (error && error.message ? error.message : error)),
         );
         return;
       }
       if (event.data === "close") { self.close(); }
+      if (event.data === "import-http") {
+        try {
+          importScripts("https://example.test/imported.js");
+          postMessage("import:no-error");
+        } catch (error) {
+          postMessage("import:" + error.name + ":" +
+            (String(error.message).includes("610") ? "issue" : String(error.message)));
+        }
+        return;
+      }
+      if (event.data === "sync-xhr") {
+        try {
+          const xhr = new XMLHttpRequest();
+          xhr.open("GET", location.origin + "/echo", false);
+          xhr.send();
+          postMessage("sync:no-error");
+        } catch (error) {
+          postMessage("sync:" + error.name + ":" +
+            (String(error.message).includes("610") ? "issue" : String(error.message)));
+        }
+        return;
+      }
     };
   \`;
   const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
@@ -1656,6 +1678,42 @@ describe("live Wasm 0.9.0 surface", () => {
       }
     });
   });
+
+  // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — the cooperative surface cannot block its one thread on the network, so it names the feature and the tracking issue
+  test("a wasm worker rejects blocking network features with the issue link", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      try {
+        const navigation = await tab.navigate(`${live.baseUrl}${WORKER_PATH}`, {
+          waitUntil: "load",
+        });
+        expect(navigation.ok).toBe(true);
+        settle(tab);
+
+        tab.evaluate("window.__workerSend('import-http')");
+        expect(
+          await stepUntil(
+            tab,
+            "window.__workerEvents.join(',')",
+            (value) => value.startsWith("import:"),
+          ),
+        ).toBe("import:NetworkError:issue");
+
+        tab.evaluate("window.__workerSend('sync-xhr')");
+        expect(
+          await stepUntil(
+            tab,
+            "window.__workerEvents.join(',')",
+            (value) => value.includes("sync:"),
+          ),
+        ).toBe("import:NetworkError:issue,sync:NetworkError:issue");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
 });
 
 describe("live Wasm extensions", () => {
@@ -1741,22 +1799,38 @@ describe("live Wasm extensions", () => {
               }),
             ),
             "worker.js": encoder.encode(
-              'chrome.storage.local.set({ background: "ran" });\n' +
+              'importScripts("lib.js");\n' +
+                'chrome.storage.local.set({ background: __libLabel("ran") });\n' +
                 "chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {\n" +
                 '  sendResponse({ reply: "background:" + message });\n' +
                 "  return true;\n" +
                 "});\n",
             ),
+            "lib.js": encoder.encode(
+              'globalThis.__libLabel = (value) => "lib:" + value;\n',
+            ),
+            "dedicated.js": encoder.encode(
+              'importScripts("lib.js");\n' +
+                'onmessage = () => postMessage(__libLabel("worker"));\n',
+            ),
             "popup.html": encoder.encode(
-              "<!doctype html><title>Live Worker</title><script>\n" +
-                'window.__reply = "pending";\n' +
-                'chrome.runtime.sendMessage("ping").then((reply) =>\n' +
-                '  chrome.storage.local.get("background").then((state) => {\n' +
-                "    window.__reply = JSON.stringify({ reply, state });\n" +
-                "  }),\n" +
-                '  (error) => { window.__reply = "error:" + error.message; },\n' +
-                ");\n" +
-                "</script>",
+              '<!doctype html><title>Live Worker</title><script src="popup.js"></script>',
+            ),
+            "popup.js": encoder.encode(
+              'window.__reply = "pending";\n' +
+                'const workerReply = new Promise((resolve, reject) => {\n' +
+                '  const worker = new Worker("dedicated.js");\n' +
+                "  worker.onmessage = (event) => resolve(event.data);\n" +
+                '  worker.onerror = (event) => reject(new Error(event.message));\n' +
+                '  worker.postMessage("go");\n' +
+                "});\n" +
+                "Promise.all([\n" +
+                '  chrome.runtime.sendMessage("ping"),\n' +
+                '  chrome.storage.local.get("background"),\n' +
+                "  workerReply,\n" +
+                "]).then(([reply, state, workerReply]) => {\n" +
+                "  window.__reply = JSON.stringify({ reply, state, workerReply });\n" +
+                "}, (error) => { window.__reply = \"error:\" + error.message; });\n",
             ),
           },
         },
@@ -1778,7 +1852,8 @@ describe("live Wasm extensions", () => {
         );
         expect(JSON.parse(reply)).toEqual({
           reply: { reply: "background:ping" },
-          state: { background: "ran" },
+          state: { background: "lib:ran" },
+          workerReply: "lib:worker",
         });
         extension.uninstall();
       } finally {

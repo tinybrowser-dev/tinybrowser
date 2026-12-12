@@ -304,6 +304,28 @@ const MAX_GLOBAL_DIALS: usize = 32;
 const MAX_NAVIGATION_DIALS: usize = 8;
 const MAX_TAB_DIALS: usize = 8;
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — a served package file becomes the response a renderer sees
+fn extension_outcome(
+    request: &DialRequest,
+    served: crate::extension::ServedExtension,
+) -> DialOutcome {
+    DialOutcome {
+        status: 200,
+        status_text: "OK".to_owned(),
+        final_url: request.url.clone(),
+        final_method: request.method.clone(),
+        content_type: Some(served.content_type),
+        headers: served.headers,
+        body: ResponseBody::Bytes(served.body),
+        response_type: net::cors::ResponseType::Basic,
+        crossed_origin: served.crossed_origin,
+        redirect_count: 0,
+        cookies_stored: false,
+        referrer: None,
+        address_space: net::AddressSpace::Local,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TabNetworkHandle {
     dialer: Dialer,
@@ -1280,21 +1302,21 @@ impl TabNetworkHandle {
         if let Some(meta) = request_meta {
             self.emit_extension_response(meta, &request.url, &served.headers, &served.body);
         }
-        Ok(DialOutcome {
-            status: 200,
-            status_text: "OK".to_owned(),
-            final_url: request.url.clone(),
-            final_method: request.method.clone(),
-            content_type: Some(served.content_type),
-            headers: served.headers,
-            body: ResponseBody::Bytes(served.body),
-            response_type: net::cors::ResponseType::Basic,
-            crossed_origin: served.crossed_origin,
-            redirect_count: 0,
-            cookies_stored: false,
-            referrer: None,
-            address_space: net::AddressSpace::Local,
-        })
+        Ok(extension_outcome(request, served))
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — a synchronous extension import reads the same installed package with the same checks, without a network round trip.
+    pub(crate) fn extension_dial_sync(
+        &self,
+        request: &DialRequest,
+        initiator: &url::Origin,
+    ) -> Result<DialOutcome, DialFailure> {
+        let requester = crate::extension::ExtensionRequester::from_initiator(Some(initiator));
+        let served = self
+            .extensions
+            .serve(&request.url, &requester)
+            .map_err(|_| DialFailure::Cancelled)?;
+        Ok(extension_outcome(request, served))
     }
 
     fn emit_extension_response(

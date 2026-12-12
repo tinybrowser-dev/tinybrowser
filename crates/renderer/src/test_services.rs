@@ -148,6 +148,15 @@ pub(crate) struct NullServices {
     hanging_dial: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     held_scripts: Option<Arc<HeldScripts>>,
     clock: rt::Clock,
+    service_worker_events: Mutex<Vec<ServiceWorkerHostEvent>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceWorkerHostEvent {
+    ScriptLoaded { worker: u64, loaded: bool },
+    InstallFinished { worker: u64, success: bool },
+    ActivateFinished { worker: u64 },
+    Stopped { worker: u64 },
 }
 
 impl NullServices {
@@ -182,6 +191,13 @@ impl NullServices {
             held_scripts: Some(held),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn service_worker_events(&self) -> Vec<ServiceWorkerHostEvent> {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn opening_local_window(
@@ -594,13 +610,33 @@ impl ServiceWorkerHost for NullServices {
 
     fn post_client_message(&self, _worker: u64, _client: &ClientId, _data: &str) {}
 
-    fn service_worker_script_loaded(&self, _worker: u64, _loaded: bool) {}
+    fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ServiceWorkerHostEvent::ScriptLoaded { worker, loaded });
+    }
 
-    fn service_worker_install_finished(&self, _worker: u64, _success: bool) {}
+    fn service_worker_install_finished(&self, worker: u64, success: bool) {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ServiceWorkerHostEvent::InstallFinished { worker, success });
+    }
 
-    fn service_worker_activate_finished(&self, _worker: u64) {}
+    fn service_worker_activate_finished(&self, worker: u64) {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ServiceWorkerHostEvent::ActivateFinished { worker });
+    }
 
-    fn service_worker_worker_stopped(&self, _worker: u64) {}
+    fn service_worker_worker_stopped(&self, worker: u64) {
+        self.service_worker_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ServiceWorkerHostEvent::Stopped { worker });
+    }
 
     fn service_worker_extension_dispatched(&self, _worker: u64) {}
 }

@@ -2022,6 +2022,86 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .expect("page script");
 }
 
+fn write_import_scripts_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Import Scripts Extension", "version": "1.0",
+            "permissions": ["storage"],
+            "background": {"service_worker": "background.js"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(root.join("lib.js"), b"self.__lib = (self.__lib || 0) + 1;").expect("lib");
+    std::fs::write(
+        root.join("background.js"),
+        b"importScripts('lib.js');\nchrome.storage.local.set({background: self.__lib});",
+    )
+    .expect("background");
+    std::fs::write(
+        root.join("dedicated.js"),
+        b"importScripts('lib.js');\nonmessage = () => postMessage(self.__lib);",
+    )
+    .expect("dedicated");
+    std::fs::write(
+        root.join("page.html"),
+        b"<!doctype html><title>import scripts page</title><script src=\"page.js\"></script>",
+    )
+    .expect("page");
+    std::fs::write(
+        root.join("page.js"),
+        br"(async () => {
+  try {
+    const worker = new Worker('dedicated.js');
+    const reply = await new Promise((resolve, reject) => {
+      worker.onmessage = (event) => resolve(event.data);
+      worker.onerror = (event) => reject(new Error(event.message));
+      worker.postMessage('go');
+    });
+    const state = await chrome.storage.local.get('background');
+    document.title = 'reply:' + JSON.stringify({reply, state});
+  } catch (error) {
+    document.title = 'error:' + String(error && error.message ? error.message : error);
+  }
+})();",
+    )
+    .expect("page script");
+}
+
+// https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-importscripts — an extension worker imports a packaged script from the installed extension without a network round trip
+#[test]
+fn an_extension_worker_imports_a_packaged_script() {
+    let mut fixture = Fixture::new("tinybrowser-extension-import-scripts");
+    let root = fixture.data().join("import-scripts-extension");
+    write_import_scripts_extension(&root);
+    fixture.spawn_daemon_args(&["--extension-test-api"], &[]);
+    let _ = fixture.wait_json();
+    let id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            root.to_str().expect("utf8 path"),
+            "--grant-declared",
+        ],
+    ));
+    let mut client = fixture.connect();
+    let session = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let reply = wait_for_title(&mut client, &session, "reply:");
+    assert_eq!(
+        reply,
+        json!({"reply": 1, "state": {"background": 1}}),
+        "the dedicated worker and the background worker each imported the packaged script"
+    );
+    drop(client);
+    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+}
+
 fn service_worker_targets(client: &mut cdp::Client) -> Vec<String> {
     client
         .call("Target.getTargets", &json!({}), None)

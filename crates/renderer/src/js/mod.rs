@@ -69,6 +69,13 @@ const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(20);
 const JS_INTERRUPT_POLLS_PER_MS: u64 = 50;
 pub const TURN_SCRIPT_BUDGET: Duration = Duration::from_secs(45);
 
+// https://github.com/tinybrowser-dev/tinybrowser/issues/610 — cooperative hosting runs every worker on the one thread that must answer a synchronous network call, so such a call cannot make progress there.
+const BLOCKING_NETWORK_ISSUE: &str = "https://github.com/tinybrowser-dev/tinybrowser/issues/610";
+
+fn unsupported_blocking_network(feature: &str) -> String {
+    format!("{feature} is not supported by the wasm surface; see {BLOCKING_NETWORK_ISSUE}")
+}
+
 #[derive(Clone, Copy)]
 enum MicrotaskCheckpoint {
     Perform,
@@ -1250,6 +1257,22 @@ impl JsRealm {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
+    pub(crate) fn deliver_worker_message(
+        &self,
+        payload: &str,
+        ports: &[u64],
+    ) -> Result<(), JsError> {
+        let ports = ports.to_vec();
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let deliver: Function = bridge::object(&ctx)?.get("__tbWorkerDeliverMessage")?;
+                deliver.call::<_, ()>((payload, ports))?;
+                Ok(())
+            })
+        })
+    }
+
     pub(crate) fn deliver_worker_error(
         &self,
         worker: u64,
@@ -2285,67 +2308,11 @@ impl JsRealm {
         let import_world = world.clone();
         bridge::object(ctx)?.set(
             "__tbImportScripts",
-            Func::from(move |url: String| -> Option<String> {
-                let parsed = url::Url::parse(&url).ok()?;
-                let body = if parsed.scheme() == "data" {
-                    let (content_type, body) = crate::engine::decode_data_url_bounded(&url)?;
-                    if !crate::sniff::extract_mime_type(&content_type)
-                        .is_some_and(|mime| mime.is_javascript())
-                    {
-                        return None;
-                    }
-                    body
-                } else {
-                    if !matches!(
-                        parsed.scheme(),
-                        "http" | "https" | web_origin::EXTENSION_SCHEME
-                    ) {
-                        return None;
-                    }
-                    let world = import_world.borrow();
-                    let partition_key = world.partition_key();
-                    let doc = world.doc();
-                    let mut dial = DialRequest::new(
-                        RequestPolicy::ClassicScript { crossorigin: None },
-                        &parsed,
-                        &doc.origin,
-                    );
-                    // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
-                    dial.user_prompts = false;
-                    dial.partition_key = partition_key;
-                    dial.referrer = ReferrerRequest::Client {
-                        url: doc.referrer_url.clone(),
-                    };
-                    dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
-                    drop(doc);
-                    dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
-                    let Ok(outcome) = world
-                        .runtime
-                        .services
-                        .dial_blocking(dial, Duration::from_secs(30))
-                    else {
-                        return None;
-                    };
-                    if !(200..300).contains(&outcome.status) {
-                        return None;
-                    }
-                    if let Some(content_type) = &outcome.content_type
-                        && !crate::sniff::extract_mime_type(content_type)
-                            .is_some_and(|mime| mime.is_javascript())
-                    {
-                        return None;
-                    }
-                    match outcome.body {
-                        crate::protocol::ResponseBody::Bytes(body) => body,
-                        crate::protocol::ResponseBody::Streamed(_)
-                        | crate::protocol::ResponseBody::Undecodable => return None,
-                    }
-                };
-                // https://infra.spec.whatwg.org/#utf-8-decode
-                let source = String::from_utf8_lossy(&body);
-                let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
-                Some(source.to_owned())
-            }),
+            Func::from(
+                move |ctx: Ctx<'_>, url: String| -> rquickjs::Result<Option<String>> {
+                    resolve_imported_script(&ctx, &import_world, &url)
+                },
+            ),
         )?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
         bridge::object(ctx)?.set(
@@ -4000,6 +3967,25 @@ fn install_sync_fetch(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), J
                   headers: Vec<Vec<String>>,
                   options: Object<'_>,
                   timeout_ms: f64| {
+                // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — a cooperative surface cannot block its only thread on the network.
+                if let Ok(parsed) = url::Url::parse(&url)
+                    && matches!(parsed.scheme(), "http" | "https")
+                    && !sync_world
+                        .borrow()
+                        .runtime
+                        .worker_dir
+                        .hosting()
+                        .allows_blocking_network()
+                {
+                    return Err(bindings::throw_dom(
+                        options.ctx(),
+                        "NetworkError",
+                        &unsupported_blocking_network(&format!(
+                            "synchronous XMLHttpRequest to {}: URLs",
+                            parsed.scheme()
+                        )),
+                    ));
+                }
                 let headers = header_pairs(headers)?;
                 let method = net::Method::parse(&method)
                     .map_err(|_| rquickjs::Error::new_from_js("method", "HTTP method"))?;
@@ -4036,6 +4022,94 @@ fn install_sync_fetch(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), J
         ),
     )?;
     Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
+fn resolve_imported_script(
+    ctx: &Ctx<'_>,
+    import_world: &Rc<RefCell<World>>,
+    url: &str,
+) -> rquickjs::Result<Option<String>> {
+    let Some(parsed) = url::Url::parse(url).ok() else {
+        return Ok(None);
+    };
+    let body = if parsed.scheme() == "data" {
+        let Some((content_type, body)) = crate::engine::decode_data_url_bounded(url) else {
+            return Ok(None);
+        };
+        if !crate::sniff::extract_mime_type(&content_type).is_some_and(|mime| mime.is_javascript())
+        {
+            return Ok(None);
+        }
+        body
+    } else {
+        if !matches!(
+            parsed.scheme(),
+            "http" | "https" | web_origin::EXTENSION_SCHEME
+        ) {
+            return Ok(None);
+        }
+        let world = import_world.borrow();
+        // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — an http(s) import needs a network round trip the cooperative surface cannot make.
+        if parsed.scheme() != web_origin::EXTENSION_SCHEME
+            && !world.runtime.worker_dir.hosting().allows_blocking_network()
+        {
+            return Err(bindings::throw_dom(
+                ctx,
+                "NetworkError",
+                &unsupported_blocking_network(&format!(
+                    "importScripts of {}: URLs",
+                    parsed.scheme()
+                )),
+            ));
+        }
+        let partition_key = world.partition_key();
+        let doc = world.doc();
+        let mut dial = DialRequest::new(
+            RequestPolicy::ClassicScript { crossorigin: None },
+            &parsed,
+            &doc.origin,
+        );
+        // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+        dial.user_prompts = false;
+        dial.partition_key = partition_key;
+        dial.referrer = ReferrerRequest::Client {
+            url: doc.referrer_url.clone(),
+        };
+        dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
+        drop(doc);
+        dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension import is answered from the installed package on the host thread, without a network round trip.
+        let outcome = if parsed.scheme() == web_origin::EXTENSION_SCHEME {
+            world.runtime.services.dial_sync(dial)
+        } else {
+            world
+                .runtime
+                .services
+                .dial_blocking(dial, Duration::from_secs(30))
+        };
+        let Ok(outcome) = outcome else {
+            return Ok(None);
+        };
+        if !(200..300).contains(&outcome.status) {
+            return Ok(None);
+        }
+        if let Some(content_type) = &outcome.content_type
+            && !crate::sniff::extract_mime_type(content_type)
+                .is_some_and(|mime| mime.is_javascript())
+        {
+            return Ok(None);
+        }
+        match outcome.body {
+            crate::protocol::ResponseBody::Bytes(body) => body,
+            crate::protocol::ResponseBody::Streamed(_)
+            | crate::protocol::ResponseBody::Undecodable => return Ok(None),
+        }
+    };
+    // https://infra.spec.whatwg.org/#utf-8-decode
+    let source = String::from_utf8_lossy(&body);
+    let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    Ok(Some(source.to_owned()))
 }
 
 fn header_pairs(headers: Vec<Vec<String>>) -> rquickjs::Result<Vec<(String, String)>> {
