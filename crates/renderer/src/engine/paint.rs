@@ -35,11 +35,19 @@ impl Engine {
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — "the content navigable's content document is rendered in the iframe's content box". The child document belongs to the frame tree, not to the parent's Blitz sub-document slot, so the paint scene is assembled from both trees before the parent is painted.
     pub(crate) fn sub_document_scenes(&self, root: FrameId, scale: f64) -> SubDocumentScenes {
         let order = self.sub_document_paint_order(root);
+        let mut scales = HashMap::new();
+        scales.insert(root, scale);
+        // https://drafts.csswg.org/css-viewport/#effective-zoom — a document lays out in unscaled CSS pixels, and the zoom of every frame element above it magnifies its scene, so the scale is the product along the frame chain.
+        for &(parent, child, container) in &order {
+            let parent_scale = scales.get(&parent).copied().unwrap_or(scale);
+            let child_scale =
+                parent_scale * f64::from(self.frame_container_zoom(parent, container));
+            scales.insert(child, child_scale);
+        }
         let mut scenes = HashMap::new();
-        for (parent, child, container) in order {
-            // https://drafts.csswg.org/css-viewport/#effective-zoom — the child lays out in unscaled CSS pixels, so the effective zoom of the embedding element is applied when its scene is composited.
-            let scale = scale * f64::from(self.frame_container_zoom(parent, container));
-            let Some(scene) = self.paint_sub_document_scene(child, scale, &scenes) else {
+        for (parent, child, container) in order.into_iter().rev() {
+            let child_scale = scales.get(&child).copied().unwrap_or(scale);
+            let Some(scene) = self.paint_sub_document_scene(child, child_scale, &scenes) else {
                 continue;
             };
             scenes.insert((parent, container.node), scene);
@@ -58,7 +66,7 @@ impl Engine {
         frames
     }
 
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a nested document is painted before the document that embeds it, so its scene is ready when the parent paint asks for it.
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a nested document is painted before the document that embeds it, so walking the frame tree from the root and reversing visits every child before its parent.
     fn sub_document_paint_order(
         &self,
         root: FrameId,
@@ -124,7 +132,7 @@ fn collect_contained_frames(
         let Some(container) = tree.container(child) else {
             continue;
         };
-        collect_contained_frames(tree, child, order);
         order.push((parent, child, container));
+        collect_contained_frames(tree, child, order);
     }
 }

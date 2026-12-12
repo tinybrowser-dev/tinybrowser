@@ -8044,6 +8044,67 @@ mod paint_tests {
         );
     }
 
+    // https://dom.spec.whatwg.org/#concept-shadow-root — a frame element is painted from its own box wherever it sits, including inside a shadow tree.
+    #[test]
+    fn iframe_in_a_shadow_root_paints_into_the_content_box() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body style=\"margin:0;background:rgb(0,200,0)\">\
+             <script>\
+             const host = document.createElement('div');\
+             document.body.appendChild(host);\
+             const shadow = host.attachShadow({mode: 'open'});\
+             const frame = document.createElement('iframe');\
+             frame.style.cssText = 'display:block;border:0;width:40px;height:40px;margin:10px';\
+             frame.srcdoc = \"<!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\";\
+             shadow.appendChild(frame);\
+             </script></body>",
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 80, 60);
+        assert_eq!(
+            pixel(&image, 30, 30),
+            [200, 0, 0, 255],
+            "the shadow tree's iframe paints its content document"
+        );
+        assert_eq!(
+            pixel(&image, 60, 30),
+            [0, 200, 0, 255],
+            "outside the iframe the parent document paints"
+        );
+    }
+
+    // https://drafts.csswg.org/css-viewport/#effective-zoom — the effective zoom of a frame element multiplies into every nested document, not only the document that contains the element.
+    #[test]
+    fn nested_iframes_inherit_the_outer_zoom() {
+        let mut engine = engine();
+        let child = "<!doctype html><body style='margin:0'>\
+             <iframe style='border:0;width:20px;height:20px' srcdoc=\"\
+             <!doctype html><body style='margin:0;background:rgb(200,0,0)'></body>\"></iframe>\
+             </body>";
+        mount(
+            &mut engine,
+            &format!(
+                "<!doctype html><body style=\"margin:0\">\
+                 <iframe style=\"border:0;width:50px;height:50px;zoom:2\" srcdoc=\"{}\"></iframe></body>",
+                child.replace('"', "&quot;")
+            ),
+        );
+        settle(&mut engine);
+        let image = screenshot(&mut engine, 120, 120);
+        assert_eq!(
+            pixel(&image, 35, 35),
+            [200, 0, 0, 255],
+            "the inner document's scene is magnified by the outer frame's zoom"
+        );
+        assert_eq!(
+            pixel(&image, 45, 45),
+            [255, 255, 255, 255],
+            "the inner scene is still clipped to the inner frame's box"
+        );
+    }
+
     // https://drafts.csswg.org/css-viewport/#effective-zoom — a zoomed iframe lays its child out in unscaled CSS pixels and magnifies the painted scene.
     #[test]
     fn zoomed_iframe_scales_the_child_scene() {
