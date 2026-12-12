@@ -1248,7 +1248,7 @@ impl TabStatus {
     clippy::struct_excessive_bools,
     reason = "the Tab type mirrors the Chrome wire shape, whose state flags are independent booleans"
 )]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tab {
     pub id: i64,
     pub index: i64,
@@ -1844,7 +1844,7 @@ pub struct MessageSender {
     pub id: ExtensionId,
     pub url: Option<String>,
     pub origin: Option<String>,
-    pub tab: Option<u64>,
+    pub tab: Option<Tab>,
     pub frame_id: Option<u64>,
 }
 
@@ -2557,12 +2557,8 @@ impl MessageSender {
         if let Some(origin) = &self.origin {
             object.insert("origin".to_owned(), StructuredValue::String(origin.clone()));
         }
-        if let Some(tab) = self.tab {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a tab id is far below the 2^53 a JavaScript number represents exactly"
-            )]
-            object.insert("tab".to_owned(), StructuredValue::Number(tab as f64));
+        if let Some(tab) = &self.tab {
+            object.insert("tab".to_owned(), tab.to_structured());
         }
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — a message from a content script names the frame it ran in.
         if let Some(frame_id) = self.frame_id {

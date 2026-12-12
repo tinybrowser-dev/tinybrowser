@@ -16,11 +16,25 @@ pub(crate) struct ExtensionEventHub {
     listeners: Mutex<BTreeMap<u64, Listener>>,
 }
 
+// https://developer.chrome.com/docs/extensions/develop/concepts/messaging — an extension page or worker and a content script are different receivers: runtime.sendMessage reaches only the extension's own contexts, tabs.sendMessage only the content scripts of one tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionListenerKind {
+    ExtensionContext,
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a content-script listener belongs to the tab its assignment hosts, so the browser addresses one tab.
+    ContentScript { tab: Option<TabId> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Receivers {
+    Every,
+    ExtensionContexts,
+    ContentScriptsInTab(TabId),
+}
+
 struct Listener {
     extension: ExtensionId,
     assignment: RendererAssignmentId,
-    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a content-script listener belongs to the tab its assignment hosts, so the browser addresses one tab.
-    tab: Option<TabId>,
+    kind: ExtensionListenerKind,
     sink: ExtensionEventSink,
 }
 
@@ -44,7 +58,7 @@ impl ExtensionEventHub {
         self: &Arc<Self>,
         extension: ExtensionId,
         assignment: RendererAssignmentId,
-        tab: Option<TabId>,
+        kind: ExtensionListenerKind,
         sink: ExtensionEventSink,
     ) -> ExtensionEventSubscription {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -56,7 +70,7 @@ impl ExtensionEventHub {
                 Listener {
                     extension,
                     assignment,
-                    tab,
+                    kind,
                     sink,
                 },
             );
@@ -80,7 +94,17 @@ impl ExtensionEventHub {
         source: Option<RendererAssignmentId>,
         event: &ExtensionApiEvent,
     ) -> usize {
-        self.deliver_filtered(extension, source, None, None, event)
+        self.deliver_filtered(extension, source, Receivers::Every, None, event)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — the message reaches every frame of the extension except the sender's, and never a content script.
+    pub(crate) fn broadcast_to_extension_contexts(
+        &self,
+        extension: ExtensionId,
+        source: Option<RendererAssignmentId>,
+        event: &ExtensionApiEvent,
+    ) -> usize {
+        self.deliver_filtered(extension, source, Receivers::ExtensionContexts, None, event)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — the event reaches only the contexts of the tab addressed, and only the frame the caller named.
@@ -91,7 +115,13 @@ impl ExtensionEventHub {
         frame: Option<renderer::FrameId>,
         event: &ExtensionApiEvent,
     ) -> usize {
-        self.deliver_filtered(extension, None, Some(tab), frame, event)
+        self.deliver_filtered(
+            extension,
+            None,
+            Receivers::ContentScriptsInTab(tab),
+            frame,
+            event,
+        )
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api — an API reply settles the exact context that awaited it.
@@ -115,7 +145,7 @@ impl ExtensionEventHub {
         &self,
         extension: ExtensionId,
         source: Option<RendererAssignmentId>,
-        tab: Option<TabId>,
+        receivers: Receivers,
         frame: Option<renderer::FrameId>,
         event: &ExtensionApiEvent,
     ) -> usize {
@@ -133,7 +163,19 @@ impl ExtensionEventHub {
                 if Some(listener.assignment) == source {
                     continue;
                 }
-                if tab.is_some() && listener.tab != tab {
+                let receives = match (receivers, listener.kind) {
+                    (Receivers::Every, _)
+                    | (Receivers::ExtensionContexts, ExtensionListenerKind::ExtensionContext) => true,
+                    (
+                        Receivers::ContentScriptsInTab(tab),
+                        ExtensionListenerKind::ContentScript { tab: hosted },
+                    ) => hosted == Some(tab),
+                    (Receivers::ExtensionContexts, ExtensionListenerKind::ContentScript { .. })
+                    | (Receivers::ContentScriptsInTab(_), ExtensionListenerKind::ExtensionContext) => {
+                        false
+                    }
+                };
+                if !receives {
                     continue;
                 }
                 delivered += 1;

@@ -56,6 +56,8 @@ pub struct MatchPattern {
     path: String,
     matching_path: Vec<Glob>,
     raw_path: Vec<Glob>,
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.h — valid_schemes_: the schemes the pattern was parsed for, which bound what <all_urls> and * match.
+    valid_schemes: &'static [&'static str],
     source: String,
 }
 
@@ -69,7 +71,10 @@ impl MatchPattern {
         Self::parse_allowing(value, &CONTENT_SCRIPT_SCHEMES)
     }
 
-    fn parse_allowing(value: &str, schemes: &[&str]) -> Result<Self, MatchPatternError> {
+    fn parse_allowing(
+        value: &str,
+        schemes: &'static [&'static str],
+    ) -> Result<Self, MatchPatternError> {
         if value == ALL_URLS {
             return Ok(Self {
                 scheme: Scheme::AllUrls,
@@ -79,6 +84,7 @@ impl MatchPattern {
                 path: "/*".to_owned(),
                 matching_path: compile_glob("/*"),
                 raw_path: compile_glob("/*"),
+                valid_schemes: schemes,
                 source: value.to_owned(),
             });
         }
@@ -149,6 +155,7 @@ impl MatchPattern {
             path,
             matching_path,
             raw_path,
+            valid_schemes: schemes,
             source: value.to_owned(),
         })
     }
@@ -187,8 +194,59 @@ impl MatchPattern {
         self.path_matches(&path)
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.cc — URLPattern::Contains: every URL the other pattern matches, this one matches too.
+    #[must_use]
+    pub fn contains(&self, other: &Self) -> bool {
+        if self.scheme == Scheme::AllUrls
+            && other
+                .valid_schemes
+                .iter()
+                .all(|scheme| self.valid_schemes.contains(scheme))
+        {
+            return true;
+        }
+        other
+            .explicit_schemes()
+            .iter()
+            .all(|scheme| self.scheme_matches(scheme))
+            && self.host_contains(other.host.as_deref().unwrap_or_default())
+            && (!other.match_subdomains || self.match_subdomains)
+            && (self.port == Port::Any || self.port == other.port)
+            && self.path_matches(other.path.strip_suffix('*').unwrap_or(&other.path))
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.cc — GetExplicitSchemes: a wildcard scheme stands for http and https, and <all_urls> for every valid scheme.
+    fn explicit_schemes(&self) -> Vec<&'static str> {
+        match self.scheme {
+            Scheme::AllUrls => self.valid_schemes.to_vec(),
+            Scheme::Wildcard => ["http", "https"]
+                .into_iter()
+                .filter(|scheme| self.valid_schemes.contains(scheme))
+                .collect(),
+            Scheme::Literal(scheme) => vec![scheme],
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.cc — MatchesHost(const std::string&): the other pattern's host is a subdomain of this one, or this one names every host.
+    fn host_contains(&self, test: &str) -> bool {
+        let host = self.host.as_deref().unwrap_or_default();
+        if test == host {
+            return true;
+        }
+        if !self.match_subdomains {
+            return false;
+        }
+        if host.is_empty() {
+            return true;
+        }
+        test.len() > host.len()
+            && test.ends_with(host)
+            && test.as_bytes()[test.len() - host.len() - 1] == b'.'
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.cc — MatchesScheme: a scheme outside valid_schemes_ never matches.
     fn scheme_matches(&self, scheme: &str) -> bool {
-        if !VALID_SCHEMES.contains(&scheme) {
+        if !self.valid_schemes.contains(&scheme) {
             return false;
         }
         match self.scheme {
@@ -448,6 +506,29 @@ mod tests {
             .matches(&url(value))
     }
 
+    fn contains(outer: &str, inner: &str) -> bool {
+        MatchPattern::parse(outer)
+            .expect("outer pattern")
+            .contains(&MatchPattern::parse(inner).expect("inner pattern"))
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern_unittest.cc — the Contains cases
+    #[test]
+    fn a_pattern_contains_the_patterns_it_covers() {
+        assert!(contains("<all_urls>", "*://*.site.test/*"));
+        assert!(contains("<all_urls>", "file:///tmp/*"));
+        assert!(contains("*://*/*", "https://a.test/*"));
+        assert!(contains("*://*/*", "*://*.site.test/*"));
+        assert!(!contains("*://*/*", "file:///tmp/*"));
+        assert!(contains("https://*.a.test/*", "https://b.a.test/x/*"));
+        assert!(contains("https://*.a.test/*", "https://a.test/*"));
+        assert!(!contains("https://a.test/*", "https://*.a.test/*"));
+        assert!(!contains("https://a.test/x/*", "https://a.test/*"));
+        assert!(!contains("https://a.test:8080/*", "https://a.test/*"));
+        assert!(contains("https://a.test/*", "https://a.test:8080/*"));
+        assert!(!contains("https://*.site.test/*", "*://*.site.test/*"));
+    }
+
     #[test]
     fn wildcard_scheme_matches_http_and_https_only() {
         assert!(matches("http://*/*", "http://example.com/"));
@@ -476,6 +557,20 @@ mod tests {
         assert!(pattern.matches(&url("https://example.com/x")));
         assert!(pattern.matches(&url("file:///tmp/x")));
         assert!(!pattern.matches(&url("blob:https://example.com/id")));
+        assert!(pattern.matches(&url("chrome-extension://abc/popup.html")));
+    }
+
+    #[test]
+    fn a_content_script_pattern_matches_only_user_script_schemes() {
+        let pattern = MatchPattern::parse_content_script("<all_urls>").expect("pattern");
+        assert!(pattern.matches(&url("https://example.com/x")));
+        assert!(pattern.matches(&url("file:///tmp/x")));
+        assert!(!pattern.matches(&url("chrome-extension://abc/popup.html")));
+        assert!(!pattern.matches(&url("chrome://settings/")));
+        assert!(!pattern.matches(&url("ws://example.com/")));
+        let host = MatchPattern::parse("<all_urls>").expect("pattern");
+        assert!(host.contains(&pattern));
+        assert!(!pattern.contains(&host));
     }
 
     #[test]

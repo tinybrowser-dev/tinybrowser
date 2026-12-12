@@ -169,6 +169,8 @@ pub(crate) struct ExtensionApi {
     actions: ExtensionActionState,
     // https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — invoking the action grants one tab's origin until that tab navigates elsewhere.
     active_tabs: Mutex<BTreeMap<(ExtensionId, TabId), String>>,
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a sender in a tab carries that tab, read from the browser registry attached after the context opens.
+    tabs: std::sync::OnceLock<TabRegistry>,
 }
 
 impl Drop for ExtensionApi {
@@ -229,6 +231,7 @@ impl ExtensionApi {
             test_events,
             actions: ExtensionActionState::default(),
             active_tabs: Mutex::new(BTreeMap::new()),
+            tabs: std::sync::OnceLock::new(),
         });
         api.spawn_alarm_loop();
         Ok(api)
@@ -403,6 +406,7 @@ impl ExtensionApi {
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#events — every installed extension receives the change it is allowed to read.
     pub(crate) fn attach_tabs(self: &Arc<Self>, tabs: &TabRegistry) {
+        let _ = self.tabs.set(tabs.clone());
         let api = Arc::downgrade(self);
         let mut changes = tabs.changes();
         rt::spawn(async move {
@@ -655,6 +659,29 @@ impl ExtensionApi {
         event: &ExtensionApiEvent,
     ) -> usize {
         let delivered = self.hub.broadcast(extension, source, event);
+        delivered + self.dispatch_to_worker(extension, source, event)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — runtime.sendMessage and runtime.connect reach the extension's pages and worker, never its content scripts.
+    fn broadcast_to_extension_contexts(
+        &self,
+        extension: ExtensionId,
+        source: Option<RendererAssignmentId>,
+        event: &ExtensionApiEvent,
+    ) -> usize {
+        let delivered = self
+            .hub
+            .broadcast_to_extension_contexts(extension, source, event);
+        delivered + self.dispatch_to_worker(extension, source, event)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — an extension service worker is a receiver even while stopped when its last run listened for the event.
+    fn dispatch_to_worker(
+        &self,
+        extension: ExtensionId,
+        source: Option<RendererAssignmentId>,
+        event: &ExtensionApiEvent,
+    ) -> usize {
         // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — install and update start the worker to deliver onInstalled even though it has registered no listener yet
         let install_bootstrap = matches!(
             event,
@@ -663,15 +690,9 @@ impl ExtensionApi {
         // https://developer.chrome.com/docs/extensions/reference/api/scripting — a pending result settles a promise the running worker is awaiting, so it is not gated on a registered listener.
         let pending_result = matches!(event, ExtensionApiEvent::Scripting(_));
         let listens = install_bootstrap || pending_result || self.worker_listens(extension, event);
-        match self.worker_broker() {
-            Some(broker) => {
-                delivered
-                    + usize::from(
-                        broker.dispatch_extension_event(extension, source, event, listens),
-                    )
-            }
-            None => delivered,
-        }
+        self.worker_broker().map_or(0, |broker| {
+            usize::from(broker.dispatch_extension_event(extension, source, event, listens))
+        })
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — a listener added in the worker's top-level run is saved so the next event can wake it
@@ -1590,11 +1611,11 @@ impl ExtensionApi {
         message: StructuredValue,
         options: &TabMessageOptions,
     ) -> ExtensionApiReply {
-        let Some(package) = self.registry.package(caller.extension) else {
+        if self.registry.package(caller.extension).is_none() {
             return ExtensionApiReply::Error {
                 message: "Extension context invalidated.".to_owned(),
             };
-        };
+        }
         let Ok(raw) = u64::try_from(tab_id) else {
             return ExtensionApiReply::Error {
                 message: format!("No tab with id: {tab_id}."),
@@ -1606,7 +1627,7 @@ impl ExtensionApi {
         let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::Message {
             request_id,
             message,
-            sender: Self::sender(caller, &package),
+            sender: self.sender(caller),
         });
         let delivered = self
             .hub
@@ -1640,11 +1661,11 @@ impl ExtensionApi {
         frame_id: Option<u64>,
         _document_id: Option<String>,
     ) -> ExtensionApiReply {
-        let Some(package) = self.registry.package(caller.extension) else {
+        if self.registry.package(caller.extension).is_none() {
             return ExtensionApiReply::Error {
                 message: "Extension context invalidated.".to_owned(),
             };
-        };
+        }
         let Ok(raw) = u64::try_from(tab_id) else {
             return ExtensionApiReply::Error {
                 message: format!("No tab with id: {tab_id}."),
@@ -1685,7 +1706,7 @@ impl ExtensionApi {
         let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::PortConnect {
             endpoint: target,
             name,
-            sender: Self::sender(caller, &package),
+            sender: self.sender(caller),
         });
         let delivered = self
             .hub
@@ -2291,18 +2312,19 @@ impl ExtensionApi {
         caller: &ExtensionCaller,
         message: StructuredValue,
     ) -> ExtensionApiReply {
-        let Some(package) = self.registry.package(caller.extension) else {
+        if self.registry.package(caller.extension).is_none() {
             return ExtensionApiReply::Error {
                 message: "Extension context invalidated.".to_owned(),
             };
-        };
+        }
         let request_id = self.next_id();
         let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::Message {
             request_id,
             message,
-            sender: Self::sender(caller, &package),
+            sender: self.sender(caller),
         });
-        let delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
+        let delivered =
+            self.broadcast_to_extension_contexts(caller.extension, Some(caller.assignment), &event);
         if delivered == 0 {
             return ExtensionApiReply::Error {
                 message: "Could not establish connection. Receiving end does not exist.".to_owned(),
@@ -2397,11 +2419,11 @@ impl ExtensionApi {
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-connect — the source port and one target port share a connection; the target endpoint reaches every context that has an onConnect listener.
     fn connect(&self, caller: &ExtensionCaller, name: Option<String>) -> ExtensionApiReply {
-        let Some(package) = self.registry.package(caller.extension) else {
+        if self.registry.package(caller.extension).is_none() {
             return ExtensionApiReply::Error {
                 message: "Extension context invalidated.".to_owned(),
             };
-        };
+        }
         let source = self.next_id();
         let target = self.next_id();
         let connection = self.next_id();
@@ -2435,9 +2457,10 @@ impl ExtensionApi {
         let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::PortConnect {
             endpoint: target,
             name,
-            sender: Self::sender(caller, &package),
+            sender: self.sender(caller),
         });
-        let delivered = self.broadcast(caller.extension, Some(caller.assignment), &event);
+        let delivered =
+            self.broadcast_to_extension_contexts(caller.extension, Some(caller.assignment), &event);
         if delivered == 0 {
             self.disconnect_port(source);
         }
@@ -2503,7 +2526,14 @@ impl ExtensionApi {
         let _delivered = self.broadcast(extension, None, &event);
     }
 
-    fn sender(caller: &ExtensionCaller, _package: &ExtensionPackage) -> MessageSender {
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — `tab` is the sending tab as a tabs.Tab, absent for a worker, an action popup, or an offscreen document.
+    fn sender(&self, caller: &ExtensionCaller) -> MessageSender {
+        let tab = caller
+            .tab
+            .map(TabId::new)
+            .filter(|tab| self.actions.tied_tab(*tab).is_none())
+            .and_then(|tab| self.tabs.get()?.snapshot(tab))
+            .map(|snapshot| self.tab_view(caller.extension, &snapshot));
         MessageSender {
             id: caller.extension,
             url: caller.url.clone(),
@@ -2512,7 +2542,7 @@ impl ExtensionApi {
                 .as_deref()
                 .and_then(|url| Url::parse(url).ok())
                 .map(|url| web_origin::serialize(&web_origin::from_url(&url))),
-            tab: caller.tab,
+            tab,
             frame_id: caller.frame,
         }
     }
@@ -2949,7 +2979,7 @@ impl ExtensionApi {
         }
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api/permissions#method-request — a page may only ask for what optional_permissions declares, and the embedder decides whether to grant it.
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/permissions/permissions_api.cc — PermissionsRequestFunction::Run: a request names only what the manifest declares, required host permissions included, and answers true without a prompt when everything it names is already active.
     fn request_permissions(
         &self,
         extension: ExtensionId,
@@ -2977,45 +3007,60 @@ impl ExtensionApi {
                 message: "Invalid origin pattern.".to_owned(),
             };
         };
-        if !api
-            .iter()
-            .all(|permission| manifest.optional_permissions.api.contains(permission))
-            || !origins.iter().all(|origin| {
-                manifest
-                    .optional_host_permissions
-                    .hosts
-                    .iter()
-                    .any(|declared| declared == origin)
-            })
-        {
+        let unpacked = unpack_requested_permissions(manifest, api, origins);
+        if unpacked.unlisted {
             return ExtensionApiReply::Error {
                 message: "Only permissions specified in the manifest may be requested.".to_owned(),
             };
         }
-        if api.is_empty() && origins.is_empty() {
+        let new_api: BTreeSet<Permission> = unpacked
+            .optional_api
+            .into_iter()
+            .filter(|permission| !stored.granted.allows_api(*permission))
+            .collect();
+        let new_hosts: Vec<MatchPattern> = unpacked
+            .hosts
+            .into_iter()
+            .filter(|host| {
+                !stored
+                    .granted
+                    .hosts()
+                    .iter()
+                    .any(|granted| granted.contains(host))
+            })
+            .collect();
+        if new_api.is_empty() && new_hosts.is_empty() {
             return ExtensionApiReply::Value(StructuredValue::Bool(true));
         }
+        let added = PermissionsSet {
+            permissions: new_api
+                .iter()
+                .map(|permission| permission.name().to_owned())
+                .collect(),
+            origins: new_hosts
+                .iter()
+                .map(|host| host.as_str().to_owned())
+                .collect(),
+        };
         let Some(handler) = &self.permission_request else {
             return ExtensionApiReply::Value(StructuredValue::Bool(false));
         };
         if !handler(PermissionRequest {
             extension,
-            permissions: requested,
+            permissions: added.clone(),
         }) {
             return ExtensionApiReply::Value(StructuredValue::Bool(false));
         }
-        if let Err(error) = self.registry.grant(extension, api, origins) {
+        if let Err(error) = self.registry.grant(extension, new_api, new_hosts) {
             return ExtensionApiReply::Error {
                 message: error.to_string(),
             };
         }
-        let granted = self.registry.stored(extension).map(|stored| stored.granted);
-        if let Some(granted) = granted {
-            let event = ExtensionApiEvent::Permissions(PermissionsApiEvent::Added {
-                permissions: granted_value_set(&granted),
-            });
-            let _delivered = self.broadcast(extension, None, &event);
-        }
+        // https://developer.chrome.com/docs/extensions/reference/api/permissions#event-onAdded — the event names the permissions that were just added.
+        let event = ExtensionApiEvent::Permissions(PermissionsApiEvent::Added {
+            permissions: added,
+        });
+        let _delivered = self.broadcast(extension, None, &event);
         ExtensionApiReply::Value(StructuredValue::Bool(true))
     }
 
@@ -3882,10 +3927,11 @@ fn user_script_declaration(script: &RegisteredUserScript) -> Option<ContentScrip
     })
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/utils/content_script_utils.cc — registered content and user scripts match only UserScript::ValidUserScriptSchemes.
 fn parse_patterns(patterns: &[String]) -> Option<Vec<MatchPattern>> {
     patterns
         .iter()
-        .map(|pattern| MatchPattern::parse(pattern).ok())
+        .map(|pattern| MatchPattern::parse_content_script(pattern).ok())
         .collect()
 }
 
@@ -4589,6 +4635,64 @@ fn contains(granted: &GrantedPermissions, requested: &PermissionsSet) -> bool {
         && origins.iter().all(|origin| granted.allows_host(origin))
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/permissions/permissions_api_helpers.cc — UnpackPermissionSet sorts each requested permission into the required, optional or unlisted set.
+struct UnpackedPermissions {
+    optional_api: BTreeSet<Permission>,
+    hosts: Vec<MatchPattern>,
+    unlisted: bool,
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/permissions/permissions_api_helpers.cc — an origin is requestable when a required explicit host, an optional host, or a content script match contains it.
+fn unpack_requested_permissions(
+    manifest: &::extensions::Manifest,
+    api: BTreeSet<Permission>,
+    origins: Vec<MatchPattern>,
+) -> UnpackedPermissions {
+    let mut unlisted = false;
+    let mut optional_api = BTreeSet::new();
+    for permission in api {
+        if manifest.permissions.api.contains(&permission) {
+            continue;
+        }
+        if manifest.optional_permissions.api.contains(&permission) {
+            optional_api.insert(permission);
+        } else {
+            unlisted = true;
+        }
+    }
+    let required_hosts: Vec<&MatchPattern> = manifest
+        .permissions
+        .hosts
+        .iter()
+        .chain(manifest.host_permissions.hosts.iter())
+        .collect();
+    let scriptable_hosts: Vec<&MatchPattern> = manifest
+        .content_scripts
+        .iter()
+        .flat_map(|script| script.matches.iter())
+        .collect();
+    let mut hosts = Vec::new();
+    for origin in origins {
+        let listed = required_hosts.iter().any(|host| host.contains(&origin))
+            || manifest
+                .optional_host_permissions
+                .hosts
+                .iter()
+                .any(|host| host.contains(&origin))
+            || scriptable_hosts.iter().any(|host| host.contains(&origin));
+        if listed {
+            hosts.push(origin);
+        } else {
+            unlisted = true;
+        }
+    }
+    UnpackedPermissions {
+        optional_api,
+        hosts,
+        unlisted,
+    }
+}
+
 fn parse_api_permissions(names: &[String]) -> Option<BTreeSet<Permission>> {
     names
         .iter()
@@ -4907,7 +5011,7 @@ mod tests {
         let subscription = api.hub().subscribe(
             extension,
             RendererAssignmentId::new(u64::MAX),
-            None,
+            super::super::ExtensionListenerKind::ExtensionContext,
             Box::new(move |event, _frame| {
                 sink.lock()
                     .unwrap_or_else(PoisonError::into_inner)

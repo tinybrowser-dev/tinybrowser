@@ -2755,9 +2755,10 @@ fn assert_message_sender(
         json!(format!("http://{}", server.address()))
     );
     assert!(
-        last["sender"]["tab"].is_number(),
-        "a content script sender names its tab"
+        last["sender"]["tab"]["id"].is_number(),
+        "a content script sender carries its tab as a tabs.Tab: {last}"
     );
+    assert_eq!(last["sender"]["tab"]["url"], json!(page));
 }
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_start runs once the document element exists and before the page script.

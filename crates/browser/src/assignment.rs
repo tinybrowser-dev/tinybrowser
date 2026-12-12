@@ -189,7 +189,7 @@ impl Assignment {
         let subscription = self.partition.extensions.hub().subscribe(
             extension,
             id,
-            tab,
+            crate::extension::ExtensionListenerKind::ContentScript { tab },
             Box::new(move |event, frame| {
                 process.notify_lossy(HostNotice::ExtensionEvent {
                     extension,
@@ -449,7 +449,7 @@ impl AssignmentRegistry {
                         partition.extensions.hub().subscribe(
                             extension,
                             id,
-                            None,
+                            crate::extension::ExtensionListenerKind::ExtensionContext,
                             Box::new(move |event, frame| {
                                 process.notify_lossy(HostNotice::ExtensionEvent {
                                     extension,
