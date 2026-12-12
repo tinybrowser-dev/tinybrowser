@@ -1628,6 +1628,7 @@ async fn forward_nav_tab_event(
         | TabEvent::ContentScriptWorld { .. }
         | TabEvent::WindowOpened(_)
         | TabEvent::DocumentOpened
+        | TabEvent::ScreencastFrame(_)
         | TabEvent::Crashed => return,
     };
     emit_nav_event(
@@ -1748,6 +1749,7 @@ async fn forward_tab_event(
         | TabEvent::ScriptFailed
         | TabEvent::WindowOpened(_)
         | TabEvent::DocumentOpened
+        | TabEvent::ScreencastFrame(_)
         | TabEvent::Crashed
         | TabEvent::Binding { .. } => {}
     }

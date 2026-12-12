@@ -464,6 +464,7 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
                 | TabEvent::WorkerOwnerAdded { .. }
                 | TabEvent::WorkerStopped { .. }
                 | TabEvent::ContentScriptWorld { .. }
+                | TabEvent::ScreencastFrame(..)
                 | TabEvent::WindowOpened(..) => {}
             }
         }

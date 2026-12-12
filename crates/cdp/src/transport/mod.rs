@@ -341,6 +341,7 @@ async fn run_socket(mut socket: WebSocket, state: AppState, tab: Option<TabHandl
             Wake::Socket(Some(Ok(_))) => {}
         }
     }
+    session.shutdown().await;
     let _result = socket.send(WsMessage::Close(None)).await;
 }
 

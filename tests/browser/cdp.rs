@@ -1801,3 +1801,126 @@ fn a_refused_navigation_commits_an_error_page_and_fires_load() {
     );
     assert!(load_fired, "the error page fires Page.loadEventFired");
 }
+fn next_screencast_frame(client: &mut cdp::Client, session: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match client
+            .read_event(Duration::from_millis(500))
+            .expect("read event")
+        {
+            cdp::ClientEvent::Event(event)
+                if event["method"] == json!("Page.screencastFrame")
+                    && event["sessionId"] == json!(session) =>
+            {
+                return event;
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed before a screencast frame"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Page.screencastFrame"
+        );
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[test]
+fn page_screencast_streams_frames_until_stop() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><body style='margin:0'><canvas id=c width=64 height=64></canvas>",
+            ),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-cdp-screencast", &url);
+
+    client
+        .call(
+            "Page.startScreencast",
+            &json!({"format": "png"}),
+            Some(&session),
+        )
+        .expect("start screencast");
+    let first = next_screencast_frame(&mut client, &session);
+    let first_data = base64_decode(first["params"]["data"].as_str().expect("frame data"));
+    let (width, height) = png_dimensions(&first_data);
+    assert_eq!(
+        first["params"]["metadata"]["deviceWidth"],
+        json!(f64::from(width)),
+        "the frame metadata must report the captured surface"
+    );
+    assert_eq!(
+        first["params"]["metadata"]["deviceHeight"],
+        json!(f64::from(height))
+    );
+    let frame_session = first["params"]["sessionId"]
+        .as_u64()
+        .expect("frame session id");
+
+    client
+        .call(
+            "Page.screencastFrameAck",
+            &json!({"sessionId": frame_session}),
+            Some(&session),
+        )
+        .expect("ack first frame");
+
+    let drawn = evaluate(
+        &mut client,
+        &session,
+        "(() => {\
+           const ctx = document.getElementById('c').getContext('2d');\
+           ctx.fillStyle = '#cc2211';\
+           ctx.fillRect(0, 0, 64, 64);\
+           return 'drawn';\
+         })()",
+    );
+    assert_eq!(drawn, json!("drawn"));
+
+    let changed = next_screencast_frame(&mut client, &session);
+    assert_ne!(
+        base64_decode(changed["params"]["data"].as_str().expect("frame data")),
+        first_data,
+        "a canvas draw must produce a frame with different pixels"
+    );
+    client
+        .call(
+            "Page.screencastFrameAck",
+            &json!({"sessionId": frame_session}),
+            Some(&session),
+        )
+        .expect("ack changed frame");
+
+    client
+        .call("Page.stopScreencast", &json!({}), Some(&session))
+        .expect("stop screencast");
+    evaluate(
+        &mut client,
+        &session,
+        "(() => {\
+           const ctx = document.getElementById('c').getContext('2d');\
+           ctx.fillStyle = '#1122cc';\
+           ctx.fillRect(0, 0, 64, 64);\
+           return 'drawn';\
+         })()",
+    );
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        match client
+            .read_event(Duration::from_millis(100))
+            .expect("read event")
+        {
+            cdp::ClientEvent::Event(event) if event["method"] == json!("Page.screencastFrame") => {
+                panic!("a stopped screencast produced a frame: {event}");
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => {}
+            cdp::ClientEvent::Closed => panic!("cdp connection closed after stop"),
+        }
+    }
+}

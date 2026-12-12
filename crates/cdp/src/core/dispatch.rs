@@ -79,6 +79,9 @@ pub(crate) enum PageHandler {
     HandleJavaScriptDialog,
     StopLoading,
     CaptureScreenshot,
+    StartScreencast,
+    StopScreencast,
+    ScreencastFrameAck,
     SetDefaultBackgroundColorOverride,
     NetworkEnable,
     NetworkDisable,
@@ -343,6 +346,24 @@ const ROUTES: &[Route] = &[
         method: "Page.captureScreenshot",
         target: TargetClass::Page,
         handler: Handler::Page(PageHandler::CaptureScreenshot),
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    Route {
+        method: "Page.startScreencast",
+        target: TargetClass::Page,
+        handler: Handler::Page(PageHandler::StartScreencast),
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    Route {
+        method: "Page.stopScreencast",
+        target: TargetClass::Page,
+        handler: Handler::Page(PageHandler::StopScreencast),
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+    Route {
+        method: "Page.screencastFrameAck",
+        target: TargetClass::Page,
+        handler: Handler::Page(PageHandler::ScreencastFrameAck),
     },
     Route {
         method: "Page.createIsolatedWorld",

@@ -66,6 +66,7 @@ pub enum Command {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
     },
+    Screencast(ScreencastCommand),
     Render {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
@@ -155,6 +156,20 @@ pub enum Command {
     CancelFilePicker {
         frame: FrameId,
         picker: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ScreencastCommand {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    Start {
+        options: renderer::ScreencastOptions,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    Stop,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
+    FrameAck {
+        session_id: u64,
     },
 }
 
@@ -293,6 +308,11 @@ pub enum RendererNotice {
     WaiterSettled {
         assignment: RendererAssignmentId,
         id: u64,
+    },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+    ScreencastFrame {
+        assignment: RendererAssignmentId,
+        frame: renderer::ScreencastFrame,
     },
 }
 

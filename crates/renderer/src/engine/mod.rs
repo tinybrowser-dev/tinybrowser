@@ -1,7 +1,9 @@
 mod history;
 mod rendering;
+mod screencast;
 
 use self::history::FrameHistoryEntry;
+use self::screencast::Screencast;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -133,6 +135,8 @@ pub struct Engine {
     last_stepped_inline_worker: Option<WorkerId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
     scene: crate::render::ScenePainter,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+    screencast: Option<Screencast>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
     last_rendering: Instant,
 }
@@ -241,6 +245,7 @@ impl Engine {
             inline_workers: BTreeMap::new(),
             last_stepped_inline_worker: None,
             scene: crate::render::ScenePainter::new(),
+            screencast: None,
             last_rendering,
         }
     }
@@ -349,6 +354,7 @@ impl Engine {
             inline_workers: BTreeMap::new(),
             last_stepped_inline_worker: None,
             scene: crate::render::ScenePainter::new(),
+            screencast: None,
             last_rendering,
         }
     }
@@ -1593,6 +1599,14 @@ impl Engine {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
         // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — a requested paint is a rendering opportunity, so it consumes one rendering update and then paints what that update produced.
         self.update_rendering();
+        self.paint_frame(frame, request)
+    }
+
+    pub(crate) fn paint_frame(
+        &mut self,
+        frame: FrameId,
+        request: &crate::ScreenshotRequest,
+    ) -> Result<crate::RgbaImage, TabError> {
         let (css_width, css_height) =
             capture_sides(request.viewport_width, request.viewport_height)?;
         let document = self
@@ -3323,6 +3337,7 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) {
+        self.screencast = None;
         self.runtime.worker_dir.terminate_all();
         self.inline_workers.clear();
         self.shared_workers.clear();
@@ -3333,6 +3348,7 @@ impl Engine {
     }
 
     pub fn release(&mut self) {
+        self.screencast = None;
         self.runtime.worker_dir.terminate_all();
         self.inline_workers.clear();
         self.shared_workers.clear();

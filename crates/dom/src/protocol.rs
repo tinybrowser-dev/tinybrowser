@@ -1123,6 +1123,15 @@ pub enum ScreenshotFormat {
     Webp,
 }
 
+impl From<ScreencastFormat> for ScreenshotFormat {
+    fn from(format: ScreencastFormat) -> Self {
+        match format {
+            ScreencastFormat::Png => Self::Png,
+            ScreencastFormat::Jpeg { quality } => Self::Jpeg { quality },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScreenshotRequest {
     pub viewport_width: u32,
@@ -1140,6 +1149,43 @@ pub struct ScreenshotClip {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreencastFormat {
+    Png,
+    Jpeg { quality: u8 },
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreencastOptions {
+    pub session_id: u64,
+    pub format: ScreencastFormat,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    pub every_nth_frame: std::num::NonZeroU32,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-ScreencastFrameMetadata
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreencastMetadata {
+    pub offset_top: f64,
+    pub page_scale_factor: f64,
+    pub device_width: f64,
+    pub device_height: f64,
+    pub scroll_offset_x: f64,
+    pub scroll_offset_y: f64,
+    pub timestamp: f64,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreencastFrame {
+    pub session_id: u64,
+    pub data: Vec<u8>,
+    pub metadata: ScreencastMetadata,
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/

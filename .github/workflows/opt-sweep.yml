@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [tiny-skia, png, quickjs, blur]
+        group: [tiny-skia, png, image, quickjs, blur]
         level: ["2", "3", "s", "z"]
         include:
           - group: profile

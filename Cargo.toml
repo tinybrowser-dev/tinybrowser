@@ -242,6 +242,19 @@ opt-level = "s"
 [profile.release.package.simd-adler32]
 opt-level = "s"
 
+# JPEG encoding (screencast, screenshot) runs zune-jpeg's transform and
+# entropy coder over every pixel. On a 1280x720 text frame the median
+# damage-to-frame time fell from 56.5 ms at "z" to 49.3 ms at 2 (5 rounds of
+# 20 runs, alternating), for +71,872 B native and +18,996 B gzipped wasm. 3
+# matched 2 within noise but cost 5,056 B more native; "s" was only ~3% faster
+# than "z".
+[profile.release.package.image]
+opt-level = 2
+[profile.release.package.zune-jpeg]
+opt-level = 2
+[profile.release.package.zune-core]
+opt-level = 2
+
 # `[unstable] build-std` applies to every profile. In dev/test that means std
 # is built at `opt-level = 0` instead of the toolchain's release-optimized
 # prebuilt std, which measurably slowed the suite: `cargo test -p renderer`

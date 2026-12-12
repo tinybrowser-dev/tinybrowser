@@ -102,7 +102,7 @@ pub(crate) struct CdpSession {
     commands: mpsc::UnboundedSender<String>,
     outbound: Arc<Mutex<Vec<String>>>,
     transport: Arc<HostTransport>,
-    task: rt::JoinHandle<()>,
+    _task: rt::JoinHandle<()>,
 }
 
 impl CdpSession {
@@ -142,12 +142,7 @@ impl CdpSession {
                 CdpStep::Closed => break,
             }
         }
-    }
-}
-
-impl Drop for CdpSession {
-    fn drop(&mut self) {
-        self.task.abort();
+        session.shutdown().await;
     }
 }
 
@@ -173,7 +168,7 @@ impl CdpSession {
             commands,
             outbound,
             transport,
-            task,
+            _task: task,
         })
     }
 }

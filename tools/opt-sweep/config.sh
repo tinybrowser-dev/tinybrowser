@@ -10,13 +10,14 @@ esac
 case "$group" in
   tiny-skia) crates=(tiny-skia tiny-skia-path) ;;
   png) crates=(png fdeflate simd-adler32) ;;
+  image) crates=(image zune-jpeg zune-core) ;;
   quickjs) crates=(rquickjs-sys) ;;
   blur) crates=(anyrender_tiny_skia) ;;
   profile)
     crates=(tiny-skia tiny-skia-path)
     printf -- '--config\nprofile.release.opt-level=%s\n' "$value"
     ;;
-  *) echo "config.sh: unknown group $group (tiny-skia, png, quickjs, blur, profile)" >&2; exit 2 ;;
+  *) echo "config.sh: unknown group $group (tiny-skia, png, image, quickjs, blur, profile)" >&2; exit 2 ;;
 esac
 for crate in "${crates[@]}"; do
   printf -- '--config\nprofile.release.package.%s.opt-level=%s\n' "$crate" "$value"
