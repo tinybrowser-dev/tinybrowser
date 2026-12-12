@@ -3275,7 +3275,7 @@ fn crypto_verify_ecdsa_p256(
 }
 
 // https://w3c.github.io/webcrypto/#ecdh-operations-generate-key — the P-256 private scalar followed by its uncompressed SEC1 public key.
-fn crypto_generate_ecdh_p256<'js>(ctx: Ctx<'js>) -> rquickjs::Result<TypedArray<'js, u8>> {
+fn crypto_generate_ecdh_p256(ctx: Ctx<'_>) -> rquickjs::Result<TypedArray<'_, u8>> {
     loop {
         let mut scalar = [0_u8; 32];
         getrandom::fill(&mut scalar)
@@ -3320,7 +3320,8 @@ fn crypto_derive_ecdh_p256<'js>(
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(message);
     mac.finalize().into_bytes().to_vec()
 }
@@ -3349,7 +3350,10 @@ fn crypto_pbkdf2_sha256<'js>(
         return Err(Exception::throw_range(&ctx, "iterations must be positive"));
     }
     if length == 0 || length > 1024 * 1024 {
-        return Err(Exception::throw_range(&ctx, "derived key length is out of range"));
+        return Err(Exception::throw_range(
+            &ctx,
+            "derived key length is out of range",
+        ));
     }
     let password = crate::js::bindings::buffer_source_copy(&password);
     let salt = crate::js::bindings::buffer_source_copy(&salt);

@@ -90,6 +90,15 @@
     if (value === undefined) throw new TypeError('hash is required');
     return hashName(value);
   };
+  // https://w3c.github.io/webcrypto/#hmac — the registered hash for HMAC and PBKDF2 is any digest, but the host computes SHA-256 only, so every other hash is refused rather than silently computed as SHA-256
+  // https://w3c.github.io/webcrypto/#pbkdf2
+  const requireSha256Hash = value => {
+    const name = requireHash(value);
+    if (name !== 'SHA-256') {
+      throw new Exception('Unsupported hash: ' + name, 'NotSupportedError');
+    }
+    return name;
+  };
   const keyOf = key => {
     const slots = keySlots.get(key);
     if (slots === undefined) throw new TypeError('key is not a CryptoKey');
@@ -173,7 +182,7 @@
         if (format !== 'raw') {
           throw new Exception('Unsupported key format: ' + format, 'NotSupportedError');
         }
-        const hash = requireHash(details.hash);
+        const hash = requireSha256Hash(details.hash);
         requireUsages(usages, ['sign', 'verify']);
         const material = new __tbUint8Array(bufferSource(keyData));
         return cryptoKey({
@@ -189,13 +198,13 @@
         if (format !== 'raw') {
           throw new Exception('Unsupported key format: ' + format, 'NotSupportedError');
         }
-        const hash = requireHash(details.hash);
+        // https://w3c.github.io/webcrypto/#pbkdf2-operations-import-key — the hash belongs to deriveBits params, so the imported key's algorithm is only its name and Chrome reports it that way
         requireUsages(usages, ['deriveBits', 'deriveKey']);
         const material = new __tbUint8Array(bufferSource(keyData));
         return cryptoKey({
           type: 'secret',
           extractable,
-          algorithm: { name: 'PBKDF2', hash },
+          algorithm: { name: 'PBKDF2' },
           usages,
           material,
         });
@@ -283,10 +292,7 @@
           throw new Exception('the key is not a PBKDF2 key', 'InvalidAccessError');
         }
         requireUsage(slots, 'deriveBits');
-        const hash = requireHash(details.hash);
-        if (hash !== slots.algorithm.hash) {
-          throw new Exception('the hash does not match the key', 'InvalidAccessError');
-        }
+        requireSha256Hash(details.hash);
         if (!Number.isInteger(length) || length <= 0 || length % 8 !== 0) {
           throw new Exception('the derived bit length must be a positive multiple of 8', 'OperationError');
         }
