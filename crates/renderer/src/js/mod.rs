@@ -292,6 +292,8 @@ pub(crate) struct DialOptions {
     pub(crate) cors: crate::protocol::CorsRequest,
     pub(crate) keepalive: bool,
     pub(crate) body_len: u64,
+    // https://fetch.spec.whatwg.org/#concept-request-body
+    pub(crate) has_body: bool,
     pub(crate) integrity: Option<String>,
     pub(crate) cache: crate::protocol::RequestCache,
     pub(crate) delivery: crate::protocol::BodyDelivery,
@@ -373,6 +375,7 @@ impl DialOptions {
                 .get::<_, Option<bool>>("keepalive")?
                 .unwrap_or(false),
             body_len: options.get::<_, Option<u64>>("bodySize")?.unwrap_or(0),
+            has_body: options.get::<_, Option<bool>>("hasBody")?.unwrap_or(false),
             integrity: options.get::<_, Option<String>>("integrity")?,
             cache,
             delivery,

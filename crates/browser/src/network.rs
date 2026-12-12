@@ -38,7 +38,7 @@ impl KeepaliveReservation {
         if !request.keepalive {
             return Ok(None);
         }
-        let Ok(length) = usize::try_from(request.body_len) else {
+        let Ok(length) = usize::try_from(request.body_len.unwrap_or(0)) else {
             return Err(DialFailure::Limit);
         };
         if length > KEEPALIVE_QUOTA {
@@ -823,6 +823,7 @@ impl TabNetworkHandle {
             cookies: Vec::new(),
             resource_type: "Document".to_owned(),
             initiator_type: None,
+            body_size: None,
         })?;
         let Ok(probe) = self.build_nav_request(
             PreparedNavRequest {
@@ -1450,7 +1451,15 @@ impl TabNetworkHandle {
             cookies: Vec::new(),
             resource_type: resource_type_for(request.policy.kind()).to_owned(),
             initiator_type: request.initiator_type,
+            body_size: request
+                .has_body()
+                .then(|| u64::try_from(request.body.len()).unwrap_or(u64::MAX)),
         });
+        if let Some(ref meta) = request_meta {
+            // https://w3c.github.io/webdriver-bidi/#clone-network-request-body
+            self.broker
+                .record_request_body(meta.request_id, meta.tab, request);
+        }
         if self.broker.is_blocked_url(tab, request.url.as_str()) {
             if let Some(ref meta) = request_meta {
                 self.broker.emit_before_request_unblocked(meta);
@@ -1562,6 +1571,13 @@ impl TabNetworkHandle {
             DialIntercept::Continue(modified) => modified,
         };
         let effective = modified_request.unwrap_or(*current);
+        if let Some(meta) = request_meta.as_mut() {
+            meta.body_size = effective
+                .has_body()
+                .then(|| u64::try_from(effective.body.len()).unwrap_or(u64::MAX));
+            self.broker
+                .record_request_body(meta.request_id, meta.tab, &effective);
+        }
         self.exchange(DialExchange {
             request: &effective,
             initiator: dial_initiator,
@@ -2391,7 +2407,7 @@ fn is_origin_bound_header(name: &str) -> bool {
 fn retry_dial_request(request: &mut DialRequest, retry: &DialRetry) {
     if retry.method != request.method {
         request.body.clear();
-        request.body_len = 0;
+        request.body_len = None;
         request.content_type = None;
         request.headers.retain(|(name, _)| !is_body_header(name));
     }

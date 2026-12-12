@@ -1001,6 +1001,20 @@ fn encode_network_bytes(bytes: &[u8]) -> Value {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#get-collected-data
+fn collected_body(
+    state: &Arc<BidiState>,
+    data_type: &str,
+    request_id: NetworkRequestId,
+) -> Option<(Option<TabId>, Vec<u8>)> {
+    let broker = state.browser.network_broker();
+    if data_type == "request" {
+        broker.request_body_with_tab(request_id)
+    } else {
+        broker.response_body_with_tab(request_id)
+    }
+}
+
 fn get_data_for_collector(
     state: &Arc<BidiState>,
     collector: &mut DataCollector,
@@ -1008,12 +1022,6 @@ fn get_data_for_collector(
     request_id: NetworkRequestId,
     disown: bool,
 ) -> BidiResult {
-    if data_type == "request" {
-        return Err(BidiError::new(
-            "no such network data",
-            "request body collection is unavailable",
-        ));
-    }
     let key = (data_type.to_owned(), request_id);
     if !collector.data_types.iter().any(|t| t == data_type) || collector.disowned.contains(&key) {
         return Err(BidiError::new(
@@ -1021,14 +1029,10 @@ fn get_data_for_collector(
             "network data unavailable for collector",
         ));
     }
-    let Some((body_tab, bytes)) = state
-        .browser
-        .network_broker()
-        .response_body_with_tab(request_id)
-    else {
+    let Some((body_tab, bytes)) = collected_body(state, data_type, request_id) else {
         return Err(BidiError::new(
             "no such network data",
-            "response body unavailable",
+            "network data unavailable",
         ));
     };
     if !collector_matches_tab(state, collector, body_tab) {
@@ -1083,20 +1087,10 @@ pub(crate) async fn get_data(state: &Arc<BidiState>, params: &Value) -> BidiResu
         };
         return get_data_for_collector(state, collector, data_type, request_id, disown);
     }
-    if data_type == "request" {
+    let Some((body_tab, bytes)) = collected_body(state, data_type, request_id) else {
         return Err(BidiError::new(
             "no such network data",
-            "request body collection is unavailable",
-        ));
-    }
-    let Some((body_tab, bytes)) = state
-        .browser
-        .network_broker()
-        .response_body_with_tab(request_id)
-    else {
-        return Err(BidiError::new(
-            "no such network data",
-            "response body unavailable",
+            "network data unavailable",
         ));
     };
     let key = (data_type.to_owned(), request_id);

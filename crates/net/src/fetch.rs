@@ -562,7 +562,8 @@ pub struct DialRequest {
     pub csp: Option<Box<crate::csp::RedirectGate>>,
     // https://fetch.spec.whatwg.org/#keepalive-flag
     pub keepalive: bool,
-    pub body_len: u64,
+    // https://fetch.spec.whatwg.org/#concept-request-body
+    pub body_len: Option<u64>,
     // https://www.w3.org/TR/SRI/#verify-integrity
     pub integrity: Option<String>,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
@@ -629,6 +630,12 @@ pub struct HeaderModification {
 }
 
 impl DialRequest {
+    // https://fetch.spec.whatwg.org/#concept-request-body
+    #[must_use]
+    pub fn has_body(&self) -> bool {
+        self.body_len.is_some()
+    }
+
     #[must_use]
     pub fn new(policy: RequestPolicy, url: &Url, initiator: &url::Origin) -> Self {
         // https://fetch.spec.whatwg.org/#request-destination-iframe
@@ -661,7 +668,7 @@ impl DialRequest {
             timeout: RequestTimeout::PageDefault,
             csp: None,
             keepalive: false,
-            body_len: 0,
+            body_len: None,
             integrity: None,
             cache: RequestCache::Default,
             referrer_policy: crate::ReferrerPolicy::default(),

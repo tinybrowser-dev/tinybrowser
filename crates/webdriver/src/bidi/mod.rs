@@ -1788,6 +1788,7 @@ struct RequestData<'a> {
     headers: &'a [(String, String)],
     resource_type: &'a str,
     initiator_type: Option<browser::RequestInitiator>,
+    body_size: Option<u64>,
     frame: FrameId,
     timestamp_ms: u64,
     cookies: &'a [browser::Cookie],
@@ -1802,7 +1803,7 @@ fn bidi_request_data(data: RequestData<'_>) -> Value {
         "headers": headers_to_bidi(data.headers),
         "cookies": data.cookies.iter().map(storage::bidi_cookie_json).collect::<Vec<_>>(),
         "headersSize": headers_byte_size(data.headers),
-        "bodySize": 0,
+        "bodySize": data.body_size,
         "destination": request_destination(data.resource_type, data.frame),
         "initiatorType": data.initiator_type.map(browser::RequestInitiator::as_str),
         "timings": empty_timings(data.timestamp_ms),
@@ -1890,6 +1891,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
         request_cookies,
         resource_type,
         initiator_type,
+        body_size,
         timestamp_ms,
         is_blocked,
         intercepts,
@@ -1910,6 +1912,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
             headers: &headers,
             resource_type: &resource_type,
             initiator_type,
+            body_size,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -1936,6 +1939,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
         request_cookies,
         resource_type,
         initiator_type,
+        body_size,
         status,
         status_text,
         headers,
@@ -1960,6 +1964,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
             headers: &request_headers,
             resource_type: &resource_type,
             initiator_type,
+            body_size,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -2003,6 +2008,7 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
         request_cookies,
         resource_type,
         initiator_type,
+        body_size,
         status,
         status_text,
         headers,
@@ -2028,6 +2034,7 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
             headers: &request_headers,
             resource_type: &resource_type,
             initiator_type,
+            body_size,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -2053,6 +2060,7 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
         request_cookies,
         resource_type,
         initiator_type,
+        body_size,
         status,
         status_text,
         headers,
@@ -2077,6 +2085,7 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
             headers: &request_headers,
             resource_type: &resource_type,
             initiator_type,
+            body_size,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -2101,6 +2110,7 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
         request_cookies,
         resource_type,
         initiator_type,
+        body_size,
         error_text,
         timestamp_ms,
         ..
@@ -2120,6 +2130,7 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
             headers: &request_headers,
             resource_type: &resource_type,
             initiator_type,
+            body_size,
             frame,
             timestamp_ms,
             cookies: &request_cookies,
@@ -2515,12 +2526,18 @@ mod tests {
             headers: &[],
             resource_type: "Fetch",
             initiator_type: None,
+            body_size: None,
             frame: FrameId::MAIN,
             timestamp_ms: 0,
             cookies: &[cookie],
         });
         assert_eq!(data["cookies"][0]["name"], "");
         assert_eq!(data["cookies"][0]["value"]["value"], "nameless");
+        assert_eq!(
+            data["bodySize"],
+            serde_json::Value::Null,
+            "a request without a body reports no body size"
+        );
     }
 
     // https://w3c.github.io/webdriver-bidi/#get-the-request-data

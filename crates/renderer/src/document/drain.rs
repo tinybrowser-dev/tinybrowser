@@ -878,7 +878,7 @@ impl Document {
             .unwrap_or_default();
         dial.req.initiator_type = fetch.options.initiator_type;
         dial.req.keepalive = fetch.options.keepalive;
-        dial.req.body_len = fetch.options.body_len;
+        dial.req.body_len = fetch.options.has_body.then_some(fetch.options.body_len);
         dial.req.integrity = fetch.options.integrity;
         dial.req.cache = fetch.options.cache;
         dial.req.delivery = fetch.options.delivery;

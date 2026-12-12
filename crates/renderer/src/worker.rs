@@ -2289,7 +2289,7 @@ impl Worker {
             .unwrap_or_default();
         dial.initiator_type = fetch.options.initiator_type;
         dial.keepalive = fetch.options.keepalive;
-        dial.body_len = fetch.options.body_len;
+        dial.body_len = fetch.options.has_body.then_some(fetch.options.body_len);
         dial.integrity = fetch.options.integrity;
         dial.cache = fetch.options.cache;
         dial.delivery = fetch.options.delivery;
