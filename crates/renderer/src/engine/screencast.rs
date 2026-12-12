@@ -47,10 +47,7 @@ impl Engine {
             });
         }
         self.screencast = Some(Screencast::new(*options));
-        if let Err(error) = self.paint_screencast_frame() {
-            self.screencast = None;
-            return Err(error);
-        }
+        self.paint_screencast_frame();
         Ok(())
     }
 
@@ -71,9 +68,7 @@ impl Engine {
         if !self.screencast_needs_paint() {
             return;
         }
-        if self.paint_screencast_frame().is_err() {
-            self.screencast = None;
-        }
+        self.paint_screencast_frame();
     }
 
     pub fn take_screencast_frames(&mut self) -> Vec<ScreencastFrame> {
@@ -109,12 +104,24 @@ impl Engine {
         if !self.screencast_needs_paint() {
             return;
         }
-        if self.paint_screencast_frame().is_err() {
-            self.screencast = None;
+        self.paint_screencast_frame();
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck — Chromium drops a frame whose encode failed, keeps the screencast active, and sends the next frame when new damage arrives (page_handler.cc: ScreencastFrameEncoded decrements frames_in_flight_ and returns).
+    fn paint_screencast_frame(&mut self) {
+        if let Err(error) = self.try_paint_screencast_frame() {
+            logging::warn!(target: "renderer::screencast", "screencast frame failed: {error}");
+            let painted = self.paint_generation();
+            if let Some(state) = self.screencast.as_mut() {
+                state.awaiting_ack = false;
+                if painted.is_some() {
+                    state.painted = painted;
+                }
+            }
         }
     }
 
-    fn paint_screencast_frame(&mut self) -> Result<(), TabError> {
+    fn try_paint_screencast_frame(&mut self) -> Result<(), TabError> {
         let Some(state) = self.screencast.as_ref() else {
             return Ok(());
         };
