@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -3000,5 +3001,216 @@ describe("live Wasm memory", () => {
     } finally {
       browser.dispose();
     }
+  }, 120_000);
+});
+
+const BROWSER_MCP_EXTENSION = process.env.TINYBROWSER_BROWSER_MCP_EXTENSION;
+
+function readExtensionFiles(root: string): Record<string, Uint8Array> {
+  const files: Record<string, Uint8Array> = {};
+  const walk = (relative: string): void => {
+    for (const entry of readdirSync(join(root, relative), {
+      withFileTypes: true,
+    })) {
+      const path = relative === "" ? entry.name : `${relative}/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(path);
+      } else if (entry.isFile()) {
+        files[path] = new Uint8Array(readFileSync(join(root, path)));
+      }
+    }
+  };
+  walk("");
+  return files;
+}
+
+describe("live Wasm Browser MCP", () => {
+  // https://w3c.github.io/webcrypto/#SubtleCrypto-method-verify
+  // https://w3c.github.io/webcrypto/#SubtleCrypto-method-digest
+  test("installs the extension, covers its chrome surface, and drives its background worker", async () => {
+    if (BROWSER_MCP_EXTENSION === undefined) {
+      console.log(
+        "skipping live Wasm Browser MCP: set TINYBROWSER_BROWSER_MCP_EXTENSION to the unpacked extension directory",
+      );
+      return;
+    }
+    await withBrowser(async (browser) => {
+      const encoder = new TextEncoder();
+      const extension = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/browser-mcp",
+          files: readExtensionFiles(BROWSER_MCP_EXTENSION),
+        },
+        { grant: "declared" },
+      );
+      expect(extension.version).toBe("2.2.3");
+      expect(extension.source).toBe("unpacked");
+      expect(extension.name).toContain("Browser MCP");
+
+      const { publicKey, privateKey } = generateKeyPairSync("ec", {
+        namedCurve: "P-256",
+      });
+      const spki = publicKey
+        .export({ type: "spki", format: "der" })
+        .toString("base64");
+      const data = encoder.encode("browser-mcp-pair-v1");
+      const signature = sign("sha256", data, {
+        key: privateKey,
+        dsaEncoding: "ieee-p1363",
+      }).toString("base64");
+      const dataBase64 = Buffer.from(data).toString("base64");
+
+      const surface = browser.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/extensions/mcp-surface",
+          files: {
+            "manifest.json": encoder.encode(
+              JSON.stringify({
+                manifest_version: 3,
+                name: "MCP Surface",
+                version: "1.0",
+                permissions: ["tabs"],
+              }),
+            ),
+            "page.html": encoder.encode(
+              '<!doctype html><title>MCP Surface</title><script src="page.js"></script>',
+            ),
+            "page.js": encoder.encode(`
+globalThis.probe = undefined;
+(async () => {
+  const fromBase64 = (text) => Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
+  const toBase64 = (bytes) => btoa(String.fromCharCode(...bytes));
+  const key = await crypto.subtle.importKey('spki', fromBase64(${JSON.stringify(spki)}), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const data = fromBase64(${JSON.stringify(dataBase64)});
+  const signature = fromBase64(${JSON.stringify(signature)});
+  const valid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, signature, data);
+  const tampered = signature.slice();
+  tampered[tampered.length - 1] ^= 1;
+  const invalid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, tampered, data);
+  const digest = toBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', data)));
+  const tabs = await chrome.tabs.query({ currentWindow: true });
+  const groupId = await chrome.tabs.group({ tabIds: tabs.map((tab) => tab.id) });
+  const windows = await chrome.windows.getAll({ populate: true });
+  const current = await chrome.windows.getCurrent();
+  globalThis.probe = {
+    valid,
+    invalid,
+    digest,
+    tabCount: tabs.length,
+    groupId,
+    windowCount: windows.length,
+    windowIds: windows.map((window) => window.id),
+    currentWindowId: current.id,
+    fileAccess: await chrome.extension.isAllowedFileSchemeAccess(),
+    incognitoAccess: await chrome.extension.isAllowedIncognitoAccess(),
+  };
+})().catch((error) => {
+  globalThis.probe = { failed: String(error) };
+});
+`),
+          },
+        },
+        { grant: "declared" },
+      );
+
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      try {
+        const navigation = await tab.navigate(
+          `chrome-extension://${surface.id}/page.html`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+        const raw = await stepUntil(
+          tab,
+          "globalThis.probe === undefined ? '' : JSON.stringify(globalThis.probe)",
+          (value) => value !== "",
+        );
+        const probe = JSON.parse(raw) as {
+          failed?: string;
+          valid: boolean;
+          invalid: boolean;
+          digest: string;
+          tabCount: number;
+          groupId: number;
+          windowCount: number;
+          windowIds: number[];
+          currentWindowId: number;
+          fileAccess: boolean;
+          incognitoAccess: boolean;
+        };
+        expect(probe.failed).toBeUndefined();
+        expect(probe.valid).toBe(true);
+        expect(probe.invalid).toBe(false);
+        expect(probe.digest).toBe(
+          createHash("sha256").update(data).digest("base64"),
+        );
+        expect(probe.tabCount).toBeGreaterThan(0);
+        expect(probe.groupId).toBeGreaterThanOrEqual(0);
+        expect(probe.windowCount).toBe(probe.windowIds.length);
+        expect(probe.windowIds).toContain(probe.currentWindowId);
+        expect(probe.fileAccess).toBe(false);
+        expect(probe.incognitoAccess).toBe(false);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+
+      const workerContext = browser.createUserContext();
+      const popup = workerContext.createTab();
+      try {
+        const navigation = await popup.navigate(
+          `chrome-extension://${extension.id}/popup.html`,
+          { waitUntil: "load" },
+        );
+        expect(navigation.ok).toBe(true);
+        popup.evaluate(`
+globalThis.workerProbe = undefined;
+try {
+  chrome.runtime.sendMessage({ browserControl: 'getBrowserControl' }).then(
+    (reply) => {
+      globalThis.workerProbe = JSON.stringify({ ok: true, reply });
+    },
+    (error) => {
+      globalThis.workerProbe = JSON.stringify({ ok: false, error: String(error) });
+    },
+  );
+} catch (error) {
+  globalThis.workerProbe = JSON.stringify({ ok: false, error: String(error) });
+}
+'started'
+`);
+        const raw = await stepUntil(
+          popup,
+          "globalThis.workerProbe === undefined ? '' : globalThis.workerProbe",
+          (value) => value !== "",
+          20_000,
+        );
+        if (raw === "") throw new Error("the popup never settled its runtime message");
+        const probe = JSON.parse(raw) as {
+          ok: boolean;
+          error?: string;
+          reply?: {
+            ok?: boolean;
+            output?: {
+              apps?: unknown[];
+              connection?: { state?: string };
+              paused?: boolean;
+            };
+          };
+        };
+        expect(probe.error).toBeUndefined();
+        expect(probe.ok).toBe(true);
+        expect(probe.reply?.ok).toBe(true);
+        expect(Array.isArray(probe.reply?.output?.apps)).toBe(true);
+        expect(probe.reply?.output?.paused).toBe(false);
+        expect(probe.reply?.output?.connection?.state?.length).toBeGreaterThan(0);
+      } finally {
+        popup.dispose();
+        workerContext.dispose();
+      }
+    });
   }, 120_000);
 });

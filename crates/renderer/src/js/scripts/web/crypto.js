@@ -182,13 +182,15 @@
   __tbDefineProperty(globalThis, 'Crypto', {
     __proto__: null, value: Crypto, writable: true, enumerable: false, configurable: true,
   });
-  // https://w3c.github.io/webcrypto/#subtlecrypto-interface
+  // https://w3c.github.io/webcrypto/#Crypto-interface — a [SecureContext] member is absent from an insecure realm, so the accessor and the classes it names are.
   if (host.__tbSecureContext === true) {
     for (const [name, value] of [['SubtleCrypto', SubtleCrypto], ['CryptoKey', CryptoKey]]) {
       __tbDefineProperty(globalThis, name, {
         __proto__: null, value, writable: true, enumerable: false, configurable: true,
       });
     }
+  } else {
+    delete Crypto.prototype.subtle;
   }
   // https://w3c.github.io/webcrypto/#WindowOrWorkerGlobalScope-partial
   __tbDefineProperty(globalThis, 'crypto', {
