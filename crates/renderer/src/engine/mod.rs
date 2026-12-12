@@ -6613,9 +6613,9 @@ mod messaging_tests {
         );
     }
 
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck — Chromium drops a frame it could not produce, keeps the screencast active, and waits for the next damage (page_handler.cc: ScreencastFrameEncoded decrements frames_in_flight_ and returns).
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — Chromium accepts a screencast before the tab has a document and sends the first frame once one paints.
     #[test]
-    fn screencast_recovers_from_a_failed_first_paint() {
+    fn screencast_starts_before_the_tab_has_a_document() {
         let mut engine = engine();
         engine
             .start_screencast(&crate::ScreencastOptions {
@@ -6625,7 +6625,7 @@ mod messaging_tests {
                 max_height: None,
                 every_nth_frame: std::num::NonZeroU32::MIN,
             })
-            .expect("starting without a document must keep the screencast");
+            .expect("starting without a document must succeed");
         assert_eq!(
             engine.take_screencast_frames().len(),
             0,
@@ -6650,7 +6650,7 @@ mod messaging_tests {
         assert_eq!(
             frames.len(),
             1,
-            "the next paint after a failed first paint must produce the frame"
+            "the first document paint must produce the frame"
         );
         assert_eq!(frames[0].session_id, 7);
     }
