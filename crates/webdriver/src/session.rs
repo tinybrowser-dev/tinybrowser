@@ -1063,3 +1063,28 @@ pub(crate) fn format_context_id(tab: TabId, frame: FrameId) -> String {
         format!("{}:f{}", tab_handle_id(tab), frame.get())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoEndpoint;
+
+    impl Endpoint for NoEndpoint {
+        fn web_socket_url(&self, _session_id: &str) -> Option<String> {
+            None
+        }
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-matched-capabilities
+    #[test]
+    fn capabilities_report_the_browser_version_every_session_reports() {
+        let capabilities = MatchedCapabilities::default().to_json("session", &NoEndpoint);
+        assert_eq!(capabilities["browserName"], json!("tinybrowser"));
+        assert_eq!(
+            capabilities["browserVersion"],
+            json!(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(capabilities["platformName"], json!(platform_name()));
+    }
+}
