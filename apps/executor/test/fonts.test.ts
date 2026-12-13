@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";
+import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise";
 
 import { executorFonts } from "../fonts.js";
 
@@ -29,23 +30,31 @@ const SCRIPT_SAMPLES = [
 
 const FONT_COUNT = 10;
 
-async function createBrowser(withFonts: boolean): Promise<TinyBrowser> {
-  const [{ createTinyBrowser }, nodeModule, { instantiate }] =
-    await Promise.all([
-      import("@tinybrowser/wasm"),
-      import("@tinybrowser/wasm/node"),
-      import("@tinybrowser/wasm/instantiate"),
-    ]);
-  const browser = await createTinyBrowser({
-    instantiate,
-    module: nodeModule.createNodeModuleLoader(
-      join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
+async function createBrowser(withFonts: boolean): Promise<TinyBrowserPromise> {
+  const [{ createTinyBrowser }, { instantiate }] = await Promise.all([
+    import("@tinybrowser/wasm/promise"),
+    import("@tinybrowser/wasm/instantiate"),
+  ]);
+  const { readFile } = await import("node:fs/promises");
+  const names = [
+    "tinybrowser.core.wasm",
+    "tinybrowser.core2.wasm",
+    "tinybrowser.core3.wasm",
+  ];
+  const bytes = Object.fromEntries(
+    await Promise.all(
+      names.map(
+        async (name) =>
+          [name, new Uint8Array(await readFile(join(WASM_DIRECTORY, name)))] as const,
+      ),
     ),
-    wasi: nodeModule.createNodeWasi(),
-    transport: nodeModule.createNodeTransport(),
+  );
+  return createTinyBrowser({
+    instantiate,
+    module: { bytes },
+    fetch: globalThis.fetch,
     ...(withFonts ? { fonts: executorFonts() } : {}),
   });
-  return browser;
 }
 
 function settle(tab: BrowserTab): void {
@@ -100,8 +109,8 @@ test("bundles WOFF2 data for every required script", async () => {
 });
 
 describe.if(HAS_WASM_DIST)("bundled font coverage", () => {
-  let withFonts: TinyBrowser;
-  let withoutFonts: TinyBrowser;
+  let withFonts: TinyBrowserPromise;
+  let withoutFonts: TinyBrowserPromise;
 
   beforeAll(async () => {
     [withFonts, withoutFonts] = await Promise.all([
@@ -110,9 +119,9 @@ describe.if(HAS_WASM_DIST)("bundled font coverage", () => {
     ]);
   });
 
-  afterAll(() => {
-    withFonts.dispose();
-    withoutFonts.dispose();
+  afterAll(async () => {
+    await withFonts.close();
+    await withoutFonts.close();
   });
 
   test("renders every required script and the fallback font does not", async () => {

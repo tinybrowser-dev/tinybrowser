@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";
+import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise";
 
 import { parseActions, runActions } from "../act.js";
 import { collectScrollMetrics, formatSnapshot } from "../snapshot.js";
@@ -102,7 +103,7 @@ interface LiveServer {
 }
 
 let live: LiveServer;
-let browser: TinyBrowser;
+let browser: TinyBrowserPromise;
 
 async function startServer(): Promise<LiveServer> {
   const server = createServer(
@@ -224,25 +225,34 @@ describe("act parsing", () => {
 
 describe.if(HAS_WASM_DIST)("live act actions", () => {
   beforeAll(async () => {
-    const [{ createTinyBrowser }, nodeModule, { instantiate }] =
-      await Promise.all([
-        import("@tinybrowser/wasm"),
-        import("@tinybrowser/wasm/node"),
-        import("@tinybrowser/wasm/instantiate"),
-      ]);
+    const [{ createTinyBrowser }, { instantiate }] = await Promise.all([
+      import("@tinybrowser/wasm/promise"),
+      import("@tinybrowser/wasm/instantiate"),
+    ]);
+    const { readFile } = await import("node:fs/promises");
+    const names = [
+      "tinybrowser.core.wasm",
+      "tinybrowser.core2.wasm",
+      "tinybrowser.core3.wasm",
+    ];
+    const bytes = Object.fromEntries(
+      await Promise.all(
+        names.map(
+          async (name) =>
+            [name, new Uint8Array(await readFile(join(WASM_DIRECTORY, name)))] as const,
+        ),
+      ),
+    );
     live = await startServer();
     browser = await createTinyBrowser({
       instantiate,
-      module: nodeModule.createNodeModuleLoader(
-        join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
-      ),
-      wasi: nodeModule.createNodeWasi(),
-      transport: nodeModule.createNodeTransport(),
+      module: { bytes },
+      fetch: globalThis.fetch,
     });
   });
 
   afterAll(async () => {
-    browser.dispose();
+    await browser.close();
     await live.close();
   });
   test("clicks by ref, selector, and modifier-free pointer", async () => {

@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@tinybrowser/wasm": [
+        "../../packages/wasm/src/index.ts"
+      ],
+      "@tinybrowser/wasm/promise": [
+        "../../packages/wasm/src/promise/index.ts"
+      ]
+    }
+  }
+}

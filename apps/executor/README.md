@@ -129,7 +129,9 @@ CLI sends the directory minus `.git` and `node_modules`.
 
 ## Typecheck and test
 
-Build the Wasm package before typechecking if `packages/wasm/dist` is missing:
+`bun run typecheck` checks against the workspace `@tinybrowser/wasm` sources, so
+it needs no built Wasm. The live act and font tests load the built engine; build
+it once from the repository root:
 
 ```sh
 bun run build:wasm
@@ -222,12 +224,19 @@ every call lays out text with the same metrics. `browse.snapshot` boxes and
 `browse.act` coordinates match what `browse.screenshot` paints, whichever call
 an isolate serves first. Decoding runs once per isolate.
 
-Each call still has its own `ctx.fetch` and `ctx.signal`. A per-owner transport
-router maps each tab's `owner()` to a `createWorkersTransport` bound to that
-call's `ctx.fetch`. It removes the map entry when the tab and context are
-disposed. This keeps every network hop tied to the call that started it without
-`AsyncLocalStorage` and without re-instantiating the engine. Bodies are capped
-at 4 MiB.
+Each call still has its own `ctx.fetch` and `ctx.signal`. The browser host is a
+`TinyBrowser.layer` with `WasmModule.layerModules` over the imported core
+modules, `Wasi.layer`, and a `Network` service that routes by owner: every
+registered tab owner maps to an `HttpClient` from `makeFetchHttpClient` bound to
+that call's `ctx.fetch`, and `makeNetwork` adds the Workers defaults, including
+`stripCloudflareHeaders`. The host removes the map entry when the tab and
+context are disposed. This keeps every network hop tied to the call that started
+it without `AsyncLocalStorage` and without re-instantiating the engine. Bodies
+are capped at 4 MiB.
+
+The app uses the Effect entry, not `/promise`, because only the Effect entry
+lets the host provide its own `Network`: the per-owner routing needs the
+`FetchRequest.owner` that `NetworkService.exchange` receives.
 
 `withSessionTab` hydrates a fresh `UserContext` and `BrowserTab`, applies the
 session profile, imports `storageState` and tab state, and optionally reloads the

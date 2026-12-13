@@ -3,24 +3,28 @@ import core2Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core2.wasm";
 import core3Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core3.wasm";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
 import {
-  type UserContext,
+  CORE_MODULE_NAMES,
+  makeFetchHttpClient,
+  makeNetwork,
+  Network,
+  TinyBrowser,
+  WasmModule,
+  Wasi,
   type BrowserTab,
   type FetchLike,
   type FetchOutcome,
   type FetchRequest,
   type FrameEvent,
   type NavigationOptions,
+  type NetworkService,
   type PromptHandler,
   type TabState,
-  type TinyBrowser,
-  type Transport,
+  type UserContext,
 } from "@tinybrowser/wasm";
-import {
-  createWorkersModules,
-  createWorkersTransport,
-  createWorkersWasi,
-  instantiateWorkers,
-} from "@tinybrowser/wasm/workers";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import type * as HttpClient from "effect/http/HttpClient";
 
 import { executorFonts } from "./fonts.js";
 import type { PageSnapshot } from "./navigation.js";
@@ -52,39 +56,53 @@ const DEFAULT_VIEWPORT = {
 } as const;
 const SNAPSHOT_MAX_NODES = 2000;
 
-class OwnerFetchTransport implements Transport {
-  readonly #transports = new Map<bigint, Transport>();
+const NETWORK_OPTIONS = {
+  maxBodyBytes: MAX_BODY_BYTES,
+  stripCloudflareHeaders: true,
+} as const;
+
+class OwnerNetwork implements NetworkService {
+  readonly #clients = new Map<bigint, HttpClient.HttpClient>();
 
   register(owner: bigint, fetch: FetchLike): void {
-    if (this.#transports.has(owner)) {
-      throw new Error(`fetch transport already registered for owner ${owner}`);
+    if (this.#clients.has(owner)) {
+      throw new Error(`fetch client already registered for owner ${owner}`);
     }
-    this.#transports.set(
-      owner,
-      createWorkersTransport({
-        fetch: (url, init) => fetch(url, init),
-        maxBodyBytes: MAX_BODY_BYTES,
-      }),
-    );
+    this.#clients.set(owner, makeFetchHttpClient(fetch));
   }
 
   unregister(owner: bigint): void {
-    this.#transports.delete(owner);
+    this.#clients.delete(owner);
   }
 
   exchange(
     request: FetchRequest,
     signal: AbortSignal,
-  ): Promise<FetchOutcome> {
-    const transport = this.#transports.get(request.owner);
-    if (transport === undefined) {
-      return Promise.resolve({ tag: "err", val: "cancelled" });
+  ): Effect.Effect<FetchOutcome> {
+    const client = this.#clients.get(request.owner);
+    if (client === undefined) {
+      return Effect.succeed({ tag: "err", val: "cancelled" });
     }
-    return transport.exchange(request, signal);
+    return makeNetwork(client, NETWORK_OPTIONS).exchange(request, signal);
   }
 }
 
-const ownerTransport = new OwnerFetchTransport();
+const ownerNetwork = new OwnerNetwork();
+
+const BROWSER_LAYER = TinyBrowser.layer({
+  instantiate,
+  fonts: executorFonts(),
+}).pipe(
+  Layer.provide(
+    WasmModule.layerModules({
+      [CORE_MODULE_NAMES.core]: coreWasm,
+      [CORE_MODULE_NAMES.core2]: core2Wasm,
+      [CORE_MODULE_NAMES.core3]: core3Wasm,
+    }),
+  ),
+  Layer.provide(Layer.succeed(Network, ownerNetwork)),
+  Layer.provide(Wasi.layer()),
+);
 
 function stableTabState(state: TabState): TabState {
   if (state.url !== "about:blank") return state;
@@ -99,17 +117,8 @@ let browserPromise: Promise<TinyBrowser> | undefined;
 
 async function createBrowser(): Promise<TinyBrowser> {
   try {
-    return await instantiateWorkers({
-      instantiate,
-      modules: createWorkersModules({
-        core: coreWasm,
-        core2: core2Wasm,
-        core3: core3Wasm,
-      }),
-      wasi: createWorkersWasi(),
-      transport: ownerTransport,
-      fonts: executorFonts(),
-    });
+    const runtime = ManagedRuntime.make(BROWSER_LAYER);
+    return await runtime.runPromise(TinyBrowser);
   } catch (error) {
     browserPromise = undefined;
     throw error;
@@ -331,7 +340,7 @@ export async function withSessionTab<T>(
   });
   const tab = context.createTab();
   const owner = tab.owner();
-  ownerTransport.register(owner, options.fetch);
+  ownerNetwork.register(owner, options.fetch);
   const captured: FrameEvent[] = [];
   tab.setEventListener((event) => {
     captured.push(event);
@@ -401,7 +410,7 @@ export async function withSessionTab<T>(
       tab.dispose();
       context.dispose();
     } finally {
-      ownerTransport.unregister(owner);
+      ownerNetwork.unregister(owner);
     }
   }
 
@@ -427,7 +436,7 @@ export async function withEphemeralTab<T>(
   );
   const tab = context.createTab();
   const owner = tab.owner();
-  ownerTransport.register(owner, options.fetch);
+  ownerNetwork.register(owner, options.fetch);
 
   let failure: { readonly error: unknown } | undefined;
   let result: T | undefined;
@@ -441,7 +450,7 @@ export async function withEphemeralTab<T>(
       tab.dispose();
       context.dispose();
     } finally {
-      ownerTransport.unregister(owner);
+      ownerNetwork.unregister(owner);
     }
   }
 
