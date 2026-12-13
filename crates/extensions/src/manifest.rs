@@ -712,18 +712,18 @@ fn parse_content_script_patterns(
         .collect()
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/manifest_handlers/permissions_parser.cc — a permission string that is neither an API permission nor a valid host pattern becomes an install warning and the rest of the manifest still loads (`kPermissionUnknownOrMalformed`, `kPatternMalformed`).
 fn parse_permissions(fields: &mut Fields<'_>, key: &str) -> Result<PermissionSet, ManifestError> {
-    const CONTEXT: &str = "permissions";
     let values = fields.string_array(key)?;
     let mut set = PermissionSet::default();
     for value in values {
         if let Some(permission) = Permission::from_name(&value) {
             set.api.push(permission);
         } else if is_pattern_text(&value) {
-            set.hosts.push(
-                MatchPattern::parse(&value)
-                    .map_err(|error| ManifestError::MatchPattern(value.clone(), CONTEXT, error))?,
-            );
+            match MatchPattern::parse(&value) {
+                Ok(pattern) => set.hosts.push(pattern),
+                Err(_) => set.ignored.push(value),
+            }
         } else {
             set.ignored.push(value);
         }
@@ -731,18 +731,18 @@ fn parse_permissions(fields: &mut Fields<'_>, key: &str) -> Result<PermissionSet
     Ok(set)
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/manifest_handlers/permissions_parser.cc — `ParseHostPermissions` warns about every string `URLPattern::Parse` rejects instead of failing the install.
 fn parse_host_permissions(
     fields: &mut Fields<'_>,
     key: &str,
 ) -> Result<PermissionSet, ManifestError> {
-    const CONTEXT: &str = "host_permissions";
     let values = fields.string_array(key)?;
     let mut set = PermissionSet::default();
     for value in values {
-        set.hosts.push(
-            MatchPattern::parse(&value)
-                .map_err(|error| ManifestError::MatchPattern(value.clone(), CONTEXT, error))?,
-        );
+        match MatchPattern::parse(&value) {
+            Ok(pattern) => set.hosts.push(pattern),
+            Err(_) => set.ignored.push(value),
+        }
     }
     Ok(set)
 }
@@ -962,6 +962,27 @@ mod tests {
             parsed.permissions.api,
             vec![crate::permission::Permission::Storage]
         );
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/manifest_handlers/permissions_parser.cc — Tampermonkey 5.5.1 lists `chrome://favicon/` in `permissions`, which Chrome warns about and skips.
+    #[test]
+    fn malformed_permission_patterns_are_recorded_not_rejected() {
+        let parsed = manifest(
+            r#"{"manifest_version": 3, "name": "x", "version": "1.0",
+                "permissions": ["storage", "chrome://favicon/"],
+                "host_permissions": ["<all_urls>", "https://bad"]}"#,
+        )
+        .expect("manifest");
+        assert_eq!(
+            parsed.permissions.ignored,
+            vec!["chrome://favicon/".to_owned()]
+        );
+        assert_eq!(
+            parsed.host_permissions.ignored,
+            vec!["https://bad".to_owned()]
+        );
+        assert_eq!(parsed.permissions.hosts.len(), 0);
+        assert_eq!(parsed.host_permissions.hosts.len(), 1);
     }
 
     #[test]
