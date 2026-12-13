@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Workspace checks: WebIDL freshness, comments, clippy, unused dependencies, JS
-# syntax + oxlint, Python stack, cargo-deny policy, AddressSanitizer, and
+# syntax + oxlint, TypeScript diagnostics + oxlint + knip, Python stack,
+# cargo-deny policy, AddressSanitizer, and
 # optional Valgrind.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -90,6 +91,29 @@ run_js() {
     echo "oxlint or npx is required to lint the embedded JavaScript" >&2
     status=1
   fi
+  return "$status"
+}
+
+run_typescript() {
+  local bin="$ROOT/node_modules/.bin"
+  local package status=0
+  if [[ ! -x "$bin/effect-tsgo" || ! -x "$bin/knip" ]]; then
+    echo "the TypeScript checks need the pinned tools (bun install)" >&2
+    return 1
+  fi
+  for package in packages/wasm packages/sdk apps/executor; do
+    ( cd "$ROOT/$package" && "$bin/effect-tsgo" diagnostics \
+      --project tsconfig.json --strict --severity error,warning --format text ) \
+      || status=1
+  done
+  "$bin/effect-tsgo" oxlint --type-aware \
+    packages/wasm/src packages/wasm/test packages/wasm/scripts \
+    packages/sdk/src packages/sdk/test packages/sdk/scripts \
+    packages/cli/bin packages/cli/scripts packages/cli/test \
+    apps/executor || status=1
+  "$bin/knip" --no-progress \
+    --workspace packages/wasm --workspace packages/sdk \
+    --workspace packages/cli --workspace apps/executor || status=1
   return "$status"
 }
 
@@ -413,6 +437,7 @@ run_lint() {
   run_js
   # ast-grep project rules
   run_ast_grep
+  run_typescript
   run_py
 }
 

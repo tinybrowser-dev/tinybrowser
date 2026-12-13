@@ -403,6 +403,15 @@ jobs:
             --binaries-dir cli-binaries --out-dir npm-artifacts
           ( cd packages/wasm && npm pack --dry-run && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-artifacts" )
           ls -lh npm-artifacts
+      - name: Check the npm package shape
+        run: |
+          set -euo pipefail
+          for tarball in \
+            npm-artifacts/tinybrowser-wasm-*.tgz \
+            npm-artifacts/tinybrowser-0*.tgz; do
+            node_modules/.bin/attw --profile esm-only "$tarball"
+            node_modules/.bin/publint "$tarball"
+          done
       - name: Verify the platform and meta tarballs
         env:
           VERSION: ${{ needs.verify.outputs.version }}

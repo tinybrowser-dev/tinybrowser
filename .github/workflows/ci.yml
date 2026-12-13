@@ -148,6 +148,16 @@ jobs:
       - name: SDK typecheck against the wasm package
         working-directory: packages/sdk
         run: bun run typecheck
+      - name: Package shape
+        run: |
+          set -euo pipefail
+          workdir="$(mktemp -d)"
+          ( cd packages/sdk && bun run build && npm pack --pack-destination "$workdir" >/dev/null )
+          ( cd packages/cli && npm pack --pack-destination "$workdir" >/dev/null )
+          for tarball in "$workdir"/*.tgz; do
+            node_modules/.bin/attw --profile esm-only "$tarball"
+            node_modules/.bin/publint "$tarball"
+          done
       - name: Executor typecheck
         working-directory: apps/executor
         run: bun run typecheck
@@ -181,6 +191,17 @@ jobs:
           path: ~/.cache/tinybrowser/cargo-tools
           key: cargo-tools-${{ runner.os }}-${{ hashFiles('tools/check') }}
           restore-keys: cargo-tools-${{ runner.os }}-
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install the TypeScript check tools
+        run: bun install --frozen-lockfile
       - name: Lint gate
         run: tools/check lint
       - name: Dependency policy

@@ -8,6 +8,8 @@ We are building the smallest, lightest, and fastest browser that other apps can 
 - Big changes and rewrites are welcome. If the code fights you, fix the design. Don't patch around it.
 - Simple doesn't mean short. Handle every spec step and every error case, even if it takes more lines.
 - Don't silence compiler or lint warnings. Fix the cause.
+- The TypeScript in `packages/wasm`, `packages/sdk`, `packages/cli` and `apps/executor` is checked by @effect/tsgo diagnostics, type-aware oxlint on the Cloudflare preset, knip, and attw plus publint on the packed packages. `tools/check lint` runs all of them; CI runs the package-shape checks in the packages job and, for the wasm tarball, in the release workflow.
+- Effect diagnostics and their severities live in `tsconfig.effect.json`; the oxlint mirror and its per-file overrides live in `oxlint.config.mts`. Remove a rule's exemption when the code it excuses is gone, and never add an inline disable comment: put the exemption and its reason in the config instead.
 - Don't write `unsafe` by hand unless you prove it is safe (a `// SAFETY:` note, `tools/check asan` in CI, `tools/check valgrind` locally) and no safe version is as simple, clear, or fast.
 - Size matters, but never drop a feature to save bytes, and never pack the binary (nothing UPX-like).
 - Don't work around bugs in upstream engines. Fix them in our fork or open a GitHub issue.
