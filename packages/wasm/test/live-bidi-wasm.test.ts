@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { TinyBrowser } from "../dist/index.js";
+import type { TinyBrowserPromise } from "../dist/promise/index.js";
 import { serveWebDriver } from "../dist/node.js";
 import type { WebDriverServerHandle } from "../dist/node.js";
 import { launchLiveBrowser } from "./live-harness.js";
@@ -293,7 +293,7 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
       const server = await startServer();
       const page = `${server.baseUrl}/`;
       let relay: ReturnType<typeof Bun.spawn> | undefined;
-      let browser: TinyBrowser | undefined;
+      let browser: TinyBrowserPromise | undefined;
       let driver: WebDriverServerHandle | undefined;
       try {
         browser = await launchLiveBrowser(WASM_DIRECTORY, {

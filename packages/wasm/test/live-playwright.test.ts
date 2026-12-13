@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { StorageState, TinyBrowser } from "../dist/index.js";
+import type { StorageState } from "../dist/index.js";
+import type { TinyBrowserPromise } from "../dist/promise/index.js";
 import {
   createPlaywright,
   PlaywrightStrictModeError,
@@ -168,7 +169,7 @@ const FORM_HTML = `<!doctype html>
 </html>`;
 
 let live: LiveServer;
-let engine: TinyBrowser | undefined;
+let engine: TinyBrowserPromise | undefined;
 let browser: PlaywrightBrowser | undefined;
 
 async function startLiveServer(): Promise<LiveServer> {

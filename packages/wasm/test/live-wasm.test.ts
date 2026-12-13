@@ -16,8 +16,8 @@ import type {
   PromptRequest,
   StorageState,
   TabState,
-  TinyBrowser,
 } from "../dist/index.js";
+import type { TinyBrowserPromise } from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 import { launchLiveBrowser } from "./live-harness.js";
 
@@ -487,12 +487,14 @@ interface LaunchOptions {
   allowUserScripts?: boolean;
 }
 
-function launchBrowser(options: LaunchOptions = {}): Promise<TinyBrowser> {
+function launchBrowser(
+  options: LaunchOptions = {},
+): Promise<TinyBrowserPromise> {
   return launchLiveBrowser(WASM_DIRECTORY, options);
 }
 
 async function withBrowser<T>(
-  run: (browser: TinyBrowser) => Promise<T>,
+  run: (browser: TinyBrowserPromise) => Promise<T>,
   options: LaunchOptions = {},
 ): Promise<T> {
   const browser = await launchBrowser(options);
@@ -3574,7 +3576,7 @@ describe("live Wasm OpenCode Browse", () => {
       let serve: ReturnType<typeof Bun.spawn> | undefined;
       let pair: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
       let mcp: BrowseMcpClient | undefined;
-      let browser: TinyBrowser | undefined;
+      let browser: TinyBrowserPromise | undefined;
       let target: ReturnType<typeof startMcpTarget> | undefined;
       let pumping = false;
       let pumpTask: Promise<void> | undefined;
