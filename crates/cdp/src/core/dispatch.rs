@@ -2844,23 +2844,16 @@ pub(crate) const RUNTIME_GET_PROPERTIES: &str = r#"(() => {
   }});
 })()"#;
 
-pub(crate) async fn target_info(
-    browser: &BrowserHandle,
-    id: TabId,
-    browser_context_id: &str,
-) -> Value {
-    let (url, title, opener) = match browser.tab(id) {
-        Ok(tab) => {
-            let url = tab
-                .document_url(FrameId::MAIN)
-                .await
-                .unwrap_or_else(|_| "about:blank".into());
-            let title = tab.document_title(FrameId::MAIN).await.unwrap_or_default();
-            let opener = tab.opener().await.ok().flatten();
-            (url, title, opener)
-        }
-        Err(_) => ("about:blank".into(), String::new(), None),
-    };
+// https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets
+pub(crate) fn target_info(browser: &BrowserHandle, id: TabId, browser_context_id: &str) -> Value {
+    let (url, title, opener) = browser
+        .tab(id)
+        .ok()
+        .and_then(|tab| tab.target_info())
+        .map_or_else(
+            || ("about:blank".into(), String::new(), None),
+            |info| (info.url, info.title, info.opener),
+        );
     let mut info = json!({
         "targetId": id.to_string(),
         "type": "page",

@@ -38,7 +38,7 @@ pub use ::extensions::DetachReason;
 pub use ::extensions::{ExtensionId, MatchPattern, Permission};
 pub use actor::{
     ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, SameDocumentKind,
-    TabEvent, TabHandle, TabId,
+    TabEvent, TabHandle, TabId, TabTargetInfo,
 };
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{

@@ -1382,6 +1382,20 @@ impl TabRegistry {
         }
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets — target discovery reads the tab model, so a tab that is busy with a navigation or a hung renderer cannot stall it.
+    pub(crate) fn target_info(&self, id: TabId) -> Option<crate::actor::TabTargetInfo> {
+        let records = self.lock();
+        let record = records.get(&id).filter(|record| record.is_live())?;
+        Some(crate::actor::TabTargetInfo {
+            url: record
+                .frames
+                .frame_url(renderer::FrameId::MAIN)
+                .unwrap_or_else(|| "about:blank".to_owned()),
+            title: record.title.clone(),
+            opener: record.opener,
+        })
+    }
+
     pub(crate) fn ids(&self) -> Vec<TabId> {
         let mut ids: Vec<TabId> = self
             .lock()

@@ -836,8 +836,8 @@ impl Session {
                 let context_id = cdp_context_id(&user_context);
                 let infos = match (discover, attach) {
                     (true, true) => Box::pin(async move {
-                        let discovered = target_info(&browser, tab, &context_id).await;
-                        let mut attached = target_info(&browser, tab, &context_id).await;
+                        let discovered = target_info(&browser, tab, &context_id);
+                        let mut attached = target_info(&browser, tab, &context_id);
                         if let Some(object) = attached.as_object_mut() {
                             object.insert("attached".into(), json!(true));
                         }
@@ -847,10 +847,10 @@ impl Session {
                         }
                     }) as BoxFuture<'static, CreatedInfos>,
                     (true, false) => Box::pin(async move {
-                        CreatedInfos::Discovered(target_info(&browser, tab, &context_id).await)
+                        CreatedInfos::Discovered(target_info(&browser, tab, &context_id))
                     }),
                     (false, true) => Box::pin(async move {
-                        let mut attached = target_info(&browser, tab, &context_id).await;
+                        let mut attached = target_info(&browser, tab, &context_id);
                         if let Some(object) = attached.as_object_mut() {
                             object.insert("attached".into(), json!(true));
                         }
@@ -1777,10 +1777,7 @@ impl Session {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargetInfo
-    async fn target_info_for(
-        &mut self,
-        params: params::RawParams<'_>,
-    ) -> Result<Value, DispatchError> {
+    fn target_info_for(&mut self, params: params::RawParams<'_>) -> Result<Value, DispatchError> {
         let params: params::GetTargetInfo = params.parse()?;
         match params.target_id {
             Some(raw) => {
@@ -1806,7 +1803,7 @@ impl Session {
                     .map(TabId::new)
                     .map_err(|_| DispatchError::InvalidParams("targetId".to_owned()))?;
                 let context_id = self.context_of(id);
-                Ok(json!({"targetInfo": target_info(&self.browser, id, &context_id).await}))
+                Ok(json!({"targetInfo": target_info(&self.browser, id, &context_id)}))
             }
             None => Ok(json!({
                 "targetInfo": {
@@ -1821,7 +1818,7 @@ impl Session {
         }
     }
 
-    async fn set_auto_attach(
+    fn set_auto_attach(
         &mut self,
         params: params::RawParams<'_>,
         session: Option<&str>,
@@ -1838,7 +1835,7 @@ impl Session {
                 if let Ok(tab) = self.browser.tab(id) {
                     let session_id = self.mint(Target::Page(tab.clone()));
                     self.auto_attached_tabs.insert(id);
-                    self.push_attached(session, &session_id, &tab).await;
+                    self.push_attached(session, &session_id, &tab);
                 }
             }
         }
@@ -1846,7 +1843,7 @@ impl Session {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setDiscoverTargets
-    async fn set_discover_targets(
+    fn set_discover_targets(
         &mut self,
         params: params::RawParams<'_>,
         session: Option<&str>,
@@ -1861,7 +1858,7 @@ impl Session {
         if params.discover {
             for id in self.browser.all_tabs().unwrap_or_default() {
                 let context_id = self.context_of(id);
-                let info = target_info(&self.browser, id, &context_id).await;
+                let info = target_info(&self.browser, id, &context_id);
                 self.push_session_event(
                     session,
                     "Target.targetCreated",
@@ -1879,9 +1876,9 @@ impl Session {
         session_id
     }
 
-    async fn push_attached(&mut self, session: Option<&str>, session_id: &str, tab: &TabHandle) {
+    fn push_attached(&mut self, session: Option<&str>, session_id: &str, tab: &TabHandle) {
         let context_id = cdp_context_id(tab.user_context());
-        let mut info = target_info(&self.browser, tab.id(), &context_id).await;
+        let mut info = target_info(&self.browser, tab.id(), &context_id);
         if let Some(object) = info.as_object_mut() {
             object.insert("attached".into(), json!(true));
         }
@@ -2029,16 +2026,13 @@ impl Session {
             Handler::GetTargetInfo => match target {
                 Target::Page(tab) => {
                     let context_id = cdp_context_id(tab.user_context());
-                    let mut info = target_info(&self.browser, tab.id(), &context_id).await;
+                    let mut info = target_info(&self.browser, tab.id(), &context_id);
                     if let Some(object) = info.as_object_mut() {
                         object.insert("attached".into(), json!(true));
                     }
                     Ok(DispatchResult::Immediate(json!({"targetInfo": info})))
                 }
-                Target::Browser => self
-                    .target_info_for(params)
-                    .await
-                    .map(DispatchResult::Immediate),
+                Target::Browser => self.target_info_for(params).map(DispatchResult::Immediate),
             },
             Handler::Page(handler) => match target {
                 Target::Page(tab) => {
@@ -2622,9 +2616,9 @@ impl Session {
                 result.map_err(|error| DispatchError::Failed(error.to_string()))?;
                 Ok(json!({}))
             }
-            BrowserHandler::SetAutoAttach => self.set_auto_attach(params, session).await,
-            BrowserHandler::SetDiscoverTargets => self.set_discover_targets(params, session).await,
-            BrowserHandler::GetTargets => self.target_list().await,
+            BrowserHandler::SetAutoAttach => self.set_auto_attach(params, session),
+            BrowserHandler::SetDiscoverTargets => self.set_discover_targets(params, session),
+            BrowserHandler::GetTargets => self.target_list(),
             BrowserHandler::CreateTarget => self.create_target(params, session).await,
             BrowserHandler::CloseTarget => self.close_target(params, session).await,
             // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createBrowserContext
@@ -2719,7 +2713,7 @@ impl Session {
         if self.auto_attach {
             let session_id = self.mint(Target::Page(tab.clone()));
             self.auto_attached_tabs.insert(tab.id());
-            self.push_attached(session, &session_id, &tab).await;
+            self.push_attached(session, &session_id, &tab);
         }
         Ok(json!({ "targetId": tab.id().to_string() }))
     }
@@ -2832,7 +2826,7 @@ impl Session {
         }
     }
 
-    async fn target_list(&mut self) -> Result<Value, DispatchError> {
+    fn target_list(&mut self) -> Result<Value, DispatchError> {
         let mut target_infos = Vec::new();
         for id in self
             .browser
@@ -2840,7 +2834,7 @@ impl Session {
             .map_err(|error| DispatchError::Failed(error.to_string()))?
         {
             let context_id = self.context_of(id);
-            target_infos.push(target_info(&self.browser, id, &context_id).await);
+            target_infos.push(target_info(&self.browser, id, &context_id));
         }
         for worker in self.browser.extension_service_workers() {
             target_infos.push(json!({

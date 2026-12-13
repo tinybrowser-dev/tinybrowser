@@ -603,6 +603,14 @@ pub struct TabHandle {
     tabs: crate::browser::TabRegistry,
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetInfo
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabTargetInfo {
+    pub url: String,
+    pub title: String,
+    pub opener: Option<TabId>,
+}
+
 pub struct ExecuteScriptOptions<'a> {
     pub frame: FrameId,
     pub source: renderer::ScriptSource<&'a str>,
@@ -630,6 +638,12 @@ impl TabHandle {
     #[must_use]
     pub fn content_scripts(&self, frame: FrameId) -> Vec<crate::frames::ContentScriptWorld> {
         self.tabs.content_scripts(self.id, frame)
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets
+    #[must_use]
+    pub fn target_info(&self) -> Option<TabTargetInfo> {
+        self.tabs.target_info(self.id)
     }
 
     pub async fn load_html(&self, html: &str) -> Result<(), TabError> {
