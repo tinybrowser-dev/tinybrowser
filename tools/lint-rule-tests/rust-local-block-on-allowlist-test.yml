@@ -1,0 +1,24 @@
+id: rust-local-block-on-allowlist
+valid:
+  - |
+    fn drives_the_runtime(runtime: &tokio::runtime::Runtime) {
+        runtime.block_on(async {});
+    }
+  - |
+    async fn awaits(read: impl std::future::Future<Output = ()>) {
+        read.await;
+    }
+invalid:
+  - |
+    fn blocks() {
+        let _ = rt::local::block_on(async {});
+    }
+  - |
+    use rt::local;
+    fn blocks() {
+        let _ = local::block_on(async {});
+    }
+  - |
+    use rt::local::block_on;
+  - |
+    use rt::local::{block_on, run_ready};

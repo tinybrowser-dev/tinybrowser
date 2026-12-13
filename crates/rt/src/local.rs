@@ -465,10 +465,17 @@ fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
             state.woken_while_polling.remove(&id)
         };
         if pending && !task.abort.load(Ordering::SeqCst) {
-            TASKS.with(|tasks| tasks.borrow_mut().insert(id, task));
+            let mut state = lock(executor);
             if woken {
-                lock(executor).ready.push_back(id);
+                state.ready.push_back(id);
             }
+            debug_assert_eq!(
+                task.queued.load(Ordering::SeqCst),
+                state.ready.contains(&id),
+                "task {id} is queued but not ready, so its next wake is lost"
+            );
+            drop(state);
+            TASKS.with(|tasks| tasks.borrow_mut().insert(id, task));
         }
     }
     polled
@@ -499,8 +506,10 @@ fn pop_due_timer(executor: &Arc<Mutex<Executor>>) -> Option<Timer> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::future::{Future, pending, poll_fn};
     use std::pin::Pin;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::task::{Context, Poll, Waker};
@@ -713,6 +722,91 @@ mod tests {
         assert!(super::run_ready(Duration::from_millis(50)));
         let _ = super::run_ready(Duration::from_millis(50));
         assert_eq!(polls.load(Ordering::SeqCst), 2);
+    }
+
+    struct Seeded(u64);
+
+    impl Seeded {
+        // https://www.jstatsoft.org/article/view/v008i14 — xorshift64.
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+    }
+
+    fn wake_one(random: &Rc<RefCell<Seeded>>, mailbox: &Rc<RefCell<Vec<Waker>>>) {
+        let waker = {
+            let mut mailbox = mailbox.borrow_mut();
+            if mailbox.is_empty() {
+                return;
+            }
+            let index = random.borrow_mut().below(mailbox.len() as u64);
+            mailbox.swap_remove(usize::try_from(index).expect("index fits"))
+        };
+        waker.wake();
+    }
+
+    #[test]
+    fn random_wakes_inside_nested_block_on_never_strand_a_task() {
+        for seed in 1..=400 {
+            reset();
+            let random = Rc::new(RefCell::new(Seeded(seed)));
+            let mailbox = Rc::new(RefCell::new(Vec::<Waker>::new()));
+            let finished = Rc::new(Cell::new(0_u64));
+            let tasks = 2 + random.borrow_mut().below(6);
+            for _ in 0..tasks {
+                let mut remaining = 1 + random.borrow_mut().below(5);
+                let random = Rc::clone(&random);
+                let mailbox = Rc::clone(&mailbox);
+                let finished = Rc::clone(&finished);
+                let _task = super::spawn(poll_fn(move |context| {
+                    if remaining == 0 {
+                        finished.set(finished.get() + 1);
+                        return Poll::Ready(());
+                    }
+                    remaining -= 1;
+                    mailbox.borrow_mut().push(context.waker().clone());
+                    let action = random.borrow_mut().below(4);
+                    match action {
+                        0 => wake_one(&random, &mailbox),
+                        1 => {
+                            let woke = Rc::new(Cell::new(false));
+                            let _waker_task = {
+                                let random = Rc::clone(&random);
+                                let mailbox = Rc::clone(&mailbox);
+                                let woke = Rc::clone(&woke);
+                                super::spawn(async move {
+                                    wake_one(&random, &mailbox);
+                                    woke.set(true);
+                                })
+                            };
+                            let nested = super::block_on(poll_fn(|_| {
+                                if woke.get() {
+                                    Poll::Ready(())
+                                } else {
+                                    Poll::Pending
+                                }
+                            }));
+                            assert_eq!(nested, Ok(()), "seed {seed}");
+                        }
+                        2 => context.waker().wake_by_ref(),
+                        _ => {}
+                    }
+                    Poll::Pending
+                }));
+            }
+            loop {
+                let ran = super::run_ready(Duration::from_millis(50));
+                let parked: Vec<Waker> = mailbox.borrow_mut().drain(..).collect();
+                if !ran && parked.is_empty() {
+                    break;
+                }
+                parked.into_iter().for_each(Waker::wake);
+            }
+            assert_eq!(finished.get(), tasks, "seed {seed}");
+        }
     }
 
     #[test]

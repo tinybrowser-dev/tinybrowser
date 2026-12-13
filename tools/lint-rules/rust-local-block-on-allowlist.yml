@@ -1,0 +1,26 @@
+id: rust-local-block-on-allowlist
+language: Rust
+severity: error
+message: A nested rt::local::block_on re-enters the executor while the calling task is being polled; a wake for that task arrives while it is out of the task table.
+note: Prefer an async path. If the caller must block, list the file in this rule's ignores with the reason, and cover the call with a test in crates/rt/src/local.rs.
+files:
+  - src/**/*.rs
+  - crates/**/*.rs
+  - tests/**/*.rs
+  - tools/**/*.rs
+  - apps/**/*.rs
+  - packages/**/*.rs
+  - examples/**/*.rs
+ignores:
+  - crates/rt/src/local.rs
+  - crates/browser/src/link.rs
+metadata:
+  ignore-reasons:
+    crates/rt/src/local.rs: "defines block_on and tests nested wakes against it"
+    crates/browser/src/link.rs: "window.open and sync stream reads must answer the renderer's synchronous host call on wasm32, which has no second thread"
+rule:
+  any:
+    - pattern: rt::local::block_on($$$)
+    - pattern: local::block_on($$$)
+    - kind: use_declaration
+      regex: \blocal::(\{[^}]*\b)?block_on\b
