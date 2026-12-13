@@ -422,10 +422,10 @@ async function eventually(
 }
 
 async function expectConnectionRefused(url: string): Promise<void> {
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + 2000;
   for (;;) {
     try {
-      await fetch(`${url}/status`);
+      await httpCall(url, "/status", { headers: { connection: "close" } });
     } catch {
       return;
     }
