@@ -1,0 +1,123 @@
+{
+  "compilerOptions": {
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        // apps@0.0.1-beta.148 (the executor dependency) pins effect 4.1.4
+        "allowedDuplicatedPackages": ["effect"],
+        "diagnosticSeverity": {
+          "globalTimers": "error",
+          "globalTimersInEffect": "error",
+          "globalDate": "error",
+          "globalDateInEffect": "error",
+          "newPromise": "error",
+          "globalFetch": "error",
+          "globalFetchInEffect": "error",
+          "globalRandom": "error",
+          "globalRandomInEffect": "error",
+          "extendsNativeError": "error",
+          "tryCatchInEffectGen": "error",
+          "runEffectInsideEffect": "error",
+          "unknownInEffectCatch": "error",
+          "globalErrorInEffectCatch": "error",
+          "globalErrorInEffectFailure": "error",
+          "unsafeEffectTypeAssertion": "error",
+          "classSelfMismatch": "error",
+          "duplicatePackage": "error",
+          "effectFnImplicitAny": "error",
+          "errorPayloadShadowsName": "error",
+          "experimentalApiUsage": "error",
+          "floatingEffect": "error",
+          "floatingEffectInVitest": "error",
+          "genericEffectServices": "error",
+          "missingEffectContext": "error",
+          "missingEffectError": "error",
+          "missingLayerContext": "error",
+          "missingReturnYieldStar": "error",
+          "missingStarInYieldEffectGen": "error",
+          "nonObjectEffectServiceType": "error",
+          "obsoleteMatchImport": "error",
+          "obsoleteSchemaImport": "error",
+          "outdatedApi": "error",
+          "overriddenSchemaConstructor": "error",
+          "promiseInEffectSuccess": "error",
+          "schemaClassMissingBrand": "error",
+          "schemaClassObjectLiteral": "error",
+          "schemaLiteralNonFinite": "error",
+          "schemaOpaqueInstanceMember": "error",
+          "catchToIgnore": "warning",
+          "raceFirstWithSleepToTimeout": "warning",
+          "unnecessaryFailYieldableError": "warning",
+          "flatMapToMap": "warning",
+          "multipleEffectProvide": "warning",
+          "globalConsole": "warning",
+          "unstableApiUsage": "off",
+          "asyncFunction": "off"
+        },
+        "overrides": [
+          {
+            "include": ["**/src/playwright.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                // removed in step 3 of #583: playwright.ts moves onto the SDK
+                "extendsNativeError": "off",
+                "newPromise": "off",
+                "globalTimers": "off",
+                "globalDate": "off"
+              }
+            }
+          },
+          {
+            "include": ["**/src/driver.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                // removed in step 4 of #583: the direct-call driver is replaced
+                "extendsNativeError": "off",
+                "newPromise": "off",
+                "globalTimers": "off",
+                "globalDate": "off",
+                "schemaClassMissingBrand": "off"
+              }
+            }
+          },
+          {
+            "include": ["apps/executor/**/*.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                // the executor app is Promise-based and reads wall-clock time directly
+                "globalDate": "off",
+                "globalTimers": "off",
+                "globalFetch": "off",
+                "newPromise": "off",
+                "globalConsole": "off"
+              }
+            }
+          },
+          {
+            "include": ["**/test/**/*.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                // bun tests are Promise-based and log to the test runner
+                "newPromise": "off",
+                "globalTimers": "off",
+                "globalDate": "off",
+                "globalFetch": "off",
+                "globalConsole": "off"
+              }
+            }
+          },
+          {
+            "include": ["**/scripts/**/*.ts"],
+            "options": {
+              // the build and codegen scripts report progress and use Effect Codegen
+              "diagnosticSeverity": {
+                "globalConsole": "off"
+              },
+              "allowedExperimentalApis": ["effect/Codegen"]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
