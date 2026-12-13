@@ -6,13 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createTinyBrowser } from "../dist/index.js";
 import type { StorageState, TinyBrowser } from "../dist/index.js";
-import {
-  createNodeModuleLoader,
-  createNodeTransport,
-  createNodeWasi,
-} from "../dist/node.js";
 import {
   createPlaywright,
   PlaywrightStrictModeError,
@@ -22,7 +16,7 @@ import type {
   PlaywrightContext,
   PlaywrightPage,
 } from "../dist/playwright.js";
-import { instantiate } from "../dist/wasm/tinybrowser.js";
+import { launchLiveBrowser } from "./live-harness.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -278,12 +272,7 @@ async function readPng(bytes: Uint8Array): Promise<{ width: number; height: numb
 
 beforeAll(async () => {
   live = await startLiveServer();
-  engine = await createTinyBrowser({
-    instantiate,
-    module: createNodeModuleLoader(join(WASM_DIRECTORY, "tinybrowser.core.wasm")),
-    wasi: createNodeWasi(),
-    transport: createNodeTransport(),
-  });
+  engine = await launchLiveBrowser(WASM_DIRECTORY);
   browser = createPlaywright(engine, {
     defaultTimeoutMs: 10_000,
     defaultNavigationTimeoutMs: 15_000,
@@ -293,7 +282,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (browser !== undefined) await browser.close();
-  else engine?.dispose();
+  else await engine?.close();
   if (live !== undefined) await live.close();
 });
 

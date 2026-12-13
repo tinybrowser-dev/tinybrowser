@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -10,6 +11,18 @@ const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
 const WASM_DIRECTORY = join(PACKAGE_DIR, "dist/wasm");
 const CORE_PATH = join(WASM_DIRECTORY, "tinybrowser.core.wasm");
 const HAS_WASM = existsSync(CORE_PATH);
+
+async function loadCoreModules() {
+  const names = [
+    "tinybrowser.core.wasm",
+    "tinybrowser.core2.wasm",
+    "tinybrowser.core3.wasm",
+  ];
+  const entries = await Promise.all(
+    names.map(async (name) => [name, await readFile(join(WASM_DIRECTORY, name))]),
+  );
+  return Object.fromEntries(entries);
+}
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 
 const PLAYWRIGHT_CANDIDATES = [
@@ -137,33 +150,28 @@ describe("live protocol end to end", () => {
   let serveCdp;
   let serveWebDriver;
   let createTinyBrowser;
-  let createNodeModuleLoader;
-  let createNodeTransport;
-  let createNodeWasi;
   let instantiate;
 
   before(async () => {
     if (HAS_WASM) {
-      const index = await import("../dist/index.js");
       const node = await import("../dist/node.js");
+      const promise = await import("../dist/promise/index.js");
       const wasm = await import("../dist/wasm/tinybrowser.js");
       ({ serveCdp } = node);
       ({ serveWebDriver } = node);
-      ({ createTinyBrowser } = index);
-      ({ createNodeModuleLoader, createNodeTransport, createNodeWasi } = node);
+      ({ createTinyBrowser } = promise);
       ({ instantiate } = wasm);
       live = await startPageServer();
       browser = await createTinyBrowser({
         instantiate,
-        module: createNodeModuleLoader(CORE_PATH),
-        wasi: createNodeWasi(),
-        transport: createNodeTransport(),
+        module: { bytes: await loadCoreModules() },
+        fetch: globalThis.fetch,
       });
     }
   });
 
   after(async () => {
-    if (browser !== undefined) browser.dispose();
+    if (browser !== undefined) await browser.close();
     if (live !== undefined) await live.close();
   });
 

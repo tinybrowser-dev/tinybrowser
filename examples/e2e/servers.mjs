@@ -1,14 +1,10 @@
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 
-import { createTinyBrowser } from "@tinybrowser/wasm";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
-import {
-  createNodeModuleLoader,
-  createNodeTransport,
-  createNodeWasi,
-  serveCdp,
-} from "@tinybrowser/wasm/node";
+import { serveCdp } from "@tinybrowser/wasm/node";
+import { createTinyBrowser } from "@tinybrowser/wasm/promise";
 
 export const APP_PORT = 5173;
 export const CDP_PORT = 9222;
@@ -50,24 +46,33 @@ export function startApp() {
   });
 }
 
+async function loadCoreModules() {
+  const files = ["core.wasm", "core2.wasm", "core3.wasm"];
+  const entries = await Promise.all(
+    files.map(async (file) => {
+      const url = new URL(import.meta.resolve(`@tinybrowser/wasm/${file}`));
+      return [`tinybrowser.${file}`, new Uint8Array(await readFile(url))];
+    }),
+  );
+  return Object.fromEntries(entries);
+}
+
 export async function startBrowser() {
   const browser = await createTinyBrowser({
     instantiate,
-    module: createNodeModuleLoader(
-      import.meta.resolve("@tinybrowser/wasm/core.wasm"),
-    ),
-    wasi: createNodeWasi({
-      onStdout: (text) => console.log("[tinybrowser]", text),
-      onStderr: (text) => console.error("[tinybrowser]", text),
-    }),
-    transport: createNodeTransport(),
+    module: { bytes: await loadCoreModules() },
+    fetch: globalThis.fetch,
+    wasi: {
+      stdout: (text) => console.log("[tinybrowser]", text),
+      stderr: (text) => console.error("[tinybrowser]", text),
+    },
   });
   const cdp = await serveCdp(browser, { port: CDP_PORT });
   console.log(`tinybrowser CDP on ${cdp.url}`);
   return {
     close: async () => {
       await cdp.close();
-      browser.dispose();
+      await browser.close();
     },
   };
 }

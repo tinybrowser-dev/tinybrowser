@@ -8,11 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  createTinyBrowser,
-  DomNodeError,
-  ExtensionInstallError,
-} from "../dist/index.js";
+import { DomNodeError, ExtensionInstallError } from "../dist/index.js";
 import type {
   BrowserTab,
   DomRect,
@@ -22,8 +18,8 @@ import type {
   TabState,
   TinyBrowser,
 } from "../dist/index.js";
-import { createNodeModuleLoader, createNodeTransport, createNodeWasi } from "../dist/node.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
+import { launchLiveBrowser } from "./live-harness.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
 const FONT_PATH = fileURLToPath(
@@ -492,22 +488,7 @@ interface LaunchOptions {
 }
 
 function launchBrowser(options: LaunchOptions = {}): Promise<TinyBrowser> {
-  return createTinyBrowser({
-    instantiate,
-    module: createNodeModuleLoader(join(WASM_DIRECTORY, "tinybrowser.core.wasm")),
-    wasi: createNodeWasi(),
-    transport: createNodeTransport(),
-    ...(options.loadFonts === undefined ? {} : { loadFonts: options.loadFonts }),
-    ...(options.onUserPrompt === undefined
-      ? {}
-      : { onUserPrompt: options.onUserPrompt }),
-    ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
-    ...(options.resolve === undefined ? {} : { resolve: options.resolve }),
-    ...(options.tlsCa === undefined ? {} : { tlsCa: options.tlsCa }),
-    ...(options.allowUserScripts === undefined
-      ? {}
-      : { allowUserScripts: options.allowUserScripts }),
-  });
+  return launchLiveBrowser(WASM_DIRECTORY, options);
 }
 
 async function withBrowser<T>(
@@ -518,7 +499,7 @@ async function withBrowser<T>(
   try {
     return await run(browser);
   } finally {
-    browser.dispose();
+    await browser.close();
   }
 }
 
@@ -2970,7 +2951,7 @@ const RENDER_HTML = `<!doctype html>
 describe("live Wasm memory", () => {
   test("rendering in a fresh context and disposing it returns the memory", async () => {
     const memories: WebAssembly.Memory[] = [];
-    const browser = await createTinyBrowser({
+    const browser = await launchLiveBrowser(WASM_DIRECTORY, {
       instantiate: (getCoreModule, imports) =>
         instantiate(getCoreModule, imports, async (core, coreImports) => {
           const instance = await WebAssembly.instantiate(core, coreImports);
@@ -2979,9 +2960,6 @@ describe("live Wasm memory", () => {
           }
           return instance;
         }),
-      module: createNodeModuleLoader(join(WASM_DIRECTORY, "tinybrowser.core.wasm")),
-      wasi: createNodeWasi(),
-      transport: createNodeTransport(),
     });
     const bytes = () => memories.reduce((total, memory) => total + memory.buffer.byteLength, 0);
     const render = async () => {
@@ -3001,7 +2979,7 @@ describe("live Wasm memory", () => {
       for (let round = 0; round < 20; round += 1) await render();
       expect(bytes() - before).toBeLessThan(4 * 1024 * 1024);
     } finally {
-      browser.dispose();
+      await browser.close();
     }
   }, 120_000);
 });
@@ -3628,13 +3606,7 @@ describe("live Wasm OpenCode Browse", () => {
         }
 
         const archive = await downloadBrowseExtension();
-        browser = await createTinyBrowser({
-          instantiate,
-          module: createNodeModuleLoader(
-            join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
-          ),
-          wasi: createNodeWasi(),
-          transport: createNodeTransport(),
+        browser = await launchLiveBrowser(WASM_DIRECTORY, {
           loadFonts: async () => [readFileSync(FONT_PATH)],
         });
         const extension = browser.installExtension(
@@ -3771,7 +3743,7 @@ describe("live Wasm OpenCode Browse", () => {
         mcp?.dispose();
         pair?.kill();
         serve?.kill();
-        browser?.dispose();
+        await browser?.close();
         target?.stop();
         rmSync(home, { recursive: true, force: true });
       }

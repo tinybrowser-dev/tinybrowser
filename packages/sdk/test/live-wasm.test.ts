@@ -19,16 +19,21 @@ const available = existsSync(COMPONENT)
 const DATA_URL = "data:text/html,<title>sdk title</title><p>hello"
 
 async function launchBrowser() {
-  const { createTinyBrowser } = await import("@tinybrowser/wasm")
-  const { createNodeModuleLoader, createNodeTransport, createNodeWasi } = await import(
-    "@tinybrowser/wasm/node"
-  )
+  const { createTinyBrowser } = await import("@tinybrowser/wasm/promise")
   const { instantiate } = await import("@tinybrowser/wasm/instantiate")
+  const { readFile } = await import("node:fs/promises")
+  const names = [
+    "tinybrowser.core.wasm",
+    "tinybrowser.core2.wasm",
+    "tinybrowser.core3.wasm",
+  ]
+  const modules = await Promise.all(
+    names.map(async (name) => [name, await readFile(join(WASM_DIRECTORY, name))] as const),
+  )
   return createTinyBrowser({
     instantiate,
-    module: createNodeModuleLoader(COMPONENT),
-    wasi: createNodeWasi(),
-    transport: createNodeTransport(),
+    module: { bytes: Object.fromEntries(modules) },
+    fetch: globalThis.fetch,
   })
 }
 
@@ -58,7 +63,7 @@ describe.skipIf(!available)("live wasm CDP socket", () => {
       )
       expect(value).toBe("sdk title")
     } finally {
-      browser.dispose()
+      await browser.close()
     }
   }, 60_000)
 
@@ -79,7 +84,7 @@ describe.skipIf(!available)("live wasm CDP socket", () => {
         await client.close()
       }
     } finally {
-      browser.dispose()
+      await browser.close()
     }
   }, 60_000)
 })
@@ -142,7 +147,7 @@ describe.skipIf(!available)("live wasm BiDi socket", () => {
       )
       expect(value).toBe("sdk title")
     } finally {
-      browser.dispose()
+      await browser.close()
     }
   }, 60_000)
 
@@ -180,7 +185,7 @@ describe.skipIf(!available)("live wasm BiDi socket", () => {
         await client.close()
       }
     } finally {
-      browser.dispose()
+      await browser.close()
     }
   }, 60_000)
 })

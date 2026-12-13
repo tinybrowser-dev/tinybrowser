@@ -7,16 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createTinyBrowser } from "../dist/index.js";
 import type { TinyBrowser } from "../dist/index.js";
-import {
-  createNodeModuleLoader,
-  createNodeTransport,
-  createNodeWasi,
-  serveWebDriver,
-} from "../dist/node.js";
+import { serveWebDriver } from "../dist/node.js";
 import type { WebDriverServerHandle } from "../dist/node.js";
-import { instantiate } from "../dist/wasm/tinybrowser.js";
+import { launchLiveBrowser } from "./live-harness.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
 const FONT_PATH = fileURLToPath(
@@ -302,13 +296,7 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
       let browser: TinyBrowser | undefined;
       let driver: WebDriverServerHandle | undefined;
       try {
-        browser = await createTinyBrowser({
-          instantiate,
-          module: createNodeModuleLoader(
-            join(WASM_DIRECTORY, "tinybrowser.core.wasm"),
-          ),
-          wasi: createNodeWasi(),
-          transport: createNodeTransport(),
+        browser = await launchLiveBrowser(WASM_DIRECTORY, {
           loadFonts: async () => [readFileSync(FONT_PATH)],
         });
         driver = await serveWebDriver(browser);
@@ -637,7 +625,7 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
         await stopRelay(port);
         relay?.kill();
         await driver?.close();
-        browser?.dispose();
+        await browser?.close();
         await server.close();
       }
     },

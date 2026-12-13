@@ -1,24 +1,31 @@
 import assert from "node:assert/strict";
-import { readFile as readTextFile, rm, writeFile } from "node:fs/promises";
+import { readFile, readFile as readTextFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 
-import { createTinyBrowser } from "../dist/index.js";
-import {
-  createNodeModuleLoader,
-  createNodeTransport,
-  createNodeWasi,
-} from "../dist/node.js";
 import {
   createPlaywright,
   PlaywrightStrictModeError,
 } from "../dist/playwright.js";
+import { createTinyBrowser } from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
+
+async function loadCoreModules() {
+  const names = [
+    "tinybrowser.core.wasm",
+    "tinybrowser.core2.wasm",
+    "tinybrowser.core3.wasm",
+  ];
+  const entries = await Promise.all(
+    names.map(async (name) => [name, await readFile(join(WASM_DIRECTORY, name))]),
+  );
+  return Object.fromEntries(entries);
+}
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 
 const FORM_PATH = "/form";
@@ -259,9 +266,8 @@ describe("live Wasm Playwright", () => {
     live = await startLiveServer();
     engine = await createTinyBrowser({
       instantiate,
-      module: createNodeModuleLoader(join(WASM_DIRECTORY, "tinybrowser.core.wasm")),
-      wasi: createNodeWasi(),
-      transport: createNodeTransport(),
+      module: { bytes: await loadCoreModules() },
+      fetch: globalThis.fetch,
     });
     browser = createPlaywright(engine, {
       defaultTimeoutMs: 10_000,
@@ -272,7 +278,7 @@ describe("live Wasm Playwright", () => {
 
   after(async () => {
     if (browser !== undefined) await browser.close();
-    else if (engine !== undefined) engine.dispose();
+    else if (engine !== undefined) await engine.close();
     if (live !== undefined) await live.close();
   });
 
