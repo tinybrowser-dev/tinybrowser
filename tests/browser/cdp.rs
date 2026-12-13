@@ -738,6 +738,77 @@ fn dom_resolve_node_returns_an_object_id_runtime_can_use() {
     assert_eq!(again["object"]["objectId"], resolved["object"]["objectId"]);
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation
+#[test]
+fn dom_node_for_location_names_the_hit_element_and_its_frame() {
+    let (_fixture, mut client) = start();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><html><body style=\"margin:0\"><a id=\"link\" href=\"/next\" style=\"display:block;width:200px;height:40px\">new</a></body></html>",
+            ),
+        )],
+        None,
+    );
+    let server_addr = server.address();
+    let session = crate::fixture::load_page(
+        &mut client,
+        &format!("http://{server_addr}/"),
+        Duration::from_secs(10),
+    );
+
+    let tree = client
+        .call("Page.getFrameTree", &json!({}), Some(&session))
+        .expect("frame tree");
+    let main_frame = tree["frameTree"]["frame"]["id"].clone();
+
+    let hit = client
+        .call(
+            "DOM.getNodeForLocation",
+            &json!({"x": 20, "y": 10}),
+            Some(&session),
+        )
+        .expect("node for location");
+    assert_eq!(hit["frameId"], main_frame);
+    let backend = hit["backendNodeId"].as_u64().expect("backend node id");
+
+    let resolved = client
+        .call(
+            "DOM.resolveNode",
+            &json!({"backendNodeId": backend}),
+            Some(&session),
+        )
+        .expect("resolve the hit node");
+    let object_id = resolved["object"]["objectId"]
+        .as_str()
+        .expect("object id")
+        .to_owned();
+    let id = client
+        .call(
+            "Runtime.callFunctionOn",
+            &json!({
+                "objectId": object_id,
+                "functionDeclaration": "function() { return this.id; }",
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("read the hit element");
+    assert_eq!(id["result"]["value"], json!("link"));
+
+    let miss = client.call(
+        "DOM.getNodeForLocation",
+        &json!({"x": -10, "y": -10}),
+        Some(&session),
+    );
+    assert!(
+        miss.is_err(),
+        "a point outside the page names no node: {miss:?}"
+    );
+}
+
 #[test]
 fn runtime_reports_console_calls_from_page_scripts() {
     let (_fixture, mut client) = start();

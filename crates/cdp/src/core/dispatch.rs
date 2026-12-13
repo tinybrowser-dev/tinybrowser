@@ -2046,6 +2046,7 @@ pub(crate) async fn dom_resolve_node(
     }))
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation
 pub(crate) async fn dom_node_for_location(
     tab: &TabHandle,
     params: RawParams<'_>,
@@ -2062,7 +2063,16 @@ pub(crate) async fn dom_node_for_location(
     let DomReply::NodeForLocation { node_id } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.getNodeForLocation"));
     };
-    Ok(json!({"nodeId": node_id}))
+    if node_id == 0 {
+        return Err(DispatchError::Failed(
+            "No node found at given location".to_owned(),
+        ));
+    }
+    Ok(json!({
+        "backendNodeId": node_id,
+        "frameId": cdp_frame_id(tab.id(), FrameId::MAIN),
+        "nodeId": node_id,
+    }))
 }
 
 pub(crate) async fn dom_box_model(
