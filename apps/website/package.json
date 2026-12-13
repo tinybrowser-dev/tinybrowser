@@ -7,7 +7,7 @@
     "astro": "astro",
     "build": "bun run sync:wpt-results",
     "check": "bun run check:ci && bun run build",
-    "check:ci": "bun run contrast && bun run typecheck && bun run lint && bun run format",
+    "check:ci": "bun run contrast && bun run typecheck && bun run lint && bun run format && bun run test",
     "contrast": "bun scripts/check-contrast.ts",
     "cf:deploy": "bun run build && alchemy deploy --stage prod",
     "cf:destroy": "alchemy destroy --stage prod",
@@ -18,6 +18,7 @@
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "sync:wpt-results": "bun run scripts/sync-wpt-results.ts",
+    "test": "vitest run",
     "typecheck": "astro sync && tsc --noEmit"
   },
   "dependencies": {
@@ -40,7 +41,8 @@
     "effect": "4.1.4",
     "oxfmt": "^0.81.0",
     "oxlint": "^1.96.0",
-    "typescript": "7.1.0-beta"
+    "typescript": "7.1.0-beta",
+    "vitest": "5.1.2"
   },
   "overrides": {
     "@effect/platform-node-shared": "4.1.4"

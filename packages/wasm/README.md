@@ -68,9 +68,9 @@ Two WebSocket factories are exported. `headerWebSocket` uses the
 accept, so the engine's handshake reaches the server unchanged. `domWebSocket`
 uses the DOM constructor, which takes only the URL and subprotocols; browsers,
 Deno, and Workers cannot send the engine's `Origin` or `Cookie` through it. A
-browser embedder that needs those headers passes its own factory that goes
-through a relay it controls. Import either one from `@tinybrowser/wasm` or
-`@tinybrowser/wasm/promise`.
+browser embedder that needs those headers wraps the page factory with
+`ProxyWebSocket.layer`, which moves the handshake through a relay it controls.
+Import either factory from `@tinybrowser/wasm` or `@tinybrowser/wasm/promise`.
 
 ## Node
 
@@ -205,6 +205,7 @@ import {
   fetchHttpClientLayer,
   Network,
   ProxyHttpClient,
+  ProxyWebSocket,
   TinyBrowser,
   WasmModule,
   Wasi,
@@ -223,7 +224,11 @@ const layer = TinyBrowser.layer({ instantiate }).pipe(
       ),
     ),
   ),
-  Layer.provide(WebSocketFactory.layer(domWebSocket)),
+  Layer.provide(
+    ProxyWebSocket.layer({ endpoint: "/api/hop-ws" }).pipe(
+      Layer.provide(WebSocketFactory.layer(domWebSocket)),
+    ),
+  ),
   Layer.provide(Wasi.layer()),
 );
 
@@ -234,8 +239,9 @@ await tab.navigate("https://example.com/");
 await runtime.dispose();
 ```
 
-Copy the contents of `dist/wasm/` to the `baseUrl` you pass. A relative hop
-endpoint resolves against the page origin; outside a page, pass an absolute URL.
+Copy the contents of `dist/wasm/` to the `baseUrl` you pass. A relative hop or
+relay endpoint resolves against the page origin; outside a page, pass an
+absolute URL.
 
 ## Workers
 
@@ -525,9 +531,9 @@ a page `WebSocket`. The handshake carries the engine's `Origin`, optional
 `Cookie`, and subprotocols. Pass `headerWebSocket` on Bun and Node, and
 `domWebSocket` in a browser, Deno, or Worker. `domWebSocket` cannot send the
 `Origin` or `Cookie` because the DOM constructor accepts only the URL and
-subprotocols; an embedder that needs those headers supplies a factory that goes
-through its own relay. A factory that throws settles the engine's socket with
-the `connect` error.
+subprotocols; wrap it with `ProxyWebSocket.layer` and a relay endpoint to move
+the handshake through your server. A factory that throws settles the engine's
+socket with the `connect` error.
 
 `makeFetchHttpClient(fetch)` returns the same fetch-backed `HttpClient` as a
 value, and `makeNetwork(client, options)` returns a `NetworkService` for a
@@ -554,11 +560,21 @@ component's error variants. The frame code lives in
 `apps/website/src/lib/hop-wire.ts`. The endpoint is absolute outside a browser;
 inside a page a relative endpoint resolves against the page origin.
 
+`ProxyWebSocket.layer({ endpoint })` wraps the real `WebSocketFactory` and
+opens one relay socket per page socket to your endpoint. After the relay opens,
+it sends the engine's target URL, subprotocols, `Origin`, and `Cookie` as one
+JSON message, waits for the relay's protocol and extensions reply, then passes
+frames and closes through unchanged. The endpoint accepts `http:` or `https:`
+(mapped to `ws:` or `wss:`) and `ws:` or `wss:`, is absolute outside a browser,
+and resolves a relative endpoint against the page origin inside one. The relay
+lives in `apps/website/src/pages/api/hop-ws.ts`, and both sides share the
+message codec from `packages/wasm/src/web-socket-relay.ts`.
+
 ## Exports
 
 | Entry | Contents |
 | --- | --- |
-| `@tinybrowser/wasm` | Effect API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `Wasi`, and state conversion |
+| `@tinybrowser/wasm` | Effect API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `ProxyWebSocket`, `Wasi`, and state conversion |
 | `@tinybrowser/wasm/promise` | Promise API over one `ManagedRuntime`, plus `serveCdp` and `serveWebDriver` |
 | `@tinybrowser/wasm/playwright` | Playwright-shaped browser, context, page, and locator facade over `TinyBrowser` |
 | `@tinybrowser/wasm/wasi` | WASI shim and asset URLs |

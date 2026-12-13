@@ -59,11 +59,26 @@ export interface WebSocketHandshake {
   readonly cookie: string | undefined;
 }
 
+// https://websockets.spec.whatwg.org/#the-websocket-interface
+export interface WebSocketLike {
+  binaryType: BinaryType;
+  readonly readyState: number;
+  readonly protocol: string;
+  readonly extensions: string;
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  send(data: string | ArrayBuffer | ArrayBufferView<ArrayBuffer>): void;
+  close(code?: number, reason?: string): void;
+}
+
 // https://websockets.spec.whatwg.org/#websocket-opening-handshake
 export type WebSocketConnect = (
   url: string,
   handshake: WebSocketHandshake,
-) => WebSocket;
+) => WebSocketLike;
 
 // https://websockets.spec.whatwg.org/#data-frames
 export type WebsocketMessage =

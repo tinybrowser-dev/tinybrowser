@@ -4,6 +4,7 @@ import type {
   FetchRequest,
   RawBrowser,
   WebSocketConnect,
+  WebSocketLike,
   WebsocketMessage,
   WebsocketOutcome,
   WebsocketRequest,
@@ -30,7 +31,10 @@ export class HostBridge {
   readonly #owners = new Map<bigint, bigint>();
   readonly #inFlight = new Map<bigint, number>();
   // https://websockets.spec.whatwg.org/#concept-websocket-connection
-  readonly #sockets = new Map<bigint, { socket: WebSocket; owner: bigint }>();
+  readonly #sockets = new Map<
+    bigint,
+    { socket: WebSocketLike; owner: bigint }
+  >();
   #engine: RawBrowser | undefined;
 
   constructor(options: HostBridgeOptions) {
@@ -99,7 +103,7 @@ export class HostBridge {
   readonly startWebsocket = (request: WebsocketRequest): boolean => {
     if (this.#engine === undefined) return false;
     if (this.#sockets.has(request.id)) return false;
-    let socket: WebSocket;
+    let socket: WebSocketLike;
     try {
       // https://websockets.spec.whatwg.org/#websocket-opening-handshake
       socket = this.#webSocket(request.url, {
@@ -126,13 +130,14 @@ export class HostBridge {
       });
     });
     // https://websockets.spec.whatwg.org/#receiving-a-message
-    socket.addEventListener("message", (event: MessageEvent) => {
+    socket.addEventListener("message", (event) => {
       const engine = this.#engine;
       if (engine === undefined) return;
+      const data: unknown = (event as MessageEvent<unknown>).data;
       const message: WebsocketMessage =
-        typeof event.data === "string"
-          ? { tag: "text", val: event.data }
-          : { tag: "binary", val: new Uint8Array(event.data as ArrayBuffer) };
+        typeof data === "string"
+          ? { tag: "text", val: data }
+          : { tag: "binary", val: new Uint8Array(data as ArrayBuffer) };
       let accepted: boolean;
       try {
         accepted = engine.receiveWebsocket(request.id, message);
@@ -143,7 +148,8 @@ export class HostBridge {
       if (accepted) this.#wake(request.owner);
     });
     // https://websockets.spec.whatwg.org/#close-handshake
-    socket.addEventListener("close", (event: CloseEvent) => {
+    socket.addEventListener("close", (event) => {
+      const close = event as CloseEvent;
       this.#sockets.delete(request.id);
       const engine = this.#engine;
       if (engine === undefined) return;
@@ -151,9 +157,9 @@ export class HostBridge {
       try {
         accepted = engine.closedWebsocket(
           request.id,
-          event.wasClean,
-          event.code,
-          event.reason,
+          close.wasClean,
+          close.code,
+          close.reason,
         );
       } catch (error) {
         this.#onError(error);

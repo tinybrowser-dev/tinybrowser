@@ -87,6 +87,7 @@ export type {
   WebDriverCoreOutbound,
   WebSocketConnect,
   WebSocketHandshake,
+  WebSocketLike,
   WheelEventPayload,
   WitCookie,
   WitHistoryEntry,
@@ -143,10 +144,12 @@ export type {
 } from "./driver.js";
 
 export {
+  ProxyWebSocket,
   WebSocketFactory,
   domWebSocket,
   headerWebSocket,
 } from "./web-socket.js";
+export type { ProxyWebSocketOptions } from "./web-socket.js";
 export { Network, ProxyHttpClient, fetchHttpClientLayer, makeFetchHttpClient, makeNetwork } from "./network.js";
 export type {
   FetchLike,

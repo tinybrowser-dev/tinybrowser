@@ -52,6 +52,7 @@
         "oxfmt": "^0.81.0",
         "oxlint": "^1.96.0",
         "typescript": "7.1.0-beta",
+        "vitest": "5.1.2",
       },
     },
     "packages/cli": {
