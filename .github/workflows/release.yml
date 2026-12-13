@@ -227,7 +227,7 @@ jobs:
           ls -lh "$binary"
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)
-              file "$binary" | grep -qE "static(-pie)? linked"
+              grep -qE "static(-pie)? linked" <<<"$(file "$binary")"
               ;;
             aarch64-linux-android)
               file "$binary"
@@ -423,8 +423,9 @@ jobs:
           node_modules/.bin/publint "${wasm_tarball[0]}"
           node_modules/.bin/publint "${meta_tarball[0]}"
           node_modules/.bin/publint "${sdk_tarball[0]}"
+          sdk_contents="$(tar -tzf "${sdk_tarball[0]}")"
           for file in package/LICENSE package/NOTICE package/CREDITS.md package/dist/index.js package/dist/promise/index.js; do
-            if ! tar -tzf "${sdk_tarball[0]}" | grep -qx "$file"; then
+            if ! grep -qx "$file" <<<"$sdk_contents"; then
               echo "::error::${sdk_tarball[0]} is missing $file"
               exit 1
             fi

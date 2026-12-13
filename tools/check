@@ -324,6 +324,16 @@ run_optional_argument_guard() {
   return "$status"
 }
 
+run_pipe_grep_guard() {
+  local status=0
+  if git -C "$ROOT" ls-files -z -- '.github/workflows/*.yml' '*.sh' 'tools/*' \
+    | xargs -0 grep -nE '\|[[:space:]]*grep[[:space:]]+(-[[:alnum:]]*q|--quiet)'; then
+    echo "pipe into grep -q: under pipefail the writer dies of SIGPIPE when grep exits early; match against a captured string or file instead" >&2
+    status=1
+  fi
+  return "$status"
+}
+
 run_driver_eval_guard() {
   local status=0 file
   while IFS= read -r -d '' file; do
@@ -451,6 +461,7 @@ run_lint() {
   run_mime_guard
   run_optional_argument_guard
   run_driver_eval_guard
+  run_pipe_grep_guard
   run_env_guard
   run_unused_dependencies
   run_comments

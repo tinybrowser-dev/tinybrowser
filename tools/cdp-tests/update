@@ -31,7 +31,7 @@ tar -xzf "$STAGE/inspector-protocol.tar.gz" -C "$STAGE/inspector-protocol"
 tar -xzf "$STAGE/http-inspector-protocol.tar.gz" -C "$STAGE/http-inspector-protocol"
 rm "$STAGE/inspector-protocol.tar.gz" "$STAGE/http-inspector-protocol.tar.gz"
 
-if find "$STAGE" \! -type f \! -type d | grep -q .; then
+if [ -n "$(find "$STAGE" \! -type f \! -type d -print -quit)" ]; then
   echo "refusing update: archive contains entries other than regular files and directories" >&2
   exit 1
 fi

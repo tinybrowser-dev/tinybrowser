@@ -36,7 +36,7 @@ rm -rf "$STAGE/top-extract"
 rm "$STAGE/api_test.tar.gz" "$STAGE/api.tar.gz" "$STAGE/top.tar.gz"
 
 for tree in api_test apitest; do
-  if find "$STAGE/$tree" \! -type f \! -type d | grep -q .; then
+  if [ -n "$(find "$STAGE/$tree" \! -type f \! -type d -print -quit)" ]; then
     echo "refusing update: $tree contains entries other than regular files and directories" >&2
     exit 1
   fi
