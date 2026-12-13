@@ -142,6 +142,15 @@ jobs:
       - name: SDK package check
         working-directory: packages/sdk
         run: bun run check:ci
+      - name: Wasm package declarations
+        working-directory: packages/wasm
+        run: bunx tsc -p tsconfig.build.json
+      - name: SDK typecheck against the wasm package
+        working-directory: packages/sdk
+        run: bun run typecheck
+      - name: Executor typecheck
+        working-directory: apps/executor
+        run: bun run typecheck
       - name: Executor tests
         working-directory: apps/executor
         run: bun test
