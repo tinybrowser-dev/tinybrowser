@@ -253,23 +253,18 @@ function execute(
   maxBodyBytes: number | undefined,
   signal: AbortSignal,
 ): Effect.Effect<FetchOutcome> {
-  const send = client.execute(built).pipe(
-    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-    Effect.catchIf(
-      () => true,
-      (error) =>
-        isReplayableRequest(request) && isStaleConnectionError(error)
-          ? client
-              .execute(built)
-              .pipe(
-                Effect.provideService(
-                  HttpClient.TracerPropagationEnabled,
-                  false,
-                ),
-              )
-          : Effect.fail(error),
-    ),
-  );
+  const send = (
+    isReplayableRequest(request)
+      ? HttpClient.retry(client, {
+          times: 1,
+          while: (error) =>
+            error.reason._tag === "TransportError" &&
+            isStaleConnectionError(error.reason.cause),
+        })
+      : client
+  )
+    .execute(built)
+    .pipe(Effect.provideService(HttpClient.TracerPropagationEnabled, false));
 
   const exchange = Effect.gen(function* () {
     const response = yield* send;
