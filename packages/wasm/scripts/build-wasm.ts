@@ -11,8 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 
 const PACKAGE_DIR = resolve(import.meta.dirname, "..");
 const REPO_DIR = resolve(PACKAGE_DIR, "../..");

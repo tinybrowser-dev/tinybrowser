@@ -8,7 +8,6 @@ import type {
   AxTree,
   AxTreeOptions,
   ContentSize,
-  CoreModuleLoader,
   DomRect,
   EngineExports,
   FetchHeader,
@@ -699,8 +698,6 @@ class FakeTab implements RawTab {
   #events: FrameEvent[] = [];
   #tasks: Array<{ steps: number; run: () => void }> = [];
   #userAgent = "tinybrowser";
-  #pointerX = 0;
-  #pointerY = 0;
   viewport: { width: number; height: number } | null = null;
   deviceScaleFactorValue = 1;
 
@@ -828,16 +825,10 @@ class FakeTab implements RawTab {
     this.#state.inputEvents.push(event);
     switch (event.tag) {
       case "pointer-move":
-        this.#pointerX = event.val.x;
-        this.#pointerY = event.val.y;
         break;
       case "pointer-down":
-        this.#pointerX = event.val.x;
-        this.#pointerY = event.val.y;
         break;
       case "pointer-up": {
-        this.#pointerX = event.val.x;
-        this.#pointerY = event.val.y;
         const target = this.#elementAt(event.val.x, event.val.y);
         if (target !== null) {
           this.#focus(target);

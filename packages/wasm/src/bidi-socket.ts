@@ -70,7 +70,7 @@ export function createBidiSocket(host: BidiSocketHost): Socket.Socket {
   );
 
   const reader = Effect.acquireRelease(
-    Effect.gen(function* () {
+    Effect.sync(() => {
       const unsubscribe = host.onWake(() => {
         Queue.offerUnsafe(wake, undefined);
       });

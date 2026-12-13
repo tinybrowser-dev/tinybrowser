@@ -373,18 +373,6 @@ const clipSchema = object({
   height: number(),
 });
 
-const actionOutput = object({
-  ok: boolean(),
-  changed: boolean(),
-  navigated: boolean(),
-  url: string(),
-  title: string(),
-  executed: number(),
-  haltedAt: number().optional(),
-  error: string().optional(),
-  code: string().optional(),
-});
-
 const actOutput = object({
   sessionId: string(),
   tabId: string(),

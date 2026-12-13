@@ -272,7 +272,6 @@ function truncatedLines(
   }
   if (head.length === 0 && lines.length > 0) {
     head.push(clip(lines[0] ?? "", Math.max(headBudget - 1, 1)));
-    headChars = (head[0] ?? "").length + 1;
   }
 
   const tail: string[] = [];
@@ -287,7 +286,6 @@ function truncatedLines(
   if (tail.length === 0 && lines.length > head.length) {
     const last = lines.at(-1) ?? "";
     tail.unshift(clip(last, Math.max(tailBudget - 1, 1)));
-    tailChars = (tail[0] ?? "").length + 1;
   }
 
   const omittedLines = Math.max(lines.length - head.length - tail.length, 0);

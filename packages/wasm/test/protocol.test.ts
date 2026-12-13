@@ -8,7 +8,7 @@ import type {
   TinyBrowser,
 } from "../src/index";
 import { launchBrowser } from "./browser-harness";
-import { createMockEngine, createMockState, MockBrowser } from "./mock-engine";
+import { createMockState, MockBrowser } from "./mock-engine";
 import { resourceDispose } from "../src/types";
 
 interface ProtocolState {

@@ -197,7 +197,9 @@ function runBinary(binary, args) {
       const handler = () => {
         try {
           child.kill(signal);
-        } catch {}
+        } catch {
+          return;
+        }
       };
       handlers.set(signal, handler);
       process.on(signal, handler);

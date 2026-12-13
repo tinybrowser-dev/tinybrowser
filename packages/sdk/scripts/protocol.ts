@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
+import { join, resolve } from "node:path"
 
 export interface ProtocolNode {
   readonly name?: string

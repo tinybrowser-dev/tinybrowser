@@ -44,7 +44,7 @@ export function createCdpSocket(host: CdpSocketHost, targetTab?: bigint): Socket
   );
 
   const reader = Effect.acquireRelease(
-    Effect.gen(function* () {
+    Effect.sync(() => {
       const unsubscribe = host.onWake(() => {
         Queue.offerUnsafe(wake, undefined);
       });

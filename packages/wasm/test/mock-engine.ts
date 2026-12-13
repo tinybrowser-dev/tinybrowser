@@ -40,7 +40,6 @@ import type {
   UploadFile,
   WitCookie,
   WitHistoryEntry,
-  WitOriginStorage,
   WitStorageEntry,
   WitStorageState,
   WitTabState,

@@ -70,26 +70,25 @@ const codec: ProtocolCodec<BidiErrorPayload, BidiError> = {
     Schema.decodeUnknownEffect(IncomingMessage)(text).pipe(
       Effect.mapError((cause) => failBidiTransport("transport", cause)),
       Effect.map((message) => {
-        switch (message.type) {
-          case "success":
-            return { kind: "reply" as const, id: message.id, result: message.result }
-          case "error":
-            return {
-              kind: "error" as const,
-              id: message.id,
-              error: {
-                error: message.error,
-                message: message.message,
-                stacktrace: message.stacktrace,
-              },
-            }
-          case "event":
-            return {
-              kind: "event" as const,
-              method: message.method,
-              params: message.params,
-              sessionId: undefined,
-            }
+        if (message.type === "success") {
+          return { kind: "reply" as const, id: message.id, result: message.result }
+        }
+        if (message.type === "error") {
+          return {
+            kind: "error" as const,
+            id: message.id,
+            error: {
+              error: message.error,
+              message: message.message,
+              stacktrace: message.stacktrace,
+            },
+          }
+        }
+        return {
+          kind: "event" as const,
+          method: message.method,
+          params: message.params,
+          sessionId: undefined,
         }
       }),
     ),

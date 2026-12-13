@@ -1,6 +1,5 @@
 // https://w3c.github.io/webdriver-bidi/#protocol
 // https://www.rfc-editor.org/rfc/rfc8610
-import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { Codegen, Schema, SchemaRepresentation } from "effect"

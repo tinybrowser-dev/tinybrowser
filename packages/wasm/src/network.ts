@@ -32,7 +32,6 @@ import type {
   FetchHeader,
   FetchOutcome,
   FetchRequest,
-  FetchResponse,
 } from "./types.js";
 
 export interface HopInfo {

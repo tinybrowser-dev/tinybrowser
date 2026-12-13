@@ -216,7 +216,9 @@ function parseJsonOutput(text: string): Record<string, any> {
       if (value !== null && typeof value === "object") {
         return value as Record<string, any>;
       }
-    } catch {}
+    } catch {
+      continue;
+    }
   }
   throw new Error(`expected JSON from browse:\n${text}`);
 }

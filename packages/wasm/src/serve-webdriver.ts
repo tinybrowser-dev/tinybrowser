@@ -142,7 +142,7 @@ function serveBidi(
   request: HttpServerRequest.HttpServerRequest,
   sessionId: string | undefined,
 ): Effect.Effect<Response.HttpServerResponse, never, Scope.Scope> {
-  let known = true;
+  let known: boolean;
   try {
     known = sessionId === undefined || state.core.hasSession(sessionId);
   } catch {

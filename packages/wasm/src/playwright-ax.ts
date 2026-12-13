@@ -3,7 +3,7 @@
 // https://w3c.github.io/aria/#namefromauthor
 
 import type { TextMatchSpec } from "./playwright-selectors.js";
-import type { AxNode, AxProperty, AxPropertyValue, AxTree, NodeHandle } from "./types.js";
+import type { AxNode, AxPropertyValue, AxTree, NodeHandle } from "./types.js";
 
 function normalizeWhitespace(text: string): string {
   return text.replaceAll(/[\u200b\u00ad]/g, "").replaceAll(/\s+/g, " ").trim();
@@ -42,25 +42,6 @@ function axProperty(node: AxNode, name: string): AxPropertyValue | undefined {
     if (property.name === name) return property.value;
   }
   return undefined;
-}
-
-function propertyValue(property: AxProperty): unknown {
-  switch (property.value.tag) {
-    case "flag":
-      return property.value.val;
-    case "integer":
-      return property.value.val;
-    case "number":
-      return property.value.val;
-    case "text":
-      return property.value.val;
-    case "nodes":
-      return property.value.val;
-    default: {
-      const exhaustive: never = property.value;
-      return exhaustive;
-    }
-  }
 }
 
 export function axFlag(node: AxNode, name: string): boolean {
@@ -119,16 +100,6 @@ export function axNodeText(nodes: readonly AxNode[]): string {
     }
   }
   return normalizeWhitespace(parts.join(" "));
-}
-
-function axSubtreeText(
-  tree: AxTree,
-  root: NodeHandle | undefined,
-): string {
-  const nodes = tree.nodes.filter(
-    (node) => root === undefined || !sameHandle(node.handle, root),
-  );
-  return axNodeText(nodes);
 }
 
 function childrenByParent(tree: AxTree): Map<string, AxNode[]> {
@@ -273,6 +244,3 @@ export function ariaSnapshot(tree: AxTree, options: AriaSnapshotOptions = {}): s
   return roots.flatMap((root) => visit(root, 0, false)).join("\n");
 }
 
-function axPropertyDebug(property: AxProperty): unknown {
-  return propertyValue(property);
-}

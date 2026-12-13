@@ -1,6 +1,5 @@
 import type {
   BrowserTab,
-  FrameEvent,
   NodeHandle,
   UploadFile,
 } from "@tinybrowser/wasm";

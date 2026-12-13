@@ -1,6 +1,6 @@
 import { Codegen, Schema, SchemaRepresentation } from "effect"
 
-import { capitalize, docOf, resolveRef } from './protocol.ts';
+import { docOf, resolveRef } from './protocol.ts';
 import type { Domain, Names, ProtocolNode, ProtocolType } from './protocol.ts';
 
 interface Root {
@@ -391,7 +391,6 @@ export const makeClient = (client: Generated.Interface, runtime: Runtime): Inter
   makeClientWithState(client, makeState(runtime, client.close(), (method) => new CdpError({ code: -32000, message: "CDP connection closed", method })))`)
 
   const header = [
-    "import * as Effect from \"effect/Effect\"",
     "import type { ManagedRuntime } from \"effect/ManagedRuntime\"",
     "import { CdpError } from \"../../errors.ts\"",
     "import * as Stream from \"effect/Stream\"",
