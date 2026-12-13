@@ -5,10 +5,10 @@ import type { Scope } from "effect/Scope"
 import type { Socket } from "effect/socket/Socket"
 
 import { BidiTransportError } from "./errors.ts"
-import { errorForCode } from './generated/bidi-errors.ts';
-import type { BidiError } from './generated/bidi-errors.ts';
-import { decodeValue, makeRuntime, messageOf } from './runtime.ts';
-import type { ErrorReply, ProtocolCodec, RuntimeService } from './runtime.ts';
+import { errorForCode } from "./generated/bidi-errors.ts";
+import type { BidiError } from "./generated/bidi-errors.ts";
+import { decodeValue, makeRuntime, messageOf } from "./runtime.ts";
+import type { ErrorReply, ProtocolCodec, RuntimeService } from "./runtime.ts";
 
 export interface BidiRuntimeService extends RuntimeService<BidiError> {}
 

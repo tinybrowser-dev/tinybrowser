@@ -5,8 +5,8 @@ import { join } from "node:path"
 import { Codegen, Schema, SchemaRepresentation } from "effect"
 
 import { PACKAGE_DIR, capitalize } from "./protocol.ts"
-import { parseCddlFile } from './cddl.ts';
-import type { CddlDefinition, CddlEntry, CddlType, CddlVariant, NativeName } from './cddl.ts';
+import { parseCddlFile } from "./cddl.ts";
+import type { CddlDefinition, CddlEntry, CddlType, CddlVariant, NativeName } from "./cddl.ts";
 
 const VENDOR_DIR = join(PACKAGE_DIR, "vendor/webdriver-bidi")
 

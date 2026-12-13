@@ -4,8 +4,8 @@ import * as Socket from "effect/socket/Socket"
 
 import type { CdpError } from "../errors.ts"
 import { Cdp } from "../service.ts"
-import { makeClient } from './generated/cdp.ts';
-import type { Interface } from './generated/cdp.ts';
+import { makeClient } from "./generated/cdp.ts";
+import type { Interface } from "./generated/cdp.ts";
 
 export interface ConnectOptions {
   readonly url: string | URL

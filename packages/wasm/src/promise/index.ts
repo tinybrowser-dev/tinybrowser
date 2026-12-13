@@ -4,13 +4,13 @@ import type * as HttpClient from "effect/http/HttpClient";
 
 import type { Instantiate } from "../types.js";
 
-import { TinyBrowserService } from '../driver.js';
-import type { TinyBrowser, TinyBrowserOptions } from '../driver.js';
-import { fetchHttpClientLayer, Network } from '../network.js';
-import type { FetchLike } from '../network.js';
+import { TinyBrowserService } from "../driver.js";
+import type { TinyBrowser, TinyBrowserOptions } from "../driver.js";
+import { fetchHttpClientLayer, Network } from "../network.js";
+import type { FetchLike } from "../network.js";
 import { WasmModule } from "../wasm-module.js";
-import { Wasi } from '../wasi.js';
-import type { WasiSinks } from '../wasi.js';
+import { Wasi } from "../wasi.js";
+import type { WasiSinks } from "../wasi.js";
 
 export type ModuleSource =
   | { readonly bytes: Readonly<Record<string, Uint8Array>> }

@@ -25,8 +25,8 @@ import {
   serverAddress,
   textResponse,
 } from "./serve-request.js";
-import { closeServeSink, makeServeSink, offerServeFrame, pumpServeSocket } from './serve-socket.js';
-import type { ServeSink } from './serve-socket.js';
+import { closeServeSink, makeServeSink, offerServeFrame, pumpServeSocket } from "./serve-socket.js";
+import type { ServeSink } from "./serve-socket.js";
 import { stepLoop } from "./step-loop.js";
 
 export type { WebDriverCoreAdapter } from "./protocol.js";

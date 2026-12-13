@@ -20,8 +20,8 @@ import {
   serverAddress,
   textResponse,
 } from "./serve-request.js";
-import { makeServeSink, offerServeFrame, pumpServeSocket } from './serve-socket.js';
-import type { ServeSink } from './serve-socket.js';
+import { makeServeSink, offerServeFrame, pumpServeSocket } from "./serve-socket.js";
+import type { ServeSink } from "./serve-socket.js";
 import { stepLoop } from "./step-loop.js";
 
 export type { CdpCoreAdapter } from "./protocol.js";

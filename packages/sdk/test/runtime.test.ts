@@ -4,12 +4,12 @@ import * as Option from "effect/Option"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 
-import { Cdp, CdpError } from '../src/index.ts';
-import type { Interface } from '../src/index.ts';
+import { Cdp, CdpError } from "../src/index.ts";
+import type { Interface } from "../src/index.ts";
 import { Cdp as PromiseCdp } from "../src/promise/index.ts"
 import type { Interface as PromiseInterface } from "../src/promise/generated/cdp.ts"
-import { makeFakeSocket } from './fake-socket.ts';
-import type { FakeSocket } from './fake-socket.ts';
+import { makeFakeSocket } from "./fake-socket.ts";
+import type { FakeSocket } from "./fake-socket.ts";
 
 const tick = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); })
 

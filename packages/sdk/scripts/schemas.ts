@@ -1,7 +1,7 @@
 import { Codegen, Schema, SchemaRepresentation } from "effect"
 
-import { docOf, resolveRef } from './protocol.ts';
-import type { Domain, Names, ProtocolNode, ProtocolType } from './protocol.ts';
+import { docOf, resolveRef } from "./protocol.ts";
+import type { Domain, Names, ProtocolNode, ProtocolType } from "./protocol.ts";
 
 function commandDomains(domains: ReadonlyArray<Domain>): ReadonlyArray<Domain> {
   return domains.filter((domain) => domain.commands.length > 0)

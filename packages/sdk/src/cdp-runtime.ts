@@ -5,8 +5,8 @@ import type { Scope } from "effect/Scope"
 import type { Socket } from "effect/socket/Socket"
 
 import { CdpError } from "./errors.ts"
-import { decodeValue, makeRuntime, messageOf } from './runtime.ts';
-import type { ErrorReply, ProtocolCodec, RuntimeService } from './runtime.ts';
+import { decodeValue, makeRuntime, messageOf } from "./runtime.ts";
+import type { ErrorReply, ProtocolCodec, RuntimeService } from "./runtime.ts";
 
 export interface CdpRuntimeService extends RuntimeService<CdpError> {}
 

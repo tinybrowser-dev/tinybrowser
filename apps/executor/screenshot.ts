@@ -1,5 +1,5 @@
-import { literal, number, object, string } from 'apps';
-import type { Infer } from 'apps';
+import { literal, number, object, string } from "apps";
+import type { Infer } from "apps";
 
 // https://modelcontextprotocol.io/specification/2025-06-18/server/tools#image-content
 const imageContentSchema = object({

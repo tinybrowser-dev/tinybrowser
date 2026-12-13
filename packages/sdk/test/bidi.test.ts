@@ -4,12 +4,12 @@ import * as Option from "effect/Option"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 
-import { Bidi, BidiTransportError, NoSuchFrame } from '../src/index.ts';
-import type { BidiInterface } from '../src/index.ts';
+import { Bidi, BidiTransportError, NoSuchFrame } from "../src/index.ts";
+import type { BidiInterface } from "../src/index.ts";
 import { Bidi as PromiseBidi } from "../src/promise/index.ts"
 import type { BidiInterface as PromiseInterface } from "../src/promise/generated/bidi.ts"
-import { makeFakeSocket } from './fake-socket.ts';
-import type { FakeSocket } from './fake-socket.ts';
+import { makeFakeSocket } from "./fake-socket.ts";
+import type { FakeSocket } from "./fake-socket.ts";
 
 const tick = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); })
 

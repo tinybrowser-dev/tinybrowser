@@ -6,8 +6,8 @@ import type {
   NodeHandle,
 } from "@tinybrowser/wasm";
 
-import { collectScrollMetrics, formatSnapshot } from '../snapshot.js';
-import type { ScrollMetrics, SnapshotResult } from '../snapshot.js';
+import { collectScrollMetrics, formatSnapshot } from "../snapshot.js";
+import type { ScrollMetrics, SnapshotResult } from "../snapshot.js";
 import type { StoredSnapshot } from "../store.js";
 
 interface NodeSpec {

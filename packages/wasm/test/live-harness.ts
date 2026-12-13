@@ -2,8 +2,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { WasiSinks } from "../dist/index.js";
-import { createTinyBrowser } from '../dist/promise/index.js';
-import type { TinyBrowserOptions, TinyBrowserPromise } from '../dist/promise/index.js';
+import { createTinyBrowser } from "../dist/promise/index.js";
+import type { TinyBrowserOptions, TinyBrowserPromise } from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 
 export const CORE_MODULES = [

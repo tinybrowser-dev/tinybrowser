@@ -5,8 +5,8 @@ import type { Scope } from "effect/Scope"
 import type { Socket } from "effect/socket/Socket"
 
 import type { CdpError } from "./errors.ts"
-import { makeCdpClient } from './generated/cdp.ts';
-import type { Interface } from './generated/cdp.ts';
+import { makeCdpClient } from "./generated/cdp.ts";
+import type { Interface } from "./generated/cdp.ts";
 import { makeCdpRuntime } from "./cdp-runtime.ts"
 
 export type { Interface }

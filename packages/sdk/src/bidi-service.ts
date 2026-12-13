@@ -6,8 +6,8 @@ import type { Socket } from "effect/socket/Socket"
 
 import { makeBidiRuntime } from "./bidi-runtime.ts"
 import type { BidiError } from "./generated/bidi-errors.ts"
-import { makeBidiClient } from './generated/bidi.ts';
-import type { BidiInterface } from './generated/bidi.ts';
+import { makeBidiClient } from "./generated/bidi.ts";
+import type { BidiInterface } from "./generated/bidi.ts";
 
 export type { BidiInterface }
 

@@ -4,8 +4,8 @@ import * as Socket from "effect/socket/Socket"
 
 import { Bidi } from "../../bidi-service.ts"
 import type { BidiError } from "../../generated/bidi-errors.ts"
-import { makeBidiPromiseClient } from '../generated/bidi.ts';
-import type { BidiInterface } from '../generated/bidi.ts';
+import { makeBidiPromiseClient } from "../generated/bidi.ts";
+import type { BidiInterface } from "../generated/bidi.ts";
 
 export interface ConnectOptions {
   readonly url: string | URL
