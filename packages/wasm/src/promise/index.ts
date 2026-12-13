@@ -2,7 +2,7 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import type * as HttpClient from "effect/http/HttpClient";
 
-import type { Instantiate } from "../types.js";
+import type { Instantiate } from "../instantiate.js";
 
 import { TinyBrowserService } from "../driver.js";
 import type { TinyBrowser, TinyBrowserOptions } from "../driver.js";

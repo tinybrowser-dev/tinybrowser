@@ -68,6 +68,13 @@ export default defineConfig({
       },
     },
     {
+      files: ["packages/wasm/src/instantiate.ts"],
+      rules: {
+        // the imports are jco's generated ImportObject, which exists only after the wasm build
+        "typescript/no-explicit-any": "off",
+      },
+    },
+    {
       files: ["**/scripts/**/*.{ts,tsx,mts,cts,mjs,cjs}"],
       rules: {
         // build and codegen scripts report progress to the terminal

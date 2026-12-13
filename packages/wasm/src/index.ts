@@ -24,7 +24,6 @@ export type {
   Identity,
   IndexedDbOrigin,
   InputEvent,
-  Instantiate,
   KeyEventPayload,
   KeyInput,
   NavigationReason,
@@ -95,6 +94,7 @@ export type {
   WitStorageState,
   WitTabState,
 } from "./types.js";
+export type { Instantiate } from "./instantiate.js";
 export {
   BrowserDisposedError,
   DomNodeError,

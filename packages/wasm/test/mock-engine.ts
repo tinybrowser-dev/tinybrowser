@@ -12,7 +12,6 @@ import type {
   FetchRequest,
   FrameEvent,
   FrameInfo,
-  Instantiate,
   NavigationResponse,
   NodeHandle,
   NodeState,
@@ -44,6 +43,7 @@ import type {
   WitStorageState,
   WitTabState,
 } from "../src/types";
+import type { Instantiate } from "../src/instantiate";
 import { resourceDispose } from "../src/types";
 
 function identityUserAgent(identity: RawIdentitySpec | undefined): string {

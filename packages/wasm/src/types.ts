@@ -666,11 +666,6 @@ export type CoreModuleLoader = (
   path: string,
 ) => WebAssembly.Module | Promise<WebAssembly.Module>;
 
-export type Instantiate = (
-  getCoreModule: CoreModuleLoader,
-  imports: WebAssembly.Imports,
-) => EngineExports | Promise<EngineExports>;
-
 export type SameSitePolicy = "Strict" | "Lax" | "None";
 
 export interface StorageCookie {

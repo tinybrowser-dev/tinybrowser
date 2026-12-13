@@ -40,7 +40,6 @@ import type {
   FrameInfo,
   Identity,
   InputEvent,
-  Instantiate,
   KeyInput,
   NavigationReason,
   NavigationResponse,
@@ -80,6 +79,7 @@ import type {
 } from "./types.js";
 import { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
 import { HostBridge } from "./host-bridge.js";
+import type { Instantiate } from "./instantiate.js";
 
 export const HOST_INTERFACE = "tinybrowser:browser/host";
 
