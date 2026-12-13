@@ -2,8 +2,15 @@ name: Mutation testing
 
 on:
   schedule:
-    - cron: "41 3 * * *"
+    - cron: "0 20 * * 0-5"
+    - cron: "0 20 * * 6"
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "diff: mutants in code changed in the last day; full: every mutant in scope"
+        type: choice
+        options: [diff, full]
+        default: diff
 
 permissions:
   contents: read
@@ -21,11 +28,17 @@ env:
 
 jobs:
   prepare:
-    name: install cargo-mutants
+    name: plan the run
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/build-env
         with:
           cache: mutants
@@ -44,80 +57,54 @@ jobs:
             mkdir -p "$RUNNER_TEMP/cargo-tools-build"
             ( cd "$RUNNER_TEMP/cargo-tools-build" && cargo install --root "$root" --version "$CARGO_MUTANTS_VERSION" --locked cargo-mutants )
           fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+      - name: Plan the shards
+        id: plan
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          DISPATCH_SCOPE: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_SCHEDULE" == "0 20 * * 6" || "$DISPATCH_SCOPE" == "full" ]]; then
+            scope="full"
+            : > "$RUNNER_TEMP/in-diff.patch"
+            total="$(cargo mutants --workspace --list | wc -l)"
+          else
+            scope="diff"
+            base="$(git rev-list -1 --before="24 hours ago" HEAD)"
+            git diff "$base" HEAD > "$RUNNER_TEMP/in-diff.patch"
+            if [[ -s "$RUNNER_TEMP/in-diff.patch" ]]; then
+              total="$(cargo mutants --workspace --in-diff "$RUNNER_TEMP/in-diff.patch" --list | wc -l)"
+            else
+              total=0
+            fi
+          fi
+          shard_count=$(( (total + 107) / 108 ))
+          if (( shard_count > 64 )); then shard_count=64; fi
+          shards="$(seq 0 $(( shard_count - 1 )) | jq -s -c .)"
+          echo "$scope run: $total mutants in $shard_count shards"
+          {
+            echo "scope=$scope"
+            echo "shard_count=$shard_count"
+            echo "shards=$shards"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload the diff
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-in-diff
+          path: ${{ runner.temp }}/in-diff.patch
+          retention-days: 7
 
   mutants:
     needs: [prepare]
-    name: mutants (shard ${{ matrix.shard }}/64)
+    if: ${{ needs.prepare.outputs.shard_count != '0' }}
+    name: mutants (${{ needs.prepare.outputs.scope }}, shard ${{ matrix.shard }}/${{ needs.prepare.outputs.shard_count }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard:
-          - 0
-          - 1
-          - 2
-          - 3
-          - 4
-          - 5
-          - 6
-          - 7
-          - 8
-          - 9
-          - 10
-          - 11
-          - 12
-          - 13
-          - 14
-          - 15
-          - 16
-          - 17
-          - 18
-          - 19
-          - 20
-          - 21
-          - 22
-          - 23
-          - 24
-          - 25
-          - 26
-          - 27
-          - 28
-          - 29
-          - 30
-          - 31
-          - 32
-          - 33
-          - 34
-          - 35
-          - 36
-          - 37
-          - 38
-          - 39
-          - 40
-          - 41
-          - 42
-          - 43
-          - 44
-          - 45
-          - 46
-          - 47
-          - 48
-          - 49
-          - 50
-          - 51
-          - 52
-          - 53
-          - 54
-          - 55
-          - 56
-          - 57
-          - 58
-          - 59
-          - 60
-          - 61
-          - 62
-          - 63
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-env
@@ -139,13 +126,24 @@ jobs:
             ( cd "$RUNNER_TEMP/cargo-tools-build" && cargo install --root "$root" --version "$CARGO_MUTANTS_VERSION" --locked cargo-mutants )
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
+      - name: Download the diff
+        uses: actions/download-artifact@v8
+        with:
+          name: mutants-in-diff
+          path: ${{ runner.temp }}/in-diff
       - name: Mutation tests
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: sccache
+          SCOPE: ${{ needs.prepare.outputs.scope }}
+          SHARD: ${{ matrix.shard }}/${{ needs.prepare.outputs.shard_count }}
         run: |
           set -uo pipefail
-          cargo mutants --workspace --in-place --jobs 1 --shard "${{ matrix.shard }}/64" --no-times
+          in_diff=()
+          if [[ "$SCOPE" == "diff" ]]; then
+            in_diff=(--in-diff "$RUNNER_TEMP/in-diff/in-diff.patch")
+          fi
+          cargo mutants --workspace --in-place --jobs 1 --shard "$SHARD" --no-times "${in_diff[@]}"
           status=$?
           if [[ $status -ne 0 && $status -ne 2 ]]; then
             exit "$status"
@@ -161,8 +159,8 @@ jobs:
 
   report:
     name: update the missed-mutants issue
-    needs: [mutants]
-    if: ${{ always() }}
+    needs: [prepare, mutants]
+    if: ${{ always() && needs.prepare.outputs.shard_count != '0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -173,6 +171,7 @@ jobs:
       REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       TITLE: "Nightly mutation testing: missed mutants"
+      SCOPE: ${{ needs.prepare.outputs.scope }}
     steps:
       - name: Download the mutants.out reports
         uses: actions/download-artifact@v8
@@ -199,7 +198,7 @@ jobs:
           }
           missed_total="$(count "$missed")"
           {
-            echo "Automated nightly run: $RUN_URL (commit ${GITHUB_SHA})."
+            echo "Automated $SCOPE run: $RUN_URL (commit ${GITHUB_SHA})."
             echo
             if [[ ! -d shards ]]; then
               echo "The nightly run produced no reports; check the run log."
@@ -235,7 +234,11 @@ jobs:
             fi
           } > "$report"
           number="$(gh issue list --repo "$REPO" --state all --search "in:title \"Nightly mutation testing: missed mutants\"" --limit 1 --json number --jq '.[0].number // empty')"
-          if [[ -z "$number" ]]; then
+          if [[ "$SCOPE" == "diff" ]]; then
+            if [[ "$missed_total" -eq 0 || -z "$number" ]]; then exit 0; fi
+            gh issue reopen "$number" --repo "$REPO" || true
+            gh issue comment "$number" --repo "$REPO" --body-file "$report"
+          elif [[ -z "$number" ]]; then
             gh issue create --repo "$REPO" --title "$TITLE" --body-file "$report"
           else
             gh issue reopen "$number" --repo "$REPO" || true
