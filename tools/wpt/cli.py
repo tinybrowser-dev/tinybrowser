@@ -3976,7 +3976,7 @@ def _selftest_summary() -> None:
         assert summary_main([]) == 2
 
 
-TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | publish | summary | report-health | regression-issue | profile | failures | baseline | manifest | overnight | selftest
+TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | publish | summary | report-health | regression-issue | regression-state | profile | failures | baseline | manifest | overnight | selftest
 
 Lanes — `run <lane>`, required, one executor each:
   run in-process PATH... [--jobs N] [--report FILE] [--baseline FILE]
@@ -4046,13 +4046,19 @@ Reports and diffs:
   report-health --report FILE --chunk NAME --max-infra N --summary-out FILE
     Rewrite the report's infrastructure failures to INFRA and print the
     per-cause counts. Exits 1 when the chunk has more than N INFRA results.
-  regression-issue --diff regressions.json --repo-url URL --run-url URL
-                   --previous-body FILE --out FILE --state-out FILE
-                   --flaky-body FILE --flaky-out FILE --flaky-state-out FILE
-                   --date YYYY-MM-DD
-    Merge the published diff into the maintained regression issue body and
-    write open/close to --state-out. The flaky tally keeps rows seen in the
-    last 7 days and writes its own open/close to --flaky-state-out.
+  regression-issue --diff regressions.json --state FILE --history history.jsonl.gz
+                    --repo-url URL --run-url URL --results-url URL
+                    --out FILE --state-out FILE --flaky-out FILE
+                    --flaky-state-out FILE --date YYYY-MM-DD
+    Render both issue bodies from published data. The regression body lists the
+    open records in --state and writes open/close to --state-out. The flaky body
+    derives its rows from the history window and writes open/close to
+    --flaky-state-out. Both bodies cap their rows by rendered size and link the
+    full list in the results repo.
+  regression-state --diff regressions.json --previous-state FILE --out FILE
+    Merge the current diff into the open regression records in --previous-state
+    and write the result for the next run. The publish step commits this file
+    with the rest of the results repo, so the issue body is never the database.
   failures [LOG...]
     Print the canonical failure list of a `--score` log, one
     `STATUS PATH :: SUBTEST` line per failing result, sorted and deduplicated.
@@ -4145,6 +4151,8 @@ def main(argv: list[str] | None = None) -> int:
         return regression_issue.report_health_main(args)
     if command == "regression-issue":
         return regression_issue.issue_main(args)
+    if command == "regression-state":
+        return regression_issue.state_main(args)
     if command == "corpus":
         return corpus_main(args)
     if command == "profile":
@@ -4169,7 +4177,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     return die(
         "wpt",
-        f"unknown command {command}; expected run | score | rerun | merge | publish | summary | report-health | regression-issue | profile | failures | baseline | manifest | overnight | selftest",
+        f"unknown command {command}; expected run | score | rerun | merge | publish | summary | report-health | regression-issue | regression-state | profile | failures | baseline | manifest | overnight | selftest",
         2,
     )
 

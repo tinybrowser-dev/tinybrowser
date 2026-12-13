@@ -1,31 +1,32 @@
 """Classify infrastructure failures and maintain the two WPT issues.
 
-The runner writes one issue body from the published regression diff: verified
-regressions, a grouped infrastructure section, and a hidden data line. The
-flaky issue is one table with a data line; rows unseen for 7 days are pruned.
-The module also owns the exact infrastructure-cause table and the retry-status
-fold, so the runner and the issue renderer cannot disagree.
+The runner renders both issue bodies from published data. The regression body
+reads the open records carried in `regressions-issue.json`; the flaky body
+derives every row from the history window, so no issue body is a database. Both
+bodies are capped by their rendered size, and the overflow links to the full
+list in the results repo. The module also owns the exact infrastructure-cause
+table and the retry-status fold, so the runner and the issue renderer cannot
+disagree.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
+import tempfile
 from dataclasses import dataclass
-from datetime import date as Date
-from datetime import timedelta
 from enum import Enum
 from pathlib import Path
 
 MESSAGE_CHARS = 160
-LISTED_REGRESSIONS = 50
 GROUP_EXAMPLES = 3
-FLAKY_RETENTION_DAYS = 7
+HISTORY_RUNS = 10
+BODY_LIMIT = 50_000
+GITHUB_BODY_LIMIT = 65_536
 PASSING = ("PASS", "OK")
-ISSUE_DATA_PREFIX = "<!-- wpt-regression-data "
-ISSUE_DATA_SUFFIX = " -->"
-FLAKY_DATA_PREFIX = "<!-- wpt-flaky-data "
-FLAKY_DATA_SUFFIX = " -->"
+RESULTS_FILE = "regressions.json"
+REGRESSION_STATE_FILE = "regressions-issue.json"
 
 INFRA_CAUSES = (
     ("the harness process died while this file ran", "harness process died"),
@@ -236,23 +237,37 @@ def issue_record_dict(record: IssueRecord) -> dict:
     }
 
 
-def read_issue_data(body: str) -> dict[str, IssueRecord]:
-    for line in body.splitlines():
-        if not line.startswith(ISSUE_DATA_PREFIX):
-            continue
-        if not line.endswith(ISSUE_DATA_SUFFIX):
-            continue
-        raw = json.loads(line[len(ISSUE_DATA_PREFIX) : -len(ISSUE_DATA_SUFFIX)])
-        records: dict[str, IssueRecord] = {}
-        for test, record in (raw.get("entries") or {}).items():
-            records[test] = IssueRecord(
-                status=record.get("status", ""),
-                chunk=record.get("chunk", ""),
-                message=record.get("message", ""),
-                subtests=tuple(record.get("subtests") or ()),
-            )
-        return records
-    return {}
+def records_from_state(raw: dict) -> dict[str, IssueRecord]:
+    records: dict[str, IssueRecord] = {}
+    for test, record in (raw.get("entries") or {}).items():
+        records[test] = IssueRecord(
+            status=record.get("status", ""),
+            chunk=record.get("chunk", ""),
+            message=record.get("message", ""),
+            subtests=tuple(record.get("subtests") or ()),
+        )
+    return records
+
+
+def read_state(path: Path) -> dict[str, IssueRecord]:
+    if not path.is_file():
+        return {}
+    return records_from_state(json.loads(path.read_text(encoding="utf-8")))
+
+
+def write_state(path: Path, records: dict[str, IssueRecord]) -> None:
+    data = {
+        "entries": {
+            test: issue_record_dict(record) for test, record in sorted(records.items())
+        }
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
 
 
 def records_from_diff(diff: dict) -> dict[str, IssueRecord]:
@@ -292,78 +307,149 @@ def merge_issue_records(
     return merged
 
 
+@dataclass(frozen=True)
+class BodySection:
+    title: str
+    header: tuple[str, ...]
+    rows: tuple[str, ...]
+    overflow: str
+
+
+def render_body(
+    header: list[str],
+    sections: list[BodySection],
+    footer: list[str],
+    limit: int = BODY_LIMIT,
+) -> str:
+    """Render a body whose full length stays under `limit` characters."""
+    lines = list(header)
+    used = sum(len(line) + 1 for line in lines)
+    footer_used = 1 + sum(len(line) + 1 for line in footer)
+    later = [0] * (len(sections) + 1)
+    for index in range(len(sections) - 1, -1, -1):
+        section = sections[index]
+        fixed = ["", section.title, *section.header]
+        fixed.append(section.overflow.format(remaining=len(section.rows)))
+        later[index] = later[index + 1] + sum(len(line) + 1 for line in fixed)
+    for index, section in enumerate(sections):
+        fixed = ["", section.title, *section.header]
+        lines.extend(fixed)
+        used += sum(len(line) + 1 for line in fixed)
+        overflow = section.overflow.format(remaining=len(section.rows))
+        reserve = len(overflow) + 1 + later[index + 1] + footer_used
+        shown = 0
+        for row in section.rows:
+            if used + len(row) + 1 + reserve > limit:
+                break
+            lines.append(row)
+            used += len(row) + 1
+            shown += 1
+        remaining = len(section.rows) - shown
+        if remaining:
+            text = section.overflow.format(remaining=remaining)
+            lines.append(text)
+            used += len(text) + 1
+    lines.append("")
+    lines.extend(footer)
+    body = "\n".join(lines) + "\n"
+    if len(body) > limit:
+        raise ValueError(
+            f"rendered body is {len(body)} characters, over the {limit} budget"
+        )
+    return body
+
+
 def render_issue(
     records: dict[str, IssueRecord],
     infra: list[dict],
     diff: dict,
     repo_url: str,
     run_url: str,
+    results_url: str,
 ) -> str:
     sha = diff["sha"]
     previous = diff.get("previous_sha")
-    lines = ["## WPT regressions on `main`", "", f"- Commit: `{sha}`"]
+    header = ["## WPT regressions on `main`", "", f"- Commit: `{sha}`"]
     if previous:
-        lines.append(f"- Previous scored commit: `{previous}`")
-        lines.append(f"- Commit range: {repo_url}/compare/{previous}...{sha}")
-    lines.append(f"- Run: {run_url}")
-    lines.append(
+        header.append(f"- Previous scored commit: `{previous}`")
+        header.append(f"- Commit range: {repo_url}/compare/{previous}...{sha}")
+    header.append(f"- Run: {run_url}")
+    header.append(
         f"- Open: {len(records)} verified regressions; "
         f"{health_limit(infra)} infrastructure results."
     )
-    lines.append("")
-    lines.append(f"### Regressions verified by retry ({len(records)})")
-    if not records:
-        lines.append("")
-        lines.append("None.")
-    for test in sorted(records)[:LISTED_REGRESSIONS]:
-        record = records[test]
-        parts = []
-        if record.status:
-            parts.append(record.status)
-        if record.subtests:
-            parts.append(f"{len(record.subtests)} regressed subtests")
-        if record.chunk:
-            parts.append(record.chunk)
-        if record.message:
-            parts.append(f"`{record.message.replace('`', chr(39))}`")
-        lines.append(f"- `{test}`: {' · '.join(parts)}")
-    if len(records) > LISTED_REGRESSIONS:
-        lines.append(
-            f"- and {len(records) - LISTED_REGRESSIONS} more; the data line keeps every file."
+    sections: list[BodySection] = []
+    if records:
+        rows = []
+        for test in sorted(records):
+            record = records[test]
+            parts = []
+            if record.status:
+                parts.append(record.status)
+            if record.subtests:
+                parts.append(f"{len(record.subtests)} regressed subtests")
+            if record.chunk:
+                parts.append(record.chunk)
+            if record.message:
+                parts.append(f"`{record.message.replace('`', chr(39))}`")
+            rows.append(f"- `{test}`: {' · '.join(parts)}")
+        sections.append(
+            BodySection(
+                title=f"### Regressions verified by retry ({len(records)})",
+                header=(),
+                rows=tuple(rows),
+                overflow=(
+                    "- and {remaining} more regressions; the full open list is in "
+                    f"[`{REGRESSION_STATE_FILE}`]({results_url}/blob/main/"
+                    f"{REGRESSION_STATE_FILE}) in the results repo and the "
+                    f"[`wpt-regressions` artifact]({run_url}) of this run."
+                ),
+            )
         )
-    lines.append("")
-    lines.append(f"### Harness health ({health_limit(infra)} infrastructure results)")
-    if not infra:
-        lines.append("")
-        lines.append("No infrastructure failures at this commit.")
     else:
-        lines.append("")
-        lines.append("| Results | CI chunk | Cause | Example files |")
-        lines.append("| ---: | --- | --- | --- |")
+        header.extend(["", "### Regressions verified by retry (0)", "", "None."])
+    if infra:
+        rows = []
         for finding in infra:
             examples = ", ".join(
                 f"`{test}`" for test in finding["tests"][:GROUP_EXAMPLES]
             )
             message = finding["message"].replace("|", "\\|").replace("`", "'")
-            lines.append(
+            rows.append(
                 f"| {len(finding['tests'])} | {finding['chunk'] or 'unknown'} | "
                 f"`{message}` | {examples} |"
             )
-    lines.append("")
-    lines.append(
-        "CI edits this body in place after every scored `main` run and closes the issue "
-        "when no verified regression and no infrastructure failure remains."
-    )
-    data = {
-        "entries": {
-            test: issue_record_dict(record) for test, record in sorted(records.items())
-        }
-    }
-    lines.append("")
-    lines.append(
-        ISSUE_DATA_PREFIX + json.dumps(data, separators=(",", ":")) + ISSUE_DATA_SUFFIX
-    )
-    return "\n".join(lines) + "\n"
+        sections.append(
+            BodySection(
+                title=f"### Harness health ({health_limit(infra)} infrastructure results)",
+                header=(
+                    "| Results | CI chunk | Cause | Example files |",
+                    "| ---: | --- | --- | --- |",
+                ),
+                rows=tuple(rows),
+                overflow=(
+                    "- and {remaining} more groups; the full list is in "
+                    f"[`{RESULTS_FILE}`]({results_url}/blob/main/{RESULTS_FILE}) "
+                    "in the results repo and the "
+                    f"[`wpt-regressions` artifact]({run_url}) of this run."
+                ),
+            )
+        )
+    else:
+        header.extend(
+            [
+                "",
+                f"### Harness health ({health_limit(infra)} infrastructure results)",
+                "",
+                "No infrastructure failures at this commit.",
+            ]
+        )
+    footer = [
+        "",
+        "CI re-renders this body in place after every scored `main` run and closes the issue "
+        "when no verified regression and no infrastructure failure remains.",
+    ]
+    return render_body(header, sections, footer)
 
 
 def issue_state(records: dict[str, IssueRecord], infra: list[dict]) -> str:
@@ -371,102 +457,264 @@ def issue_state(records: dict[str, IssueRecord], infra: list[dict]) -> str:
 
 
 @dataclass(frozen=True)
+class HistoryFailure:
+    test: str
+    subtest: str
+    status: str
+    message: str
+
+
+@dataclass(frozen=True)
+class HistoryRun:
+    sha: str
+    wpt_revision: str | None
+    date: str
+    measured: frozenset[str]
+    failures: tuple[HistoryFailure, ...]
+
+
+@dataclass(frozen=True)
 class FlakyRecord:
     seen: int
+    results: int
     first_sha: str
+    first_date: str
     last_sha: str
     last_date: str
     message: str
 
 
-def flaky_record_from_dict(record: dict) -> FlakyRecord:
-    return FlakyRecord(
-        seen=int(record["seen"]),
-        first_sha=record["first_sha"],
-        last_sha=record["last_sha"],
-        last_date=record["last_date"],
-        message=record.get("message", ""),
+def history_run_from_json(raw: dict, tests: set[str]) -> HistoryRun:
+    return HistoryRun(
+        sha=raw.get("sha") or "",
+        wpt_revision=raw.get("wpt_revision"),
+        date=raw.get("date") or "",
+        measured=frozenset(test for test in raw.get("measured") or [] if test in tests),
+        failures=tuple(
+            HistoryFailure(
+                test=failure.get("test", ""),
+                subtest=failure.get("subtest", ""),
+                status=failure.get("status", ""),
+                message=failure.get("message", ""),
+            )
+            for failure in raw.get("failures") or []
+            if failure.get("test") in tests
+        ),
     )
 
 
-def flaky_record_dict(record: FlakyRecord) -> dict:
-    return {
-        "seen": record.seen,
-        "first_sha": record.first_sha,
-        "last_sha": record.last_sha,
-        "last_date": record.last_date,
-        "message": record.message,
-    }
+def read_history(path: Path, tests: set[str]) -> list[HistoryRun]:
+    """Read the published window, keeping only the tests the issue will render."""
+    if not path.is_file():
+        return []
+    runs: list[HistoryRun] = []
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            raw = json.loads(line)
+            runs.append(history_run_from_json(raw, tests))
+    runs.sort(key=lambda run: run.date)
+    return runs
 
 
-def read_flaky_data(body: str) -> dict[str, FlakyRecord]:
-    for line in body.splitlines():
-        if not line.startswith(FLAKY_DATA_PREFIX):
-            continue
-        if not line.endswith(FLAKY_DATA_SUFFIX):
-            continue
-        raw = json.loads(line[len(FLAKY_DATA_PREFIX) : -len(FLAKY_DATA_SUFFIX)])
-        return {test: flaky_record_from_dict(record) for test, record in raw.items()}
-    return {}
+def prior_runs(history: list[HistoryRun], diff: dict, date: str) -> list[HistoryRun]:
+    """The runs the publish diff compared against, oldest first.
+
+    Publish diffs a run against the history before it at the same WPT
+    revision. The results repo can have moved on by the time the recheck runs,
+    so stop at the current sha instead of taking the newest runs.
+    """
+    sha = diff.get("sha") or ""
+    revision = diff.get("wpt_revision")
+    before: list[HistoryRun] = []
+    found = False
+    for run in history:
+        if run.sha == sha:
+            found = True
+            break
+        before.append(run)
+    if not found:
+        before = [run for run in history if run.date[:10] <= date]
+    comparable = [
+        run for run in before if revision is None or run.wpt_revision == revision
+    ]
+    return comparable[-HISTORY_RUNS:]
 
 
-def prune_flaky(
-    records: dict[str, FlakyRecord], today: str, days: int = FLAKY_RETENTION_DAYS
-) -> dict[str, FlakyRecord]:
-    cutoff = (Date.fromisoformat(today) - timedelta(days=days)).isoformat()
-    return {
-        test: record for test, record in records.items() if record.last_date >= cutoff
-    }
+PASS_OUTCOME = (("", "PASS"),)
+FLAKY_OUTCOME = (("", "FLAKY"),)
 
 
-def update_flaky(
-    records: dict[str, FlakyRecord],
-    flaky: list[dict],
-    sha: str,
-    date: str,
-) -> dict[str, FlakyRecord]:
-    updated = dict(records)
-    for failure in flaky:
-        test = failure["test"]
-        previous = updated.get(test)
-        updated[test] = FlakyRecord(
-            seen=(previous.seen if previous else 0) + 1,
-            first_sha=previous.first_sha if previous else sha,
-            last_sha=sha,
-            last_date=date,
-            message=first_line(failure.get("message", "")),
+def file_outcome(run: HistoryRun, test: str) -> tuple[tuple[str, str], ...] | None:
+    entries = tuple(
+        sorted(
+            {
+                (failure.subtest, failure.status)
+                for failure in run.failures
+                if failure.test == test
+            }
         )
-    return updated
-
-
-def render_flaky(records: dict[str, FlakyRecord], repo_url: str) -> str:
-    ranked = sorted(
-        records.items(), key=lambda item: (-item[1].seen, item[1].last_date, item[0])
     )
-    lines = [
+    if any(status == "FLAKY" for _, status in entries):
+        return FLAKY_OUTCOME
+    if entries:
+        return entries
+    if test in run.measured:
+        return PASS_OUTCOME
+    return None
+
+
+def last_message(run: HistoryRun, test: str) -> str:
+    for failure in run.failures:
+        if failure.test == test and failure.message:
+            return failure.message
+    return ""
+
+
+def flaky_window(history: list[HistoryRun], diff: dict, date: str) -> list[HistoryRun]:
+    """The prior runs plus one run built from the current diff's flaky rows."""
+    flaky = [failure for failure in diff.get("flaky") or [] if failure.get("test")]
+    current = HistoryRun(
+        sha=diff.get("sha") or "",
+        wpt_revision=diff.get("wpt_revision"),
+        date=date,
+        measured=frozenset(failure["test"] for failure in flaky),
+        failures=tuple(
+            HistoryFailure(
+                test=failure["test"],
+                subtest=failure.get("subtest", ""),
+                status=failure.get("status", ""),
+                message=failure.get("message", ""),
+            )
+            for failure in flaky
+        ),
+    )
+    return prior_runs(history, diff, date) + [current]
+
+
+def derive_flaky(diff: dict, window: list[HistoryRun]) -> dict[str, FlakyRecord]:
+    """Rank one file per test by how many runs in the window saw it change.
+
+    A file's outcome in a run is `FLAKY` when a retry disagreed, `FAIL` when it
+    failed, `PASS` when it was measured without failing, and unknown otherwise.
+    `seen` counts the measured runs from the first run whose outcome differs
+    from the first measured outcome through the latest run, which is the run
+    that keeps the row on the issue.
+    """
+    by_test: dict[str, list[dict]] = {}
+    for failure in diff.get("flaky") or []:
+        if failure.get("test"):
+            by_test.setdefault(failure["test"], []).append(failure)
+    records: dict[str, FlakyRecord] = {}
+    for test, entries in by_test.items():
+        observed = [
+            (index, outcome)
+            for index in range(len(window))
+            if (outcome := file_outcome(window[index], test)) is not None
+        ]
+        if not observed:
+            continue
+        first_outcome = observed[0][1]
+        if first_outcome == FLAKY_OUTCOME:
+            first_change = observed[0][0]
+        else:
+            first_change = next(
+                (index for index, outcome in observed if outcome != first_outcome),
+                None,
+            )
+            if first_change is None:
+                flaky_indexes = [
+                    index for index, outcome in observed if outcome == FLAKY_OUTCOME
+                ]
+                first_change = flaky_indexes[0] if flaky_indexes else observed[-1][0]
+        last_index = observed[-1][0]
+        seen = sum(1 for index, _ in observed if index >= first_change)
+        first_run = window[first_change]
+        last_run = window[last_index]
+        message = ""
+        for index in range(last_index, first_change - 1, -1):
+            message = last_message(window[index], test)
+            if message:
+                break
+        records[test] = FlakyRecord(
+            seen=seen,
+            results=len(entries),
+            first_sha=first_run.sha,
+            first_date=first_run.date[:10],
+            last_sha=last_run.sha,
+            last_date=last_run.date[:10],
+            message=first_line(message),
+        )
+    return records
+
+
+def render_flaky(
+    records: dict[str, FlakyRecord],
+    window: list[HistoryRun],
+    diff: dict,
+    repo_url: str,
+    run_url: str,
+    results_url: str,
+) -> str:
+    ranked = sorted(
+        records.items(), key=lambda item: (-item[1].seen, -item[1].results, item[0])
+    )
+    run_count = len(window)
+    first_date = window[0].date[:10] if window else ""
+    last_date = window[-1].date[:10] if window else ""
+    header = [
         "## Flaky WPT tests on `main`",
         "",
-        "Each row is a test that produced more than one outcome, either across the retries "
-        "inside a run or across the last ten scored runs. Every flake is a timing or race "
-        "bug in the engine or in the harness. Fix the most frequent rows first, then delete "
-        "the row from the data line at the bottom. A row not seen for 7 days is dropped "
-        "automatically.",
+        f"- Commit: `{diff['sha']}`",
+        f"- Run: {run_url}",
+        f"- Window: {run_count} scored run{'' if run_count == 1 else 's'} "
+        f"({first_date} → {last_date})",
+        f"- Open: {len(records)} flaky files; "
+        f"{sum(record.results for record in records.values())} flaky results.",
         "",
-        "| Seen | Test | Last seen | Last failure |",
-        "| ---: | --- | --- | --- |",
+        "Each row is a file that produced more than one outcome in the window. Seen is "
+        "the number of measured runs since the first change. Fix the most frequent rows "
+        "first.",
     ]
-    for test, record in ranked:
-        message = record.message.replace("|", "\\|").replace("`", "'")
-        commit = f"[`{record.last_sha[:8]}`]({repo_url}/commit/{record.last_sha})"
-        lines.append(
-            f"| {record.seen} | `{test}` | {record.last_date} {commit} | {message} |"
+    sections: list[BodySection] = []
+    if records:
+        rows = []
+        for test, record in ranked:
+            message = record.message.replace("|", "\\|").replace("`", "'")
+            commit = (
+                f"[`{record.last_sha[:8]}`]({repo_url}/commit/{record.last_sha})"
+                if record.last_sha
+                else ""
+            )
+            rows.append(
+                f"| {record.seen} | {record.results} | `{test}` | "
+                f"{record.last_date} {commit} | {message} |"
+            )
+        sections.append(
+            BodySection(
+                title=f"### Flaky files ({len(records)})",
+                header=(
+                    "| Seen | Results | Test | Last seen | Last failure |",
+                    "| ---: | ---: | --- | --- | --- |",
+                ),
+                rows=tuple(rows),
+                overflow=(
+                    "- and {remaining} more files; the full list (with every flaky "
+                    f"result) is in [`{RESULTS_FILE}`]({results_url}/blob/main/"
+                    f"{RESULTS_FILE}) in the results repo and the "
+                    f"[`wpt-regressions` artifact]({run_url}) of this run."
+                ),
+            )
         )
-    data = {test: flaky_record_dict(record) for test, record in sorted(records.items())}
-    lines.append("")
-    lines.append(
-        FLAKY_DATA_PREFIX + json.dumps(data, separators=(",", ":")) + FLAKY_DATA_SUFFIX
-    )
-    return "\n".join(lines) + "\n"
+    else:
+        header.extend(["", "No flaky test in the window."])
+    footer = [
+        "",
+        "CI re-renders this body from the published history after every scored `main` "
+        "run and closes the issue when no flaky file remains in the window.",
+    ]
+    return render_body(header, sections, footer)
 
 
 def report_health_main(argv: list[str]) -> int:
@@ -501,27 +749,38 @@ def report_health_main(argv: list[str]) -> int:
     return 0
 
 
+def state_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wpt regression-state")
+    parser.add_argument("--diff", required=True, type=Path)
+    parser.add_argument("--previous-state", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    ns = parser.parse_args(argv)
+    diff = json.loads(ns.diff.read_text(encoding="utf-8"))
+    fixes = {failure["test"] for failure in diff.get("fixes") or []}
+    records = merge_issue_records(
+        read_state(ns.previous_state), records_from_diff(diff), fixes
+    )
+    write_state(ns.out, records)
+    print(f"regression-state: {len(records)} open records", flush=True)
+    return 0
+
+
 def issue_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="wpt regression-issue")
     parser.add_argument("--diff", required=True, type=Path)
+    parser.add_argument("--state", required=True, type=Path)
+    parser.add_argument("--history", type=Path)
     parser.add_argument("--repo-url", required=True)
     parser.add_argument("--run-url", required=True)
-    parser.add_argument("--previous-body", type=Path)
+    parser.add_argument("--results-url", required=True)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--state-out", required=True, type=Path)
-    parser.add_argument("--flaky-body", required=True, type=Path)
     parser.add_argument("--flaky-out", required=True, type=Path)
     parser.add_argument("--flaky-state-out", required=True, type=Path)
     parser.add_argument("--date", required=True)
     ns = parser.parse_args(argv)
     diff = json.loads(ns.diff.read_text(encoding="utf-8"))
-    previous_body = ""
-    if ns.previous_body is not None and ns.previous_body.is_file():
-        previous_body = ns.previous_body.read_text(encoding="utf-8")
-    fixes = {failure["test"] for failure in diff.get("fixes") or []}
-    records = merge_issue_records(
-        read_issue_data(previous_body), records_from_diff(diff), fixes
-    )
+    records = read_state(ns.state)
     grouped: dict[tuple[str, str], list[str]] = {}
     for failure in diff.get("infra") or []:
         grouped.setdefault(
@@ -537,22 +796,23 @@ def issue_main(argv: list[str]) -> int:
             grouped.items(), key=lambda item: (-len(item[1]), item[0])
         )
     ]
-    body = render_issue(records, infra, diff, ns.repo_url, ns.run_url)
+    body = render_issue(records, infra, diff, ns.repo_url, ns.run_url, ns.results_url)
     ns.out.write_text(body, encoding="utf-8")
     ns.state_out.write_text(issue_state(records, infra) + "\n", encoding="utf-8")
-    flaky_previous = ""
-    if ns.flaky_body.is_file():
-        flaky_previous = ns.flaky_body.read_text(encoding="utf-8")
-    if flaky_previous or diff.get("flaky"):
-        flaky_records = prune_flaky(read_flaky_data(flaky_previous), ns.date)
-        flaky_records = update_flaky(
-            flaky_records, diff.get("flaky") or [], diff["sha"], ns.date
-        )
-        ns.flaky_out.write_text(
-            render_flaky(flaky_records, ns.repo_url), encoding="utf-8"
-        )
-        state = "open" if flaky_records else "close"
-        ns.flaky_state_out.write_text(state + "\n", encoding="utf-8")
+    flaky_tests = {
+        failure["test"] for failure in diff.get("flaky") or [] if failure.get("test")
+    }
+    history = read_history(ns.history, flaky_tests) if ns.history is not None else []
+    window = flaky_window(history, diff, ns.date)
+    flaky_records = derive_flaky(diff, window)
+    ns.flaky_out.write_text(
+        render_flaky(
+            flaky_records, window, diff, ns.repo_url, ns.run_url, ns.results_url
+        ),
+        encoding="utf-8",
+    )
+    flaky_state = "open" if flaky_records else "close"
+    ns.flaky_state_out.write_text(flaky_state + "\n", encoding="utf-8")
     return 0
 
 
@@ -688,6 +948,7 @@ def selftest() -> None:
     diff = {
         "sha": "new",
         "previous_sha": "old",
+        "wpt_revision": "rev",
         "regressions": [
             {
                 "test": "/a.html",
@@ -724,42 +985,191 @@ def selftest() -> None:
         {"/b.html"},
     )
     assert set(merged) == {"/a.html", "/b.html", "/old.html"}
-    body = render_issue(merged, [], diff, "R", "U")
-    assert read_issue_data(body) == merged
+    body = render_issue(merged, [], diff, "R", "U", "S")
     assert "R/compare/old...new" in body
     assert "- `/a.html`: OK · 1 regressed subtests · harness-5 · `assert 'x'`" in body
+    assert "wpt-regression-data" not in body
     assert issue_state(merged, []) == "open"
     assert issue_state({}, []) == "close"
     assert issue_state({}, findings) == "open"
     assert (
         "| 2 | harness-5 | `renderer process budget exhausted` | `/a.html`, `/b.html` |"
-        in (render_issue({}, findings, diff, "R", "U"))
+        in (render_issue({}, findings, diff, "R", "U", "S"))
     )
 
-    flaky = [
-        {"test": "/a.html", "status": "FLAKY", "message": "assert `x`"},
-        {"test": "/c.html", "status": "FLAKY", "message": "boom"},
-    ]
-    first = update_flaky({}, flaky, "sha1", "2026-12-07")
-    flaky_body = render_flaky(first, "R")
-    assert read_flaky_data(flaky_body) == first
+    with tempfile.TemporaryDirectory() as directory:
+        state_path = Path(directory) / "state.json"
+        write_state(state_path, merged)
+        assert read_state(state_path) == merged
+
     assert (
-        "| 1 | `/a.html` | 2026-12-07 [`sha1`](R/commit/sha1) | assert 'x' |"
-        in flaky_body
+        file_outcome(
+            HistoryRun(
+                "sha1",
+                "rev",
+                "2026-12-08",
+                frozenset({"/a.html"}),
+                (),
+            ),
+            "/a.html",
+        )
+        == PASS_OUTCOME
     )
-    second = update_flaky(
-        read_flaky_data(flaky_body),
-        [{"test": "/a.html", "status": "FLAKY", "message": "assert `x`"}],
-        "sha2",
-        "2026-12-08",
+    assert (
+        file_outcome(
+            HistoryRun(
+                "sha1",
+                "rev",
+                "2026-12-08",
+                frozenset(),
+                (HistoryFailure("/a.html", "", "FLAKY", "boom"),),
+            ),
+            "/a.html",
+        )
+        == FLAKY_OUTCOME
     )
-    assert second["/a.html"] == FlakyRecord(
-        2, "sha1", "sha2", "2026-12-08", "assert `x`"
+    assert file_outcome(
+        HistoryRun(
+            "sha1",
+            "rev",
+            "2026-12-08",
+            frozenset(),
+            (HistoryFailure("/a.html", "", "FAIL", "boom"),),
+        ),
+        "/a.html",
+    ) == (("", "FAIL"),)
+    assert (
+        file_outcome(
+            HistoryRun("sha1", "rev", "2026-12-08", frozenset(), ()), "/a.html"
+        )
+        is None
     )
-    stale = FlakyRecord(3, "old", "old", "2026-12-01", "old failure")
-    fresh = FlakyRecord(1, "new", "new", "2026-12-08", "new failure")
-    pruned = prune_flaky({"/stale.html": stale, "/fresh.html": fresh}, "2026-12-11")
-    assert set(pruned) == {"/fresh.html"}
+
+    history = [
+        HistoryRun("sha1", "rev", "2026-12-08", frozenset({"/a.html", "/b.html"}), ()),
+        HistoryRun(
+            "sha2",
+            "rev",
+            "2026-12-09",
+            frozenset({"/a.html", "/b.html"}),
+            (HistoryFailure("/b.html", "", "FAIL", "old"),),
+        ),
+        HistoryRun(
+            "sha3",
+            "other",
+            "2026-12-10",
+            frozenset({"/a.html", "/b.html"}),
+            (),
+        ),
+    ]
+    flaky_diff = {
+        "sha": "sha4",
+        "wpt_revision": "rev",
+        "previous_sha": "sha2",
+        "flaky": [
+            {"test": "/a.html", "status": "FAIL", "message": "assert a"},
+            {"test": "/a.html", "status": "FAIL", "message": "assert b"},
+        ],
+    }
+    window = flaky_window(history, flaky_diff, "2026-12-10")
+    assert [run.sha for run in window] == ["sha1", "sha2", "sha4"]
+    derived = derive_flaky(flaky_diff, window)
+    assert derived["/a.html"] == FlakyRecord(
+        seen=1,
+        results=2,
+        first_sha="sha4",
+        first_date="2026-12-10",
+        last_sha="sha4",
+        last_date="2026-12-10",
+        message="assert a",
+    )
+
+    flaky_diff["flaky"] = [
+        {"test": "/b.html", "status": "FAIL", "message": "assert b"},
+    ]
+    window = flaky_window(history, flaky_diff, "2026-12-10")
+    derived = derive_flaky(flaky_diff, window)
+    assert derived["/b.html"] == FlakyRecord(
+        seen=2,
+        results=1,
+        first_sha="sha2",
+        first_date="2026-12-09",
+        last_sha="sha4",
+        last_date="2026-12-10",
+        message="assert b",
+    )
+
+    history_flaky = [
+        HistoryRun(
+            "sha1",
+            "rev",
+            "2026-12-08",
+            frozenset(),
+            (HistoryFailure("/f.html", "", "FLAKY", "flaked"),),
+        ),
+        HistoryRun(
+            "sha2",
+            "rev",
+            "2026-12-09",
+            frozenset(),
+            (HistoryFailure("/f.html", "", "FAIL", "failed"),),
+        ),
+    ]
+    flaky_diff["flaky"] = [
+        {"test": "/f.html", "status": "FAIL", "message": "now"},
+    ]
+    window = flaky_window(history_flaky, flaky_diff, "2026-12-10")
+    derived = derive_flaky(flaky_diff, window)
+    assert derived["/f.html"] == FlakyRecord(
+        seen=3,
+        results=1,
+        first_sha="sha1",
+        first_date="2026-12-08",
+        last_sha="sha4",
+        last_date="2026-12-10",
+        message="now",
+    )
+
+    many = {
+        f"/dir/test-{index:05d}.html": FlakyRecord(
+            seen=(index % 10) + 1,
+            results=1,
+            first_sha="a" * 40,
+            first_date="2026-12-08",
+            last_sha="b" * 40,
+            last_date="2026-12-12",
+            message="x" * MESSAGE_CHARS,
+        )
+        for index in range(5_000)
+    }
+    flaky_body = render_flaky(many, window, flaky_diff, "R", "U", "S")
+    assert len(flaky_body) <= BODY_LIMIT
+    assert len(flaky_body) < GITHUB_BODY_LIMIT
+    assert "5000 flaky files" in flaky_body
+    assert "more files" in flaky_body
+    assert "S/blob/main/regressions.json" in flaky_body
+    assert "wpt-flaky-data" not in flaky_body
+
+    huge_records = {
+        f"/regression-{index:05d}.html": IssueRecord(
+            "FAIL", "harness-1", "y" * MESSAGE_CHARS, ()
+        )
+        for index in range(5_000)
+    }
+    huge_infra = [
+        {
+            "chunk": f"harness-{index}",
+            "message": "rendered " + "z" * MESSAGE_CHARS,
+            "tests": [f"/infra-{index}-{row}.html" for row in range(100)],
+        }
+        for index in range(100)
+    ]
+    issue_body = render_issue(huge_records, huge_infra, diff, "R", "U", "S")
+    assert len(issue_body) <= BODY_LIMIT
+    assert len(issue_body) < GITHUB_BODY_LIMIT
+    assert "more regressions" in issue_body
+    assert "more groups" in issue_body
+    assert "wpt-regression-data" not in issue_body
 
     cases = json.loads(
         Path(__file__).with_name("verdict-cases.json").read_text(encoding="utf-8")

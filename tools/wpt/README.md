@@ -268,6 +268,9 @@ and `failures.jsonl.gz` holds the failure list because a full run has ~100k rows
 and a JSON member that size would make every commit huge. Publish also gives
 every index point at the current WPT revision the same corpus denominator. An
 older point then cannot show a fall that only changed the denominator.
+`regression-state` merges each run's verified regressions into
+`regressions-issue.json`, the open set the `wpt-regression` issue renders, so the
+carried state is a file in the results repo instead of a hidden issue body line.
 
 ## CI workflows
 
@@ -315,15 +318,18 @@ which `wpt-recheck.yml` reads.
 
 `.github/workflows/wpt-recheck.yml` runs after every `main` WPT run, cancelled
 ones included, and maintains exactly one issue labelled `wpt-regression`,
-editing its body in place. The body lists the regressions the retries and the
-history window confirmed, then a harness-health table grouping INFRA results by
+editing its body in place. The body lists the open verified regressions from
+`regressions-issue.json`, then a harness-health table grouping INFRA results by
 CI chunk and cause. The issue closes when the list is empty; a later run opens a
-new one. The `wpt-flaky` issue holds one row per file that produced more than
-one outcome, ranked by how many runs saw it, and drops a row not seen for seven
-days; it closes when the table empties. The complete lists live in a hidden data
-line in each body, so editing the prose in the issue never loses them. A newer
-push to `main` cancels the run still in progress, so a burst of merges costs one
-run.
+new one. The `wpt-flaky` issue is a rendered view of the published history: one
+row per file, ranked by how many runs in the window saw it change, with the
+first and last run and the last failure. It keeps no state, so a row disappears
+when the file leaves the window; it closes when no flaky file remains. Both
+bodies are capped by their rendered size: the top rows are listed and an
+overflow line counts the rest and links `regressions.json` or
+`regressions-issue.json` in the results repo (also the `wpt-regressions`
+artifact). No issue body carries a hidden data line. A newer push to `main`
+cancels the run still in progress, so a burst of merges costs one run.
 
 `workflow_dispatch` on any branch runs every suite like a push to `main` and
 prints the diff against the published `main` baseline in the job summary.

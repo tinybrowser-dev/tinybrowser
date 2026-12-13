@@ -27,6 +27,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       SHA: ${{ github.event.workflow_run.head_sha }}
+      RESULTS_URL: https://github.com/tinybrowser-dev/tinybrowser-wpt-results
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,6 +40,11 @@ jobs:
           path: diff
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
+      - name: Results history
+        if: ${{ steps.diff.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "$RESULTS_URL" results-history
       - name: File the issues
         if: ${{ steps.diff.outcome == 'success' }}
         env:
@@ -48,20 +54,15 @@ jobs:
           set -euo pipefail
           regression_label="wpt-regression"
           regression_number="$(gh issue list --repo "$REPO" --label "$regression_label" --state open --limit 1 --json number --jq '.[0].number // empty')"
-          if [[ -n "$regression_number" ]]; then
-            gh issue view "$regression_number" --repo "$REPO" --json body --jq .body > previous-issue.md
-          fi
           flaky_label="wpt-flaky"
           flaky_number="$(gh issue list --repo "$REPO" --label "$flaky_label" --state open --limit 1 --json number --jq '.[0].number // empty')"
-          if [[ -n "$flaky_number" ]]; then
-            gh issue view "$flaky_number" --repo "$REPO" --json body --jq .body > flaky-body.md
-          fi
           python3 tools/wpt/cli.py regression-issue --diff diff/regressions.json \
+            --state diff/regressions-issue.json \
+            --history results-history/history.jsonl.gz \
             --repo-url "$REPO_URL" --run-url "$RUN_URL" \
-            --previous-body previous-issue.md \
+            --results-url "$RESULTS_URL" \
             --out issue.md --state-out issue-state \
-            --flaky-body flaky-body.md --flaky-out flaky.md \
-            --flaky-state-out flaky-state \
+            --flaky-out flaky.md --flaky-state-out flaky-state \
             --date "$(date -u +%F)"
           cat issue.md >> "$GITHUB_STEP_SUMMARY"
           gh label create "$regression_label" --repo "$REPO" --force --color b60205 --description "WPT regressions found on main"
@@ -83,7 +84,7 @@ jobs:
             if [[ "$flaky_state" == "close" ]]; then
               if [[ -n "$flaky_number" ]]; then
                 gh issue comment "$flaky_number" --repo "$REPO" \
-                  --body "No flaky WPT test has been seen in the last 7 days at ${SHA:0:8}; closing."
+                  --body "No flaky WPT test remains in the history window at ${SHA:0:8}; closing."
                 gh issue close "$flaky_number" --repo "$REPO"
               fi
             elif [[ -n "$flaky_number" ]]; then
