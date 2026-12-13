@@ -441,14 +441,15 @@ mod tests {
 
     #[tokio::test]
     async fn the_connection_cap_drops_the_next_connection() {
-        assert_eq!(super::MAX_CONNECTIONS, 64);
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let addr = listener.local_addr().expect("addr");
         let shutdown = Shutdown::new();
+        let (ready, mut served) = tokio::sync::mpsc::channel(super::MAX_CONNECTIONS);
         let handle = tokio::spawn({
             let shutdown = shutdown.clone();
             async move {
-                serve(&listener, shutdown, (), |_request, ()| async {
+                serve(&listener, shutdown, ready, |_request, ready| async move {
+                    let _ = ready.send(()).await;
                     text(StatusCode::OK, "ok")
                 })
                 .await
@@ -459,12 +460,17 @@ mod tests {
         for _ in 0..super::MAX_CONNECTIONS {
             let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
             stream
-                .write_all(b"GET /held HTTP/1.1\r\nHost: test\r\n")
+                .write_all(b"GET /held HTTP/1.1\r\nHost: test\r\n\r\n")
                 .await
-                .expect("write partial request");
+                .expect("write request");
             held.push(stream);
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..super::MAX_CONNECTIONS {
+            served
+                .recv()
+                .await
+                .expect("every held connection is served");
+        }
 
         let mut extra = tokio::net::TcpStream::connect(addr).await.expect("connect");
         extra

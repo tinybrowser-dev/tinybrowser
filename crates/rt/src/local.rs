@@ -591,7 +591,7 @@ mod tests {
         reset();
         let order = Arc::new(Mutex::new(Vec::new()));
         let base = Instant::now();
-        for (id, delay) in [(0, 300), (1, 100), (2, 200)] {
+        for (id, delay) in [(0, 30), (1, 10), (2, 20)] {
             let order = Arc::clone(&order);
             let _handle = super::spawn(async move {
                 super::sleep_until(base + Duration::from_millis(delay)).await;
@@ -601,10 +601,10 @@ mod tests {
         let _started = super::run_ready(Duration::ZERO);
         assert_eq!(
             super::next_deadline(),
-            Some(base + Duration::from_millis(100))
+            Some(base + Duration::from_millis(10))
         );
-        thread::sleep(Duration::from_millis(350));
-        assert!(super::run_ready(Duration::from_millis(100)));
+        thread::sleep(Duration::from_millis(60));
+        assert!(super::run_ready(Duration::from_millis(10)));
         assert_eq!(*lock(&order), [1, 2, 0]);
     }
 

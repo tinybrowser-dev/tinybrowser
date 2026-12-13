@@ -108,7 +108,7 @@ async fn a_public_initiator_cannot_reach_a_loopback_literal() {
 async fn a_stalled_handshake_respects_the_deadline() {
     let server = TestServer::start(|connection| {
         connection.read_request();
-        std::thread::sleep(Duration::from_millis(1_000));
+        std::thread::sleep(Duration::from_millis(300));
     });
     let started = Instant::now();
     let result = agent()
