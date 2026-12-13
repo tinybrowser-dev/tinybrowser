@@ -282,6 +282,28 @@ describe("network", () => {
     ).toEqual({ tag: "err", val: "limit" });
   });
 
+  test("accepts a body exactly at the limit", async () => {
+    const outcome = await exchange(
+      {},
+      async () => new Response("abcd"),
+      makeRequest({ maxBodyBytes: 4n }),
+      new AbortController().signal,
+    );
+    if (outcome.tag !== "ok") throw new Error("expected an ok outcome");
+    expect(outcome.val.body).toEqual(encoder.encode("abcd"));
+  });
+
+  test("reads an empty body as an empty array", async () => {
+    const outcome = await exchange(
+      {},
+      async () => new Response(null, { status: 204 }),
+      makeRequest(),
+      new AbortController().signal,
+    );
+    if (outcome.tag !== "ok") throw new Error("expected an ok outcome");
+    expect(outcome.val.body).toEqual(new Uint8Array(0));
+  });
+
   test("maps user cancellation to cancelled", async () => {
     const controller = new AbortController();
     const pending = exchange(

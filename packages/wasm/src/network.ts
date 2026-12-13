@@ -1,3 +1,4 @@
+import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -178,36 +179,46 @@ function responseHeaders(
   return headers;
 }
 
+class BodyLimitExceeded extends Error {
+  constructor() {
+    super("response body exceeds the byte limit");
+    this.name = "BodyLimitExceeded";
+  }
+}
+
 function readBoundedBody(
   response: HttpClientResponse.HttpClientResponse,
   limit: number,
 ): Effect.Effect<Uint8Array | null, HttpClientError.HttpClientError> {
-  return Effect.gen(function* () {
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    let over = false;
-    yield* Stream.runForEachWhile(response.stream, (chunk) =>
-      Effect.sync(() => {
-        total += chunk.byteLength;
-        if (total > limit) {
-          over = true;
-          return false;
-        }
-        chunks.push(chunk);
-        return true;
-      }),
-    );
-    if (over) return null;
-    const body = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      body.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return body;
-  }).pipe(
+  const source: Stream.Stream<
+    Uint8Array,
+    HttpClientError.HttpClientError | BodyLimitExceeded
+  > = response.stream;
+  const bounded =
+    limit === Number.POSITIVE_INFINITY
+      ? source
+      : source.pipe(
+          Stream.limitBytes(ByteSize.bytes(limit), () =>
+            Stream.fail(new BodyLimitExceeded()),
+          ),
+        );
+  const concat: Effect.Effect<
+    Uint8Array,
+    HttpClientError.HttpClientError | BodyLimitExceeded
+  > = bounded.pipe(Stream.mkUint8Array);
+  const withinLimit: Effect.Effect<
+    Uint8Array | null,
+    HttpClientError.HttpClientError
+  > = concat.pipe(
     Effect.catchIf(
-      (error) => error.reason._tag === "EmptyBodyError",
+      (error): error is BodyLimitExceeded => error instanceof BodyLimitExceeded,
+      () => Effect.succeed(null),
+    ),
+  );
+  return withinLimit.pipe(
+    Effect.catchIf(
+      (error): error is HttpClientError.HttpClientError =>
+        error.reason._tag === "EmptyBodyError",
       () => Effect.succeed(new Uint8Array(0)),
     ),
   );
