@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use browser::{
@@ -15,7 +16,7 @@ use serde_json::json;
 
 use crate::fixture::{
     BidiSocket, Fixture, PIXEL, TestServer, attach, bidi_call, evaluate, load_page, ok, poll_until,
-    request_header, wait_for_page_url,
+    request_header, wait_for_load, wait_for_page_url,
 };
 
 const ROOT: &str = "/tmp/tinybrowser-e2e-extension";
@@ -5818,6 +5819,58 @@ fn free_browse_port() -> u16 {
         .expect("a free browse relay port")
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown — subscribe before the navigation so a throw during the bundle's own evaluation is queued.
+fn load_page_recording(client: &mut cdp::Client, url: &str, timeout: Duration) -> String {
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let target_id = created["targetId"].as_str().expect("id").to_owned();
+    let session = attach(client, &target_id);
+    client
+        .call("Runtime.enable", &json!({}), Some(&session))
+        .expect("enable Runtime events");
+    client
+        .call("Page.navigate", &json!({"url": url}), Some(&session))
+        .expect("navigate");
+    wait_for_load(client, &session, timeout);
+    session
+}
+
+fn onboarding_failure(client: &mut cdp::Client, session: &str) -> String {
+    let mut report = Vec::new();
+    loop {
+        match client.read_event(Duration::from_millis(1)) {
+            Ok(cdp::ClientEvent::Event(event)) => match event["method"].as_str() {
+                Some("Runtime.exceptionThrown") => {
+                    report.push(format!("exception: {}", event["params"]));
+                }
+                Some("Runtime.consoleAPICalled") => {
+                    report.push(format!("console: {}", event["params"]));
+                }
+                _ => {}
+            },
+            Ok(cdp::ClientEvent::Idle | cdp::ClientEvent::Closed) => break,
+            Err(error) => {
+                report.push(format!("cdp event read failed: {error}"));
+                break;
+            }
+        }
+    }
+    let state = client.call(
+        "Runtime.evaluate",
+        &json!({
+            "expression": "({ready: document.readyState, text: document.body === null ? null : document.body.innerText, html: document.documentElement === null ? 0 : document.documentElement.outerHTML.length})",
+            "returnByValue": true,
+        }),
+        Some(session),
+    );
+    match state {
+        Ok(value) => report.push(format!("document: {value}")),
+        Err(error) => report.push(format!("document could not be read: {error}")),
+    }
+    report.join("\n")
+}
+
 fn browse_command(binary: &Path, home: &Path, port: u16) -> Command {
     let mut command = Command::new(binary);
     command
@@ -5870,6 +5923,47 @@ fn browse_binary(home: &Path) -> PathBuf {
 struct BrowseLines {
     child: std::process::Child,
     lines: std::sync::mpsc::Receiver<String>,
+    stdout_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    relay_log: PathBuf,
+}
+
+const BROWSE_TAIL_LINES: usize = 20;
+
+fn remember_line(tail: &Mutex<VecDeque<String>>, line: String) {
+    let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+    if tail.len() == BROWSE_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line);
+}
+
+fn tail_lines(tail: &Mutex<VecDeque<String>>) -> Vec<String> {
+    tail.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect()
+}
+
+fn tail_of_file(path: &Path, lines: usize) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return format!("<{} is missing>", path.display());
+    };
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+fn daemon_log_tail(fixture: &Fixture, lines: usize) -> String {
+    tail_of_file(&fixture.data().join("tinybrowser/logs/default.log"), lines)
+}
+
+fn browse_pairing_failure(client: &mut cdp::Client, session: &str, fixture: &Fixture) -> String {
+    format!(
+        "{}\ndaemon log (last {BROWSE_TAIL_LINES} lines):\n{}",
+        onboarding_failure(client, session),
+        daemon_log_tail(fixture, BROWSE_TAIL_LINES),
+    )
 }
 
 impl BrowseLines {
@@ -5879,36 +5973,105 @@ impl BrowseLines {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut child = command.spawn().expect("browse starts");
         let stdout = child.stdout.take().expect("browse stdout");
+        let stderr = child.stderr.take().expect("browse stderr");
         let (sender, lines) = std::sync::mpsc::channel();
+        let stdout_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let reader_tail = Arc::clone(&stdout_tail);
         std::thread::spawn(move || {
             use std::io::BufRead as _;
             for line in std::io::BufReader::new(stdout)
                 .lines()
                 .map_while(Result::ok)
             {
+                remember_line(&reader_tail, line.clone());
                 if sender.send(line).is_err() {
                     break;
                 }
             }
         });
-        Self { child, lines }
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let writer_tail = Arc::clone(&stderr_tail);
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                remember_line(&writer_tail, line);
+            }
+        });
+        Self {
+            child,
+            lines,
+            stdout_tail,
+            stderr_tail,
+            relay_log: home.join("browse/logs/relay.log"),
+        }
     }
 
-    fn wait_for(&self, prefix: &str, timeout: Duration) -> String {
+    fn wait_for(&mut self, prefix: &str, timeout: Duration) -> String {
+        self.wait_for_with(prefix, timeout, String::new)
+    }
+
+    fn wait_for_with(
+        &mut self,
+        prefix: &str,
+        timeout: Duration,
+        context: impl FnOnce() -> String,
+    ) -> String {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let line = self
-                .lines
-                .recv_timeout(remaining)
-                .unwrap_or_else(|_| panic!("browse never printed a line starting {prefix:?}"));
-            if let Some(rest) = line.trim().strip_prefix(prefix) {
-                return rest.trim().to_owned();
+            match self.lines.recv_timeout(remaining) {
+                Ok(line) => {
+                    if let Some(rest) = line.trim().strip_prefix(prefix) {
+                        return rest.trim().to_owned();
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.fail(
+                    &format!(
+                        "never printed a line starting {prefix:?} within {}s",
+                        timeout.as_secs()
+                    ),
+                    &context(),
+                ),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => self.fail(
+                    &format!("exited without printing a line starting {prefix:?}"),
+                    &context(),
+                ),
             }
         }
+    }
+
+    fn fail(&mut self, why: &str, context: &str) -> ! {
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => format!("{status}"),
+            Ok(None) => "still running".to_owned(),
+            Err(error) => format!("<could not read: {error}>"),
+        };
+        let stdout = tail_lines(&self.stdout_tail);
+        let stderr = tail_lines(&self.stderr_tail);
+        let mut message = format!(
+            "browse {why}\n\
+             pair exit status: {status}\n\
+             pair stdout (last {} lines):\n{}\n\
+             pair stderr (last {} lines):\n{}\n\
+             relay log {} (last {BROWSE_TAIL_LINES} lines):\n{}",
+            stdout.len(),
+            stdout.join("\n"),
+            stderr.len(),
+            stderr.join("\n"),
+            self.relay_log.display(),
+            tail_of_file(&self.relay_log, BROWSE_TAIL_LINES),
+        );
+        if !context.is_empty() {
+            message.push_str("\nonboarding page:\n");
+            message.push_str(context);
+        }
+        panic!("{message}");
     }
 }
 
@@ -6156,7 +6319,7 @@ fn opencode_browse_pairs_and_drives_a_page_through_mcp() {
         },
     );
 
-    let pair = BrowseLines::spawn(&binary, &["pair", "--wait-seconds", "180"], &home, port);
+    let mut pair = BrowseLines::spawn(&binary, &["pair", "--wait-seconds", "180"], &home, port);
     let code = pair.wait_for("Pairing code: ", Duration::from_secs(90));
 
     let id = cli_stdout(&run_cli(
@@ -6175,8 +6338,10 @@ fn opencode_browse_pairs_and_drives_a_page_through_mcp() {
     fixture.wait_json();
     let mut client = fixture.connect();
     let onboarding = format!("chrome-extension://{id}/onboarding.html#code={code}&port={port}");
-    let _ = load_page(&mut client, &onboarding, Duration::from_secs(15));
-    pair.wait_for("✓ Paired", Duration::from_secs(180));
+    let onboarding_session = load_page_recording(&mut client, &onboarding, Duration::from_secs(15));
+    let _ = pair.wait_for_with("✓ Paired", Duration::from_secs(180), || {
+        browse_pairing_failure(&mut client, &onboarding_session, &fixture)
+    });
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test server");
     let page_url = format!(
