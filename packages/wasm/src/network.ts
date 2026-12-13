@@ -246,6 +246,14 @@ function abortFailure(signal: AbortSignal): Effect.Effect<FetchOutcome> {
   });
 }
 
+function withoutTracerPropagation(
+  client: HttpClient.HttpClient,
+): HttpClient.HttpClient {
+  return HttpClient.transform(client, (response) =>
+    Effect.provideService(response, HttpClient.TracerPropagationEnabled, false),
+  );
+}
+
 function execute(
   client: HttpClient.HttpClient,
   request: FetchRequest,
@@ -262,9 +270,7 @@ function execute(
             isStaleConnectionError(error.reason.cause),
         })
       : client
-  )
-    .execute(built)
-    .pipe(Effect.provideService(HttpClient.TracerPropagationEnabled, false));
+  ).execute(built);
 
   const exchange = Effect.gen(function* () {
     const response = yield* send;
@@ -333,6 +339,7 @@ export function makeNetwork(
     ),
   );
   const stripCloudflareHeaders = options.stripCloudflareHeaders === true;
+  const http = withoutTracerPropagation(client);
 
   const exchange = (
     request: FetchRequest,
@@ -356,7 +363,7 @@ export function makeNetwork(
           return Effect.succeed(failure("connect"));
         }
       }
-      return execute(client, request, built, maxBodyBytes, signal);
+      return execute(http, request, built, maxBodyBytes, signal);
     });
 
   return { exchange };
@@ -521,6 +528,7 @@ export function makeProxyHttpClient(
 ): HttpClient.HttpClient {
   const endpoint = resolveHopEndpoint(options.endpoint, "ProxyHttpClient.layer");
   const headers = options.headers ?? {};
+  const http = withoutTracerPropagation(client);
 
   const postprocess = (
     request: Effect.Effect<HttpClientRequest.HttpClientRequest>,
@@ -543,9 +551,7 @@ export function makeProxyHttpClient(
         );
       }
       const hop = hopRequest(original, endpoint, headers, body);
-      const response = yield* client
-        .execute(hop)
-        .pipe(Effect.provideService(HttpClient.TracerPropagationEnabled, false));
+      const response = yield* http.execute(hop);
       if (response.status < 200 || response.status >= 300) {
         return yield* Effect.fail(
           proxyFailure(
