@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { headerWebSocket } from "../dist/index.js";
-import type { WasiSinks } from "../dist/index.js";
+import type { FetchLike, WasiSinks } from "../dist/index.js";
 import { createTinyBrowser } from "../dist/promise/index.js";
 import type { TinyBrowserOptions, TinyBrowserPromise } from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
@@ -15,6 +15,7 @@ export const CORE_MODULES = [
 
 export type LiveLaunchOptions = Partial<TinyBrowserOptions> & {
   wasi?: WasiSinks;
+  fetch?: FetchLike;
 };
 
 export async function launchLiveBrowser(

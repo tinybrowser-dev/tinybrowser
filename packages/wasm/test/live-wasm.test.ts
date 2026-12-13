@@ -16,6 +16,7 @@ import { DomNodeError, ExtensionInstallError } from "../dist/index.js";
 import type {
   BrowserTab,
   DomRect,
+  FetchLike,
   PromptHandler,
   PromptRequest,
   StorageState,
@@ -44,6 +45,13 @@ const BLOCKED_PATH = "/blocked";
 const BLOCKED_SCRIPT_PATH = "/blocked.js";
 const AD_PAGE_PATH = "/ad-page";
 const ADS_SCRIPT_PATH = "/ads.js";
+const UBOL_PAGE_PATH = "/ubol-page";
+const UBOL_AD_HOST = "doubleclick.net";
+const UBOL_WEB_STORE_ID = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+// https://developer.chrome.com/docs/webstore/using_webstore_api — the same crx3 endpoint and product version the native Web Store install uses (`net::CHROME_FULL_VERSION`).
+const UBOL_CRX_URL =
+  `https://clients2.google.com/service/update2/crx?response=redirect&prodversion=152.0.7977.82` +
+  `&acceptformat=crx3&x=id%3D${UBOL_WEB_STORE_ID}%26uc`;
 const MODULE_PATH = "/module";
 const MODULE_SCRIPT_PATH = "/module.js";
 const MODULE_CHAIN_PATH = "/module-chain";
@@ -267,7 +275,26 @@ async function startLiveServer(): Promise<LiveServer> {
     }
     if (url === ADS_SCRIPT_PATH) {
       response.writeHead(200, { "content-type": "text/javascript" });
-      response.end("window.__adsScript = true;");
+      response.end(
+        "window.__adsScript = true; window.__adLoaded = true;" +
+          " document.documentElement.dataset.ad = 'loaded';",
+      );
+      return;
+    }
+    if (url === UBOL_PAGE_PATH) {
+      const host = request.headers.host ?? "127.0.0.1";
+      const port = host.slice(host.lastIndexOf(":") + 1);
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        '<!doctype html><title>uBOL page</title>' +
+          '<div id="ad-banner-1" style="width:20px;height:20px;background:red">ad</div>' +
+          `<script src="http://${UBOL_AD_HOST}:${port}${ADS_SCRIPT_PATH}"` +
+          ` onerror="document.documentElement.dataset.ad='blocked'"` +
+          ` onload="document.documentElement.dataset.ad='loaded'"></script>` +
+          "<script>addEventListener('load', () => setTimeout(() => {" +
+          "if (window.__adLoaded !== true) { document.documentElement.dataset.ad = 'blocked'; }" +
+          "}, 500));</script>",
+      );
       return;
     }
     if (url === DEFER_PATH) {
@@ -490,6 +517,7 @@ interface LaunchOptions {
   resolve?: readonly string[];
   tlsCa?: readonly string[];
   allowUserScripts?: boolean;
+  fetch?: FetchLike;
 }
 
 function launchBrowser(
@@ -544,6 +572,100 @@ async function collectEvents(
     }
     return undefined;
   });
+}
+
+async function downloadUbolCrx(): Promise<Uint8Array | null> {
+  let response: Response;
+  try {
+    response = await fetch(UBOL_CRX_URL, { redirect: "follow" });
+  } catch {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(`the Chrome Web Store answered ${response.status}`);
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function ubolPopupMessage(
+  popup: BrowserTab,
+  request: Record<string, string>,
+): Promise<string> {
+  popup.evaluate(`(() => {
+    globalThis.__tbUbolReply = 'pending';
+    chrome.runtime.sendMessage(${JSON.stringify(request)}).then(
+      (value) => { globalThis.__tbUbolReply = JSON.stringify(value) ?? 'undefined'; },
+      (error) => {
+        globalThis.__tbUbolReply = 'error:' + String(error && error.message ? error.message : error);
+      },
+    );
+  })();`);
+  return stepUntil(
+    popup,
+    "String(globalThis.__tbUbolReply ?? '')",
+    (value) => value !== "" && value !== "pending",
+    120_000,
+  );
+}
+
+async function waitForUbolMode(popup: BrowserTab, expected: string): Promise<void> {
+  await waitUntil(
+    `uBlock Origin Lite to store filtering mode ${expected}`,
+    120_000,
+    async () => {
+      const reply = await ubolPopupMessage(popup, {
+        what: "getFilteringMode",
+        hostname: "127.0.0.1",
+      });
+      if (reply.startsWith("error:")) {
+        throw new Error(`the uBlock Origin Lite popup answered ${reply}`);
+      }
+      return reply === expected ? true : undefined;
+    },
+  );
+}
+
+async function waitForUbolCosmeticScript(
+  popup: BrowserTab,
+  present: boolean,
+): Promise<void> {
+  await waitUntil(
+    `uBlock Origin Lite ${present ? "to register" : "to drop"} css-generic-some`,
+    120_000,
+    async () => {
+      const reply = await ubolPopupMessage(popup, {
+        what: "getRegisteredContentScripts",
+      });
+      if (reply.startsWith("error:")) {
+        throw new Error(`the uBlock Origin Lite popup answered ${reply}`);
+      }
+      const scripts: unknown = JSON.parse(reply);
+      if (!Array.isArray(scripts)) {
+        throw new Error(`the uBlock Origin Lite popup answered ${reply}`);
+      }
+      return scripts.includes("css-generic-some") === present ? true : undefined;
+    },
+  );
+}
+
+async function clickUbolLevel(popup: BrowserTab, level: number): Promise<void> {
+  const rect = JSON.parse(
+    popup.evaluate(`(() => {
+      const el = document.querySelector('.filteringModeSlider span[data-level="${level}"]');
+      if (el === null) return 'null';
+      const r = el.getBoundingClientRect();
+      return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+    })()`),
+  ) as { x: number; y: number } | null;
+  expect(rect).not.toBeNull();
+  if (rect === null) return;
+  for (const tag of ["pointer-move", "pointer-down", "pointer-up"] as const) {
+    popup.dispatchInput({
+      tag,
+      val: { x: rect.x, y: rect.y, button: 0 },
+    });
+  }
+  popup.step();
 }
 
 beforeAll(async () => {
@@ -2882,6 +3004,131 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     });
   });
+
+  // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest — the real uBlock Origin Lite installs from its crx3 archive, blocks an ad request with its shipped rulesets, hides a generic ad element in complete mode, and turns filtering off for the site from its popup.
+  test(
+    "uBlock Origin Lite from the Web Store blocks ads, hides elements, and turns filtering off",
+    async (context) => {
+      const crx = await downloadUbolCrx();
+      if (crx === null) {
+        context.skip("clients2.google.com is unreachable");
+        return;
+      }
+      const adRequests: string[] = [];
+      const fetchAdHost: FetchLike = (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.href);
+        if (url.hostname !== UBOL_AD_HOST) return globalThis.fetch(input, init);
+        adRequests.push(url.href);
+        const local = new URL(`${url.pathname}${url.search}`, live.baseUrl);
+        return globalThis.fetch(local, init);
+      };
+      await withBrowser(
+        async (browser) => {
+          const extension = browser.installExtension(
+            { type: "archive", bytes: crx },
+            { grant: "declared" },
+          );
+          expect(extension.id).toBe(UBOL_WEB_STORE_ID);
+          expect(extension.name).toBe("uBlock Origin Lite");
+          expect(extension.source).toBe("archive");
+
+          const context = browser.createUserContext();
+          const tab = context.createTab();
+          try {
+            const first = await tab.navigate(`${live.baseUrl}${UBOL_PAGE_PATH}`, {
+              waitUntil: "load",
+              timeoutMs: 60_000,
+            });
+            expect(first.ok).toBe(true);
+            expect(
+              await stepUntil(
+                tab,
+                "String(document.documentElement.dataset.ad ?? '')",
+                (value) => value === "blocked",
+                60_000,
+              ),
+            ).toBe("blocked");
+            expect(adRequests).toEqual([]);
+
+            const popup = extension.triggerAction(tab);
+            expect(popup).not.toBeNull();
+            if (popup === null) return;
+            try {
+              await popup.waitForIdle({ timeoutMs: 60_000 });
+              const level = await stepUntil(
+                popup,
+                "String(document.querySelector('.filteringModeSlider')?.dataset.level ?? '')",
+                (value) => value !== "",
+                60_000,
+              );
+              expect(["0", "1", "2", "3"]).toContain(level);
+              expect(
+                popup.evaluate("document.querySelector('#hostname').textContent"),
+              ).toBe("127.0.0.1");
+
+              await clickUbolLevel(popup, 3);
+              await waitForUbolMode(popup, "3");
+              await waitForUbolCosmeticScript(popup, true);
+
+              const filtered = await tab.navigate(`${live.baseUrl}${UBOL_PAGE_PATH}`, {
+                waitUntil: "load",
+                timeoutMs: 60_000,
+              });
+              expect(filtered.ok).toBe(true);
+              expect(
+                await stepUntil(
+                  tab,
+                  "String(document.documentElement.dataset.ad ?? '')",
+                  (value) => value === "blocked",
+                  60_000,
+                ),
+              ).toBe("blocked");
+              expect(
+                await stepUntil(
+                  tab,
+                  "getComputedStyle(document.getElementById('ad-banner-1')).display",
+                  (value) => value === "none",
+                  60_000,
+                ),
+              ).toBe("none");
+              expect(adRequests).toEqual([]);
+
+              await clickUbolLevel(popup, 0);
+              await waitForUbolMode(popup, "0");
+              await waitForUbolCosmeticScript(popup, false);
+
+              const unfiltered = await tab.navigate(`${live.baseUrl}${UBOL_PAGE_PATH}`, {
+                waitUntil: "load",
+                timeoutMs: 60_000,
+              });
+              expect(unfiltered.ok).toBe(true);
+              expect(
+                await stepUntil(
+                  tab,
+                  "String(document.documentElement.dataset.ad ?? '')",
+                  (value) => value === "loaded",
+                  60_000,
+                ),
+              ).toBe("loaded");
+              expect(adRequests.length).toBeGreaterThan(0);
+              expect(
+                tab.evaluate(
+                  "getComputedStyle(document.getElementById('ad-banner-1')).display",
+                ),
+              ).not.toBe("none");
+            } finally {
+              popup.dispose();
+            }
+          } finally {
+            tab.dispose();
+            context.dispose();
+          }
+        },
+        { fetch: fetchAdHost },
+      );
+    },
+    300_000,
+  );
 });
 
 describe("live Wasm time zone", () => {
