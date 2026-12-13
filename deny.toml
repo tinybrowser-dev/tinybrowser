@@ -1,0 +1,63 @@
+# cargo-deny policy for the workspace.
+#
+# - advisories: any advisory or yanked version fails the gate; the list below
+#   names every exception and why, so an accepted risk is reviewable.
+# - licenses: only the SPDX licenses already in the graph today. A new
+#   dependency with a new license fails until this file lists it.
+# - bans: duplicate versions warn. Binary size is an invariant, so a second
+#   copy of a crate shows up in CI without failing the gate.
+# - sources: crates.io and our tinybrowser-dev forks only.
+
+[graph]
+targets = []
+all-features = false
+
+[advisories]
+yanked = "deny"
+# Every entry names its tracking issue; remove it with the bump.
+ignore = [
+    # https://github.com/tinybrowser-dev/tinybrowser/issues/647
+    { id = "RUSTSEC-2026-0592", reason = "url 2.5.8; the 2.5.9 bump is issue #647" },
+    # https://github.com/tinybrowser-dev/tinybrowser/issues/648
+    { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.154; the bump is issue #648" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.154; the bump is issue #648" },
+    { id = "RUSTSEC-2026-0659", reason = "serde_json 1.0.154; the bump is issue #648" },
+    { crate = "serde@1.0.229", reason = "yanked after this lock; the bump is issue #648" },
+    { crate = "serde_core@1.0.229", reason = "yanked after this lock; the bump is issue #648" },
+    { crate = "serde_derive@1.0.229", reason = "yanked after this lock; the bump is issue #648" },
+    { crate = "pin-project-lite@0.2.17", reason = "yanked after this lock; the bump is issue #648" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "LGPL-2.1-or-later",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/tinybrowser-dev/blitz",
+    "https://github.com/tinybrowser-dev/html5ever",
+    "https://github.com/tinybrowser-dev/rquickjs",
+]

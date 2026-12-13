@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Workspace checks: WebIDL freshness, comments, clippy, unused dependencies, JS
-# syntax + oxlint, Python stack, AddressSanitizer, and optional Valgrind.
+# syntax + oxlint, Python stack, cargo-deny policy, AddressSanitizer, and
+# optional Valgrind.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-  echo "usage: tools/check [clippy|lint|build|asan [crate...]|asan-units|asan-browser|asan-browser-1|asan-browser-2|valgrind [crate...]]" >&2
+  echo "usage: tools/check [clippy|lint|deny|build|asan [crate...]|asan-units|asan-browser|asan-browser-1|asan-browser-2|valgrind [crate...]]" >&2
   exit 2
 }
 
@@ -37,6 +38,7 @@ run_rust() {
 
 OXLINT_PIN="oxlint@1.89.0"
 CARGO_SHEAR_PIN="1.14.1"
+CARGO_DENY_PIN="0.22.2"
 
 # Pinned cargo subcommands install into a per-version root under the user cache
 # so a local run and a CI run reuse the compile. cargo runs from a directory
@@ -363,6 +365,17 @@ run_unused_dependencies() {
   return 0
 }
 
+run_deny() {
+  local deny
+  deny="$(pinned_cargo_tool cargo-deny "$CARGO_DENY_PIN")"
+  if ! "$deny" check; then
+    echo "deny: deny.toml rejected the dependency graph (advisories, licenses, bans, or sources)" >&2
+    return 1
+  fi
+  echo "deny: advisories, licenses, bans, and sources pass"
+  return 0
+}
+
 run_build() {
   run_rust
   run_tool python3 tools/wpt/cli.py selftest
@@ -389,10 +402,14 @@ run_lint() {
 case "${1:-clippy}" in
   clippy)
     run_lint
+    run_deny
     run_build
     ;;
   lint)
     run_lint
+    ;;
+  deny)
+    run_deny
     ;;
   build)
     run_build
