@@ -23,6 +23,7 @@ import { expiration } from "../src/network";
 import { HostBridge } from "../src/host-bridge";
 import { encodeHopFrame } from "../src/hop-wire";
 import { createMockModule, unusedModuleLoader } from "./mock-engine";
+import { waitUntil } from "./test-support";
 
 const encoder = new TextEncoder();
 
@@ -51,14 +52,6 @@ function abortingFetch(): FetchLike {
         { once: true },
       );
     });
-}
-
-async function waitFor(predicate: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (predicate()) return;
-    await new Promise((resolve) => { setTimeout(resolve, 1); });
-  }
-  throw new Error("condition was not met");
 }
 
 function exchange(
@@ -292,12 +285,17 @@ describe("network", () => {
 
   test("interrupting the exchange aborts the fetch", async () => {
     let aborted = false;
+    let started: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
     const fetchImpl: FetchLike = (_url, init) =>
       new Promise<Response>((_resolve, reject) => {
         const signal = init?.signal;
         if (signal === undefined || signal === null) {
           throw new Error("fetch was called without a signal");
         }
+        started?.();
         signal.addEventListener(
           "abort",
           () => {
@@ -316,7 +314,7 @@ describe("network", () => {
         const fiber = yield* Effect.forkChild(
           Effect.flatMap(Network, (network) => network.exchange(makeRequest())),
         );
-        yield* Effect.sleep("5 millis");
+        yield* Effect.promise(() => fetchStarted);
         yield* Fiber.interrupt(fiber);
       }).pipe(Effect.provide(layer)),
     );
@@ -555,7 +553,11 @@ describe("host bridge", () => {
 
     expect(bridge.startFetch(makeRequest({ id: 5n, owner: 9n }))).toBe(true);
     expect(bridge.inFlightFor(9n)).toBe(1);
-    await waitFor(() => module.state.completions.length === 1);
+    await waitUntil(
+      "the first fetch completion",
+      1_000,
+      () => module.state.completions.length === 1 ? true : undefined,
+    );
 
     expect(module.state.completions).toEqual([
       { id: 5n, outcome: okOutcome() },
@@ -567,6 +569,10 @@ describe("host bridge", () => {
   test("cancelFetch cancels without completing", async () => {
     let cancelled: bigint | undefined;
     const pending: Array<(outcome: FetchOutcome) => void> = [];
+    let continued: (() => void) | undefined;
+    const exchangeContinued = new Promise<void>((resolve) => {
+      continued = resolve;
+    });
     const { bridge, module } = await boundBridge(
       () =>
         new Promise((resolve) => {
@@ -579,6 +585,7 @@ describe("host bridge", () => {
         for (const resolve of pending.splice(0)) {
           resolve({ tag: "err", val: "cancelled" });
         }
+        continued?.();
       },
     );
 
@@ -586,13 +593,17 @@ describe("host bridge", () => {
     bridge.cancelFetch(6n);
     expect(cancelled).toBe(6n);
     expect(bridge.inFlightFor(10n)).toBe(0);
-    await new Promise((resolve) => { setTimeout(resolve, 5); });
+    await exchangeContinued;
     expect(module.state.completions).toEqual([]);
   });
 
   test("an interrupted exchange is not an error", async () => {
     const errors: unknown[] = [];
     const pending: Array<(error: unknown) => void> = [];
+    let continued: (() => void) | undefined;
+    const exchangeContinued = new Promise<void>((resolve) => {
+      continued = resolve;
+    });
     const { bridge, module } = await boundBridge(
       () =>
         new Promise((_resolve, reject) => {
@@ -604,12 +615,13 @@ describe("host bridge", () => {
         for (const reject of pending.splice(0)) {
           reject(new Error("interrupted"));
         }
+        continued?.();
       },
     );
 
     bridge.startFetch(makeRequest({ id: 9n, owner: 13n }));
     bridge.cancelFetch(9n);
-    await new Promise((resolve) => { setTimeout(resolve, 5); });
+    await exchangeContinued;
     expect(errors).toEqual([]);
     expect(module.state.completions).toEqual([]);
   });
@@ -639,7 +651,11 @@ describe("host bridge", () => {
     module.state.completeFetchResult = false;
 
     bridge.startFetch(makeRequest({ id: 7n, owner: 11n }));
-    await waitFor(() => module.state.completions.length === 1);
+    await waitUntil(
+      "the ignored fetch completion",
+      1_000,
+      () => module.state.completions.length === 1 ? true : undefined,
+    );
     expect(wakes).toEqual([]);
   });
 
@@ -654,7 +670,11 @@ describe("host bridge", () => {
     );
 
     bridge.startFetch(makeRequest({ id: 8n, owner: 12n }));
-    await waitFor(() => module.state.completions.length === 1);
+    await waitUntil(
+      "the connect completion",
+      1_000,
+      () => module.state.completions.length === 1 ? true : undefined,
+    );
     expect(module.state.completions[0]?.outcome).toEqual({
       tag: "err",
       val: "connect",
@@ -726,7 +746,11 @@ describe("websocket handshake", () => {
           cookie: "session=1",
         }),
       ).toBe(true);
-      await waitFor(() => opened !== undefined);
+      await waitUntil(
+        "the websocket handshake",
+        1_000,
+        () => opened !== undefined ? true : undefined,
+      );
       expect(seen.origin).toBe(
         "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
       );

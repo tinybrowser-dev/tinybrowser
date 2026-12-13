@@ -23,14 +23,7 @@ import {
 } from "./browser-harness";
 import type { MockUserContext} from "./mock-engine";
 import { createMockModule, MockTab } from "./mock-engine";
-
-async function waitFor(predicate: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (predicate()) return;
-    await new Promise((resolve) => { setTimeout(resolve, 1); });
-  }
-  throw new Error("condition was not met");
-}
+import { waitUntil } from "./test-support";
 
 describe("browser options", () => {
   type BrowserOptions = Partial<
@@ -309,7 +302,11 @@ describe("driver navigation", () => {
     expect(module.state.cancelFetchCalls).toEqual([]);
 
     browser.dispose();
-    await waitFor(() => aborted && browser.bridge.inFlightFor(owner) === 0);
+    await waitUntil(
+      "the aborted fetch to settle",
+      1_000,
+      () => aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
+    );
   });
 
   test("an AbortSignal stops the pump without cancelling its navigation fetch", async () => {
@@ -327,7 +324,12 @@ describe("driver navigation", () => {
       signal: controller.signal,
       timeoutMs: 1_000,
     });
-    setTimeout(() => controller.abort(), 10);
+    await waitUntil(
+      "the navigation fetch",
+      1_000,
+      () => browser.bridge.inFlightFor(owner) === 1 ? true : undefined,
+    );
+    controller.abort();
 
     const result = await pending;
 
@@ -337,7 +339,11 @@ describe("driver navigation", () => {
     expect(module.state.cancelFetchCalls).toEqual([]);
 
     browser.dispose();
-    await waitFor(() => aborted && browser.bridge.inFlightFor(owner) === 0);
+    await waitUntil(
+      "the aborted navigation fetch to settle",
+      1_000,
+      () => aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
+    );
   });
 
   test("an aborted waitForIdle leaves a page fetch running for the next pump", async () => {
@@ -618,14 +624,18 @@ describe("driver lifecycle", () => {
 
     first.dispose();
 
-    await waitFor(
-      () => aborts === 1 && browser.bridge.inFlightFor(firstOwner) === 0,
+    await waitUntil(
+      "the first tab's fetch to abort",
+      1_000,
+      () => aborts === 1 && browser.bridge.inFlightFor(firstOwner) === 0 ? true : undefined,
     );
     expect(browser.bridge.inFlightFor(secondOwner)).toBe(1);
 
     browser.dispose();
-    await waitFor(
-      () => aborts === 2 && browser.bridge.inFlightFor(secondOwner) === 0,
+    await waitUntil(
+      "the second tab's fetch to abort",
+      1_000,
+      () => aborts === 2 && browser.bridge.inFlightFor(secondOwner) === 0 ? true : undefined,
     );
   });
 
@@ -699,7 +709,11 @@ describe("driver lifecycle", () => {
 
     browser.dispose();
 
-    await waitFor(() => aborted && browser.bridge.inFlightFor(owner) === 0);
+    await waitUntil(
+      "the disposed tab's fetch to abort",
+      1_000,
+      () => aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
+    );
     expect(module.state.stopCalls).toBe(1);
     expect(() => browser.createUserContext()).toThrow(BrowserDisposedError);
     expect(() => tab.url()).toThrow(BrowserDisposedError);

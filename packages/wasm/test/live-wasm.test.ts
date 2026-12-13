@@ -24,6 +24,7 @@ import type {
 import type { TinyBrowserPromise } from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 import { launchLiveBrowser } from "./live-harness.js";
+import { waitUntil } from "./test-support.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
 const FONT_PATH = fileURLToPath(
@@ -513,25 +514,15 @@ async function stepUntil(
   tab: BrowserTab,
   expression: string,
   done: (value: string) => boolean,
-  attempts = 1_000,
+  timeoutMs = 2_000,
 ): Promise<string> {
-  let value = tab.evaluate(expression);
-  for (let attempt = 0; attempt < attempts && !done(value); attempt += 1) {
+  return waitUntil(`the tab to reach ${expression}`, timeoutMs, () => {
+    let value = tab.evaluate(expression);
+    if (done(value)) return value;
     tab.step();
     value = tab.evaluate(expression);
-    if (!done(value)) await new Promise((resolve) => { setTimeout(resolve, 1); });
-  }
-  return value;
-}
-
-async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<void> {
-  const deadline = performance.now() + timeoutMs;
-  while (!predicate()) {
-    if (performance.now() >= deadline) {
-      throw new Error(`condition not met within ${timeoutMs}ms`);
-    }
-    await new Promise((resolve) => { setTimeout(resolve, 5); });
-  }
+    return done(value) ? value : undefined;
+  });
 }
 
 function settle(tab: BrowserTab, attempts = 200): void {
@@ -545,13 +536,14 @@ async function collectEvents(
   attempts = 20,
 ): Promise<ReturnType<BrowserTab["step"]>["events"]> {
   const events: ReturnType<BrowserTab["step"]>["events"] = [];
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const step = tab.step();
-    events.push(...step.events);
-    if (step.settled && step.delayMs === null) break;
-    await new Promise((resolve) => { setTimeout(resolve, 2); });
-  }
-  return events;
+  return waitUntil("the tab to settle", 2_000, () => {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const step = tab.step();
+      events.push(...step.events);
+      if (step.settled && step.delayMs === null) return events;
+    }
+    return undefined;
+  });
 }
 
 beforeAll(async () => {
@@ -927,10 +919,10 @@ describe("live Wasm integration", () => {
           signal: controller.signal,
         });
 
-        await waitFor(live.hangStarted, 2_000);
+        await waitUntil("the hanging navigation", 2_000, () => live.hangStarted() ? true : undefined);
         expect(browser.bridge.inFlightFor(tab.owner())).toBe(1);
 
-        setTimeout(() => controller.abort(), 50);
+        controller.abort();
         const result = await pending;
         const elapsedMs = performance.now() - started;
 
@@ -3241,13 +3233,9 @@ function freeBrowsePort(): Promise<number> {
 }
 
 async function waitForListening(port: number, timeoutMs: number): Promise<void> {
-  const deadline = performance.now() + timeoutMs;
-  while (!(await tcpReachable("127.0.0.1", port))) {
-    if (performance.now() >= deadline) {
-      throw new Error(`the browse relay never listened on ${port}`);
-    }
-    await new Promise((resolve) => { setTimeout(resolve, 50); });
-  }
+  await waitUntil(`the browse relay to listen on ${port}`, timeoutMs, async () =>
+    (await tcpReachable("127.0.0.1", port)) ? true : undefined,
+  );
 }
 
 class OutputLines {
@@ -3550,22 +3538,14 @@ async function pollMcp<T>(
   timeoutMs: number,
   label: string,
 ): Promise<T> {
-  const deadline = performance.now() + timeoutMs;
-  let last: T | undefined;
-  let failure: unknown;
-  while (performance.now() < deadline) {
+  return waitUntil(`the MCP probe for ${label}`, timeoutMs, async () => {
     try {
-      last = await produce();
-      failure = undefined;
-      if (done(last)) return last;
-    } catch (error) {
-      failure = error;
+      const value = await produce();
+      return done(value) ? value : undefined;
+    } catch {
+      return undefined;
     }
-    await new Promise((resolve) => { setTimeout(resolve, 50); });
-  }
-  throw new Error(
-    `timed out waiting for ${label}: ${failure === undefined ? JSON.stringify(last) : String(failure)}`,
-  );
+  });
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/debugger — the OpenCode Browse extension pairs with the pinned npm relay and its MCP server drives the browser through chrome.debugger, so the wasm browser has to answer the CDP the relay sends and serve a real page.
@@ -3639,22 +3619,21 @@ describe("live Wasm OpenCode Browse", () => {
         expect(onboarding.ok).toBe(true);
 
         let paired = false;
+        let pairingFailure: unknown;
         void pairLines.waitFor("✓ Paired", 180_000).then(
           () => {
             paired = true;
           },
-          () => {},
+          (error: unknown) => {
+            pairingFailure = error;
+          },
         );
-        const pairingDeadline = performance.now() + 180_000;
-        while (!paired) {
-          if (performance.now() >= pairingDeadline) {
-            throw new Error(
-              `the browse relay never paired; output:\n${pairLines.history.join("\n")}`,
-            );
-          }
+        await waitUntil("the browse relay to pair", 110_000, () => {
+          if (pairingFailure !== undefined) throw pairingFailure;
+          if (paired) return true;
           browser.step();
-          await new Promise((resolve) => { setTimeout(resolve, 5); });
-        }
+          return undefined;
+        });
 
         pumping = true;
         pumpTask = (async () => {

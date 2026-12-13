@@ -15,6 +15,7 @@ import type { TinyBrowserPromise } from "../dist/promise/index.js";
 import { serveWebDriver } from "../dist/promise/index.js";
 import type { WebDriverServerHandle } from "../dist/promise/index.js";
 import { launchLiveBrowser } from "./live-harness.js";
+import { waitUntil } from "./test-support.js";
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../dist/wasm/", import.meta.url));
 const FONT_PATH = fileURLToPath(
@@ -145,13 +146,9 @@ function freePort(): Promise<number> {
 }
 
 async function waitForListening(port: number, timeoutMs: number): Promise<void> {
-  const deadline = performance.now() + timeoutMs;
-  while (!(await tcpReachable("127.0.0.1", port))) {
-    if (performance.now() >= deadline) {
-      throw new Error(`the browse relay never listened on ${port}`);
-    }
-    await new Promise((resolve) => { setTimeout(resolve, 50); });
-  }
+  await waitUntil(`the browse relay to listen on ${port}`, timeoutMs, async () =>
+    (await tcpReachable("127.0.0.1", port)) ? true : undefined,
+  );
 }
 
 function browseEnvironment(home: string, port: number): Record<string, string> {

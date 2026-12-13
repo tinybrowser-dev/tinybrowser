@@ -18,6 +18,7 @@ import {
   WebDriverServing,
 } from "../src/serve-webdriver";
 import { serveCdp, serveWebDriver } from "../src/promise/serve";
+import { waitUntil } from "./test-support";
 
 const QUIET = { disableLogger: true, disableListenLog: true } as const;
 
@@ -408,32 +409,19 @@ function wsUrl(base: string, path: string): string {
   return `${base.replace("http://", "ws://")}${path}`;
 }
 
-async function eventually(
-  condition: () => boolean,
-  timeoutMs = 5000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
-    if (Date.now() > deadline) {
-      throw new Error("condition was not met before the timeout");
-    }
-    await new Promise((resolve) => { setTimeout(resolve, 10); });
-  }
-}
-
 async function expectConnectionRefused(url: string): Promise<void> {
-  const deadline = Date.now() + 2000;
-  for (;;) {
-    try {
-      await httpCall(url, "/status", { headers: { connection: "close" } });
-    } catch {
-      return;
-    }
-    if (Date.now() > deadline) {
-      throw new Error("the server kept accepting requests");
-    }
-    await new Promise((resolve) => { setTimeout(resolve, 25); });
-  }
+  await waitUntil(
+    "the WebDriver server to refuse connections",
+    2_000,
+    async () => {
+      try {
+        await httpCall(url, "/status", { headers: { connection: "close" } });
+        return undefined;
+      } catch {
+        return true;
+      }
+    },
+  );
 }
 
 describe("layerCdpRoutes", () => {
@@ -640,7 +628,11 @@ describe("layerCdpRoutes", () => {
 
       client.close();
       expect((await client.closed).code).toBe(1005);
-      await eventually(() => core.closedSessions === 1);
+      await waitUntil(
+        "the closed CDP session",
+        2_000,
+        () => core.closedSessions === 1 ? true : undefined,
+      );
     } finally {
       await server.close();
     }
@@ -659,7 +651,11 @@ describe("layerCdpRoutes", () => {
       expect(core.sessions.has("page-7")).toBe(true);
       client.close();
       await client.closed;
-      await eventually(() => !core.sessions.has("page-7"));
+      await waitUntil(
+        "the closed page session",
+        2_000,
+        () => core.sessions.has("page-7") ? undefined : true,
+      );
     } finally {
       await server.close();
     }

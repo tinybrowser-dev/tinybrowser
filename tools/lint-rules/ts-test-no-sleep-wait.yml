@@ -13,22 +13,18 @@ files:
   - apps/**/*.test.ts
   - apps/**/*.test.mjs
 ignores:
-  - packages/wasm/test/network.test.ts
-  - packages/wasm/test/serve.test.ts
+  - packages/wasm/test/test-support.ts
   - packages/wasm/test/live-wasm.test.ts
   - packages/wasm/test/live-bidi-wasm.test.ts
   - packages/wasm/test/playwright.test.ts
-  - packages/wasm/test/driver.test.ts
   - packages/sdk/test/live-wasm.test.ts
 metadata:
   ignore-reasons:
-    packages/wasm/test/network.test.ts: "the waitFor helper polls in-memory bridge state"
-    packages/wasm/test/serve.test.ts: "polls the server lifecycle with a deadline"
-    packages/wasm/test/live-wasm.test.ts: "live engine helpers pump and poll the embedded engine"
-    packages/wasm/test/live-bidi-wasm.test.ts: "live relay and process helpers poll until the relay listens or exits"
+    packages/wasm/test/test-support.ts: "holds waitUntil, the only polling sleep"
+    packages/wasm/test/live-wasm.test.ts: "fake servers and page scripts stall on purpose, and the MCP pump loop must keep stepping the engine"
+    packages/wasm/test/live-bidi-wasm.test.ts: "the relay reap must escalate from SIGTERM to SIGKILL on a deadline, and a recording has to accumulate real frames"
     packages/wasm/test/playwright.test.ts: "the setTimeout runs inside page.evaluate, in the page under test"
-    packages/wasm/test/driver.test.ts: "the waitFor helper polls the engine mock"
-    packages/sdk/test/live-wasm.test.ts: "waits a tick for the event iterator subscription to establish"
+    packages/sdk/test/live-wasm.test.ts: "waits a turn for the event iterator subscription to establish"
 rule:
   any:
     - pattern: await new Promise(($RESOLVE) => setTimeout($RESOLVE, $$$))
