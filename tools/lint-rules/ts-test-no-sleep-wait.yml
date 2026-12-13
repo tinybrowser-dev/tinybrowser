@@ -1,0 +1,37 @@
+id: ts-test-no-sleep-wait
+language: Ts
+severity: error
+message: Do not wait with setTimeout or Bun.sleep in a test; await the readiness signal the code under test exposes.
+note: A timer wait races the event loop and slows the suite. A Promise that wraps a timer is a sleep.
+files:
+  - packages/**/test/**/*.ts
+  - packages/**/test/**/*.mjs
+  - packages/**/*.test.ts
+  - packages/**/*.test.mjs
+  - apps/**/test/**/*.ts
+  - apps/**/test/**/*.mjs
+  - apps/**/*.test.ts
+  - apps/**/*.test.mjs
+ignores:
+  - packages/wasm/test/network.test.ts
+  - packages/wasm/test/serve.test.ts
+  - packages/wasm/test/live-wasm.test.ts
+  - packages/wasm/test/live-bidi-wasm.test.ts
+  - packages/wasm/test/playwright.test.ts
+  - packages/wasm/test/driver.test.ts
+  - packages/sdk/test/live-wasm.test.ts
+metadata:
+  ignore-reasons:
+    packages/wasm/test/network.test.ts: "the waitFor helper polls in-memory bridge state"
+    packages/wasm/test/serve.test.ts: "polls the server lifecycle with a deadline"
+    packages/wasm/test/live-wasm.test.ts: "live engine helpers pump and poll the embedded engine"
+    packages/wasm/test/live-bidi-wasm.test.ts: "live relay and process helpers poll until the relay listens or exits"
+    packages/wasm/test/playwright.test.ts: "the setTimeout runs inside page.evaluate, in the page under test"
+    packages/wasm/test/driver.test.ts: "the waitFor helper polls the engine mock"
+    packages/sdk/test/live-wasm.test.ts: "waits a tick for the event iterator subscription to establish"
+rule:
+  any:
+    - pattern: await new Promise(($RESOLVE) => setTimeout($RESOLVE, $$$))
+    - pattern: await new Promise(($RESOLVE) => { setTimeout($RESOLVE, $$$); })
+    - pattern: await new Promise(($RESOLVE) => setTimeout(() => $RESOLVE($$$), $$$))
+    - pattern: Bun.sleep($$$)

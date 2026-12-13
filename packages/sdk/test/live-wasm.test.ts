@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -13,8 +12,6 @@ import { Bidi, Cdp, type BidiScriptEvaluateResult } from "../src/index.ts"
 import { Bidi as PromiseBidi, Cdp as PromiseCdp } from "../src/promise/index.ts"
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../../wasm/dist/wasm/", import.meta.url))
-const COMPONENT = join(WASM_DIRECTORY, "tinybrowser.core.wasm")
-const available = existsSync(COMPONENT)
 
 const DATA_URL = "data:text/html,<title>sdk title</title><p>hello"
 
@@ -37,7 +34,7 @@ async function launchBrowser() {
   })
 }
 
-describe.skipIf(!available)("live wasm CDP socket", () => {
+describe("live wasm CDP socket", () => {
   test("Effect client navigates, evaluates, and observes load events", async () => {
     const browser = await launchBrowser()
     try {
@@ -108,7 +105,7 @@ async function within<T>(promise: Promise<T>, label: string): Promise<T> {
   }
 }
 
-describe.skipIf(!available)("live wasm BiDi socket", () => {
+describe("live wasm BiDi socket", () => {
   test("Effect client creates a session, evaluates, and observes load events", async () => {
     const browser = await launchBrowser()
     try {

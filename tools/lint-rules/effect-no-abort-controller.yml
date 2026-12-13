@@ -1,0 +1,25 @@
+id: effect-no-abort-controller
+language: Ts
+severity: error
+message: Use fiber interruption, FiberMap, or Effect.tryPromise's signal instead of an AbortController in Effect code.
+note: The Promise entry points may adapt an AbortSignal at the edge; Effect code cancels by interrupting a fiber.
+files:
+  - packages/wasm/src/**/*.ts
+  - packages/sdk/src/**/*.ts
+  - apps/executor/**/*.ts
+ignores:
+  - packages/sdk/src/promise/**
+  - apps/executor/test/**
+  - apps/executor/wasm.d.ts
+  - packages/wasm/src/driver.ts
+metadata:
+  ignore-reasons:
+    packages/sdk/src/promise/**: "the Promise entry points adapt AbortSignal at the edge and run the Effect"
+    apps/executor/test/**: "test code, not Effect source"
+    apps/executor/wasm.d.ts: "a hand-written declaration file"
+    packages/wasm/src/driver.ts: "the public Promise surface carries an AbortSignal, which is how a caller cancels waitForWake"
+rule:
+  any:
+    - pattern: new AbortController()
+    - pattern: $TARGET.addEventListener("abort", $$$)
+    - pattern: $TARGET.addEventListener('abort', $$$)

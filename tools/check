@@ -381,6 +381,21 @@ run_build() {
   run_tool python3 tools/wpt/cli.py selftest
 }
 
+# ast-grep project rules: recurring review findings as lint errors.
+# Rule files: tools/lint-rules, tests: tools/lint-rule-tests, config: sgconfig.yml.
+# (PR: lint: ast-grep project rules from review findings)
+AST_GREP_PIN="@ast-grep/cli@0.51.4"
+
+run_ast_grep() {
+  if ! command -v npx >/dev/null 2>&1; then
+    echo "npx is required to run ast-grep $AST_GREP_PIN" >&2
+    return 1
+  fi
+  npx --yes --package "$AST_GREP_PIN" ast-grep test --skip-snapshot-tests
+  npx --yes --package "$AST_GREP_PIN" ast-grep scan
+}
+# end ast-grep project rules
+
 run_lint() {
   tools/webidl/import --check
   run_crate_boundaries
@@ -396,6 +411,8 @@ run_lint() {
   run_unused_dependencies
   run_comments
   run_js
+  # ast-grep project rules
+  run_ast_grep
   run_py
 }
 

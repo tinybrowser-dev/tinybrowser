@@ -1,0 +1,16 @@
+id: effect-no-abort-controller
+valid:
+  - |
+    const result = yield* Effect.tryPromise({
+      try: (signal) => fetch(url, { signal }),
+      catch: (cause) => new FetchError({ cause }),
+    });
+  - |
+    yield* Effect.raceFirst(work, Fiber.interrupt(fiber));
+invalid:
+  - |
+    const controller = new AbortController();
+  - |
+    signal.addEventListener("abort", onAbort, { once: true });
+  - |
+    parent.addEventListener('abort', finish);

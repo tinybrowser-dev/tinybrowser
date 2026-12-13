@@ -1,0 +1,35 @@
+id: rust-test-no-sleep
+valid:
+  - |
+    fn outside_a_test() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+  - |
+    #[test]
+    fn waits_for_the_signal() {
+        let ready = std::sync::mpsc::channel();
+        assert!(ready.0.recv_timeout(std::time::Duration::from_secs(1)).is_ok());
+    }
+invalid:
+  - |
+    #[test]
+    fn waits() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+  - |
+    #[tokio::test]
+    async fn waits_async() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper() {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+  - |
+    #[tokio::test]
+    async fn waits_on_the_runtime() {
+        rt::sleep(Duration::from_millis(20)).await;
+    }

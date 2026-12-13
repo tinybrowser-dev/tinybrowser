@@ -1,0 +1,16 @@
+id: effect-no-catch-if-true
+valid:
+  - |
+    Effect.catchIf(
+      (error) => error.reason._tag === "EmptyBodyError",
+      () => Effect.succeed(new Uint8Array(0)),
+    );
+  - |
+    Effect.catch(() => Effect.succeed(fallback));
+invalid:
+  - |
+    Effect.catchIf(() => true, () => Effect.succeed(fallback));
+  - |
+    Effect.catchIf((_) => true, (error) => Effect.fail(error));
+  - |
+    Effect.catchIf((error) => true, () => Effect.succeed(fallback));

@@ -1,0 +1,23 @@
+id: effect-no-catch-if-true
+language: Ts
+severity: error
+message: Use Effect.catch instead of Effect.catchIf with a predicate that is always true.
+note: An always-true catchIf re-implements catch, so the condition hides that every error is recovered.
+files:
+  - packages/wasm/src/**/*.ts
+  - packages/sdk/src/**/*.ts
+  - apps/executor/**/*.ts
+ignores:
+  - packages/sdk/src/promise/**
+  - apps/executor/test/**
+  - apps/executor/wasm.d.ts
+metadata:
+  ignore-reasons:
+    packages/sdk/src/promise/**: "the Promise entry points recover errors for Promise callers"
+    apps/executor/test/**: "test code, not Effect source"
+    apps/executor/wasm.d.ts: "a hand-written declaration file"
+rule:
+  any:
+    - pattern: Effect.catchIf(() => true, $$$)
+    - pattern: Effect.catchIf((_) => true, $$$)
+    - pattern: Effect.catchIf(($ERROR) => true, $$$)

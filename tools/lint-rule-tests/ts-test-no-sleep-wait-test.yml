@@ -1,0 +1,17 @@
+id: ts-test-no-sleep-wait
+valid:
+  - |
+    await new Promise<void>((resolve) => ready.then(resolve));
+  - |
+    setTimeout(() => controller.abort(), 50);
+  - |
+    await server.started();
+invalid:
+  - |
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  - |
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5);
+    });
+  - |
+    await Bun.sleep(10);

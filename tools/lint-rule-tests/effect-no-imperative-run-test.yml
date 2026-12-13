@@ -1,0 +1,18 @@
+id: effect-no-imperative-run
+valid:
+  - |
+    const fibers = yield* FiberMap.make<bigint, FetchOutcome>();
+    const runFetch = yield* FiberMap.runtimePromise(fibers)<Network>();
+  - |
+    const program = Effect.gen(function* () {
+      return yield* work;
+    });
+invalid:
+  - |
+    const value = Effect.runSync(effect);
+  - |
+    await Effect.runPromise(program);
+  - |
+    Effect.runFork(loop);
+  - |
+    const load = Effect.runPromiseWith(context)(effect);

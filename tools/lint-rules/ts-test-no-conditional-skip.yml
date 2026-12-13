@@ -1,0 +1,29 @@
+id: ts-test-no-conditional-skip
+language: Ts
+severity: error
+message: Do not skip a test with describe.if/test.if/describe.skipIf/test.skipIf; require the prerequisite or fail.
+note: A condition that is false in CI silently removes the suite. Read an explicit env var that fails when it is missing.
+files:
+  - packages/**/test/**/*.ts
+  - packages/**/test/**/*.mjs
+  - packages/**/*.test.ts
+  - packages/**/*.test.mjs
+  - apps/**/test/**/*.ts
+  - apps/**/test/**/*.mjs
+  - apps/**/*.test.ts
+  - apps/**/*.test.mjs
+ignores:
+  - apps/executor/test/**
+metadata:
+  ignore-reasons:
+    apps/executor/test/**: "fixed in the test-cleanup PR"
+rule:
+  any:
+    - pattern: describe.if($CONDITION)
+    - pattern: test.if($CONDITION)
+    - pattern: describe.skipIf($CONDITION)
+    - pattern: test.skipIf($CONDITION)
+constraints:
+  CONDITION:
+    not:
+      regex: ^(require|need|must)[A-Za-z]*(Env|Variable|Flag)

@@ -1,0 +1,32 @@
+id: rust-test-no-debug-assert
+language: Rust
+severity: error
+message: Compare values instead of their Debug output; Debug formatting is not a contract.
+note: Debug output can change with a dependency or a field, so equality of formatted strings tests the formatter, not the behavior.
+files:
+  - src/**/*.rs
+  - crates/**/*.rs
+  - tests/**/*.rs
+  - tools/**/*.rs
+  - apps/**/*.rs
+  - packages/**/*.rs
+  - examples/**/*.rs
+  - build.rs
+ignores:
+  - crates/browser/src/link/process/channel.rs
+metadata:
+  ignore-reasons:
+    crates/browser/src/link/process/channel.rs: "fixed in the test-cleanup PR"
+rule:
+  any:
+    - pattern: assert_eq!(format!($FORMAT, $$$), $RIGHT)
+    - pattern: assert_eq!(format!($FORMAT, $$$), $RIGHT, $$$REST)
+    - pattern: assert_eq!(format!($FORMAT), $RIGHT)
+    - pattern: assert_eq!(format!($FORMAT), $RIGHT, $$$REST)
+    - pattern: assert_eq!($LEFT, format!($FORMAT, $$$))
+    - pattern: assert_eq!($LEFT, format!($FORMAT, $$$), $$$REST)
+    - pattern: assert_eq!($LEFT, format!($FORMAT))
+    - pattern: assert_eq!($LEFT, format!($FORMAT), $$$REST)
+constraints:
+  FORMAT:
+    regex: ^".*\{[^}]*\?[^}]*\}.*"$

@@ -1,0 +1,22 @@
+id: effect-no-reflect-cause
+language: Ts
+severity: error
+message: Read a typed error (HttpClientError.reason._tag, Cause) instead of walking the cause chain with Reflect.get.
+note: Untyped property poking erases the error type and hides a renamed field until runtime.
+files:
+  - packages/wasm/src/**/*.ts
+  - packages/sdk/src/**/*.ts
+  - apps/executor/**/*.ts
+ignores:
+  - packages/sdk/src/promise/**
+  - apps/executor/test/**
+  - apps/executor/wasm.d.ts
+metadata:
+  ignore-reasons:
+    packages/sdk/src/promise/**: "the Promise entry points adapt the typed errors for Promise callers"
+    apps/executor/test/**: "test code, not Effect source"
+    apps/executor/wasm.d.ts: "a hand-written declaration file"
+rule:
+  any:
+    - pattern: Reflect.get($ERROR, "cause")
+    - pattern: Reflect.get($ERROR, 'cause')

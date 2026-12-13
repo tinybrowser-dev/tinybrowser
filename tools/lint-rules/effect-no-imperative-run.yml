@@ -1,0 +1,31 @@
+id: effect-no-imperative-run
+language: Ts
+severity: error
+message: Do not start an Effect with Effect.run* outside an entry point; keep the work in the Effect and compose it.
+note: Inside layers use the FiberMap/FiberSet runtimes; only a Promise-facing entry point may run the program.
+files:
+  - packages/wasm/src/**/*.ts
+  - packages/sdk/src/**/*.ts
+  - apps/executor/**/*.ts
+ignores:
+  - packages/sdk/src/promise/**
+  - apps/executor/test/**
+  - apps/executor/wasm.d.ts
+  - packages/wasm/src/driver.ts
+  - packages/wasm/src/network.ts
+  - packages/wasm/src/cdp-socket.ts
+  - packages/wasm/src/bidi-socket.ts
+metadata:
+  ignore-reasons:
+    packages/sdk/src/promise/**: "the Promise entry points are where an Effect is run"
+    apps/executor/test/**: "test code, not Effect source"
+    apps/executor/wasm.d.ts: "a hand-written declaration file"
+    packages/wasm/src/driver.ts: "loadModule satisfies the Promise-based wasm instantiate callback, which has no Effect shape"
+    packages/wasm/src/network.ts: "makeFetchHttpClient is a sync factory for non-Effect embedders; FetchHttpClient.layer acquires no scoped resource"
+    packages/wasm/src/cdp-socket.ts: "createCdpSocket is a synchronous Socket factory and Queue has no unsafe constructor"
+    packages/wasm/src/bidi-socket.ts: "createBidiSocket is a synchronous Socket factory and Queue has no unsafe constructor"
+rule:
+  pattern: Effect.$RUN($$$)
+constraints:
+  RUN:
+    regex: ^run(Promise|Sync|Fork)

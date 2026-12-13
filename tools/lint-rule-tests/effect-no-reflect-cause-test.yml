@@ -1,0 +1,14 @@
+id: effect-no-reflect-cause
+valid:
+  - |
+    switch (error.reason._tag) {
+      case "TransportError":
+        return classifyError(error.reason.cause);
+    }
+  - |
+    const payload: unknown = Reflect.get(error, "payload");
+invalid:
+  - |
+    const cause = Reflect.get(error, "cause");
+  - |
+    const inner = Reflect.get(reason, 'cause');

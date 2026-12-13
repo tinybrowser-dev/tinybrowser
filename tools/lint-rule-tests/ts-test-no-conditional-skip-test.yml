@@ -1,0 +1,19 @@
+id: ts-test-no-conditional-skip
+valid:
+  - |
+    describe.if(requireEnv("TINYBROWSER_LIVE_WASM"))("live wasm", () => {});
+  - |
+    test.if(needEnvFlag("TINYBROWSER_LIVE_PLAYWRIGHT"), "live", () => {});
+  - |
+    describe("always", () => {
+      test("runs", () => {});
+    });
+invalid:
+  - |
+    describe.if(HAS_WASM_DIST)("app router", () => {});
+  - |
+    test.if(process.env.LIVE === "1")("live", () => {});
+  - |
+    describe.skipIf(!HAS_WASM_DIST)("app router", () => {});
+  - |
+    test.skipIf(platform === "win32")("handles paths", () => {});

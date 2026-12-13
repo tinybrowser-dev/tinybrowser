@@ -1,0 +1,60 @@
+id: rust-test-no-sleep
+language: Rust
+severity: error
+message: Sleeps used as synchronization make tests slow and flaky; wait on a readiness signal or drive the clock.
+note: A test that sleeps races the scheduler. Signal from the code under test, or read a controlled clock.
+files:
+  - src/**/*.rs
+  - crates/**/*.rs
+  - tests/**/*.rs
+  - tools/**/*.rs
+  - apps/**/*.rs
+  - packages/**/*.rs
+  - examples/**/*.rs
+  - build.rs
+ignores:
+  - crates/net/tests/net/websocket.rs
+  - crates/net/tests/net/send_loopback.rs
+  - crates/rt/src/local.rs
+  - crates/server/src/lib.rs
+  - crates/browser/src/**
+  - crates/cdp/src/core/session.rs
+  - crates/renderer/src/**
+  - tests/browser/**
+  - tools/wpt-harness/src/engine.rs
+  - tools/wpt-harness/src/sidecar.rs
+metadata:
+  ignore-reasons:
+    crates/net/tests/net/websocket.rs: "fixed in the test-cleanup PR"
+    crates/net/tests/net/send_loopback.rs: "loopback network tests poll the peer; a readiness event is a follow-up"
+    crates/rt/src/local.rs: "fixed in the test-cleanup PR"
+    crates/server/src/lib.rs: "fixed in the test-cleanup PR"
+    crates/browser/src/**: "host unit tests pump the renderer session and pace fake peers"
+    crates/cdp/src/core/session.rs: "the test lets an evaluated timer settle before it navigates"
+    crates/renderer/src/**: "engine unit tests drain the cooperative worker loop"
+    tests/browser/**: "the integration suite drives a real browser process and polls it through the protocol"
+    tools/wpt-harness/src/engine.rs: "the test asserts that real time moves the clock, so the sleep is its subject"
+    tools/wpt-harness/src/sidecar.rs: "paces a fake HTTP body, not a synchronization wait"
+rule:
+  any:
+    - pattern: std::thread::sleep($$$)
+    - pattern: thread::sleep($$$)
+    - pattern: rt::sleep($$$)
+    - pattern: tokio::time::sleep($$$)
+  inside:
+    stopBy: end
+    any:
+      - kind: function_item
+        follows:
+          kind: attribute_item
+          regex: ^#\[(tokio::)?test(\]|\()
+          stopBy:
+            not:
+              kind: attribute_item
+      - kind: mod_item
+        follows:
+          kind: attribute_item
+          regex: cfg\(test\)
+          stopBy:
+            not:
+              kind: attribute_item

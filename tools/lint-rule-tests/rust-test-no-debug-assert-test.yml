@@ -1,0 +1,38 @@
+id: rust-test-no-debug-assert
+valid:
+  - |
+    #[test]
+    fn compares_values() {
+        assert_eq!(back, value);
+    }
+  - |
+    #[test]
+    fn formats_in_the_message() {
+        assert_eq!(left, right, "got {left:?}");
+    }
+  - |
+    #[test]
+    fn formats_plain_display() {
+        assert_eq!(format!("{}", value), "one");
+    }
+invalid:
+  - |
+    #[test]
+    fn compares_debug_output() {
+        assert_eq!(format!("{:?}", value), expected);
+    }
+  - |
+    #[test]
+    fn compares_captured_debug_output() {
+        assert_eq!(format!("{value:?}"), expected);
+    }
+  - |
+    #[test]
+    fn compares_debug_output_reversed() {
+        assert_eq!(expected, format!("{:?}", value));
+    }
+  - |
+    #[test]
+    fn compares_debug_output_with_a_message() {
+        assert_eq!(format!("{value:?}"), expected, "round trip");
+    }

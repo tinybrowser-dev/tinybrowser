@@ -1,0 +1,48 @@
+id: rust-test-no-literal-assert
+valid:
+  - |
+    #[test]
+    fn compares_the_computed_value() {
+        assert_eq!(parse("FIRST"), Some(First));
+    }
+  - |
+    #[test]
+    fn compares_a_value_to_a_literal() {
+        assert_eq!(MediaFeature::ALL.len(), 29);
+    }
+  - |
+    #[test]
+    fn compares_a_computed_value() {
+        assert_eq!(DEFAULT_WIDTH + 1, FALLBACK_WIDTH);
+    }
+  - |
+    #[test]
+    fn compares_a_computed_path_value() {
+        assert_eq!(super::MAX_CONNECTIONS + 1, 64);
+    }
+invalid:
+  - |
+    #[test]
+    fn compares_two_literals() {
+        assert_eq!(2, 2);
+    }
+  - |
+    #[test]
+    fn compares_a_constant_to_a_literal() {
+        assert_eq!(MAX_CONNECTIONS, 64);
+    }
+  - |
+    #[test]
+    fn compares_a_string_constant_to_a_literal() {
+        assert_ne!(DEFAULT_NAME, "tab");
+    }
+  - |
+    #[test]
+    fn compares_two_constants() {
+        assert_eq!(DEFAULT_WIDTH, FALLBACK_WIDTH);
+    }
+  - |
+    #[test]
+    fn compares_a_path_constant_to_a_literal() {
+        assert_eq!(super::MAX_CONNECTIONS, 64, "cap");
+    }

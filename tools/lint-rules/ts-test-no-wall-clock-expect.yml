@@ -1,0 +1,28 @@
+id: ts-test-no-wall-clock-expect
+language: Ts
+severity: error
+message: Do not feed performance.now() or Date.now() into an expect; wall-clock assertions are flaky under load.
+note: Assert on the value under test, or drive the clock the code reads instead of comparing real elapsed time.
+files:
+  - packages/**/test/**/*.ts
+  - packages/**/test/**/*.mjs
+  - packages/**/*.test.ts
+  - packages/**/*.test.mjs
+  - apps/**/test/**/*.ts
+  - apps/**/test/**/*.mjs
+  - apps/**/*.test.ts
+  - apps/**/*.test.mjs
+ignores:
+  - packages/wasm/test/driver.test.ts
+  - packages/wasm/test/playwright.test.ts
+metadata:
+  ignore-reasons:
+    packages/wasm/test/driver.test.ts: "asserts elapsed time on a mock delay; the mock needs a driven clock"
+    packages/wasm/test/playwright.test.ts: "asserts the page's own timer; the page clock is real"
+rule:
+  any:
+    - pattern: performance.now()
+    - pattern: Date.now()
+  inside:
+    stopBy: end
+    pattern: expect($$$)
