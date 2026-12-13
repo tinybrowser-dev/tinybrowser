@@ -896,21 +896,25 @@ impl Agent {
         prepare_credentials(dial, url, cross_origin, credentials, &mut hop_headers)?;
         let send_credentials =
             crate::cors::credentials_admitted(dial.cors.credentials, cross_origin);
-        let wire_response = self
-            .transport
-            .exchange(
-                WireRequest {
-                    method: hop.method.clone(),
-                    url: wire,
-                    headers: hop_headers,
-                    body: hop.body.clone(),
-                    initiator_space: dial.initiator_space,
-                    destination: dial.destination,
-                    owner: dial.owner,
-                },
-                budget.clone(),
-            )
-            .await?;
+        let mut retried = false;
+        let wire_response = loop {
+            let request = WireRequest {
+                method: hop.method.clone(),
+                url: wire.clone(),
+                headers: hop_headers.clone(),
+                body: hop.body.clone(),
+                initiator_space: dial.initiator_space,
+                destination: dial.destination,
+                owner: dial.owner,
+            };
+            match self.transport.exchange(request, budget.clone()).await {
+                Ok(response) => break response,
+                Err(error) if !retried && retry_on_closed_connection(&error, hop) => {
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let WireResponse {
             status,
             headers: response_headers,
@@ -1376,6 +1380,11 @@ struct CookieContext<'a> {
     same_site_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
     cross_site_redirect: bool,
+}
+
+// https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1 — a connection can close after the request was sent but before any response arrives, so a safe request is retransmitted once; a non-safe method might already have been applied.
+fn retry_on_closed_connection(error: &NetError, hop: &Hop) -> bool {
+    hop.method.is_safe() && matches!(error, NetError::Transport(TransportError::Io(_)))
 }
 
 struct Hop {

@@ -3530,6 +3530,8 @@ mod tests {
                         )
                         .await
                         .expect("first response");
+                    // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1 — an idle keep-alive connection closes after a moment, so the revalidation must survive a request that the close beats.
+                    rt::sleep(std::time::Duration::from_millis(50)).await;
                 } else {
                     let _ = replayed_tx
                         .take()
