@@ -58,9 +58,9 @@ export function createBidiSocket(host: BidiSocketHost): Socket.Socket {
       try {
         session.step();
         outbound = takeText();
-      } catch (cause) {
+      } catch (error) {
         closed = true;
-        return Effect.fail(readError(cause));
+        return Effect.fail(readError(error));
       }
       if (outbound.length > 0) {
         return Effect.succeed(outbound as unknown as NonEmptyReadonlyArray<string>);
@@ -104,9 +104,9 @@ export function createBidiSocket(host: BidiSocketHost): Socket.Socket {
       try {
         session.handleBidi(connectionId, text);
         session.step();
-      } catch (cause) {
+      } catch (error) {
         closed = true;
-        return Effect.fail(writeError(cause));
+        return Effect.fail(writeError(error));
       }
       Queue.offerUnsafe(wake, undefined);
       return Effect.void;

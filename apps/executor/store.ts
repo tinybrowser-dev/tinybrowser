@@ -425,7 +425,7 @@ export function loadStorageState(
   const origins: StorageOrigin[] = [];
   for (const row of localStorageRows) {
     const entry: StorageOriginEntry = { name: row.name, value: row.value };
-    const last = origins[origins.length - 1];
+    const last = origins.at(-1);
     if (last !== undefined && last.origin === row.origin) {
       last.localStorage.push(entry);
     } else {
@@ -442,7 +442,7 @@ export function loadStorageState(
   const indexedDB: IndexedDbOrigin[] = [];
   for (const row of indexedDbRows) {
     const entry: StorageEntry = { key: row.key, value: row.value };
-    const last = indexedDB[indexedDB.length - 1];
+    const last = indexedDB.at(-1);
     if (last !== undefined && last.origin === row.origin) {
       last.entries.push(entry);
     } else {
@@ -496,7 +496,7 @@ export function loadTabState(
   const sessionStorage: TabSessionStorageOrigin[] = [];
   for (const row of sessionStorageRows) {
     const entry: StorageEntry = { key: row.key, value: row.value };
-    const last = sessionStorage[sessionStorage.length - 1];
+    const last = sessionStorage.at(-1);
     if (last !== undefined && last.origin === row.origin) {
       last.entries.push(entry);
     } else {
@@ -1432,7 +1432,7 @@ function parseLogKind(value: string): LogKind {
 }
 
 function redactHeaderValues(text: string): string {
-  return text.replace(
+  return text.replaceAll(
     /\b(cookie|set-cookie|authorization)([ \t]*:[ \t]*)([^\r\n]*)/gi,
     (_match: string, name: string, separator: string) =>
       `${name}${separator}[redacted]`,

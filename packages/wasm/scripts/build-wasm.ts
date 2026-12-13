@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const PACKAGE_DIR = resolve(import.meta.dirname, "..");
 const REPO_DIR = resolve(PACKAGE_DIR, "../..");
 const DIST_DIR = join(PACKAGE_DIR, "dist");
 const WASM_DIR = join(DIST_DIR, "wasm");

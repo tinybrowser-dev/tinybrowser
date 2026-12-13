@@ -6,7 +6,7 @@ import type { TextMatchSpec } from "./playwright-selectors.js";
 import type { AxNode, AxProperty, AxPropertyValue, AxTree, NodeHandle } from "./types.js";
 
 function normalizeWhitespace(text: string): string {
-  return text.replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
+  return text.replaceAll(/[\u200b\u00ad]/g, "").replaceAll(/\s+/g, " ").trim();
 }
 
 export function matchesTextSpec(
@@ -163,22 +163,22 @@ function yamlEscapeValue(value: string): string {
       value.toLowerCase(),
     );
   if (!needsQuotes) return value;
-  return `"${value.replace(/[\\"\x00-\x1f\x7f-\x9f]/g, (character) => {
+  return `"${value.replaceAll(/[\\"\x00-\x1f\x7f-\x9f]/g, (character) => {
     switch (character) {
       case "\\":
-        return "\\\\";
+        return String.raw`\\`;
       case '"':
-        return '\\"';
+        return String.raw`\"`;
       case "\b":
-        return "\\b";
+        return String.raw`\b`;
       case "\f":
-        return "\\f";
+        return String.raw`\f`;
       case "\n":
-        return "\\n";
+        return String.raw`\n`;
       case "\r":
-        return "\\r";
+        return String.raw`\r`;
       case "\t":
-        return "\\t";
+        return String.raw`\t`;
       default: {
         const code = character.charCodeAt(0);
         return `\\x${code.toString(16).padStart(2, "0")}`;

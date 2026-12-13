@@ -57,10 +57,10 @@ describe("parseSelector", () => {
     expect(parseSelector("text='Log in'")).toEqual([
       { kind: "text", text: stringSpec("Log in", true) },
     ]);
-    expect(parseSelector("text='Log \\'in\\''")).toEqual([
+    expect(parseSelector(String.raw`text='Log \'in\''`)).toEqual([
       { kind: "text", text: stringSpec("Log 'in'", true) },
     ]);
-    expect(parseSelector('text="foo\\"bar"')).toEqual([
+    expect(parseSelector(String.raw`text="foo\"bar"`)).toEqual([
       { kind: "text", text: stringSpec('foo"bar', true) },
     ]);
   });

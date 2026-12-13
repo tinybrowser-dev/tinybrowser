@@ -11,26 +11,13 @@ import {
   router,
   string,
 } from "apps";
-import {
-  parseStorageState,
-  parseTabState,
-  type NavigationResult,
-  type TabState,
-} from "@tinybrowser/wasm";
+import { parseStorageState, parseTabState } from '@tinybrowser/wasm';
+import type { NavigationResult, TabState } from '@tinybrowser/wasm';
 
-import {
-  type Action,
-  parseActions,
-  runActions,
-} from "./act.js";
-import {
-  captureSnapshot,
-  type CapturedSnapshot,
-  pageSnapshot,
-  recentErrors as keepErrors,
-  withEphemeralTab,
-  withSessionTab,
-} from "./browser.js";
+import { parseActions, runActions } from './act.js';
+import type { Action } from './act.js';
+import { captureSnapshot, pageSnapshot, recentErrors as keepErrors, withEphemeralTab, withSessionTab } from './browser.js';
+import type { CapturedSnapshot } from './browser.js';
 import { extractMarkdown, extractStructured } from "./content.js";
 import {
   evalNavigationOptions,
@@ -40,28 +27,8 @@ import {
 } from "./navigation.js";
 import { screenshotOutput, screenshotResult } from "./screenshot.js";
 import type { ScrollMetrics, SnapshotResult } from "./snapshot.js";
-import {
-  cloneSession,
-  configureSession,
-  deleteSession,
-  getSession,
-  hasTab,
-  listSessions,
-  listTabs,
-  loadSessionInfo,
-  loadSnapshotState,
-  loadStorageState,
-  loadTabState,
-  readArtifact,
-  readLogs,
-  saveArtifact,
-  saveSessionState,
-  type DialogPolicy,
-  type LogKind,
-  type SessionInfo,
-  type SessionProfile,
-  type StoredLogEntry,
-} from "./store.js";
+import { cloneSession, configureSession, deleteSession, getSession, hasTab, listSessions, listTabs, loadSessionInfo, loadSnapshotState, loadStorageState, loadTabState, readArtifact, readLogs, saveArtifact, saveSessionState } from './store.js';
+import type { DialogPolicy, LogKind, SessionInfo, SessionProfile, StoredLogEntry } from './store.js';
 
 const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
 

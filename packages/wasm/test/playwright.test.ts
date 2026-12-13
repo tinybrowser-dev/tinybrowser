@@ -109,23 +109,23 @@ interface FakeRect {
 
 function escapeText(value: string): string {
   return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replaceAll('&', "&amp;")
+    .replaceAll('<', "&lt;")
+    .replaceAll('>', "&gt;");
 }
 
 function escapeAttribute(value: string): string {
-  return escapeText(value).replace(/"/g, "&quot;");
+  return escapeText(value).replaceAll('"', "&quot;");
 }
 
 function decodeEntities(value: string): string {
   return value
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&");
+    .replaceAll('&lt;', "<")
+    .replaceAll('&gt;', ">")
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&nbsp;', " ")
+    .replaceAll('&amp;', "&");
 }
 
 function matchesCompound(element: FakeElement, selector: string): boolean {
@@ -645,7 +645,7 @@ function parseHtml(
   while ((match = pattern.exec(html)) !== null) {
     const text = html.slice(cursor, match.index);
     if (text !== "") {
-      const parent = stack[stack.length - 1];
+      const parent = stack.at(-1);
       if (parent !== undefined) parent.appendText(decodeEntities(text));
     }
     cursor = match.index + match[0].length;
@@ -666,7 +666,7 @@ function parseHtml(
     }
     const element = new FakeElement(document, tag.toLowerCase());
     applyAttributes(element, match[2] ?? "");
-    const parent = stack[stack.length - 1];
+    const parent = stack.at(-1);
     if (parent !== undefined) parent.append(element);
     if (!raw.endsWith("/>") && !VOID_TAGS.has(element.localName)) {
       stack.push(element);
@@ -674,7 +674,7 @@ function parseHtml(
   }
   const tail = html.slice(cursor);
   if (tail !== "") {
-    const parent = stack[stack.length - 1];
+    const parent = stack.at(-1);
     if (parent !== undefined) parent.appendText(decodeEntities(tail));
   }
 }
@@ -1260,7 +1260,7 @@ class FakeTab implements RawTab {
         y <= rect.bottom
       );
     });
-    return candidates[candidates.length - 1] ?? null;
+    return candidates.at(-1) ?? null;
   }
 
   #focus(target: FakeElement): void {
@@ -1862,8 +1862,8 @@ describe("playwright navigation", () => {
     let error: unknown;
     try {
       await page.goto("https://example.com/");
-    } catch (caught) {
-      error = caught;
+    } catch (error_) {
+      error = error_;
     }
     expect(error).toBeInstanceOf(PlaywrightNavigationError);
     const navigationError = error as PlaywrightNavigationError;
@@ -2208,8 +2208,8 @@ describe("playwright locator", () => {
     let error: unknown;
     try {
       await page.locator("button").click();
-    } catch (caught) {
-      error = caught;
+    } catch (error_) {
+      error = error_;
     }
     expect(error).toBeInstanceOf(PlaywrightStrictModeError);
     expect((error as PlaywrightStrictModeError).count).toBe(2);

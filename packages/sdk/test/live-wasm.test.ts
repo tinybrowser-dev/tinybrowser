@@ -7,7 +7,8 @@ import * as Option from "effect/Option"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 
-import { Bidi, Cdp, type BidiScriptEvaluateResult } from "../src/index.ts"
+import { Bidi, Cdp } from '../src/index.ts';
+import type { BidiScriptEvaluateResult } from '../src/index.ts';
 import { Bidi as PromiseBidi, Cdp as PromiseCdp } from "../src/promise/index.ts"
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../../wasm/dist/wasm/", import.meta.url))

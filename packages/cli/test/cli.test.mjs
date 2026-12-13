@@ -352,10 +352,10 @@ test("cachePathFor uses LOCALAPPDATA on Windows", () => {
       target: "x86_64-pc-windows-msvc",
       binaryName: "tinybrowser.exe",
       platform: "win32",
-      env: { LOCALAPPDATA: "C:\\Users\\tester\\AppData\\Local" },
+      env: { LOCALAPPDATA: String.raw`C:\Users\tester\AppData\Local` },
     }),
     join(
-      "C:\\Users\\tester\\AppData\\Local",
+      String.raw`C:\Users\tester\AppData\Local`,
       "tinybrowser",
       "v0.0.9",
       "x86_64-pc-windows-msvc",

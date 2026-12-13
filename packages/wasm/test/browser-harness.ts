@@ -2,17 +2,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 
-import {
-  Network,
-  TinyBrowser,
-  WasmModule,
-  Wasi,
-  type FetchOutcome,
-  type Instantiate,
-  type NetworkService,
-  type PromptHandler,
-  type TinyBrowserOptions,
-} from "../src/index.js";
+import { Network, TinyBrowser, WasmModule, Wasi } from '../src/index.js';
+import type { FetchOutcome, Instantiate, NetworkService, PromptHandler, TinyBrowserOptions } from '../src/index.js';
 import { createMockModule, unusedModuleLoader } from "./mock-engine.js";
 import type { MockScenario } from "./mock-engine.js";
 

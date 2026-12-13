@@ -80,7 +80,7 @@ const ACTIONABLE_ROLES: ReadonlySet<string> = new Set([
 ]);
 
 function normalizeWhitespace(text: string): string {
-  return text.replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
+  return text.replaceAll(/[\u200b\u00ad]/g, "").replaceAll(/\s+/g, " ").trim();
 }
 
 function clip(text: string, max: number): string {
@@ -89,7 +89,7 @@ function clip(text: string, max: number): string {
 }
 
 function quote(text: string): string {
-  return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return text.replaceAll('\\', String.raw`\\`).replaceAll('"', String.raw`\"`);
 }
 
 function handleKey(handle: NodeHandle): string {
@@ -285,7 +285,7 @@ function truncatedLines(
     tailChars += cost;
   }
   if (tail.length === 0 && lines.length > head.length) {
-    const last = lines[lines.length - 1] ?? "";
+    const last = lines.at(-1) ?? "";
     tail.unshift(clip(last, Math.max(tailBudget - 1, 1)));
     tailChars = (tail[0] ?? "").length + 1;
   }

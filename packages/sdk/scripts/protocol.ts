@@ -62,7 +62,7 @@ export interface Domain {
   readonly events: ReadonlyArray<ProtocolEvent>
 }
 
-export const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+export const PACKAGE_DIR = resolve(import.meta.dirname, "..")
 
 const PROTOCOL_DIR = join(PACKAGE_DIR, "vendor/devtools-protocol")
 
@@ -152,13 +152,13 @@ export function docOf(item: {
   const lines: string[] = []
   if (item.description !== undefined) {
     for (const line of item.description.split(/\r?\n/)) {
-      lines.push(line.trimEnd().replaceAll("*/", "*\\/"))
+      lines.push(line.trimEnd().replaceAll("*/", String.raw`*\/`))
     }
   }
   if (item.experimental === true) lines.push("@experimental")
   if (item.deprecated === true) lines.push("@deprecated")
   while (lines.length > 0 && lines[0] === "") lines.shift()
-  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop()
+  while (lines.length > 0 && lines.at(-1) === "") lines.pop()
   if (lines.length === 0) return ""
   const body = lines
     .map((line) => (line === "" ? `${indent} *` : `${indent} * ${line}`))

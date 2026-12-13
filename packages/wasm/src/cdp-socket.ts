@@ -32,9 +32,9 @@ export function createCdpSocket(host: CdpSocketHost, targetTab?: bigint): Socket
       try {
         session.step();
         outbound = session.takeOutbound();
-      } catch (cause) {
+      } catch (error) {
         closed = true;
-        return Effect.fail(readError(cause));
+        return Effect.fail(readError(error));
       }
       if (outbound.length > 0) {
         return Effect.succeed(outbound as unknown as NonEmptyReadonlyArray<string>);
@@ -81,9 +81,9 @@ export function createCdpSocket(host: CdpSocketHost, targetTab?: bigint): Socket
       try {
         session.handleMessage(text);
         session.step();
-      } catch (cause) {
+      } catch (error) {
         closed = true;
-        return Effect.fail(writeError(cause));
+        return Effect.fail(writeError(error));
       }
       Queue.offerUnsafe(wake, undefined);
       return Effect.void;

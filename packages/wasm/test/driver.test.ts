@@ -19,7 +19,8 @@ import {
   hangingNetwork,
   launchBrowser,
 } from "./browser-harness";
-import { createMockModule, MockUserContext, MockTab } from "./mock-engine";
+import type { MockUserContext} from "./mock-engine";
+import { createMockModule, MockTab } from "./mock-engine";
 
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 200; attempt += 1) {
@@ -1411,8 +1412,8 @@ describe("extensions", () => {
         },
         { grant: { permissions: [], hostPermissions: [] } },
       );
-    } catch (caught) {
-      error = caught;
+    } catch (error_) {
+      error = error_;
     }
     expect(error).toBeInstanceOf(ExtensionInstallError);
     if (error instanceof ExtensionInstallError) {

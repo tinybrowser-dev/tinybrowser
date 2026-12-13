@@ -113,17 +113,17 @@ describe("storage state", () => {
     expect(encodeDomString("plain")).toBe('"plain"');
     expect(decodeDomString('"plain"')).toBe("plain");
 
-    expect(encodeDomString('say "hi"')).toBe('"say \\"hi\\""');
-    expect(decodeDomString('"say \\"hi\\""')).toBe('say "hi"');
+    expect(encodeDomString('say "hi"')).toBe(String.raw`"say \"hi\""`);
+    expect(decodeDomString(String.raw`"say \"hi\""`)).toBe('say "hi"');
 
-    expect(encodeDomString("line\nbreak")).toBe('"line\\nbreak"');
-    expect(decodeDomString('"line\\nbreak"')).toBe("line\nbreak");
+    expect(encodeDomString("line\nbreak")).toBe(String.raw`"line\nbreak"`);
+    expect(decodeDomString(String.raw`"line\nbreak"`)).toBe("line\nbreak");
 
-    expect(encodeDomString("\uD800")).toBe('"\\ud800"');
-    expect(decodeDomString('"\\ud800"')).toBe("\uD800");
+    expect(encodeDomString("\uD800")).toBe(String.raw`"\ud800"`);
+    expect(decodeDomString(String.raw`"\ud800"`)).toBe("\uD800");
 
-    expect(encodeDomString("\uDC00")).toBe('"\\udc00"');
-    expect(decodeDomString('"\\udc00"')).toBe("\uDC00");
+    expect(encodeDomString("\uDC00")).toBe(String.raw`"\udc00"`);
+    expect(decodeDomString(String.raw`"\udc00"`)).toBe("\uDC00");
   });
 
   test("decodes legacy unencoded storage fixtures unchanged", () => {

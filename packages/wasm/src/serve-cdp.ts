@@ -4,7 +4,7 @@
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as HttpRouter from "effect/http/HttpRouter";
-import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Response from "effect/http/HttpServerResponse";
 import * as HttpServer from "effect/http/HttpServer";
 import * as Layer from "effect/Layer";
@@ -20,12 +20,8 @@ import {
   serverAddress,
   textResponse,
 } from "./serve-request.js";
-import {
-  makeServeSink,
-  offerServeFrame,
-  pumpServeSocket,
-  type ServeSink,
-} from "./serve-socket.js";
+import { makeServeSink, offerServeFrame, pumpServeSocket } from './serve-socket.js';
+import type { ServeSink } from './serve-socket.js';
 import { stepLoop } from "./step-loop.js";
 
 export type { CdpCoreAdapter } from "./protocol.js";

@@ -2,17 +2,11 @@
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import type { Scope } from "effect/Scope"
-import { Socket } from "effect/socket/Socket"
+import type { Socket } from "effect/socket/Socket"
 
 import { CdpError } from "./errors.ts"
-import {
-  decodeValue,
-  makeRuntime,
-  messageOf,
-  type ErrorReply,
-  type ProtocolCodec,
-  type RuntimeService,
-} from "./runtime.ts"
+import { decodeValue, makeRuntime, messageOf } from './runtime.ts';
+import type { ErrorReply, ProtocolCodec, RuntimeService } from './runtime.ts';
 
 export interface CdpRuntimeService extends RuntimeService<CdpError> {}
 

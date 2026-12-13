@@ -409,7 +409,7 @@ function splitAttributes(body: string): string[] {
 }
 
 function buildRoleOptions(entries: Map<string, string>): RoleStepOptions {
-  const known = [
+  const known = new Set([
     "name",
     "exact",
     "checked",
@@ -418,9 +418,9 @@ function buildRoleOptions(entries: Map<string, string>): RoleStepOptions {
     "pressed",
     "expanded",
     "level",
-  ];
+  ]);
   for (const key of entries.keys()) {
-    if (!known.includes(key)) {
+    if (!known.has(key)) {
       throw new Error(`unknown role option: "${key}"`);
     }
   }

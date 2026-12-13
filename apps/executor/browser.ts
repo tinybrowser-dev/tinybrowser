@@ -2,25 +2,8 @@ import coreWasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core.wasm";
 import core2Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core2.wasm";
 import core3Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core3.wasm";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
-import {
-  CORE_MODULE_NAMES,
-  makeFetchHttpClient,
-  makeNetwork,
-  Network,
-  TinyBrowser,
-  WasmModule,
-  Wasi,
-  type BrowserTab,
-  type FetchLike,
-  type FetchOutcome,
-  type FetchRequest,
-  type FrameEvent,
-  type NavigationOptions,
-  type NetworkService,
-  type PromptHandler,
-  type TabState,
-  type UserContext,
-} from "@tinybrowser/wasm";
+import { CORE_MODULE_NAMES, makeFetchHttpClient, makeNetwork, Network, TinyBrowser, WasmModule, Wasi } from '@tinybrowser/wasm';
+import type { BrowserTab, FetchLike, FetchOutcome, FetchRequest, FrameEvent, NavigationOptions, NetworkService, PromptHandler, TabState, UserContext } from '@tinybrowser/wasm';
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
@@ -28,25 +11,10 @@ import type * as HttpClient from "effect/http/HttpClient";
 
 import { executorFonts } from "./fonts.js";
 import type { PageSnapshot } from "./navigation.js";
-import {
-  collectScrollMetrics,
-  formatSnapshot,
-  type SnapshotResult,
-} from "./snapshot.js";
-import {
-  appendLogs,
-  getSession,
-  loadSnapshotState,
-  loadStorageState,
-  loadTabState,
-  saveArtifact,
-  saveSessionState,
-  saveSnapshotState,
-  type LogEntryInput,
-  type SessionProfile,
-  type SqlLike,
-  type StoredSnapshot,
-} from "./store.js";
+import { collectScrollMetrics, formatSnapshot } from './snapshot.js';
+import type { SnapshotResult } from './snapshot.js';
+import { appendLogs, getSession, loadSnapshotState, loadStorageState, loadTabState, saveArtifact, saveSessionState, saveSnapshotState } from './store.js';
+import type { LogEntryInput, SessionProfile, SqlLike, StoredSnapshot } from './store.js';
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_VIEWPORT = {

@@ -2,10 +2,11 @@ import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import type { Scope } from "effect/Scope"
-import { Socket } from "effect/socket/Socket"
+import type { Socket } from "effect/socket/Socket"
 
-import { CdpError } from "./errors.ts"
-import { makeCdpClient, type Interface } from "./generated/cdp.ts"
+import type { CdpError } from "./errors.ts"
+import { makeCdpClient } from './generated/cdp.ts';
+import type { Interface } from './generated/cdp.ts';
 import { makeCdpRuntime } from "./cdp-runtime.ts"
 
 export type { Interface }

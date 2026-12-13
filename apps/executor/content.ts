@@ -134,12 +134,12 @@ function readStringArray(value: unknown): string[] {
 }
 
 function escapeInline(text: string): string {
-  return text.replace(/([\\`*_[\]<>])/g, "\\$1");
+  return text.replaceAll(/([\\`*_[\]<>])/g, String.raw`\$1`);
 }
 
 function renderHref(href: string): string {
   if (/[\s()<>]/.test(href)) {
-    return `<${href.replace(/[<>\n]/g, "")}>`;
+    return `<${href.replaceAll(/[<>\n]/g, "")}>`;
   }
   return href;
 }
@@ -161,7 +161,7 @@ function renderSegment(segment: InlineSegment): string {
 }
 
 function renderSegments(segments: readonly InlineSegment[]): string {
-  return segments.map(renderSegment).join("").replace(/\s+/g, " ").trim();
+  return segments.map(renderSegment).join("").replaceAll(/\s+/g, " ").trim();
 }
 
 function renderTable(headers: readonly string[], rows: readonly string[][]): string {
@@ -171,7 +171,7 @@ function renderTable(headers: readonly string[], rows: readonly string[][]): str
   );
   if (columns === 0) return "";
   const cell = (value: string | undefined): string =>
-    (value ?? "").replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
+    (value ?? "").replaceAll('|', String.raw`\|`).replaceAll(/\s+/g, " ").trim();
   const header =
     headers.length === 0
       ? `| ${Array.from({ length: columns }, () => "").join(" | ")} |`

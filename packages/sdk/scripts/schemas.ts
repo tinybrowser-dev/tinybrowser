@@ -1,14 +1,7 @@
 import { Codegen, Schema, SchemaRepresentation } from "effect"
 
-import {
-  type Domain,
-  type Names,
-  type ProtocolNode,
-  type ProtocolType,
-  capitalize,
-  docOf,
-  resolveRef,
-} from "./protocol.ts"
+import { capitalize, docOf, resolveRef } from './protocol.ts';
+import type { Domain, Names, ProtocolNode, ProtocolType } from './protocol.ts';
 
 interface Root {
   readonly name: string
@@ -172,8 +165,7 @@ function emitClient(domains: ReadonlyArray<Domain>, names: Names): string {
       eventEntries.push(`  "${domain.name}.${event.name}": ${paramsName}`)
     }
   }
-  sections.push(`export interface CdpEventMap {\n${eventEntries.join("\n")}\n}`)
-  sections.push(`export type CdpEventName = keyof CdpEventMap`)
+  sections.push(`export interface CdpEventMap {\n${eventEntries.join("\n")}\n}`, `export type CdpEventName = keyof CdpEventMap`)
   sections.push(
     `const eventSchemas: { readonly [Name in CdpEventName]: Schema.Decoder<CdpEventMap[Name]> } = {\n${eventEntries.join(",\n")},\n}`,
   )

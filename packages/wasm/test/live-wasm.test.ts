@@ -663,9 +663,9 @@ describe("live Wasm integration", () => {
         expect(roundTrippedStorage).toEqual(savedStorage);
         expect(roundTrippedTab).toEqual(savedTab);
         expect(JSON.stringify(savedStorage)).toContain('"value":"secret-123"');
-        expect(JSON.stringify(savedStorage)).not.toContain('\\"secret-123\\"');
+        expect(JSON.stringify(savedStorage)).not.toContain(String.raw`\"secret-123\"`);
         expect(JSON.stringify(savedTab)).toContain('"value":"2"');
-        expect(JSON.stringify(savedTab)).not.toContain('\\"2\\"');
+        expect(JSON.stringify(savedTab)).not.toContain(String.raw`\"2\"`);
 
         tab.dispose();
         context.dispose();
@@ -691,7 +691,7 @@ describe("live Wasm integration", () => {
 
           expect(nextTab.evaluate("localStorage.getItem('token')")).toBe("secret-123");
           expect(
-            nextTab.evaluate("localStorage.getItem('surrogate') === 'a\\uD800b'"),
+            nextTab.evaluate(String.raw`localStorage.getItem('surrogate') === 'a\uD800b'`),
           ).toBe("true");
           expect(nextTab.evaluate("sessionStorage.getItem('step')")).toBe("2");
 
@@ -2040,8 +2040,8 @@ globalThis.probe = undefined;
           },
           { grant: { permissions: [], hostPermissions: [] } },
         );
-      } catch (caught) {
-        error = caught;
+      } catch (error_) {
+        error = error_;
       }
       expect(error).toBeInstanceOf(ExtensionInstallError);
       if (error instanceof ExtensionInstallError) {

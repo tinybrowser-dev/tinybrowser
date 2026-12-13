@@ -427,8 +427,8 @@ describe("live Wasm Playwright", () => {
         let error: unknown;
         try {
           await locator.click();
-        } catch (caught) {
-          error = caught;
+        } catch (error_) {
+          error = error_;
         }
         expect(error).toBeInstanceOf(PlaywrightStrictModeError);
         expect((error as PlaywrightStrictModeError).count).toBe(3);

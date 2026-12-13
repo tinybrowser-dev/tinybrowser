@@ -2,9 +2,10 @@ import * as Layer from "effect/Layer"
 import * as ManagedRuntime from "effect/ManagedRuntime"
 import * as Socket from "effect/socket/Socket"
 
-import { CdpError } from "../errors.ts"
+import type { CdpError } from "../errors.ts"
 import { Cdp } from "../service.ts"
-import { makeClient, type Interface } from "./generated/cdp.ts"
+import { makeClient } from './generated/cdp.ts';
+import type { Interface } from './generated/cdp.ts';
 
 export interface ConnectOptions {
   readonly url: string | URL
@@ -29,8 +30,8 @@ export async function connect(target: CdpTarget): Promise<Interface> {
   try {
     const client = await runtime.runPromise(Cdp)
     return makeClient(client, runtime)
-  } catch (cause) {
+  } catch (error) {
     await runtime.dispose()
-    throw cause
+    throw error
   }
 }

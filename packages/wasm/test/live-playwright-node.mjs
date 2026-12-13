@@ -423,8 +423,8 @@ describe("live Wasm Playwright", () => {
         let error;
         try {
           await locator.click();
-        } catch (caught) {
-          error = caught;
+        } catch (error_) {
+          error = error_;
         }
         assert.ok(error instanceof PlaywrightStrictModeError);
         assert.equal(error.count, 3);

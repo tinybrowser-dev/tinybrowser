@@ -4,19 +4,8 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
-import {
-  fetchHttpClientLayer,
-  makeFetchHttpClient,
-  makeNetwork,
-  Network,
-  ProxyHttpClient,
-  type FetchError,
-  type FetchLike,
-  type FetchOutcome,
-  type FetchRequest,
-  type NetworkOptions,
-  type ProxyHttpClientOptions,
-} from "../src/index";
+import { fetchHttpClientLayer, makeFetchHttpClient, makeNetwork, Network, ProxyHttpClient } from '../src/index';
+import type { FetchError, FetchLike, FetchOutcome, FetchRequest, NetworkOptions, ProxyHttpClientOptions } from '../src/index';
 import { expiration } from "../src/network";
 import { HostBridge } from "../src/host-bridge";
 import { encodeHopFrame } from "../src/hop-wire";

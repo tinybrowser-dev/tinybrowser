@@ -1,12 +1,7 @@
 import type { BrowserTab } from "@tinybrowser/wasm";
 
-import {
-  extractMarkdown,
-  extractStructured,
-  renderContentBlocks,
-  type ContentBlock,
-  type StructuredExtract,
-} from "../content.js";
+import { extractMarkdown, extractStructured, renderContentBlocks } from '../content.js';
+import type { ContentBlock, StructuredExtract } from '../content.js';
 
 function fakeTab(payload: unknown): {
   readonly tab: BrowserTab;

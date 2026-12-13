@@ -5,11 +5,12 @@ import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import { systemError } from "effect/PlatformError";
 
+import type {
+  WasmModuleError} from "../src/index";
 import {
   fetchHttpClientLayer,
   ProxyHttpClient,
   WasmModule,
-  WasmModuleError,
   Wasi,
 } from "../src/index";
 

@@ -4,10 +4,12 @@ import * as Option from "effect/Option"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 
-import { Cdp, CdpError, type Interface } from "../src/index.ts"
+import { Cdp, CdpError } from '../src/index.ts';
+import type { Interface } from '../src/index.ts';
 import { Cdp as PromiseCdp } from "../src/promise/index.ts"
 import type { Interface as PromiseInterface } from "../src/promise/generated/cdp.ts"
-import { makeFakeSocket, type FakeSocket } from "./fake-socket.ts"
+import { makeFakeSocket } from './fake-socket.ts';
+import type { FakeSocket } from './fake-socket.ts';
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
@@ -142,7 +144,7 @@ describe("Promise CDP client", () => {
           error: { code: -32601, message: "'Page.navigate' wasn't found" },
         }),
       )
-      const error = await pending.catch((cause: unknown) => cause)
+      const error = await pending.catch((error_: unknown) => error_)
       expect(error).toBeInstanceOf(CdpError)
       if (error instanceof CdpError) {
         expect(error.code).toBe(-32601)
@@ -157,7 +159,7 @@ describe("Promise CDP client", () => {
       const pending = client.Page.navigate({ url: "data:text/html,<title>x</title>" })
       const write = await readWrite(fake)
       fake.receive(JSON.stringify({ id: write.id, result: { frameId: 7 } }))
-      const error = await pending.catch((cause: unknown) => cause)
+      const error = await pending.catch((error_: unknown) => error_)
       expect(error).toBeInstanceOf(CdpError)
       if (error instanceof CdpError) {
         expect(error.code).toBe(-32700)
@@ -177,7 +179,7 @@ describe("Promise CDP client", () => {
           params: { timestamp: "soon" },
         }),
       )
-      const error = await next.catch((cause: unknown) => cause)
+      const error = await next.catch((error_: unknown) => error_)
       expect(error).toBeInstanceOf(CdpError)
       if (error instanceof CdpError) {
         expect(error.code).toBe(-32700)
@@ -191,7 +193,7 @@ describe("Promise CDP client", () => {
       const pending = client.Page.navigate({ url: "data:text/html,<title>x</title>" })
       await readWrite(fake)
       fake.end()
-      const error = await pending.catch((cause: unknown) => cause)
+      const error = await pending.catch((error_: unknown) => error_)
       expect(error).toBeInstanceOf(CdpError)
       if (error instanceof CdpError) {
         expect(error.method).toBe("Page.navigate")
@@ -205,7 +207,7 @@ describe("Promise CDP client", () => {
     const pending = client.Page.navigate({ url: "data:text/html,<title>x</title>" })
     await readWrite(fake)
     const closing = client.close()
-    const error = await pending.catch((cause: unknown) => cause)
+    const error = await pending.catch((error_: unknown) => error_)
     await closing
     expect(error).toBeInstanceOf(CdpError)
     if (error instanceof CdpError) {

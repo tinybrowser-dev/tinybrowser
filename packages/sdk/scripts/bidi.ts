@@ -6,14 +6,8 @@ import { join } from "node:path"
 import { Codegen, Schema, SchemaRepresentation } from "effect"
 
 import { PACKAGE_DIR, capitalize } from "./protocol.ts"
-import {
-  type CddlDefinition,
-  type CddlEntry,
-  type CddlType,
-  type CddlVariant,
-  type NativeName,
-  parseCddlFile,
-} from "./cddl.ts"
+import { parseCddlFile } from './cddl.ts';
+import type { CddlDefinition, CddlEntry, CddlType, CddlVariant, NativeName } from './cddl.ts';
 
 const VENDOR_DIR = join(PACKAGE_DIR, "vendor/webdriver-bidi")
 
@@ -90,7 +84,7 @@ function readDefinitions(): ReadonlyArray<CddlDefinition> {
 function segmentName(segment: string): string {
   return segment
     .split("-")
-    .map((part) => capitalize(part.replace(/[^A-Za-z0-9]/g, "")))
+    .map((part) => capitalize(part.replaceAll(/[^A-Za-z0-9]/g, "")))
     .join("")
 }
 
@@ -681,12 +675,10 @@ function effectClient(protocol: BidiProtocol): string {
     return `  ${JSON.stringify(event.method)}: ${params}`
   })
   const sections: string[] = []
-  sections.push(`export interface BidiEventMap {\n${eventEntries.join("\n")}\n}`)
-  sections.push("export type BidiEventName = keyof BidiEventMap")
+  sections.push(`export interface BidiEventMap {\n${eventEntries.join("\n")}\n}`, "export type BidiEventName = keyof BidiEventMap")
   sections.push(
     `const eventSchemas: { readonly [Name in BidiEventName]: Schema.Decoder<BidiEventMap[Name]> } = {\n${eventEntries.join(",\n")},\n}`,
-  )
-  sections.push(...effectClientInterface(protocol))
+   ...effectClientInterface(protocol))
   const interfaceMembers = [
     ...modules(protocol.commands).map(
       (group) => `  readonly ${moduleProperty(group.module)}: ${clientName(group.module)}`,
@@ -694,8 +686,7 @@ function effectClient(protocol: BidiProtocol): string {
     "  events<Name extends BidiEventName>(name: Name): Stream.Stream<BidiEventMap[Name], BidiError>",
     "  close(): Effect.Effect<void>",
   ]
-  sections.push(`export interface BidiInterface {\n${interfaceMembers.join("\n")}\n}`)
-  sections.push(effectMaker(protocol))
+  sections.push(`export interface BidiInterface {\n${interfaceMembers.join("\n")}\n}`, effectMaker(protocol))
   const clientMembers = [
     ...modules(protocol.commands).map(
       (group) => `  ${moduleProperty(group.module)}: make${clientName(group.module)}(runtime)`,
