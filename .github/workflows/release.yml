@@ -154,8 +154,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: System libraries
         if: ${{ matrix.apt != '' }}
-        run: >
-          sudo apt-get update -qq &&
+        run: |
+          set -euo pipefail
+          mapfile -t microsoft < <(grep -rl packages.microsoft.com /etc/apt/sources.list.d/ || true)
+          if [ "${#microsoft[@]}" -gt 0 ]; then sudo rm -f "${microsoft[@]}"; fi
+          sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends ${{ matrix.apt }}
       - name: Toolchain
         run: |
