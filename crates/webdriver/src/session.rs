@@ -133,7 +133,9 @@ impl MatchedCapabilities {
             "pageLoadStrategy".into(),
             json!(self.page_load_strategy.as_str()),
         );
-        map.insert("proxy".into(), json!({ "proxyType": "direct" }));
+        if flavor == CapabilityFlavor::WebDriver {
+            map.insert("proxy".into(), json!({}));
+        }
         map.insert("setWindowRect".into(), json!(true));
         map.insert(
             "strictFileInteractability".into(),
@@ -1136,6 +1138,24 @@ mod tests {
         assert_eq!(
             capabilities["unhandledPromptBehavior"],
             json!("dismiss and notify")
+        );
+        assert_eq!(capabilities["proxy"], json!({}));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-session-CapabilityResponse
+    #[test]
+    fn bidi_capabilities_match_the_capability_response_type() {
+        let capabilities = MatchedCapabilities::default().to_json(
+            "session",
+            &NoEndpoint,
+            "tinybrowser/test",
+            CapabilityFlavor::Bidi,
+        );
+        assert_eq!(capabilities["userAgent"], json!("tinybrowser/test"));
+        assert!(capabilities.get("proxy").is_none(), "{capabilities}");
+        assert!(
+            capabilities["unhandledPromptBehavior"].is_object(),
+            "{capabilities}"
         );
     }
 }
