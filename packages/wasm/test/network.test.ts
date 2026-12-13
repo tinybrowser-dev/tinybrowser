@@ -675,6 +675,7 @@ describe("websocket handshake", () => {
     const bridge = new HostBridge({
       exchange: async () => okOutcome(),
       cancelExchange: () => {},
+      onError: rethrowBridgeError,
     });
     bridge.bind({
       completeWebsocket: (_id: bigint, outcome: unknown) => {
@@ -721,10 +722,14 @@ function okOutcome(): FetchOutcome {
   };
 }
 
+function rethrowBridgeError(error: unknown): never {
+  throw error;
+}
+
 async function boundBridge(
   exchange: (request: FetchRequest) => Promise<FetchOutcome>,
   onWake?: (owner: bigint) => void,
-  onError?: (error: unknown) => void,
+  onError: (error: unknown) => void = rethrowBridgeError,
   cancelExchange: (requestId: bigint) => void = () => {},
 ): Promise<{
   bridge: HostBridge;
@@ -735,7 +740,7 @@ async function boundBridge(
     exchange,
     cancelExchange,
     ...(onWake === undefined ? {} : { onWake }),
-    ...(onError === undefined ? {} : { onError }),
+    onError,
   });
   await module.instantiate(unusedModuleLoader, {
     "tinybrowser:browser/host": {

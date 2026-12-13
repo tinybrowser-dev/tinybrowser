@@ -2,6 +2,7 @@ import type { Socket as EffectSocket } from "effect/socket/Socket";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
+import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -1984,6 +1985,8 @@ export class TinyBrowserService extends Context.Service<
 
         const fetches = yield* FiberMap.make<bigint, FetchOutcome>();
         const runFetch = yield* FiberMap.runtimePromise(fetches)<Network>();
+        const bridgeErrors = yield* FiberSet.make<void>();
+        const runBridgeError = yield* FiberSet.runtime(bridgeErrors)();
 
         const bridge = new HostBridge({
           exchange: (request) =>
@@ -1997,7 +2000,11 @@ export class TinyBrowserService extends Context.Service<
             Queue.offerUnsafe(loopWake, undefined);
             options.onWake?.(owner);
           },
-          ...(options.onError === undefined ? {} : { onError: options.onError }),
+          onError:
+            options.onError ??
+            ((error) => {
+              runBridgeError(Effect.logError(error));
+            }),
         });
         const router = new PromptRouter(options.onUserPrompt);
         const imports = {

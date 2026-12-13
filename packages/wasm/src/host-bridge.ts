@@ -1,5 +1,3 @@
-import * as Effect from "effect/Effect";
-
 import type {
   FetchError,
   FetchOutcome,
@@ -14,7 +12,7 @@ export interface HostBridgeOptions {
   exchange: (request: FetchRequest) => Promise<FetchOutcome>;
   cancelExchange: (requestId: bigint) => void;
   onWake?: (owner: bigint) => void;
-  onError?: (error: unknown) => void;
+  onError: (error: unknown) => void;
 }
 
 // https://websockets.spec.whatwg.org/#websocket-opening-handshake — the DOM constructor has no handshake options, while Bun's has them
@@ -46,11 +44,7 @@ export class HostBridge {
     this.#exchange = options.exchange;
     this.#cancelExchange = options.cancelExchange;
     this.#onWake = options.onWake;
-    this.#onError =
-      options.onError ??
-      ((error: unknown): void => {
-        Effect.runSync(Effect.logError(error));
-      });
+    this.#onError = options.onError;
   }
 
   bind(engine: RawBrowser): void {
