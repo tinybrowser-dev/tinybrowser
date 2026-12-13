@@ -173,6 +173,7 @@ describe.skipIf(!HAS_WASM)("live protocol end to end", () => {
       module: { bytes: await loadCoreModules() },
       fetch: globalThis.fetch,
       webSocket: headerWebSocket,
+      files: {},
     });
   });
 

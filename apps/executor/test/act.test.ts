@@ -238,6 +238,7 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
       module: { bytes },
       fetch: globalThis.fetch,
       webSocket: headerWebSocket,
+      files: {},
     });
   });
 

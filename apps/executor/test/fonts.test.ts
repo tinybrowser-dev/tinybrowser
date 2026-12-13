@@ -43,6 +43,7 @@ async function createBrowser(withFonts: boolean): Promise<TinyBrowserPromise> {
     module: { bytes },
     fetch: globalThis.fetch,
     webSocket: headerWebSocket,
+    files: {},
     ...(withFonts ? { fonts: executorFonts() } : {}),
   });
 }

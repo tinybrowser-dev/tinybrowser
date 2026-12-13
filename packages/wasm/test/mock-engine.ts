@@ -949,6 +949,14 @@ export class MockBrowser implements RawBrowser {
     return tab === undefined ? this.state.completeFetchResult : true;
   }
 
+  completeFileRead(): boolean {
+    return false;
+  }
+
+  completeExtensionRead(): boolean {
+    return false;
+  }
+
   completeWebsocket(): boolean {
     return false;
   }

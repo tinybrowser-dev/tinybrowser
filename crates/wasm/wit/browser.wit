@@ -85,6 +85,12 @@ interface types {
         root-path-for-id: string,
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
+    variant file-read-error {
+        not-found(string),
+        failed(string),
+    }
+
     // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
     variant extension-grant {
         declared,
@@ -156,17 +162,26 @@ interface host {
 
     // https://websockets.spec.whatwg.org/#close-handshake
     close-websocket: func(id: u64, code: u16, reason: string);
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
+    // https://w3c.github.io/webdriver-bidi/#command-input-setFiles
+    read-files: func(id: u64, paths: list<string>) -> bool;
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    read-extension-directory: func(id: u64, path: string) -> bool;
 }
 
 interface engine {
     use types.{
         extension-action,
+        extension-files,
         extension-grant,
         extension-install-error,
         extension-missing-permissions,
         extension-source,
         fetch-error,
         fetch-response,
+        file-read-error,
         header,
         identity-spec,
         install-lifetime,
@@ -595,6 +610,12 @@ interface engine {
         extension-action-view: func(id: string, tab: option<u64>) -> result<extension-action, string>;
         register-font: func(data: list<u8>) -> u32;
         complete-fetch: func(id: u64, outcome: result<fetch-response, fetch-error>) -> bool;
+
+        // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
+        complete-file-read: func(id: u64, outcome: result<list<tuple<string, list<u8>>>, file-read-error>) -> bool;
+
+        // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+        complete-extension-read: func(id: u64, outcome: result<extension-files, file-read-error>) -> bool;
 
         // https://websockets.spec.whatwg.org/#websocket-opening-handshake
         complete-websocket: func(id: u64, outcome: result<websocket-open, fetch-error>) -> bool;

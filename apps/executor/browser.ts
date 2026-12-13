@@ -2,7 +2,7 @@ import coreWasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core.wasm";
 import core2Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core2.wasm";
 import core3Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core3.wasm";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
-import { CORE_MODULE_NAMES, WebSocketFactory, headerWebSocket, makeFetchHttpClient, makeNetwork, Network, TinyBrowser, WasmModule, Wasi } from "@tinybrowser/wasm";
+import { CORE_MODULE_NAMES, MemoryFileSystem, WebSocketFactory, headerWebSocket, makeFetchHttpClient, makeNetwork, Network, TinyBrowser, WasmModule, Wasi } from "@tinybrowser/wasm";
 import type { BrowserTab, FetchLike, FetchOutcome, FetchRequest, FrameEvent, NavigationOptions, NetworkService, PromptHandler, TabState, UserContext } from "@tinybrowser/wasm";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -67,6 +67,7 @@ const BROWSER_LAYER = TinyBrowser.layer({
   ),
   Layer.provide(Layer.succeed(Network, ownerNetwork)),
   Layer.provide(WebSocketFactory.layer(headerWebSocket)),
+  Layer.provide(MemoryFileSystem.layer({})),
   Layer.provide(Wasi.layer()),
 );
 

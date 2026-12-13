@@ -40,11 +40,12 @@ at a different component.
 - `@tinybrowser/wasm` is the Effect API. `TinyBrowser.layer` builds the host,
   and you provide the engine's dependencies as layers.
 - `@tinybrowser/wasm/promise` is the Promise API, built on a `ManagedRuntime`
-  over the same layer. It takes plain values and never reads files.
+  over the same layer. It takes plain values, including an in-memory file map.
 
 `effect` is a required peer dependency. There are no per-platform subpaths: the
 platform comes from the Effect platform layers you provide, such as
-`fetchHttpClientLayer` or an `@effect/platform-*` `HttpClient`.
+`fetchHttpClientLayer`, `NodeFileSystem.layer`, or an `@effect/platform-*`
+`HttpClient`.
 
 ## What you supply
 
@@ -56,12 +57,13 @@ There is no hidden singleton and no environment detection. You pass:
 - `fetch`: the HTTP implementation the engine uses (Promise API).
 - `webSocket`: the WebSocket constructor factory the engine uses for page
   sockets (Promise API).
+- `files`: the in-memory file map protocol file reads answer from (Promise API).
 - WASI sinks: `{ stdout, stderr }` (Promise API), or `Wasi.layerLogger` to send
   them through Effect's `Logger`.
 
 The Effect API takes the same pieces as services: `WasmModule`, `Network`,
-`WebSocketFactory`, and `Wasi`. One process can host independent browsers with
-different configuration.
+`WebSocketFactory`, `Wasi`, and `FileSystem.FileSystem`. One process can host
+independent browsers with different configuration.
 
 Two WebSocket factories are exported. `headerWebSocket` uses the
 `{ headers: { Origin, Cookie }, protocols }` constructor form that Bun and Node
@@ -71,6 +73,56 @@ Deno, and Workers cannot send the engine's `Origin` or `Cookie` through it. A
 browser embedder that needs those headers wraps the page factory with
 `ProxyWebSocket.layer`, which moves the handshake through a relay it controls.
 Import either factory from `@tinybrowser/wasm` or `@tinybrowser/wasm/promise`.
+
+## File system
+
+`TinyBrowser.layer` requires Effect's `FileSystem.FileSystem`. The engine reads
+every path the protocols take: CDP `DOM.setFileInputFiles`, BiDi
+`input.setFiles`, and BiDi `webExtension.install` with `extensionData` type
+`path`. There is no default and no fallback, so provide the implementation the
+host has:
+
+| Host | Layer |
+| --- | --- |
+| Node | `NodeFileSystem.layer` from `@effect/platform-node` |
+| Bun | `BunFileSystem.layer` from `@effect/platform-bun` |
+| Browser, Worker, or a host without disk access | `MemoryFileSystem.layer(files)` |
+| Anything else | your own `FileSystem.FileSystem` |
+
+`MemoryFileSystem` is exported from the package root. `MemoryFileSystem.layer(files)`
+serves an absolute-path map of `Uint8Array` values, derives directories from the
+keys, and keeps every write `NotFound`. Paths are absolute POSIX paths; a
+relative key throws a `TypeError` naming the layer. The map and its bytes are
+copied when the layer is built.
+
+A protocol file upload names a path, and the host reads it:
+
+```ts
+const browser = await createTinyBrowser({
+  instantiate,
+  module: { bytes },
+  fetch,
+  webSocket: headerWebSocket,
+  files: { "/uploads/note.txt": new TextEncoder().encode("hello") },
+});
+
+// CDP
+await page.send("DOM.setFileInputFiles", {
+  nodeId,
+  files: ["/uploads/note.txt"],
+});
+
+// BiDi
+await bidi.send("input.setFiles", {
+  context,
+  element: sharedId,
+  files: ["/uploads/note.txt"],
+});
+```
+
+The same map answers BiDi `webExtension.install` with `extensionData: { type:
+"path", path: "/extensions/live" }`: the host walks the directory recursively
+and sends every regular file with its relative path.
 
 ## Node
 
@@ -100,6 +152,7 @@ const browser = await createTinyBrowser({
   module: { bytes },
   fetch,
   webSocket: headerWebSocket,
+  files: {},
   wasi: { stdout: (text) => console.log("[tinybrowser]", text) },
 });
 
@@ -203,6 +256,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
 import {
   fetchHttpClientLayer,
+  MemoryFileSystem,
   Network,
   ProxyHttpClient,
   ProxyWebSocket,
@@ -229,6 +283,7 @@ const layer = TinyBrowser.layer({ instantiate }).pipe(
       Layer.provide(WebSocketFactory.layer(domWebSocket)),
     ),
   ),
+  Layer.provide(MemoryFileSystem.layer({})),
   Layer.provide(Wasi.layer()),
 );
 
@@ -255,6 +310,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
 import {
   fetchHttpClientLayer,
+  MemoryFileSystem,
   Network,
   TinyBrowser,
   WasmModule,
@@ -279,6 +335,7 @@ export default {
         ),
       ),
       Layer.provide(WebSocketFactory.layer(domWebSocket)),
+      Layer.provide(MemoryFileSystem.layer({})),
       Layer.provide(Wasi.layer()),
     );
     const runtime = ManagedRuntime.make(layer);
@@ -443,13 +500,15 @@ files, rootPathForId }`. `browser.getExtensions()` returns
 `"session"`; `source` is `"unpacked"`, `"archive"`, or `"webStore"`. The
 extension lives in the in-memory profile the embedder controls. An installed
 extension page is reachable at `chrome-extension://<id>/<page>` through
-`tab.navigate`. The wasm surface has no filesystem and no Web Store client, so
-it rejects WebDriver BiDi `extensionData` types `path`, `archivePath`, and
-`webStore` with `unsupported operation` naming the option and the surface; send
-`base64` or an in-memory file map instead. Install failures throw
-`ExtensionInstallError` with a `code` of `"missing-permissions"` (plus
-`missingPermissions` and `missingHostPermissions`), `"invalid-package"`, or
-`"persist"`.
+`tab.navigate`. WebDriver BiDi `webExtension.install` with `extensionData` type
+`path` reads the directory through the required `FileSystem.FileSystem`, so the
+host must be able to reach it. The wasm surface does not read extension
+archives or the Web Store, so `archivePath` and `webStore` are rejected with
+`unsupported operation` naming the option and the surface; send `base64` or an
+in-memory file map instead.
+Install failures throw `ExtensionInstallError` with a `code` of
+`"missing-permissions"` (plus `missingPermissions` and
+`missingHostPermissions`), `"invalid-package"`, or `"persist"`.
 
 ## Network
 
@@ -528,7 +587,7 @@ message codec from `packages/wasm/src/web-socket-relay.ts`.
 
 | Entry | Contents |
 | --- | --- |
-| `@tinybrowser/wasm` | Effect API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `ProxyWebSocket`, `Wasi`, and state conversion |
+| `@tinybrowser/wasm` | Effect API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `ProxyWebSocket`, `Wasi`, `MemoryFileSystem`, and state conversion |
 | `@tinybrowser/wasm/promise` | Promise API over one `ManagedRuntime`, plus `serveCdp` and `serveWebDriver` |
 | `@tinybrowser/wasm/wasi` | WASI shim and asset URLs |
 | `@tinybrowser/wasm/instantiate` | generated `instantiate` function |
@@ -549,6 +608,7 @@ fetch, a global, or a choice about the environment does not belong there.
 | Effect services and the engine step loop | [packages/wasm/src/driver.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/driver.ts) |
 | `HttpClient`-backed fetch and hop proxy | [packages/wasm/src/network.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/network.ts) |
 | Module loading layers | [packages/wasm/src/wasm-module.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/wasm-module.ts) |
+| In-memory `FileSystem` for protocol file reads | [packages/wasm/src/memory-file-system.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/memory-file-system.ts) |
 | Promise surface | [packages/wasm/src/promise/index.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/promise/index.ts) |
 | Minimal WASI shims | [packages/wasm/src/wasi.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/wasi.ts) |
 | Full project documentation and live demo | [tinybrowser.ericc.ch/#documentation](https://tinybrowser.ericc.ch/#documentation) |

@@ -32,6 +32,7 @@ export async function launchLiveBrowser(
     module: { bytes: Object.fromEntries(modules) },
     fetch: globalThis.fetch,
     webSocket: headerWebSocket,
+    files: {},
     ...options,
   });
 }

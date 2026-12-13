@@ -12,11 +12,15 @@ export type {
   DomRect,
   EngineExports,
   EngineProtocol,
+  ExtensionFiles,
+  ExtensionReadOutcome,
   FetchError,
   FetchHeader,
   FetchOutcome,
   FetchRequest,
   FetchResponse,
+  FileReadError,
+  FileReadOutcome,
   FrameEvent,
   FrameEventType,
   FrameInfo,
@@ -166,6 +170,8 @@ export {
   WasmModuleError,
 } from "./wasm-module.js";
 export type { WasmModuleService } from "./wasm-module.js";
+
+export { MemoryFileSystem } from "./memory-file-system.js";
 
 export { CdpAdapter, CdpSession } from "./cdp.js";
 export type { CdpAdapterHost } from "./cdp.js";

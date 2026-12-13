@@ -156,6 +156,7 @@ import { createTinyBrowser, headerWebSocket } from "@tinybrowser/wasm/promise"
 const browser = await createTinyBrowser({
   /* bytes, instantiate, fetch */
   webSocket: headerWebSocket,
+  files: {},
 })
 const tab = browser.createUserContext().createTab()
 const cdp = await Cdp.connect(browser.cdpSocket(tab.raw.owner()))

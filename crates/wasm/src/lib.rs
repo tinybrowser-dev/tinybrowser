@@ -1,6 +1,7 @@
 mod ax;
 mod browser_resource;
 mod context;
+mod host_files;
 mod host_transport;
 mod identity;
 mod input;

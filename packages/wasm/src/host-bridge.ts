@@ -1,7 +1,9 @@
 import type {
+  ExtensionReadOutcome,
   FetchError,
   FetchOutcome,
   FetchRequest,
+  FileReadOutcome,
   RawBrowser,
   WebSocketConnect,
   WebSocketLike,
@@ -14,6 +16,12 @@ export interface HostBridgeOptions {
   exchange: (request: FetchRequest) => Promise<FetchOutcome>;
   cancelExchange: (requestId: bigint) => void;
   webSocket: WebSocketConnect;
+  readFiles: (id: bigint, paths: readonly string[]) => Promise<FileReadOutcome>;
+  readExtension: (
+    id: bigint,
+    path: string,
+  ) => Promise<ExtensionReadOutcome>;
+  onLoopWake: () => void;
   onWake?: (owner: bigint) => void;
   onError: (error: unknown) => void;
 }
@@ -26,6 +34,9 @@ export class HostBridge {
   readonly #exchange: HostBridgeOptions["exchange"];
   readonly #cancelExchange: HostBridgeOptions["cancelExchange"];
   readonly #webSocket: HostBridgeOptions["webSocket"];
+  readonly #readFiles: HostBridgeOptions["readFiles"];
+  readonly #readExtension: HostBridgeOptions["readExtension"];
+  readonly #onLoopWake: HostBridgeOptions["onLoopWake"];
   readonly #onWake: ((owner: bigint) => void) | undefined;
   readonly #onError: (error: unknown) => void;
   readonly #owners = new Map<bigint, bigint>();
@@ -35,12 +46,16 @@ export class HostBridge {
     bigint,
     { socket: WebSocketLike; owner: bigint }
   >();
+  readonly #fileReads = new Set<bigint>();
   #engine: RawBrowser | undefined;
 
   constructor(options: HostBridgeOptions) {
     this.#exchange = options.exchange;
     this.#cancelExchange = options.cancelExchange;
     this.#webSocket = options.webSocket;
+    this.#readFiles = options.readFiles;
+    this.#readExtension = options.readExtension;
+    this.#onLoopWake = options.onLoopWake;
     this.#onWake = options.onWake;
     this.#onError = options.onError;
   }
@@ -196,6 +211,40 @@ export class HostBridge {
     this.#closeSocket(id, code, reason);
   };
 
+  // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
+  readonly readFiles = (id: bigint, paths: string[]): boolean => {
+    if (this.#engine === undefined) return false;
+    if (this.#fileReads.has(id)) return false;
+    this.#fileReads.add(id);
+    this.#readFiles(id, paths).then(
+      (outcome) => {
+        this.#settleFiles(id, outcome);
+      },
+      (error: unknown) => {
+        this.#fileReads.delete(id);
+        this.#onError(error);
+      },
+    );
+    return true;
+  };
+
+  // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+  readonly readExtensionDirectory = (id: bigint, path: string): boolean => {
+    if (this.#engine === undefined) return false;
+    if (this.#fileReads.has(id)) return false;
+    this.#fileReads.add(id);
+    this.#readExtension(id, path).then(
+      (outcome) => {
+        this.#settleExtension(id, outcome);
+      },
+      (error: unknown) => {
+        this.#fileReads.delete(id);
+        this.#onError(error);
+      },
+    );
+    return true;
+  };
+
   #closeSocket(id: bigint, code: number, reason: string): void {
     const entry = this.#sockets.get(id);
     if (entry === undefined) return;
@@ -209,6 +258,40 @@ export class HostBridge {
         entry.socket.close();
       }
     }
+  }
+
+  #settleFiles(id: bigint, outcome: FileReadOutcome): void {
+    this.#fileReads.delete(id);
+    const engine = this.#engine;
+    if (engine === undefined) {
+      this.#onError(new Error("file read settled before HostBridge.bind"));
+      return;
+    }
+    let accepted: boolean;
+    try {
+      accepted = engine.completeFileRead(id, outcome);
+    } catch (error) {
+      this.#onError(error);
+      return;
+    }
+    if (accepted) this.#onLoopWake();
+  }
+
+  #settleExtension(id: bigint, outcome: ExtensionReadOutcome): void {
+    this.#fileReads.delete(id);
+    const engine = this.#engine;
+    if (engine === undefined) {
+      this.#onError(new Error("extension read settled before HostBridge.bind"));
+      return;
+    }
+    let accepted: boolean;
+    try {
+      accepted = engine.completeExtensionRead(id, outcome);
+    } catch (error) {
+      this.#onError(error);
+      return;
+    }
+    if (accepted) this.#onLoopWake();
   }
 
   #completeSocket(id: bigint, owner: bigint, outcome: WebsocketOutcome): void {
@@ -262,6 +345,7 @@ export class HostBridge {
   }
 
   #wake(owner: bigint): void {
+    this.#onLoopWake();
     if (this.#onWake !== undefined) this.#onWake(owner);
   }
 

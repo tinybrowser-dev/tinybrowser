@@ -1,22 +1,18 @@
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use browser::{BrowserHandle, TabHandle, TabId};
-use cdp::{FileReadError, FileReader, Flow, Session, page_targets};
+use cdp::{Flow, Session, page_targets};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use webdriver::{
-    Connection, Core, Endpoint, ExtensionSourceError, ExtensionSourceFuture, ExtensionSources,
-    UploadFuture, Uploads,
-};
+use webdriver::{Connection, Core, Endpoint};
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
     GuestCdpSession, GuestWebdriverCore, WebdriverClassicResult, WebdriverHttpReply,
     WebdriverOutbound,
 };
+use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
 use crate::runtime;
 
@@ -66,36 +62,6 @@ pub(crate) fn cdp_json_list(browser: &BrowserHandle, ws_host: &str) -> String {
 
 pub(crate) fn cdp_json_protocol() -> String {
     json!({"version": {"major": "1", "minor": "3"}}).to_string()
-}
-
-struct HostFiles;
-
-impl FileReader for HostFiles {
-    fn read_files(
-        &self,
-        _paths: Vec<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, FileReadError>> + Send + '_>> {
-        Box::pin(async {
-            Err(FileReadError::Failed(
-                "the wasm host cannot read files".to_owned(),
-            ))
-        })
-    }
-
-    fn read_unpacked_extension(
-        &self,
-        _path: String,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<browser::ExtensionInstallSource, FileReadError>> + Send + '_,
-        >,
-    > {
-        Box::pin(async {
-            Err(FileReadError::Failed(
-                "the wasm host cannot read a directory".to_owned(),
-            ))
-        })
-    }
 }
 
 pub(crate) struct CdpSession {
@@ -150,6 +116,7 @@ impl CdpSession {
     pub(crate) fn new(
         browser: BrowserHandle,
         transport: Arc<HostTransport>,
+        files: HostFiles,
         target_tab: Option<u64>,
     ) -> Result<Self, String> {
         let tab: Option<TabHandle> = match target_tab {
@@ -160,7 +127,7 @@ impl CdpSession {
             ),
             None => None,
         };
-        let session = Session::new(browser, tab, Arc::new(HostFiles));
+        let session = Session::new(browser, tab, Arc::new(files));
         let (commands, receiver) = mpsc::unbounded_channel();
         let outbound = Arc::new(Mutex::new(Vec::new()));
         let task = rt::spawn(Self::drive(session, receiver, Arc::clone(&outbound)));
@@ -205,42 +172,6 @@ impl Endpoint for BaseUrlEndpoint {
     }
 }
 
-struct HostUploads;
-
-impl Uploads for HostUploads {
-    fn read(&self, _paths: Vec<String>) -> UploadFuture {
-        Box::pin(async { Err("the wasm host cannot read files".to_owned()) })
-    }
-}
-
-struct HostExtensions;
-
-impl ExtensionSources for HostExtensions {
-    fn read_directory(&self, _path: String) -> ExtensionSourceFuture {
-        Box::pin(async {
-            Err(ExtensionSourceError::Unsupported(
-                "webExtension.install extensionData type \"path\" needs a filesystem, which the wasm surface does not have; send type \"base64\" instead".to_owned(),
-            ))
-        })
-    }
-
-    fn read_archive(&self, _path: String) -> ExtensionSourceFuture {
-        Box::pin(async {
-            Err(ExtensionSourceError::Unsupported(
-                "webExtension.install extensionData type \"archivePath\" needs a filesystem, which the wasm surface does not have; send type \"base64\" instead".to_owned(),
-            ))
-        })
-    }
-
-    fn read_web_store(&self, _id: String) -> ExtensionSourceFuture {
-        Box::pin(async {
-            Err(ExtensionSourceError::Unsupported(
-                "webExtension.install extensionData type \"webStore\" is not supported by the wasm surface; send type \"base64\" instead".to_owned(),
-            ))
-        })
-    }
-}
-
 struct WebdriverState {
     connections: HashMap<u64, Connection>,
     next_connection: u64,
@@ -258,13 +189,14 @@ impl WebdriverCore {
     pub(crate) fn new(
         browser: BrowserHandle,
         transport: Arc<HostTransport>,
+        files: HostFiles,
         ws_base_url: Option<String>,
     ) -> Self {
         let core = Core::new(
             browser,
             Arc::new(BaseUrlEndpoint { base: ws_base_url }),
-            Arc::new(HostUploads),
-            Arc::new(HostExtensions),
+            Arc::new(files.clone()),
+            Arc::new(files),
         );
         Self {
             core: Arc::new(core),

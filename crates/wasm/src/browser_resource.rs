@@ -20,9 +20,11 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::bindings::tinybrowser::browser::types::{
-    ExtensionGrantLists, ExtensionMissingPermissions, WebsocketMessage, WebsocketOpen,
+    ExtensionFiles, ExtensionGrantLists, ExtensionMissingPermissions,
+    FileReadError as WireFileReadError, WebsocketMessage, WebsocketOpen,
 };
 use crate::context::UserContext;
+use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
 use crate::protocol::{CdpSession, WebdriverCore};
 use crate::runtime;
@@ -34,6 +36,7 @@ pub(crate) struct BrowserResource {
     browser: Option<Browser>,
     handle: BrowserHandle,
     transport: Arc<HostTransport>,
+    files: HostFiles,
 }
 
 impl BrowserResource {
@@ -252,6 +255,7 @@ impl GuestBrowser for BrowserResource {
             browser: Some(browser),
             handle,
             transport,
+            files: HostFiles::new(),
         })
     }
 
@@ -266,7 +270,12 @@ impl GuestBrowser for BrowserResource {
     }
 
     fn create_cdp_session(&self, target_tab: Option<u64>) -> Result<ExportCdpSession, String> {
-        let session = CdpSession::new(self.browser(), Arc::clone(&self.transport), target_tab)?;
+        let session = CdpSession::new(
+            self.browser(),
+            Arc::clone(&self.transport),
+            self.files.clone(),
+            target_tab,
+        )?;
         Ok(ExportCdpSession::new(session))
     }
 
@@ -274,7 +283,12 @@ impl GuestBrowser for BrowserResource {
         &self,
         ws_base_url: Option<String>,
     ) -> Result<ExportWebdriverCore, String> {
-        let core = WebdriverCore::new(self.browser(), Arc::clone(&self.transport), ws_base_url);
+        let core = WebdriverCore::new(
+            self.browser(),
+            Arc::clone(&self.transport),
+            self.files.clone(),
+            ws_base_url,
+        );
         Ok(ExportWebdriverCore::new(core))
     }
 
@@ -380,6 +394,32 @@ impl GuestBrowser for BrowserResource {
 
     fn complete_fetch(&self, id: u64, outcome: Result<FetchResponse, FetchError>) -> bool {
         if !self.transport.complete(id, outcome) {
+            return false;
+        }
+        let _ = runtime::pump();
+        true
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
+    fn complete_file_read(
+        &self,
+        id: u64,
+        outcome: Result<Vec<(String, Vec<u8>)>, WireFileReadError>,
+    ) -> bool {
+        if !self.files.complete_files(id, outcome) {
+            return false;
+        }
+        let _ = runtime::pump();
+        true
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    fn complete_extension_read(
+        &self,
+        id: u64,
+        outcome: Result<ExtensionFiles, WireFileReadError>,
+    ) -> bool {
+        if !self.files.complete_extension(id, outcome) {
             return false;
         }
         let _ = runtime::pump();

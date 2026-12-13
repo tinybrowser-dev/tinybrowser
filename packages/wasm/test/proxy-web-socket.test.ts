@@ -310,6 +310,10 @@ describe("ProxyWebSocket.layer", () => {
       exchange: () => Promise.reject(new Error("unexpected fetch")),
       cancelExchange: () => {},
       webSocket: connect,
+      readFiles: () => Promise.reject(new Error("the relay test reads no files")),
+      readExtension: () =>
+        Promise.reject(new Error("the relay test reads no extensions")),
+      onLoopWake: () => {},
       onError: (error) => {
         throw error;
       },

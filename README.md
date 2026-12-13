@@ -58,8 +58,9 @@ Archives for every platform are on
 ## WebAssembly
 
 `@tinybrowser/wasm` ships as a WASI Preview 2 component. You pass the
-component, the core module bytes, the WASI sinks, and the `fetch` the engine
-uses. Nothing reads the filesystem or a global on your behalf.
+component, the core module bytes, the WASI sinks, the `fetch` the engine uses,
+and the in-memory file map protocol file reads answer from. Nothing reads the
+filesystem or a global on your behalf.
 
 ```js
 import { readFile } from "node:fs/promises"
@@ -82,6 +83,7 @@ const browser = await createTinyBrowser({
   module: { bytes },
   fetch,
   webSocket: headerWebSocket,
+  files: {},
 })
 
 const tab = browser.createUserContext().createTab()
@@ -98,7 +100,8 @@ uses the DOM constructor and cannot set either header; an embedder that needs
 them supplies a factory that goes through its own relay.
 
 The same engine is available as Effect services: `TinyBrowser.layer`,
-`WasmModule`, `Network`, `WebSocketFactory`, and `Wasi`. The Promise entry is a
+`WasmModule`, `Network`, `WebSocketFactory`, `Wasi`, and Effect's
+`FileSystem.FileSystem` for protocol file reads. The Promise entry is a
 `ManagedRuntime` over that layer.
 
 The `waitUntil` modes and the full API are in

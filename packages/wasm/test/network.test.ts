@@ -726,6 +726,9 @@ describe("websocket handshake", () => {
       exchange: async () => okOutcome(),
       cancelExchange: () => {},
       webSocket: headerWebSocket,
+      readFiles: noFiles,
+      readExtension: noExtension,
+      onLoopWake: () => {},
       onError: rethrowBridgeError,
     });
     bridge.bind({
@@ -778,6 +781,14 @@ function okOutcome(): FetchOutcome {
   };
 }
 
+function noFiles(): Promise<never> {
+  return Promise.reject(new Error("the network tests read no files"));
+}
+
+function noExtension(): Promise<never> {
+  return Promise.reject(new Error("the network tests read no extensions"));
+}
+
 function rethrowBridgeError(error: unknown): never {
   throw error;
 }
@@ -796,6 +807,9 @@ async function boundBridge(
     exchange,
     cancelExchange,
     webSocket: headerWebSocket,
+    readFiles: noFiles,
+    readExtension: noExtension,
+    onLoopWake: () => {},
     ...(onWake === undefined ? {} : { onWake }),
     onError,
   });

@@ -49,6 +49,7 @@ async function launchBrowser() {
     module: { bytes: Object.fromEntries(modules) },
     fetch: globalThis.fetch,
     webSocket: headerWebSocket,
+    files: {},
   })
 }
 

@@ -1,6 +1,7 @@
 import type { Socket as EffectSocket } from "effect/socket/Socket";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
@@ -21,6 +22,7 @@ import { createCdpSocket } from "./cdp-socket.js";
 import { createBidiSocket } from "./bidi-socket.js";
 import { BrowserDisposedError, DomNodeError, resourceDispose } from "./types.js";
 import { Network } from "./network.js";
+import { readExtensionDirectory, readFiles } from "./file-reads.js";
 import { WasmModule } from "./wasm-module.js";
 import { Wasi } from "./wasi.js";
 import { stepLoop } from "./step-loop.js";
@@ -34,8 +36,10 @@ import type {
   DomRect,
   EngineExports,
   EngineProtocol,
+  ExtensionReadOutcome,
   FetchHeader,
   FetchOutcome,
+  FileReadOutcome,
   FrameEvent,
   FrameInfo,
   Identity,
@@ -1942,7 +1946,7 @@ export class TinyBrowserService extends Context.Service<
   ): Layer.Layer<
     TinyBrowserService,
     TinyBrowserError,
-    WasmModule | Network | Wasi | WebSocketFactory
+    WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
   > {
     return Layer.effect(
       TinyBrowserService,
@@ -1956,6 +1960,7 @@ export class TinyBrowserService extends Context.Service<
         const networkService = yield* Network;
         const webSocket = yield* WebSocketFactory;
         const wasiService = yield* Wasi;
+        const fileSystem = yield* FileSystem.FileSystem;
         const moduleContext = yield* Effect.context<WasmModule>();
 
         const loadModule = (
@@ -1991,6 +1996,12 @@ export class TinyBrowserService extends Context.Service<
 
         const fetches = yield* FiberMap.make<bigint, FetchOutcome>();
         const runFetch = yield* FiberMap.runtimePromise(fetches)<Network>();
+        const fileReads = yield* FiberMap.make<bigint, FileReadOutcome>();
+        const runFileRead =
+          yield* FiberMap.runtimePromise(fileReads)<FileSystem.FileSystem>();
+        const directoryReads = yield* FiberMap.make<bigint, ExtensionReadOutcome>();
+        const runDirectoryRead =
+          yield* FiberMap.runtimePromise(directoryReads)<FileSystem.FileSystem>();
         const bridgeErrors = yield* FiberSet.make<void>();
         const runBridgeError = yield* FiberSet.runtime(bridgeErrors)();
 
@@ -2002,9 +2013,14 @@ export class TinyBrowserService extends Context.Service<
             if (Option.isSome(fiber)) fiber.value.interruptUnsafe();
           },
           webSocket,
+          readFiles: (id, paths) => runFileRead(id, readFiles(paths)),
+          readExtension: (id, path) =>
+            runDirectoryRead(id, readExtensionDirectory(path)),
+          onLoopWake: () => {
+            Queue.offerUnsafe(loopWake, undefined);
+          },
           onWake: (owner) => {
             wakeups.wake(owner);
-            Queue.offerUnsafe(loopWake, undefined);
             options.onWake?.(owner);
           },
           onError:
@@ -2022,6 +2038,8 @@ export class TinyBrowserService extends Context.Service<
             startWebsocket: bridge.startWebsocket,
             sendWebsocket: bridge.sendWebsocket,
             closeWebsocket: bridge.closeWebsocket,
+            readFiles: bridge.readFiles,
+            readExtensionDirectory: bridge.readExtensionDirectory,
             userPrompt: (
               frame: bigint,
               kind: PromptKind,

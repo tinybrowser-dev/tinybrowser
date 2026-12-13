@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 
 import {
+  MemoryFileSystem,
   Network,
   TinyBrowser,
   WasmModule,
@@ -74,6 +75,7 @@ export interface CreateBrowserOptions
   extends Omit<TinyBrowserOptions, "instantiate"> {
   network?: NetworkService;
   webSocket?: WebSocketConnect;
+  files?: Readonly<Record<string, Uint8Array>>;
 }
 
 const runtimes: Array<{ dispose(): Promise<void> }> = [];
@@ -88,12 +90,13 @@ export async function launchBrowser(
   instantiate: Instantiate,
   options: CreateBrowserOptions = {},
 ): Promise<TinyBrowser> {
-  const { network, webSocket, ...engineOptions } = options;
+  const { network, webSocket, files, ...engineOptions } = options;
   const engine: TinyBrowserOptions = { instantiate, ...engineOptions };
   const layer = TinyBrowser.layer(engine).pipe(
     Layer.provide(WasmModule.layerLoader(unusedModuleLoader)),
     Layer.provide(Layer.succeed(Network, network ?? immediateNetwork())),
     Layer.provide(WebSocketFactory.layer(webSocket ?? headerWebSocket)),
+    Layer.provide(MemoryFileSystem.layer(files ?? {})),
     Layer.provide(Wasi.layer()),
   );
   const runtime = ManagedRuntime.make(layer);

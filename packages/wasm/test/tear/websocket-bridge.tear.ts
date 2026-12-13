@@ -91,6 +91,14 @@ class RecordingEngine implements RawBrowser {
     throw new Error("the tear socket model does not register fonts");
   }
 
+  completeFileRead(_id: bigint, _outcome: unknown): boolean {
+    throw new Error("the tear socket model does not read files");
+  }
+
+  completeExtensionRead(_id: bigint, _outcome: unknown): boolean {
+    throw new Error("the tear socket model does not read an extension");
+  }
+
   completeFetch(_id: bigint, _outcome: FetchOutcome): boolean {
     throw new Error("the tear socket model does not fetch");
   }
@@ -192,6 +200,10 @@ function openBridge(): SocketApp {
     },
     webSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
     cancelExchange: () => undefined,
+    readFiles: () => Promise.reject(new Error("the tear socket model reads no files")),
+    readExtension: () =>
+      Promise.reject(new Error("the tear socket model reads no extensions")),
+    onLoopWake: () => {},
     onWake: (owner) => {
       wakes.push(Number(owner));
     },

@@ -96,6 +96,25 @@ export type WebsocketOutcome =
   | { tag: "ok"; val: WebsocketOpen }
   | { tag: "err"; val: FetchError };
 
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
+export type FileReadError =
+  | { tag: "not-found"; val: string }
+  | { tag: "failed"; val: string };
+
+export type FileReadOutcome =
+  | { tag: "ok"; val: Array<[string, Uint8Array]> }
+  | { tag: "err"; val: FileReadError };
+
+// https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+export interface ExtensionFiles {
+  files: Array<[string, Uint8Array]>;
+  rootPathForId: string;
+}
+
+export type ExtensionReadOutcome =
+  | { tag: "ok"; val: ExtensionFiles }
+  | { tag: "err"; val: FileReadError };
+
 export interface PromptRequest {
   frame: bigint;
   kind: PromptKind;
@@ -596,6 +615,8 @@ export interface RawBrowser extends Partial<Disposable> {
   extensionActionView(id: string, tab?: bigint): RawExtensionAction;
   registerFont(data: Uint8Array): number;
   completeFetch(id: bigint, outcome: FetchOutcome): boolean;
+  completeFileRead(id: bigint, outcome: FileReadOutcome): boolean;
+  completeExtensionRead(id: bigint, outcome: ExtensionReadOutcome): boolean;
   completeWebsocket(id: bigint, outcome: WebsocketOutcome): boolean;
   receiveWebsocket(id: bigint, message: WebsocketMessage): boolean;
   closedWebsocket(
