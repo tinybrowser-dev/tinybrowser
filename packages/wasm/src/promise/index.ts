@@ -53,10 +53,14 @@ export async function createTinyBrowser(
   );
   const runtime = ManagedRuntime.make(layer);
   const close = (): Promise<void> => runtime.dispose();
+  const dispose = (): void => {
+    void close();
+  };
   try {
     const browser = await runtime.runPromise(TinyBrowserService);
     return Object.assign(browser, {
       close,
+      [Symbol.dispose]: dispose,
       [Symbol.asyncDispose]: close,
     }) as TinyBrowserPromise;
   } catch (error) {

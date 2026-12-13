@@ -106,14 +106,14 @@ export function buildHttpRequest(
     headers.push([header.name, header.value]);
   }
 
-  const built = HttpClientRequest.modify(HttpClientRequest.empty, {
+  const base = HttpClientRequest.modify(HttpClientRequest.empty, {
     method: request.method as HttpMethod,
     url,
-    headers,
     ...(request.body === undefined
       ? {}
       : { body: HttpBody.raw(request.body.slice()) }),
   });
+  const built = HttpClientRequest.setHeaders(base, headers);
   requestMetadata.set(built, metadataFor(request));
   return built;
 }
@@ -549,7 +549,9 @@ export function makeProxyHttpClient(
         );
       }
       const hop = hopRequest(original, endpoint, headers, body);
-      const response = yield* client.execute(hop);
+      const response = yield* client
+        .execute(hop)
+        .pipe(Effect.provideService(HttpClient.TracerPropagationEnabled, false));
       if (response.status < 200 || response.status >= 300) {
         return yield* Effect.fail(
           proxyFailure(

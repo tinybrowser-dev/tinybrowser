@@ -175,6 +175,28 @@ describe("network", () => {
     expect([...sent.keys()].sort()).toEqual(["accept", "cookie"]);
   });
 
+  test("keeps the page Content-Type on a request with a body", async () => {
+    let init: RequestInit | undefined;
+    await exchange(
+      {},
+      async (_url, next) => {
+        init = next;
+        return new Response("ok");
+      },
+      makeRequest({
+        method: "POST",
+        headers: [{ name: "content-type", value: "text/plain;charset=UTF-8" }],
+        body: encoder.encode("hi"),
+      }),
+      new AbortController().signal,
+    );
+
+    const sent = new Headers(init?.headers);
+    expect(sent.get("content-type")).toBe("text/plain;charset=UTF-8");
+    expect(sent.has("content-length")).toBe(false);
+    expect(init?.body).toEqual(encoder.encode("hi"));
+  });
+
   test("strips content encoding and length and keeps unjoined Set-Cookie", async () => {
     const outcome = await exchange(
       {},
@@ -428,6 +450,36 @@ describe("proxy network", () => {
         new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "connect" });
+  });
+
+  test("does not propagate trace headers into the hop request", async () => {
+    let init: RequestInit | undefined;
+    const client = ProxyHttpClient.layer({
+      endpoint: "https://proxy.example/hop",
+    }).pipe(
+      Layer.provide(
+        fetchHttpClientLayer(async (_url, next) => {
+          init = next;
+          return new Response(
+            encodeHopFrame(
+              { status: 200, http2: false, headers: [] },
+              new Uint8Array(0),
+            ),
+            { headers: { "content-type": "application/octet-stream" } },
+          );
+        }),
+      ),
+    );
+    const layer = Network.layer().pipe(Layer.provide(client));
+    await Effect.runPromise(
+      Effect.flatMap(Network, (network) =>
+        network.exchange(makeRequest(), new AbortController().signal),
+      ).pipe(Effect.withSpan("proxy-test"), Effect.provide(layer)),
+    );
+    const sent = new Headers(init?.headers);
+    expect(sent.get("content-type")).toBe("application/json");
+    expect(sent.has("b3")).toBe(false);
+    expect(sent.has("traceparent")).toBe(false);
   });
 
   test("maps a proxy HTTP failure to connect", async () => {
