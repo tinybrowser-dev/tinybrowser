@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use crate::fixture::{
-    Fixture, TestServer, attach, attach_target, evaluate, load_page, ok, open_page,
+    Fixture, TestServer, attach, attach_target, evaluate, load_page, ok, open_page, poll_until,
     renderer_children,
 };
 use serde_json::{Value, json};
@@ -1220,8 +1220,7 @@ fn capture_screenshot_paints_a_srcdoc_iframe() {
         )
         .expect("setup");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let pixel = loop {
+    let pixel = poll_until("the srcdoc document's red body", || {
         let shot = client
             .call("Page.captureScreenshot", &json!({}), Some(&session))
             .expect("screenshot");
@@ -1229,11 +1228,8 @@ fn capture_screenshot_paints_a_srcdoc_iframe() {
         let (width, _, pixels) = decode_rgba(&base64_decode(data));
         let offset = ((50 * width + 100) * 4) as usize;
         let pixel: [u8; 4] = pixels[offset..offset + 4].try_into().expect("one pixel");
-        if pixel == [200, 0, 0, 255] || Instant::now() >= deadline {
-            break pixel;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        (pixel == [200, 0, 0, 255]).then_some(pixel)
+    });
     assert_eq!(
         pixel,
         [200, 0, 0, 255],

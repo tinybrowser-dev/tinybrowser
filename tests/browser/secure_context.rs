@@ -1,9 +1,11 @@
 use std::fmt::Write as _;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::fixture::{Fixture, TestServer, attach, evaluate, ok, open_page, server, wait_for_load};
+use crate::fixture::{
+    Fixture, TestServer, attach, evaluate, ok, open_page, poll_until, server, wait_for_load,
+};
 
 fn data_url(markup: &str) -> String {
     let mut url = String::from("data:text/html,");
@@ -39,15 +41,10 @@ const SELF_REPORT: &str = "[
 ].join(',')";
 
 fn wait_for(client: &mut cdp::Client, session: &str, expression: &str, expected: &Value) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until(expression, || {
         let value = evaluate(client, session, expression);
-        if &value == expected {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "{expression}: {value}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        (&value == expected).then_some(value)
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts

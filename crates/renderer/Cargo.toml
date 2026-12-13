@@ -151,4 +151,5 @@ brotli = "9"
 webidl-bindgen = { path = "../webidl-bindgen" }
 
 [dev-dependencies]
+test-support = { workspace = true }
 webidl-bindgen = { path = "../webidl-bindgen" }

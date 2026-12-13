@@ -1,9 +1,9 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page};
+use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until};
 
 fn wait_for_value(
     client: &mut cdp::Client,
@@ -11,18 +11,9 @@ fn wait_for_value(
     expression: &str,
     expected: &serde_json::Value,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let value = evaluate(client, session, expression);
-        if value == *expected {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{expression} never became {expected}: last value {value}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    poll_until(expression, || {
+        (evaluate(client, session, expression) == *expected).then_some(())
+    });
 }
 
 fn joint_history_page() -> (TestServer, cdp::Client, String, crate::fixture::Fixture) {

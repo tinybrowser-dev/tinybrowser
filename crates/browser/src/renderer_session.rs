@@ -1732,6 +1732,7 @@ fn publish(
 mod tests {
     use super::*;
     use renderer::{RemoteValue, ResponseHead, ScriptSource, TabState};
+    use test_support::wait_until;
     use url::Url;
 
     struct NullHost;
@@ -1937,15 +1938,10 @@ mod tests {
             &mut sink,
         );
         pump_until_idle(&mut session, &mut sink);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let worker = loop {
+        let worker = wait_until("a started worker", Duration::from_secs(10), || {
             pump_until_idle(&mut session, &mut sink);
-            if let Some(worker) = started.get() {
-                break worker;
-            }
-            assert!(Instant::now() < deadline, "no worker started");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+            started.get()
+        });
         assert!(session.handle(
             Some(Frame::Call {
                 id: RequestId::new(request),
@@ -1964,14 +1960,10 @@ mod tests {
             !answered.get(),
             "a worker script must not answer on the renderer thread"
         );
-        loop {
+        wait_until("the worker script reply", Duration::from_secs(10), || {
             pump_until_idle(&mut session, &mut sink);
-            if answered.get() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the worker reply never arrived");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+            answered.get().then_some(())
+        });
         drop(sink);
         assert_string_reply(&out, request, "w42");
     }

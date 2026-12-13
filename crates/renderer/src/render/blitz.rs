@@ -528,7 +528,8 @@ mod tests {
     use kurbo::RoundedRect;
     use std::io::{Read, Write};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use test_support::wait_until;
 
     #[test]
     fn linear_gradient_paints_endpoints() {
@@ -587,35 +588,35 @@ mod tests {
         );
         let document = blitz_html::HtmlDocument::from_html(&html, config);
         let mut base: blitz_dom::BaseDocument = document.into();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            base.resolve(0.0);
-            base.handle_messages();
-            while let Ok((fetch, handler)) = rx.try_recv() {
-                let mut stream =
-                    std::net::TcpStream::connect(("127.0.0.1", port)).expect("css server");
-                let request = format!(
-                    "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-                    fetch.request.url.path()
-                );
-                stream.write_all(request.as_bytes()).expect("css request");
-                let mut response = Vec::new();
-                stream.read_to_end(&mut response).expect("css body");
-                let body = response
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map_or_default(|index| response[index + 4..].to_vec());
-                handler.bytes(
-                    fetch.request.url.as_str().to_owned(),
-                    blitz_traits::net::Bytes::from(body),
-                );
-            }
-            base.handle_messages();
-            if resolve_frame(&mut base, &rx) || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(
+            "the linked stylesheet frame",
+            Duration::from_secs(10),
+            || {
+                base.resolve(0.0);
+                base.handle_messages();
+                while let Ok((fetch, handler)) = rx.try_recv() {
+                    let mut stream =
+                        std::net::TcpStream::connect(("127.0.0.1", port)).expect("css server");
+                    let request = format!(
+                        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                        fetch.request.url.path()
+                    );
+                    stream.write_all(request.as_bytes()).expect("css request");
+                    let mut response = Vec::new();
+                    stream.read_to_end(&mut response).expect("css body");
+                    let body = response
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map_or_default(|index| response[index + 4..].to_vec());
+                    handler.bytes(
+                        fetch.request.url.as_str().to_owned(),
+                        blitz_traits::net::Bytes::from(body),
+                    );
+                }
+                base.handle_messages();
+                resolve_frame(&mut base, &rx).then_some(())
+            },
+        );
         let image = paint(&mut base, 200, 120, 1.0, false).expect("blitz render");
         let middle = &image.data[((60 * 200 + 100) * 4) as usize..][..4];
         assert!(

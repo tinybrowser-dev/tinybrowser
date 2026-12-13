@@ -4,7 +4,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fixture::{BidiSocket, Fixture, PIXEL, TestServer, bidi_call, ok, renderer_children};
+use crate::fixture::{
+    BidiSocket, Fixture, PIXEL, TestServer, bidi_call, ok, poll_until, renderer_children,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
@@ -41,50 +43,44 @@ struct HttpResponse {
 
 fn send(addr: &str, method: &str, path: &str, body: Option<&str>) -> HttpResponse {
     let payload = body.unwrap_or("");
-    let mut last_error = None;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        match TcpStream::connect(addr) {
-            Ok(mut stream) => {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .expect("read timeout is settable");
-                let req = format!(
-                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
-                );
-                stream.write_all(req.as_bytes()).expect("write");
-                let mut buf = Vec::new();
-                stream.read_to_end(&mut buf).expect("read");
-                let split = buf
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .expect("http header terminator");
-                let head = String::from_utf8_lossy(&buf[..split]);
-                let mut lines = head.split("\r\n");
-                let status = lines
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .and_then(|code| code.parse().ok())
-                    .expect("status line");
-                let content_type = lines.find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-type")
-                        .then(|| value.trim().to_owned())
-                });
-                return HttpResponse {
-                    status,
-                    content_type,
-                    body: buf[split + 4..].to_vec(),
-                };
-            }
-            Err(error) => {
-                last_error = Some(error);
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-    panic!("webdriver not reachable: {last_error:?}");
+    test_support::wait_until(
+        "the webdriver socket to accept",
+        Duration::from_secs(5),
+        || {
+            let mut stream = TcpStream::connect(addr).ok()?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("read timeout is settable");
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(req.as_bytes()).expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).expect("read");
+            let split = buf
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("http header terminator");
+            let head = String::from_utf8_lossy(&buf[..split]);
+            let mut lines = head.split("\r\n");
+            let status = lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse().ok())
+                .expect("status line");
+            let content_type = lines.find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-type")
+                    .then(|| value.trim().to_owned())
+            });
+            Some(HttpResponse {
+                status,
+                content_type,
+                body: buf[split + 4..].to_vec(),
+            })
+        },
+    )
 }
 
 fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Value {
@@ -186,23 +182,15 @@ fn an_https_child_of_an_insecure_parent_is_not_a_secure_context() {
         &format!("http://example.test:{}/", parent.address().port()),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until("the https child to report its bit", || {
         let reported = request(
             &addr,
             "POST",
             &format!("/session/{id}/execute/sync"),
             Some(r#"{"script":"return window.__child ?? 'pending'","args":[]}"#),
         );
-        if reported["value"] == json!("false") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the https child never reported its bit: {reported}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+        (reported["value"] == json!("false")).then_some(())
+    });
 }
 
 #[test]
@@ -694,40 +682,27 @@ fn a_script_popup_is_a_switchable_window_handle() {
 }
 
 fn wait_for_handles(addr: &str, id: &str, count: usize) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let reply = request(addr, "GET", &format!("/session/{id}/window/handles"), None);
-        let handles: Vec<String> = reply["value"].as_array().map_or_default(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        });
-        if handles.len() == count {
-            return handles;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the session never had {count} window handles: {reply}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    poll_until(
+        &format!("the session to have {count} window handles"),
+        || {
+            let reply = request(addr, "GET", &format!("/session/{id}/window/handles"), None);
+            let handles: Vec<String> = reply["value"].as_array().map_or_default(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+            (handles.len() == count).then_some(handles)
+        },
+    )
 }
 
 fn wait_for_url(addr: &str, id: &str, expected: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until(&format!("the current window to reach {expected}"), || {
         let reply = request(addr, "GET", &format!("/session/{id}/url"), None);
-        if reply["value"] == json!(expected) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the current window never reached {expected}: {reply}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+        (reply["value"] == json!(expected)).then_some(())
+    });
 }
 
 const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
@@ -1901,73 +1876,63 @@ impl Bidi {
     }
 
     async fn child_context(&mut self, root: &str) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let tree = self
-                .ok(
-                    "browsingContext.getTree",
-                    json!({"root": root, "maxDepth": 1}),
-                )
-                .await;
-            if let Some(context) = tree["contexts"][0]["children"]
-                .as_array()
-                .and_then(|children| children.first())
-                .and_then(|child| child["context"].as_str())
-            {
-                return context.to_owned();
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the iframe never appeared: {tree}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        test_support::wait_until_async(
+            "the iframe to appear",
+            Duration::from_secs(10),
+            async || {
+                let tree = self
+                    .ok(
+                        "browsingContext.getTree",
+                        json!({"root": root, "maxDepth": 1}),
+                    )
+                    .await;
+                tree["contexts"][0]["children"]
+                    .as_array()
+                    .and_then(|children| children.first())
+                    .and_then(|child| child["context"].as_str())
+                    .map(str::to_owned)
+            },
+        )
+        .await
     }
 
     async fn second_top_level_context(&mut self, root: &str) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
+        test_support::wait_until_async("the popup to appear", Duration::from_secs(10), async || {
             let tree = self.ok("browsingContext.getTree", json!({})).await;
-            if let Some(context) = tree["contexts"].as_array().and_then(|contexts| {
-                contexts
-                    .iter()
-                    .filter_map(|info| info["context"].as_str())
-                    .find(|context| *context != root)
-            }) {
-                return context.to_owned();
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the popup never appeared: {tree}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+            tree["contexts"]
+                .as_array()
+                .and_then(|contexts| {
+                    contexts
+                        .iter()
+                        .filter_map(|info| info["context"].as_str())
+                        .find(|context| *context != root)
+                })
+                .map(str::to_owned)
+        })
+        .await
     }
 
     async fn wait_for_value(&mut self, context: &str, expression: &str, expected: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let value = self
-                .ok(
-                    "script.evaluate",
-                    json!({
-                        "expression": expression,
-                        "target": {"context": context},
-                        "awaitPromise": false,
-                        "resultOwnership": "none",
-                    }),
-                )
-                .await["result"]["value"]
-                .clone();
-            if value == json!(expected) {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{context}: {expression} never became {expected}: last {value}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        test_support::wait_until_async(
+            &format!("{context}: {expression} to become {expected}"),
+            Duration::from_secs(10),
+            async || {
+                let value = self
+                    .ok(
+                        "script.evaluate",
+                        json!({
+                            "expression": expression,
+                            "target": {"context": context},
+                            "awaitPromise": false,
+                            "resultOwnership": "none",
+                        }),
+                    )
+                    .await["result"]["value"]
+                    .clone();
+                (value == json!(expected)).then_some(())
+            },
+        )
+        .await;
     }
 
     async fn open_tab(&mut self, user_context: &str, url: &str) -> String {
@@ -2074,29 +2039,28 @@ fn bidi_lists_and_evaluates_in_an_extension_service_worker_realm() {
     );
     bidi_runtime().block_on(async {
         let mut bidi = Bidi::connect(&addr).await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let realm = loop {
-            let realms = bidi
-                .ok("script.getRealms", json!({"type": "service-worker"}))
-                .await;
-            if let Some(realm) = realms["realms"]
-                .as_array()
-                .and_then(|realms| realms.first())
-                .and_then(|info| info["realm"].as_str())
-            {
-                assert_eq!(
-                    realms["realms"][0]["type"],
-                    json!("service-worker"),
-                    "{realms}"
-                );
-                break realm.to_owned();
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the extension service worker never appeared: {realms}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        let realm = test_support::wait_until_async(
+            "the extension service worker realm",
+            Duration::from_secs(10),
+            async || {
+                let realms = bidi
+                    .ok("script.getRealms", json!({"type": "service-worker"}))
+                    .await;
+                let realm = realms["realms"]
+                    .as_array()
+                    .and_then(|realms| realms.first())
+                    .and_then(|info| info["realm"].as_str());
+                realm.map(|realm| {
+                    assert_eq!(
+                        realms["realms"][0]["type"],
+                        json!("service-worker"),
+                        "{realms}"
+                    );
+                    realm.to_owned()
+                })
+            },
+        )
+        .await;
         let evaluated = bidi
             .ok(
                 "script.evaluate",
@@ -2553,18 +2517,19 @@ fn bidi_a_worker_awaiting_a_promise_settles_when_the_page_terminates_it() {
         bidi.subscribe(&["script.realmDestroyed"]).await;
         let context = bidi.context().await;
         bidi.navigate(&context, page).await;
-        let worker_info = loop {
-            let realms = bidi
-                .ok("script.getRealms", json!({"type": "dedicated-worker"}))
-                .await;
-            if let Some(info) = realms["realms"]
-                .as_array()
-                .and_then(|realms| realms.first().cloned())
-            {
-                break info;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        let worker_info = test_support::wait_until_async(
+            "the dedicated worker realm",
+            Duration::from_secs(10),
+            async || {
+                let realms = bidi
+                    .ok("script.getRealms", json!({"type": "dedicated-worker"}))
+                    .await;
+                realms["realms"]
+                    .as_array()
+                    .and_then(|realms| realms.first().cloned())
+            },
+        )
+        .await;
         let worker = worker_info["realm"].as_str().expect("realm").to_owned();
         assert_eq!(
             worker_info["type"],

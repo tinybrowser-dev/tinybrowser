@@ -13,24 +13,52 @@ files:
   - examples/**/*.rs
   - build.rs
 ignores:
+  - crates/test-support/src/lib.rs
   - crates/net/tests/net/websocket.rs
-  - crates/rt/src/local.rs
   - crates/net/tests/net/send_loopback.rs
-  - crates/browser/src/**
+  - crates/rt/src/local.rs
+  - crates/browser/src/link.rs
+  - crates/browser/src/link/embedded.rs
+  - crates/browser/src/network.rs
   - crates/cdp/src/core/session.rs
-  - crates/renderer/src/**
-  - tests/browser/**
+  - crates/renderer/src/engine/mod.rs
+  - crates/renderer/src/engine/rendering.rs
+  - tests/browser/fixture.rs
+  - tests/browser/daemon.rs
+  - tests/browser/window.rs
+  - tests/browser/history.rs
+  - tests/browser/webdriver.rs
+  - tests/browser/private_network.rs
+  - tests/browser/fonts.rs
+  - tests/browser/images.rs
+  - tests/browser/crossorigin.rs
+  - tests/browser/renderer_process.rs
+  - tests/browser/pseudo_attributes.rs
   - tools/wpt-harness/src/engine.rs
   - tools/wpt-harness/src/sidecar.rs
 metadata:
   ignore-reasons:
+    crates/test-support/src/lib.rs: "holds wait_until and wait_until_async, the only polling sleeps"
     crates/net/tests/net/websocket.rs: "the fake server stalls the handshake on purpose; the sleep is the stall under test, not a wait"
+    crates/net/tests/net/send_loopback.rs: "fake servers and proxies stall on purpose so the client's timeout fires"
     crates/rt/src/local.rs: "the test checks timer order against the real monotonic clock, so real time has to pass"
-    crates/net/tests/net/send_loopback.rs: "loopback network tests poll the peer; a readiness event is a follow-up"
-    crates/browser/src/**: "host unit tests pump the renderer session and pace fake peers"
-    crates/cdp/src/core/session.rs: "the test lets an evaluated timer settle before it navigates"
-    crates/renderer/src/**: "engine unit tests drain the cooperative worker loop"
-    tests/browser/**: "the integration suite drives a real browser process and polls it through the protocol"
+    crates/browser/src/link.rs: "fake body producers and kill threads stall on purpose so the wait, not its bound, is what returns"
+    crates/browser/src/link/embedded.rs: "waits out the service-worker idle timer and lets a busy script start before the tab closes"
+    crates/browser/src/network.rs: "fake peers hold a stream open and idle a keep-alive close on purpose"
+    crates/cdp/src/core/session.rs: "the evaluated timer must settle in real time before the navigation replaces the document"
+    crates/renderer/src/engine/mod.rs: "CSS animation events and the worker-event window need real time to pass"
+    crates/renderer/src/engine/rendering.rs: "an animation frame timestamp is sampled on the real clock"
+    tests/browser/fixture.rs: "the fake server paces a configured response delay and the CLI reap loop must kill on timeout"
+    tests/browser/daemon.rs: "asserts that a blocked and a stopped daemon have not moved after real time passes"
+    tests/browser/window.rs: "asserts that no popup or refresh request appears after real time passes"
+    tests/browser/history.rs: "asserts that a failed child navigation leaves the joint history alone after real time passes"
+    tests/browser/webdriver.rs: "lets a pending evaluate register before the navigation ends it"
+    tests/browser/private_network.rs: "asserts that a refused cross-site hop is never dialled after real time passes"
+    tests/browser/fonts.rs: "asserts that font loading does not resolve while the fetch is in flight"
+    tests/browser/images.rs: "asserts that no second load or error fires after the first one arrives"
+    tests/browser/crossorigin.rs: "asserts that an unchanged referrer policy does not restart the request"
+    tests/browser/renderer_process.rs: "lets an infinite script start and asserts that nothing happened after real time passes"
+    tests/browser/pseudo_attributes.rs: "asserts that the released stylesheet never takes effect"
     tools/wpt-harness/src/engine.rs: "the test asserts that real time moves the clock, so the sleep is its subject"
     tools/wpt-harness/src/sidecar.rs: "paces a fake HTTP body, not a synchronization wait"
 rule:

@@ -349,15 +349,8 @@ fn answer(
     let _ = stream.write_all(&response.render(&head, cors));
 }
 
-pub(crate) fn poll_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(answer) = probe() {
-            return answer;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+pub(crate) fn poll_until<T>(what: &str, probe: impl FnMut() -> Option<T>) -> T {
+    test_support::wait_until(what, Duration::from_secs(10), probe)
 }
 
 pub(crate) fn pid_alive(pid: u32) -> bool {
@@ -621,16 +614,11 @@ impl Fixture {
 
     pub fn wait_json(&self) -> serde_json::Value {
         let path = self.runtime.join("tinybrowser/default/daemon.json");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(text) = std::fs::read_to_string(&path)
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-            {
-                return value;
-            }
-            assert!(Instant::now() < deadline, "daemon.json missing");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        test_support::wait_until("daemon.json to appear", Duration::from_secs(5), || {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+        })
     }
 
     pub fn endpoint(&self) -> std::net::SocketAddr {

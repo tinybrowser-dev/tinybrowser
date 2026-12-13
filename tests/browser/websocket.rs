@@ -7,7 +7,9 @@ use base64::Engine as _;
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
 
-use crate::fixture::{Fixture, TestServer, evaluate, load_page, ok, open_page, redirect, server};
+use crate::fixture::{
+    Fixture, TestServer, evaluate, load_page, ok, open_page, poll_until, redirect, server,
+};
 
 const PAGE: &str = r"<!doctype html><body>
 <script>
@@ -40,20 +42,14 @@ fn a_redirected_handshake_fires_error_then_close_1006() {
     );
 
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(10);
-    let events = loop {
+    let events = poll_until("the redirected handshake to fail the socket", || {
         let reported = evaluate(&mut client, &session, "window.__events");
-        let events: Vec<serde_json::Value> =
-            serde_json::from_value(reported.clone()).unwrap_or_default();
-        if events.iter().any(|event| event[0] == json!("close")) {
-            break events;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "a redirected handshake never failed the socket: {reported}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+        let events: Vec<serde_json::Value> = serde_json::from_value(reported).unwrap_or_default();
+        events
+            .iter()
+            .any(|event| event[0] == json!("close"))
+            .then_some(events)
+    });
 
     assert_eq!(
         events,
@@ -168,25 +164,16 @@ fn localhost_page(port: u16) -> String {
 fn wait_for_events(
     client: &mut cdp::Client,
     session: &str,
-    deadline: Duration,
+    timeout: Duration,
 ) -> Vec<serde_json::Value> {
-    let started = Instant::now();
-    loop {
+    test_support::wait_until("the socket to open or fail", timeout, || {
         let reported = evaluate(client, session, "window.__events");
-        let events: Vec<serde_json::Value> =
-            serde_json::from_value(reported.clone()).unwrap_or_default();
-        if events
+        let events: Vec<serde_json::Value> = serde_json::from_value(reported).unwrap_or_default();
+        events
             .iter()
             .any(|event| event[0] == json!("open") || event[0] == json!("close"))
-        {
-            return events;
-        }
-        assert!(
-            started.elapsed() < deadline,
-            "the socket never opened or failed: {reported}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+            .then_some(events)
+    })
 }
 
 // https://www.rfc-editor.org/rfc/rfc6761#section-6.3

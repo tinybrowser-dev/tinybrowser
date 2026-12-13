@@ -2512,6 +2512,7 @@ mod tests {
     use crate::js::{SharedJsRuntime, SharedRuntime, Stop};
     use crate::protocol::{BrowserServices, FrameId, PolicyContainer, SandboxFlags};
     use crate::test_services::NullServices;
+    use test_support::wait_until;
 
     #[test]
     fn deadline_encoding_round_trips_and_reserves_sentinel() {
@@ -2588,24 +2589,19 @@ mod tests {
             service_worker: None,
         });
 
-        let wait_started = Instant::now();
-        while !started.load(Ordering::Acquire) {
-            assert!(
-                wait_started.elapsed() < Duration::from_secs(2),
-                "worker did not start script dial"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        wait_until(
+            "the worker to start its script dial",
+            Duration::from_secs(2),
+            || started.load(Ordering::Acquire).then_some(()),
+        );
 
         let terminate_started = Instant::now();
         dir.terminate(id);
-        while !cancelled.load(Ordering::Acquire) {
-            assert!(
-                terminate_started.elapsed() < Duration::from_secs(2),
-                "terminate did not cancel in-flight script dial"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        wait_until(
+            "terminate to cancel the in-flight script dial",
+            Duration::from_secs(2),
+            || cancelled.load(Ordering::Acquire).then_some(()),
+        );
         assert!(terminate_started.elapsed() < Duration::from_secs(2));
         assert!(!dir.is_live(id));
     }

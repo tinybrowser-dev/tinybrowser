@@ -685,15 +685,11 @@ fn start_browser_mcp(
         .expect("spawn the Browser MCP daemon");
     fixture.append_child(daemon);
     let info = mcp_state.join(format!("daemon-{port}.json"));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !info.is_file() {
-        assert!(
-            Instant::now() < deadline,
-            "the Browser MCP daemon never wrote {}",
-            info.display()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    test_support::wait_until(
+        &format!("the Browser MCP daemon to write {}", info.display()),
+        Duration::from_secs(15),
+        || info.is_file().then_some(()),
+    );
     let mut mcp = Command::new("node")
         .arg(&paths.package)
         .args(["--port", &port.to_string()])
@@ -722,40 +718,31 @@ fn start_browser_mcp(
 }
 
 fn wait_for_popup_text(client: &mut cdp::Client, popup: &str, needle: &str, failure: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+    test_support::wait_until(failure, Duration::from_secs(30), || {
         let text = evaluate(client, popup, "document.body.innerText");
         let text = text.as_str().unwrap_or_default();
-        if text.contains(needle) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{failure}: {text}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        text.contains(needle).then_some(())
+    });
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — the popup speaks to the worker, which owns the pairing state.
 fn pair_browser_mcp(client: &mut cdp::Client, id: &str, port: u16) {
     let popup_url = format!("chrome-extension://{id}/popup.html");
     let popup = load_page(client, &popup_url, Duration::from_secs(10));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let reply = evaluate(
-            client,
-            &popup,
-            &format!(
-                "chrome.runtime.sendMessage({{browserControl: 'setRelayPort', input: {{port: {port}}}}}).then(reply => JSON.stringify(reply)).catch(error => 'error: ' + error.message)"
-            ),
-        );
-        if reply == json!("{\"ok\":true}") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the popup could not point the extension at port {port}: {reply}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    test_support::wait_until(
+        &format!("the popup to point the extension at port {port}"),
+        Duration::from_secs(30),
+        || {
+            let reply = evaluate(
+                client,
+                &popup,
+                &format!(
+                    "chrome.runtime.sendMessage({{browserControl: 'setRelayPort', input: {{port: {port}}}}}).then(reply => JSON.stringify(reply)).catch(error => 'error: ' + error.message)"
+                ),
+            );
+            (reply == json!("{\"ok\":true}")).then_some(())
+        },
+    );
     wait_for_popup_text(
         client,
         &popup,
@@ -3413,37 +3400,30 @@ fn service_worker_targets(client: &mut cdp::Client) -> Vec<String> {
 }
 
 fn wait_for_service_worker(client: &mut cdp::Client, url: Option<&str>, message: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until(message, || {
         let targets = service_worker_targets(client);
         let matched = url.map_or(targets.is_empty(), |url| {
             targets.iter().any(|target| target == url)
         });
-        if matched {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{message}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        matched.then_some(())
+    });
 }
 
 fn wait_for_title(client: &mut cdp::Client, session: &str, prefix: &str) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until(&format!("the page to report {prefix}"), || {
         let title = evaluate(client, session, "document.title");
         if let Some(raw) = title.as_str()
             && let Some(rest) = raw.strip_prefix(prefix)
         {
-            return serde_json::from_str(rest).expect("title JSON");
+            return Some(serde_json::from_str(rest).expect("title JSON"));
         }
         if let Some(raw) = title.as_str()
             && let Some(error) = raw.strip_prefix("error:")
         {
             panic!("page reported {error}");
         }
-        assert!(Instant::now() < deadline, "page never reported {prefix}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        None
+    })
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — install registers the manifest worker, an event wakes it after the idle stop, and its listener set survives the restart
@@ -3481,23 +3461,20 @@ fn the_background_service_worker_runs_answers_messages_and_restarts() {
 
     wait_for_service_worker(&mut client, None, "the worker never stopped");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let alarms = evaluate(
-            &mut client,
-            &session,
-            "chrome.storage.local.get({alarms: 0, lastAlarm: null})",
-        );
-        if alarms["alarms"] == json!(1) {
-            assert_eq!(alarms["lastAlarm"], json!("wake"));
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the alarm never woke the worker: {alarms}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    test_support::wait_until(
+        "the alarm to wake the worker",
+        Duration::from_secs(10),
+        || {
+            let alarms = evaluate(
+                &mut client,
+                &session,
+                "chrome.storage.local.get({alarms: 0, lastAlarm: null})",
+            );
+            (alarms["alarms"] == json!(1)).then(|| {
+                assert_eq!(alarms["lastAlarm"], json!("wake"));
+            })
+        },
+    );
 
     wait_for_service_worker(&mut client, None, "the worker never stopped again");
 
@@ -3527,22 +3504,18 @@ fn the_background_service_worker_runs_answers_messages_and_restarts() {
         &format!("chrome-extension://{id}/probe.html"),
         Duration::from_secs(10),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let startups = evaluate(
-            &mut client,
-            &probe,
-            "chrome.storage.local.get({startups: 0})",
-        );
-        if startups["startups"] == json!(1) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the profile start never woke the worker for onStartup: {startups}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    test_support::wait_until(
+        "the profile start to wake the worker for onStartup",
+        Duration::from_secs(10),
+        || {
+            let startups = evaluate(
+                &mut client,
+                &probe,
+                "chrome.storage.local.get({startups: 0})",
+            );
+            (startups["startups"] == json!(1)).then_some(())
+        },
+    );
 }
 
 const CONTENT_START_SCRIPT: &str = r"(() => {
@@ -6173,11 +6146,15 @@ fn opencode_browse_pairs_and_drives_a_page_through_mcp() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     fixture.append_child(serve.spawn().expect("browse serve starts"));
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the browse relay never listened");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    test_support::wait_until(
+        "the browse relay to listen",
+        Duration::from_secs(60),
+        || {
+            std::net::TcpStream::connect(("127.0.0.1", port))
+                .is_ok()
+                .then_some(())
+        },
+    );
 
     let pair = BrowseLines::spawn(&binary, &["pair", "--wait-seconds", "180"], &home, port);
     let code = pair.wait_for("Pairing code: ", Duration::from_secs(90));

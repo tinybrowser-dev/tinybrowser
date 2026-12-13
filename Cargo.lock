@@ -317,6 +317,7 @@ dependencies = [
  "serde",
  "serde_json",
  "service-workers",
+ "test-support",
  "thiserror",
  "tokio",
  "url",
@@ -3199,6 +3200,7 @@ dependencies = [
  "stylo_taffy",
  "stylo_traits",
  "svgtypes",
+ "test-support",
  "tiny-skia",
  "tokio",
  "url",
@@ -4022,6 +4024,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-support"
+version = "0.0.20"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "textwrap"
 version = "0.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4105,6 +4114,7 @@ dependencies = [
  "serde_json",
  "server",
  "sha1",
+ "test-support",
  "thiserror",
  "tokio",
  "tokio-tungstenite",

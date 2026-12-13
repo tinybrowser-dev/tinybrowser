@@ -22,6 +22,7 @@ members = [
     "crates/secure-context",
     "crates/server",
     "crates/service-workers",
+    "crates/test-support",
     "crates/web-origin",
     "crates/webstorage",
     "crates/wasm",
@@ -59,6 +60,7 @@ wpt-report = { path = "tools/wpt-report" }
 secure-context = { path = "crates/secure-context" }
 server = { path = "crates/server" }
 service-workers = { path = "crates/service-workers" }
+test-support = { path = "crates/test-support" }
 webdriver = { path = "crates/webdriver" }
 web-origin = { path = "crates/web-origin" }
 webstorage = { path = "crates/webstorage" }
@@ -137,6 +139,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 tokio-tungstenite = "0.30"
 # The screenshot tests decode the CDP PNG to assert pixels.
 png = "0.18"
+test-support = { workspace = true }
 
 # ─── Lints ────────────────────────────────────────────────────────────────────
 # Strict (not strict-strict): `all` is error, `pedantic`/`cargo` are warnings.

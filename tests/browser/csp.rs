@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, server};
+use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until, server};
 
 const PAGE: &str = r"<!doctype html><body>
 <script>
@@ -32,20 +32,12 @@ fn a_violation_names_the_page_script_that_triggered_it() {
     let page = format!("http://{origin}/page.html");
     let (_fixture, mut client, session) = open_page("tinybrowser-csp-source", &page);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let violations = loop {
+    let violations = poll_until("a CSP violation", || {
         let reported = evaluate(&mut client, &session, "window.__violations");
         let violations: Vec<Vec<serde_json::Value>> =
-            serde_json::from_value(reported.clone()).unwrap_or_default();
-        if !violations.is_empty() {
-            break violations;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no violation was reported: {reported}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
+            serde_json::from_value(reported).unwrap_or_default();
+        (!violations.is_empty()).then_some(violations)
+    });
 
     let [source_file, line_number, column_number] = &violations[0][..] else {
         panic!("a violation carries sourceFile, lineNumber, columnNumber: {violations:?}");

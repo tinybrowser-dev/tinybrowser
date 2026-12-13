@@ -4070,6 +4070,7 @@ mod messaging_tests {
     use super::{Engine, EngineGroup, FrameId, Mount, ResponseHead};
     use crate::test_services::{HeldScripts, ManualClock, NullServices, ServiceWorkerHostEvent};
     use std::sync::Arc;
+    use test_support::wait_until;
     use url::Url;
 
     fn engine() -> Engine {
@@ -4113,18 +4114,14 @@ mod messaging_tests {
     }
 
     fn drain_until(engine: &mut Engine, mut done: impl FnMut(&mut Engine) -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            if done(engine) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the cooperative worker made no progress"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_until(
+            "the cooperative worker to make progress",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                done(engine).then_some(())
+            },
+        );
     }
 
     fn evaluate(engine: &mut Engine, source: &str) -> String {
@@ -4416,16 +4413,17 @@ mod messaging_tests {
                 ",
             )
             .expect("start");
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            let _ready = engine.drain_ready();
-            let done = engine
-                .eval_in(FrameId::MAIN, "window.__idb !== null")
-                .expect("probe");
-            if done == "true" {
-                break;
-            }
-        }
+        wait_until(
+            "the IndexedDB script to set window.__idb",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                let done = engine
+                    .eval_in(FrameId::MAIN, "window.__idb !== null")
+                    .expect("probe");
+                (done == "true").then_some(())
+            },
+        );
         assert_eq!(
             engine
                 .eval_in(FrameId::MAIN, "String(window.__idb)")
@@ -4519,16 +4517,17 @@ mod messaging_tests {
                 ",
             )
             .expect("start");
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            let _ready = engine.drain_ready();
-            let done = engine
-                .eval_in(FrameId::MAIN, "window.__guards !== null")
-                .expect("probe");
-            if done == "true" {
-                break;
-            }
-        }
+        wait_until(
+            "the IndexedDB guard script to set window.__guards",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                let done = engine
+                    .eval_in(FrameId::MAIN, "window.__guards !== null")
+                    .expect("probe");
+                (done == "true").then_some(())
+            },
+        );
         assert_eq!(
             engine
                 .eval_in(FrameId::MAIN, "String(window.__guards)")
@@ -5325,26 +5324,24 @@ mod messaging_tests {
     }
 
     fn next_worker_event(engine: &mut Engine) -> (FrameId, crate::protocol::BrowserEvent) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            let found = engine
-                .take_browser_events()
-                .expect("events")
-                .into_iter()
-                .find(|(_, event)| {
-                    matches!(
-                        event,
-                        crate::protocol::BrowserEvent::WorkerStarted(_)
-                            | crate::protocol::BrowserEvent::WorkerStopped { .. }
-                    )
-                });
-            if let Some(event) = found {
-                return event;
-            }
-            assert!(std::time::Instant::now() < deadline, "no worker event");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_until(
+            "a worker browser event",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine
+                    .take_browser_events()
+                    .expect("events")
+                    .into_iter()
+                    .find(|(_, event)| {
+                        matches!(
+                            event,
+                            crate::protocol::BrowserEvent::WorkerStarted(_)
+                                | crate::protocol::BrowserEvent::WorkerStopped { .. }
+                        )
+                    })
+            },
+        )
     }
 
     fn start_worker_script(
@@ -5360,23 +5357,18 @@ mod messaging_tests {
             crate::ScriptSource::Browser(source),
             None,
         )?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            if let Some((_, result)) = engine
-                .take_worker_script_results()
-                .into_iter()
-                .find(|(reply, _)| *reply == id)
-            {
-                return result;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(crate::TabError::Script(
-                    crate::protocol::ScriptFailure::Interrupted,
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let (_, result) = wait_until(
+            "the worker script result",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine
+                    .take_worker_script_results()
+                    .into_iter()
+                    .find(|(reply, _)| *reply == id)
+            },
+        );
+        result
     }
 
     fn worker_events_for(
@@ -5580,18 +5572,14 @@ mod messaging_tests {
             "2",
             "the renderer main thread keeps running while the worker awaits its timer"
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            if engine.settle_js_waiters().contains(&1) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the worker promise never settled"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_until(
+            "the worker promise to settle",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine.settle_js_waiters().contains(&1).then_some(())
+            },
+        );
         assert_eq!(
             start_worker_script(&mut engine, worker, "self.answer").expect("worker script"),
             crate::RemoteValue::Number(42.0),
@@ -5637,18 +5625,14 @@ mod messaging_tests {
         engine
             .eval_in(FrameId::MAIN, "w.terminate()")
             .expect("terminate");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            if engine.settle_js_waiters().contains(&7) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "a terminated worker left its waiter hanging"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_until(
+            "a terminated worker to settle its waiter",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine.settle_js_waiters().contains(&7).then_some(())
+            },
+        );
         assert!(
             start_worker_script(&mut engine, worker, "1").is_err(),
             "a stopped worker runs no script"
@@ -7599,24 +7583,20 @@ mod messaging_tests {
         engine
             .start_service_worker_execute(id, worker, crate::ScriptSource::Browser(source), None)
             .expect("start service worker script");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let _ready = engine.drain_ready();
-            if let Some((_, result)) = engine
-                .take_worker_script_results()
-                .into_iter()
-                .find(|(reply, _)| *reply == id)
-            {
-                return match result.expect("service worker script") {
-                    crate::RemoteValue::String(text) => text,
-                    other => panic!("expected a string, got {other:?}"),
-                };
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the service worker script did not settle"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+        let (_, result) = wait_until(
+            "the service worker script result",
+            std::time::Duration::from_secs(10),
+            || {
+                let _ready = engine.drain_ready();
+                engine
+                    .take_worker_script_results()
+                    .into_iter()
+                    .find(|(reply, _)| *reply == id)
+            },
+        );
+        match result.expect("service worker script") {
+            crate::RemoteValue::String(text) => text,
+            other => panic!("expected a string, got {other:?}"),
         }
     }
 }

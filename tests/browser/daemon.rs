@@ -2,7 +2,8 @@
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use crate::fixture::{Fixture, pid_alive};
 
@@ -67,25 +68,16 @@ fn killed_daemon_is_replaced() {
     let _status = fixture.children()[0].wait().expect("reap daemon");
 
     let second_id = fixture.spawn_daemon();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let info = loop {
-        if let Ok(text) =
-            std::fs::read_to_string(fixture.runtime().join("tinybrowser/default/daemon.json"))
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-            && value["pid"].as_u64() == Some(u64::from(second_id))
-        {
-            break value;
-        }
+    let info = crate::fixture::poll_until("the replacement daemon registration", || {
         assert!(
             pid_alive(second_id),
             "the second daemon exited instead of replacing the killed one"
         );
-        assert!(
-            Instant::now() < deadline,
-            "killed daemon's registration stayed"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+        std::fs::read_to_string(fixture.runtime().join("tinybrowser/default/daemon.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .filter(|value| value["pid"].as_u64() == Some(u64::from(second_id)))
+    });
     assert!(info["port"].as_u64().expect("port") > 1);
 }
 
@@ -94,8 +86,7 @@ fn overlapping_daemons_share_one_endpoint() {
     let mut fixture = Fixture::new("tinybrowser-daemon");
     let first_id = fixture.spawn_daemon();
     let second_id = fixture.spawn_daemon();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let winner_pid = loop {
+    let winner_pid = crate::fixture::poll_until("one overlapping daemon to exit", || {
         let first_exited = fixture.children()[0]
             .try_wait()
             .expect("first wait")
@@ -105,18 +96,12 @@ fn overlapping_daemons_share_one_endpoint() {
             .expect("second wait")
             .is_some();
         match (first_exited, second_exited) {
-            (true, false) => break second_id,
-            (false, true) => break first_id,
+            (true, false) => Some(second_id),
+            (false, true) => Some(first_id),
             (true, true) => panic!("both overlapping daemons exited"),
-            (false, false) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "one overlapping daemon must exit"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            (false, false) => None,
         }
-    };
+    });
     let info = fixture.wait_json();
     assert_eq!(info["pid"].as_u64().expect("pid"), u64::from(winner_pid));
     assert!(pid_alive(winner_pid));
@@ -142,14 +127,9 @@ fn daemon_json(fixture: &Fixture) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn wait_for_pid_exit(pid: u32, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while pid_alive(pid) {
-        assert!(
-            Instant::now() < deadline,
-            "process {pid} outlived its stop deadline"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    test_support::wait_until(&format!("process {pid} to exit"), timeout, || {
+        (!pid_alive(pid)).then_some(())
+    });
 }
 
 #[cfg(target_os = "linux")]

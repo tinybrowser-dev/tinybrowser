@@ -1,10 +1,10 @@
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::json;
 
-use crate::fixture::{Fixture, TestServer, attach, evaluate, ok, open_page, server};
+use crate::fixture::{Fixture, TestServer, attach, evaluate, ok, open_page, poll_until, server};
 
 fn open_popup(
     page_host: &str,
@@ -275,28 +275,15 @@ fn wait_for_value(
     expression: &str,
     expected: &serde_json::Value,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if &evaluate(client, session, expression) == expected {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{expression} never became true");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    poll_until(expression, || {
+        (&evaluate(client, session, expression) == expected).then_some(())
+    });
 }
 
 fn wait_for_answers(client: &mut cdp::Client, session: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if evaluate(client, session, "window.__answers.length") == json!(3) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the sandboxed frames never reported"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    poll_until("the sandboxed frames to report", || {
+        (evaluate(client, session, "window.__answers.length") == json!(3)).then_some(())
+    });
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
@@ -1084,18 +1071,9 @@ fn target_count(client: &mut cdp::Client) -> usize {
 }
 
 fn wait_for_targets(client: &mut cdp::Client, expected: usize) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if target_count(client) == expected {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the browser never had {expected} targets (saw {})",
-            target_count(client)
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    poll_until(&format!("the browser to have {expected} targets"), || {
+        (target_count(client) == expected).then_some(())
+    });
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts

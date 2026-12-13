@@ -61,34 +61,22 @@ fn daemon_pid(fixture: &Fixture) -> u32 {
 }
 
 fn wait_for_renderers(daemon: u32, expect_empty: bool, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let children = renderer_children(daemon);
-        if children.is_empty() == expect_empty {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "renderer children still {}: {children:?}",
-            if expect_empty { "present" } else { "missing" }
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    test_support::wait_until(
+        &format!(
+            "the renderer children to be {}",
+            if expect_empty { "absent" } else { "present" }
+        ),
+        timeout,
+        || (renderer_children(daemon).is_empty() == expect_empty).then_some(()),
+    );
 }
 
 fn wait_for_renderer_count(daemon: u32, expected: usize, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if renderer_children(daemon).len() == expected {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "renderer count never reached {expected}: {:?}",
-            renderer_children(daemon)
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    test_support::wait_until(
+        &format!("the renderer count to reach {expected}"),
+        timeout,
+        || (renderer_children(daemon).len() == expected).then_some(()),
+    );
 }
 
 fn target_ids(client: &mut cdp::Client) -> Vec<String> {
@@ -214,18 +202,14 @@ fn aborted_tab_releases_its_assignment() {
     runner.join().expect("runner");
 
     let path = fixture.data().join("tinybrowser/logs/default.log");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        if text.contains("assignment released") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "aborted coordinator never released its assignment: {text}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    test_support::wait_until(
+        "the aborted coordinator to release its assignment",
+        Duration::from_secs(5),
+        || {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            text.contains("assignment released").then_some(())
+        },
+    );
 }
 
 #[test]
@@ -357,18 +341,14 @@ fn post_message_to_a_busy_tab_does_not_block_the_sender() {
     );
 
     let path = fixture.data().join("tinybrowser/logs/default.log");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        if text.contains("window message queued for tab") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "delivery never reached the mailbox: {text}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    test_support::wait_until(
+        "delivery to reach the mailbox",
+        Duration::from_secs(5),
+        || {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            text.contains("window message queued for tab").then_some(())
+        },
+    );
 
     assert_eq!(eval(&mut client, &sender, "2+2").unwrap(), "4");
 
@@ -440,18 +420,14 @@ fn window_messages_are_limited_to_related_tabs() {
         "true"
     );
     eval(&mut client, &sender, "window.__peer.postMessage('ping')").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        if text.contains("window message queued") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "related delivery never reached the mailbox: {text}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    test_support::wait_until(
+        "the related delivery to reach the mailbox",
+        Duration::from_secs(5),
+        || {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            text.contains("window message queued").then_some(())
+        },
+    );
 }
 
 #[test]
@@ -551,22 +527,11 @@ fn renderers_exit_when_the_daemon_is_killed() {
         .expect("kill");
     assert!(killed.success(), "SIGKILL daemon");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let alive: Vec<u32> = renderers
-            .iter()
-            .copied()
-            .filter(|pid| pid_alive(*pid))
-            .collect();
-        if alive.is_empty() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "renderers outlived their daemon: {alive:?}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    test_support::wait_until(
+        "the renderers to exit with their daemon",
+        Duration::from_secs(5),
+        || (!renderers.iter().any(|pid| pid_alive(*pid))).then_some(()),
+    );
 }
 
 #[test]
@@ -578,26 +543,13 @@ fn log_level_reaches_the_daemon_file() {
     let created = create(&mut client);
 
     let path = fixture.data().join("tinybrowser/logs/default.log");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut text = String::new();
-    loop {
-        if let Ok(read) = std::fs::read_to_string(&path)
-            && read.contains(" DEBUG daemon ")
-            && read.contains(" INFO renderer ready")
-        {
-            text = read;
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "incomplete daemon log at {}: {text}",
-            path.display()
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        text.contains(" INFO renderer ready"),
-        "renderer ready record missing"
+    test_support::wait_until(
+        "the daemon log to record the renderer ready",
+        Duration::from_secs(5),
+        || {
+            let read = std::fs::read_to_string(&path).ok()?;
+            (read.contains(" DEBUG daemon ") && read.contains(" INFO renderer ready")).then_some(())
+        },
     );
     close(&mut client, &created);
 }
