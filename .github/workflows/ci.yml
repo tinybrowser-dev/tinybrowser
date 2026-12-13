@@ -159,17 +159,28 @@ jobs:
         run: bun run check:ci
 
   lint:
-    name: lint (idl, comments, js, python)
+    name: lint (idl, comments, js, python, deps)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          submodules: build
+          sccache: "false"
+          cache: lint
       - name: WPT submodule (shallow)
         run: git submodule update --init --depth 1 third_party/wpt
       - uses: astral-sh/setup-uv@v10.3.3
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Cargo tool cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/tinybrowser/cargo-tools
+          key: cargo-tools-${{ runner.os }}-${{ hashFiles('tools/check') }}
+          restore-keys: cargo-tools-${{ runner.os }}-
       - name: Lint gate
         run: tools/check lint
 

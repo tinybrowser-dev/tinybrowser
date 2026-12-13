@@ -31,16 +31,13 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tz-syste
 markup5ever = { workspace = true }
 net = { workspace = true }
 parley = { version = "0.14", default-features = false, features = ["libm"] }
-percent-encoding = "2"
 rt = { workspace = true }
-secure-context = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 service-workers = { workspace = true }
 style = { package = "stylo", version = "0.25.0" }
 style_traits = { package = "stylo_traits", version = "0.25.0" }
 url = { version = "2", features = ["serde"] }
 webstorage = { workspace = true }
-xml5ever = { workspace = true }
 
 [dev-dependencies]
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }

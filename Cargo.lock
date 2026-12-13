@@ -847,10 +847,8 @@ dependencies = [
  "markup5ever",
  "net",
  "parley",
- "percent-encoding",
  "postcard",
  "rt",
- "secure-context",
  "serde",
  "serde_json",
  "service-workers",
@@ -858,7 +856,6 @@ dependencies = [
  "stylo_traits",
  "url",
  "webstorage",
- "xml5ever",
 ]
 
 [[package]]

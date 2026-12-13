@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Workspace checks: WebIDL freshness, comments, clippy, JS syntax + oxlint,
-# Python stack, AddressSanitizer, and optional Valgrind.
+# Workspace checks: WebIDL freshness, comments, clippy, unused dependencies, JS
+# syntax + oxlint, Python stack, AddressSanitizer, and optional Valgrind.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -36,6 +36,27 @@ run_rust() {
 }
 
 OXLINT_PIN="oxlint@1.89.0"
+CARGO_SHEAR_PIN="1.14.1"
+
+# Pinned cargo subcommands install into a per-version root under the user cache
+# so a local run and a CI run reuse the compile. cargo runs from a directory
+# outside the workspace because `.cargo/config.toml` enables `build-std`, which
+# would rebuild std for the tool.
+TOOLS_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/tinybrowser/cargo-tools"
+TOOLS_WORKDIR="${TMPDIR:-/tmp}/tinybrowser-cargo-tools-build"
+
+pinned_cargo_tool() {
+  local name="$1" version="$2" root binary
+  root="$TOOLS_CACHE/$name-$version"
+  binary="$root/bin/$name"
+  if [[ ! -x "$binary" ]]; then
+    mkdir -p "$TOOLS_WORKDIR"
+    echo "$name: installing $version" >&2
+    run_tool bash -c 'cd "$1" || exit; shift; exec "$@"' _ "$TOOLS_WORKDIR" \
+      cargo install --root "$root" --version "$version" --locked "$name"
+  fi
+  printf '%s\n' "$binary"
+}
 
 run_js() {
   if ! command -v node >/dev/null 2>&1; then
@@ -331,6 +352,17 @@ run_env_guard() {
   return "$status"
 }
 
+run_unused_dependencies() {
+  local shear
+  shear="$(pinned_cargo_tool cargo-shear "$CARGO_SHEAR_PIN")"
+  if ! "$shear"; then
+    echo "unused dependencies: remove the dependency from Cargo.toml; a verified false positive goes in [workspace.metadata.cargo-shear] ignored with a comment naming why" >&2
+    return 1
+  fi
+  echo "unused dependencies: none"
+  return 0
+}
+
 run_build() {
   run_rust
   run_tool python3 tools/wpt/cli.py selftest
@@ -348,6 +380,7 @@ run_lint() {
   run_optional_argument_guard
   run_driver_eval_guard
   run_env_guard
+  run_unused_dependencies
   run_comments
   run_js
   run_py
