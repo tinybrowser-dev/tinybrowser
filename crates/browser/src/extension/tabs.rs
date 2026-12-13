@@ -50,21 +50,20 @@ impl TabsService<'_> {
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-getZoom — this embedder has no zoom control, so every document renders at the default factor.
     fn get_zoom(&self, caller: &ExtensionCaller, tab_id: Option<i64>) -> ExtensionApiReply {
-        match tab_id {
-            Some(tab_id) => match self.lookup(tab_id) {
-                Some(_) => ExtensionApiReply::Value(StructuredValue::Number(1.0)),
-                None => no_tab(tab_id),
-            },
-            None => {
-                let context = self.caller_context(caller);
-                match self.registry.active_tab(&context) {
-                    Some(_) => ExtensionApiReply::Value(StructuredValue::Number(1.0)),
-                    None => ExtensionApiReply::Error {
-                        message: "No active web contents to read a zoom factor from".to_owned(),
-                    },
-                }
+        if let Some(tab_id) = tab_id {
+            if self.lookup(tab_id).is_none() {
+                return no_tab(tab_id);
             }
+        } else if self
+            .registry
+            .active_tab(&self.caller_context(caller))
+            .is_none()
+        {
+            return ExtensionApiReply::Error {
+                message: "No active web contents to read a zoom factor from".to_owned(),
+            };
         }
+        ExtensionApiReply::Value(StructuredValue::Number(1.0))
     }
 
     fn get(&self, caller: &ExtensionCaller, tab_id: i64) -> ExtensionApiReply {
