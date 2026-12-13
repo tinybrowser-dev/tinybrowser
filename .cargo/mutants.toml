@@ -1,0 +1,29 @@
+# Mutation testing covers our own Rust logic judged by our own tests. WPT
+# covers dom, renderer, cookies, web-origin, secure-context, webstorage and
+# service-workers; cdp and webdriver have their own suites; extensions and dnr
+# are covered by tools/extension-tests. Those crates are out of scope.
+examine_globs = [
+  "crates/browser/src/**",
+  "crates/rt/src/**",
+  "crates/net/src/**",
+  "crates/dial/src/**",
+  "crates/logging/src/**",
+  "crates/server/src/**",
+  "crates/webidl-bindgen/src/**",
+]
+
+# The extension API host is exercised by tools/extension-tests, not by the
+# browser crate's own tests, so its mutants would only report that suite's
+# coverage.
+exclude_globs = [
+  "crates/browser/src/extension/**",
+]
+
+# https://mutants.rs/config-file.html
+additional_cargo_test_args = ["--all-targets"]
+build_timeout_multiplier = 2.0
+cap_lints = true
+minimum_test_timeout = 60.0
+sharding = "round-robin"
+test_workspace = false
+timeout_multiplier = 2.0
