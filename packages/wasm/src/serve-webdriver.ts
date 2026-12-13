@@ -158,7 +158,15 @@ function serveBidi(
   request: HttpServerRequest.HttpServerRequest,
   sessionId: string | undefined,
 ): Effect.Effect<Response.HttpServerResponse, never, Scope.Scope> {
-  if (sessionId !== undefined && !state.core.hasSession(sessionId)) {
+  let known = true;
+  try {
+    known = sessionId === undefined || state.core.hasSession(sessionId);
+  } catch {
+    return Effect.succeed(
+      textResponse(500, "internal server error", NO_CACHE),
+    );
+  }
+  if (!known) {
     return Effect.succeed(
       jsonResponse(
         404,
@@ -180,7 +188,12 @@ function serveBidi(
     if (peer === null) {
       return textResponse(500, "internal server error", NO_CACHE);
     }
-    const connectionId = state.core.openBidi(sessionId);
+    let connectionId: string;
+    try {
+      connectionId = state.core.openBidi(sessionId);
+    } catch {
+      return textResponse(500, "internal server error", NO_CACHE);
+    }
     const sink = yield* makeServeSink;
     const bidi: Socket.Socket = makeServeSocket(sink, (text) => {
       state.core.handleBidi(connectionId, text);

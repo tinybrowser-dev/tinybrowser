@@ -75,7 +75,13 @@ function endpoint(state: CdpRouteState, value: () => unknown): CdpHandler {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return Effect.succeed(methodNotAllowed("GET,HEAD"));
     }
-    return Effect.succeed(jsonResponse(200, value()));
+    let body: unknown;
+    try {
+      body = value();
+    } catch {
+      return Effect.succeed(textResponse(500, "internal server error"));
+    }
+    return Effect.succeed(jsonResponse(200, body));
   });
 }
 
