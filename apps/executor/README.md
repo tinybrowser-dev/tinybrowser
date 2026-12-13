@@ -194,8 +194,10 @@ executor apps deploy --app <app-id> --organization <org> --commit <new-commit>
 After a deploy, start a new `execute` session so the agent discovers the new
 tools.
 
-Do not deploy this app until `@tinybrowser/wasm@0.0.20` is on npm. The local
-proof for this milestone is `bun test` plus the TypeScript check above.
+Do not deploy this app until the published `@tinybrowser/wasm` ships the Effect
+entry (`TinyBrowser.layer`, `makeNetwork`, `makeFetchHttpClient`); 0.0.20 has
+the removed `/workers` loaders. The local proof for this milestone is `bun test`
+plus the TypeScript check above.
 
 ## Packaged skill
 
