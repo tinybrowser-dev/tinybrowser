@@ -51,7 +51,7 @@ const CommandMessage = Schema.fromJsonString(
   }),
 )
 
-export const failCdpTransport = (method: string, cause: unknown): CdpError =>
+const failCdpTransport = (method: string, cause: unknown): CdpError =>
   new CdpError({ code: -32700, message: messageOf(cause), method })
 
 export const decodeCdpResult = decodeValue<CdpError>(failCdpTransport)

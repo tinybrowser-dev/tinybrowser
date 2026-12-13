@@ -55,7 +55,7 @@ const CommandMessage = Schema.fromJsonString(
   }),
 )
 
-export const failBidiTransport = (method: string, cause: unknown): BidiTransportError =>
+const failBidiTransport = (method: string, cause: unknown): BidiTransportError =>
   new BidiTransportError({ method, message: messageOf(cause) })
 
 export const decodeBidiResult = decodeValue<BidiError>(failBidiTransport)

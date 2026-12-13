@@ -10,20 +10,20 @@ import type { Scope } from "effect/Scope"
 import { Socket, readerString } from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 
-export interface RuntimeEvent {
+interface RuntimeEvent {
   readonly method: string
   readonly params: unknown
   readonly sessionId: string | undefined
 }
 
-export interface Command {
+interface Command {
   readonly id: number
   readonly method: string
   readonly params: unknown
   readonly sessionId: string | undefined
 }
 
-export interface Reply {
+interface Reply {
   readonly kind: "reply"
   readonly id: number
   readonly result: unknown
@@ -35,14 +35,14 @@ export interface ErrorReply<Payload> {
   readonly error: Payload
 }
 
-export interface EventMessage {
+interface EventMessage {
   readonly kind: "event"
   readonly method: string
   readonly params: unknown
   readonly sessionId: string | undefined
 }
 
-export type IncomingMessage<Payload> = Reply | ErrorReply<Payload> | EventMessage
+type IncomingMessage<Payload> = Reply | ErrorReply<Payload> | EventMessage
 
 export interface ProtocolCodec<Payload, Error> {
   readonly encode: (command: Command) => Effect.Effect<string, Error>

@@ -1,14 +1,14 @@
 // https://www.rfc-editor.org/rfc/rfc8610
 import { readFileSync } from "node:fs"
 
-export interface Occurrence {
+interface Occurrence {
   readonly min: number
   readonly max: number | null
 }
 
 export type NativeName = "any" | "bool" | "int" | "uint" | "float" | "number" | "text" | "null"
 
-export interface Bound {
+interface Bound {
   readonly value: number
   readonly exclusive: boolean
 }
@@ -323,7 +323,7 @@ class Parser {
   }
 }
 
-export function parseCddl(source: string): ReadonlyArray<CddlDefinition> {
+function parseCddl(source: string): ReadonlyArray<CddlDefinition> {
   return new Parser(tokenize(source)).parse()
 }
 

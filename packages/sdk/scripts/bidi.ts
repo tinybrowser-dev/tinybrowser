@@ -33,7 +33,7 @@ const NATIVE_TYPES: Readonly<Record<NativeName, Schema.Top>> = {
   null: Schema.Null,
 }
 
-export interface BidiCommand {
+interface BidiCommand {
   readonly definition: string
   readonly method: string
   readonly module: string
@@ -42,13 +42,13 @@ export interface BidiCommand {
   readonly result: string
 }
 
-export interface BidiEvent {
+interface BidiEvent {
   readonly definition: string
   readonly method: string
   readonly params: string
 }
 
-export interface BidiNames {
+interface BidiNames {
   readonly type: Map<string, string>
 }
 
@@ -753,7 +753,7 @@ function errorClassName(code: string): string {
 export function emitBidiErrorModule(protocol: BidiProtocol): string {
   const classes = protocol.errorCodes.map((code) => {
     const name = errorClassName(code)
-    return `export class ${name} extends Schema.TaggedError<${name}>()(${JSON.stringify(name)}, {
+    return `export class ${name} extends Schema.TaggedError<${name}, { readonly brand: unique symbol }>()(${JSON.stringify(name)}, {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}`

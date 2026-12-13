@@ -3,123 +3,123 @@
 import * as Schema from "effect/Schema"
 import { BidiTransportError } from "../errors.ts"
 
-export class InvalidArgument extends Schema.TaggedError<InvalidArgument>()("InvalidArgument", {
+export class InvalidArgument extends Schema.TaggedError<InvalidArgument, { readonly brand: unique symbol }>()("InvalidArgument", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class InvalidSelector extends Schema.TaggedError<InvalidSelector>()("InvalidSelector", {
+export class InvalidSelector extends Schema.TaggedError<InvalidSelector, { readonly brand: unique symbol }>()("InvalidSelector", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class InvalidSessionId extends Schema.TaggedError<InvalidSessionId>()("InvalidSessionId", {
+export class InvalidSessionId extends Schema.TaggedError<InvalidSessionId, { readonly brand: unique symbol }>()("InvalidSessionId", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class InvalidWebExtension extends Schema.TaggedError<InvalidWebExtension>()("InvalidWebExtension", {
+export class InvalidWebExtension extends Schema.TaggedError<InvalidWebExtension, { readonly brand: unique symbol }>()("InvalidWebExtension", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class MoveTargetOutOfBounds extends Schema.TaggedError<MoveTargetOutOfBounds>()("MoveTargetOutOfBounds", {
+export class MoveTargetOutOfBounds extends Schema.TaggedError<MoveTargetOutOfBounds, { readonly brand: unique symbol }>()("MoveTargetOutOfBounds", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchAlert extends Schema.TaggedError<NoSuchAlert>()("NoSuchAlert", {
+export class NoSuchAlert extends Schema.TaggedError<NoSuchAlert, { readonly brand: unique symbol }>()("NoSuchAlert", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchNetworkCollector extends Schema.TaggedError<NoSuchNetworkCollector>()("NoSuchNetworkCollector", {
+export class NoSuchNetworkCollector extends Schema.TaggedError<NoSuchNetworkCollector, { readonly brand: unique symbol }>()("NoSuchNetworkCollector", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchElement extends Schema.TaggedError<NoSuchElement>()("NoSuchElement", {
+export class NoSuchElement extends Schema.TaggedError<NoSuchElement, { readonly brand: unique symbol }>()("NoSuchElement", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchFrame extends Schema.TaggedError<NoSuchFrame>()("NoSuchFrame", {
+export class NoSuchFrame extends Schema.TaggedError<NoSuchFrame, { readonly brand: unique symbol }>()("NoSuchFrame", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchHandle extends Schema.TaggedError<NoSuchHandle>()("NoSuchHandle", {
+export class NoSuchHandle extends Schema.TaggedError<NoSuchHandle, { readonly brand: unique symbol }>()("NoSuchHandle", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchHistoryEntry extends Schema.TaggedError<NoSuchHistoryEntry>()("NoSuchHistoryEntry", {
+export class NoSuchHistoryEntry extends Schema.TaggedError<NoSuchHistoryEntry, { readonly brand: unique symbol }>()("NoSuchHistoryEntry", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchIntercept extends Schema.TaggedError<NoSuchIntercept>()("NoSuchIntercept", {
+export class NoSuchIntercept extends Schema.TaggedError<NoSuchIntercept, { readonly brand: unique symbol }>()("NoSuchIntercept", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchNetworkData extends Schema.TaggedError<NoSuchNetworkData>()("NoSuchNetworkData", {
+export class NoSuchNetworkData extends Schema.TaggedError<NoSuchNetworkData, { readonly brand: unique symbol }>()("NoSuchNetworkData", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchNode extends Schema.TaggedError<NoSuchNode>()("NoSuchNode", {
+export class NoSuchNode extends Schema.TaggedError<NoSuchNode, { readonly brand: unique symbol }>()("NoSuchNode", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchRequest extends Schema.TaggedError<NoSuchRequest>()("NoSuchRequest", {
+export class NoSuchRequest extends Schema.TaggedError<NoSuchRequest, { readonly brand: unique symbol }>()("NoSuchRequest", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchScreencast extends Schema.TaggedError<NoSuchScreencast>()("NoSuchScreencast", {
+export class NoSuchScreencast extends Schema.TaggedError<NoSuchScreencast, { readonly brand: unique symbol }>()("NoSuchScreencast", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchScript extends Schema.TaggedError<NoSuchScript>()("NoSuchScript", {
+export class NoSuchScript extends Schema.TaggedError<NoSuchScript, { readonly brand: unique symbol }>()("NoSuchScript", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchStoragePartition extends Schema.TaggedError<NoSuchStoragePartition>()("NoSuchStoragePartition", {
+export class NoSuchStoragePartition extends Schema.TaggedError<NoSuchStoragePartition, { readonly brand: unique symbol }>()("NoSuchStoragePartition", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchUserContext extends Schema.TaggedError<NoSuchUserContext>()("NoSuchUserContext", {
+export class NoSuchUserContext extends Schema.TaggedError<NoSuchUserContext, { readonly brand: unique symbol }>()("NoSuchUserContext", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class NoSuchWebExtension extends Schema.TaggedError<NoSuchWebExtension>()("NoSuchWebExtension", {
+export class NoSuchWebExtension extends Schema.TaggedError<NoSuchWebExtension, { readonly brand: unique symbol }>()("NoSuchWebExtension", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class SessionNotCreated extends Schema.TaggedError<SessionNotCreated>()("SessionNotCreated", {
+export class SessionNotCreated extends Schema.TaggedError<SessionNotCreated, { readonly brand: unique symbol }>()("SessionNotCreated", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnableToCaptureScreen extends Schema.TaggedError<UnableToCaptureScreen>()("UnableToCaptureScreen", {
+export class UnableToCaptureScreen extends Schema.TaggedError<UnableToCaptureScreen, { readonly brand: unique symbol }>()("UnableToCaptureScreen", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnableToCloseBrowser extends Schema.TaggedError<UnableToCloseBrowser>()("UnableToCloseBrowser", {
+export class UnableToCloseBrowser extends Schema.TaggedError<UnableToCloseBrowser, { readonly brand: unique symbol }>()("UnableToCloseBrowser", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnableToSetCookie extends Schema.TaggedError<UnableToSetCookie>()("UnableToSetCookie", {
+export class UnableToSetCookie extends Schema.TaggedError<UnableToSetCookie, { readonly brand: unique symbol }>()("UnableToSetCookie", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnableToSetFileInput extends Schema.TaggedError<UnableToSetFileInput>()("UnableToSetFileInput", {
+export class UnableToSetFileInput extends Schema.TaggedError<UnableToSetFileInput, { readonly brand: unique symbol }>()("UnableToSetFileInput", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnavailableNetworkData extends Schema.TaggedError<UnavailableNetworkData>()("UnavailableNetworkData", {
+export class UnavailableNetworkData extends Schema.TaggedError<UnavailableNetworkData, { readonly brand: unique symbol }>()("UnavailableNetworkData", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnderspecifiedStoragePartition extends Schema.TaggedError<UnderspecifiedStoragePartition>()("UnderspecifiedStoragePartition", {
+export class UnderspecifiedStoragePartition extends Schema.TaggedError<UnderspecifiedStoragePartition, { readonly brand: unique symbol }>()("UnderspecifiedStoragePartition", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnknownCommand extends Schema.TaggedError<UnknownCommand>()("UnknownCommand", {
+export class UnknownCommand extends Schema.TaggedError<UnknownCommand, { readonly brand: unique symbol }>()("UnknownCommand", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnknownError extends Schema.TaggedError<UnknownError>()("UnknownError", {
+export class UnknownError extends Schema.TaggedError<UnknownError, { readonly brand: unique symbol }>()("UnknownError", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}
-export class UnsupportedOperation extends Schema.TaggedError<UnsupportedOperation>()("UnsupportedOperation", {
+export class UnsupportedOperation extends Schema.TaggedError<UnsupportedOperation, { readonly brand: unique symbol }>()("UnsupportedOperation", {
   message: Schema.String,
   stacktrace: Schema.optionalKey(Schema.String),
 }) {}

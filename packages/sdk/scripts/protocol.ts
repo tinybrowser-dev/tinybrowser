@@ -20,7 +20,7 @@ export interface ProtocolType extends ProtocolNode {
   readonly id: string
 }
 
-export interface ProtocolCommand {
+interface ProtocolCommand {
   readonly name: string
   readonly description?: string
   readonly experimental?: boolean
@@ -29,7 +29,7 @@ export interface ProtocolCommand {
   readonly returns?: ReadonlyArray<ProtocolNode>
 }
 
-export interface ProtocolEvent {
+interface ProtocolEvent {
   readonly name: string
   readonly description?: string
   readonly experimental?: boolean
@@ -37,7 +37,7 @@ export interface ProtocolEvent {
   readonly parameters?: ReadonlyArray<ProtocolNode>
 }
 
-export interface ProtocolDomain {
+interface ProtocolDomain {
   readonly domain: string
   readonly description?: string
   readonly experimental?: boolean
@@ -47,7 +47,7 @@ export interface ProtocolDomain {
   readonly events?: ReadonlyArray<ProtocolEvent>
 }
 
-export interface Protocol {
+interface Protocol {
   readonly version: { readonly major: string; readonly minor: string }
   readonly domains: ReadonlyArray<ProtocolDomain>
 }

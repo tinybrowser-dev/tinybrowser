@@ -410,4 +410,3 @@ export const makeClient = (client: Generated.Interface, runtime: Runtime): Inter
   return `${header}\n\n${sections.join("\n\n")}\n`
 }
 
-export { capitalize }
