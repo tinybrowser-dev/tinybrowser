@@ -5926,6 +5926,13 @@ mod tests {
     #[tokio::test]
     async fn page_commands_describe_the_frame_and_document() {
         let mut page = TestPage::open().await;
+        page.collect("the child frame to navigate to /frame.html", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Page.frameNavigated")
+                && message["params"]["frame"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/frame.html"))
+        })
+        .await;
         page.send(6, "Page.getFrameTree", json!({})).await;
         page.send(7, "Page.getResourceTree", json!({})).await;
         page.send(8, "Page.getLayoutMetrics", json!({})).await;
