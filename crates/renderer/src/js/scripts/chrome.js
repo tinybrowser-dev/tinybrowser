@@ -11,6 +11,8 @@
   const kNoSignature = (namespace, method) =>
     new TypeError(`Error in invocation of chrome.${namespace}.${method}(...): No matching signature.`);
 
+  // https://chromium.googlesource.com/chromium/src/+/main/extensions/docs/events.md — every extension context reports its listeners so the browser routes runtime.connect and runtime.sendMessage only to a context that can receive them.
+  const reportsListeners = host.__tbIsServiceWorker === true || contentScript !== true;
   function ChromeEvent(name) {
     this._listeners = [];
     this._name = name || null;
@@ -21,7 +23,7 @@
     }
     if (this._listeners.indexOf(listener) === -1) {
       this._listeners.push(listener);
-      if (this._name !== null && host.__tbIsServiceWorker === true) {
+      if (this._name !== null && reportsListeners) {
         call('runtime', 'listenerRegistered', [this._name, true]);
       }
     }
@@ -30,7 +32,7 @@
     const index = this._listeners.indexOf(listener);
     if (index !== -1) {
       this._listeners.splice(index, 1);
-      if (this._name !== null && host.__tbIsServiceWorker === true) {
+      if (this._name !== null && reportsListeners) {
         call('runtime', 'listenerRegistered', [this._name, false]);
       }
     }
@@ -222,12 +224,12 @@
       }
       const port = new Port(0, name, undefined);
       if (extensionId !== undefined && extensionId !== runtime.id) {
-        port._disconnect('Could not establish connection. Receiving end does not exist.');
+        disconnectLater(port, 'Could not establish connection. Receiving end does not exist.');
         return port;
       }
       const result = call('runtime', 'connect', [name]);
       if (result.status === 'error') {
-        port._disconnect(result.message);
+        disconnectLater(port, result.message);
         return port;
       }
       port._attach(result.value);
@@ -236,6 +238,10 @@
   };
 
   const ports = new Map();
+  // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-Port — onDisconnect is an event, so it fires after connect returns and the caller has added its listeners.
+  function disconnectLater(port, error) {
+    setTimeout(() => port._disconnect(error), 0);
+  }
   function Port(endpoint, name, sender) {
     this.name = name;
     this.sender = sender;
@@ -259,9 +265,13 @@
     }
     this._disconnected = true;
     ports.delete(this._endpoint);
-    dispatch(this.onDisconnect, [this]);
-    if (error !== undefined && error !== null) {
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-Port — lastError is set while the onDisconnect listeners run.
+    const failed = error !== undefined && error !== null;
+    if (failed) {
       lastError = { message: error };
+    }
+    dispatch(this.onDisconnect, [this]);
+    if (failed) {
       setTimeout(() => { lastError = null; }, 0);
     }
   };
@@ -609,7 +619,7 @@
       const port = new Port(0, name, undefined);
       const result = call('tabs', 'connect', [tabId, name, frameId, documentId]);
       if (result.status === 'error') {
-        port._disconnect(result.message);
+        disconnectLater(port, result.message);
         return port;
       }
       port._attach(result.value);

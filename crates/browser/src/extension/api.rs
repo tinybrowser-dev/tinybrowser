@@ -71,6 +71,10 @@ pub struct PermissionRequest {
 
 pub type PermissionRequestHandler = dyn Fn(PermissionRequest) -> bool + Send + Sync;
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/messaging/message_service.cc — kReceivingEndDoesntExistError
+const RECEIVING_END_DOES_NOT_EXIST: &str =
+    "Could not establish connection. Receiving end does not exist.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExtensionContextKind {
     Document,
@@ -651,9 +655,10 @@ impl ExtensionApi {
         source: Option<RendererAssignmentId>,
         event: &ExtensionApiEvent,
     ) -> usize {
+        let listening = event_listener_name(event);
         let delivered = self
             .hub
-            .broadcast_to_extension_contexts(extension, source, event);
+            .broadcast_to_extension_contexts(extension, source, listening, event);
         delivered + self.dispatch_to_worker(extension, source, event)
     }
 
@@ -1794,7 +1799,7 @@ impl ExtensionApi {
             .broadcast_in_tab(caller.extension, tab, frame, &event);
         if delivered == 0 {
             return ExtensionApiReply::Error {
-                message: "Could not establish connection. Receiving end does not exist.".to_owned(),
+                message: RECEIVING_END_DOES_NOT_EXIST.to_owned(),
             };
         }
         self.messages
@@ -1874,7 +1879,7 @@ impl ExtensionApi {
         if delivered == 0 {
             self.disconnect_port(source);
             return ExtensionApiReply::Error {
-                message: "Could not establish connection. Receiving end does not exist.".to_owned(),
+                message: RECEIVING_END_DOES_NOT_EXIST.to_owned(),
             };
         }
         ExtensionApiReply::Value(StructuredValue::from(source))
@@ -2471,15 +2476,24 @@ impl ExtensionApi {
                         .collect(),
                 ))
             }
-            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — the binding reports a top-level listener so the profile can wake the worker for it later
+            // https://chromium.googlesource.com/chromium/src/+/main/extensions/docs/events.md — every extension context reports its listeners; a worker's are persisted so they can wake it, a page's route runtime.connect and runtime.sendMessage to it
             RuntimeApiCall::ListenerRegistered { event, added } => {
-                if caller.kind != ExtensionContextKind::ServiceWorker {
-                    return ExtensionApiReply::Error {
-                        message: "Listener registration is only available in the extension's service worker."
-                            .to_owned(),
-                    };
+                match caller.kind {
+                    ExtensionContextKind::ServiceWorker => {
+                        self.set_service_worker_listener(caller.extension, event, added);
+                    }
+                    ExtensionContextKind::Document => {
+                        self.hub
+                            .set_listener(caller.extension, caller.assignment, event, added);
+                    }
+                    // https://developer.chrome.com/docs/extensions/develop/concepts/messaging — runtime.connect and runtime.sendMessage never reach a content script
+                    ExtensionContextKind::ContentScript => {
+                        return ExtensionApiReply::Error {
+                            message: "Listener registration is only available in the extension's service worker and pages."
+                                .to_owned(),
+                        };
+                    }
                 }
-                self.set_service_worker_listener(caller.extension, event, added);
                 ExtensionApiReply::Value(StructuredValue::Null)
             }
             RuntimeApiCall::OpenOptionsPage => ExtensionApiReply::Error {
@@ -2534,7 +2548,7 @@ impl ExtensionApi {
             self.broadcast_to_extension_contexts(caller.extension, Some(caller.assignment), &event);
         if delivered == 0 {
             return ExtensionApiReply::Error {
-                message: "Could not establish connection. Receiving end does not exist.".to_owned(),
+                message: RECEIVING_END_DOES_NOT_EXIST.to_owned(),
             };
         }
         self.messages
@@ -2669,9 +2683,29 @@ impl ExtensionApi {
         let delivered =
             self.broadcast_to_extension_contexts(caller.extension, Some(caller.assignment), &event);
         if delivered == 0 {
-            self.disconnect_port(source);
+            self.close_unconnected_source(caller, source);
         }
         ExtensionApiReply::Value(StructuredValue::from(source))
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-connect — a connection with no runtime.onConnect listener at the other end fires onDisconnect at the opener with the receiving-end error.
+    fn close_unconnected_source(&self, caller: &ExtensionCaller, source: u64) {
+        {
+            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(endpoint) = ports.endpoints.remove(&source)
+                && let Some(connection) = ports.connections.remove(&endpoint.connection)
+            {
+                ports.endpoints.remove(&connection.source);
+                ports.endpoints.remove(&connection.target);
+            }
+        }
+        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::PortDisconnect {
+            endpoint: source,
+            error: Some(RECEIVING_END_DOES_NOT_EXIST.to_owned()),
+        });
+        let _delivered = self
+            .hub
+            .deliver_to(caller.extension, caller.assignment, &event);
     }
 
     fn post_port_message(
@@ -5248,7 +5282,7 @@ mod tests {
         ExtensionCaller {
             extension,
             assignment: RendererAssignmentId::new(assignment),
-            tab: Some(assignment + 10),
+            tab: Some(assignment.saturating_add(10)),
             frame: Some(0),
             url: Some(format!("{}/page.html", extension.host())),
             kind: ExtensionContextKind::Document,
@@ -5266,12 +5300,14 @@ mod tests {
         }
     }
 
+    const OBSERVER: u64 = 1_000_000;
+
     fn events(api: &Arc<ExtensionApi>, extension: ExtensionId) -> Seen {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         let subscription = api.hub().subscribe(
             extension,
-            RendererAssignmentId::new(u64::MAX),
+            RendererAssignmentId::new(OBSERVER),
             super::super::ExtensionListenerKind::ExtensionContext,
             Box::new(move |event, _frame| {
                 sink.lock()
@@ -5280,6 +5316,15 @@ mod tests {
                 true
             }),
         );
+        for event in [WakeableEvent::RuntimeConnect, WakeableEvent::RuntimeMessage] {
+            value(api.dispatch(
+                &caller(extension, OBSERVER),
+                ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
+                    event,
+                    added: true,
+                }),
+            ));
+        }
         Seen {
             events,
             _subscription: subscription,
@@ -5427,20 +5472,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_document_cannot_register_a_service_worker_wake_listener() {
+    async fn a_document_listener_routes_connects_without_waking_the_worker() {
         let (api, id) = api().await;
-        let reply = api.dispatch(
-            &caller(id, 1),
-            ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
-                event: WakeableEvent::RuntimeStartup,
-                added: true,
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _subscription = api.hub().subscribe(
+            id,
+            RendererAssignmentId::new(1),
+            super::super::ExtensionListenerKind::ExtensionContext,
+            Box::new(move |event, _frame| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(event.clone());
+                true
             }),
         );
+        value(api.dispatch(
+            &caller(id, 1),
+            ExtensionApiCall::Runtime(RuntimeApiCall::ListenerRegistered {
+                event: WakeableEvent::RuntimeConnect,
+                added: true,
+            }),
+        ));
+        value(api.dispatch(
+            &caller(id, 2),
+            ExtensionApiCall::Runtime(RuntimeApiCall::Connect { name: None }),
+        ));
+        assert!(matches!(
+            seen.lock().unwrap_or_else(PoisonError::into_inner).last(),
+            Some(ExtensionApiEvent::Runtime(
+                RuntimeApiEvent::PortConnect { .. }
+            ))
+        ));
         assert!(
-            matches!(reply, ExtensionApiReply::Error { .. }),
-            "{reply:?}"
+            !api.prefs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .listens(id, WakeableEvent::RuntimeConnect)
         );
-        assert!(!api.worker_listens(id, &ExtensionApiEvent::Runtime(RuntimeApiEvent::Startup)));
     }
 
     #[tokio::test]
@@ -5965,6 +6034,56 @@ mod tests {
                 error: None,
             })) if *delivered == target
         ));
+    }
+
+    #[tokio::test]
+    async fn a_connect_with_no_listener_disconnects_the_opener() {
+        let (api, id) = api().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _subscription = api.hub().subscribe(
+            id,
+            RendererAssignmentId::new(1),
+            super::super::ExtensionListenerKind::ExtensionContext,
+            Box::new(move |event, _frame| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(event.clone());
+                true
+            }),
+        );
+        let reply = api.dispatch(
+            &caller(id, 1),
+            ExtensionApiCall::Runtime(RuntimeApiCall::Connect {
+                name: Some("work".to_owned()),
+            }),
+        );
+        let StructuredValue::Number(source) = value(reply) else {
+            panic!("expected a port");
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a port endpoint id is a small positive integer"
+        )]
+        let source = source as u64;
+        assert!(matches!(
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last(),
+            Some(ExtensionApiEvent::Runtime(RuntimeApiEvent::PortDisconnect {
+                endpoint,
+                error: Some(message),
+            })) if *endpoint == source
+                && message == "Could not establish connection. Receiving end does not exist."
+        ));
+        assert!(
+            !api.ports
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .endpoints
+                .contains_key(&source)
+        );
     }
 
     #[tokio::test]

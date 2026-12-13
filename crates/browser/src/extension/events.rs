@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use ::extensions::{ExtensionApiEvent, ExtensionId};
+use ::extensions::{ExtensionApiEvent, ExtensionId, WakeableEvent};
 
 use crate::actor::TabId;
 use crate::wire::RendererAssignmentId;
@@ -35,6 +35,8 @@ struct Listener {
     extension: ExtensionId,
     assignment: RendererAssignmentId,
     kind: ExtensionListenerKind,
+    // https://chromium.googlesource.com/chromium/src/+/main/extensions/docs/events.md — an event reaches a context only when that context registered a listener for it.
+    events: BTreeSet<WakeableEvent>,
     sink: ExtensionEventSink,
 }
 
@@ -71,6 +73,7 @@ impl ExtensionEventHub {
                     extension,
                     assignment,
                     kind,
+                    events: BTreeSet::new(),
                     sink,
                 },
             );
@@ -94,7 +97,7 @@ impl ExtensionEventHub {
         source: Option<RendererAssignmentId>,
         event: &ExtensionApiEvent,
     ) -> usize {
-        self.deliver_filtered(extension, source, Receivers::Every, None, event)
+        self.deliver_filtered(extension, source, Receivers::Every, None, None, event)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — the message reaches every frame of the extension except the sender's, and never a content script.
@@ -102,9 +105,44 @@ impl ExtensionEventHub {
         &self,
         extension: ExtensionId,
         source: Option<RendererAssignmentId>,
+        listening: Option<WakeableEvent>,
         event: &ExtensionApiEvent,
     ) -> usize {
-        self.deliver_filtered(extension, source, Receivers::ExtensionContexts, None, event)
+        self.deliver_filtered(
+            extension,
+            source,
+            Receivers::ExtensionContexts,
+            None,
+            listening,
+            event,
+        )
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main/extensions/docs/events.md — a page reports its listeners so the browser knows it can receive that event.
+    pub(crate) fn set_listener(
+        &self,
+        extension: ExtensionId,
+        assignment: RendererAssignmentId,
+        event: WakeableEvent,
+        added: bool,
+    ) {
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for listener in listeners.values_mut() {
+            if listener.extension != extension
+                || listener.assignment != assignment
+                || listener.kind != ExtensionListenerKind::ExtensionContext
+            {
+                continue;
+            }
+            if added {
+                listener.events.insert(event);
+            } else {
+                listener.events.remove(&event);
+            }
+        }
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — the event reaches only the contexts of the tab addressed, and only the frame the caller named.
@@ -120,6 +158,7 @@ impl ExtensionEventHub {
             None,
             Receivers::ContentScriptsInTab(tab),
             frame,
+            None,
             event,
         )
     }
@@ -147,6 +186,7 @@ impl ExtensionEventHub {
         source: Option<RendererAssignmentId>,
         receivers: Receivers,
         frame: Option<renderer::FrameId>,
+        listening: Option<WakeableEvent>,
         event: &ExtensionApiEvent,
     ) -> usize {
         let mut saturated = Vec::new();
@@ -179,6 +219,9 @@ impl ExtensionEventHub {
                     ) => false,
                 };
                 if !accepts {
+                    continue;
+                }
+                if listening.is_some_and(|listening| !listener.events.contains(&listening)) {
                     continue;
                 }
                 delivered += 1;

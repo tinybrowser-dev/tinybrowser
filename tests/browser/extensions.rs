@@ -587,6 +587,64 @@ fn a_service_worker_receives_the_reply_to_its_window_create() {
     );
 }
 
+// https://developer.chrome.com/docs/extensions/develop/concepts/messaging#connect — a port whose other end has no runtime.onConnect listener fires onDisconnect at the opener instead of staying silent.
+#[test]
+fn a_runtime_connect_without_a_listener_fires_on_disconnect_at_the_opener() {
+    let mut fixture = Fixture::new("tinybrowser-extension-connect-no-receiver");
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Connect No Receiver", "version": "1.0"}"#,
+    );
+    insert(
+        &mut files,
+        "probe.html",
+        b"<!doctype html><title>Probe</title>",
+    );
+    insert(
+        &mut files,
+        "opener.html",
+        b"<!doctype html><title>Opener</title>",
+    );
+    let id = install_with(&fixture, files, GrantedPermissions::none());
+
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let _probe = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/probe.html"),
+        Duration::from_secs(10),
+    );
+    let opener = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/opener.html"),
+        Duration::from_secs(10),
+    );
+    let state = evaluate(
+        &mut client,
+        &opener,
+        r"(async () => {
+          const port = chrome.runtime.connect({name: 'probe'});
+          const outcome = await new Promise(resolve => {
+            port.onDisconnect.addListener(() => resolve({
+              disconnected: true,
+              error: chrome.runtime.lastError === undefined ? null : chrome.runtime.lastError.message,
+            }));
+            setTimeout(() => resolve({disconnected: false, error: null}), 2000);
+          });
+          return outcome;
+        })()",
+    );
+    assert_eq!(state["disconnected"], json!(true), "{state}");
+    assert_eq!(
+        state["error"],
+        json!("Could not establish connection. Receiving end does not exist."),
+        "{state}"
+    );
+}
+
 struct BrowserMcpPaths {
     extension: PathBuf,
     package: PathBuf,
