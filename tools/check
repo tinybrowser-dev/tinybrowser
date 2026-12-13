@@ -113,8 +113,8 @@ run_typescript() {
   ( cd "$ROOT/packages/wasm" && "$wasm_tsc" -p tsconfig.build.json ) || return 1
   echo "ts: generating packages/wasm/wit-types from crates/wasm/wit, which the live tests type-check against without a wasm build"
   rm -rf "$ROOT/packages/wasm/wit-types"
-  "$jco" types "$ROOT/crates/wasm/wit" --name tinybrowser --instantiation async --quiet \
-    --out-dir "$ROOT/packages/wasm/wit-types/dist/wasm" || return 1
+  ( cd "$ROOT" && "$jco" types crates/wasm/wit --name tinybrowser --instantiation async --quiet \
+    --out-dir packages/wasm/wit-types/dist/wasm ) || return 1
   echo "ts: type-checking packages/wasm, live tests included"
   ( cd "$ROOT/packages/wasm" && "$wasm_tsc" -p tsconfig.lint.json ) || status=1
   for package in packages/sdk apps/executor; do
