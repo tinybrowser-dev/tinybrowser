@@ -4,7 +4,7 @@ export interface HopResponseMetadata {
   headers: Array<[string, string]>;
 }
 
-export interface HopErrorMetadata {
+interface HopErrorMetadata {
   error: string;
 }
 

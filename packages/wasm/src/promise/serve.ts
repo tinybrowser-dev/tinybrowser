@@ -38,8 +38,8 @@ export interface WebDriverServerHandle {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
-export const DEFAULT_HOST = "127.0.0.1";
-export const DEFAULT_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_HOST = "127.0.0.1";
+const DEFAULT_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 
 const ROUTER_OPTIONS = {
   disableLogger: true,

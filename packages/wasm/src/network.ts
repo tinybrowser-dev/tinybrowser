@@ -64,7 +64,7 @@ export interface NetworkService {
   readonly exchange: (request: FetchRequest) => Effect.Effect<FetchOutcome>;
 }
 
-export interface RequestMetadata {
+interface RequestMetadata {
   readonly timeoutMs: bigint | undefined;
   readonly maxBodyBytes: bigint;
 }
@@ -92,7 +92,7 @@ function metadataFor(request: FetchRequest): RequestMetadata {
   };
 }
 
-export function buildHttpRequest(
+function buildHttpRequest(
   request: FetchRequest,
   extraHeaders: ReadonlySet<string>,
   stripCloudflareHeaders: boolean,
@@ -120,7 +120,7 @@ export function buildHttpRequest(
   return built;
 }
 
-export function requestMetadataOf(
+function requestMetadataOf(
   request: HttpClientRequest.HttpClientRequest,
 ): RequestMetadata | undefined {
   return requestMetadata.get(request);
@@ -428,16 +428,20 @@ function decodeHopResponse(
     const bytes = yield* response.arrayBuffer;
     const frame = decodeHopFrame(new Uint8Array(bytes));
     if (frame === null) {
-      return yield* Effect.fail(
-        proxyFailure(original, "connect", new Error("invalid hop frame")),
+      return yield* proxyFailure(
+        original,
+        "connect",
+        new Error("invalid hop frame"),
       );
     }
     if ("error" in frame.metadata) {
       const error = isFetchError(frame.metadata.error)
         ? frame.metadata.error
         : "connect";
-      return yield* Effect.fail(
-        proxyFailure(original, error, new Error("hop reported an error")),
+      return yield* proxyFailure(
+        original,
+        error,
+        new Error("hop reported an error"),
       );
     }
     const limit = requestMetadataOf(original)?.maxBodyBytes;
@@ -445,8 +449,10 @@ function decodeHopResponse(
       limit !== undefined &&
       BigInt(frame.body.byteLength) > limit
     ) {
-      return yield* Effect.fail(
-        proxyFailure(original, "limit", new Error("hop body exceeds the limit")),
+      return yield* proxyFailure(
+        original,
+        "limit",
+        new Error("hop body exceeds the limit"),
       );
     }
 
@@ -490,7 +496,7 @@ function resolveHopEndpoint(endpoint: string | URL, factory: string): string {
   );
 }
 
-export function makeProxyHttpClient(
+function makeProxyHttpClient(
   client: HttpClient.HttpClient,
   options: ProxyHttpClientOptions,
 ): HttpClient.HttpClient {
@@ -508,35 +514,29 @@ export function makeProxyHttpClient(
       const original = yield* request;
       const body = hopBodyBytes(original);
       if (body === null) {
-        return yield* Effect.fail(
-          new HttpClientError.HttpClientError({
-            reason: new HttpClientError.EncodeError({
-              request: original,
-              description:
-                "ProxyHttpClient.layer supports an empty, byte, or raw string body",
-            }),
+        return yield* new HttpClientError.HttpClientError({
+          reason: new HttpClientError.EncodeError({
+            request: original,
+            description:
+              "ProxyHttpClient.layer supports an empty, byte, or raw string body",
           }),
-        );
+        });
       }
       const hop = hopRequest(original, endpoint, headers, body);
       const response = yield* http.execute(hop);
       if (response.status < 200 || response.status >= 300) {
-        return yield* Effect.fail(
-          proxyFailure(
-            original,
-            "connect",
-            new Error(`hop endpoint returned ${response.status}`),
-          ),
+        return yield* proxyFailure(
+          original,
+          "connect",
+          new Error(`hop endpoint returned ${response.status}`),
         );
       }
       const contentType = response.headers["content-type"] ?? "";
       if (!contentType.toLowerCase().startsWith("application/octet-stream")) {
-        return yield* Effect.fail(
-          proxyFailure(
-            original,
-            "connect",
-            new Error("hop endpoint returned a non-binary content type"),
-          ),
+        return yield* proxyFailure(
+          original,
+          "connect",
+          new Error("hop endpoint returned a non-binary content type"),
         );
       }
       return yield* decodeHopResponse(original, response);

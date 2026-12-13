@@ -50,15 +50,15 @@ export function pumpServeSocket(
           for (const chunk of chunks) receive(decode(chunk));
         }),
       ),
-    ).pipe(Effect.catch(() => Effect.void));
+    ).pipe(Effect.ignore);
 
     const outbound = Stream.fromQueue(sink.frames).pipe(
       Stream.runForEach((text) => writer.write(text)),
       Effect.andThen(Deferred.await(sink.closed)),
       Effect.flatMap((code) => writer.write(new Socket.CloseEvent(code))),
-      Effect.catch(() => Effect.void),
+      Effect.ignore,
     );
 
     yield* Effect.raceFirst(inbound, outbound);
-  }).pipe(Effect.catch(() => Effect.void));
+  }).pipe(Effect.ignore);
 }

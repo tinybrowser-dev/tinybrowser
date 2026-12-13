@@ -5,7 +5,7 @@
 import type { TextMatchSpec } from "./playwright-selectors.js";
 import type { AxNode, AxProperty, AxPropertyValue, AxTree, NodeHandle } from "./types.js";
 
-export function normalizeWhitespace(text: string): string {
+function normalizeWhitespace(text: string): string {
   return text.replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
 }
 
@@ -37,7 +37,7 @@ export function sameHandle(left: NodeHandle, right: NodeHandle): boolean {
   );
 }
 
-export function axProperty(node: AxNode, name: string): AxPropertyValue | undefined {
+function axProperty(node: AxNode, name: string): AxPropertyValue | undefined {
   for (const property of node.properties) {
     if (property.name === name) return property.value;
   }
@@ -76,7 +76,7 @@ export function axFlag(node: AxNode, name: string): boolean {
   }
 }
 
-export function axTextProperty(node: AxNode, name: string): string | undefined {
+function axTextProperty(node: AxNode, name: string): string | undefined {
   const value = axProperty(node, name);
   return value?.tag === "text" ? value.val : undefined;
 }
@@ -121,7 +121,7 @@ export function axNodeText(nodes: readonly AxNode[]): string {
   return normalizeWhitespace(parts.join(" "));
 }
 
-export function axSubtreeText(
+function axSubtreeText(
   tree: AxTree,
   root: NodeHandle | undefined,
 ): string {
@@ -273,6 +273,6 @@ export function ariaSnapshot(tree: AxTree, options: AriaSnapshotOptions = {}): s
   return roots.flatMap((root) => visit(root, 0, false)).join("\n");
 }
 
-export function axPropertyDebug(property: AxProperty): unknown {
+function axPropertyDebug(property: AxProperty): unknown {
   return propertyValue(property);
 }

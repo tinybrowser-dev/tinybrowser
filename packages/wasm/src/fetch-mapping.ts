@@ -1,6 +1,6 @@
 import type { FetchError } from "./types.js";
 
-export const STRIPPED_REQUEST_HEADERS = new Set([
+const STRIPPED_REQUEST_HEADERS = new Set([
   "host",
   "connection",
   "content-length",
@@ -9,7 +9,7 @@ export const STRIPPED_REQUEST_HEADERS = new Set([
   "upgrade",
 ]);
 
-export const FETCH_ERRORS: ReadonlySet<string> = new Set([
+const FETCH_ERRORS: ReadonlySet<string> = new Set([
   "dns",
   "connect",
   "tls",
@@ -64,7 +64,7 @@ export function shouldStripHeader(
   return extraHeaders.has(lower);
 }
 
-export function errorText(error: unknown): string {
+function errorText(error: unknown): string {
   if (error instanceof Error) {
     const code: unknown = Reflect.get(error, "code");
     const cause = error.cause === undefined ? "" : errorText(error.cause);

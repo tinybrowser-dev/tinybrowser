@@ -1,3 +1,5 @@
+import * as Data from "effect/Data";
+
 export interface FetchHeader {
   name: string;
   value: string;
@@ -56,7 +58,7 @@ export type WebsocketMessage =
   | { tag: "binary"; val: Uint8Array };
 
 // https://websockets.spec.whatwg.org/#websocket-opening-handshake
-export interface WebsocketOpen {
+interface WebsocketOpen {
   protocol?: string;
   extensions: string;
   setCookie: string[];
@@ -239,22 +241,21 @@ export type DomError =
   | { tag: "missing" }
   | { tag: "failed"; val: string };
 
-export class DomNodeError extends Error {
+export class DomNodeError extends Data.TaggedError("DomNodeError")<{
   readonly code: "stale" | "missing" | "failed";
   readonly reason: string | undefined;
-
+}> {
   constructor(payload: DomError) {
-    const reason = payload.tag === "failed" ? payload.val : undefined;
-    super(
+    super({
+      code: payload.tag,
+      reason: payload.tag === "failed" ? payload.val : undefined,
+    });
+    this.message =
       payload.tag === "stale"
         ? "node handle is stale"
         : payload.tag === "missing"
           ? "node is missing"
-          : `node lookup failed: ${payload.val}`,
-    );
-    this.name = "DomNodeError";
-    this.code = payload.tag;
-    this.reason = reason;
+          : `node lookup failed: ${payload.val}`;
   }
 }
 
@@ -506,7 +507,7 @@ export interface RawBrowserOptions {
   allowUserScripts: boolean;
 }
 
-export interface RawExtensionFiles {
+interface RawExtensionFiles {
   files: Array<[string, Uint8Array]>;
   rootPathForId: string;
 }
@@ -519,7 +520,7 @@ export type RawExtensionGrant =
   | { tag: "declared" }
   | { tag: "listed"; val: RawExtensionGrantLists };
 
-export interface RawExtensionGrantLists {
+interface RawExtensionGrantLists {
   permissions: string[];
   hostPermissions: string[];
 }
@@ -784,10 +785,12 @@ export class StateConversionError extends TypeError {
   }
 }
 
-export class BrowserDisposedError extends Error {
+export class BrowserDisposedError extends Data.TaggedError("BrowserDisposedError")<{
+  readonly what: string;
+}> {
   constructor(what: string) {
-    super(`${what} is disposed`);
-    this.name = "BrowserDisposedError";
+    super({ what });
+    this.message = `${what} is disposed`;
   }
 }
 

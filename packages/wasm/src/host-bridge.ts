@@ -1,3 +1,5 @@
+import * as Effect from "effect/Effect";
+
 import type {
   FetchError,
   FetchOutcome,
@@ -47,7 +49,7 @@ export class HostBridge {
     this.#onError =
       options.onError ??
       ((error: unknown): void => {
-        console.error(error);
+        Effect.runSync(Effect.logError(error));
       });
   }
 

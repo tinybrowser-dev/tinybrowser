@@ -34,16 +34,7 @@ import {
 } from "./serve-socket.js";
 import { stepLoop } from "./step-loop.js";
 
-export type {
-  WebDriverBidiClose,
-  WebDriverBidiOutbound,
-  WebDriverCoreAdapter,
-  WebDriverHttpOutbound,
-  WebDriverHttpPending,
-  WebDriverHttpReply,
-  WebDriverHttpResult,
-  WebDriverOutbound,
-} from "./protocol.js";
+export type { WebDriverCoreAdapter } from "./protocol.js";
 
 export type WebDriverServeTarget = WebDriverCoreAdapter | TinyBrowser;
 
@@ -186,10 +177,11 @@ function serveBidi(
     if (peer === null) {
       return textResponse(500, "internal server error", NO_CACHE);
     }
-    let connectionId: string;
-    try {
-      connectionId = state.core.openBidi(sessionId);
-    } catch {
+    const connectionId = yield* Effect.try({
+      try: () => state.core.openBidi(sessionId),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (connectionId === null) {
       return textResponse(500, "internal server error", NO_CACHE);
     }
     const sink = yield* makeServeSink;
@@ -234,10 +226,11 @@ function classicHandler(state: WebDriverRouteState): WebDriverHandler {
         return textResponse(400, "invalid request body", NO_CACHE);
       }
       const path = requestPath(request);
-      let result: ReturnType<WebDriverCoreAdapter["handleHttp"]>;
-      try {
-        result = state.core.handleHttp(request.method, path, read.body);
-      } catch {
+      const result = yield* Effect.try({
+        try: () => state.core.handleHttp(request.method, path, read.body),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (result === null) {
         return jsonResponse(500, internalError(), NO_CACHE);
       }
       if (result.tag === "reply") {

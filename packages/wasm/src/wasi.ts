@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -29,13 +30,12 @@ export interface MinimalWasiOptions {
   initialCwd?: string;
 }
 
-export class WasiExitError extends Error {
+export class WasiExitError extends Data.TaggedError("WasiExitError")<{
   readonly code: number;
-
+}> {
   constructor(code: number) {
-    super(`WASI process exited with code ${code}`);
-    this.name = "WasiExitError";
-    this.code = code;
+    super({ code });
+    this.message = `WASI process exited with code ${code}`;
   }
 }
 
@@ -114,10 +114,10 @@ class WasiOutputStream {
   }
 }
 
-class WasiError extends Error {
+class WasiError extends Data.TaggedError("WasiError")<{}> {
   constructor(message?: string) {
-    super(message);
-    this.name = "WasiError";
+    super();
+    if (message !== undefined) this.message = message;
   }
 
   toDebugString(): string {

@@ -12,7 +12,7 @@ export interface ServeRejection {
   readonly message: string;
 }
 
-export function formatAuthority(host: string, port: number): string {
+function formatAuthority(host: string, port: number): string {
   return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
 }
 
@@ -32,7 +32,7 @@ export function serverAddress(address: NetAddress.SocketAddress): {
   };
 }
 
-export function requestURL(
+function requestURL(
   request: HttpServerRequest.HttpServerRequest,
 ): URL | null {
   return Option.getOrNull(HttpServerRequest.toURL(request));
@@ -44,7 +44,7 @@ export function requestPath(
   return requestURL(request)?.pathname ?? request.url;
 }
 
-export function requestAuthority(
+function requestAuthority(
   request: HttpServerRequest.HttpServerRequest,
 ): string | undefined {
   const host = request.headers["host"];
@@ -53,7 +53,7 @@ export function requestAuthority(
   return requestURL(request)?.host;
 }
 
-export function isLoopbackAuthority(authority: string): boolean {
+function isLoopbackAuthority(authority: string): boolean {
   if (authority.length === 0) return false;
   let url: URL;
   try {

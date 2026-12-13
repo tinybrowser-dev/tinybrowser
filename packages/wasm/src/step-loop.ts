@@ -2,7 +2,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 
-export interface StepSource {
+interface StepSource {
   step(): unknown;
   nextDeadline(): bigint | number | null;
 }
@@ -41,9 +41,11 @@ export const stepLoop = (
       if (delay === null) {
         yield* Queue.take(options.wake);
       } else {
-        yield* Effect.raceFirst(
-          Queue.take(options.wake),
-          Effect.sleep(delay),
+        yield* Queue.take(options.wake).pipe(
+          Effect.timeoutOrElse({
+            duration: delay,
+            orElse: () => Effect.void,
+          }),
         );
       }
     }

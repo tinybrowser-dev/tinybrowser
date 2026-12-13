@@ -16,13 +16,13 @@ export const CORE_MODULE_NAMES = {
 
 export const CORE_MODULE_NAME = CORE_MODULE_NAMES.core;
 
-export class WasmModuleError extends Schema.TaggedError<WasmModuleError>()(
-  "WasmModuleError",
-  {
-    message: Schema.String,
-    name: Schema.String,
-  },
-) {}
+export class WasmModuleError extends Schema.TaggedError<
+  WasmModuleError,
+  { readonly brand: unique symbol }
+>()("WasmModuleError", {
+  message: Schema.String,
+  moduleName: Schema.String,
+}) {}
 
 export interface WasmModuleService {
   readonly load: (
@@ -38,7 +38,7 @@ function compile(
     try: () => WebAssembly.compile(bytes),
     catch: (cause) =>
       new WasmModuleError({
-        name,
+        moduleName: name,
         message: `failed to compile ${name}: ${String(cause)}`,
       }),
   });
@@ -46,7 +46,7 @@ function compile(
 
 function missing(name: string): WasmModuleError {
   return new WasmModuleError({
-    name,
+    moduleName: name,
     message: `missing Wasm module ${name}`,
   });
 }
@@ -84,7 +84,7 @@ function fromLoader(loader: CoreModuleLoader): WasmModuleService {
         try: async () => await loader(name),
         catch: (cause) =>
           new WasmModuleError({
-            name,
+            moduleName: name,
             message: `failed to load ${name}: ${String(cause)}`,
           }),
       }),
@@ -128,7 +128,7 @@ export class WasmModule extends Context.Service<WasmModule, WasmModuleService>()
           Effect.mapError(
             (cause) =>
               new WasmModuleError({
-                name: CORE_MODULE_NAME,
+                moduleName: CORE_MODULE_NAME,
                 message: `failed to resolve ${String(source)}: ${String(cause)}`,
               }),
           ),
@@ -143,7 +143,7 @@ export class WasmModule extends Context.Service<WasmModule, WasmModuleService>()
                 Effect.mapError(
                   (cause) =>
                     new WasmModuleError({
-                      name,
+                      moduleName: name,
                       message: `failed to read ${name}: ${String(cause)}`,
                     }),
                 ),
@@ -171,24 +171,22 @@ export class WasmModule extends Context.Service<WasmModule, WasmModuleService>()
                 Effect.mapError(
                   (cause) =>
                     new WasmModuleError({
-                      name,
+                      moduleName: name,
                       message: `failed to fetch ${url}: ${String(cause)}`,
                     }),
                 ),
               );
               if (response.status < 200 || response.status >= 300) {
-                return yield* Effect.fail(
-                  new WasmModuleError({
-                    name,
-                    message: `failed to fetch ${url}: HTTP ${response.status}`,
-                  }),
-                );
+                return yield* new WasmModuleError({
+                  moduleName: name,
+                  message: `failed to fetch ${url}: HTTP ${response.status}`,
+                });
               }
               const bytes = new Uint8Array(yield* response.arrayBuffer.pipe(
                 Effect.mapError(
                   (cause) =>
                     new WasmModuleError({
-                      name,
+                      moduleName: name,
                       message: `failed to read ${url}: ${String(cause)}`,
                     }),
                 ),

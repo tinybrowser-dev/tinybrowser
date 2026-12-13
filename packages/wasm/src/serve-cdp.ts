@@ -28,7 +28,7 @@ import {
 } from "./serve-socket.js";
 import { stepLoop } from "./step-loop.js";
 
-export type { CdpCoreAdapter, CdpOutboundMessage } from "./protocol.js";
+export type { CdpCoreAdapter } from "./protocol.js";
 
 export type CdpServeTarget = CdpCoreAdapter | TinyBrowser;
 
