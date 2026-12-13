@@ -367,6 +367,11 @@ jobs:
       - name: Node live Playwright tests
         working-directory: packages/wasm
         run: bun run test:node
+      - name: Executor tests
+        working-directory: apps/executor
+        env:
+          TINYBROWSER_REQUIRE_WASM_DIST: "1"
+        run: bun test
       - name: Verify the build output
         working-directory: packages/wasm
         run: |

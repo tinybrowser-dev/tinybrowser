@@ -1,7 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import type { NavigationResult } from "@tinybrowser/wasm";
 
@@ -11,14 +8,7 @@ import {
   pageOutput,
   type EvalTarget,
 } from "../navigation.js";
-
-const WASM_DIST_DIR = fileURLToPath(
-  new URL("../../../packages/wasm/dist/", import.meta.url),
-);
-const HAS_WASM_DIST =
-  existsSync(join(WASM_DIST_DIR, "index.js")) &&
-  existsSync(join(WASM_DIST_DIR, "wasm", "tinybrowser.js")) &&
-  existsSync(join(WASM_DIST_DIR, "wasm", "tinybrowser.core.wasm"));
+import { HAS_WASM_DIST } from "./wasm-dist.js";
 
 interface NativeOperation {
   readonly kind: "query" | "mutation";

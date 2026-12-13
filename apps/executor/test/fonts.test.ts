@@ -1,23 +1,13 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";
 import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise";
 
 import { executorFonts } from "../fonts.js";
+import { HAS_WASM_DIST, WASM_DIRECTORY } from "./wasm-dist.js";
 
 setDefaultTimeout(30_000);
-
-const WASM_DIST_DIR = fileURLToPath(
-  new URL("../../../packages/wasm/dist/", import.meta.url),
-);
-const WASM_DIRECTORY = join(WASM_DIST_DIR, "wasm");
-const HAS_WASM_DIST =
-  existsSync(join(WASM_DIST_DIR, "index.js")) &&
-  existsSync(join(WASM_DIRECTORY, "tinybrowser.js")) &&
-  existsSync(join(WASM_DIRECTORY, "tinybrowser.core.wasm"));
 
 const SCRIPT_SAMPLES = [
   ["latin", "\u00e9"],
