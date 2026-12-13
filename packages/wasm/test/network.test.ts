@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
@@ -64,13 +65,12 @@ function exchange(
   options: NetworkOptions,
   fetchImpl: FetchLike,
   request: FetchRequest,
-  signal: AbortSignal,
 ): Promise<FetchOutcome> {
   const layer = Network.layer(options).pipe(
     Layer.provide(fetchHttpClientLayer(fetchImpl)),
   );
   return Effect.runPromise(
-    Effect.flatMap(Network, (network) => network.exchange(request, signal)).pipe(
+    Effect.flatMap(Network, (network) => network.exchange(request)).pipe(
       Effect.provide(layer),
     ),
   );
@@ -81,14 +81,13 @@ function proxyExchange(
   proxy: ProxyHttpClientOptions,
   fetchImpl: FetchLike,
   request: FetchRequest,
-  signal: AbortSignal,
 ): Promise<FetchOutcome> {
   const client = ProxyHttpClient.layer(proxy).pipe(
     Layer.provide(fetchHttpClientLayer(fetchImpl)),
   );
   const layer = Network.layer(options).pipe(Layer.provide(client));
   return Effect.runPromise(
-    Effect.flatMap(Network, (network) => network.exchange(request, signal)).pipe(
+    Effect.flatMap(Network, (network) => network.exchange(request)).pipe(
       Effect.provide(layer),
     ),
   );
@@ -102,10 +101,7 @@ describe("network", () => {
       return new Response("ok");
     });
     const outcome = await Effect.runPromise(
-      makeNetwork(client).exchange(
-        makeRequest(),
-        new AbortController().signal,
-      ),
+      makeNetwork(client).exchange(makeRequest()),
     );
     if (outcome.tag !== "ok") throw new Error("expected an ok outcome");
     expect(outcome.val.status).toBe(200);
@@ -130,7 +126,6 @@ describe("network", () => {
         return new Response("ok");
       },
       makeRequest(),
-      new AbortController().signal,
     );
     expect(outcome.tag).toBe("ok");
     expect(calls).toBe(2);
@@ -149,7 +144,6 @@ describe("network", () => {
         });
       },
       makeRequest({ method: "POST", body: encoder.encode("payload") }),
-      new AbortController().signal,
     );
     expect(outcome).toEqual({ tag: "err", val: "connect" });
     expect(calls).toBe(1);
@@ -164,7 +158,6 @@ describe("network", () => {
         return new Response("ok");
       },
       makeRequest(),
-      new AbortController().signal,
     );
     expect(outcome.tag).toBe("ok");
     expect(init?.redirect).toBe("manual");
@@ -192,7 +185,6 @@ describe("network", () => {
           { name: "accept", value: "text/html" },
         ],
       }),
-      new AbortController().signal,
     );
 
     const sent = new Headers(init?.headers);
@@ -212,7 +204,6 @@ describe("network", () => {
         headers: [{ name: "content-type", value: "text/plain;charset=UTF-8" }],
         body: encoder.encode("hi"),
       }),
-      new AbortController().signal,
     );
 
     const sent = new Headers(init?.headers);
@@ -235,7 +226,6 @@ describe("network", () => {
           ],
         }),
       makeRequest(),
-      new AbortController().signal,
     );
     if (outcome.tag !== "ok") throw new Error("expected an ok outcome");
 
@@ -265,7 +255,6 @@ describe("network", () => {
       {},
       async () => new Response(body),
       makeRequest({ maxBodyBytes: 4n }),
-      new AbortController().signal,
     );
     expect(outcome).toEqual({ tag: "err", val: "limit" });
     expect(cancelled).toBe(true);
@@ -277,7 +266,6 @@ describe("network", () => {
         { maxBodyBytes: 2 },
         async () => new Response("abc"),
         makeRequest(),
-        new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "limit" });
   });
@@ -287,7 +275,6 @@ describe("network", () => {
       {},
       async () => new Response("abcd"),
       makeRequest({ maxBodyBytes: 4n }),
-      new AbortController().signal,
     );
     if (outcome.tag !== "ok") throw new Error("expected an ok outcome");
     expect(outcome.val.body).toEqual(encoder.encode("abcd"));
@@ -298,22 +285,43 @@ describe("network", () => {
       {},
       async () => new Response(null, { status: 204 }),
       makeRequest(),
-      new AbortController().signal,
     );
     if (outcome.tag !== "ok") throw new Error("expected an ok outcome");
     expect(outcome.val.body).toEqual(new Uint8Array(0));
   });
 
-  test("maps user cancellation to cancelled", async () => {
-    const controller = new AbortController();
-    const pending = exchange(
-      {},
-      abortingFetch(),
-      makeRequest(),
-      controller.signal,
+  test("interrupting the exchange aborts the fetch", async () => {
+    let aborted = false;
+    const fetchImpl: FetchLike = (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal === undefined || signal === null) {
+          throw new Error("fetch was called without a signal");
+        }
+        signal.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            reject(new DOMException("aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    const layer = Network.layer().pipe(
+      Layer.provide(fetchHttpClientLayer(fetchImpl)),
     );
-    controller.abort();
-    expect(await pending).toEqual({ tag: "err", val: "cancelled" });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(
+          Effect.flatMap(Network, (network) => network.exchange(makeRequest())),
+        );
+        yield* Effect.sleep("5 millis");
+        yield* Fiber.interrupt(fiber);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(aborted).toBe(true);
   });
 
   test("maps its own deadline to timeout", async () => {
@@ -322,7 +330,6 @@ describe("network", () => {
         {},
         abortingFetch(),
         makeRequest({ timeoutMs: 10n }),
-        new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "timeout" });
   });
@@ -352,7 +359,6 @@ describe("network", () => {
             throw error;
           },
           makeRequest(),
-          new AbortController().signal,
         ),
       ).toEqual({ tag: "err", val: expected });
     }
@@ -369,7 +375,6 @@ describe("network", () => {
         { validateUrl: () => false },
         fetchImpl,
         makeRequest({ url: "file:///etc/passwd" }),
-        new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "connect" });
     expect(
@@ -377,7 +382,6 @@ describe("network", () => {
         { validateUrl: () => false },
         fetchImpl,
         makeRequest(),
-        new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "connect" });
     expect(calls).toBe(0);
@@ -392,7 +396,6 @@ describe("network", () => {
           headers: { location: "https://example.com/next" },
         }),
       makeRequest(),
-      new AbortController().signal,
     );
     if (outcome.tag !== "ok") throw new Error("expected an ok outcome");
     expect(outcome.val.status).toBe(302);
@@ -414,7 +417,7 @@ describe("network", () => {
     );
     await Effect.runPromise(
       Effect.flatMap(Network, (network) =>
-        network.exchange(makeRequest(), new AbortController().signal),
+        network.exchange(makeRequest()),
       ).pipe(
         Effect.withSpan("network-test"),
         Effect.provide(layer),
@@ -456,7 +459,6 @@ describe("proxy network", () => {
         timeoutMs: 100n,
         maxBodyBytes: 2048n,
       }),
-      new AbortController().signal,
     );
 
     expect(payload).toEqual({
@@ -488,7 +490,6 @@ describe("proxy network", () => {
             { headers: { "content-type": "application/octet-stream" } },
           ),
         makeRequest(),
-        new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "timeout" });
 
@@ -498,7 +499,6 @@ describe("proxy network", () => {
         { endpoint: "https://proxy.example/api/hop" },
         async () => new Response("not a frame"),
         makeRequest(),
-        new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "connect" });
   });
@@ -524,7 +524,7 @@ describe("proxy network", () => {
     const layer = Network.layer().pipe(Layer.provide(client));
     await Effect.runPromise(
       Effect.flatMap(Network, (network) =>
-        network.exchange(makeRequest(), new AbortController().signal),
+        network.exchange(makeRequest()),
       ).pipe(Effect.withSpan("proxy-test"), Effect.provide(layer)),
     );
     const sent = new Headers(init?.headers);
@@ -540,7 +540,6 @@ describe("proxy network", () => {
         { endpoint: "https://proxy.example/hop" },
         async () => new Response("no", { status: 503 }),
         makeRequest(),
-        new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "connect" });
   });
@@ -565,41 +564,58 @@ describe("host bridge", () => {
     expect(wakes).toEqual([9n]);
   });
 
-  test("cancelFetch aborts without completing", async () => {
-    let aborted = false;
+  test("cancelFetch cancels without completing", async () => {
+    let cancelled: bigint | undefined;
+    const pending: Array<(outcome: FetchOutcome) => void> = [];
     const { bridge, module } = await boundBridge(
-      (_request, signal) =>
+      () =>
         new Promise((resolve) => {
-          signal.addEventListener(
-            "abort",
-            () => {
-              aborted = true;
-              resolve({ tag: "err", val: "cancelled" });
-            },
-            { once: true },
-          );
+          pending.push(resolve);
         }),
+      undefined,
+      undefined,
+      (id) => {
+        cancelled = id;
+        for (const resolve of pending.splice(0)) {
+          resolve({ tag: "err", val: "cancelled" });
+        }
+      },
     );
 
     bridge.startFetch(makeRequest({ id: 6n, owner: 10n }));
     bridge.cancelFetch(6n);
-    expect(aborted).toBe(true);
+    expect(cancelled).toBe(6n);
     expect(bridge.inFlightFor(10n)).toBe(0);
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(module.state.completions).toEqual([]);
   });
 
-  test("cancelOwner isolates other tabs", async () => {
-    const { bridge } = await boundBridge(
-      (_request, signal) =>
-        new Promise((resolve) => {
-          signal.addEventListener(
-            "abort",
-            () => resolve({ tag: "err", val: "cancelled" }),
-            { once: true },
-          );
+  test("an interrupted exchange is not an error", async () => {
+    const errors: unknown[] = [];
+    const pending: Array<(error: unknown) => void> = [];
+    const { bridge, module } = await boundBridge(
+      () =>
+        new Promise((_resolve, reject) => {
+          pending.push(reject);
         }),
+      undefined,
+      (error) => errors.push(error),
+      () => {
+        for (const reject of pending.splice(0)) {
+          reject(new Error("interrupted"));
+        }
+      },
     );
+
+    bridge.startFetch(makeRequest({ id: 9n, owner: 13n }));
+    bridge.cancelFetch(9n);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(errors).toEqual([]);
+    expect(module.state.completions).toEqual([]);
+  });
+
+  test("cancelOwner isolates other tabs", async () => {
+    const { bridge } = await boundBridge(() => new Promise(() => {}));
 
     bridge.startFetch(makeRequest({ id: 1n, owner: 1n }));
     bridge.startFetch(makeRequest({ id: 2n, owner: 2n }));
@@ -669,7 +685,10 @@ describe("websocket handshake", () => {
         },
       },
     });
-    const bridge = new HostBridge({ exchange: async () => okOutcome() });
+    const bridge = new HostBridge({
+      exchange: async () => okOutcome(),
+      cancelExchange: () => {},
+    });
     bridge.bind({
       completeWebsocket: (_id: bigint, outcome: unknown) => {
         opened = outcome;
@@ -716,9 +735,10 @@ function okOutcome(): FetchOutcome {
 }
 
 async function boundBridge(
-  exchange: (request: FetchRequest, signal: AbortSignal) => Promise<FetchOutcome>,
+  exchange: (request: FetchRequest) => Promise<FetchOutcome>,
   onWake?: (owner: bigint) => void,
   onError?: (error: unknown) => void,
+  cancelExchange: (requestId: bigint) => void = () => {},
 ): Promise<{
   bridge: HostBridge;
   module: ReturnType<typeof createMockModule>;
@@ -726,6 +746,7 @@ async function boundBridge(
   const module = createMockModule();
   const bridge = new HostBridge({
     exchange,
+    cancelExchange,
     ...(onWake === undefined ? {} : { onWake }),
     ...(onError === undefined ? {} : { onError }),
   });

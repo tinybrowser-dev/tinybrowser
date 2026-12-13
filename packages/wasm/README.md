@@ -450,14 +450,11 @@ client you pick yourself. A host that routes each tab through a different
 
 ```ts
 Layer.succeed(Network, {
-  exchange: (request, signal) => {
+  exchange: (request) => {
     const client = clients.get(request.owner);
     return client === undefined
       ? Effect.succeed({ tag: "err", val: "cancelled" })
-      : makeNetwork(client, { maxBodyBytes: 4 * 1024 * 1024 }).exchange(
-          request,
-          signal,
-        );
+      : makeNetwork(client, { maxBodyBytes: 4 * 1024 * 1024 }).exchange(request);
   },
 });
 ```

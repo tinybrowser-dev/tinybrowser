@@ -34,23 +34,10 @@ export function immediateNetwork(): NetworkService {
   return { exchange: () => Effect.succeed(okOutcome()) };
 }
 
-export function hangingNetwork(onAbort: () => void): NetworkService {
+export function hangingNetwork(onInterrupt: () => void): NetworkService {
   return {
-    exchange: (_request, signal) =>
-      Effect.callback<FetchOutcome>((resume) => {
-        const abort = (): void => {
-          onAbort();
-          resume(Effect.succeed({ tag: "err", val: "cancelled" }));
-        };
-        if (signal.aborted) {
-          abort();
-          return;
-        }
-        signal.addEventListener("abort", abort, { once: true });
-        return Effect.sync(() => {
-          signal.removeEventListener("abort", abort);
-        });
-      }),
+    exchange: () =>
+      Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(onInterrupt))),
   };
 }
 
@@ -68,30 +55,14 @@ export function delayedNetwork(delayMs: number): NetworkService {
 
 export function abortableDelayedNetwork(
   delayMs: number,
-  onAbort: () => void,
+  onInterrupt: () => void,
 ): NetworkService {
   return {
-    exchange: (_request, signal) =>
-      Effect.callback<FetchOutcome>((resume) => {
-        const resolve = (outcome: FetchOutcome): void => {
-          resume(Effect.succeed(outcome));
-        };
-        const timer = setTimeout(() => resolve(okOutcome()), delayMs);
-        const abort = (): void => {
-          clearTimeout(timer);
-          onAbort();
-          resolve({ tag: "err", val: "cancelled" });
-        };
-        if (signal.aborted) {
-          abort();
-          return;
-        }
-        signal.addEventListener("abort", abort, { once: true });
-        return Effect.sync(() => {
-          clearTimeout(timer);
-          signal.removeEventListener("abort", abort);
-        });
-      }),
+    exchange: () =>
+      Effect.sleep(delayMs).pipe(
+        Effect.map(() => okOutcome()),
+        Effect.onInterrupt(() => Effect.sync(onInterrupt)),
+      ),
   };
 }
 

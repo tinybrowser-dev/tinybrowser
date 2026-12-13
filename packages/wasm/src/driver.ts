@@ -1,7 +1,9 @@
 import type { Socket as EffectSocket } from "effect/socket/Socket";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 
@@ -32,6 +34,7 @@ import type {
   EngineExports,
   EngineProtocol,
   FetchHeader,
+  FetchOutcome,
   FrameEvent,
   FrameInfo,
   Identity,
@@ -1947,7 +1950,6 @@ export class TinyBrowserService extends Context.Service<
         const networkService = yield* Network;
         const wasiService = yield* Wasi;
         const moduleContext = yield* Effect.context<WasmModule>();
-        const networkContext = yield* Effect.context<Network>();
 
         const loadModule = (
           name: string,
@@ -1980,11 +1982,16 @@ export class TinyBrowserService extends Context.Service<
           }),
         );
 
+        const fetches = yield* FiberMap.make<bigint, FetchOutcome>();
+        const runFetch = yield* FiberMap.runtimePromise(fetches)<Network>();
+
         const bridge = new HostBridge({
-          exchange: (request, signal) =>
-            Effect.runPromiseWith(networkContext)(
-              networkService.exchange(request, signal),
-            ),
+          exchange: (request) =>
+            runFetch(request.id, networkService.exchange(request)),
+          cancelExchange: (requestId) => {
+            const fiber = FiberMap.getUnsafe(fetches, requestId);
+            if (Option.isSome(fiber)) fiber.value.interruptUnsafe();
+          },
           onWake: (owner) => {
             wakeups.wake(owner);
             Queue.offerUnsafe(loopWake, undefined);

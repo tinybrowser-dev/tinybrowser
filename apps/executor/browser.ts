@@ -75,15 +75,12 @@ class OwnerNetwork implements NetworkService {
     this.#clients.delete(owner);
   }
 
-  exchange(
-    request: FetchRequest,
-    signal: AbortSignal,
-  ): Effect.Effect<FetchOutcome> {
+  exchange(request: FetchRequest): Effect.Effect<FetchOutcome> {
     const client = this.#clients.get(request.owner);
     if (client === undefined) {
       return Effect.succeed({ tag: "err", val: "cancelled" });
     }
-    return makeNetwork(client, NETWORK_OPTIONS).exchange(request, signal);
+    return makeNetwork(client, NETWORK_OPTIONS).exchange(request);
   }
 }
 

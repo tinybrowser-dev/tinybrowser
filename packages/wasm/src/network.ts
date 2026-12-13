@@ -60,10 +60,7 @@ export type FetchLike = (
 ) => Promise<Response>;
 
 export interface NetworkService {
-  readonly exchange: (
-    request: FetchRequest,
-    signal: AbortSignal,
-  ) => Effect.Effect<FetchOutcome>;
+  readonly exchange: (request: FetchRequest) => Effect.Effect<FetchOutcome>;
 }
 
 export interface RequestMetadata {
@@ -249,22 +246,6 @@ export function expiration(
   return Option.some(Duration.millis(milliseconds));
 }
 
-function abortFailure(signal: AbortSignal): Effect.Effect<FetchOutcome> {
-  return Effect.callback<FetchOutcome>((resume) => {
-    if (signal.aborted) {
-      resume(Effect.succeed(failure("cancelled")));
-      return;
-    }
-    const onAbort = (): void => {
-      resume(Effect.succeed(failure("cancelled")));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    return Effect.sync(() => {
-      signal.removeEventListener("abort", onAbort);
-    });
-  });
-}
-
 function withoutTracerPropagation(
   client: HttpClient.HttpClient,
 ): HttpClient.HttpClient {
@@ -278,7 +259,6 @@ function execute(
   request: FetchRequest,
   built: HttpClientRequest.HttpClientRequest,
   maxBodyBytes: number | undefined,
-  signal: AbortSignal,
 ): Effect.Effect<FetchOutcome> {
   const send = (
     isReplayableRequest(request)
@@ -312,15 +292,13 @@ function execute(
   );
 
   const limit = expiration(request.timeoutMs);
-  const timed = Option.isNone(limit)
+  return Option.isNone(limit)
     ? exchange
     : Effect.timeoutOption(exchange, limit.value).pipe(
         Effect.map((outcome) =>
           Option.isNone(outcome) ? failure("timeout") : outcome.value,
         ),
       );
-
-  return Effect.raceFirst(timed, abortFailure(signal));
 }
 
 function observe(
@@ -360,10 +338,7 @@ export function makeNetwork(
   const stripCloudflareHeaders = options.stripCloudflareHeaders === true;
   const http = withoutTracerPropagation(client);
 
-  const exchange = (
-    request: FetchRequest,
-    signal: AbortSignal,
-  ): Effect.Effect<FetchOutcome> =>
+  const exchange = (request: FetchRequest): Effect.Effect<FetchOutcome> =>
     observe(options, request, () => {
       const built = buildHttpRequest(
         request,
@@ -382,7 +357,7 @@ export function makeNetwork(
           return Effect.succeed(failure("connect"));
         }
       }
-      return execute(http, request, built, maxBodyBytes, signal);
+      return execute(http, request, built, maxBodyBytes);
     });
 
   return { exchange };

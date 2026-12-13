@@ -9,14 +9,10 @@ import type {
 } from "./types.js";
 
 export interface HostBridgeOptions {
-  exchange(request: FetchRequest, signal: AbortSignal): Promise<FetchOutcome>;
+  exchange(request: FetchRequest): Promise<FetchOutcome>;
+  cancelExchange(requestId: bigint): void;
   onWake?: (owner: bigint) => void;
   onError?: (error: unknown) => void;
-}
-
-interface Exchange {
-  owner: bigint;
-  controller: AbortController;
 }
 
 // https://websockets.spec.whatwg.org/#websocket-opening-handshake — the DOM constructor has no handshake options, while Bun's has them
@@ -35,9 +31,10 @@ function failure(error: FetchError): FetchOutcome {
 
 export class HostBridge {
   readonly #exchange: HostBridgeOptions["exchange"];
+  readonly #cancelExchange: HostBridgeOptions["cancelExchange"];
   readonly #onWake: ((owner: bigint) => void) | undefined;
   readonly #onError: (error: unknown) => void;
-  readonly #exchanges = new Map<bigint, Exchange>();
+  readonly #owners = new Map<bigint, bigint>();
   readonly #inFlight = new Map<bigint, number>();
   // https://websockets.spec.whatwg.org/#concept-websocket-connection
   readonly #sockets = new Map<bigint, { socket: WebSocket; owner: bigint }>();
@@ -45,6 +42,7 @@ export class HostBridge {
 
   constructor(options: HostBridgeOptions) {
     this.#exchange = options.exchange;
+    this.#cancelExchange = options.cancelExchange;
     this.#onWake = options.onWake;
     this.#onError =
       options.onError ??
@@ -62,32 +60,28 @@ export class HostBridge {
 
   readonly startFetch = (request: FetchRequest): boolean => {
     if (this.#engine === undefined) return false;
-    if (this.#exchanges.has(request.id)) return false;
+    if (this.#owners.has(request.id)) return false;
 
-    const controller = new AbortController();
-    this.#exchanges.set(request.id, {
-      owner: request.owner,
-      controller,
-    });
+    this.#owners.set(request.id, request.owner);
     this.#inFlight.set(
       request.owner,
       this.inFlightFor(request.owner) + 1,
     );
-    void this.#run(request, controller);
+    void this.#run(request);
     return true;
   };
 
   readonly cancelFetch = (id: bigint): void => {
-    const exchange = this.#exchanges.get(id);
-    if (exchange === undefined) return;
-    this.#exchanges.delete(id);
-    this.#decrement(exchange.owner);
-    exchange.controller.abort();
+    const owner = this.#owners.get(id);
+    if (owner === undefined) return;
+    this.#owners.delete(id);
+    this.#decrement(owner);
+    this.#cancelExchange(id);
   };
 
   readonly cancelOwner = (owner: bigint): void => {
-    for (const [id, exchange] of [...this.#exchanges]) {
-      if (exchange.owner === owner) this.cancelFetch(id);
+    for (const [id, exchangeOwner] of [...this.#owners]) {
+      if (exchangeOwner === owner) this.cancelFetch(id);
     }
     for (const [id, entry] of [...this.#sockets]) {
       if (entry.owner === owner) this.#closeSocket(id, 1001, "");
@@ -95,7 +89,7 @@ export class HostBridge {
   };
 
   readonly cancelAll = (): void => {
-    for (const id of [...this.#exchanges.keys()]) {
+    for (const id of [...this.#owners.keys()]) {
       this.cancelFetch(id);
     }
     for (const id of [...this.#sockets.keys()]) {
@@ -108,7 +102,7 @@ export class HostBridge {
   }
 
   get inFlightCount(): number {
-    return this.#exchanges.size;
+    return this.#owners.size;
   }
 
   // https://websockets.spec.whatwg.org/#websocket-opening-handshake
@@ -230,29 +224,23 @@ export class HostBridge {
     }
   }
 
-  async #run(
-    request: FetchRequest,
-    controller: AbortController,
-  ): Promise<void> {
+  async #run(request: FetchRequest): Promise<void> {
     let outcome: FetchOutcome;
     try {
-      outcome = await this.#exchange(request, controller.signal);
+      outcome = await this.#exchange(request);
     } catch (error) {
-      if (controller.signal.aborted) {
-        outcome = failure("cancelled");
-      } else {
-        this.#onError(error);
-        outcome = failure("connect");
-      }
+      if (!this.#owners.has(request.id)) return;
+      this.#onError(error);
+      outcome = failure("connect");
     }
-    this.#settle(request, outcome);
+    this.#settle(request.id, outcome);
   }
 
-  #settle(request: FetchRequest, outcome: FetchOutcome): void {
-    const exchange = this.#exchanges.get(request.id);
-    if (exchange === undefined) return;
-    this.#exchanges.delete(request.id);
-    this.#decrement(exchange.owner);
+  #settle(id: bigint, outcome: FetchOutcome): void {
+    const owner = this.#owners.get(id);
+    if (owner === undefined) return;
+    this.#owners.delete(id);
+    this.#decrement(owner);
 
     const engine = this.#engine;
     if (engine === undefined) {
@@ -262,13 +250,13 @@ export class HostBridge {
 
     let accepted: boolean;
     try {
-      accepted = engine.completeFetch(request.id, outcome);
+      accepted = engine.completeFetch(id, outcome);
     } catch (error) {
       this.#onError(error);
       return;
     }
     if (accepted && this.#onWake !== undefined) {
-      this.#onWake(exchange.owner);
+      this.#onWake(owner);
     }
   }
 

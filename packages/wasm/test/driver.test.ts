@@ -17,6 +17,14 @@ import {
 } from "./browser-harness";
 import { createMockModule, MockUserContext, MockTab } from "./mock-engine";
 
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error("condition was not met");
+}
+
 describe("browser options", () => {
   test("passes explicit options to the browser resource", async () => {
     const module = createMockModule();
@@ -295,8 +303,7 @@ describe("driver navigation", () => {
     expect(module.state.cancelFetchCalls).toEqual([]);
 
     browser.dispose();
-    expect(aborted).toBe(true);
-    expect(browser.bridge.inFlightFor(owner)).toBe(0);
+    await waitFor(() => aborted && browser.bridge.inFlightFor(owner) === 0);
   });
 
   test("an AbortSignal stops the pump without cancelling its navigation fetch", async () => {
@@ -324,8 +331,7 @@ describe("driver navigation", () => {
     expect(module.state.cancelFetchCalls).toEqual([]);
 
     browser.dispose();
-    expect(aborted).toBe(true);
-    expect(browser.bridge.inFlightFor(owner)).toBe(0);
+    await waitFor(() => aborted && browser.bridge.inFlightFor(owner) === 0);
   });
 
   test("an aborted waitForIdle leaves a page fetch running for the next pump", async () => {
@@ -606,13 +612,15 @@ describe("driver lifecycle", () => {
 
     first.dispose();
 
-    expect(aborts).toBe(1);
-    expect(browser.bridge.inFlightFor(firstOwner)).toBe(0);
+    await waitFor(
+      () => aborts === 1 && browser.bridge.inFlightFor(firstOwner) === 0,
+    );
     expect(browser.bridge.inFlightFor(secondOwner)).toBe(1);
 
     browser.dispose();
-    expect(aborts).toBe(2);
-    expect(browser.bridge.inFlightFor(secondOwner)).toBe(0);
+    await waitFor(
+      () => aborts === 2 && browser.bridge.inFlightFor(secondOwner) === 0,
+    );
   });
 
   test("loads lazy fonts once before the first render", async () => {
@@ -685,8 +693,7 @@ describe("driver lifecycle", () => {
 
     browser.dispose();
 
-    expect(aborted).toBe(true);
-    expect(browser.bridge.inFlightFor(owner)).toBe(0);
+    await waitFor(() => aborted && browser.bridge.inFlightFor(owner) === 0);
     expect(module.state.stopCalls).toBe(1);
     expect(() => browser.createUserContext()).toThrow(BrowserDisposedError);
     expect(() => tab.url()).toThrow(BrowserDisposedError);
