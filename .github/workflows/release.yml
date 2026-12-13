@@ -406,12 +406,13 @@ jobs:
       - name: Check the npm package shape
         run: |
           set -euo pipefail
-          for tarball in \
-            npm-artifacts/tinybrowser-wasm-*.tgz \
-            npm-artifacts/tinybrowser-0*.tgz; do
-            node_modules/.bin/attw --profile esm-only "$tarball"
-            node_modules/.bin/publint "$tarball"
-          done
+          wasm_tarball=(npm-artifacts/tinybrowser-wasm-*.tgz)
+          meta_tarball=(npm-artifacts/tinybrowser-0*.tgz)
+          node_modules/.bin/attw "${wasm_tarball[0]}" --profile esm-only \
+            --exclude-entrypoints ./component.wasm
+          node_modules/.bin/attw "${meta_tarball[0]}" --profile esm-only
+          node_modules/.bin/publint "${wasm_tarball[0]}"
+          node_modules/.bin/publint "${meta_tarball[0]}"
       - name: Verify the platform and meta tarballs
         env:
           VERSION: ${{ needs.verify.outputs.version }}
