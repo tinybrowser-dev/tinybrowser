@@ -30,7 +30,7 @@ export interface SnapshotOptions {
   readonly interactiveOnly?: boolean;
 }
 
-export interface SnapshotTruncation {
+interface SnapshotTruncation {
   readonly text: boolean;
   readonly refs: boolean;
   readonly totalChars: number;

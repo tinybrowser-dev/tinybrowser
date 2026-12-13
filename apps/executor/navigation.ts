@@ -42,7 +42,7 @@ export function navigationOptions(
   };
 }
 
-export interface NavigationResultJson {
+interface NavigationResultJson {
   ok: boolean;
   reason: string;
   url: string;

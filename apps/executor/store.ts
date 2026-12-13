@@ -39,12 +39,12 @@ export interface SqlLike extends SqlReaderLike {
 
 export type DialogPolicy = "dismiss" | "accept";
 
-export interface SessionProfileHeader {
+interface SessionProfileHeader {
   readonly name: string;
   readonly value: string;
 }
 
-export interface SessionViewport {
+interface SessionViewport {
   readonly width: number;
   readonly height: number;
   readonly deviceScaleFactor?: number;
@@ -85,7 +85,7 @@ export interface TabSummary {
   readonly updatedAt: number;
 }
 
-export interface StoredTab {
+interface StoredTab {
   readonly tabId: string;
   readonly state: TabState;
   readonly updatedAt: number;

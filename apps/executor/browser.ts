@@ -122,7 +122,7 @@ async function createBrowser(): Promise<TinyBrowser> {
   }
 }
 
-export function getBrowser(): Promise<TinyBrowser> {
+function getBrowser(): Promise<TinyBrowser> {
   if (browserPromise === undefined) {
     browserPromise = createBrowser();
   }
@@ -139,7 +139,7 @@ function promptHandler(policy: SessionProfile["dialogPolicy"]): PromptHandler {
   return () => ({ tag: "dismissed" });
 }
 
-export function applyProfile(
+function applyProfile(
   context: UserContext,
   tab: BrowserTab,
   profile: SessionProfile,
@@ -199,7 +199,7 @@ function consoleLog(event: FrameEvent): LogEntryInput | undefined {
   }
 }
 
-export function drainTabLogs(
+function drainTabLogs(
   tab: BrowserTab,
   captured: readonly FrameEvent[] = [],
 ): LogEntryInput[] {
@@ -310,7 +310,7 @@ export interface SessionTabOptions {
   readonly navigation?: NavigationOptions;
 }
 
-export interface SessionTab {
+interface SessionTab {
   readonly context: UserContext;
   readonly tab: BrowserTab;
   readonly tabId: string;

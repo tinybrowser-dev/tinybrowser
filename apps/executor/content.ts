@@ -12,7 +12,7 @@ export interface MarkdownResult {
   readonly totalChars: number;
 }
 
-export interface InlineSegment {
+interface InlineSegment {
   readonly text: string;
   readonly href?: string;
   readonly code?: boolean;
@@ -45,17 +45,17 @@ export type ContentBlock =
     }
   | { readonly type: "rule" };
 
-export interface StructuredHeading {
+interface StructuredHeading {
   readonly level: number;
   readonly text: string;
 }
 
-export interface StructuredLink {
+interface StructuredLink {
   readonly text: string;
   readonly href: string;
 }
 
-export interface StructuredField {
+interface StructuredField {
   readonly tag: string;
   readonly type?: string;
   readonly name?: string;
@@ -64,7 +64,7 @@ export interface StructuredField {
   readonly value?: string;
 }
 
-export interface StructuredForm {
+interface StructuredForm {
   readonly id?: string;
   readonly name?: string;
   readonly action?: string;
@@ -72,7 +72,7 @@ export interface StructuredForm {
   readonly fields: StructuredField[];
 }
 
-export interface StructuredTable {
+interface StructuredTable {
   readonly headers: string[];
   readonly rows: string[][];
 }
