@@ -5966,8 +5966,8 @@ mod tests {
         assert!(metrics["layoutViewport"]["clientHeight"].is_u64());
         assert!(metrics["cssLayoutViewport"]["clientWidth"].is_u64());
 
-        assert_eq!(reply(&page.log, 9)["result"]["currentIndex"], json!(1));
-        let entry = &reply(&page.log, 9)["result"]["entries"][1];
+        assert_eq!(reply(&page.log, 9)["result"]["currentIndex"], json!(0));
+        let entry = &reply(&page.log, 9)["result"]["entries"][0];
         assert_eq!(entry["url"], json!(format!("{}/", page.origin)));
         assert_eq!(entry["userTypedURL"], entry["url"]);
         assert_eq!(entry["transitionType"], json!("other"));

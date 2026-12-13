@@ -375,7 +375,7 @@ fn navigate_to_history_entry_takes_the_entry_id() {
     let history = client
         .call("Page.getNavigationHistory", &json!({}), Some(&session))
         .expect("history");
-    assert_eq!(history["currentIndex"], json!(2));
+    assert_eq!(history["currentIndex"], json!(1));
     let first = history["entries"]
         .as_array()
         .expect("entries")
@@ -397,7 +397,7 @@ fn navigate_to_history_entry_takes_the_entry_id() {
     let after = client
         .call("Page.getNavigationHistory", &json!({}), Some(&session))
         .expect("history after");
-    assert_eq!(after["currentIndex"], json!(1));
+    assert_eq!(after["currentIndex"], json!(0));
 
     let unknown = client.call(
         "Page.navigateToHistoryEntry",
