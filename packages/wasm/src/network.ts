@@ -1,6 +1,7 @@
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -79,15 +80,10 @@ function failure(error: FetchError): FetchOutcome {
   return { tag: "err", val: error };
 }
 
-class ProxyFetchFailure extends Error {
+class ProxyFetchFailure extends Data.TaggedError("ProxyFetchFailure")<{
   readonly error: FetchError;
-
-  constructor(error: FetchError, cause: unknown) {
-    super("tinybrowser network proxy failed", { cause });
-    this.name = "ProxyFetchFailure";
-    this.error = error;
-  }
-}
+  readonly cause: unknown;
+}> {}
 
 function metadataFor(request: FetchRequest): RequestMetadata {
   return {
@@ -176,46 +172,27 @@ function responseHeaders(
   return headers;
 }
 
-class BodyLimitExceeded extends Error {
-  constructor() {
-    super("response body exceeds the byte limit");
-    this.name = "BodyLimitExceeded";
-  }
-}
+class BodyLimitExceeded extends Data.TaggedError("BodyLimitExceeded") {}
 
 function readBoundedBody(
   response: HttpClientResponse.HttpClientResponse,
   limit: number,
 ): Effect.Effect<Uint8Array | null, HttpClientError.HttpClientError> {
-  const source: Stream.Stream<
+  const body: Stream.Stream<
     Uint8Array,
     HttpClientError.HttpClientError | BodyLimitExceeded
-  > = response.stream;
-  const bounded =
+  > =
     limit === Number.POSITIVE_INFINITY
-      ? source
-      : source.pipe(
-          Stream.limitBytes(ByteSize.bytes(limit), () =>
-            Stream.fail(new BodyLimitExceeded()),
-          ),
+      ? response.stream
+      : Stream.limitBytes<HttpClientError.HttpClientError | BodyLimitExceeded, never>(
+          response.stream,
+          ByteSize.bytes(limit),
+          () => Stream.fail(new BodyLimitExceeded()),
         );
-  const concat: Effect.Effect<
-    Uint8Array,
-    HttpClientError.HttpClientError | BodyLimitExceeded
-  > = bounded.pipe(Stream.mkUint8Array);
-  const withinLimit: Effect.Effect<
-    Uint8Array | null,
-    HttpClientError.HttpClientError
-  > = concat.pipe(
+  return Stream.mkUint8Array(body).pipe(
+    Effect.catchTag("BodyLimitExceeded", () => Effect.succeed(null)),
     Effect.catchIf(
-      (error): error is BodyLimitExceeded => error instanceof BodyLimitExceeded,
-      () => Effect.succeed(null),
-    ),
-  );
-  return withinLimit.pipe(
-    Effect.catchIf(
-      (error): error is HttpClientError.HttpClientError =>
-        error.reason._tag === "EmptyBodyError",
+      (error) => error.reason._tag === "EmptyBodyError",
       () => Effect.succeed(new Uint8Array(0)),
     ),
   );
@@ -390,7 +367,7 @@ function proxyFailure(
   return new HttpClientError.HttpClientError({
     reason: new HttpClientError.TransportError({
       request,
-      cause: new ProxyFetchFailure(error, cause),
+      cause: new ProxyFetchFailure({ error, cause }),
     }),
   });
 }
