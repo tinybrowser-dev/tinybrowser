@@ -456,6 +456,7 @@ const DAEMON_SECTIONS: &[HelpSection] = &[
         lines: &[
             "GET  /json/version         CDP browser metadata and `webSocketDebuggerUrl`",
             "GET  /json/list            CDP open page targets (alias: `GET /json`)",
+            "PUT  /json/new?<url>       Open a page target at `url` and return its descriptor (empty opens about:blank)",
             "WS   /devtools/browser     CDP browser WebSocket (flattened `sessionId` routing)",
             "WS   /devtools/page/<id>   CDP page target WebSocket",
             r#"GET  /status               WebDriver readiness probe (`{"value":{"ready":true,"message":"ready"}}`)"#,
@@ -476,6 +477,8 @@ const DAEMON_SECTIONS: &[HelpSection] = &[
             "  `Sec-Fetch-Mode` other than `cors`, `Sec-Fetch-Dest` other than `empty`, or `Sec-Fetch-User`)",
             "  return `403 Forbidden`.",
             "- WebDriver `POST` requests with a `Content-Type` header must use `application/json`.",
+            "- `PUT /json/new?<url>` takes the URL raw after `?`; percent-encode a fragment's `#` as `%23`",
+            "  because an HTTP request never sends a fragment.",
         ],
     },
     HelpSection {

@@ -23,12 +23,13 @@ use crate::core::dispatch::{
     RUNTIME_READ, RUNTIME_SCHEDULE, Target, accept, add_binding, arguments_expression,
     attach_session, capture_screenshot, cdp_cookie_json, cdp_frame_id, css_stylesheets,
     delete_cdp_cookies, exception_reply, exception_text_reply, extensions, frame_object,
-    json_string, missing_handles_expression, open_url, open_url_with_referrer, requested_frame,
-    route, run_script, runtime_release_object, runtime_release_object_group, set_cdp_cookies,
-    target_id, target_info, url_security_origin, wait_for_navigation,
+    json_string, missing_handles_expression, open_url_with_referrer, requested_frame, route,
+    run_script, runtime_release_object, runtime_release_object_group, set_cdp_cookies, target_id,
+    target_info, url_security_origin, wait_for_navigation,
 };
 use crate::core::files::{BoxFuture, FileReader};
 use crate::core::params;
+use crate::core::targets::create_page_target;
 
 const DEFAULT_BROWSER_CONTEXT_ID: &str = "tinybrowser-default";
 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
@@ -2934,22 +2935,7 @@ impl Session {
             &UserContextId::default_context(),
         )?;
         let url = params.url.as_str();
-        let tab = self
-            .browser
-            .create_tab(&uc)
-            .await
-            .map_err(|err| DispatchError::Failed(err.to_string()))?;
-        let open_result = if url.is_empty() || url == "about:blank" {
-            tab.load_html("<!doctype html><title></title>")
-                .await
-                .map_err(|err| DispatchError::Failed(err.to_string()))
-        } else {
-            open_url(&tab, url).await.map(|_outcome| ())
-        };
-        if let Err(error) = open_result {
-            let _result = self.browser.close_tab(tab.id()).await;
-            return Err(error);
-        }
+        let tab = create_page_target(&self.browser, &uc, url).await?;
         if self.auto_attach {
             let session_id = self.mint(Target::Page(tab.clone()));
             self.auto_attached_tabs.insert(tab.id());

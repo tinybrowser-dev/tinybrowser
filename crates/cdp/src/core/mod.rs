@@ -6,4 +6,5 @@ mod targets;
 
 pub use files::{FileReadError, FileReader};
 pub use session::{Flow, Session, SessionReply};
+pub(crate) use targets::create_page_target;
 pub use targets::{TargetEntry, page_targets};

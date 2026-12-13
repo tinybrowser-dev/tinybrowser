@@ -120,6 +120,12 @@ tinybrowser daemon status
 tinybrowser daemon stop
 ```
 
+Open a tab with the DevTools HTTP endpoint:
+
+```sh
+curl -X PUT "http://127.0.0.1:41234/json/new?https://example.com/"
+```
+
 To connect Playwright over CDP, pass the printed URL to
 `chromium.connectOverCDP`:
 

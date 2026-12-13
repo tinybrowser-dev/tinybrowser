@@ -6,9 +6,10 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use browser::{BrowserHandle, TabHandle, TabId};
+use browser::{BrowserHandle, NavigableUrl, TabHandle, TabId, UserContextId};
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::{Method, StatusCode};
+use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use server::ws::{SocketTasks, WebSocket, WsError, WsMessage};
 use server::{Request, Response, Shutdown};
@@ -16,7 +17,9 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::{Message, WebSocket as ClientSocket};
 
 use crate::core::files::BoxFuture;
-use crate::core::{FileReadError, FileReader, Flow, Session, page_targets};
+use crate::core::{
+    FileReadError, FileReader, Flow, Session, TargetEntry, create_page_target, page_targets,
+};
 
 #[derive(Clone)]
 pub struct Router {
@@ -76,6 +79,7 @@ async fn serve_request(request: Request, state: AppState, sockets: &SocketTasks)
     match route {
         "/json/version" => get_only(&request, json_route(&version_json(&state))),
         "/json" | "/json/list" => get_only(&request, json_route(&list_json(&state).await)),
+        "/json/new" => new_target_route(&request, &state).await,
         "/devtools/browser" => upgrade_route(request, state, sockets, None),
         _ => match route.strip_prefix("/devtools/page/") {
             Some(raw) => upgrade_route(request, state, sockets, Some(raw.to_owned())),
@@ -157,14 +161,68 @@ fn version_json(state: &AppState) -> Value {
 async fn list_json(state: &AppState) -> Value {
     let mut targets = Vec::new();
     for entry in page_targets(&state.browser).await {
-        targets.push(json!({
-            "id": entry.id,
-            "type": entry.target_type,
-            "url": entry.url,
-            "webSocketDebuggerUrl": format!("ws://{}/devtools/page/{}", state.bound, entry.id),
-        }));
+        targets.push(target_json(state.bound, &entry));
     }
     Value::Array(targets)
+}
+
+fn target_json(bound: SocketAddr, entry: &TargetEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "type": entry.target_type,
+        "title": entry.title,
+        "url": entry.url,
+        "webSocketDebuggerUrl": format!("ws://{bound}/devtools/page/{}", entry.id),
+    })
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/devtools_http_handler.cc — OnJsonRequest takes the raw query after `?`, keeps the first `&`-separated component, and percent-decodes it without key=value parsing
+fn new_target_url(request: &Request) -> String {
+    let escaped = request
+        .uri()
+        .query()
+        .and_then(|query| query.split('&').find(|component| !component.is_empty()))
+        .unwrap_or("");
+    percent_decode_str(escaped).decode_utf8_lossy().into_owned()
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/devtools_http_handler.cc — OnJsonRequest rejects every verb but PUT and opens about:blank for a URL that does not parse
+async fn new_target_route(request: &Request, state: &AppState) -> Response {
+    if request.method() != Method::PUT {
+        return json_message(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &format!(
+                "Using unsafe HTTP verb {} to invoke /json/new. This action supports only PUT verb.",
+                request.method().as_str()
+            ),
+        );
+    }
+    let decoded = new_target_url(request);
+    let url = NavigableUrl::parse(&decoded)
+        .map_or_else(|| "about:blank".to_owned(), |parsed| parsed.to_string());
+    match create_page_target(&state.browser, &UserContextId::default_context(), &url).await {
+        Ok(tab) => json_route(&target_json(
+            state.bound,
+            &TargetEntry {
+                id: tab.id().to_string(),
+                target_type: "page",
+                url,
+                title: String::new(),
+            },
+        )),
+        Err(_) => json_message(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not create new page",
+        ),
+    }
+}
+
+fn json_message(status: StatusCode, message: &str) -> Response {
+    server::bytes(
+        status,
+        "application/json; charset=utf-8",
+        message.as_bytes().to_vec(),
+    )
 }
 
 #[derive(Debug, PartialEq)]

@@ -13,6 +13,7 @@ default = ["native"]
 native = [
     "dep:futures-util",
     "dep:http",
+    "dep:percent-encoding",
     "dep:server",
     "dep:tungstenite",
     "tokio/rt",
@@ -28,6 +29,7 @@ futures-util = { version = "0.3", default-features = false, features = [
 http = { version = "1", optional = true }
 logging = { workspace = true }
 net = { workspace = true }
+percent-encoding = { version = "2", optional = true }
 rt = { workspace = true }
 secure-context = { workspace = true }
 serde = { version = "1", features = ["derive"] }

@@ -416,6 +416,7 @@ dependencies = [
  "http",
  "logging",
  "net",
+ "percent-encoding",
  "rt",
  "secure-context",
  "serde",

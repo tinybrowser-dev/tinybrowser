@@ -412,8 +412,12 @@ fn navigate_to_history_entry_takes_the_entry_id() {
 }
 
 fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+    http_request(addr, "GET", path)
+}
+
+fn http_request(addr: std::net::SocketAddr, method: &str, path: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("http connect");
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).expect("http write");
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).expect("http read");
@@ -430,6 +434,21 @@ fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
         .trim()
         .to_owned();
     (status, body)
+}
+
+fn wait_for_page_value(addr: std::net::SocketAddr, id: &str, expression: &str, expected: &Value) {
+    let mut page =
+        cdp::Client::connect_path(addr, &format!("/devtools/page/{id}")).expect("page ws");
+    poll_until(&format!("page {id} to report {expression}"), || {
+        let reply = page
+            .call(
+                "Runtime.evaluate",
+                &json!({"expression": expression, "returnByValue": true}),
+                None,
+            )
+            .ok()?;
+        (&reply["result"]["value"] == expected).then_some(())
+    });
 }
 
 #[test]
@@ -519,6 +538,94 @@ fn json_discovery_page_socket_close_target_and_browser_close() {
         .expect("browser close");
     let after_browser = client.call("Browser.getVersion", &json!({}), None);
     assert!(after_browser.is_err(), "getVersion after Browser.close");
+}
+
+#[test]
+fn json_new_opens_a_page_that_loads_and_appears_in_the_list() {
+    let (fixture, _client) = start();
+    let addr = fixture.endpoint();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>opened</title>loaded"),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (status, body) = http_request(addr, "PUT", &format!("/json/new?{url}"));
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).expect("new target json");
+    let id = created["id"].as_str().expect("new target id");
+    assert_eq!(created["type"], json!("page"));
+    assert_eq!(created["url"], json!(url));
+    assert_eq!(
+        created["webSocketDebuggerUrl"],
+        json!(format!("ws://{addr}/devtools/page/{id}"))
+    );
+    server.wait("/");
+    wait_for_page_value(addr, id, "document.title", &json!("opened"));
+
+    let (status, list) = http_get(addr, "/json/list");
+    assert_eq!(status, 200);
+    let list: Value = serde_json::from_str(&list).expect("list json");
+    let entry = list
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == json!(id)))
+        .expect("new target in discovery");
+    assert_eq!(entry["url"], json!(url));
+}
+
+#[test]
+fn json_new_without_a_query_opens_about_blank() {
+    let (fixture, _client) = start();
+    let addr = fixture.endpoint();
+    let (status, body) = http_request(addr, "PUT", "/json/new");
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).expect("new target json");
+    let id = created["id"].as_str().expect("new target id");
+    assert_eq!(created["url"], json!("about:blank"));
+
+    let (status, list) = http_get(addr, "/json/list");
+    assert_eq!(status, 200);
+    let list: Value = serde_json::from_str(&list).expect("list json");
+    let entry = list
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == json!(id)))
+        .expect("blank target in discovery");
+    assert_eq!(entry["url"], json!("about:blank"));
+}
+
+#[test]
+fn json_new_rejects_get() {
+    let (fixture, _client) = start();
+    let (status, body) = http_request(fixture.endpoint(), "GET", "/json/new");
+    assert_eq!(status, 405);
+    assert_eq!(
+        body,
+        "Using unsafe HTTP verb GET to invoke /json/new. This action supports only PUT verb."
+    );
+}
+
+#[test]
+fn json_new_unescapes_a_fragment() {
+    let (fixture, _client) = start();
+    let addr = fixture.endpoint();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>fragment</title>"),
+        )],
+        None,
+    );
+    let url = format!("http://{}/#fragment", server.address());
+    let escaped = url.replace('#', "%23");
+    let (status, body) = http_request(addr, "PUT", &format!("/json/new?{escaped}"));
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).expect("new target json");
+    let id = created["id"].as_str().expect("new target id");
+    assert_eq!(created["url"], json!(url));
+    server.wait("/");
+    wait_for_page_value(addr, id, "location.hash", &json!("#fragment"));
 }
 
 #[test]
