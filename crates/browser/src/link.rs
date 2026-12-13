@@ -3238,11 +3238,7 @@ impl ServiceContext {
                 let mut worlds = self.tabs.content_scripts(tab, frame.id);
                 if !worlds.contains(&world) {
                     worlds.push(world.clone());
-                    if self
-                        .tabs
-                        .set_content_scripts(tab, frame.id, worlds)
-                        .is_ok()
-                    {
+                    if self.tabs.set_content_scripts(tab, frame.id, worlds).is_ok() {
                         self.tabs.emit(
                             tab,
                             crate::actor::TabEvent::ContentScriptWorld {

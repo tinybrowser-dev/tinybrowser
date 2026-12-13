@@ -4123,7 +4123,10 @@ mod messaging_tests {
         });
         assert_eq!(
             engine
-                .eval_in(FrameId::MAIN, "String(window.img.width) + 'x' + window.img.height")
+                .eval_in(
+                    FrameId::MAIN,
+                    "String(window.img.width) + 'x' + window.img.height"
+                )
                 .expect("intrinsic size"),
             "10x12"
         );

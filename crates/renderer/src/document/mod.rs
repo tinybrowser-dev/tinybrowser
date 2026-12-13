@@ -5418,10 +5418,7 @@ impl Document {
             let incoming = fetch.request;
             // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
             if incoming.url.scheme() == "blob"
-                && let Some(bytes) = self
-                    .world
-                    .borrow()
-                    .object_url_bytes(incoming.url.as_str())
+                && let Some(bytes) = self.world.borrow().object_url_bytes(incoming.url.as_str())
             {
                 self.blitz_response_pending = true;
                 handler.bytes(

@@ -458,9 +458,7 @@ impl Document {
             let world = self.world.borrow();
             match url.scheme() {
                 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-                "blob" => world
-                    .object_url_text(url.as_str())
-                    .map(String::into_bytes),
+                "blob" => world.object_url_text(url.as_str()).map(String::into_bytes),
                 "data" => {
                     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
                     crate::engine::decode_data_url_bounded(url.as_str())

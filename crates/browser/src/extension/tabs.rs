@@ -379,7 +379,10 @@ impl TabsService<'_> {
             };
         };
         // https://developer.chrome.com/docs/extensions/reference/api/action — an action popup is not a tab, so the page the popup covers is the visible tab of its window.
-        let tab = self.browser.extension_popup_tied_tab(active).unwrap_or(active);
+        let tab = self
+            .browser
+            .extension_popup_tied_tab(active)
+            .unwrap_or(active);
         let Some(snapshot) = self.registry.snapshot(tab) else {
             return ExtensionApiReply::Error {
                 message: "No active web contents to capture".to_owned(),

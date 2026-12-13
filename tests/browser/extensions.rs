@@ -1309,10 +1309,7 @@ fn a_popup_captures_the_tab_it_covers_as_a_data_url() {
     let server = TestServer::start(
         vec![(
             "/",
-            ok(
-                "text/html",
-                b"<!doctype html><title>Capture page</title>",
-            ),
+            ok("text/html", b"<!doctype html><title>Capture page</title>"),
         )],
         None,
     );
@@ -4686,7 +4683,8 @@ fn scripting_execute_script_reaches_isolated_and_main_worlds() {
                 return results.map((result) => ({{ frameId: result.frameId, documentId: result.documentId, result: result.result }}));
             }})()"
         ),
-    );    let frames = isolated.as_array().expect("results");
+    );
+    let frames = isolated.as_array().expect("results");
     assert_eq!(frames.len(), 2, "the main frame and its child: {isolated}");
     assert_eq!(frames[0]["frameId"], json!(0));
     assert_eq!(frames[0]["result"]["href"], json!(scripting.target));
