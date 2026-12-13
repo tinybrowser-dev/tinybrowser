@@ -15,6 +15,6 @@
     "check:website": "bun run --cwd apps/website check",
     "dev:website": "bun run --cwd apps/website dev",
     "build:website": "bun run --cwd apps/website build",
-    "test": "bun run test:cli && bun run check:wasm:ci && bun run check:sdk:ci && bun run test:executor"
+    "test": "bun run test:cli && bun run check:wasm:ci && bun run check:sdk:ci && bun run typecheck:executor && bun run test:executor"
   }
 }
