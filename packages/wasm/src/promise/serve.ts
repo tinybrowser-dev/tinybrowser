@@ -145,7 +145,9 @@ export async function serveWebDriver(
     );
     const { authority, port } = serverAddress(server.address);
     const close = closeOnce(runtime);
-    void runtime.runPromise(serving.stopped).then(close, () => undefined);
+    runtime.runFork(
+      serving.stopped.pipe(Effect.andThen(runtime.disposeEffect)),
+    );
     return {
       url: `http://${authority}`,
       port,

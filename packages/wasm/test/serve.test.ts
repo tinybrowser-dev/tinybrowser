@@ -507,6 +507,26 @@ describe("layerCdpRoutes", () => {
         },
       });
       expect(none.status).toBe(200);
+
+      const shortLoopback = await httpCall(server.url, "/json/version", {
+        headers: { host: "127.1" },
+      });
+      expect(shortLoopback.status).toBe(200);
+
+      const emptyHost = await httpCall(server.url, "/json/version", {
+        headers: { host: "" },
+      });
+      expect(emptyHost.status).toBe(403);
+
+      const badPort = await httpCall(server.url, "/json/version", {
+        headers: { host: "localhost:99999" },
+      });
+      expect(badPort.status).toBe(403);
+
+      const userinfo = await httpCall(server.url, "/json/version", {
+        headers: { host: "evil.example@127.0.0.1" },
+      });
+      expect(userinfo.status).toBe(403);
     } finally {
       await server.close();
     }

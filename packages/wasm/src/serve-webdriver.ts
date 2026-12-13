@@ -13,7 +13,6 @@ import * as Response from "effect/http/HttpServerResponse";
 import * as HttpServer from "effect/http/HttpServer";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
-import type * as Socket from "effect/socket/Socket";
 
 import type { TinyBrowser } from "./driver.js";
 import type { WebDriverCoreAdapter } from "./protocol.js";
@@ -29,9 +28,8 @@ import {
 import {
   closeServeSink,
   makeServeSink,
-  makeServeSocket,
   offerServeFrame,
-  pipeServeSocket,
+  pumpServeSocket,
   type ServeSink,
 } from "./serve-socket.js";
 import { stepLoop } from "./step-loop.js";
@@ -195,15 +193,11 @@ function serveBidi(
       return textResponse(500, "internal server error", NO_CACHE);
     }
     const sink = yield* makeServeSink;
-    const bidi: Socket.Socket = makeServeSocket(sink, (text) => {
+    state.sinks.set(connectionId, sink);
+    yield* pumpServeSocket(peer, sink, (text) => {
       state.core.handleBidi(connectionId, text);
       state.wake();
-    });
-    state.sinks.set(connectionId, sink);
-    yield* Effect.raceFirst(
-      pipeServeSocket(peer, bidi),
-      pipeServeSocket(bidi, peer),
-    ).pipe(
+    }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
           state.sinks.delete(connectionId);
@@ -239,7 +233,7 @@ function classicHandler(state: WebDriverRouteState): WebDriverHandler {
       if (read.tag === "error") {
         return textResponse(400, "invalid request body", NO_CACHE);
       }
-      const path = requestPath(request.url);
+      const path = requestPath(request);
       let result: ReturnType<WebDriverCoreAdapter["handleHttp"]>;
       try {
         result = state.core.handleHttp(request.method, path, read.body);

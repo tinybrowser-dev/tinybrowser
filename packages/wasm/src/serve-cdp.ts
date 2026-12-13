@@ -9,7 +9,6 @@ import * as Response from "effect/http/HttpServerResponse";
 import * as HttpServer from "effect/http/HttpServer";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
-import type * as Socket from "effect/socket/Socket";
 
 import type { TinyBrowser } from "./driver.js";
 import type { CdpCoreAdapter } from "./protocol.js";
@@ -17,17 +16,14 @@ import {
   isWebSocketUpgrade,
   jsonResponse,
   methodNotAllowed,
-  normalizeRoutePath,
   protocolRejection,
-  requestPath,
   serverAddress,
   textResponse,
 } from "./serve-request.js";
 import {
   makeServeSink,
-  makeServeSocket,
   offerServeFrame,
-  pipeServeSocket,
+  pumpServeSocket,
   type ServeSink,
 } from "./serve-socket.js";
 import { stepLoop } from "./step-loop.js";
@@ -37,7 +33,6 @@ export type { CdpCoreAdapter, CdpOutboundMessage } from "./protocol.js";
 export type CdpServeTarget = CdpCoreAdapter | TinyBrowser;
 
 const PAGE_TARGET = /^\+?[0-9]+$/;
-const PAGE_PREFIX = "/devtools/page/";
 
 interface CdpRouteState {
   readonly core: CdpCoreAdapter;
@@ -48,7 +43,11 @@ interface CdpRouteState {
 
 type CdpHandler = (
   request: HttpServerRequest.HttpServerRequest,
-) => Effect.Effect<Response.HttpServerResponse, never, Scope.Scope>;
+) => Effect.Effect<
+  Response.HttpServerResponse,
+  never,
+  HttpServerRequest.HttpServerRequest | HttpRouter.RouteContext | Scope.Scope
+>;
 
 function isPageTarget(raw: string): boolean {
   if (!PAGE_TARGET.test(raw)) return false;
@@ -96,15 +95,11 @@ function serveSession(
     );
     if (peer === null) return textResponse(500, "internal server error");
     const sink = yield* makeServeSink;
-    const session: Socket.Socket = makeServeSocket(sink, (text) => {
+    state.sinks.set(sessionId, sink);
+    yield* pumpServeSocket(peer, sink, (text) => {
       state.core.handleMessage(sessionId, text);
       state.wake();
     });
-    state.sinks.set(sessionId, sink);
-    yield* Effect.raceFirst(
-      pipeServeSocket(peer, session),
-      pipeServeSocket(session, peer),
-    );
     return Response.empty({ status: 101 });
   });
 }
@@ -167,28 +162,22 @@ function plainPage(
   return textResponse(400, "not a websocket request");
 }
 
-function pageRequest(
-  state: CdpRouteState,
-  request: HttpServerRequest.HttpServerRequest,
-  target: string,
-): Effect.Effect<Response.HttpServerResponse, never, Scope.Scope> {
-  if (!isWebSocketUpgrade(request)) {
-    return Effect.succeed(plainPage(state, target));
-  }
-  if (!isPageTarget(target)) {
-    return Effect.succeed(textResponse(400, "invalid page target"));
-  }
-  return openSession(state, request, target);
-}
-
 function pageRoute(state: CdpRouteState): CdpHandler {
-  return guarded((request) => {
-    const path = normalizeRoutePath(requestPath(request.url));
-    if (!path.startsWith(PAGE_PREFIX)) {
-      return Effect.succeed(textResponse(404, "not found"));
-    }
-    return pageRequest(state, request, path.slice(PAGE_PREFIX.length));
-  });
+  return guarded((request) =>
+    Effect.flatMap(HttpRouter.params, (params) => {
+      const target = params["target"];
+      if (target === undefined) {
+        return Effect.succeed(textResponse(404, "not found"));
+      }
+      if (!isWebSocketUpgrade(request)) {
+        return Effect.succeed(plainPage(state, target));
+      }
+      if (!isPageTarget(target)) {
+        return Effect.succeed(textResponse(400, "invalid page target"));
+      }
+      return openSession(state, request, target);
+    }),
+  );
 }
 
 function routes(state: CdpRouteState): ReadonlyArray<HttpRouter.Route> {
@@ -214,7 +203,12 @@ function routes(state: CdpRouteState): ReadonlyArray<HttpRouter.Route> {
       endpoint(state, () => state.core.httpProtocol()),
     ),
     HttpRouter.route("*", "/devtools/browser", upgradeRoute(state)),
-    HttpRouter.route("*", "/*", pageRoute(state)),
+    HttpRouter.route("*", "/devtools/page/:target", pageRoute(state)),
+    HttpRouter.route(
+      "*",
+      "/*",
+      guarded(() => Effect.succeed(textResponse(404, "not found"))),
+    ),
   ];
 }
 

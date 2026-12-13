@@ -2,7 +2,8 @@
 // https://www.rfc-editor.org/rfc/rfc9110#section-7.6
 // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-site-header
 
-import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as Option from "effect/Option";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Response from "effect/http/HttpServerResponse";
 import * as NetAddress from "effect/net/NetAddress";
 
@@ -31,25 +32,16 @@ export function serverAddress(address: NetAddress.SocketAddress): {
   };
 }
 
-export function requestPath(url: string): string {
-  if (url.startsWith("/")) return withoutQuery(url);
-  const scheme = url.indexOf("://");
-  if (scheme > 0) {
-    const rest = url.slice(scheme + 3);
-    const slash = rest.indexOf("/");
-    if (slash === -1) return "/";
-    return withoutQuery(rest.slice(slash));
-  }
-  return withoutQuery(url);
+export function requestURL(
+  request: HttpServerRequest.HttpServerRequest,
+): URL | null {
+  return Option.getOrNull(HttpServerRequest.toURL(request));
 }
 
-export function normalizeRoutePath(path: string): string {
-  return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
-}
-
-function withoutQuery(target: string): string {
-  const query = target.indexOf("?");
-  return query === -1 ? target : target.slice(0, query);
+export function requestPath(
+  request: HttpServerRequest.HttpServerRequest,
+): string {
+  return requestURL(request)?.pathname ?? request.url;
 }
 
 export function requestAuthority(
@@ -58,63 +50,34 @@ export function requestAuthority(
   const host = request.headers["host"];
   if (host !== undefined) return host;
   if (request.url.startsWith("/")) return undefined;
-  const scheme = request.url.indexOf("://");
-  if (scheme <= 0) return undefined;
-  const rest = request.url.slice(scheme + 3);
-  const end = rest.search(/[/?#]/);
-  return end === -1 ? rest : rest.slice(0, end);
+  return requestURL(request)?.host;
 }
 
 export function isLoopbackAuthority(authority: string): boolean {
   if (authority.length === 0) return false;
-  if (authority.startsWith("[")) {
-    const close = authority.indexOf("]");
-    if (close === -1) return false;
-    const host = authority.slice(1, close);
-    const tail = authority.slice(close + 1);
-    if (!isOptionalPort(tail)) return false;
-    return isLoopbackIpv6(host);
-  }
-  const colon = authority.indexOf(":");
-  const host = colon === -1 ? authority : authority.slice(0, colon);
-  const port = colon === -1 ? undefined : authority.slice(colon + 1);
-  if (port !== undefined && (port.length === 0 || !isDigits(port))) {
-    return false;
-  }
-  return host.toLowerCase() === "localhost" || isLoopbackIpv4(host);
-}
-
-function isOptionalPort(tail: string): boolean {
-  if (tail.length === 0) return true;
-  if (!tail.startsWith(":")) return false;
-  return isDigits(tail.slice(1));
-}
-
-function isDigits(value: string): boolean {
-  if (value.length === 0) return false;
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 0x30 || code > 0x39) return false;
-  }
-  return true;
-}
-
-function isLoopbackIpv4(host: string): boolean {
-  const parts = host.split(".");
-  if (parts.length !== 4) return false;
-  for (const part of parts) {
-    if (!isDigits(part) || part.length > 3 || Number(part) > 255) return false;
-  }
-  return Number(parts[0]) === 127;
-}
-
-function isLoopbackIpv6(host: string): boolean {
-  if (!host.includes(":")) return false;
+  let url: URL;
   try {
-    return new URL(`http://[${host}]/`).hostname === "[::1]";
+    url = new URL(`http://${authority}`);
   } catch {
     return false;
   }
+  if (
+    url.username !== "" ||
+    url.password !== "" ||
+    url.pathname !== "/" ||
+    url.search !== "" ||
+    url.hash !== ""
+  ) {
+    return false;
+  }
+  return isLoopbackHostname(url.hostname);
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  if (hostname === "localhost" || hostname === "[::1]") return true;
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return false;
+  return Number(parts[0]) === 127;
 }
 
 export function protocolRejection(
@@ -201,6 +164,7 @@ export function jsonResponse(
 ): Response.HttpServerResponse {
   return Response.jsonUnsafe(value, {
     status,
+    contentType: "application/json; charset=utf-8",
     ...(headers === undefined ? {} : { headers }),
   });
 }
