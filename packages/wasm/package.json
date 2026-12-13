@@ -43,10 +43,6 @@
       "types": "./dist/promise/index.d.ts",
       "import": "./dist/promise/index.js"
     },
-    "./workers": {
-      "types": "./dist/workers.d.ts",
-      "import": "./dist/workers.js"
-    },
     "./playwright": {
       "types": "./dist/playwright.d.ts",
       "import": "./dist/playwright.js"
@@ -54,10 +50,6 @@
     "./node": {
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"
-    },
-    "./browser": {
-      "types": "./dist/browser.d.ts",
-      "import": "./dist/browser.js"
     },
     "./wasi": {
       "types": "./dist/wasi-entry.d.ts",

@@ -117,7 +117,6 @@ export {
 export {
   BrowserExtension,
   BrowserTab,
-  createTinyBrowser,
   DEFAULT_NAVIGATION_BUDGET,
   ExtensionInstallError,
   HOST_INTERFACE,
@@ -135,16 +134,15 @@ export type {
   ExtensionLifetime,
   ExtensionSourceKind,
   InstallExtensionOptions,
-  LegacyNetwork,
   IdleOptions,
   NavigationOptions,
   OpenedTab,
-  TinyBrowserLayerOptions,
   TinyBrowserOptions,
 } from "./driver.js";
 
-export { Network, ProxyHttpClient } from "./network.js";
+export { Network, ProxyHttpClient, fetchHttpClientLayer } from "./network.js";
 export type {
+  FetchLike,
   HopInfo,
   HopSettledInfo,
   NetworkOptions,
@@ -158,14 +156,6 @@ export {
   WasmModuleError,
 } from "./wasm-module.js";
 export type { WasmModuleService } from "./wasm-module.js";
-
-export { createFetchTransport, HostBridge } from "./transport.js";
-export type {
-  FetchLike,
-  FetchTransportOptions,
-  ProxyTransportOptions,
-  Transport,
-} from "./transport.js";
 
 export { CdpAdapter, CdpSession } from "./cdp.js";
 export type { CdpAdapterHost } from "./cdp.js";

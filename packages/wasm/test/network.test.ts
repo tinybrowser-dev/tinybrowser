@@ -1,22 +1,22 @@
 import { describe, expect, test } from "bun:test";
 
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
 import {
-  createFetchTransport,
-  HostBridge,
+  fetchHttpClientLayer,
+  Network,
+  ProxyHttpClient,
+  type FetchError,
+  type FetchLike,
+  type FetchOutcome,
+  type FetchRequest,
+  type NetworkOptions,
+  type ProxyHttpClientOptions,
 } from "../src/index";
-import { createProxyTransport } from "../src/transport";
-import type {
-  FetchError,
-  FetchLike,
-  FetchOutcome,
-  FetchRequest,
-  Transport,
-} from "../src/index";
+import { HostBridge } from "../src/host-bridge";
 import { encodeHopFrame } from "../src/hop-wire";
-import {
-  createMockModule,
-  unusedModuleLoader,
-} from "./mock-engine";
+import { createMockModule, unusedModuleLoader } from "./mock-engine";
 
 const encoder = new TextEncoder();
 
@@ -55,58 +55,46 @@ async function waitFor(predicate: () => boolean): Promise<void> {
   throw new Error("condition was not met");
 }
 
-async function boundBridge(
-  transport: Transport,
-  onWake?: (owner: bigint) => void,
-  onError?: (error: unknown) => void,
-): Promise<{
-  bridge: HostBridge;
-  module: ReturnType<typeof createMockModule>;
-}> {
-  const module = createMockModule();
-  const bridge = new HostBridge({
-    transport,
-    ...(onWake === undefined ? {} : { onWake }),
-    ...(onError === undefined ? {} : { onError }),
-  });
-  await module.instantiate(unusedModuleLoader, {
-    "tinybrowser:browser/host": {
-      startFetch: bridge.startFetch,
-      cancelFetch: bridge.cancelFetch,
-      userPrompt: () => ({ tag: "dismissed" }),
-    },
-  });
-  module.state.completeFetchResult = true;
-  bridge.bind(
-    new module.engine.Browser({
-      profile: "default",
-      resolve: [],
-      tlsCa: [],
-      logLevel: "info",
-      extensionTestApi: false,
-      allowUserScripts: false,
-    }),
+function exchange(
+  options: NetworkOptions,
+  fetchImpl: FetchLike,
+  request: FetchRequest,
+  signal: AbortSignal,
+): Promise<FetchOutcome> {
+  const layer = Network.layer(options).pipe(
+    Layer.provide(fetchHttpClientLayer(fetchImpl)),
   );
-  return { bridge, module };
+  return Effect.runPromise(
+    Effect.flatMap(Network, (network) => network.exchange(request, signal)).pipe(
+      Effect.provide(layer),
+    ),
+  );
 }
 
-function okOutcome(): FetchOutcome {
-  return {
-    tag: "ok",
-    val: {
-      status: 200,
-      http2: false,
-      headers: [],
-      body: new Uint8Array(0),
-    },
-  };
+function proxyExchange(
+  options: NetworkOptions,
+  proxy: ProxyHttpClientOptions,
+  fetchImpl: FetchLike,
+  request: FetchRequest,
+  signal: AbortSignal,
+): Promise<FetchOutcome> {
+  const client = ProxyHttpClient.layer(proxy).pipe(
+    Layer.provide(fetchHttpClientLayer(fetchImpl)),
+  );
+  const layer = Network.layer(options).pipe(Layer.provide(client));
+  return Effect.runPromise(
+    Effect.flatMap(Network, (network) => network.exchange(request, signal)).pipe(
+      Effect.provide(layer),
+    ),
+  );
 }
 
-describe("fetch transport", () => {
+describe("network", () => {
   test("replays a bodyless GET once when a kept-alive socket closed", async () => {
     let calls = 0;
-    const transport = createFetchTransport({
-      fetch: async () => {
+    const outcome = await exchange(
+      {},
+      async () => {
         calls += 1;
         if (calls === 1) {
           throw new TypeError("fetch failed", {
@@ -117,8 +105,6 @@ describe("fetch transport", () => {
         }
         return new Response("ok");
       },
-    });
-    const outcome = await transport.exchange(
       makeRequest(),
       new AbortController().signal,
     );
@@ -128,8 +114,9 @@ describe("fetch transport", () => {
 
   test("does not replay a request that carries a body", async () => {
     let calls = 0;
-    const transport = createFetchTransport({
-      fetch: async () => {
+    const outcome = await exchange(
+      {},
+      async () => {
         calls += 1;
         throw new TypeError("fetch failed", {
           cause: Object.assign(new Error("other side closed"), {
@@ -137,12 +124,7 @@ describe("fetch transport", () => {
           }),
         });
       },
-    });
-    const outcome = await transport.exchange(
-      makeRequest({
-        method: "POST",
-        body: encoder.encode("payload"),
-      }),
+      makeRequest({ method: "POST", body: encoder.encode("payload") }),
       new AbortController().signal,
     );
     expect(outcome).toEqual({ tag: "err", val: "connect" });
@@ -151,13 +133,12 @@ describe("fetch transport", () => {
 
   test("forces manual redirects and no-store caching", async () => {
     let init: RequestInit | undefined;
-    const transport = createFetchTransport({
-      fetch: async (_url, next) => {
+    const outcome = await exchange(
+      {},
+      async (_url, next) => {
         init = next;
         return new Response("ok");
       },
-    });
-    const outcome = await transport.exchange(
       makeRequest(),
       new AbortController().signal,
     );
@@ -168,14 +149,12 @@ describe("fetch transport", () => {
 
   test("strips hop-by-hop and configured request headers", async () => {
     let init: RequestInit | undefined;
-    const transport = createFetchTransport({
-      stripCloudflareHeaders: true,
-      fetch: async (_url, next) => {
+    await exchange(
+      { stripCloudflareHeaders: true },
+      async (_url, next) => {
         init = next;
         return new Response("ok");
       },
-    });
-    await transport.exchange(
       makeRequest({
         headers: [
           { name: "host", value: "evil.example" },
@@ -197,8 +176,9 @@ describe("fetch transport", () => {
   });
 
   test("strips content encoding and length and keeps unjoined Set-Cookie", async () => {
-    const transport = createFetchTransport({
-      fetch: async () =>
+    const outcome = await exchange(
+      {},
+      async () =>
         new Response(encoder.encode("hi"), {
           headers: [
             ["content-encoding", "gzip"],
@@ -208,8 +188,6 @@ describe("fetch transport", () => {
             ["set-cookie", "b=2; Path=/"],
           ],
         }),
-    });
-    const outcome = await transport.exchange(
       makeRequest(),
       new AbortController().signal,
     );
@@ -237,10 +215,9 @@ describe("fetch transport", () => {
         cancelled = true;
       },
     });
-    const transport = createFetchTransport({
-      fetch: async () => new Response(body),
-    });
-    const outcome = await transport.exchange(
+    const outcome = await exchange(
+      {},
+      async () => new Response(body),
       makeRequest({ maxBodyBytes: 4n }),
       new AbortController().signal,
     );
@@ -249,27 +226,33 @@ describe("fetch transport", () => {
   });
 
   test("honours the option body cap as well as the request cap", async () => {
-    const transport = createFetchTransport({
-      maxBodyBytes: 2,
-      fetch: async () => new Response("abc"),
-    });
     expect(
-      await transport.exchange(makeRequest(), new AbortController().signal),
+      await exchange(
+        { maxBodyBytes: 2 },
+        async () => new Response("abc"),
+        makeRequest(),
+        new AbortController().signal,
+      ),
     ).toEqual({ tag: "err", val: "limit" });
   });
 
   test("maps user cancellation to cancelled", async () => {
-    const transport = createFetchTransport({ fetch: abortingFetch() });
     const controller = new AbortController();
-    const pending = transport.exchange(makeRequest(), controller.signal);
+    const pending = exchange(
+      {},
+      abortingFetch(),
+      makeRequest(),
+      controller.signal,
+    );
     controller.abort();
     expect(await pending).toEqual({ tag: "err", val: "cancelled" });
   });
 
   test("maps its own deadline to timeout", async () => {
-    const transport = createFetchTransport({ fetch: abortingFetch() });
     expect(
-      await transport.exchange(
+      await exchange(
+        {},
+        abortingFetch(),
         makeRequest({ timeoutMs: 10n }),
         new AbortController().signal,
       ),
@@ -289,47 +272,52 @@ describe("fetch transport", () => {
     ];
 
     for (const [error, expected] of cases) {
-      const transport = createFetchTransport({
-        fetch: async () => {
-          throw error;
-        },
-      });
       expect(
-        await transport.exchange(makeRequest(), new AbortController().signal),
+        await exchange(
+          {},
+          async () => {
+            throw error;
+          },
+          makeRequest(),
+          new AbortController().signal,
+        ),
       ).toEqual({ tag: "err", val: expected });
     }
   });
 
   test("rejects non-http URLs and validateUrl failures without fetching", async () => {
     let calls = 0;
-    const transport = createFetchTransport({
-      fetch: async () => {
-        calls += 1;
-        return new Response("unexpected");
-      },
-      validateUrl: () => false,
-    });
+    const fetchImpl: FetchLike = async () => {
+      calls += 1;
+      return new Response("unexpected");
+    };
     expect(
-      await transport.exchange(
+      await exchange(
+        { validateUrl: () => false },
+        fetchImpl,
         makeRequest({ url: "file:///etc/passwd" }),
         new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "connect" });
     expect(
-      await transport.exchange(makeRequest(), new AbortController().signal),
+      await exchange(
+        { validateUrl: () => false },
+        fetchImpl,
+        makeRequest(),
+        new AbortController().signal,
+      ),
     ).toEqual({ tag: "err", val: "connect" });
     expect(calls).toBe(0);
   });
 
   test("passes 3xx statuses through instead of following them", async () => {
-    const transport = createFetchTransport({
-      fetch: async () =>
+    const outcome = await exchange(
+      {},
+      async () =>
         new Response(null, {
           status: 302,
           headers: { location: "https://example.com/next" },
         }),
-    });
-    const outcome = await transport.exchange(
       makeRequest(),
       new AbortController().signal,
     );
@@ -340,14 +328,38 @@ describe("fetch transport", () => {
       value: "https://example.com/next",
     });
   });
+
+  test("does not propagate trace headers into page requests", async () => {
+    let init: RequestInit | undefined;
+    const layer = Network.layer().pipe(
+      Layer.provide(
+        fetchHttpClientLayer(async (_url, next) => {
+          init = next;
+          return new Response("ok");
+        }),
+      ),
+    );
+    await Effect.runPromise(
+      Effect.flatMap(Network, (network) =>
+        network.exchange(makeRequest(), new AbortController().signal),
+      ).pipe(
+        Effect.withSpan("network-test"),
+        Effect.provide(layer),
+      ),
+    );
+    const sent = new Headers(init?.headers);
+    expect(sent.has("b3")).toBe(false);
+    expect(sent.has("traceparent")).toBe(false);
+  });
 });
 
-describe("proxy transport", () => {
+describe("proxy network", () => {
   test("posts one hop and decodes the binary response frame", async () => {
     let payload: unknown;
-    const transport = createProxyTransport({
-      endpoint: "https://proxy.example/api/hop",
-      fetch: async (_url, init) => {
+    const outcome = await proxyExchange(
+      {},
+      { endpoint: "https://proxy.example/api/hop" },
+      async (_url, init) => {
         payload = JSON.parse(String(init?.body));
         const frame = encodeHopFrame(
           {
@@ -364,8 +376,6 @@ describe("proxy transport", () => {
           headers: { "content-type": "application/octet-stream" },
         });
       },
-    });
-    const outcome = await transport.exchange(
       makeRequest({
         method: "POST",
         headers: [{ name: "cookie", value: "a=1" }],
@@ -395,33 +405,40 @@ describe("proxy transport", () => {
   });
 
   test("maps framed proxy errors and malformed responses", async () => {
-    const timeoutProxy = createProxyTransport({
-      endpoint: "https://proxy.example/api/hop",
-      fetch: async () =>
-        new Response(encodeHopFrame({ error: "timeout" }, new Uint8Array(0)), {
-          headers: { "content-type": "application/octet-stream" },
-        }),
-    });
     expect(
-      await timeoutProxy.exchange(makeRequest(), new AbortController().signal),
+      await proxyExchange(
+        {},
+        { endpoint: "https://proxy.example/api/hop" },
+        async () =>
+          new Response(
+            encodeHopFrame({ error: "timeout" }, new Uint8Array(0)),
+            { headers: { "content-type": "application/octet-stream" } },
+          ),
+        makeRequest(),
+        new AbortController().signal,
+      ),
     ).toEqual({ tag: "err", val: "timeout" });
 
-    const brokenProxy = createProxyTransport({
-      endpoint: "https://proxy.example/api/hop",
-      fetch: async () => new Response("not a frame"),
-    });
     expect(
-      await brokenProxy.exchange(makeRequest(), new AbortController().signal),
+      await proxyExchange(
+        {},
+        { endpoint: "https://proxy.example/api/hop" },
+        async () => new Response("not a frame"),
+        makeRequest(),
+        new AbortController().signal,
+      ),
     ).toEqual({ tag: "err", val: "connect" });
   });
 
   test("maps a proxy HTTP failure to connect", async () => {
-    const transport = createProxyTransport({
-      endpoint: "https://proxy.example/hop",
-      fetch: async () => new Response("no", { status: 503 }),
-    });
     expect(
-      await transport.exchange(makeRequest(), new AbortController().signal),
+      await proxyExchange(
+        {},
+        { endpoint: "https://proxy.example/hop" },
+        async () => new Response("no", { status: 503 }),
+        makeRequest(),
+        new AbortController().signal,
+      ),
     ).toEqual({ tag: "err", val: "connect" });
   });
 });
@@ -429,11 +446,9 @@ describe("proxy transport", () => {
 describe("host bridge", () => {
   test("completes a fetch once and wakes its owner", async () => {
     const wakes: bigint[] = [];
-    const transport: Transport = {
-      exchange: async () => okOutcome(),
-    };
-    const { bridge, module } = await boundBridge(transport, (owner) =>
-      wakes.push(owner),
+    const { bridge, module } = await boundBridge(
+      async () => okOutcome(),
+      (owner) => wakes.push(owner),
     );
 
     expect(bridge.startFetch(makeRequest({ id: 5n, owner: 9n }))).toBe(true);
@@ -449,8 +464,8 @@ describe("host bridge", () => {
 
   test("cancelFetch aborts without completing", async () => {
     let aborted = false;
-    const transport: Transport = {
-      exchange: (_request, signal) =>
+    const { bridge, module } = await boundBridge(
+      (_request, signal) =>
         new Promise((resolve) => {
           signal.addEventListener(
             "abort",
@@ -461,8 +476,7 @@ describe("host bridge", () => {
             { once: true },
           );
         }),
-    };
-    const { bridge, module } = await boundBridge(transport);
+    );
 
     bridge.startFetch(makeRequest({ id: 6n, owner: 10n }));
     bridge.cancelFetch(6n);
@@ -473,8 +487,8 @@ describe("host bridge", () => {
   });
 
   test("cancelOwner isolates other tabs", async () => {
-    const transport: Transport = {
-      exchange: (_request, signal) =>
+    const { bridge } = await boundBridge(
+      (_request, signal) =>
         new Promise((resolve) => {
           signal.addEventListener(
             "abort",
@@ -482,8 +496,7 @@ describe("host bridge", () => {
             { once: true },
           );
         }),
-    };
-    const { bridge } = await boundBridge(transport);
+    );
 
     bridge.startFetch(makeRequest({ id: 1n, owner: 1n }));
     bridge.startFetch(makeRequest({ id: 2n, owner: 2n }));
@@ -500,11 +513,9 @@ describe("host bridge", () => {
 
   test("does not wake when the engine ignores the completion", async () => {
     const wakes: bigint[] = [];
-    const transport: Transport = {
-      exchange: async () => okOutcome(),
-    };
-    const { bridge, module } = await boundBridge(transport, (owner) =>
-      wakes.push(owner),
+    const { bridge, module } = await boundBridge(
+      async () => okOutcome(),
+      (owner) => wakes.push(owner),
     );
     module.state.completeFetchResult = false;
 
@@ -513,15 +524,12 @@ describe("host bridge", () => {
     expect(wakes).toEqual([]);
   });
 
-  test("maps an unexpected transport throw to connect", async () => {
+  test("maps an unexpected exchange throw to connect", async () => {
     const errors: unknown[] = [];
-    const transport: Transport = {
-      exchange: async () => {
-        throw new Error("transport bug");
-      },
-    };
     const { bridge, module } = await boundBridge(
-      transport,
+      async () => {
+        throw new Error("network bug");
+      },
       undefined,
       (error) => errors.push(error),
     );
@@ -558,9 +566,7 @@ describe("websocket handshake", () => {
         },
       },
     });
-    const bridge = new HostBridge({
-      transport: createFetchTransport({ fetch: globalThis.fetch }),
-    });
+    const bridge = new HostBridge({ exchange: async () => okOutcome() });
     bridge.bind({
       completeWebsocket: (_id: bigint, outcome: unknown) => {
         opened = outcome;
@@ -593,3 +599,50 @@ describe("websocket handshake", () => {
     }
   });
 });
+
+function okOutcome(): FetchOutcome {
+  return {
+    tag: "ok",
+    val: {
+      status: 200,
+      http2: false,
+      headers: [],
+      body: new Uint8Array(0),
+    },
+  };
+}
+
+async function boundBridge(
+  exchange: (request: FetchRequest, signal: AbortSignal) => Promise<FetchOutcome>,
+  onWake?: (owner: bigint) => void,
+  onError?: (error: unknown) => void,
+): Promise<{
+  bridge: HostBridge;
+  module: ReturnType<typeof createMockModule>;
+}> {
+  const module = createMockModule();
+  const bridge = new HostBridge({
+    exchange,
+    ...(onWake === undefined ? {} : { onWake }),
+    ...(onError === undefined ? {} : { onError }),
+  });
+  await module.instantiate(unusedModuleLoader, {
+    "tinybrowser:browser/host": {
+      startFetch: bridge.startFetch,
+      cancelFetch: bridge.cancelFetch,
+      userPrompt: () => ({ tag: "dismissed" }),
+    },
+  });
+  module.state.completeFetchResult = true;
+  bridge.bind(
+    new module.engine.Browser({
+      profile: "default",
+      resolve: [],
+      tlsCa: [],
+      logLevel: "info",
+      extensionTestApi: false,
+      allowUserScripts: false,
+    }),
+  );
+  return { bridge, module };
+}

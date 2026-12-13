@@ -1,17 +1,15 @@
 import { describe, expect, test } from "bun:test";
 
-import {
-  createTinyBrowser,
-  type CdpOutboundMessage,
-  type CoreModuleLoader,
-  type FetchOutcome,
-  type RawCdpSession,
-  type RawEngine,
-  type RawWebDriverClassicResult,
-  type RawWebDriverCore,
-  type RawWebDriverOutbound,
-  type Transport,
+import type {
+  CdpOutboundMessage,
+  RawCdpSession,
+  RawEngine,
+  RawWebDriverClassicResult,
+  RawWebDriverCore,
+  RawWebDriverOutbound,
+  TinyBrowser,
 } from "../src/index";
+import { launchBrowser } from "./browser-harness";
 import { createMockEngine, createMockState, MockBrowser } from "./mock-engine";
 import { resourceDispose } from "../src/types";
 
@@ -23,21 +21,6 @@ interface ProtocolState {
   webDriverBaseUrls: Array<string | undefined>;
   webDriverCores: FakeWebDriverCore[];
   webDriverDisposed: number;
-}
-
-const idleModuleLoader: CoreModuleLoader = () => {
-  throw new Error("the protocol fake does not load core modules");
-};
-
-function okOutcome(): FetchOutcome {
-  return {
-    tag: "ok",
-    val: { status: 204, http2: false, headers: [], body: new Uint8Array(0) },
-  };
-}
-
-function idleTransport(): Transport {
-  return { exchange: async () => okOutcome() };
 }
 
 class FakeCdpSession implements RawCdpSession {
@@ -214,16 +197,12 @@ function createProtocolEngine(state: ProtocolState): RawEngine {
 }
 
 async function createProtocolBrowser(): Promise<{
-  browser: Awaited<ReturnType<typeof createTinyBrowser>>;
+  browser: TinyBrowser;
   state: ProtocolState;
 }> {
   const state = createProtocolState();
   const engine = createProtocolEngine(state);
-  const browser = await createTinyBrowser({
-    instantiate: async () => ({ engine }),
-    module: idleModuleLoader,
-    transport: idleTransport(),
-  });
+  const browser = await launchBrowser(async () => ({ engine }));
   return { browser, state };
 }
 
@@ -406,11 +385,7 @@ describe("protocol surface guard", () => {
         constructor(_options: unknown) {}
       } as unknown as RawEngine["Browser"],
     };
-    const browser = await createTinyBrowser({
-      instantiate: async () => ({ engine: incomplete }),
-      module: idleModuleLoader,
-      transport: idleTransport(),
-    });
+    const browser = await launchBrowser(async () => ({ engine: incomplete }));
     try {
       expect(() => browser.step()).toThrow(
         "does not expose createCdpSession on its browser resource",

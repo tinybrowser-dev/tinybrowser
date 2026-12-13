@@ -2,124 +2,25 @@ import { describe, expect, test } from "bun:test";
 
 import {
   BrowserDisposedError,
-  createTinyBrowser,
   DomNodeError,
   ExtensionInstallError,
   storageStateToWit,
   tabStateToWit,
 } from "../src/index";
-import type {
-  FetchOutcome,
-  NodeHandle,
-  PromptHandler,
-  StorageState,
-  TabState,
-  Transport,
-} from "../src/index";
+import type { NodeHandle, StorageState, TabState } from "../src/index";
 import {
-  createMockModule,
-  MockUserContext,
-  MockTab,
-  unusedModuleLoader,
-} from "./mock-engine";
-import type { MockScenario } from "./mock-engine";
-
-function okOutcome(): FetchOutcome {
-  return {
-    tag: "ok",
-    val: {
-      status: 200,
-      http2: false,
-      headers: [],
-      body: new Uint8Array(0),
-    },
-  };
-}
-
-function immediateTransport(): Transport {
-  return { exchange: async () => okOutcome() };
-}
-
-function hangingTransport(onAbort: () => void): Transport {
-  return {
-    exchange: (_request, signal) =>
-      new Promise((resolve) => {
-        signal.addEventListener(
-          "abort",
-          () => {
-            onAbort();
-            resolve({ tag: "err", val: "cancelled" });
-          },
-          { once: true },
-        );
-      }),
-  };
-}
-
-function delayedTransport(delayMs: number): Transport {
-  return {
-    exchange: async () => {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      return okOutcome();
-    },
-  };
-}
-
-function abortableDelayedTransport(
-  delayMs: number,
-  onAbort: () => void,
-): Transport {
-  return {
-    exchange: (_request, signal) =>
-      new Promise((resolve) => {
-        const timer = setTimeout(() => resolve(okOutcome()), delayMs);
-        signal.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(timer);
-            onAbort();
-            resolve({ tag: "err", val: "cancelled" });
-          },
-          { once: true },
-        );
-      }),
-  };
-}
-
-interface CreateBrowserOptions {
-  transport?: Transport;
-  fonts?: readonly Uint8Array[];
-  loadFonts?: () => Promise<readonly Uint8Array[]>;
-  onUserPrompt?: PromptHandler;
-}
-
-async function createBrowser(
-  scenario: MockScenario = {},
-  options: CreateBrowserOptions = {},
-) {
-  const module = createMockModule(scenario);
-  const browser = await createTinyBrowser({
-    instantiate: module.instantiate,
-    module: unusedModuleLoader,
-    transport: options.transport ?? immediateTransport(),
-    ...(options.fonts === undefined ? {} : { fonts: options.fonts }),
-    ...(options.loadFonts === undefined
-      ? {}
-      : { loadFonts: options.loadFonts }),
-    ...(options.onUserPrompt === undefined
-      ? {}
-      : { onUserPrompt: options.onUserPrompt }),
-  });
-  return { browser, module };
-}
+  abortableDelayedNetwork,
+  createBrowser,
+  delayedNetwork,
+  hangingNetwork,
+  launchBrowser,
+} from "./browser-harness";
+import { createMockModule, MockUserContext, MockTab } from "./mock-engine";
 
 describe("browser options", () => {
   test("passes explicit options to the browser resource", async () => {
     const module = createMockModule();
-    const browser = await createTinyBrowser({
-      instantiate: module.instantiate,
-      module: unusedModuleLoader,
-      transport: immediateTransport(),
+    const browser = await launchBrowser(module.instantiate, {
       profile: "work",
       userAgent: "test-agent/1.0",
       resolve: ["example.test=127.0.0.1"],
@@ -142,11 +43,7 @@ describe("browser options", () => {
 
   test("defaults the profile and log level", async () => {
     const module = createMockModule();
-    const browser = await createTinyBrowser({
-      instantiate: module.instantiate,
-      module: unusedModuleLoader,
-      transport: immediateTransport(),
-    });
+    const browser = await launchBrowser(module.instantiate);
     expect(module.state.browserOptions).toEqual([
       {
         profile: "default",
@@ -162,10 +59,7 @@ describe("browser options", () => {
 
   test("passes a service worker idle timeout to the browser resource", async () => {
     const module = createMockModule();
-    const browser = await createTinyBrowser({
-      instantiate: module.instantiate,
-      module: unusedModuleLoader,
-      transport: immediateTransport(),
+    const browser = await launchBrowser(module.instantiate, {
       serviceWorkerIdleTimeoutMs: 1_200,
     });
     expect(module.state.browserOptions).toEqual([
@@ -184,10 +78,7 @@ describe("browser options", () => {
 
   test("passes the user scripts toggle to the browser resource", async () => {
     const module = createMockModule();
-    const browser = await createTinyBrowser({
-      instantiate: module.instantiate,
-      module: unusedModuleLoader,
-      transport: immediateTransport(),
+    const browser = await launchBrowser(module.instantiate, {
       allowUserScripts: true,
     });
     expect(module.state.browserOptions).toEqual([
@@ -206,13 +97,10 @@ describe("browser options", () => {
   test("rejects an identity together with a user agent before instantiation", async () => {
     let instantiated = false;
     await expect(
-      createTinyBrowser({
-        instantiate: async () => {
-          instantiated = true;
-          throw new Error("must not instantiate");
-        },
-        module: unusedModuleLoader,
-        transport: immediateTransport(),
+      launchBrowser(async () => {
+        instantiated = true;
+        throw new Error("must not instantiate");
+      }, {
         identity: "chrome",
         userAgent: "test-agent/1.0",
       }),
@@ -222,27 +110,17 @@ describe("browser options", () => {
 
   test("rejects a non-positive renderer timeout before instantiation", async () => {
     await expect(
-      createTinyBrowser({
-        instantiate: async () => {
-          throw new Error("must not instantiate");
-        },
-        module: unusedModuleLoader,
-        transport: immediateTransport(),
-        rendererRequestTimeoutMs: 0,
-      }),
+      launchBrowser(async () => {
+        throw new Error("must not instantiate");
+      }, { rendererRequestTimeoutMs: 0 }),
     ).rejects.toThrow("rendererRequestTimeoutMs must be a positive safe integer");
   });
 
   test("rejects a non-positive service worker idle timeout before instantiation", async () => {
     await expect(
-      createTinyBrowser({
-        instantiate: async () => {
-          throw new Error("must not instantiate");
-        },
-        module: unusedModuleLoader,
-        transport: immediateTransport(),
-        serviceWorkerIdleTimeoutMs: 0,
-      }),
+      launchBrowser(async () => {
+        throw new Error("must not instantiate");
+      }, { serviceWorkerIdleTimeoutMs: 0 }),
     ).rejects.toThrow(
       "serviceWorkerIdleTimeoutMs must be a positive safe integer",
     );
@@ -401,7 +279,7 @@ describe("driver navigation", () => {
     let aborted = false;
     const { browser, module } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
-      { transport: hangingTransport(() => { aborted = true; }) },
+      { network: hangingNetwork(() => { aborted = true; }) },
     );
     const tab = browser
       .createUserContext()
@@ -425,7 +303,7 @@ describe("driver navigation", () => {
     let aborted = false;
     const { browser, module } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
-      { transport: hangingTransport(() => { aborted = true; }) },
+      { network: hangingNetwork(() => { aborted = true; }) },
     );
     const tab = browser
       .createUserContext()
@@ -454,7 +332,7 @@ describe("driver navigation", () => {
     let aborts = 0;
     const { browser, module } = await createBrowser(
       {},
-      { transport: abortableDelayedTransport(30, () => { aborts += 1; }) },
+      { network: abortableDelayedNetwork(30, () => { aborts += 1; }) },
     );
     const tab = browser.createUserContext().createTab();
     await tab.setContent("<p>ready</p>", "https://example.com/");
@@ -491,7 +369,7 @@ describe("driver navigation", () => {
     let aborts = 0;
     const { browser, module } = await createBrowser(
       {},
-      { transport: abortableDelayedTransport(30, () => { aborts += 1; }) },
+      { network: abortableDelayedNetwork(30, () => { aborts += 1; }) },
     );
     const tab = browser.createUserContext().createTab();
     await tab.setContent("<p>ready</p>", "https://example.com/");
@@ -619,7 +497,7 @@ describe("driver navigation", () => {
   test("yields to a pending fetch instead of exhausting maxSteps at zero delay", async () => {
     const { browser } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 0n },
-      { transport: hangingTransport(() => {}) },
+      { network: hangingNetwork(() => {}) },
     );
     const tab = browser
       .createUserContext()
@@ -639,7 +517,7 @@ describe("driver navigation", () => {
   test("a settled fetch wakes the pump before the poll slice ends", async () => {
     const { browser } = await createBrowser(
       { network: true },
-      { transport: delayedTransport(30) },
+      { network: delayedNetwork(30) },
     );
     const tab = browser
       .createUserContext()
@@ -658,7 +536,7 @@ describe("driver navigation", () => {
   test("starts the networkidle window when a delayed fetch finishes", async () => {
     const { browser } = await createBrowser(
       { network: true },
-      { transport: delayedTransport(400) },
+      { network: delayedNetwork(400) },
     );
     const tab = browser
       .createUserContext()
@@ -709,7 +587,7 @@ describe("driver lifecycle", () => {
     let aborts = 0;
     const { browser } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
-      { transport: hangingTransport(() => { aborts += 1; }) },
+      { network: hangingNetwork(() => { aborts += 1; }) },
     );
     const first = browser
       .createUserContext()
@@ -797,7 +675,7 @@ describe("driver lifecycle", () => {
     let aborted = false;
     const { browser, module } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
-      { transport: hangingTransport(() => { aborted = true; }) },
+      { network: hangingNetwork(() => { aborted = true; }) },
     );
     const tab = browser
       .createUserContext()
@@ -863,7 +741,7 @@ describe("driver lifecycle", () => {
   test("waitForWake resolves early when the tab's fetch settles", async () => {
     const { browser } = await createBrowser(
       { network: true },
-      { transport: delayedTransport(30) },
+      { network: delayedNetwork(30) },
     );
     const tab = browser
       .createUserContext()
@@ -1132,17 +1010,17 @@ describe("driver 0.9.0 surface", () => {
 
   test("routes prompts through the global, context, and tab handlers", async () => {
     const seen: string[] = [];
-    const browser = await createTinyBrowser({
-      instantiate: createMockModule({
+    const browser = await launchBrowser(
+      createMockModule({
         prompt: { kind: "prompt", message: "Question", defaultValue: "seed" },
       }).instantiate,
-      module: unusedModuleLoader,
-      transport: immediateTransport(),
-      onUserPrompt: () => {
-        seen.push("global");
-        return { tag: "accepted", val: "global-answer" };
+      {
+        onUserPrompt: () => {
+          seen.push("global");
+          return { tag: "accepted", val: "global-answer" };
+        },
       },
-    });
+    );
     const context = browser.createUserContext();
     const tab = context.createTab();
 

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 
-import { createTinyBrowser } from "../src/index.js";
+import { launchBrowser } from "./browser-harness.js";
+
 import type {
   AxNode,
   AxProperty,
@@ -37,7 +38,7 @@ import type {
   RawTab,
   RawWebDriverCore,
   RenderedFrame,
-  Transport,
+  TinyBrowser,
   UploadFile,
   WitCookie,
   WitHistoryEntry,
@@ -1537,29 +1538,9 @@ interface FakeBrowserOptions {
 interface FakeHarness {
   state: FakeState;
   engine: RawEngine;
-  browser: Awaited<ReturnType<typeof createTinyBrowser>>;
+  browser: TinyBrowser;
   playwright: PlaywrightBrowser;
 }
-
-function okOutcome(): FetchOutcome {
-  return {
-    tag: "ok",
-    val: {
-      status: 200,
-      http2: false,
-      headers: [],
-      body: new Uint8Array(0),
-    },
-  };
-}
-
-function immediateTransport(): Transport {
-  return { exchange: async () => okOutcome() };
-}
-
-const unusedModuleLoader: CoreModuleLoader = () => {
-  throw new Error("the fake instantiate does not load core modules");
-};
 
 async function createFakeBrowser(
   options: FakeBrowserOptions = {},
@@ -1604,11 +1585,7 @@ async function createFakeBrowser(
       },
     },
   });
-  const browser = await createTinyBrowser({
-    instantiate,
-    module: unusedModuleLoader,
-    transport: immediateTransport(),
-  });
+  const browser = await launchBrowser(instantiate);
   return {
     state,
     engine,

@@ -55,7 +55,7 @@ export interface NetworkOptions {
 }
 
 export type FetchLike = (
-  input: string,
+  input: string | URL,
   init?: RequestInit,
 ) => Promise<Response>;
 
@@ -112,7 +112,7 @@ export function buildHttpRequest(
     headers,
     ...(request.body === undefined
       ? {}
-      : { body: HttpBody.uint8Array(request.body.slice()) }),
+      : { body: HttpBody.raw(request.body.slice()) }),
   });
   requestMetadata.set(built, metadataFor(request));
   return built;
@@ -197,7 +197,12 @@ function readBoundedBody(
       offset += chunk.byteLength;
     }
     return body;
-  });
+  }).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "EmptyBodyError",
+      () => Effect.succeed(new Uint8Array(0)),
+    ),
+  );
 }
 
 function fetchErrorMarker(error: unknown): FetchError | undefined {
@@ -398,14 +403,33 @@ function proxyFailure(
   });
 }
 
+function hopBodyBytes(
+  request: HttpClientRequest.HttpClientRequest,
+): Uint8Array | undefined | null {
+  const body = request.body;
+  switch (body._tag) {
+    case "Empty":
+      return undefined;
+    case "Uint8Array":
+      return body.body;
+    case "Raw":
+      if (body.body instanceof Uint8Array) return body.body;
+      if (typeof body.body === "string") {
+        return new TextEncoder().encode(body.body);
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
 function hopRequest(
   original: HttpClientRequest.HttpClientRequest,
   endpoint: string,
   headers: Readonly<Record<string, string>>,
+  body: Uint8Array | undefined,
 ): HttpClientRequest.HttpClientRequest {
   const metadata = requestMetadataOf(original);
-  const body =
-    original.body._tag === "Uint8Array" ? original.body.body : undefined;
   const payload = JSON.stringify({
     method: original.method,
     url: original.url,
@@ -420,7 +444,7 @@ function hopRequest(
       "content-type": "application/json",
       ...headers,
     },
-    body: HttpBody.raw(payload),
+    body: HttpBody.raw(payload, { contentType: "application/json" }),
   });
 }
 
@@ -503,19 +527,6 @@ export function makeProxyHttpClient(
 ): HttpClient.HttpClient {
   const endpoint = resolveHopEndpoint(options.endpoint, "ProxyHttpClient.layer");
   const headers = options.headers ?? {};
-  const originals = new WeakMap<
-    HttpClientRequest.HttpClientRequest,
-    HttpClientRequest.HttpClientRequest
-  >();
-
-  const preprocess = (
-    request: HttpClientRequest.HttpClientRequest,
-  ): Effect.Effect<HttpClientRequest.HttpClientRequest> =>
-    Effect.sync(() => {
-      const hop = hopRequest(request, endpoint, headers);
-      originals.set(hop, request);
-      return hop;
-    });
 
   const postprocess = (
     request: Effect.Effect<HttpClientRequest.HttpClientRequest>,
@@ -524,8 +535,20 @@ export function makeProxyHttpClient(
     HttpClientError.HttpClientError
   > =>
     Effect.gen(function* () {
-      const hop = yield* request;
-      const original = originals.get(hop) ?? hop;
+      const original = yield* request;
+      const body = hopBodyBytes(original);
+      if (body === null) {
+        return yield* Effect.fail(
+          new HttpClientError.HttpClientError({
+            reason: new HttpClientError.EncodeError({
+              request: original,
+              description:
+                "ProxyHttpClient.layer supports an empty, byte, or raw string body",
+            }),
+          }),
+        );
+      }
+      const hop = hopRequest(original, endpoint, headers, body);
       const response = yield* client.execute(hop);
       if (response.status < 200 || response.status >= 300) {
         return yield* Effect.fail(
@@ -548,6 +571,11 @@ export function makeProxyHttpClient(
       }
       return yield* decodeHopResponse(original, response);
     });
+
+  const preprocess = (
+    request: HttpClientRequest.HttpClientRequest,
+  ): Effect.Effect<HttpClientRequest.HttpClientRequest> =>
+    Effect.succeed(request);
 
   return HttpClient.makeWith(postprocess, preprocess);
 }
