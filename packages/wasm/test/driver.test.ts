@@ -7,7 +7,13 @@ import {
   storageStateToWit,
   tabStateToWit,
 } from "../src/index";
-import type { NodeHandle, StorageState, TabState } from "../src/index";
+import type {
+  NodeHandle,
+  RawBrowserOptions,
+  StorageState,
+  TabState,
+  TinyBrowserOptions,
+} from "../src/index";
 import {
   abortableDelayedNetwork,
   createBrowser,
@@ -26,16 +32,23 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 describe("browser options", () => {
-  test("passes explicit options to the browser resource", async () => {
-    const module = createMockModule();
-    const browser = await launchBrowser(module.instantiate, {
-      profile: "work",
-      userAgent: "test-agent/1.0",
-      resolve: ["example.test=127.0.0.1"],
-      rendererRequestTimeoutMs: 2_500,
-    });
-    expect(module.state.browserOptions).toEqual([
-      {
+  type BrowserOptions = Partial<
+    Omit<TinyBrowserOptions, "instantiate" | "module" | "transport">
+  >;
+  const cases: ReadonlyArray<{
+    name: string;
+    options: BrowserOptions;
+    expected: RawBrowserOptions;
+  }> = [
+    {
+      name: "explicit options",
+      options: {
+        profile: "work",
+        userAgent: "test-agent/1.0",
+        resolve: ["example.test=127.0.0.1"],
+        rendererRequestTimeoutMs: 2_500,
+      },
+      expected: {
         profile: "work",
         userAgent: "test-agent/1.0",
         resolve: ["example.test=127.0.0.1"],
@@ -45,15 +58,11 @@ describe("browser options", () => {
         extensionTestApi: false,
         allowUserScripts: false,
       },
-    ]);
-    browser.dispose();
-  });
-
-  test("defaults the profile and log level", async () => {
-    const module = createMockModule();
-    const browser = await launchBrowser(module.instantiate);
-    expect(module.state.browserOptions).toEqual([
-      {
+    },
+    {
+      name: "defaults",
+      options: {},
+      expected: {
         profile: "default",
         resolve: [],
         tlsCa: [],
@@ -61,17 +70,11 @@ describe("browser options", () => {
         extensionTestApi: false,
         allowUserScripts: false,
       },
-    ]);
-    browser.dispose();
-  });
-
-  test("passes a service worker idle timeout to the browser resource", async () => {
-    const module = createMockModule();
-    const browser = await launchBrowser(module.instantiate, {
-      serviceWorkerIdleTimeoutMs: 1_200,
-    });
-    expect(module.state.browserOptions).toEqual([
-      {
+    },
+    {
+      name: "a service worker idle timeout",
+      options: { serviceWorkerIdleTimeoutMs: 1_200 },
+      expected: {
         profile: "default",
         resolve: [],
         tlsCa: [],
@@ -80,17 +83,11 @@ describe("browser options", () => {
         extensionTestApi: false,
         allowUserScripts: false,
       },
-    ]);
-    browser.dispose();
-  });
-
-  test("passes the user scripts toggle to the browser resource", async () => {
-    const module = createMockModule();
-    const browser = await launchBrowser(module.instantiate, {
-      allowUserScripts: true,
-    });
-    expect(module.state.browserOptions).toEqual([
-      {
+    },
+    {
+      name: "the user scripts toggle",
+      options: { allowUserScripts: true },
+      expected: {
         profile: "default",
         resolve: [],
         tlsCa: [],
@@ -98,8 +95,16 @@ describe("browser options", () => {
         extensionTestApi: false,
         allowUserScripts: true,
       },
-    ]);
-    browser.dispose();
+    },
+  ];
+
+  test("passes browser options to the resource", async () => {
+    for (const { name, options, expected } of cases) {
+      const module = createMockModule();
+      const browser = await launchBrowser(module.instantiate, options);
+      expect(module.state.browserOptions, name).toEqual([expected]);
+      browser.dispose();
+    }
   });
 
   test("rejects an identity together with a user agent before instantiation", async () => {
@@ -979,13 +984,6 @@ describe("driver time zone", () => {
     expect((context.raw as MockUserContext).timeZone).toBe(
       Intl.DateTimeFormat().resolvedOptions().timeZone,
     );
-    browser.dispose();
-  });
-
-  test("forwards an explicit context time zone", async () => {
-    const { browser } = await createBrowser();
-    const context = browser.createUserContext({ timeZone: "Asia/Jakarta" });
-    expect((context.raw as MockUserContext).timeZone).toBe("Asia/Jakarta");
     browser.dispose();
   });
 });

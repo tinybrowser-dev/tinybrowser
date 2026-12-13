@@ -865,7 +865,7 @@ fn reflect_setter_splits_getter_and_generated_setter() {
 }
 
 #[test]
-fn unforgeable_and_scoped_native_members_fail_the_build() {
+fn unforgeable_and_scoped_native_members_are_accepted() {
     let rust = [Source {
         name: "fixture.rs",
         text: "impl<'js> sample_generated::Sample<'js> for Payload { fn get_flag(&self, ctx: &Ctx<'js>) -> Result<bool> { Ok(true) } }",

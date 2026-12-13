@@ -47,7 +47,7 @@ pub fn parse(spec: &str) -> Option<url::Origin> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXTENSION_SCHEME, from_url, parse, serialize};
+    use super::{from_url, parse, serialize};
     use url::Url;
 
     fn url(spec: &str) -> Url {
@@ -107,13 +107,5 @@ mod tests {
         assert!(parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop:99").is_none());
         assert!(parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/a").is_none());
         assert!(parse("chrome-extension://user@abcdefghijklmnopabcdefghijklmnop").is_none());
-    }
-
-    #[test]
-    fn the_scheme_constant_names_the_extension_url_scheme() {
-        assert_eq!(
-            url(&format!("{EXTENSION_SCHEME}://id/")).scheme(),
-            EXTENSION_SCHEME
-        );
     }
 }

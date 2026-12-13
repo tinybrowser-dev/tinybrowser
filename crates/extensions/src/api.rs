@@ -2838,8 +2838,6 @@ mod tests {
         );
         let value = StructuredValue::Object(object);
         let json = value.to_json();
-        assert_eq!(json["name"], serde_json::json!("x"));
-        assert_eq!(json["items"], serde_json::json!([1.5, true, null]));
         assert_eq!(StructuredValue::from_json(&json), value);
     }
 

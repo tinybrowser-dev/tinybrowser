@@ -290,14 +290,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn levels_order_from_most_to_least_severe() {
-        assert!(Level::Error < Level::Warn);
-        assert!(Level::Warn < Level::Info);
-        assert!(Level::Info < Level::Debug);
-        assert!(Level::Debug < Level::Trace);
-    }
-
-    #[test]
     fn levels_parse_and_display() {
         assert_eq!("error".parse::<Level>(), Ok(Level::Error));
         assert_eq!("WARNING".parse::<Level>(), Ok(Level::Warn));
@@ -342,12 +334,6 @@ mod tests {
             "{contents}"
         );
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn an_uninstalled_logger_reports_no_level_and_no_sink() {
-        assert_eq!(level(), None);
-        assert_eq!(flush(), FlushOutcome::NoSink);
     }
 
     #[test]

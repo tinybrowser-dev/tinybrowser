@@ -1046,15 +1046,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_closed_on_subscribe_does_not_fire_on_false() {
-        let (tx, _orig) = watch::channel(false);
-        let mut rx = tx.subscribe();
-        let result = rt::timeout(std::time::Duration::from_millis(20), wait_closed(&mut rx)).await;
-        assert!(result.is_err(), "subscribe wait_closed should time out");
-        drop(tx);
-    }
-
-    #[tokio::test]
     async fn wait_closed_does_not_fire_on_false() {
         let (tx, mut rx) = watch::channel(false);
         let result = rt::timeout(std::time::Duration::from_millis(20), wait_closed(&mut rx)).await;

@@ -229,13 +229,57 @@ fn accept_key(key: &str) -> HeaderValue {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+
     use super::{MAX_FRAME_BYTES, MAX_MESSAGE_BYTES, websocket_config};
 
-    #[test]
-    fn websocket_frame_and_message_caps_are_applied() {
+    #[tokio::test]
+    async fn a_message_over_the_cap_is_rejected() {
         // https://www.rfc-editor.org/rfc/rfc6455#section-5.2
-        let config = websocket_config();
-        assert_eq!(config.max_message_size, Some(MAX_MESSAGE_BYTES));
-        assert_eq!(config.max_frame_size, Some(MAX_FRAME_BYTES));
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut server =
+            WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config()))
+                .await;
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let sender = tokio::spawn(async move {
+            let mut remaining = MAX_MESSAGE_BYTES + 1;
+            while remaining > 0 {
+                let len = remaining.min(MAX_FRAME_BYTES);
+                let first = remaining == MAX_MESSAGE_BYTES + 1;
+                remaining -= len;
+                let opcode = if first {
+                    OpCode::Data(Data::Binary)
+                } else {
+                    OpCode::Data(Data::Continue)
+                };
+                let frame = Frame::message(vec![0_u8; len], opcode, remaining == 0);
+                client
+                    .send(Message::Frame(frame))
+                    .await
+                    .expect("client writes every frame");
+            }
+        });
+        let read = tokio::time::timeout(Duration::from_secs(10), server.next())
+            .await
+            .expect("the server reads the oversized message")
+            .expect("the stream yields the frame");
+        assert!(
+            matches!(
+                read,
+                Err(WsError::Capacity(
+                    tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong { .. }
+                ))
+            ),
+            "{read:?}"
+        );
+        sender.await.expect("client task");
     }
 }

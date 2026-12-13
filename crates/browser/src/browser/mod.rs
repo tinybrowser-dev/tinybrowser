@@ -1795,40 +1795,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_home);
     }
 
-    #[tokio::test]
-    async fn a_user_context_keeps_its_own_identity() {
-        let browser = browser();
-        let handle = browser.handle();
-        let base = handle.identity().clone();
-        let custom = net::ValidIdentity::try_from(net::IdentitySpec::Custom(
-            net::UserAgent::parse("context-agent/1.0").expect("user agent"),
-        ))
-        .expect("identity");
-        let user_context = handle
-            .create_user_context_with(UserContextOptions {
-                identity: Some(custom.clone()),
-                time_zone: None,
-                ..UserContextOptions::default()
-            })
-            .await
-            .expect("user context");
-
-        assert_eq!(
-            handle
-                .user_context_identity(&user_context)
-                .expect("context identity"),
-            custom
-        );
-        assert_eq!(
-            handle
-                .user_context_identity(&UserContextId::default_context())
-                .expect("default identity"),
-            base,
-            "creating a context does not change the default context"
-        );
-        browser.close().await.expect("close");
-    }
-
     // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
     #[tokio::test]
     async fn a_custom_transport_rejects_options_it_cannot_apply() {

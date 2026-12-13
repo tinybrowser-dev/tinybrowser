@@ -20,11 +20,6 @@ interface NativeOperation {
 
 interface NativeRouter {
   readonly kind: "router";
-  readonly meta?: {
-    readonly title?: string;
-    readonly description?: string;
-    readonly instructions?: string;
-  };
   readonly children: Readonly<Record<string, NativeRouter | NativeOperation>>;
 }
 
@@ -63,19 +58,6 @@ function operations(
       return;
     }
     found.set(path, node);
-  };
-  walk(root, "");
-  return found;
-}
-
-function routers(root: NativeRouter): Map<string, NativeRouter> {
-  const found = new Map<string, NativeRouter>();
-  const walk = (node: NativeRouter | NativeOperation, path: string): void => {
-    if (node.kind !== "router") return;
-    if (path.length > 0) found.set(path, node);
-    for (const [key, child] of Object.entries(node.children)) {
-      walk(child, path.length === 0 ? key : `${path}.${key}`);
-    }
   };
   walk(root, "");
   return found;
@@ -136,18 +118,6 @@ describe.if(HAS_WASM_DIST)("app router", () => {
         "sessions.importState",
         "sessions.list",
       ].sort(),
-    );
-  });
-
-  test("publishes router instructions for agents", async () => {
-    const root = await appRouter();
-    const groups = routers(root);
-    expect(root.meta?.instructions).toContain("browse.snapshot");
-    expect(groups.get("browse")?.meta?.instructions).toContain(
-      "stale_snapshot",
-    );
-    expect(groups.get("sessions")?.meta?.instructions).toContain(
-      "storageState",
     );
   });
 

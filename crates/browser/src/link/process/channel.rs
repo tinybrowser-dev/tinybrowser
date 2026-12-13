@@ -293,12 +293,11 @@ mod tests {
             renderer::RemoteValue::Node(9),
         ];
         for (raw_id, value) in (1_u64..).zip(values) {
-            let expected = format!("{value:?}");
             let message: crate::wire::FromRenderer = crate::exchange::Frame::Reply {
                 id: crate::exchange::RequestId::new(raw_id),
                 body: crate::wire::RendererReply {
                     assignment: crate::wire::RendererAssignmentId::new(1),
-                    reply: crate::wire::Reply::Value(Ok(value)),
+                    reply: crate::wire::Reply::Value(Ok(value.clone())),
                 },
             };
             let back: crate::wire::FromRenderer = round_trip(&message);
@@ -312,7 +311,7 @@ mod tests {
             let crate::wire::Reply::Value(Ok(back)) = reply else {
                 panic!("expected a value reply");
             };
-            assert_eq!(format!("{back:?}"), expected, "round trip");
+            assert_eq!(back, value, "round trip");
         }
     }
 
@@ -582,7 +581,12 @@ mod tests {
 
     #[test]
     fn control_frames_round_trip() {
-        let message: crate::wire::ToRenderer = crate::exchange::Frame::Call {
+        enum Expected {
+            Call { id: u64 },
+            StreamChunk { bytes: Vec<u8> },
+        }
+
+        let command: crate::wire::ToRenderer = crate::exchange::Frame::Call {
             id: crate::exchange::RequestId::new(7),
             body: crate::wire::RendererCall::Command {
                 assignment: crate::wire::RendererAssignmentId::new(1),
@@ -593,31 +597,45 @@ mod tests {
                 },
             },
         };
-        let back: crate::wire::ToRenderer = round_trip(&message);
-        assert!(matches!(
-            back,
-            crate::exchange::Frame::Call { id, .. } if id.get() == 7
-        ));
-    }
-
-    #[test]
-    fn a_stream_chunk_body_round_trips() {
         let bytes = (0..=255).collect::<Vec<u8>>();
-        let message: crate::wire::ToRenderer = crate::exchange::Frame::Reply {
+        let chunk: crate::wire::ToRenderer = crate::exchange::Frame::Reply {
             id: crate::exchange::RequestId::new(3),
             body: crate::wire::ServiceReply::StreamChunk(Ok(Some(crate::wire::BodyChunk::new(
                 bytes.clone(),
             )))),
         };
-        let back: crate::wire::ToRenderer = round_trip(&message);
-        let crate::exchange::Frame::Reply { body, .. } = back else {
-            panic!("expected a reply frame");
-        };
-        match body {
-            crate::wire::ServiceReply::StreamChunk(Ok(Some(chunk))) => {
-                assert_eq!(chunk.into_bytes(), bytes);
+
+        let cases = [
+            ("a command call", command, Expected::Call { id: 7 }),
+            (
+                "a stream chunk body",
+                chunk,
+                Expected::StreamChunk { bytes },
+            ),
+        ];
+        for (name, message, expected) in cases {
+            let back = round_trip(&message);
+            match expected {
+                Expected::Call { id } => {
+                    assert!(
+                        matches!(
+                            back,
+                            crate::exchange::Frame::Call { id: back, .. } if back.get() == id
+                        ),
+                        "{name} must keep its request id"
+                    );
+                }
+                Expected::StreamChunk { bytes } => {
+                    let crate::exchange::Frame::Reply {
+                        body: crate::wire::ServiceReply::StreamChunk(Ok(Some(chunk))),
+                        ..
+                    } = back
+                    else {
+                        panic!("{name} must round-trip as a stream chunk");
+                    };
+                    assert_eq!(chunk.into_bytes(), bytes, "{name} must keep its payload");
+                }
             }
-            other => panic!("expected a stream chunk, got {other:?}"),
         }
     }
 

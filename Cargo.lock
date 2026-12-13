@@ -3523,6 +3523,7 @@ version = "0.0.20"
 dependencies = [
  "base64",
  "bytes",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",

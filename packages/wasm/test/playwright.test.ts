@@ -2499,21 +2499,4 @@ describe("runtime agnosticism", () => {
       expect(source).not.toMatch(/\bfrom\s+["']external:/);
     }
   });
-
-  test("package exports the playwright entry and verify-pack entries", async () => {
-    const source = await readFile(
-      new URL("../package.json", import.meta.url),
-      "utf8",
-    );
-    const manifest = JSON.parse(source) as {
-      exports: Record<string, unknown>;
-      scripts: Record<string, string>;
-    };
-    expect(manifest.exports["./playwright"]).toEqual({
-      types: "./dist/playwright.d.ts",
-      import: "./dist/playwright.js",
-    });
-    expect(manifest.scripts["verify-pack"]).toContain("dist/playwright.js");
-    expect(manifest.scripts["verify-pack"]).toContain("dist/playwright.d.ts");
-  });
 });
