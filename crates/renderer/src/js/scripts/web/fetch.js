@@ -750,10 +750,10 @@ const __tbReadAllBytes = async stream => {
 Object.defineProperty(globalThis.Response.prototype, Symbol.toStringTag, { value: 'Response', writable: false, enumerable: false, configurable: true });
 const __tbLookupObjectUrl = url => {
   const key = url.split('#')[0];
-  const contents = host.__tbObjectUrlContents(key);
-  if (contents === null || contents === undefined) return null;
+  const encoded = host.__tbObjectUrlBytes(key);
+  if (encoded === null || encoded === undefined) return null;
   const content_type = host.__tbObjectUrlType(key);
-  return { contents, type: content_type === null || content_type === undefined ? '' : content_type };
+  return { contents: __tbBase64Bytes(encoded), type: content_type === null || content_type === undefined ? '' : content_type };
 };
 const __tbReferrerPolicy = value => {
   const policy = String(value);

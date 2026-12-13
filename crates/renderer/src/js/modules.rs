@@ -1200,8 +1200,8 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, key: &ModuleKey) -> Result<Module<'j
         let source = if url.scheme() == "blob" {
             world_rc
                 .borrow()
-                .object_url_contents(name.as_str())
-                .map(|contents| contents.to_string().into_bytes())
+                .object_url_text(name.as_str())
+                .map(String::into_bytes)
         } else {
             crate::engine::decode_data_url_bounded(name.as_str()).map(|(_, body)| body)
         };

@@ -48,6 +48,20 @@ pub(super) fn image_edge(ctx: &Ctx<'_>, id: NodeId, vertical: bool) -> i32 {
     .map_or(0, cssom_round)
 }
 
+// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width — the IDL width and height report the rendered size, and an image with no layout box reports its intrinsic size instead.
+pub(super) fn rendered_image_size(ctx: &Ctx<'_>, id: NodeId) -> Option<(u32, u32)> {
+    measure(ctx, id, |base, node| {
+        if !node.has_boxes() {
+            return None;
+        }
+        let rect = unscaled(node, base.get_client_bounding_rect(node.id)?);
+        Some((
+            u32::try_from(cssom_round(rect.width)).unwrap_or(u32::MAX),
+            u32::try_from(cssom_round(rect.height)).unwrap_or(u32::MAX),
+        ))
+    })
+}
+
 // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth
 pub(super) fn offset_width(ctx: &Ctx<'_>, id: NodeId) -> i32 {
     offset_rect(ctx, id).map_or(0, |rect| cssom_round(rect.width))

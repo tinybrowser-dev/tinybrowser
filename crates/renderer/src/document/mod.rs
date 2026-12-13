@@ -1067,8 +1067,8 @@ impl Document {
 
     // https://w3c.github.io/FileAPI/#blob-url-store
     #[must_use]
-    pub(crate) fn object_url_contents(&self, url: &str) -> Option<Arc<str>> {
-        self.world.borrow().object_url_contents(url)
+    pub(crate) fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        self.world.borrow().object_url_bytes(url)
     }
 
     #[must_use]
@@ -5416,6 +5416,20 @@ impl Document {
     fn drain_blitz_fetches(&mut self) {
         while let Ok((fetch, handler)) = self.blitz_fetch_rx.try_recv() {
             let incoming = fetch.request;
+            // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
+            if incoming.url.scheme() == "blob"
+                && let Some(bytes) = self
+                    .world
+                    .borrow()
+                    .object_url_bytes(incoming.url.as_str())
+            {
+                self.blitz_response_pending = true;
+                handler.bytes(
+                    incoming.url.to_string(),
+                    blitz_traits::net::Bytes::from(bytes),
+                );
+                continue;
+            }
             let key = blitz_dom::ImageKey {
                 url: incoming.url.clone(),
                 crossorigin: incoming.crossorigin,

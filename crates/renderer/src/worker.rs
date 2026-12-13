@@ -212,9 +212,8 @@ impl CreatedWorker {
             doc.origin.clone()
         };
         let local_script = (url.scheme() == "blob")
-            .then(|| world.object_url_contents(url.as_str()))
-            .flatten()
-            .map(|contents| contents.to_string());
+            .then(|| world.object_url_text(url.as_str()))
+            .flatten();
         let top_level = doc.top_level.clone().unwrap_or_else(|| doc.origin.clone());
         let partition_key = net::site_for_origin(&top_level).map(|site| site.to_string());
         let creator = if matches!(world.kind, crate::js::world::GlobalKind::Document) {

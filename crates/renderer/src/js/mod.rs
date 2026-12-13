@@ -3055,7 +3055,7 @@ impl JsRealm {
     ) -> Result<(), JsError> {
         let object_url_create = world.clone();
         let object_url_revoke = world.clone();
-        let object_url_contents = world.clone();
+        let object_url_bytes = world.clone();
         let object_url_type = world.clone();
         let url_resolve = world.clone();
         let realm_origin = world.clone();
@@ -3077,12 +3077,13 @@ impl JsRealm {
         )?;
 
         bridge::object(ctx)?.set(
-            "__tbObjectUrlContents",
+            "__tbObjectUrlBytes",
             Func::from(move |url: String| {
-                object_url_contents
+                use base64::Engine as _;
+                object_url_bytes
                     .borrow()
-                    .object_url_contents(&url)
-                    .map(|contents| contents.to_string())
+                    .object_url_bytes(&url)
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
             }),
         )?;
 

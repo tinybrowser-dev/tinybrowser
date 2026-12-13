@@ -3190,7 +3190,7 @@ impl Engine {
         let loaded = self.frames.get(&parent).and_then(|document| {
             let key = key.as_str();
             Some((
-                document.object_url_contents(key)?,
+                document.object_url_bytes(key)?,
                 document.object_url_type(key),
                 document.object_url_origin(key)?,
             ))
@@ -3208,7 +3208,7 @@ impl Engine {
                 Some(policy),
             );
             document.set_document_referrer(referrer);
-            document.install_frame_response(&head, contents.as_bytes(), Some(origin));
+            document.install_frame_response(&head, &contents, Some(origin));
         }
     }
 
@@ -4098,6 +4098,35 @@ mod messaging_tests {
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
         )
+    }
+
+    // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width — an image with no layout box reports its intrinsic size instead of zero.
+    #[test]
+    fn a_detached_image_reports_its_intrinsic_size() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><title>img</title>"),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        evaluate(
+            &mut engine,
+            "window.img = new Image();\
+             window.img.src = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMiI+PC9zdmc+';",
+        );
+        drain_until(&mut engine, |engine| {
+            engine
+                .eval_in(FrameId::MAIN, "String(window.img.naturalWidth)")
+                .is_ok_and(|width| width == "10")
+        });
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(window.img.width) + 'x' + window.img.height")
+                .expect("intrinsic size"),
+            "10x12"
+        );
     }
 
     fn cooperative_page(engine: &mut Engine) {

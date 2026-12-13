@@ -259,18 +259,18 @@ impl<'js> html_image_element_generated::HTMLImageElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
     fn get_width(&self, ctx: &Ctx<'js>) -> Result<u32> {
-        Ok(reflect_ulong(
-            content_attr(ctx, self.handle.get().0, "width").as_deref(),
-            0,
-        ))
+        if let Some((width, _)) = super::offset::rendered_image_size(&ctx, self.handle.get().0) {
+            return Ok(width);
+        }
+        self.natural_width(ctx.clone())
     }
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
     fn get_height(&self, ctx: &Ctx<'js>) -> Result<u32> {
-        Ok(reflect_ulong(
-            content_attr(ctx, self.handle.get().0, "height").as_deref(),
-            0,
-        ))
+        if let Some((_, height)) = super::offset::rendered_image_size(&ctx, self.handle.get().0) {
+            return Ok(height);
+        }
+        self.natural_height(ctx.clone())
     }
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-crossorigin

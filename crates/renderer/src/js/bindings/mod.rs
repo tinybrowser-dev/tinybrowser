@@ -4378,6 +4378,40 @@ mod realm_tests {
         assert!(first.borrow().object_url_contents(&url).is_none());
     }
 
+    // https://w3c.github.io/FileAPI/#dfn-createObjectURL — a blob URL names the blob's bytes, and those bytes are arbitrary binary data such as a captured PNG.
+    #[test]
+    fn object_url_round_trips_binary_blob_bytes() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let shared = SharedJsRuntime::default();
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let main = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<html></html>",
+        );
+        let realm = JsRealm::new(&shared.handle(), Rc::clone(&main), Arc::new(Stop::new()))
+            .expect("main realm");
+        let url = realm
+            .eval(
+                "URL.createObjectURL(new Blob([new Uint8Array([0, 255, 128, 1, 254])], \
+                 {type: 'image/png'}))",
+            )
+            .expect("object url");
+        assert!(url.starts_with("blob:"), "a blob URL: {url}");
+        assert_eq!(
+            main.borrow().object_url_bytes(&url).as_deref(),
+            Some(&[0, 255, 128, 1, 254][..])
+        );
+        assert_eq!(
+            main.borrow().object_url_type(&url).as_deref(),
+            Some("image/png")
+        );
+    }
+
     fn mount_html(engine: &mut crate::engine::Engine, html: &str) {
         engine
             .mount_frame(
