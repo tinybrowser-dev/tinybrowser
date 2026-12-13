@@ -155,13 +155,6 @@ pub(crate) struct PersistedDnr {
     pub(crate) disabled_static_rules: BTreeMap<String, Vec<u32>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StaticRulesetLoad {
-    ValidateAll,
-    #[cfg(not(target_family = "wasm"))]
-    EnabledOnly,
-}
-
 struct StaticRuleset {
     id: RulesetId,
     path: String,
@@ -195,12 +188,7 @@ impl StaticRuleset {
                     ruleset: self.id.as_str().to_owned(),
                 });
             }
-            if let Some(error) = outcome.errors.first() {
-                return Err(StaticRulesetError::InvalidRule {
-                    ruleset: self.id.as_str().to_owned(),
-                    reason: error.to_string(),
-                });
-            }
+            // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/ruleset_source.cc;l=140 — a static ruleset is indexed with no parse-error flag, so an invalid rule (an oversized regex, say) is skipped instead of failing the ruleset
             self.rules = Some(outcome.rules);
         }
         Ok(self.rules.as_deref().unwrap_or_default())
@@ -251,14 +239,13 @@ impl ExtensionDnr {
         api_permissions: impl Iterator<Item = Permission>,
         host_permissions: &[MatchPattern],
         install_order: u64,
-        load: StaticRulesetLoad,
     ) -> Result<Self, StaticRulesetError> {
         let permissions: Vec<Permission> = api_permissions.collect();
         let plain = permissions.contains(&Permission::DeclarativeNetRequest);
         let host_access = permissions.contains(&Permission::DeclarativeNetRequestWithHostAccess);
         let base_url = Url::parse(&format!("{}/", package.id().host()))
             .expect("an extension host is a valid url");
-        let static_rulesets = static_rulesets(&package, &base_url, load)?;
+        let static_rulesets = static_rulesets(&package, &base_url)?;
         Ok(Self {
             id: package.id(),
             package,
@@ -738,10 +725,10 @@ fn parse_added_rules(
     })
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/rules_monitor_service.cc;l=581 — only an enabled ruleset is loaded at extension load; a disabled one is parsed when updateEnabledRulesets enables it
 fn static_rulesets(
     package: &ExtensionPackage,
     base_url: &Url,
-    load: StaticRulesetLoad,
 ) -> Result<Vec<StaticRuleset>, StaticRulesetError> {
     let resources = &package.manifest().declarative_net_request;
     if resources.len() > MAX_NUMBER_OF_STATIC_RULESETS {
@@ -775,7 +762,7 @@ fn static_rulesets(
             enabled: resource.enabled,
             disabled: BTreeSet::new(),
         };
-        if load == StaticRulesetLoad::ValidateAll || ruleset.enabled {
+        if ruleset.enabled {
             ruleset.parsed(package, base_url)?;
         }
         parsed.push(ruleset);

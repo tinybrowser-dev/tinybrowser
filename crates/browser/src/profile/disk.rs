@@ -458,7 +458,6 @@ fn load_extension(directory: &std::path::Path) -> io::Result<StoredExtension> {
         metadata.granted.api(),
         metadata.granted.hosts(),
         0,
-        crate::extension::StaticRulesetLoad::EnabledOnly,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     match fs::read(directory.join("dnr")) {

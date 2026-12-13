@@ -12,7 +12,7 @@ use url::Url;
 
 use super::dnr::{
     DnrApiError, ExtensionDnr, GUARANTEED_MINIMUM_STATIC_RULES, MAX_STATIC_RULES_PER_PROFILE,
-    RulesetSummary, StaticRulesetError, StaticRulesetLoad,
+    RulesetSummary, StaticRulesetError,
 };
 use super::grant::GrantedPermissions;
 use super::protocol::{
@@ -316,13 +316,8 @@ impl ExtensionRegistry {
             .map(|stored| stored.package.manifest().version.to_string());
         let order = self.next_install_order.fetch_add(1, Ordering::AcqRel);
         let package = Arc::new(package);
-        let dnr = ExtensionDnr::for_package(
-            Arc::clone(&package),
-            granted.api(),
-            granted.hosts(),
-            order,
-            StaticRulesetLoad::ValidateAll,
-        )?;
+        let dnr =
+            ExtensionDnr::for_package(Arc::clone(&package), granted.api(), granted.hosts(), order)?;
         self.state.insert(StoredExtension {
             dnr: Arc::new(dnr),
             package,

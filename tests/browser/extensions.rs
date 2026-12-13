@@ -2206,6 +2206,7 @@ fn write_allow_all_extension(root: &Path) {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/rules_monitor_service.cc;l=581 — a disabled ruleset is not parsed until it is enabled, so its invalid JSON does not fail the load
 #[test]
 fn declarative_net_request_api_updates_rulesets_and_the_namespace_needs_the_permission() {
     let mut fixture = Fixture::new("tinybrowser-extension-dnr-api");
@@ -2350,7 +2351,8 @@ fn write_dnr_api_extension(root: &Path) {
             "action": {"default_popup": "popup.html"},
             "declarative_net_request": {"rule_resources": [
                 {"id": "main", "enabled": true, "path": "rules.json"},
-                {"id": "extra", "enabled": false, "path": "extra-rules.json"}]}}"#,
+                {"id": "extra", "enabled": false, "path": "extra-rules.json"},
+                {"id": "broken", "enabled": false, "path": "broken-rules.json"}]}}"#,
     )
     .expect("manifest");
     std::fs::write(
@@ -2365,6 +2367,7 @@ fn write_dnr_api_extension(root: &Path) {
              "condition": {"urlFilter": "/extra-blocked", "resourceTypes": ["image"]}}]"#,
     )
     .expect("extra rules");
+    std::fs::write(root.join("broken-rules.json"), b"not json").expect("broken rules");
     std::fs::write(
         root.join("popup.html"),
         b"<!doctype html><title>DNR popup</title>",

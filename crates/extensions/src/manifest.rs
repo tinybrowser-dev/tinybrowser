@@ -915,11 +915,9 @@ fn is_locale_name(value: &str) -> bool {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-Ruleset — Chrome only requires a non-empty id that does not start with `_`; every other character is legal (Malwarebytes ships `mbgc.mv3.whitelist_1`)
 fn is_rule_resource_id(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    !value.is_empty() && !value.starts_with('_')
 }
 
 #[cfg(test)]
@@ -1121,6 +1119,25 @@ mod tests {
         assert_eq!(parsed.declarative_net_request.len(), 2);
         assert!(parsed.declarative_net_request[0].enabled);
         assert!(parsed.declarative_net_request[1].enabled);
+    }
+
+    #[test]
+    fn declarative_net_request_rule_ids_allow_dots_and_reject_a_reserved_prefix() {
+        let parsed = manifest(
+            r#"{"manifest_version": 3, "name": "x", "version": "1.0",
+                "declarative_net_request": {"rule_resources": [
+                    {"id": "mbgc.mv3.whitelist_1", "enabled": true, "path": "rules.json"}]}}"#,
+        )
+        .expect("manifest");
+        assert_eq!(parsed.declarative_net_request[0].id, "mbgc.mv3.whitelist_1");
+        assert!(matches!(
+            manifest(
+                r#"{"manifest_version": 3, "name": "x", "version": "1.0",
+                "declarative_net_request": {"rule_resources": [
+                    {"id": "_reserved", "enabled": true, "path": "rules.json"}]}}"#
+            ),
+            Err(ManifestError::InvalidRuleResourceId(id)) if id == "_reserved"
+        ));
     }
 
     #[test]
