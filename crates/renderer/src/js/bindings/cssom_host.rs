@@ -63,6 +63,10 @@ fn install_sheet_functions(bridge: &Object<'_>) -> Result<()> {
         crate::js::host_fn::function(bridge.ctx(), 1, wrap_node_sheet_id)?,
     )?;
     bridge.set(
+        "__tb_hold_node_sheet",
+        crate::js::host_fn::function(bridge.ctx(), 1, wrap_hold_node_sheet)?,
+    )?;
+    bridge.set(
         "__tb_sheet_generation",
         crate::js::host_fn::function(bridge.ctx(), 0, wrap_sheet_generation)?,
     )?;
@@ -273,6 +277,26 @@ fn node_sheet_id<'js>(ctx: Ctx<'js>, element: Value<'js>) -> f64 {
         .document
         .base
         .node_cssom_sheet_id(id.node)
+        .and_then(exact_f64)
+        .unwrap_or(-1.0)
+}
+
+// https://drafts.csswg.org/cssom/#associated-css-style-sheet
+fn hold_node_sheet<'js>(ctx: Ctx<'js>, element: Value<'js>) -> f64 {
+    let Ok(world) = world(&ctx) else {
+        return -1.0;
+    };
+    let Some(id) = host_node_id(&ctx, &element) else {
+        return -1.0;
+    };
+    let world = world.borrow();
+    let Some(mut parsed) = world.document_mut(id) else {
+        return -1.0;
+    };
+    parsed
+        .document
+        .base
+        .hold_node_cssom_sheet_for_script(id.node)
         .and_then(exact_f64)
         .unwrap_or(-1.0)
 }
@@ -1180,6 +1204,7 @@ crate::js::host_fn::host_fn!(wrap_inline_style_set_property = inline_style_set_p
 crate::js::host_fn::host_fn!(wrap_inline_style_remove_property = inline_style_remove_property(ctx, element: Value<'js>, name: String) -> try bool);
 crate::js::host_fn::host_fn!(wrap_sheet_owner_nodes = sheet_owner_nodes(ctx, document: Value<'js>) -> try Array<'js>);
 crate::js::host_fn::host_fn!(wrap_node_sheet_id = node_sheet_id(ctx, element: Value<'js>) -> f64);
+crate::js::host_fn::host_fn!(wrap_hold_node_sheet = hold_node_sheet(ctx, element: Value<'js>) -> f64);
 crate::js::host_fn::host_fn!(wrap_sheet_generation = sheet_generation(ctx, ) -> Option<f64>);
 crate::js::host_fn::host_fn!(wrap_sheet_origin_state = sheet_origin_state(ctx, element: Value<'js>, id: f64) -> f64);
 crate::js::host_fn::host_fn!(wrap_sheet_disabled = sheet_disabled(ctx, element: Value<'js>, id: f64) -> bool);

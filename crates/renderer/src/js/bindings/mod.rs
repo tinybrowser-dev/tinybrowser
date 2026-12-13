@@ -4787,6 +4787,36 @@ mod realm_tests {
         assert_eq!(load_state(&mut engine), ("complete".into(), "true".into()));
     }
 
+    // https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
+    #[test]
+    fn a_held_style_sheet_keeps_its_rules_after_the_text_changes() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        );
+        mount_html(
+            &mut engine,
+            "<head><style id=s>a { color: red }</style></head><body><script>\
+             const style = document.getElementById('s'); \
+             globalThis.__old = style.sheet; \
+             style.textContent = 'b { color: blue }';</script>",
+        );
+        let state = engine
+            .eval_in(
+                FrameId::MAIN,
+                "const owner = document.getElementById('s'); \
+                 const old = globalThis.__old; \
+                 [old.cssRules[0].selectorText, String(old.ownerNode), \
+                  owner.sheet.cssRules[0].selectorText, String(owner.sheet === old)].join(' ')",
+            )
+            .expect("sheet state");
+        assert_eq!(state, "a null b false");
+    }
+
     #[test]
     fn failed_data_script_finishing_last_fires_load() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());

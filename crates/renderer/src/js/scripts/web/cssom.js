@@ -1153,7 +1153,7 @@ let __tbCssomRuleAddress;
   };
   function __tbAssociatedSheet(element) {
     __tbCssomBrand(element);
-    const id = host.__tb_node_sheet_id(element);
+    const id = host.__tb_hold_node_sheet(element);
     if (!(id >= 1)) return null;
     let sheet = __tbSheetsById.get(id);
     if (sheet !== undefined) return sheet;
