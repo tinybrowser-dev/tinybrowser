@@ -76,10 +76,19 @@ const requestMetadata = new WeakMap<
 >();
 
 const HTTP2_MARK = Symbol.for("tinybrowser/network/http2");
-const FETCH_ERROR_MARK = Symbol.for("tinybrowser/network/fetch-error");
 
 function failure(error: FetchError): FetchOutcome {
   return { tag: "err", val: error };
+}
+
+class ProxyFetchFailure extends Error {
+  readonly error: FetchError;
+
+  constructor(error: FetchError, cause: unknown) {
+    super("tinybrowser network proxy failed", { cause });
+    this.name = "ProxyFetchFailure";
+    this.error = error;
+  }
 }
 
 function metadataFor(request: FetchRequest): RequestMetadata {
@@ -204,19 +213,18 @@ function readBoundedBody(
   );
 }
 
-function fetchErrorMarker(error: unknown): FetchError | undefined {
-  let current: unknown = error;
-  for (let depth = 0; depth < 16; depth += 1) {
-    if (current === undefined || current === null) return undefined;
-    const marked: unknown = Reflect.get(current, FETCH_ERROR_MARK);
-    if (typeof marked === "string" && isFetchError(marked)) return marked;
-    current = Reflect.get(current, "cause");
-  }
-  return undefined;
-}
-
 function classifyFailure(error: unknown): FetchError {
-  return fetchErrorMarker(error) ?? classifyError(error);
+  if (!HttpClientError.isHttpClientError(error)) return classifyError(error);
+  switch (error.reason._tag) {
+    case "TransportError":
+      return error.reason.cause instanceof ProxyFetchFailure
+        ? error.reason.cause.error
+        : classifyError(error.reason.cause);
+    case "DecodeError":
+      return classifyError(error.reason.cause);
+    default:
+      return "connect";
+  }
 }
 
 export function expiration(
@@ -394,12 +402,10 @@ function proxyFailure(
   error: FetchError,
   cause: unknown,
 ): HttpClientError.HttpClientError {
-  const marker = new Error("tinybrowser network proxy failed", { cause });
-  Reflect.set(marker, FETCH_ERROR_MARK, error);
   return new HttpClientError.HttpClientError({
     reason: new HttpClientError.TransportError({
       request,
-      cause: marker,
+      cause: new ProxyFetchFailure(error, cause),
     }),
   });
 }
