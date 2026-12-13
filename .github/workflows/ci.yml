@@ -77,7 +77,7 @@ jobs:
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             case "$f" in
-              crates/*|src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/asan-cc|tools/lsan.supp|tools/playwright/*|tools/wpt/*|tools/wpt-fast/*|tools/wpt-harness/*|tools/wpt-report/*|tools/binary-path|.github/actions/*|.github/workflows/ci.yml)
+              crates/*|src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/asan-cc|tools/lsan.supp|tools/playwright/*|tools/wpt/*|tools/wpt-fast/*|tools/wpt-harness/*|tools/wpt-report/*|tools/binary-path|clippy.toml|.github/actions/*|.github/workflows/ci.yml)
                 engine=true
                 ;;
             esac

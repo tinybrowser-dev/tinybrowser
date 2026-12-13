@@ -121,6 +121,10 @@ fn browse_env(fixture: &Fixture, binary: &str) -> Vec<(&'static str, String)> {
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setNetworkConditions
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the live run stops its relay subprocess before rethrowing the body's panic, so a failing assertion cannot leave Browse running"
+)]
 #[test]
 fn browse_drives_tinybrowser_over_webdriver_bidi() {
     if std::env::var("TINYBROWSER_BROWSE_LIVE").as_deref() != Ok("1") {

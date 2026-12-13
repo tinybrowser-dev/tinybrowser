@@ -1,5 +1,9 @@
 use std::io::Write as _;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is the one hook AGENTS.md allows: it writes the panic line synchronously before the abort"
+)]
 pub(crate) fn install(logger: &'static crate::Logger) {
     std::panic::set_hook(Box::new(move |info| record(logger, info)));
 }

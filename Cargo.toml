@@ -182,6 +182,9 @@ missing_errors_doc = { level = "allow", priority = 1 }
 missing_panics_doc = { level = "allow", priority = 1 }
 
 # restriction: explicit, no blanket
+# The disallowed paths themselves live in clippy.toml, each with the AGENTS.md
+# rule it enforces as its reason.
+disallowed_methods = "deny"
 todo = "deny"
 unimplemented = "deny"
 get_unwrap = "deny"

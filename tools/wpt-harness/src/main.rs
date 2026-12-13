@@ -363,6 +363,10 @@ struct Worker<'a> {
 }
 
 impl Worker<'_> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the WPT lane catches an engine panic so one crashing case does not end the run; this crate is test tooling and never linked into a release binary"
+    )]
     fn run(&self, slot: usize) {
         let virtual_time = self.options.clock == Clock::Paused;
         let make_session = || {

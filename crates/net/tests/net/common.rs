@@ -150,6 +150,10 @@ impl TestServer {
         Self::bind("[::1]:0", handler)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test server records a handler panic per connection instead of failing the whole test binary"
+    )]
     fn bind(addr: &str, handler: impl Fn(&mut Connection) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind(addr).expect("loopback bind succeeds");
         let addr = listener.local_addr().expect("local addr known");

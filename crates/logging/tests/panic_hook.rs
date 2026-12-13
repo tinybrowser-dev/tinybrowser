@@ -29,6 +29,10 @@ impl Drop for TempDir {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the only way to observe the hook is to let it log a panic the test catches, so the harness probe does not abort the test process"
+)]
 #[test]
 fn the_installed_hook_records_a_panic_in_the_log_file() {
     let dir = TempDir::new();

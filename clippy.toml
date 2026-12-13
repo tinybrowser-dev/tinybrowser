@@ -1,7 +1,22 @@
-# Clippy config for the workspace. Only restriction-lint exemptions live here
-# (see `[workspace.lints.clippy]` in the root Cargo.toml for the lint levels).
+# Clippy config for the workspace. Restriction-lint exemptions and the
+# disallowed-path table live here (see `[workspace.lints.clippy]` in the root
+# Cargo.toml for the lint levels).
 allow-dbg-in-tests = false
 allow-expect-in-tests = false
 allow-indexing-slicing-in-tests = false
 allow-panic-in-tests = false
 allow-unwrap-in-tests = false
+
+# AGENTS.md: "Release builds abort on panic (`panic = "abort"`), with no
+# unwinding. So no cleanup may rely on `Drop` after a panic, never use
+# `catch_unwind` outside tests." Catching only makes sense under unwind.
+disallowed-methods = [
+  { path = "std::panic::catch_unwind", reason = "AGENTS.md: never use catch_unwind outside tests; release builds abort on panic, so a caught panic would resume with half-unwound state" },
+  { path = "std::panic::resume_unwind", reason = "AGENTS.md: never use catch_unwind outside tests; resuming a payload means some caller caught it first" },
+  { path = "std::panic::AssertUnwindSafe", reason = "AGENTS.md: never use catch_unwind outside tests; AssertUnwindSafe exists only to pass a value into one" },
+  # AGENTS.md: "A panic must be logged. The panic hook writes to the log file
+  # synchronously, before the abort". Only `crates/logging` installs it.
+  { path = "std::panic::set_hook", reason = "AGENTS.md: a panic must be logged; crates/logging installs the one hook that writes the log file synchronously before the abort" },
+  { path = "std::panic::update_hook", reason = "AGENTS.md: a panic must be logged; crates/logging installs the one hook that writes the log file synchronously before the abort" },
+  { path = "std::panic::take_hook", reason = "AGENTS.md: a panic must be logged; removing the hook loses the log line before the abort" },
+]
