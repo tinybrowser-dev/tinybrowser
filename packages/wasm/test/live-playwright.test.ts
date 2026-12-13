@@ -1,4 +1,3 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFile as readTextFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
@@ -29,7 +28,6 @@ interface LiveWindow extends Window {
   __lateClicked: boolean;
   __dblTrusted: boolean;
 }
-
 
 const FEATURES_HTML = `<!doctype html>
 <html>

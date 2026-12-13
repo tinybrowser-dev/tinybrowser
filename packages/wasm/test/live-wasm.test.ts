@@ -1,4 +1,3 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -3426,7 +3425,7 @@ class BrowseMcpClient {
   ): Promise<Record<string, unknown>> {
     const id = this.#nextId;
     this.#nextId += 1;
-    this.#child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    void this.#child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     await this.#child.stdin.flush();
     for (;;) {
       const line = await this.#lines.next(60_000);
@@ -3522,7 +3521,7 @@ function startMcpTarget(): { baseUrl: string; apiHits: () => number; stop: () =>
     baseUrl: `http://127.0.0.1:${server.port}/`,
     apiHits: () => apiHits,
     stop: () => {
-      server.stop(true);
+      void server.stop(true);
     },
   };
 }

@@ -1,4 +1,3 @@
-import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 
 import { launchBrowser } from "./browser-harness.js";
@@ -1934,6 +1933,7 @@ describe("playwright navigation", () => {
 
     await page.waitForURL("https://example.com/done");
     await navigation;
+    expect(page.url()).toBe("https://example.com/done");
     await page.waitForURL(/\/done$/, { timeout: 500 });
     await page.waitForURL((url) => url.pathname === "/done", { timeout: 500 });
   });

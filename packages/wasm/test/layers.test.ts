@@ -1,5 +1,3 @@
-import { describe, expect, test } from "bun:test";
-
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -155,13 +153,12 @@ describe("Wasi", () => {
     const out: string[] = [];
     const err: string[] = [];
     const wasi = Effect.runSync(
-      Effect.flatMap(Wasi, (service) => Effect.succeed(service)).pipe(
-        Effect.provide(
-          Wasi.layer({
-            stdout: (text) => out.push(text),
-            stderr: (text) => err.push(text),
-          }),
-        ),
+      Effect.provide(
+        Wasi,
+        Wasi.layer({
+          stdout: (text) => out.push(text),
+          stderr: (text) => err.push(text),
+        }),
       ),
     );
 
@@ -182,11 +179,7 @@ describe("Wasi", () => {
   });
 
   test("layer exposes every WASI import", () => {
-    const wasi = Effect.runSync(
-      Effect.flatMap(Wasi, (service) => Effect.succeed(service)).pipe(
-        Effect.provide(Wasi.layer()),
-      ),
-    );
+    const wasi = Effect.runSync(Effect.provide(Wasi, Wasi.layer()));
     expect(Object.keys(wasi.imports)).toHaveLength(19);
   });
 
@@ -208,8 +201,9 @@ describe("Wasi", () => {
       yield* waitForLogs(logs);
       return [...logs];
     }).pipe(
-      Effect.provide(Wasi.layerLogger),
-      Effect.provide(Logger.layer([collector])),
+      Effect.provide(
+        Layer.provideMerge(Wasi.layerLogger, Logger.layer([collector])),
+      ),
     );
 
     const messages = await Effect.runPromise(program);

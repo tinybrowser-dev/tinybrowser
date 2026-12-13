@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
 import { createServer } from "node:http";
 
+import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -43,16 +43,14 @@ async function start<A>(
   };
 }
 
-class HandshakeRejection extends Error {
+class HandshakeRejection extends Data.TaggedError("HandshakeRejection")<{
   readonly status: number;
   readonly body: string;
   readonly headers: Headers;
-
+}> {
   constructor(status: number, body: string, headers: Headers) {
-    super(`handshake rejected with ${status}: ${body}`);
-    this.status = status;
-    this.body = body;
-    this.headers = headers;
+    super({ status, body, headers });
+    this.message = `handshake rejected with ${status}: ${body}`;
   }
 }
 
@@ -822,7 +820,7 @@ describe("layerWebDriverRoutes", () => {
       const serving = await runtime.runPromise(WebDriverServing);
       const awaited = runtime.runPromise(serving.stopped);
       core.requestShutdown();
-      await awaited;
+      await expect(awaited).resolves.toBeUndefined();
     } finally {
       await runtime.dispose();
     }

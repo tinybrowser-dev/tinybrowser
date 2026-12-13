@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { setDefaultTimeout } from "bun:test";
+
 import { join } from "node:path";
 
 import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";

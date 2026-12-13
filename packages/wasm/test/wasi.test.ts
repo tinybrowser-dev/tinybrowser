@@ -1,6 +1,5 @@
-import { describe, expect, test } from "bun:test";
-
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
@@ -115,7 +114,9 @@ describe("minimal WASI", () => {
             "now",
           )(),
         };
-      }).pipe(Effect.provide(Wasi.layer()), Effect.provide(TestClock.layer())),
+      }).pipe(
+        Effect.provide(Layer.provideMerge(Wasi.layer(), TestClock.layer())),
+      ),
     );
 
     expect(result.wall).toEqual({

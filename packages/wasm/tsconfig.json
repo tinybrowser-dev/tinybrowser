@@ -7,7 +7,7 @@
     "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": true,
     "lib": ["ES2023", "DOM", "DOM.Iterable", "ESNext.Disposable"],
-    "types": ["bun-types"],
+    "types": ["bun-types", "bun-types/test-globals"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,

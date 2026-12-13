@@ -1,5 +1,3 @@
-import { describe, expect, test } from "bun:test";
-
 import { screenshotOutput, screenshotResult } from "../screenshot.js";
 
 const PNG_BYTES = Uint8Array.from([
