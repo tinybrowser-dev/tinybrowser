@@ -63,7 +63,11 @@ pub(crate) use world::{CreatorInfo, NavigationReferrer, PolicyContainer, RealmRe
 
 const MAX_RUNTIME_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_WORKER_RUNTIME_MEMORY: usize = 64 * 1024 * 1024;
+#[cfg(not(target_family = "wasm"))]
 const MAX_RUNTIME_STACK: usize = 512 * 1024;
+// https://tc39.es/ecma262/#sec-agents — on wasm32 each QuickJS frame also uses host engine stack that QuickJS cannot measure, so its own limit must trip first.
+#[cfg(target_family = "wasm")]
+const MAX_RUNTIME_STACK: usize = 192 * 1024;
 const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(20);
 // https://github.com/quickjs-ng/quickjs/blob/master/quickjs.c#L578 — UA-chosen 50 interrupt polls per millisecond; the ceiling only cuts a turn while the host clock has not advanced since the turn began, so a working clock stops a runaway script at its deadline however fast the interpreter polls, and a frozen clock still bounds the loop.
 const JS_INTERRUPT_POLLS_PER_MS: u64 = 50;

@@ -1024,6 +1024,38 @@ describe("live Wasm integration", () => {
     });
   });
 
+  // https://tc39.es/ecma262/#sec-agents — the page must get a catchable RangeError before the host engine runs out of stack.
+  test("deep page recursion throws a catchable RangeError and the tab keeps working", async () => {
+    const shapes = [
+      "f()",
+      "[0].forEach(f)",
+      "JSON.parse('[0]', f)",
+      "f.apply(null, [])",
+      "Reflect.apply(f, null, [])",
+      "[2, 1].sort(() => (f(), 0))",
+      "({ get x() { return f() } }).x",
+      "String({ toString: f })",
+      "new Proxy({}, { get: f }).x",
+    ];
+    await withBrowser(async (browser) => {
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      await tab.setContent("<!doctype html><p>deep", "http://tb.test/");
+      try {
+        for (const shape of shapes) {
+          const result = tab.evaluate(
+            `(() => { function f() { return ${shape} } try { f(); return "returned" } catch (error) { return error.name } })()`,
+          );
+          expect({ shape, result }).toEqual({ shape, result: "RangeError" });
+        }
+        expect(tab.evaluate("1 + 1")).toBe("2");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
   test("an AbortSignal stops the pump without cancelling the navigation exchange", async () => {
     await withBrowser(async (browser) => {
       const context = browser.createUserContext();
