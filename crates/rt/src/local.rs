@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -14,6 +14,8 @@ struct Executor {
     next_task: u64,
     ready: VecDeque<u64>,
     timers: BinaryHeap<Reverse<Timer>>,
+    polling: HashSet<u64>,
+    woken_while_polling: HashSet<u64>,
 }
 
 struct Task {
@@ -255,6 +257,8 @@ fn current_executor() -> Arc<Mutex<Executor>> {
                     next_task: 0,
                     ready: VecDeque::new(),
                     timers: BinaryHeap::new(),
+                    polling: HashSet::new(),
+                    woken_while_polling: HashSet::new(),
                 }))
             })
             .clone()
@@ -436,6 +440,10 @@ fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
     for id in ids {
         let task = TASKS.with(|tasks| tasks.borrow_mut().remove(&id));
         let Some(mut task) = task else {
+            let mut state = lock(executor);
+            if state.polling.contains(&id) {
+                state.woken_while_polling.insert(id);
+            }
             continue;
         };
         task.queued.store(false, Ordering::SeqCst);
@@ -449,10 +457,18 @@ fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
             queued: Arc::clone(&task.queued),
         }));
         let mut context = Context::from_waker(&waker);
-        if task.future.as_mut().poll(&mut context).is_pending()
-            && !task.abort.load(Ordering::SeqCst)
-        {
+        lock(executor).polling.insert(id);
+        let pending = task.future.as_mut().poll(&mut context).is_pending();
+        let woken = {
+            let mut state = lock(executor);
+            state.polling.remove(&id);
+            state.woken_while_polling.remove(&id)
+        };
+        if pending && !task.abort.load(Ordering::SeqCst) {
             TASKS.with(|tasks| tasks.borrow_mut().insert(id, task));
+            if woken {
+                lock(executor).ready.push_back(id);
+            }
         }
     }
     polled
@@ -666,6 +682,37 @@ mod tests {
             }
         }));
         assert_eq!(value, Ok(7));
+    }
+
+    #[test]
+    fn a_wake_during_its_own_nested_block_on_polls_the_task_again() {
+        reset();
+        let polls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&polls);
+        let _task = super::spawn(poll_fn(move |context| {
+            if counter.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Poll::Ready(());
+            }
+            let waker = context.waker().clone();
+            let woke = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&woke);
+            let _waker_task = super::spawn(async move {
+                waker.wake();
+                flag.store(true, Ordering::SeqCst);
+            });
+            let nested = super::block_on(poll_fn(|_| {
+                if woke.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }));
+            assert_eq!(nested, Ok(()));
+            Poll::Pending
+        }));
+        assert!(super::run_ready(Duration::from_millis(50)));
+        let _ = super::run_ready(Duration::from_millis(50));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
