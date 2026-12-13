@@ -13,10 +13,14 @@ files:
   - apps/**/*.test.ts
   - apps/**/*.test.mjs
 ignores:
-  - apps/executor/test/**
+  - apps/executor/test/act.test.ts
+  - apps/executor/test/fonts.test.ts
+  - apps/executor/test/index.test.ts
 metadata:
   ignore-reasons:
-    apps/executor/test/**: "fixed in the test-cleanup PR"
+    apps/executor/test/act.test.ts: "skips only where the wasm dist is not built; the release job sets TINYBROWSER_REQUIRE_WASM_DIST=1 and test/wasm-dist.ts throws when the dist is missing"
+    apps/executor/test/fonts.test.ts: "skips only where the wasm dist is not built; the release job sets TINYBROWSER_REQUIRE_WASM_DIST=1 and test/wasm-dist.ts throws when the dist is missing"
+    apps/executor/test/index.test.ts: "skips only where the wasm dist is not built; the release job sets TINYBROWSER_REQUIRE_WASM_DIST=1 and test/wasm-dist.ts throws when the dist is missing"
 rule:
   any:
     - pattern: describe.if($CONDITION)

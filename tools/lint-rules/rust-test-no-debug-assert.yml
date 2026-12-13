@@ -12,11 +12,6 @@ files:
   - packages/**/*.rs
   - examples/**/*.rs
   - build.rs
-ignores:
-  - crates/browser/src/link/process/channel.rs
-metadata:
-  ignore-reasons:
-    crates/browser/src/link/process/channel.rs: "fixed in the test-cleanup PR"
 rule:
   any:
     - pattern: assert_eq!(format!($FORMAT, $$$), $RIGHT)

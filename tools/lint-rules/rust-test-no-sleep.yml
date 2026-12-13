@@ -14,9 +14,8 @@ files:
   - build.rs
 ignores:
   - crates/net/tests/net/websocket.rs
-  - crates/net/tests/net/send_loopback.rs
   - crates/rt/src/local.rs
-  - crates/server/src/lib.rs
+  - crates/net/tests/net/send_loopback.rs
   - crates/browser/src/**
   - crates/cdp/src/core/session.rs
   - crates/renderer/src/**
@@ -25,10 +24,9 @@ ignores:
   - tools/wpt-harness/src/sidecar.rs
 metadata:
   ignore-reasons:
-    crates/net/tests/net/websocket.rs: "fixed in the test-cleanup PR"
+    crates/net/tests/net/websocket.rs: "the fake server stalls the handshake on purpose; the sleep is the stall under test, not a wait"
+    crates/rt/src/local.rs: "the test checks timer order against the real monotonic clock, so real time has to pass"
     crates/net/tests/net/send_loopback.rs: "loopback network tests poll the peer; a readiness event is a follow-up"
-    crates/rt/src/local.rs: "fixed in the test-cleanup PR"
-    crates/server/src/lib.rs: "fixed in the test-cleanup PR"
     crates/browser/src/**: "host unit tests pump the renderer session and pace fake peers"
     crates/cdp/src/core/session.rs: "the test lets an evaluated timer settle before it navigates"
     crates/renderer/src/**: "engine unit tests drain the cooperative worker loop"
