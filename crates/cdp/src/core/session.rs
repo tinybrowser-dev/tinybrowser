@@ -89,6 +89,8 @@ pub struct Session {
     frame_contexts: HashMap<(TabId, FrameId), u64>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled
     lifecycle_events: bool,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent — networkAlmostIdle and networkIdle follow each frame's in-flight request count
+    idle_states: HashMap<TabId, IdleState>,
     isolated_worlds: HashMap<(TabId, FrameId), Vec<String>>,
     isolated_contexts: HashMap<u64, (TabId, FrameId, String)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated — a content-script world reports its frame's document origin, so the session remembers the last committed URL of every frame.
@@ -124,6 +126,21 @@ struct ScreencastState {
     session_id: u64,
     subscribed: bool,
 }
+
+// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.cc — a per-frame network idleness detector restarted by every commit and by DOMContentLoaded
+#[derive(Default)]
+struct IdleState {
+    in_flight: HashSet<NetworkRequestId>,
+    dom_content_loaded: bool,
+    almost_idle_period: bool,
+    idle_period: bool,
+    almost_quiet_since: Option<Instant>,
+    idle_quiet_since: Option<Instant>,
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.h — kNetworkQuietWindow and the two active-request thresholds
+const NETWORK_QUIET_WINDOW: Duration = Duration::from_millis(500);
+const NETWORK_ALMOST_IDLE_REQUESTS: usize = 2;
 
 enum EventJob {
     Tab {
@@ -458,6 +475,7 @@ impl Session {
             default_contexts: HashMap::new(),
             frame_contexts: HashMap::new(),
             lifecycle_events: false,
+            idle_states: HashMap::new(),
             isolated_worlds: HashMap::new(),
             frame_urls: HashMap::new(),
             frame_parents: HashMap::new(),
@@ -584,6 +602,7 @@ impl Session {
                 self.start_job(job);
                 continue;
             }
+            let idle_deadline = self.idle_deadline();
             let wake = tokio::select! {
                 biased;
                 result = self.lifecycle.recv() => Wake::Lifecycle(result),
@@ -596,6 +615,7 @@ impl Session {
                 (index, reply) = next_deferred(&mut self.deferred), if self.pending.is_none() && self.jobs.is_empty() => {
                     Wake::Deferred(index, reply)
                 }
+                () = wait_for_idle(idle_deadline) => Wake::Idle,
             };
             match wake {
                 Wake::Lifecycle(Ok(event)) => self.jobs.push_back(EventJob::Lifecycle(event)),
@@ -627,6 +647,7 @@ impl Session {
                     self.push_tab_job(tab, session, event, timestamp);
                 }
                 Wake::Work(work) => self.apply_work(work),
+                Wake::Idle => {}
                 Wake::Deferred(index, reply) => {
                     drop(self.deferred.remove(index));
                     self.drain_ready_events().await;
@@ -753,6 +774,7 @@ impl Session {
     }
 
     fn flush_events(&mut self) -> Vec<String> {
+        self.emit_due_idle_events();
         std::mem::take(&mut self.events)
             .into_iter()
             .map(|message| message.to_string())
@@ -964,6 +986,7 @@ impl Session {
                 replies,
             } => {
                 let mut messages = replies;
+                self.reset_idle_detector(tab.id());
                 self.push_navigated(&mut messages, &tab, &url, session.as_deref());
                 self.push_lifecycle_event(
                     &mut messages,
@@ -1006,6 +1029,7 @@ impl Session {
                 url,
             } => {
                 let mut messages = Vec::new();
+                self.reset_idle_detector(tab.id());
                 self.push_document_opened(&mut messages, tab.id(), &url, session.as_deref());
                 self.push_lifecycle_event(
                     &mut messages,
@@ -1171,6 +1195,7 @@ impl Session {
                     timestamp,
                     sess,
                 );
+                self.start_idle_detector(tab_id);
             }
             TabEvent::NavigationRequested { url } => {
                 self.push_navigation_requested(&mut messages, tab_id, &url, timestamp, sess);
@@ -1398,6 +1423,125 @@ impl Session {
             }),
             sess,
         );
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.cc — DomContentLoadedEventFired starts the detector, and Start observes the active request count
+    fn start_idle_detector(&mut self, tab: TabId) {
+        if !self.lifecycle_events {
+            return;
+        }
+        let now = Instant::now();
+        let state = self.idle_states.entry(tab).or_default();
+        state.dom_content_loaded = true;
+        state.almost_idle_period = true;
+        state.idle_period = true;
+        state.almost_quiet_since = None;
+        state.idle_quiet_since = None;
+        observe_quiet(state, now);
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.cc — WillCommitLoad resets both quiet periods for the new document
+    fn reset_idle_detector(&mut self, tab: TabId) {
+        if let Some(state) = self.idle_states.get_mut(&tab) {
+            *state = IdleState::default();
+        }
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.cc — OnWillSendRequest resets a quiet timestamp whose threshold the new request crosses, and OnDidLoadResource observes the count after every request that ends
+    fn track_network_activity(&mut self, event: &NetworkEvent) {
+        if !self.lifecycle_events {
+            return;
+        }
+        let Some(tab) = network_event_tab(event) else {
+            return;
+        };
+        let now = Instant::now();
+        let state = self.idle_states.entry(tab).or_default();
+        match event {
+            NetworkEvent::BeforeRequestSent { request_id, .. } => {
+                state.in_flight.insert(*request_id);
+                let in_flight = state.in_flight.len();
+                if state.almost_idle_period && in_flight > NETWORK_ALMOST_IDLE_REQUESTS {
+                    state.almost_quiet_since = None;
+                }
+                if state.idle_period && in_flight > 0 {
+                    state.idle_quiet_since = None;
+                }
+            }
+            NetworkEvent::ResponseCompleted { request_id, .. }
+            | NetworkEvent::FetchError { request_id, .. } => {
+                state.in_flight.remove(request_id);
+                observe_quiet(state, now);
+            }
+            NetworkEvent::ResponseStarted { .. } | NetworkEvent::AuthRequired { .. } => {}
+        }
+    }
+
+    // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.cc — Blink fires on the next task after the window; this engine wakes at the boundary, so the comparison includes it
+    fn emit_due_idle_events(&mut self) {
+        if !self.lifecycle_events {
+            return;
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (tab, state) in &mut self.idle_states {
+            if state.almost_idle_period
+                && let Some(since) = state.almost_quiet_since
+                && now.saturating_duration_since(since) >= NETWORK_QUIET_WINDOW
+            {
+                state.almost_idle_period = false;
+                state.almost_quiet_since = None;
+                due.push((*tab, "networkAlmostIdle", since));
+            }
+            if state.idle_period
+                && let Some(since) = state.idle_quiet_since
+                && now.saturating_duration_since(since) >= NETWORK_QUIET_WINDOW
+            {
+                state.idle_period = false;
+                state.idle_quiet_since = None;
+                due.push((*tab, "networkIdle", since));
+            }
+        }
+        due.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then(left.2.cmp(&right.2))
+                .then((left.1 == "networkIdle").cmp(&(right.1 == "networkIdle")))
+        });
+        for (tab, name, since) in due {
+            let timestamp = since
+                .saturating_duration_since(self.clock_origin)
+                .as_secs_f64();
+            let mut messages = Vec::new();
+            for session in self.sessions_for_tab(tab) {
+                self.push_lifecycle_event(&mut messages, tab, name, timestamp, session.as_deref());
+            }
+            self.events.extend(messages);
+        }
+    }
+
+    fn idle_deadline(&self) -> Option<Instant> {
+        if !self.lifecycle_events {
+            return None;
+        }
+        self.idle_states
+            .values()
+            .flat_map(|state| {
+                [
+                    state
+                        .almost_idle_period
+                        .then_some(state.almost_quiet_since)
+                        .flatten(),
+                    state
+                        .idle_period
+                        .then_some(state.idle_quiet_since)
+                        .flatten(),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .map(|since| since + NETWORK_QUIET_WINDOW)
+            .min()
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent
@@ -2322,11 +2466,7 @@ impl Session {
             PageHandler::FetchFailRequest => self.fetch_fail_request(params),
             PageHandler::RuntimeCompileScript => self.runtime_compile_script(tab, params).await,
             PageHandler::CreateIsolatedWorld => self.create_isolated_world(params, tab, session),
-            PageHandler::SetLifecycleEventsEnabled => {
-                let params: params::SetLifecycleEventsEnabled = params.parse()?;
-                self.lifecycle_events = params.enabled;
-                Ok(json!({}))
-            }
+            PageHandler::SetLifecycleEventsEnabled => self.set_lifecycle_events_enabled(params),
             PageHandler::RuntimeEnable => self.runtime_enable(tab, session).await,
             PageHandler::RuntimeAddBinding => add_binding(params, tab).await,
             PageHandler::RuntimeReleaseObject => runtime_release_object(tab, params).await,
@@ -3046,9 +3186,34 @@ impl Session {
     }
 
     fn maybe_drop_network_rx(&mut self) {
-        if self.network_enabled.is_empty() && self.fetch_intercepts.is_empty() {
+        if self.network_enabled.is_empty()
+            && self.fetch_intercepts.is_empty()
+            && !self.lifecycle_events
+        {
             self.network_rx = None;
         }
+    }
+
+    fn ensure_network_rx(&mut self) {
+        if self.network_rx.is_none() {
+            self.network_rx = Some(self.browser.network_broker().subscribe());
+        }
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled — networkAlmostIdle and networkIdle need the network stream even when the Network domain is off
+    fn set_lifecycle_events_enabled(
+        &mut self,
+        params: params::RawParams<'_>,
+    ) -> Result<Value, DispatchError> {
+        let params: params::SetLifecycleEventsEnabled = params.parse()?;
+        self.lifecycle_events = params.enabled;
+        if params.enabled {
+            self.ensure_network_rx();
+        } else {
+            self.idle_states.clear();
+            self.maybe_drop_network_rx();
+        }
+        Ok(json!({}))
     }
 
     fn clear_fetch_intercepts(&mut self, tab_id: TabId) {
@@ -3348,8 +3513,9 @@ impl Session {
         messages
     }
 
-    fn handle_network_event(&self, event: NetworkEvent) -> Vec<Value> {
+    fn handle_network_event(&mut self, event: NetworkEvent) -> Vec<Value> {
         let mut messages = Vec::new();
+        self.track_network_activity(&event);
         let timestamp = self.clock_origin.elapsed().as_secs_f64();
         match event {
             NetworkEvent::BeforeRequestSent { .. } => {
@@ -3911,6 +4077,15 @@ enum Wake {
     Subscription(TabHandle, Option<String>, TabEvent),
     Work(ResolvedWork),
     Deferred(usize, Value),
+    Idle,
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.cc — the quiet window is measured on this engine's clock
+async fn wait_for_idle(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => rt::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn recv_optional<T: Clone>(
@@ -4080,6 +4255,35 @@ fn wall_time() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/loader/idleness_detector.cc — OnDidLoadResource arranges at most two active requests for networkAlmostIdle and none for networkIdle
+fn observe_quiet(state: &mut IdleState, now: Instant) {
+    if !state.dom_content_loaded || (!state.almost_idle_period && !state.idle_period) {
+        return;
+    }
+    let in_flight = state.in_flight.len();
+    if in_flight > NETWORK_ALMOST_IDLE_REQUESTS {
+        return;
+    }
+    if state.almost_idle_period
+        && (in_flight == NETWORK_ALMOST_IDLE_REQUESTS || state.almost_quiet_since.is_none())
+    {
+        state.almost_quiet_since = Some(now);
+    }
+    if in_flight == 0 && state.idle_period {
+        state.idle_quiet_since = Some(now);
+    }
+}
+
+fn network_event_tab(event: &NetworkEvent) -> Option<TabId> {
+    match event {
+        NetworkEvent::BeforeRequestSent { tab, .. }
+        | NetworkEvent::ResponseStarted { tab, .. }
+        | NetworkEvent::AuthRequired { tab, .. }
+        | NetworkEvent::ResponseCompleted { tab, .. }
+        | NetworkEvent::FetchError { tab, .. } => *tab,
+    }
 }
 
 fn push_frame_attached(
@@ -5422,6 +5626,23 @@ mod tests {
             .unwrap_or_else(|| panic!("no reply {id} in {log:?}"))
     }
 
+    fn lifecycle_events(log: &[Value]) -> Vec<(String, f64)> {
+        log.iter()
+            .filter(|message| {
+                message.get("method").and_then(Value::as_str) == Some("Page.lifecycleEvent")
+            })
+            .map(|message| {
+                (
+                    message["params"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    message["params"]["timestamp"].as_f64().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
     fn request_will_be_sent<'a>(log: &'a [Value], resource_type: &str) -> &'a Value {
         log.iter()
             .find(|message| {
@@ -5634,6 +5855,70 @@ mod tests {
                     .expect("a context")
             ))
         );
+        page.close().await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent — every lifecycle event names the frame and loader it belongs to and carries a monotonic timestamp
+    #[tokio::test]
+    async fn lifecycle_events_report_document_progress() {
+        let mut page = TestPage::open().await;
+        page.collect("networkAlmostIdle", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Page.lifecycleEvent")
+                && message["params"]["name"] == json!("networkAlmostIdle")
+        })
+        .await;
+        page.collect("networkIdle", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Page.lifecycleEvent")
+                && message["params"]["name"] == json!("networkIdle")
+        })
+        .await;
+
+        let lifecycle = lifecycle_events(&page.log);
+        let position = |name: &str| {
+            lifecycle
+                .iter()
+                .position(|(candidate, _)| candidate == name)
+                .unwrap_or_else(|| panic!("no {name} lifecycle event: {lifecycle:?}"))
+        };
+        let dom_content_loaded = position("DOMContentLoaded");
+        assert!(position("init") < dom_content_loaded);
+        assert!(dom_content_loaded < position("load"));
+        assert!(position("load") < position("networkAlmostIdle"));
+        assert!(position("networkAlmostIdle") < position("networkIdle"));
+        for name in ["networkAlmostIdle", "networkIdle"] {
+            assert_eq!(
+                lifecycle
+                    .iter()
+                    .filter(|(candidate, _)| candidate == name)
+                    .count(),
+                1,
+                "{name} fires once per document: {lifecycle:?}"
+            );
+        }
+        let timestamp = |name: &str| lifecycle[position(name)].1;
+        assert!(timestamp("init") <= timestamp("DOMContentLoaded"));
+        assert!(timestamp("DOMContentLoaded") <= timestamp("load"));
+        assert!(
+            timestamp("networkAlmostIdle") >= timestamp("DOMContentLoaded"),
+            "the idle detector starts after DOMContentLoaded: {lifecycle:?}"
+        );
+        assert!(timestamp("networkAlmostIdle") <= timestamp("networkIdle"));
+        let events: Vec<&Value> = page
+            .log
+            .iter()
+            .filter(|message| {
+                message.get("method").and_then(Value::as_str) == Some("Page.lifecycleEvent")
+            })
+            .collect();
+        for event in events {
+            assert_eq!(event["params"]["frameId"], json!(page.tab.id().to_string()));
+            assert!(
+                event["params"]["loaderId"]
+                    .as_str()
+                    .is_some_and(|loader| !loader.is_empty()),
+                "{event}"
+            );
+        }
         page.close().await;
     }
 
