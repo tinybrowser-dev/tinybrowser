@@ -3719,9 +3719,9 @@ describe("live Wasm OpenCode Browse", () => {
                 "({out: document.getElementById('out').textContent, name: document.getElementById('name').value, api: document.getElementById('api').textContent})",
               world: "main",
             }),
-          (value) => value.out === "saved Ada",
+          (value) => value.out === "saved Ada" && value.api === "from the api",
           30_000,
-          "the clicked button",
+          "the clicked button and the page's API response",
         );
         expect(state.name).toBe("Ada");
         expect(state.api).toBe("from the api");
