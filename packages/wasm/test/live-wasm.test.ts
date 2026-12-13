@@ -275,10 +275,7 @@ async function startLiveServer(): Promise<LiveServer> {
     }
     if (url === ADS_SCRIPT_PATH) {
       response.writeHead(200, { "content-type": "text/javascript" });
-      response.end(
-        "window.__adsScript = true; window.__adLoaded = true;" +
-          " document.documentElement.dataset.ad = 'loaded';",
-      );
+      response.end("window.__adsScript = true;");
       return;
     }
     if (url === UBOL_PAGE_PATH) {
@@ -290,10 +287,7 @@ async function startLiveServer(): Promise<LiveServer> {
           '<div id="ad-banner-1" style="width:20px;height:20px;background:red">ad</div>' +
           `<script src="http://${UBOL_AD_HOST}:${port}${ADS_SCRIPT_PATH}"` +
           ` onerror="document.documentElement.dataset.ad='blocked'"` +
-          ` onload="document.documentElement.dataset.ad='loaded'"></script>` +
-          "<script>addEventListener('load', () => setTimeout(() => {" +
-          "if (window.__adLoaded !== true) { document.documentElement.dataset.ad = 'blocked'; }" +
-          "}, 500));</script>",
+          ` onload="document.documentElement.dataset.ad='loaded'"></script>`,
       );
       return;
     }
