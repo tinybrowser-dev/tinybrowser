@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -16,6 +17,7 @@ export interface WasiService {
 }
 
 export interface MinimalWasiOptions {
+  clock?: Clock.Clock;
   nowMs?: () => number;
   monotonicNs?: () => bigint;
   getRandomValues?: (bytes: Uint8Array) => void;
@@ -160,12 +162,6 @@ function lengthToNumber(length: bigint): number {
   return Number(length);
 }
 
-function defaultMonotonicNs(): bigint {
-  const ms =
-    typeof performance === "undefined" ? Date.now() : performance.now();
-  return BigInt(Math.floor(ms * 1e6));
-}
-
 function defaultGetRandomValues(bytes: Uint8Array): void {
   crypto.getRandomValues(bytes);
 }
@@ -173,8 +169,10 @@ function defaultGetRandomValues(bytes: Uint8Array): void {
 export function createMinimalWasi(
   options: MinimalWasiOptions = {},
 ): WasiImports {
-  const readNowMs = options.nowMs ?? Date.now;
-  const readMonotonicNs = options.monotonicNs ?? defaultMonotonicNs;
+  const clock = options.clock ?? Clock.Clock.defaultValue();
+  const readNowMs = options.nowMs ?? (() => clock.currentTimeMillisUnsafe());
+  const readMonotonicNs =
+    options.monotonicNs ?? (() => clock.monotonicTimeNanosUnsafe());
   const getRandomValues = options.getRandomValues ?? defaultGetRandomValues;
   const onStdout = options.onStdout ?? (() => {});
   const onStderr = options.onStderr ?? (() => {});
@@ -272,21 +270,26 @@ export class Wasi extends Context.Service<Wasi, WasiService>()(
   "@tinybrowser/wasm/Wasi",
 ) {
   static layer(options: WasiSinks = {}): Layer.Layer<Wasi> {
-    return Layer.succeed(Wasi, {
-      imports: createMinimalWasi({
-        ...(options.stdout === undefined
-          ? {}
-          : { onStdout: options.stdout }),
-        ...(options.stderr === undefined
-          ? {}
-          : { onStderr: options.stderr }),
-      }),
-    });
+    return Layer.effect(
+      Wasi,
+      Effect.map(Clock.Clock, (clock) => ({
+        imports: createMinimalWasi({
+          clock,
+          ...(options.stdout === undefined
+            ? {}
+            : { onStdout: options.stdout }),
+          ...(options.stderr === undefined
+            ? {}
+            : { onStderr: options.stderr }),
+        }),
+      })),
+    );
   }
 
   static readonly layerLogger: Layer.Layer<Wasi> = Layer.effect(
     Wasi,
     Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
       const messages = yield* Queue.unbounded<{
         readonly level: "info" | "warning";
         readonly text: string;
@@ -302,6 +305,7 @@ export class Wasi extends Context.Service<Wasi, WasiService>()(
       );
       return {
         imports: createMinimalWasi({
+          clock,
           onStdout: (text) => {
             Queue.offerUnsafe(messages, { level: "info", text });
           },

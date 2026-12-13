@@ -1,4 +1,5 @@
 import * as ByteSize from "effect/ByteSize";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -20,7 +21,6 @@ import {
   isFetchError,
   isReplayableRequest,
   isStaleConnectionError,
-  nowMs,
   normalizeMaxBodyBytes,
   parseHttpUrl,
   shouldStripHeader,
@@ -306,19 +306,18 @@ function observe(
   request: FetchRequest,
   run: () => Effect.Effect<FetchOutcome>,
 ): Effect.Effect<FetchOutcome> {
-  return Effect.suspend(() => {
-    const startedAtMs = nowMs();
+  return Effect.gen(function* () {
+    const clock = yield* Clock.Clock;
+    const startedAtMs = Number(clock.monotonicTimeNanosUnsafe()) / 1_000_000;
     options.onHopStart?.({ request, startedAtMs });
-    return run().pipe(
-      Effect.map((outcome) => {
-        options.onHopSettled?.({
-          request,
-          outcome,
-          durationMs: nowMs() - startedAtMs,
-        });
-        return outcome;
-      }),
-    );
+    const outcome = yield* run();
+    const settledAtMs = Number(clock.monotonicTimeNanosUnsafe()) / 1_000_000;
+    options.onHopSettled?.({
+      request,
+      outcome,
+      durationMs: settledAtMs - startedAtMs,
+    });
+    return outcome;
   });
 }
 

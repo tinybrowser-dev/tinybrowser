@@ -19,10 +19,6 @@ export const FETCH_ERRORS: ReadonlySet<string> = new Set([
   "cancelled",
 ]);
 
-export function nowMs(): number {
-  return typeof performance === "undefined" ? Date.now() : performance.now();
-}
-
 export function parseHttpUrl(value: string): URL | null {
   let url: URL;
   try {
