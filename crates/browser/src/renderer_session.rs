@@ -801,6 +801,10 @@ impl Session {
             Some(Frame::Notify(notice)) => self.handle_notice(notice),
             Some(Frame::Call {
                 id,
+                body: RendererCall::Assign { assignment },
+            }) => self.handle_assign(out, id, assignment),
+            Some(Frame::Call {
+                id,
                 body:
                     RendererCall::Command {
                         assignment,
@@ -828,15 +832,22 @@ impl Session {
         }
     }
 
+    fn handle_assign(
+        &mut self,
+        out: &mut impl FnMut(FromRenderer) -> bool,
+        id: RequestId,
+        assignment: RendererAssignmentId,
+    ) -> bool {
+        self.generations.insert(assignment, 0);
+        self.assign_engine(assignment);
+        reply_result(out, id, (assignment, Ok(())))
+    }
+
     fn handle_notice(&mut self, notice: HostNotice) -> bool {
         match notice {
             HostNotice::Hello { identity } => {
                 self.identity = *identity;
                 true
-            }
-            HostNotice::Assign { assignment } => {
-                self.generations.insert(assignment, 0);
-                self.assign_engine(assignment)
             }
             HostNotice::Release { assignment } => {
                 self.responses.release(assignment, &mut self.engines);
@@ -1755,9 +1766,16 @@ mod tests {
         )
     }
 
-    fn assign(session: &mut Session, id: u64, out: &mut impl FnMut(FromRenderer) -> bool) {
+    fn assign(session: &mut Session, id: u64) {
         let assignment = RendererAssignmentId::new(id);
-        assert!(session.handle(Some(Frame::Notify(HostNotice::Assign { assignment })), out));
+        let mut out = |_message| true;
+        assert!(session.handle(
+            Some(Frame::Call {
+                id: RequestId::new(0),
+                body: RendererCall::Assign { assignment },
+            }),
+            &mut out
+        ));
     }
 
     fn mount(
@@ -1861,7 +1879,7 @@ mod tests {
             out.push(message);
             true
         };
-        assign(&mut session, 1, &mut sink);
+        assign(&mut session, 1);
         mount(
             &mut session,
             1,
@@ -1902,7 +1920,7 @@ mod tests {
             out.push(message);
             true
         };
-        assign(&mut session, 1, &mut sink);
+        assign(&mut session, 1);
         mount(
             &mut session,
             1,
@@ -1968,7 +1986,7 @@ mod tests {
             out.push(message);
             true
         };
-        assign(&mut session, 1, &mut sink);
+        assign(&mut session, 1);
         mount(
             &mut session,
             1,
@@ -2015,7 +2033,7 @@ mod tests {
             setup.push(message);
             true
         };
-        assign(&mut session, 1, &mut setup_sink);
+        assign(&mut session, 1);
         mount(
             &mut session,
             1,

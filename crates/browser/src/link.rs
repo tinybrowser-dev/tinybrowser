@@ -304,11 +304,19 @@ impl RendererHandle {
         Ok(())
     }
 
-    pub(crate) async fn assign_notify(&self, assignment: RendererAssignmentId) -> io::Result<()> {
-        self.client
-            .notify(HostNotice::Assign { assignment }, Queue::Data)
-            .await
-            .map_err(|_| io::Error::other("renderer stopped"))
+    pub(crate) async fn assign(&self, assignment: RendererAssignmentId) -> Result<(), TabError> {
+        let response = self
+            .bounded(
+                self.client
+                    .call(RendererCall::Assign { assignment }, Queue::Data),
+            )
+            .await?;
+        decode_reply(assignment, response).and_then(|reply| match reply {
+            Reply::Unit(result) => result,
+            other => Err(TabError::RendererUnavailable {
+                message: format!("unexpected assignment reply: {other:?}"),
+            }),
+        })
     }
 
     pub(crate) fn notify_lossy(&self, notice: HostNotice) -> bool {

@@ -337,7 +337,7 @@ impl RendererProcessManager {
                     partition.clone(),
                 )
                 .await?;
-            match process.assign_notify(assignment.id()).await {
+            match process.assign(assignment.id()).await {
                 Ok(()) => {
                     fill_spare(&self.inner);
                     return Ok(assignment);
@@ -345,7 +345,7 @@ impl RendererProcessManager {
                 Err(error) => {
                     process.alive.store(false, Ordering::Relaxed);
                     drop(assignment);
-                    last_error = Some(error);
+                    last_error = Some(io::Error::other(error.to_string()));
                 }
             }
         }

@@ -212,6 +212,10 @@ impl From<renderer::RgbaImage> for RgbaFrame {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RendererCall {
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the browser learns that a pooled renderer is dead from the round trip, not from a notice that a closed link still accepts.
+    Assign {
+        assignment: RendererAssignmentId,
+    },
     Command {
         assignment: RendererAssignmentId,
         command: Command,
@@ -228,9 +232,6 @@ pub enum HostNotice {
         identity: Box<net::ValidIdentity>,
     },
     Shutdown,
-    Assign {
-        assignment: RendererAssignmentId,
-    },
     Release {
         assignment: RendererAssignmentId,
     },
