@@ -4748,6 +4748,45 @@ mod realm_tests {
         assert_eq!(load_state(&mut engine), ("complete".into(), "true".into()));
     }
 
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script-created parser in a new iframe meets an inline script before the iframe has a realm; the script, the rest of the input, and the parent's load still run.
+    #[test]
+    fn write_into_a_new_iframe_runs_its_scripts_and_finishes() {
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
+        let mut engine = crate::engine::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+            &crate::Fonts::system(),
+        );
+        mount_html(
+            &mut engine,
+            "<body><script>globalThis.__loaded = false; \
+             addEventListener('load', () => { globalThis.__loaded = true; }); \
+             const frame = document.createElement('iframe'); \
+             document.body.appendChild(frame); \
+             const child = frame.contentDocument; \
+             child.open(); \
+             child.write('<!doctype html><html><head><script>var jscVersion = 1;<\\/script><script>globalThis.__second = 2;<\\/script></head><body><p>ad</p></body></html>'); \
+             child.close(); \
+             globalThis.__frame = frame;</script>",
+        );
+        let state = engine
+            .eval_in(
+                FrameId::MAIN,
+                "const doc = globalThis.__frame.contentDocument; \
+                 doc.readyState + ' ' + doc.scripts.length + ' ' + \
+                 String(globalThis.__frame.contentWindow.__second) + ' ' + \
+                 doc.documentElement.outerHTML",
+            )
+            .expect("child state");
+        assert_eq!(
+            state,
+            "complete 2 2 <html><head><script>var jscVersion = 1;</script><script>globalThis.__second = 2;</script></head><body><p>ad</p></body></html>"
+        );
+        assert_eq!(load_state(&mut engine), ("complete".into(), "true".into()));
+    }
+
     #[test]
     fn failed_data_script_finishing_last_fires_load() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());

@@ -2926,6 +2926,28 @@ impl Document {
         true
     }
 
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script-created parser met an inline script before this document had a realm, so the script and the rest of the input wait for the realm.
+    pub(crate) fn resume_parser_awaiting_realm(&mut self) -> bool {
+        if self.js.is_some() {
+            return false;
+        }
+        let Some(document) = self.streaming_document() else {
+            return false;
+        };
+        let parked = self
+            .world
+            .borrow()
+            .doc()
+            .state
+            .pending_parser_script
+            .is_some_and(|(pending, _)| pending == document);
+        if !parked {
+            return false;
+        }
+        self.drive_streaming_parser(document);
+        true
+    }
+
     fn ensure_js(&mut self) -> Result<(), TabError> {
         if self.js.is_none() {
             self.js = Some(

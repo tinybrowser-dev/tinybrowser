@@ -2445,6 +2445,7 @@ impl Engine {
                 continue;
             };
             work.ran_scripts |= document.run_deferred_scripts();
+            work.ran_scripts |= document.resume_parser_awaiting_realm();
             work.removed_containers
                 .extend(document.take_removed_containers());
             work.navigations.extend(
