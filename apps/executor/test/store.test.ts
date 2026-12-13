@@ -739,7 +739,7 @@ describe("store", () => {
     expect(readArtifact(sql, handles[69] ?? "")?.chunk).toBe("artifact-69");
     const count = db
       .prepare("SELECT COUNT(*) AS count FROM tb_artifacts")
-      .get() as unknown as { count: number };
+      .get() as { count: number };
     expect(count.count).toBe(64);
 
     const unicode = saveArtifact(sql, {
@@ -867,7 +867,7 @@ describe("store", () => {
     expect(readLogs(sql, "s1", "main").total).toBe(0);
     const remaining = db
       .prepare("SELECT COUNT(*) AS count FROM tb_artifacts")
-      .get() as unknown as { count: number };
+      .get() as { count: number };
     expect(remaining.count).toBe(1);
   });
 });

@@ -145,7 +145,7 @@ async function waitForListening(port: number, timeoutMs: number): Promise<void> 
     if (performance.now() >= deadline) {
       throw new Error(`the browse relay never listened on ${port}`);
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
   }
 }
 
@@ -255,7 +255,7 @@ async function stopRelay(port: number): Promise<void> {
     process.kill(pid, signal);
     const deadline = performance.now() + 5_000;
     while (processAlive(pid) && performance.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
     }
   }
 }
@@ -611,7 +611,7 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
           "30",
         ]);
         expect(started.recording).toBe(true);
-        await new Promise((resolve) => setTimeout(resolve, 1_200));
+        await new Promise((resolve) => { setTimeout(resolve, 1_200); });
         const stopped = await browse.json(["recording", tab, "stop"]);
         expect(stopped.frameCount).toBeGreaterThan(0);
         expect(stopped.bytes).toBeGreaterThan(0);

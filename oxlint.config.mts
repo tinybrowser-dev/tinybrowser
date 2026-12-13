@@ -8,6 +8,11 @@ const testFiles = [
 
 const testSources = ["**/test/**/*.{ts,tsx,mts,cts,mjs,cjs}"];
 
+const replacedInSteps3And4 = [
+  "packages/wasm/src/playwright.ts",
+  "packages/wasm/src/driver.ts",
+];
+
 export default defineConfig({
   extends: [cloudflare],
   env: cloudflare.env,
@@ -54,6 +59,12 @@ export default defineConfig({
         "effecttsgo/global-fetch": "off",
         "effecttsgo/global-timers": "off",
         "effecttsgo/new-promise": "off",
+        // tests drive dynamic engine, page and wasm surfaces; Bun also types
+        // expect().rejects as void, so the await is required but not thenable
+        "typescript/await-thenable": "off",
+        "typescript/no-unsafe-assignment": "off",
+        "typescript/no-unsafe-call": "off",
+        "typescript/no-unsafe-return": "off",
       },
     },
     {
@@ -69,6 +80,8 @@ export default defineConfig({
         // the CLI is a dependency-free Node script
         "effecttsgo/global-fetch": "off",
         "effecttsgo/new-promise": "off",
+        // plain JavaScript cannot annotate a catch callback as unknown
+        "typescript/use-unknown-in-catch-callback-variable": "off",
       },
     },
     {
@@ -83,19 +96,23 @@ export default defineConfig({
       },
     },
     {
-      files: ["packages/wasm/src/playwright.ts", "packages/wasm/src/driver.ts"],
+      // removed in steps 3 and 4 of #583: playwright moves onto the SDK and
+      // the driver is replaced, so fixing these hits would rewrite code that
+      // is about to go away
+      files: replacedInSteps3And4,
       rules: {
-        // removed in steps 3 and 4 of #583: playwright moves onto the SDK and the driver is replaced
         "effecttsgo/extends-native-error": "off",
         "effecttsgo/global-date": "off",
         "effecttsgo/global-timers": "off",
         "effecttsgo/new-promise": "off",
-            "eslint/no-promise-executor-return": "off",
+        "eslint/no-empty": "off",
+        "eslint/no-promise-executor-return": "off",
+        "eslint/no-unused-vars": "off",
+        "eslint/no-useless-assignment": "off",
         "eslint/prefer-const": "off",
-                "typescript/no-unnecessary-type-assertion": "off",
+        "typescript/no-unnecessary-type-assertion": "off",
         "typescript/no-unsafe-assignment": "off",
         "typescript/switch-exhaustiveness-check": "off",
-        "unicorn/no-useless-spread": "off",
         "unicorn/prefer-string-replace-all": "off",
         "unicorn/prefer-string-raw": "off",
       },
@@ -116,48 +133,52 @@ export default defineConfig({
     {
       files: ["packages/sdk/src/generated/**/*.ts"],
       rules: {
-        // the CDDL and CDP generators mirror the protocol's empty objects
+        // the CDDL and CDP generators mirror the protocol's empty objects and
+        // repeated union members
         "typescript/no-empty-object-type": "off",
+        "typescript/no-duplicate-type-constituents": "off",
       },
     },
   ],
   rules: {
+    // the codebase writes single-statement blocks without braces
     "eslint/curly": "off",
+    // instanceof narrows error classes and protocol values
     "@nkzw/no-instanceof": "off",
+    // the CLI, the build scripts and the tests log to their terminals
     "eslint/no-console": "off",
+    // playwright-ax matches control characters and bytes in a page
     "eslint/no-control-regex": "off",
-    "eslint/no-promise-executor-return": "off",
-    "typescript/await-thenable": "off",
-    "typescript/consistent-type-imports": "off",
-    "typescript/no-duplicate-type-constituents": "off",
-    "typescript/no-explicit-any": "off",
-    "typescript/no-floating-promises": "off",
-    "@typescript-eslint/no-floating-promises": "off",
-    "typescript/no-unnecessary-type-assertion": "off",
-    "typescript/no-unsafe-assignment": "off",
-    "typescript/no-unsafe-call": "off",
-    "typescript/no-unsafe-return": "off",
-    "typescript/switch-exhaustiveness-check": "off",
-    "typescript/unbound-method": "off",
-    "typescript/use-unknown-in-catch-callback-variable": "off",
+    // playwright-ax spells byte escapes with \x
+    "unicorn/no-hex-escape": "off",
+    // byte lengths, ports and protocol constants read better without separators
+    "unicorn/numeric-separators-style": "off",
+    // the collections are copied before the loop mutates them
+    "unicorn/no-useless-spread": "off",
+    // the storage tests round-trip through JSON on purpose
+    "unicorn/prefer-structured-clone": "off",
+    // the codebase writes Array<T> and ReadonlyArray<T>
+    "typescript/array-type": "off",
+    // Effect modules are imported as namespaces
     "import/no-namespace": "off",
+    // import type stays a separate statement, matching the existing files
     "import/consistent-type-specifier-style": "off",
+    // protocol payloads are Record<string, unknown> and read back with Reflect
     "quality/no-unsafe-dictionary-type": "off",
     "quality/no-reflect-get": "off",
+    // the mock engine dispatches the WebDriver and CDP surfaces dynamically
     "quality/no-reflect-apply": "off",
+    // protocol adapters hand `unknown` payloads to the caller by design
     "quality/no-unknown-returns": "off",
+    // tests narrow values that cross the engine and page boundary
     "quality/no-chained-type-assertions": "off",
-    "quality/no-array-filter-map": "off",
+    // conditional spreads are how option objects are built here
     "quality/no-conditional-empty-object-spread": "off",
-    "typescript/array-type": "off",
+    // Effect type arguments use {} for an empty payload
     "typescript/no-empty-object-type": "off",
+    // tests narrow values that cross the engine and page boundary
     "typescript/no-unsafe-type-assertion": "off",
-    "unicorn/consistent-function-scoping": "off",
-    "unicorn/no-hex-escape": "off",
-    "unicorn/no-useless-spread": "off",
-    "unicorn/numeric-separators-style": "off",
-    "unicorn/prefer-single-call": "off",
-    "unicorn/prefer-structured-clone": "off",
+    // the Effect rules and severities mirror tsconfig.effect.json
     "effecttsgo/async-function": "off",
     "effecttsgo/catch-to-ignore": "warn",
     "effecttsgo/class-self-mismatch": "error",
@@ -204,6 +225,7 @@ export default defineConfig({
     "effecttsgo/unnecessary-fail-yieldable-error": "warn",
     "effecttsgo/unknown-in-effect-catch": "error",
     "effecttsgo/unsafe-effect-type-assertion": "error",
+    // effect/http and effect/socket are marked unstable by Effect
     "effecttsgo/unstable-api-usage": "off",
   },
 });

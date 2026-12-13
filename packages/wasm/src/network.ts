@@ -495,6 +495,12 @@ function resolveHopEndpoint(endpoint: string | URL, factory: string): string {
   );
 }
 
+function preprocess(
+  request: HttpClientRequest.HttpClientRequest,
+): Effect.Effect<HttpClientRequest.HttpClientRequest> {
+  return Effect.succeed(request);
+}
+
 function makeProxyHttpClient(
   client: HttpClient.HttpClient,
   options: ProxyHttpClientOptions,
@@ -540,11 +546,6 @@ function makeProxyHttpClient(
       }
       return yield* decodeHopResponse(original, response);
     });
-
-  const preprocess = (
-    request: HttpClientRequest.HttpClientRequest,
-  ): Effect.Effect<HttpClientRequest.HttpClientRequest> =>
-    Effect.succeed(request);
 
   return HttpClient.makeWith(postprocess, preprocess);
 }

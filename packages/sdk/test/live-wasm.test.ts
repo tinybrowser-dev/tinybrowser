@@ -161,7 +161,7 @@ describe("live wasm BiDi socket", () => {
         await client.session.subscribe({ events: ["browsingContext.load"] })
         const iterator = client.events("browsingContext.load")[Symbol.asyncIterator]()
         const next = iterator.next()
-        await new Promise((resolve) => setTimeout(resolve, 0))
+        await new Promise((resolve) => { setTimeout(resolve, 0); })
         const navigation = await client.browsingContext.navigate({
           context,
           url: DATA_URL,

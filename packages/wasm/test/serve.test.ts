@@ -391,7 +391,7 @@ async function eventually(
     if (Date.now() > deadline) {
       throw new Error("condition was not met before the timeout");
     }
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
   }
 }
 
@@ -406,7 +406,7 @@ async function expectConnectionRefused(url: string): Promise<void> {
     if (Date.now() > deadline) {
       throw new Error("the server kept accepting requests");
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => { setTimeout(resolve, 25); });
   }
 }
 

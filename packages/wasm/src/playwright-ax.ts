@@ -195,6 +195,8 @@ export interface AriaSnapshotOptions {
   root?: NodeHandle;
 }
 
+const indent = (depth: number): string => "  ".repeat(depth);
+
 export function ariaSnapshot(tree: AxTree, options: AriaSnapshotOptions = {}): string {
   const children = childrenByParent(tree);
   const roots: AxNode[] = [];
@@ -211,7 +213,6 @@ export function ariaSnapshot(tree: AxTree, options: AriaSnapshotOptions = {}): s
     roots.push(...tree.nodes.filter((node) => node.parent === undefined));
   }
 
-  const indent = (depth: number): string => "  ".repeat(depth);
   const visit = (
     node: AxNode,
     depth: number,

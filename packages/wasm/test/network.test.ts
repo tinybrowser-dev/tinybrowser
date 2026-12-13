@@ -43,7 +43,7 @@ function abortingFetch(): FetchLike {
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 1));
+    await new Promise((resolve) => { setTimeout(resolve, 1); });
   }
   throw new Error("condition was not met");
 }
@@ -573,7 +573,7 @@ describe("host bridge", () => {
     bridge.cancelFetch(6n);
     expect(cancelled).toBe(6n);
     expect(bridge.inFlightFor(10n)).toBe(0);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => { setTimeout(resolve, 5); });
     expect(module.state.completions).toEqual([]);
   });
 
@@ -596,7 +596,7 @@ describe("host bridge", () => {
 
     bridge.startFetch(makeRequest({ id: 9n, owner: 13n }));
     bridge.cancelFetch(9n);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => { setTimeout(resolve, 5); });
     expect(errors).toEqual([]);
     expect(module.state.completions).toEqual([]);
   });

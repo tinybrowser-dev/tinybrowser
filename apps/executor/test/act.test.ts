@@ -131,7 +131,7 @@ async function startServer(): Promise<LiveServer> {
     baseUrl: `http://127.0.0.1:${address.port}`,
     close: async () => {
       server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => { server.close(() => resolve()); });
     },
   };
 }

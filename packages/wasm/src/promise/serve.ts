@@ -3,6 +3,8 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
+import type { createServer } from "node:http";
+import type * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 
 import type { CdpServeTarget } from "../serve-cdp.js";
 import { layerCdpRoutes } from "../serve-cdp.js";
@@ -69,8 +71,8 @@ function resolveMaxMessageBytes(options: ServeOptions): number {
 }
 
 interface NodePlatform {
-  readonly createServer: typeof import("node:http").createServer;
-  readonly nodeHttpServer: typeof import("@effect/platform-node/NodeHttpServer");
+  readonly createServer: typeof createServer;
+  readonly nodeHttpServer: typeof NodeHttpServer;
 }
 
 async function loadNodePlatform(): Promise<NodePlatform> {

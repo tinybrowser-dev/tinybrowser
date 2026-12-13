@@ -668,7 +668,7 @@ export type CoreModuleLoader = (
 
 export type Instantiate = (
   getCoreModule: CoreModuleLoader,
-  imports: any,
+  imports: WebAssembly.Imports,
 ) => EngineExports | Promise<EngineExports>;
 
 export type SameSitePolicy = "Strict" | "Lax" | "None";

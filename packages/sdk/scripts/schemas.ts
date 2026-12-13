@@ -3,6 +3,10 @@ import { Codegen, Schema, SchemaRepresentation } from "effect"
 import { docOf, resolveRef } from './protocol.ts';
 import type { Domain, Names, ProtocolNode, ProtocolType } from './protocol.ts';
 
+function commandDomains(domains: ReadonlyArray<Domain>): ReadonlyArray<Domain> {
+  return domains.filter((domain) => domain.commands.length > 0)
+}
+
 interface Root {
   readonly name: string
   readonly node: {
@@ -165,8 +169,9 @@ function emitClient(domains: ReadonlyArray<Domain>, names: Names): string {
       eventEntries.push(`  "${domain.name}.${event.name}": ${paramsName}`)
     }
   }
-  sections.push(`export interface CdpEventMap {\n${eventEntries.join("\n")}\n}`, `export type CdpEventName = keyof CdpEventMap`)
   sections.push(
+    `export interface CdpEventMap {\n${eventEntries.join("\n")}\n}`,
+    `export type CdpEventName = keyof CdpEventMap`,
     `const eventSchemas: { readonly [Name in CdpEventName]: Schema.Decoder<CdpEventMap[Name]> } = {\n${eventEntries.join(",\n")},\n}`,
   )
 
@@ -178,9 +183,9 @@ function emitClient(domains: ReadonlyArray<Domain>, names: Names): string {
   }
 
   const interfaceMembers = [
-    ...domains
-      .filter((domain) => domain.commands.length > 0)
-      .map((domain) => `  readonly ${domain.name}: ${domain.name}Client`),
+    ...commandDomains(domains).map(
+      (domain) => `  readonly ${domain.name}: ${domain.name}Client`,
+    ),
     "  events<Name extends CdpEventName>(name: Name): Stream.Stream<CdpEventMap[Name], CdpError>",
     "  session(sessionId: string): Interface",
     "  close(): Effect.Effect<void>",
@@ -200,9 +205,9 @@ function emitClient(domains: ReadonlyArray<Domain>, names: Names): string {
       ),
     )`
   const clientMembers = [
-    ...domains
-      .filter((domain) => domain.commands.length > 0)
-      .map((domain) => `  ${domain.name}: make${domain.name}Client(runtime, sessionId)`),
+    ...commandDomains(domains).map(
+      (domain) => `  ${domain.name}: make${domain.name}Client(runtime, sessionId)`,
+    ),
     eventsMember,
     "  session: (next) => makeCdpClient(runtime, next)",
     "  close: () => runtime.close",
@@ -298,7 +303,7 @@ export function emitEffectModule(
   const header = [
     "import * as Effect from \"effect/Effect\"",
     "import * as Stream from \"effect/Stream\"",
-    "import { CdpError } from \"../errors.ts\"",
+    "import type { CdpError } from \"../errors.ts\"",
     "import { decodeCdpResult, type CdpRuntimeService } from \"../cdp-runtime.ts\"",
   ].join("\n")
   return `${header}\n${injectDocs(module.print(), roots)}\n${emitClient(domains, names)}`
@@ -331,9 +336,7 @@ export function emitPromiseModule(
     sections.push(`export interface ${domain.name}Client {\n${methods.join("\n\n")}\n}`)
   }
 
-  const makers = domains
-    .filter((domain) => domain.commands.length > 0)
-    .map((domain) => {
+  const makers = commandDomains(domains).map((domain) => {
       const methods = domain.commands.map((command) => {
         const paramsName = names.commandParams.get(`${domain.name}.${command.name}`)
         if (paramsName === undefined) {
@@ -361,9 +364,9 @@ ${methods.join(",\n")},
   sections.push(...makers)
 
   const interfaceMembers = [
-    ...domains
-      .filter((domain) => domain.commands.length > 0)
-      .map((domain) => `  readonly ${domain.name}: ${domain.name}Client`),
+    ...commandDomains(domains).map(
+      (domain) => `  readonly ${domain.name}: ${domain.name}Client`,
+    ),
     "  events<Name extends Generated.CdpEventName>(name: Name): AsyncIterable<Generated.CdpEventMap[Name]>",
     "  session(sessionId: string): Interface",
     "  close(): Promise<void>",
@@ -372,9 +375,9 @@ ${methods.join(",\n")},
   sections.push(`export interface Interface {\n${interfaceMembers.join("\n")}\n}`)
 
   const clientMembers = [
-    ...domains
-      .filter((domain) => domain.commands.length > 0)
-      .map((domain) => `  ${domain.name}: make${domain.name}Client(client.${domain.name}, state)`),
+    ...commandDomains(domains).map(
+      (domain) => `  ${domain.name}: make${domain.name}Client(client.${domain.name}, state)`,
+    ),
     "  events: (name) => Stream.toAsyncIterable(client.events(name))",
     "  session: (sessionId) => makeClientWithState(client.session(sessionId), state)",
     "  close: () => closeState(state)",

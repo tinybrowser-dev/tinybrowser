@@ -164,14 +164,15 @@ function renderSegments(segments: readonly InlineSegment[]): string {
   return segments.map(renderSegment).join("").replaceAll(/\s+/g, " ").trim();
 }
 
+const cell = (value: string | undefined): string =>
+  (value ?? "").replaceAll('|', String.raw`\|`).replaceAll(/\s+/g, " ").trim();
+
 function renderTable(headers: readonly string[], rows: readonly string[][]): string {
   const columns = Math.max(
     headers.length,
     rows.reduce((width, row) => Math.max(width, row.length), 0),
   );
   if (columns === 0) return "";
-  const cell = (value: string | undefined): string =>
-    (value ?? "").replaceAll('|', String.raw`\|`).replaceAll(/\s+/g, " ").trim();
   const header =
     headers.length === 0
       ? `| ${Array.from({ length: columns }, () => "").join(" | ")} |`

@@ -2,7 +2,7 @@
 
 import * as Effect from "effect/Effect"
 import * as Stream from "effect/Stream"
-import { CdpError } from "../errors.ts"
+import type { CdpError } from "../errors.ts"
 import { decodeCdpResult, type CdpRuntimeService } from "../cdp-runtime.ts"
 import * as Schema from "effect/Schema"
 

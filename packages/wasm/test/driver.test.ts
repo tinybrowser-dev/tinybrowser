@@ -25,7 +25,7 @@ import { createMockModule, MockTab } from "./mock-engine";
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 1));
+    await new Promise((resolve) => { setTimeout(resolve, 1); });
   }
   throw new Error("condition was not met");
 }
@@ -987,30 +987,30 @@ describe("driver time zone", () => {
   });
 });
 
+function nodeStateFixture() {
+  return {
+    nodeType: 1,
+    tagName: "INPUT",
+    namespace: "http://www.w3.org/1999/xhtml",
+    connected: true,
+    inShadowTree: false,
+    hasShadowRoot: false,
+    visible: true,
+    enabled: true,
+    editable: true,
+    focusable: true,
+    focused: false,
+    value: "hello",
+    invalid: false,
+  };
+}
+
 describe("driver 0.9.0 surface", () => {
   const handle: NodeHandle = {
     frame: 0n,
     node: 7n,
     documentGeneration: 1n,
   };
-
-  function nodeStateFixture() {
-    return {
-      nodeType: 1,
-      tagName: "INPUT",
-      namespace: "http://www.w3.org/1999/xhtml",
-      connected: true,
-      inShadowTree: false,
-      hasShadowRoot: false,
-      visible: true,
-      enabled: true,
-      editable: true,
-      focusable: true,
-      focused: false,
-      value: "hello",
-      invalid: false,
-    };
-  }
 
   test("routes prompts through the global, context, and tab handlers", async () => {
     const seen: string[] = [];

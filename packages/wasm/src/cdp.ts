@@ -149,7 +149,7 @@ export class CdpAdapter implements CdpCoreAdapter {
 
   httpList(webSocketHost: string): readonly unknown[] {
     this.#assertLive();
-    return JSON.parse(this.#engine.cdpJsonList(webSocketHost));
+    return JSON.parse(this.#engine.cdpJsonList(webSocketHost)) as readonly unknown[];
   }
 
   httpProtocol(): unknown {

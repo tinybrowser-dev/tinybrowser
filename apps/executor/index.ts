@@ -11,6 +11,7 @@ import {
   router,
   string,
 } from "apps";
+import type { JsonValue } from "apps";
 import { parseStorageState, parseTabState } from '@tinybrowser/wasm';
 import type { NavigationResult, TabState } from '@tinybrowser/wasm';
 
@@ -859,6 +860,30 @@ const snapshot = mutation(
   },
 );
 
+function runExtract(
+  tab: Parameters<typeof extractStructured>[0],
+  statusCode: number | undefined,
+) {
+  const structured = extractStructured(tab);
+  return {
+    url: tab.url(),
+    title: tab.title(),
+    ...(statusCode === undefined ? {} : { statusCode }),
+    jsonLd: structured.jsonLd.map((entry) => structuredClone(entry) as JsonValue),
+    meta: structured.meta,
+    openGraph: structured.openGraph,
+    twitter: structured.twitter,
+    ...(structured.canonical === undefined
+      ? {}
+      : { canonical: structured.canonical }),
+    headings: structured.headings,
+    links: structured.links,
+    linksTruncated: structured.linksTruncated,
+    forms: structured.forms,
+    tables: structured.tables,
+  };
+}
+
 const extract = mutation(
   {
     description:
@@ -875,28 +900,6 @@ const extract = mutation(
     output: extractOutput,
   },
   async (ctx, input) => {
-    const run = (tab: Parameters<typeof extractStructured>[0], statusCode: number | undefined) => {
-      const structured = extractStructured(tab);
-      return {
-        url: tab.url(),
-        title: tab.title(),
-        ...(statusCode === undefined ? {} : { statusCode }),
-        jsonLd: structured.jsonLd.map((entry) =>
-          JSON.parse(JSON.stringify(entry)),
-        ),
-        meta: structured.meta,
-        openGraph: structured.openGraph,
-        twitter: structured.twitter,
-        ...(structured.canonical === undefined
-          ? {}
-          : { canonical: structured.canonical }),
-        headings: structured.headings,
-        links: structured.links,
-        linksTruncated: structured.linksTruncated,
-        forms: structured.forms,
-        tables: structured.tables,
-      };
-    };
     if (input.sessionId === undefined) {
       if (input.url === undefined) {
         throw new Error("extract needs url when sessionId is omitted");
@@ -909,7 +912,7 @@ const extract = mutation(
             url,
             navigationOptions(input, ctx.signal),
           );
-          return run(tab, ensureNavigation(result));
+          return runExtract(tab, ensureNavigation(result));
         },
       });
     }
@@ -932,7 +935,7 @@ const extract = mutation(
                   navigationOptions(input, ctx.signal),
                 ),
               );
-        return run(session.tab, statusCode);
+        return runExtract(session.tab, statusCode);
       },
     );
   },

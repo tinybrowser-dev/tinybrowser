@@ -11,7 +11,7 @@ import type { BidiInterface as PromiseInterface } from "../src/promise/generated
 import { makeFakeSocket } from './fake-socket.ts';
 import type { FakeSocket } from './fake-socket.ts';
 
-const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+const tick = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); })
 
 interface Write {
   readonly id: number

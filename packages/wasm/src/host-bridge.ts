@@ -11,8 +11,8 @@ import type {
 } from "./types.js";
 
 export interface HostBridgeOptions {
-  exchange(request: FetchRequest): Promise<FetchOutcome>;
-  cancelExchange(requestId: bigint): void;
+  exchange: (request: FetchRequest) => Promise<FetchOutcome>;
+  cancelExchange: (requestId: bigint) => void;
   onWake?: (owner: bigint) => void;
   onError?: (error: unknown) => void;
 }

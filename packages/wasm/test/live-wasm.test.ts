@@ -472,7 +472,7 @@ async function startLiveServer(): Promise<LiveServer> {
       for (const response of [...hangingResponses]) response.destroy();
       hangingResponses.clear();
       server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => { server.close(() => resolve()); });
     },
   };
 }
@@ -514,7 +514,7 @@ async function stepUntil(
   for (let attempt = 0; attempt < attempts && !done(value); attempt += 1) {
     tab.step();
     value = tab.evaluate(expression);
-    if (!done(value)) await new Promise((resolve) => setTimeout(resolve, 1));
+    if (!done(value)) await new Promise((resolve) => { setTimeout(resolve, 1); });
   }
   return value;
 }
@@ -525,7 +525,7 @@ async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<voi
     if (performance.now() >= deadline) {
       throw new Error(`condition not met within ${timeoutMs}ms`);
     }
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => { setTimeout(resolve, 5); });
   }
 }
 
@@ -544,7 +544,7 @@ async function collectEvents(
     const step = tab.step();
     events.push(...step.events);
     if (step.settled && step.delayMs === null) break;
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    await new Promise((resolve) => { setTimeout(resolve, 2); });
   }
   return events;
 }
@@ -3241,7 +3241,7 @@ async function waitForListening(port: number, timeoutMs: number): Promise<void> 
     if (performance.now() >= deadline) {
       throw new Error(`the browse relay never listened on ${port}`);
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
   }
 }
 
@@ -3543,7 +3543,7 @@ async function pollMcp<T>(
     } catch (error) {
       failure = error;
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
   }
   throw new Error(
     `timed out waiting for ${label}: ${failure === undefined ? JSON.stringify(last) : String(failure)}`,
@@ -3641,14 +3641,14 @@ describe("live Wasm OpenCode Browse", () => {
             );
           }
           browser.step();
-          await new Promise((resolve) => setTimeout(resolve, 5));
+          await new Promise((resolve) => { setTimeout(resolve, 5); });
         }
 
         pumping = true;
         pumpTask = (async () => {
           while (pumping && browser !== undefined) {
             browser.step();
-            await new Promise((resolve) => setTimeout(resolve, 5));
+            await new Promise((resolve) => { setTimeout(resolve, 5); });
           }
         })();
 

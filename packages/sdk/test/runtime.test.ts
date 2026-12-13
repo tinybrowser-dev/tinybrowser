@@ -11,7 +11,7 @@ import type { Interface as PromiseInterface } from "../src/promise/generated/cdp
 import { makeFakeSocket } from './fake-socket.ts';
 import type { FakeSocket } from './fake-socket.ts';
 
-const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+const tick = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); })
 
 function withEffectClient(
   run: (client: Interface, fake: FakeSocket) => Effect.Effect<void, CdpError>,

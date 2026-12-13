@@ -674,10 +674,12 @@ function effectClient(protocol: BidiProtocol): string {
     return `  ${JSON.stringify(event.method)}: ${params}`
   })
   const sections: string[] = []
-  sections.push(`export interface BidiEventMap {\n${eventEntries.join("\n")}\n}`, "export type BidiEventName = keyof BidiEventMap")
   sections.push(
+    `export interface BidiEventMap {\n${eventEntries.join("\n")}\n}`,
+    "export type BidiEventName = keyof BidiEventMap",
     `const eventSchemas: { readonly [Name in BidiEventName]: Schema.Decoder<BidiEventMap[Name]> } = {\n${eventEntries.join(",\n")},\n}`,
-   ...effectClientInterface(protocol))
+    ...effectClientInterface(protocol),
+  )
   const interfaceMembers = [
     ...modules(protocol.commands).map(
       (group) => `  readonly ${moduleProperty(group.module)}: ${clientName(group.module)}`,
@@ -759,7 +761,7 @@ export function emitBidiErrorModule(protocol: BidiProtocol): string {
   })
   return [
     "import * as Schema from \"effect/Schema\"",
-    "import { BidiTransportError } from \"../errors.ts\"",
+    "import type { BidiTransportError } from \"../errors.ts\"",
     "",
     ...classes,
     "",

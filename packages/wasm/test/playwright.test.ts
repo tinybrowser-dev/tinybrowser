@@ -861,6 +861,11 @@ class FakeTab implements RawTab {
         if (active !== null) this.#insertText(active, event.val);
         break;
       }
+      case "touch-start":
+      case "touch-move":
+      case "touch-end":
+      case "touch-cancel":
+        break;
     }
   }
 
@@ -2006,7 +2011,7 @@ describe("playwright evaluate", () => {
     const { page } = await createPage();
     expect(
       await page.evaluate(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 1));
+        await new Promise((resolve) => { setTimeout(resolve, 1); });
         return 42;
       }),
     ).toBe(42);

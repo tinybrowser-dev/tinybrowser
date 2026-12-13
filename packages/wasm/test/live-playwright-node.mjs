@@ -222,7 +222,7 @@ async function startLiveServer() {
     response.writeHead(404, { "content-type": "text/plain" });
     response.end("not found");
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => { server.listen(0, "127.0.0.1", resolve); });
   const address = server.address();
   if (address === null || typeof address === "string") {
     throw new Error("live server did not bind a TCP port");
@@ -232,7 +232,7 @@ async function startLiveServer() {
     baseUrl: `http://127.0.0.1:${address.port}`,
     close: async () => {
       server.closeAllConnections();
-      await new Promise((resolve) => server.close(() => resolve()));
+      await new Promise((resolve) => { server.close(() => resolve()); });
     },
   };
 }
