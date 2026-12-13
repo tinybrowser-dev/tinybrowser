@@ -305,8 +305,13 @@ runs the file once. A file past its own wall-clock budget
 that goes through the normal retry, expectation, and history path. INFRA is
 never a regression and never a fix. A chunk with more than `WPT_MAX_INFRA` (25)
 INFRA results fails its job with the count and three example files per cause.
-`wpt: score & publish` uploads `regressions.json` as the `wpt-regressions`
-artifact.
+`wpt: score & publish` uploads the regression report on every run, pull
+requests included, as the `wpt-regressions-report` artifact: `report.txt` (the
+same text as the run summary) and `regressions.json` (the diff against the
+published history). Read it with
+`gh run download <run id> -n wpt-regressions-report`. On `main` pushes it also
+uploads the published `regressions.json` as the `wpt-regressions` artifact,
+which `wpt-recheck.yml` reads.
 
 `.github/workflows/wpt-recheck.yml` runs after every `main` WPT run, cancelled
 ones included, and maintains exactly one issue labelled `wpt-regression`,

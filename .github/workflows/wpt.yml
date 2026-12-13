@@ -557,9 +557,12 @@ jobs:
           publish_status=$?
           set -e
           report=""
+          mkdir -p wpt-regressions
           if [[ "$publish_status" -eq 0 ]]; then
             report="$(python3 tools/wpt/cli.py summary --data "$scratch" 2>&1)"
+            cp "$scratch/regressions.json" wpt-regressions/regressions.json
           fi
+          printf '%s\n%s\n' "$publish" "$report" > wpt-regressions/report.txt
           {
             echo
             echo "## WPT regressions (report only, not a check result)"
@@ -573,6 +576,13 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && hashFiles('wpt-regressions/report.txt') != '' }}
+        with:
+          name: wpt-regressions-report
+          path: wpt-regressions/
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/create-github-app-token@v3
         id: app-token
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
