@@ -757,9 +757,16 @@ def state_main(argv: list[str]) -> int:
     ns = parser.parse_args(argv)
     diff = json.loads(ns.diff.read_text(encoding="utf-8"))
     fixes = {failure["test"] for failure in diff.get("fixes") or []}
-    records = merge_issue_records(
-        read_state(ns.previous_state), records_from_diff(diff), fixes
-    )
+    if ns.previous_state.is_file():
+        previous = read_state(ns.previous_state)
+    else:
+        print(
+            f"regression-state: no carried records at {ns.previous_state}; "
+            "starting empty",
+            flush=True,
+        )
+        previous = {}
+    records = merge_issue_records(previous, records_from_diff(diff), fixes)
     write_state(ns.out, records)
     print(f"regression-state: {len(records)} open records", flush=True)
     return 0
@@ -1001,6 +1008,23 @@ def selftest() -> None:
         state_path = Path(directory) / "state.json"
         write_state(state_path, merged)
         assert read_state(state_path) == merged
+        diff_path = Path(directory) / "diff.json"
+        diff_path.write_text(json.dumps(diff), encoding="utf-8")
+        out_path = Path(directory) / "out.json"
+        assert (
+            state_main(
+                [
+                    "--diff",
+                    str(diff_path),
+                    "--previous-state",
+                    str(Path(directory) / "missing.json"),
+                    "--out",
+                    str(out_path),
+                ]
+            )
+            == 0
+        )
+        assert read_state(out_path) == records_from_diff(diff)
 
     assert (
         file_outcome(

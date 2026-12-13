@@ -271,6 +271,8 @@ older point then cannot show a fall that only changed the denominator.
 `regression-state` merges each run's verified regressions into
 `regressions-issue.json`, the open set the `wpt-regression` issue renders, so the
 carried state is a file in the results repo instead of a hidden issue body line.
+A missing file means no carried records, and the command says so before it
+starts from an empty set.
 
 ## CI workflows
 

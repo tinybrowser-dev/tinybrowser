@@ -444,7 +444,6 @@ jobs:
     if: ${{ !cancelled() && needs.wpt-harness.result != 'skipped' }}
     permissions:
       contents: read
-      issues: read
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -598,8 +597,6 @@ jobs:
         if: ${{ steps.app-token.outcome == 'success' }}
         env:
           TOKEN: ${{ steps.app-token.outputs.token }}
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [[ ! -f run.json ]]; then
@@ -615,22 +612,10 @@ jobs:
             results
           python3 tools/wpt/cli.py publish \
             --record run.json --data results --sha "$GITHUB_SHA"
-          state=results/regressions-issue.json
-          previous="$state"
-          if [[ ! -f "$state" ]]; then
-            regression_number="$(gh issue list --repo "$REPO" --label wpt-regression --state open --limit 1 --json number --jq '.[0].number // empty' 2>/dev/null || true)"
-            if [[ -n "$regression_number" ]] \
-              && gh issue view "$regression_number" --repo "$REPO" --json body --jq .body > previous-issue.md 2>/dev/null; then
-              sed -n 's/^<!-- wpt-regression-data \(.*\) -->$/\1/p' previous-issue.md > previous-state.json
-              if [[ -s previous-state.json ]]; then
-                previous=previous-state.json
-              fi
-            fi
-          fi
           python3 tools/wpt/cli.py regression-state \
             --diff results/regressions.json \
-            --previous-state "$previous" \
-            --out "$state"
+            --previous-state results/regressions-issue.json \
+            --out results/regressions-issue.json
           python3 tools/wpt/cli.py summary --data results >> "$GITHUB_STEP_SUMMARY"
           cd results
           if [[ -z "$(git status --porcelain)" ]]; then
