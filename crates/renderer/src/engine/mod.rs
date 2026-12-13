@@ -2289,20 +2289,13 @@ impl Engine {
         }
     }
 
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a dispatched extension task restarts the browser's idle timer
-    pub fn service_worker_extension_dispatched(&self, worker: u64) {
-        self.runtime
-            .services
-            .service_worker_extension_dispatched(worker);
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state and pushes typed events back to every context of the extension, per extension; the service workers that accepted the event are reported so the browser can restart the idle timer.
+    // https://developer.chrome.com/docs/extensions/reference/api — the browser owns extension state and pushes typed events back to every context of the extension, per extension. A worker reports the event when its event loop dispatches it, so a queued task keeps the worker alive meanwhile.
     pub fn receive_extension_event(
         &mut self,
         extension: &::extensions::ExtensionId,
         frame: Option<FrameId>,
         event: &crate::ExtensionApiEvent,
-    ) -> Vec<u64> {
+    ) {
         // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a message addressed to one frame reaches only that frame's document.
         for (id, document) in &mut self.frames {
             if frame.is_some_and(|frame| frame != *id) {
@@ -2311,22 +2304,14 @@ impl Engine {
             document.push_extension_event(*extension, event.clone());
         }
         // https://developer.chrome.com/docs/extensions/reference/api — a service worker assignment hosts only its own worker, so the typed event reaches that global alone.
-        let workers: Vec<(u64, crate::worker::WorkerId)> = self
-            .service_workers
-            .iter()
-            .map(|(worker, local)| (*worker, *local))
-            .collect();
-        let mut dispatched = Vec::new();
-        for (worker, local) in workers {
-            let sent = self.runtime.worker_dir.send(
+        let workers: Vec<crate::worker::WorkerId> =
+            self.service_workers.values().copied().collect();
+        for local in workers {
+            let _sent = self.runtime.worker_dir.send(
                 local,
                 crate::worker::WorkerCommand::ExtensionEvent(Box::new(event.clone())),
             );
-            if sent {
-                dispatched.push(worker);
-            }
         }
-        dispatched
     }
 
     fn drain_storage_events(&mut self) {

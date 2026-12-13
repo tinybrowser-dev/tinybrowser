@@ -1509,6 +1509,8 @@ enum WorkerScript {
 
 struct Worker {
     id: WorkerId,
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a service worker reports each extension event when its event loop dispatches it, keyed by the browser's worker id
+    service_worker_id: Option<u64>,
     parent: FrameId,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-workers-and-the-sharedworkerglobalscope-interface
     shared: bool,
@@ -1529,6 +1531,46 @@ struct Worker {
     websockets: Vec<crate::protocol::WebSocketId>,
     waiters: Vec<(u64, crate::protocol::ScriptSource)>,
     closed: bool,
+}
+
+fn initialize_worker_world(
+    world: &Rc<RefCell<World>>,
+    created: &CreatedWorker,
+    own_embedder_policy: Option<crate::protocol::CrossOriginEmbedderPolicy>,
+    response_csp: crate::csp::List,
+) {
+    let world = world.borrow();
+    let mut doc = world.doc_mut();
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
+    doc.origin = created.worker_origin.clone();
+    doc.top_level = Some(if created.url.scheme() == "data" {
+        created.worker_origin.clone()
+    } else {
+        created.top_level.clone()
+    });
+    doc.policy = created.policy.clone();
+    // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+    doc.state.bypass_csp = created.csp == CspEnforcement::Bypassed;
+    doc.policy.csp = match created.csp {
+        CspEnforcement::Enforced => response_csp,
+        CspEnforcement::Bypassed => crate::csp::List::empty(),
+    };
+    doc.state.worker_owner_csp = Some(created.policy.csp.clone());
+    if let Some(compatible) = own_embedder_policy {
+        doc.policy.cross_origin_embedder_policy = compatible;
+    }
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
+    doc.policy.cross_origin_isolated =
+        doc.policy.cross_origin_isolated && doc.policy.cross_origin_embedder_policy.compatible();
+    doc.sandbox = created.sandbox;
+    doc.referrer_url = created.referrer_url.clone();
+    doc.document_referrer = Some(created.referrer_url.clone());
+    doc.same_site_cookie_policy = created.same_site_cookies;
+    // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+    if created.module {
+        doc.state.module_client_origin = Some(created.origin.clone());
+        doc.state.module_credentials = Some(created.credentials);
+    }
 }
 
 fn worker_task_sink(
@@ -1592,40 +1634,7 @@ impl Worker {
             )
         };
         let world = Rc::new(RefCell::new(world));
-        {
-            let world = world.borrow();
-            let mut doc = world.doc_mut();
-            // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
-            doc.origin = created.worker_origin.clone();
-            doc.top_level = Some(if created.url.scheme() == "data" {
-                created.worker_origin.clone()
-            } else {
-                created.top_level.clone()
-            });
-            doc.policy = created.policy.clone();
-            // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-            doc.state.bypass_csp = created.csp == CspEnforcement::Bypassed;
-            doc.policy.csp = match created.csp {
-                CspEnforcement::Enforced => response_csp,
-                CspEnforcement::Bypassed => crate::csp::List::empty(),
-            };
-            doc.state.worker_owner_csp = Some(created.policy.csp.clone());
-            if let Some(compatible) = own_embedder_policy {
-                doc.policy.cross_origin_embedder_policy = compatible;
-            }
-            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
-            doc.policy.cross_origin_isolated = doc.policy.cross_origin_isolated
-                && doc.policy.cross_origin_embedder_policy.compatible();
-            doc.sandbox = created.sandbox;
-            doc.referrer_url = created.referrer_url.clone();
-            doc.document_referrer = Some(created.referrer_url.clone());
-            doc.same_site_cookie_policy = created.same_site_cookies;
-            // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-            if created.module {
-                doc.state.module_client_origin = Some(created.origin.clone());
-                doc.state.module_credentials = Some(created.credentials);
-            }
-        }
+        initialize_worker_world(&world, created, own_embedder_policy, response_csp);
         let tasks = crate::task_queue::TaskQueue::default();
         world
             .borrow_mut()
@@ -1637,8 +1646,13 @@ impl Worker {
             Arc::clone(&state.terminate),
         )
         .map_err(|_| ())?;
+        let service_worker_id = created
+            .service_worker
+            .as_ref()
+            .map(|context| context.worker);
         Ok(Self {
             id,
+            service_worker_id,
             parent: created.parent,
             shared: created.shared,
             url: worker_url,
@@ -1984,6 +1998,13 @@ impl Worker {
                 }
             }
             WorkerTask::Extension(event) => {
+                if let Some(worker) = self.service_worker_id {
+                    self.world
+                        .borrow()
+                        .runtime
+                        .services
+                        .service_worker_extension_dispatched(worker);
+                }
                 if let Err(error) = self.js.deliver_extension_event(&event) {
                     self.report_error(&error);
                 }

@@ -3460,6 +3460,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .expect("page script");
 }
 
+fn write_busy_alarm_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Busy Alarm Extension", "version": "1.0",
+            "permissions": ["storage", "alarms"],
+            "background": {"service_worker": "worker.js"}}"#,
+    )
+    .expect("manifest");
+    // https://developer.chrome.com/docs/extensions/reference/api/alarms — the alarm becomes due while the message handler still blocks the worker's event loop
+    std::fs::write(
+        root.join("worker.js"),
+        br"chrome.runtime.onInstalled.addListener(() => {
+  chrome.storage.local.set({installed: 1});
+});
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.action !== 'busy') return false;
+  chrome.alarms.create('busy', {when: Date.now() + 100});
+  const end = Date.now() + 600;
+  while (Date.now() < end) {}
+  sendResponse({done: true});
+  return true;
+});
+chrome.alarms.onAlarm.addListener((alarm) => {
+  chrome.storage.local.get({alarms: 0}).then(value =>
+    chrome.storage.local.set({alarms: value.alarms + 1, lastAlarm: alarm.name}));
+});",
+    )
+    .expect("worker");
+    std::fs::write(
+        root.join("page.html"),
+        b"<!doctype html><title>busy alarm page</title>",
+    )
+    .expect("page");
+}
+
 fn write_import_scripts_extension(root: &Path) {
     std::fs::create_dir_all(root).expect("extension dir");
     std::fs::write(
@@ -3669,6 +3705,66 @@ fn the_background_service_worker_runs_answers_messages_and_restarts() {
             (startups["startups"] == json!(1)).then_some(())
         },
     );
+}
+
+// https://developer.chrome.com/blog/longer-esw-lifetimes — the idle timeout does not occur while an event is pending, so an alarm queued behind a busy event still reaches the listener
+#[test]
+fn an_alarm_queued_for_a_busy_worker_is_not_lost_to_the_idle_stop() {
+    let mut fixture = Fixture::new("tinybrowser-extension-busy-alarm");
+    let root = fixture.data().join("busy-alarm-extension");
+    write_busy_alarm_extension(&root);
+    fixture.spawn_daemon_args(
+        &["--extension-test-api"],
+        &[("TINYBROWSER_SERVICE_WORKER_IDLE_MS", "300")],
+    );
+    let _ = fixture.wait_json();
+    let id = cli_stdout(&run_cli(
+        &fixture,
+        &[
+            "extension",
+            "install",
+            "--path",
+            root.to_str().expect("utf8 path"),
+            "--grant-declared",
+        ],
+    ));
+    let mut client = fixture.connect();
+    let session = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    test_support::wait_until("the worker to install", Duration::from_secs(10), || {
+        let installed = evaluate(
+            &mut client,
+            &session,
+            "chrome.storage.local.get({installed: 0})",
+        );
+        (installed["installed"] == json!(1)).then_some(())
+    });
+    evaluate(
+        &mut client,
+        &session,
+        "void chrome.runtime.sendMessage({action: 'busy'}).catch(() => {});",
+    );
+    test_support::wait_until(
+        "the alarm queued behind the busy worker to run",
+        Duration::from_secs(10),
+        || {
+            let alarms = evaluate(
+                &mut client,
+                &session,
+                "chrome.storage.local.get({alarms: 0, lastAlarm: null})",
+            );
+            (alarms["alarms"] == json!(1)).then(|| {
+                assert_eq!(alarms["lastAlarm"], json!("busy"));
+            })
+        },
+    );
+
+    drop(client);
+    let stopped = run_cli(&fixture, &["daemon", "stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
 }
 
 const CONTENT_START_SCRIPT: &str = r"(() => {

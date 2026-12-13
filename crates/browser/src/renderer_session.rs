@@ -1206,9 +1206,7 @@ impl Session {
         let Some(engine) = self.engines.get_mut(&target) else {
             return;
         };
-        for worker in engine.receive_extension_event(extension, frame, event) {
-            engine.service_worker_extension_dispatched(worker);
-        }
+        engine.receive_extension_event(extension, frame, event);
     }
 }
 
