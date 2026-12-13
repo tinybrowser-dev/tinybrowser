@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "base64",
  "bytes",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "cdp"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "base64",
  "browser",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "cookies"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "dial"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "base64",
  "bytes",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "dnr"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "cookies",
  "extensions",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "dom"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "blitz-dom",
  "blitz-html",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "enumerated"
-version = "0.0.20"
+version = "0.0.21"
 
 [[package]]
 name = "enumflags2"
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "extensions"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "base64",
  "crc32fast",
@@ -2095,7 +2095,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logging"
-version = "0.0.20"
+version = "0.0.21"
 
 [[package]]
 name = "macro-string"
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "async-compression",
  "base64",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "renderer"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "anyrender",
  "anyrender_svg",
@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "rt"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "tokio",
 ]
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "secure-context"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "url",
 ]
@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "base64",
  "bytes",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "service-workers"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "serde",
  "serde_json",
@@ -4028,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "tokio",
 ]
@@ -4101,7 +4101,7 @@ dependencies = [
 
 [[package]]
 name = "tinybrowser"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "base64",
  "browser",
@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "tinybrowser-wasm"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "base64",
  "browser",
@@ -4606,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "web-origin"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "url",
 ]
@@ -4635,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "webdriver"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "base64",
  "browser",
@@ -4656,7 +4656,7 @@ dependencies = [
 
 [[package]]
 name = "webidl-bindgen"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -4672,7 +4672,7 @@ dependencies = [
 
 [[package]]
 name = "webstorage"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "getrandom",
  "net",
@@ -4936,7 +4936,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-fast"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "rquickjs",
  "wpt-report",
@@ -4944,7 +4944,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-harness"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "browser",
  "bytes",
@@ -4963,7 +4963,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-report"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "flate2",
  "serde",

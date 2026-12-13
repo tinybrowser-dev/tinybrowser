@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "apps": "0.0.1-beta.148",
-    "@tinybrowser/wasm": "^0.0.20",
+    "@tinybrowser/wasm": "^0.0.21",
     "effect": "^4.2.1"
   },
   "devDependencies": {

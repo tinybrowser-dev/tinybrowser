@@ -141,6 +141,58 @@ console.log(await page.title())
 For WebDriver Classic, send `POST /session` to the same port. For BiDi, connect
 to `ws://127.0.0.1:<port>/session`.
 
+## Extensions
+
+tinybrowser runs Manifest V3 extensions. Install one into the profile from the
+Chrome Web Store, a `.crx` archive, or an unpacked directory, before or while
+the daemon runs. Nothing is granted implicitly: pass `--grant-declared` to grant
+what the manifest declares, or `--grant <PERM>` once per permission.
+
+```sh
+# uBlock Origin Lite
+tinybrowser extension install --web-store ddkjiahejlhfcafbddmgiahcphecmpfh --grant-declared
+tinybrowser extension list
+tinybrowser daemon start
+```
+
+Live tests in CI install uBlock Origin Lite (native and WebAssembly), OpenCode
+Browse (native), and Dark Reader (native) from the Web Store and drive them end
+to end.
+
+To pair [OpenCode Browse](https://chromewebstore.google.com/detail/mfnicocicmmlkpjnaffgihfjhdgjkdjg),
+install it, start the daemon, run `browse pair`, and open its pairing page with
+the code and relay port `browse pair` prints (`#` and `&` percent-encoded):
+
+```sh
+tinybrowser extension install --web-store mfnicocicmmlkpjnaffgihfjhdgjkdjg --grant-declared
+tinybrowser daemon start
+browse pair
+curl -X PUT "http://127.0.0.1:41234/json/new?chrome-extension://mfnicocicmmlkpjnaffgihfjhdgjkdjg/onboarding.html%23code=<CODE>%26port=19990"
+```
+
+`@tinybrowser/wasm` installs extensions from `.crx` bytes or an in-memory file
+map with `browser.installExtension`; see
+[packages/wasm/README.md](packages/wasm/README.md#extensions).
+
+## SDK
+
+`@tinybrowser/sdk` is a typed Chrome DevTools Protocol and WebDriver BiDi
+client, generated from the protocol files. The Effect API is at the package root
+and the Promise API at `@tinybrowser/sdk/promise`. It drives the daemon over a
+WebSocket and `@tinybrowser/wasm` over in-process sockets:
+
+```js
+import { Cdp } from "@tinybrowser/sdk/promise"
+
+const cdp = await Cdp.connect({ url: "ws://127.0.0.1:41234/devtools/page/<id>" })
+await cdp.Page.navigate({ url: "https://example.com" })
+const { result } = await cdp.Runtime.evaluate({ expression: "document.title", returnByValue: true })
+console.log(result.value)
+await cdp.close()
+```
+
+See [packages/sdk/README.md](packages/sdk/README.md).
+
 ## Source reference
 
 | Need                                                                   | File                                                                                    |
