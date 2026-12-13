@@ -179,6 +179,18 @@ export type {
   WebDriverOutbound,
 } from "./protocol.js";
 
+export { layerCdpRoutes } from "./serve-cdp.js";
+export type { CdpServeTarget } from "./serve-cdp.js";
+export {
+  DEFAULT_MAX_BODY_BYTES,
+  layerWebDriverRoutes,
+  WebDriverServing,
+} from "./serve-webdriver.js";
+export type {
+  WebDriverRoutesOptions,
+  WebDriverServeTarget,
+} from "./serve-webdriver.js";
+
 export { createMinimalWasi, WASI_IMPORT_NAMES, Wasi, WasiExitError } from "./wasi.js";
 export type {
   MinimalWasiOptions,

@@ -1,38 +1,41 @@
 // https://w3c.github.io/webdriver/#protocol
 // https://w3c.github.io/webdriver-bidi/#transport
 
-import { createServer } from "node:http";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import * as ByteSize from "effect/ByteSize";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
+import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as Response from "effect/http/HttpServerResponse";
+import * as HttpServer from "effect/http/HttpServer";
+import * as Layer from "effect/Layer";
+import type * as Scope from "effect/Scope";
+import type * as Socket from "effect/socket/Socket";
 
+import type { TinyBrowser } from "./driver.js";
+import type { WebDriverCoreAdapter } from "./protocol.js";
 import {
-  WebSocketPeer,
-  checkProtocolRequest,
-  formatAuthority,
   isJsonContentType,
-  readRequestBody,
-  refuseJsonSocket,
-  refuseTextSocket,
-  refuseUpgrade,
+  isWebSocketUpgrade,
+  jsonResponse,
+  protocolRejection,
   requestPath,
-  resolveServeOptions,
-  sendJson,
-  sendText,
-  switchingProtocols,
-  validateUpgrade,
-  webSocketAccept,
-} from "./node-protocol.ts";
-import type {
-  ServeProtocolOptions,
-  WebSocketPeerOptions,
-} from "./node-protocol.ts";
-import type { WebDriverCoreAdapter } from "./protocol.ts";
-import type { TinyBrowser } from "./driver.ts";
+  serverAddress,
+  textResponse,
+} from "./serve-request.js";
+import {
+  closeServeSink,
+  makeServeSink,
+  makeServeSocket,
+  offerServeFrame,
+  pipeServeSocket,
+  type ServeSink,
+} from "./serve-socket.js";
+import { stepLoop } from "./step-loop.js";
 
-export type {
-  ServeProtocolOptions,
-  WebSocketPeerOptions,
-} from "./node-protocol.ts";
 export type {
   WebDriverBidiClose,
   WebDriverBidiOutbound,
@@ -42,374 +45,312 @@ export type {
   WebDriverHttpReply,
   WebDriverHttpResult,
   WebDriverOutbound,
-} from "./protocol.ts";
+} from "./protocol.js";
 
 export type WebDriverServeTarget = WebDriverCoreAdapter | TinyBrowser;
 
-export interface WebDriverServerHandle {
-  readonly url: string;
-  readonly port: number;
-  close(): Promise<void>;
+export interface WebDriverRoutesOptions {
+  readonly maxBodyBytes?: number;
 }
 
-type BidiRoute =
-  | { readonly tag: "bidi"; readonly sessionId: string | undefined }
-  | { readonly tag: "missing" };
+export const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
-function matchBidiRoute(path: string): BidiRoute {
-  const segments = path.split("/").filter((segment) => segment.length > 0);
-  if (segments.length === 1 && segments[0] === "session") {
-    return { tag: "bidi", sessionId: undefined };
+const NO_CACHE: Readonly<Record<string, string>> = {
+  "cache-control": "no-cache",
+};
+
+export class WebDriverServing extends Context.Service<
+  WebDriverServing,
+  {
+    readonly stopped: Effect.Effect<void>;
   }
-  if (
-    segments.length === 2 &&
-    segments[0] === "session" &&
-    segments[1] !== undefined
-  ) {
-    return { tag: "bidi", sessionId: segments[1] };
-  }
-  return { tag: "missing" };
+>()("@tinybrowser/wasm/WebDriverServing") {}
+
+interface WebDriverReply {
+  readonly status: number;
+  readonly body: unknown;
 }
+
+interface WebDriverRouteState {
+  readonly core: WebDriverCoreAdapter;
+  readonly maxBodyBytes: number;
+  readonly sinks: Map<string, ServeSink>;
+  readonly pending: Map<string, Deferred.Deferred<WebDriverReply>>;
+  readonly wake: () => void;
+}
+
+type WebDriverHandler = (
+  request: HttpServerRequest.HttpServerRequest,
+) => Effect.Effect<
+  Response.HttpServerResponse,
+  never,
+  HttpServerRequest.HttpServerRequest | HttpRouter.RouteContext | Scope.Scope
+>;
 
 function isBodyMethod(method: string): boolean {
   return method === "POST" || method === "PUT" || method === "PATCH";
 }
 
-const NO_CACHE: Readonly<Record<string, string>> = {
-  "Cache-Control": "no-cache",
-};
-
-export async function serveWebDriver(
-  target: WebDriverServeTarget,
-  options: ServeProtocolOptions = {},
-): Promise<WebDriverServerHandle> {
-  const resolved = resolveServeOptions(options);
-  const peerOptions: WebSocketPeerOptions = {
-    maxFrameBytes: resolved.maxFrameBytes,
-    maxMessageBytes: resolved.maxMessageBytes,
+function internalError(): unknown {
+  return {
+    value: {
+      error: "unknown error",
+      message: "internal server error",
+      stacktrace: "",
+    },
   };
-  const peers = new Map<string, WebSocketPeer>();
-  const sockets = new Set<Socket>();
-  const pending = new Map<string, ServerResponse>();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let closing = false;
-  let closePromise: Promise<void> | null = null;
-  let unsubscribe: (() => void) | undefined;
+}
 
-  const server = createServer();
-
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => {
-      server.close();
-      reject(error);
-    };
-    server.once("error", onError);
-    server.listen(resolved.port, resolved.hostname, () => {
-      server.off("error", onError);
-      resolve();
-    });
-  });
-
-  const address = server.address();
-  if (address === null || typeof address === "string") {
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
-    throw new Error("serveWebDriver failed to read the bound address");
+function resolveMaxBodyBytes(options: WebDriverRoutesOptions): number {
+  const value = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new RangeError("maxBodyBytes must be a positive integer");
   }
-  const bound = address as AddressInfo;
-  const authority = formatAuthority(bound.address, bound.port);
-  let core: WebDriverCoreAdapter;
-  try {
-    core =
-      "handleHttp" in target
-        ? target
-        : target.createWebDriverAdapter(`ws://${authority}`);
-  } catch (error) {
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
-    throw error;
-  }
+  return value;
+}
 
-  const flush = (): void => {
-    for (const message of core.takeOutbound()) {
-      if (message.tag === "http") {
-        const response = pending.get(message.requestId);
-        if (response !== undefined) {
-          pending.delete(message.requestId);
-          if (!response.writableEnded && !response.destroyed) {
-            sendJson(
-              response,
-              message.status,
-              message.body,
-              NO_CACHE,
-            );
-          }
-        }
-        continue;
-      }
-      if (message.tag === "bidi-close") {
-        const peer = peers.get(message.connectionId);
-        if (peer !== undefined) {
-          peers.delete(message.connectionId);
-          peer.sendClose(1000);
-        }
-        continue;
-      }
-      peers.get(message.connectionId)?.sendText(message.text);
+function guarded(handler: WebDriverHandler): WebDriverHandler {
+  return (request) => {
+    const rejection = protocolRejection(request);
+    if (rejection !== null) {
+      return Effect.succeed(
+        textResponse(rejection.status, rejection.message, NO_CACHE),
+      );
     }
+    return handler(request);
   };
+}
 
-  const close = (): Promise<void> => {
-    if (closePromise !== null) return closePromise;
-    closing = true;
-    void unsubscribe?.();
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    for (const peer of peers.values()) peer.terminate();
-    peers.clear();
-    for (const socket of sockets) socket.destroy();
-    sockets.clear();
-    for (const response of pending.values()) response.destroy();
-    pending.clear();
-    core.dispose?.();
-    closePromise = new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      server.closeAllConnections();
-    });
-    return closePromise;
-  };
+type BodyRead =
+  | { readonly tag: "ok"; readonly body: string }
+  | { readonly tag: "too-large" }
+  | { readonly tag: "error" };
 
-  const schedule = (): void => {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    if (closing) return;
-    const deadline = core.nextDeadline();
-    if (deadline === null || !Number.isFinite(deadline)) return;
-    const delay = Math.max(
-      0,
-      Math.min(Math.trunc(deadline), 2_147_483_647),
-    );
-    timer = setTimeout(() => {
-      timer = null;
-      pump();
-    }, delay);
-    timer.unref();
-  };
+function isBodyTooLarge(error: {
+  readonly reason: { readonly _tag: string; readonly reason?: string | undefined };
+}): boolean {
+  return (
+    error.reason._tag === "RequestParseError" &&
+    error.reason.reason === "BodyTooLarge"
+  );
+}
 
-  const pump = (): void => {
-    if (closing) return;
-    core.step();
-    flush();
-    schedule();
-    if (core.shutdownRequested()) void close();
-  };
+function readBody(
+  request: HttpServerRequest.HttpServerRequest,
+  maxBodyBytes: number,
+): Effect.Effect<BodyRead> {
+  return request.text.pipe(
+    Effect.provideService(
+      HttpIncomingMessage.MaxBodySize,
+      ByteSize.bytes(maxBodyBytes),
+    ),
+    Effect.map((body): BodyRead => ({ tag: "ok", body })),
+    Effect.catch((error): Effect.Effect<BodyRead> =>
+      Effect.succeed({
+        tag: isBodyTooLarge(error) ? "too-large" : "error",
+      }),
+    ),
+  );
+}
 
-  unsubscribe = core.onWake?.(pump);
-
-  const openPeer = (
-    socket: Socket,
-    head: Buffer,
-    connectionId: string,
-  ): void => {
-    const peer = new WebSocketPeer(socket, peerOptions, {
-      onText: (text) => {
-        if (closing) return;
-        core.handleBidi(connectionId, text);
-        pump();
-      },
-      onClose: () => {
-        peers.delete(connectionId);
-        if (!closing) core.closeBidi(connectionId);
-        schedule();
-      },
-    });
-    peers.set(connectionId, peer);
-    pump();
-    peer.feed(head);
-  };
-
-  const upgradeBidi = (
-    request: IncomingMessage,
-    socket: Socket,
-    head: Buffer,
-    route: BidiRoute & { readonly tag: "bidi" },
-  ): void => {
-    if (
-      route.sessionId !== undefined &&
-      !core.hasSession(route.sessionId)
-    ) {
-      refuseJsonSocket(
-        socket,
+function serveBidi(
+  state: WebDriverRouteState,
+  request: HttpServerRequest.HttpServerRequest,
+  sessionId: string | undefined,
+): Effect.Effect<Response.HttpServerResponse, never, Scope.Scope> {
+  if (sessionId !== undefined && !state.core.hasSession(sessionId)) {
+    return Effect.succeed(
+      jsonResponse(
         404,
         {
           value: {
             error: "invalid session id",
-            message: route.sessionId,
+            message: sessionId,
             stacktrace: "",
           },
         },
         NO_CACHE,
-      );
-      return;
-    }
-    const validation = validateUpgrade(request);
-    if (validation.tag === "rejected") {
-      refuseUpgrade(socket, validation.rejection);
-      return;
-    }
-    const connectionId = core.openBidi(route.sessionId);
-    socket.setNoDelay(true);
-    socket.write(
-      switchingProtocols(webSocketAccept(validation.key)),
-      "utf8",
+      ),
     );
-    openPeer(socket, head, connectionId);
-  };
+  }
+  return Effect.gen(function* () {
+    const peer = yield* request.upgrade.pipe(
+      Effect.catchTag("HttpServerError", () => Effect.succeed(null)),
+    );
+    if (peer === null) {
+      return textResponse(500, "internal server error", NO_CACHE);
+    }
+    const connectionId = state.core.openBidi(sessionId);
+    const sink = yield* makeServeSink;
+    const bidi: Socket.Socket = makeServeSocket(sink, (text) => {
+      state.core.handleBidi(connectionId, text);
+      state.wake();
+    });
+    state.sinks.set(connectionId, sink);
+    yield* Effect.raceFirst(
+      pipeServeSocket(peer, bidi),
+      pipeServeSocket(bidi, peer),
+    ).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          state.sinks.delete(connectionId);
+          state.core.closeBidi(connectionId);
+        }),
+      ),
+    );
+    return Response.empty({ status: 101 });
+  });
+}
 
-  const handleRequest = async (
-    request: IncomingMessage,
-    response: ServerResponse,
-  ): Promise<void> => {
-    if (closing) {
-      sendText(response, 503, "server closing", NO_CACHE);
-      return;
-    }
-    const rejection = checkProtocolRequest(request);
-    if (rejection !== null) {
-      sendText(
-        response,
-        rejection.status,
-        rejection.message,
-        NO_CACHE,
+function classicHandler(state: WebDriverRouteState): WebDriverHandler {
+  return (request) => {
+    if (isWebSocketUpgrade(request)) {
+      return Effect.succeed(
+        textResponse(404, "unknown WebDriver BiDi endpoint", NO_CACHE),
       );
-      return;
     }
-    const method = request.method ?? "GET";
     if (
-      isBodyMethod(method) &&
+      isBodyMethod(request.method) &&
       request.headers["content-type"] !== undefined &&
       !isJsonContentType(request)
     ) {
-      sendText(
-        response,
-        415,
-        "Content-Type must be application/json",
-        NO_CACHE,
+      return Effect.succeed(
+        textResponse(415, "Content-Type must be application/json", NO_CACHE),
       );
-      return;
     }
-    const path = requestPath(request);
-    const read = await readRequestBody(request, resolved.maxBodyBytes);
-    if (read.tag === "too-large") {
-      sendText(response, 413, "request body too large", NO_CACHE);
-      return;
-    }
-    if (read.tag === "error") {
-      sendText(response, 400, "invalid request body", NO_CACHE);
-      return;
-    }
-    const body = read.body;
-    try {
-      const result = core.handleHttp(method, path, body);
+    return Effect.gen(function* () {
+      const read = yield* readBody(request, state.maxBodyBytes);
+      if (read.tag === "too-large") {
+        return textResponse(413, "request body too large", NO_CACHE);
+      }
+      if (read.tag === "error") {
+        return textResponse(400, "invalid request body", NO_CACHE);
+      }
+      const path = requestPath(request.url);
+      let result: ReturnType<WebDriverCoreAdapter["handleHttp"]>;
+      try {
+        result = state.core.handleHttp(request.method, path, read.body);
+      } catch {
+        return jsonResponse(500, internalError(), NO_CACHE);
+      }
       if (result.tag === "reply") {
-        sendJson(response, result.status, result.body, NO_CACHE);
-      } else {
-        const requestId = result.requestId;
-        pending.set(requestId, response);
-        response.once("close", () => {
-          if (pending.get(requestId) === response) {
-            pending.delete(requestId);
+        return jsonResponse(result.status, result.body, NO_CACHE);
+      }
+      const deferred = yield* Deferred.make<WebDriverReply>();
+      state.pending.set(result.requestId, deferred);
+      state.wake();
+      const reply = yield* Deferred.await(deferred).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            state.pending.delete(result.requestId);
+          }),
+        ),
+      );
+      return jsonResponse(reply.status, reply.body, NO_CACHE);
+    });
+  };
+}
+
+function classicRoute(state: WebDriverRouteState): WebDriverHandler {
+  return guarded(classicHandler(state));
+}
+
+function bidiRoute(state: WebDriverRouteState): WebDriverHandler {
+  return guarded((request) => {
+    if (!isWebSocketUpgrade(request)) {
+      return classicHandler(state)(request);
+    }
+    return Effect.flatMap(HttpRouter.params, (params) =>
+      serveBidi(state, request, params["sessionId"]),
+    );
+  });
+}
+
+function routes(state: WebDriverRouteState): ReadonlyArray<HttpRouter.Route> {
+  return [
+    HttpRouter.route("*", "/session", bidiRoute(state)),
+    HttpRouter.route("*", "/session/:sessionId", bidiRoute(state)),
+    HttpRouter.route("*", "/*", classicRoute(state)),
+  ];
+}
+
+export function layerWebDriverRoutes(
+  target: WebDriverServeTarget,
+  options: WebDriverRoutesOptions = {},
+): Layer.Layer<WebDriverServing, never, HttpRouter.HttpRouter | HttpServer.HttpServer> {
+  return Layer.effect(
+    WebDriverServing,
+    Effect.gen(function* () {
+      const maxBodyBytes = resolveMaxBodyBytes(options);
+      const core =
+        "handleHttp" in target
+          ? target
+          : target.createWebDriverAdapter(
+              `ws://${serverAddress((yield* HttpServer.HttpServer).address).authority}`,
+            );
+      yield* Effect.addFinalizer(() => Effect.sync(() => core.dispose?.()));
+      const sinks = new Map<string, ServeSink>();
+      const pending = new Map<string, Deferred.Deferred<WebDriverReply>>();
+      const wakers = yield* Queue.unbounded<void>();
+      const wake = (): void => {
+        Queue.offerUnsafe(wakers, undefined);
+      };
+      const flush = (): void => {
+        for (const message of core.takeOutbound()) {
+          switch (message.tag) {
+            case "http": {
+              const deferred = pending.get(message.requestId);
+              if (deferred !== undefined) {
+                pending.delete(message.requestId);
+                Deferred.doneUnsafe(
+                  deferred,
+                  Effect.succeed({ status: message.status, body: message.body }),
+                );
+              }
+              break;
+            }
+            case "bidi": {
+              const sink = sinks.get(message.connectionId);
+              if (sink !== undefined) offerServeFrame(sink, message.text);
+              break;
+            }
+            case "bidi-close": {
+              const sink = sinks.get(message.connectionId);
+              if (sink === undefined) break;
+              sinks.delete(message.connectionId);
+              closeServeSink(sink, 1000);
+              break;
+            }
           }
-        });
+        }
+      };
+      const stopped = yield* Deferred.make<void>();
+      const unsubscribe = core.onWake?.(wake);
+      if (unsubscribe !== undefined) {
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
       }
-      pump();
-    } catch {
-      if (!response.headersSent) {
-        sendJson(
-          response,
-          500,
-          {
-            value: {
-              error: "unknown error",
-              message: "internal server error",
-              stacktrace: "",
-            },
-          },
-          NO_CACHE,
-        );
-      } else {
-        response.destroy();
-      }
-    }
-  };
-
-  server.on("request", (request, response) => {
-    handleRequest(request, response).catch(() => {
-      if (!response.headersSent) {
-        sendJson(
-          response,
-          500,
-          {
-            value: {
-              error: "unknown error",
-              message: "internal server error",
-              stacktrace: "",
-            },
-          },
-          NO_CACHE,
-        );
-      } else {
-        response.destroy();
-      }
-    });
-  });
-
-  server.on("upgrade", (request, rawSocket, head) => {
-    const socket = rawSocket as Socket;
-    sockets.add(socket);
-    socket.once("close", () => {
-      sockets.delete(socket);
-    });
-    if (closing) {
-      refuseTextSocket(socket, 503, "server closing", NO_CACHE);
-      return;
-    }
-    const rejection = checkProtocolRequest(request);
-    if (rejection !== null) {
-      refuseTextSocket(
-        socket,
-        rejection.status,
-        rejection.message,
-        NO_CACHE,
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          for (const sink of sinks.values()) closeServeSink(sink, 1001);
+          sinks.clear();
+        }),
       );
-      return;
-    }
-    const route = matchBidiRoute(requestPath(request));
-    if (route.tag === "missing") {
-      refuseTextSocket(
-        socket,
-        404,
-        "unknown WebDriver BiDi endpoint",
-        NO_CACHE,
+      yield* Effect.forkScoped(
+        Effect.gen(function* () {
+          yield* stepLoop({
+            source: core,
+            wake: wakers,
+            active: Effect.succeed(true),
+            ready: flush,
+            stop: () => core.shutdownRequested(),
+          });
+          yield* Deferred.succeed(stopped, undefined);
+        }),
       );
-      return;
-    }
-    try {
-      upgradeBidi(request, socket, head, route);
-    } catch {
-      refuseTextSocket(socket, 500, "internal server error", NO_CACHE);
-    }
-  });
-
-  return {
-    url: `http://${authority}`,
-    port: bound.port,
-    close,
-  };
+      yield* (yield* HttpRouter.HttpRouter).addAll(
+        routes({ core, maxBodyBytes, sinks, pending, wake }),
+      );
+      return { stopped: Deferred.await(stopped) };
+    }),
+  );
 }

@@ -3,8 +3,8 @@ import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 
 export interface StepSource {
-  step(): bigint | null;
-  nextDeadline(): bigint | null;
+  step(): unknown;
+  nextDeadline(): bigint | number | null;
 }
 
 export interface StepLoopOptions {
@@ -12,10 +12,11 @@ export interface StepLoopOptions {
   readonly wake: Queue.Queue<void>;
   readonly active: Effect.Effect<boolean>;
   readonly ready: () => void;
+  readonly stop?: () => boolean;
 }
 
 export function deadlineDuration(
-  deadline: bigint | null,
+  deadline: bigint | number | null,
 ): Duration.Duration | null {
   if (deadline === null) return null;
   const milliseconds = Number(deadline);
@@ -25,7 +26,7 @@ export function deadlineDuration(
 
 export const stepLoop = (
   options: StepLoopOptions,
-): Effect.Effect<never> =>
+): Effect.Effect<void> =>
   Effect.gen(function* () {
     for (;;) {
       const active = yield* options.active;
@@ -35,6 +36,7 @@ export const stepLoop = (
       }
       options.source.step();
       options.ready();
+      if (options.stop?.() === true) return;
       const delay = deadlineDuration(options.source.nextDeadline());
       if (delay === null) {
         yield* Queue.take(options.wake);

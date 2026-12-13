@@ -374,7 +374,6 @@ jobs:
           for file in \
             dist/index.js dist/index.d.ts \
             dist/promise/index.js dist/promise/index.d.ts \
-            dist/node.js dist/node.d.ts \
             dist/playwright.js dist/playwright.d.ts \
             dist/wasm/tinybrowser.js \
             dist/wasm/tinybrowser.core.wasm \

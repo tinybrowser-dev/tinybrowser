@@ -154,11 +154,9 @@ describe("live protocol end to end", () => {
 
   before(async () => {
     if (HAS_WASM) {
-      const node = await import("../dist/node.js");
       const promise = await import("../dist/promise/index.js");
       const wasm = await import("../dist/wasm/tinybrowser.js");
-      ({ serveCdp } = node);
-      ({ serveWebDriver } = node);
+      ({ serveCdp, serveWebDriver } = promise);
       ({ createTinyBrowser } = promise);
       ({ instantiate } = wasm);
       live = await startPageServer();

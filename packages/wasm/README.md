@@ -473,9 +473,8 @@ inside a page a relative endpoint resolves against the page origin.
 | Entry | Contents |
 | --- | --- |
 | `@tinybrowser/wasm` | Effect API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `Wasi`, and state conversion |
-| `@tinybrowser/wasm/promise` | Promise API over one `ManagedRuntime` |
+| `@tinybrowser/wasm/promise` | Promise API over one `ManagedRuntime`, plus `serveCdp` and `serveWebDriver` |
 | `@tinybrowser/wasm/playwright` | Playwright-shaped browser, context, page, and locator facade over `TinyBrowser` |
-| `@tinybrowser/wasm/node` | `serveCdp` and `serveWebDriver` |
 | `@tinybrowser/wasm/wasi` | WASI shim and asset URLs |
 | `@tinybrowser/wasm/instantiate` | generated `instantiate` function |
 | `@tinybrowser/wasm/core.wasm` | main core Wasm module |

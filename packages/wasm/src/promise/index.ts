@@ -70,3 +70,11 @@ export async function createTinyBrowser(
 }
 
 export type { Instantiate, TinyBrowser, TinyBrowserOptions };
+
+export { serveCdp, serveWebDriver } from "./serve.js";
+export type {
+  CdpServerHandle,
+  ServeOptions,
+  WebDriverServeOptions,
+  WebDriverServerHandle,
+} from "./serve.js";
