@@ -8,8 +8,7 @@ const testFiles = [
 
 const testSources = ["**/test/**/*.{ts,tsx,mts,cts,mjs,cjs}"];
 
-const replacedInSteps3And4 = [
-  "packages/wasm/src/playwright.ts",
+const replacedInStep4 = [
   "packages/wasm/src/driver.ts",
 ];
 
@@ -102,10 +101,9 @@ export default defineConfig({
       },
     },
     {
-      // removed in steps 3 and 4 of #583: playwright moves onto the SDK and
-      // the driver is replaced, so fixing these hits would rewrite code that
-      // is about to go away
-      files: replacedInSteps3And4,
+      // removed in step 4 of #583: the driver is replaced, so fixing these
+      // hits would rewrite code that is about to go away
+      files: replacedInStep4,
       rules: {
         "effecttsgo/extends-native-error": "off",
         "effecttsgo/global-date": "off",
@@ -153,10 +151,6 @@ export default defineConfig({
     "@nkzw/no-instanceof": "off",
     // the CLI, the build scripts and the tests log to their terminals
     "eslint/no-console": "off",
-    // playwright-ax matches control characters and bytes in a page
-    "eslint/no-control-regex": "off",
-    // playwright-ax spells byte escapes with \x
-    "unicorn/no-hex-escape": "off",
     // byte lengths, ports and protocol constants read better without separators
     "unicorn/numeric-separators-style": "off",
     // the collections are copied before the loop mutates them

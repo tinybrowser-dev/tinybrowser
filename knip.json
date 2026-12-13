@@ -5,7 +5,6 @@
       "entry": [
         "src/index.ts",
         "src/promise/index.ts",
-        "src/playwright.ts",
         "src/instantiate.ts",
         "src/wasi-entry.ts"
       ],

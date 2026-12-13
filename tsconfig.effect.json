@@ -56,18 +56,6 @@
         },
         "overrides": [
           {
-            "include": ["**/src/playwright.ts"],
-            "options": {
-              "diagnosticSeverity": {
-                // removed in step 3 of #583: playwright.ts moves onto the SDK
-                "extendsNativeError": "off",
-                "newPromise": "off",
-                "globalTimers": "off",
-                "globalDate": "off"
-              }
-            }
-          },
-          {
             "include": ["**/src/driver.ts"],
             "options": {
               "diagnosticSeverity": {

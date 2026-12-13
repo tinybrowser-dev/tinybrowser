@@ -43,10 +43,6 @@
       "types": "./dist/promise/index.d.ts",
       "import": "./dist/promise/index.js"
     },
-    "./playwright": {
-      "types": "./dist/playwright.d.ts",
-      "import": "./dist/playwright.js"
-    },
     "./wasi": {
       "types": "./dist/wasi-entry.d.ts",
       "import": "./dist/wasi-entry.js"
@@ -90,8 +86,7 @@
     "typecheck": "tsc --noEmit",
     "check": "bun run typecheck && bun run test",
     "check:ci": "tsc -p tsconfig.ci.json && vitest run --config vitest.ci.config.ts",
-    "test:node": "node --test test/live-playwright-node.mjs",
-    "verify-pack": "node -e \"const { existsSync } = require('node:fs'); const required = ['LICENSE', 'NOTICE', 'CREDITS.md', 'dist/index.js', 'dist/index.d.ts', 'dist/promise/index.js', 'dist/promise/index.d.ts', 'dist/playwright.js', 'dist/playwright.d.ts', 'dist/instantiate.d.ts', 'dist/wasm/tinybrowser.js', 'dist/wasm/tinybrowser.core.wasm', 'dist/wasm/tinybrowser.core2.wasm', 'dist/wasm/tinybrowser.core3.wasm', 'dist/wasm/tinybrowser.component.wasm']; const missing = required.filter((file) => !existsSync(file)); if (missing.length > 0) { console.error('verify-pack: missing ' + missing.join(', ')); console.error('verify-pack: run bun run build first'); process.exit(1); }\"",
+    "verify-pack": "node -e \"const { existsSync } = require('node:fs'); const required = ['LICENSE', 'NOTICE', 'CREDITS.md', 'dist/index.js', 'dist/index.d.ts', 'dist/promise/index.js', 'dist/promise/index.d.ts', 'dist/instantiate.d.ts', 'dist/wasm/tinybrowser.js', 'dist/wasm/tinybrowser.core.wasm', 'dist/wasm/tinybrowser.core2.wasm', 'dist/wasm/tinybrowser.core3.wasm', 'dist/wasm/tinybrowser.component.wasm']; const missing = required.filter((file) => !existsSync(file)); if (missing.length > 0) { console.error('verify-pack: missing ' + missing.join(', ')); console.error('verify-pack: run bun run build first'); process.exit(1); }\"",
     "prepack": "npm run verify-pack"
   },
   "devDependencies": {

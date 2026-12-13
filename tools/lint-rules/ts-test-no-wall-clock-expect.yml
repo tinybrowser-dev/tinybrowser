@@ -14,11 +14,9 @@ files:
   - apps/**/*.test.mjs
 ignores:
   - packages/wasm/test/driver.test.ts
-  - packages/wasm/test/playwright.test.ts
 metadata:
   ignore-reasons:
     packages/wasm/test/driver.test.ts: "asserts elapsed time on a mock delay; the mock needs a driven clock"
-    packages/wasm/test/playwright.test.ts: "asserts the page's own timer; the page clock is real"
 rule:
   any:
     - pattern: performance.now()

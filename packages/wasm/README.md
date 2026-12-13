@@ -408,61 +408,15 @@ device pixels; screenshot clips stay in CSS pixels.
 `double-click` sends a full click sequence with `clickCount` 1 and 2, so dblclick
 handlers fire.
 
-## Playwright-shaped API
+## Fonts
 
-`@tinybrowser/wasm/playwright` wraps an explicit `TinyBrowser` with
-`createPlaywright(browser)`. The subpath imports no `node:*` modules, so the same
-code runs in browsers, Cloudflare Workers, Deno, Bun, and Node.
-
-```ts
-import { createPlaywright } from "@tinybrowser/wasm/playwright";
-
-const playwright = createPlaywright(browser);
-const context = await playwright.newContext({ storageState });
-const page = await context.newPage();
-
-const response = await page.goto("https://example.com/");
-console.log(response.status());
-
-await page.getByLabel("Email").fill("agent@example.com");
-await page.getByRole("button", { name: "Sign in" }).click();
-
-const png: Uint8Array = await page.screenshot();
-const state = await context.storageState();
-await context.close();
-```
-
-The facade covers browser, context, and page lifecycle, `storageState`, and
-navigation. `newContext()` and `newPage()` accept Playwright's
-`deviceScaleFactor` option alongside `viewport`. `goto`, `reload`, `goBack`, and
-`goForward` return a `Response` with the real HTTP status and headers when the
-target came from the network. `setContent` mounts local HTML without a network
-response.
-
-`addInitScript` runs on the context or the page. Locators are lazy, auto-waiting,
-and strict by default. They support `locator`, `getByRole`, `getByText`,
-`getByLabel`, `getByPlaceholder`, `getByTestId`, `getByAltText`, and `getByTitle`,
-plus `css=`, `text=`, `role=`, `nth=`, and `>>` selectors, chaining, and
-filtering. `evaluate` accepts a synchronous or asynchronous callback. `keyboard`
-and `mouse` send trusted input, including `dblclick` and Playwright key chords.
-`screenshot()` returns a PNG in a `Uint8Array`.
-
-The facade drives the main frame only. It does not provide `@playwright/test`,
-traces, or `page.route()`. To intercept hops, provide your own `HttpClient` to
-`Network.layer`. The
-engine embeds a 5.2 KiB Basic Latin sans-serif fallback font so layout, locator
-clicks, and ASCII screenshots work without passing `fonts`; any font registered
-through `fonts` or `loadFonts` takes priority ahead of it. Pass WOFF2 subsets
-the host can decode. `loadFonts` runs once, before the first `render()` or
-`screenshot()`; text laid out before that uses the fallback metrics, so pass
-`fonts` when layout must match the first paint. A host whose bundler cannot
-import font files can embed the bytes as base64 text and decode them, as
-`apps/executor/fonts.ts` does. If you run the native binary,
-connect the official `playwright-core` over CDP instead.
-
-Each facade object exposes `.raw` for the driver below it: `browser.raw` is the
-`TinyBrowser`, `context.raw` is the `UserContext`, and `page.raw` is the
-`BrowserTab`.
+The engine embeds a 5.2 KiB Basic Latin sans-serif fallback font so layout and
+ASCII screenshots work without passing `fonts`; any font registered through
+`fonts` or `loadFonts` takes priority ahead of it. Pass WOFF2 subsets the host
+can decode. `loadFonts` runs once, before the first `render()` or `screenshot()`;
+text laid out before that uses the fallback metrics, so pass `fonts` when layout
+must match the first paint. A host whose bundler cannot import font files can
+embed the bytes as base64 text and decode them, as `apps/executor/fonts.ts` does.
 
 ## Extensions
 
@@ -576,7 +530,6 @@ message codec from `packages/wasm/src/web-socket-relay.ts`.
 | --- | --- |
 | `@tinybrowser/wasm` | Effect API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `ProxyWebSocket`, `Wasi`, and state conversion |
 | `@tinybrowser/wasm/promise` | Promise API over one `ManagedRuntime`, plus `serveCdp` and `serveWebDriver` |
-| `@tinybrowser/wasm/playwright` | Playwright-shaped browser, context, page, and locator facade over `TinyBrowser` |
 | `@tinybrowser/wasm/wasi` | WASI shim and asset URLs |
 | `@tinybrowser/wasm/instantiate` | generated `instantiate` function |
 | `@tinybrowser/wasm/core.wasm` | main core Wasm module |
@@ -584,8 +537,7 @@ message codec from `packages/wasm/src/web-socket-relay.ts`.
 | `@tinybrowser/wasm/component.wasm` | original component |
 
 The core API is intentionally verbose. A convenience helper that would hide a
-fetch, a global, or a choice about the environment does not belong there. The
-Playwright subpath is opt-in, and it wraps the browser you built.
+fetch, a global, or a choice about the environment does not belong there.
 
 ## Source pointers
 
@@ -593,8 +545,6 @@ Playwright subpath is opt-in, and it wraps the browser you built.
 | --- | --- |
 | Full WIT contract (resources, types, host imports) | [crates/wasm/wit/browser.wit](https://github.com/tinybrowser-dev/tinybrowser/blob/main/crates/wasm/wit/browser.wit) |
 | Navigation pump, `waitUntil` modes, and wakeups | [packages/wasm/src/driver.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/driver.ts) |
-| Playwright-shaped API | [packages/wasm/src/playwright.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/playwright.ts) |
-| Locator parsing, strict mode, and auto-waiting | [packages/wasm/src/playwright-selectors.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/playwright-selectors.ts) |
 | Public TypeScript types and raw WIT bindings | [packages/wasm/src/types.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/types.ts) |
 | Effect services and the engine step loop | [packages/wasm/src/driver.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/driver.ts) |
 | `HttpClient`-backed fetch and hop proxy | [packages/wasm/src/network.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/network.ts) |

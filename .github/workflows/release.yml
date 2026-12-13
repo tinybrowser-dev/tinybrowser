@@ -374,9 +374,6 @@ jobs:
       - name: SDK live tests
         working-directory: packages/sdk
         run: bun run test:live
-      - name: Node live Playwright tests
-        working-directory: packages/wasm
-        run: bun run test:node
       - name: Executor tests
         working-directory: apps/executor
         run: bun run test
@@ -387,7 +384,6 @@ jobs:
           for file in \
             dist/index.js dist/index.d.ts \
             dist/promise/index.js dist/promise/index.d.ts \
-            dist/playwright.js dist/playwright.d.ts \
             dist/wasm/tinybrowser.js \
             dist/wasm/tinybrowser.core.wasm \
             dist/wasm/tinybrowser.core2.wasm \
@@ -532,8 +528,6 @@ jobs:
           tar -tzf "$tarball" > pack-contents.txt
           for file in \
             package/dist/index.js \
-            package/dist/playwright.js \
-            package/dist/playwright.d.ts \
             package/dist/wasm/tinybrowser.js \
             package/dist/wasm/tinybrowser.core.wasm \
             package/dist/wasm/tinybrowser.core2.wasm \

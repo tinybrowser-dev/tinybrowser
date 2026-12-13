@@ -8,7 +8,6 @@ export default mergeConfig(
     test: {
       exclude: [
         "test/live-wasm.test.ts",
-        "test/live-playwright.test.ts",
         "test/live-bidi-wasm.test.ts",
       ],
     },
