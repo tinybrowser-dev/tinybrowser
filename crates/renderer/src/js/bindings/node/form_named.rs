@@ -3,7 +3,7 @@
 // https://webidl.spec.whatwg.org/#legacy-platform-object
 
 use rquickjs::{
-    Atom, Ctx, Exception, Function, Result, Value,
+    Atom, Ctx, Function, Result, Value,
     class::{
         ExoticDefineResult, ExoticSetResult, PropertyDefinition, PropertyDescriptor, PropertyName,
     },
@@ -50,23 +50,24 @@ pub(super) fn named_property<'js>(
 pub(super) fn named_property_names<'js>(
     ctx: &Ctx<'js>,
     form: NodeId,
-    object: &Value<'js>,
 ) -> Result<Vec<PropertyName<'js>>> {
     let Some(world) = owning_world(ctx, form) else {
         return Ok(Vec::new());
     };
-    let world = world.borrow();
-    let Some(parsed) = world.document(form) else {
-        return Ok(Vec::new());
+    let (count, names) = {
+        let world = world.borrow();
+        let Some(parsed) = world.document(form) else {
+            return Ok(Vec::new());
+        };
+        let base = &parsed.document.base;
+        let count = listed_elements(base, form).len();
+        let names = supported_names(
+            base,
+            form,
+            &mut world.doc().state.form_past_names.borrow_mut(),
+        );
+        (count, names)
     };
-    let base = &parsed.document.base;
-    let count = listed_elements(base, form).len();
-    let doc = world.doc();
-    let mut past = doc.state.form_past_names.borrow_mut();
-    let names = supported_names(base, form, &mut past);
-    let object = object
-        .as_object()
-        .ok_or_else(|| Exception::throw_type(ctx, "form target is not an object"))?;
     let mut properties = Vec::with_capacity(count + names.len());
     for index in 0..count {
         properties.push(PropertyName {
@@ -74,10 +75,8 @@ pub(super) fn named_property_names<'js>(
             is_enumerable: true,
         });
     }
+    // https://webidl.spec.whatwg.org/#dfn-named-property-visibility — HTMLFormElement is [LegacyOverrideBuiltIns], so only an ordinary own property hides a name, and QuickJS already drops an exotic name that an own property has.
     for name in names {
-        if object.contains_own_key(name.as_str())? {
-            continue;
-        }
         properties.push(PropertyName {
             atom: Atom::from_str(ctx.clone(), &name)?,
             is_enumerable: false,

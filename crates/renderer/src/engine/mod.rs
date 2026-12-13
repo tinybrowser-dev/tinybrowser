@@ -4117,6 +4117,36 @@ mod messaging_tests {
         );
     }
 
+    // https://webidl.spec.whatwg.org/#legacy-platform-object-ownpropertykeys — listing a form's own keys looks each supported name up again, and that lookup records a past name while the key list is being built.
+    #[test]
+    fn form_own_keys_with_a_named_control_lists_its_name() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><form id=f><input name=q><input name=r></form>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "Object.getOwnPropertyNames(document.getElementById('f')).join(',')"
+            ),
+            "0,1,q,r"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "Reflect.ownKeys(document.getElementById('f')).length"
+            ),
+            "4"
+        );
+    }
+
     // https://w3c.github.io/FileAPI/#blob-url-resolve — fetch and XMLHttpRequest read a blob URL's bytes unchanged, including bytes that are not UTF-8.
     #[test]
     fn fetch_and_xhr_read_a_binary_blob_url_unchanged() {

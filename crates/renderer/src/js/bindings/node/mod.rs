@@ -124,9 +124,7 @@ impl JsNode {
         object: Value<'js>,
     ) -> Result<Vec<PropertyName<'js>>> {
         match self.legacy.get() {
-            LegacyShape::Form => {
-                form_named::named_property_names(ctx, self.handle.get().0, &object)
-            }
+            LegacyShape::Form => form_named::named_property_names(ctx, self.handle.get().0),
             LegacyShape::Select => select_props::indexed_property_names(ctx, self.handle.get().0),
             LegacyShape::Document => named::named_property_names(ctx, self.handle.get().0, &object),
             LegacyShape::None => Ok(Vec::new()),
