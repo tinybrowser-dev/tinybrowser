@@ -780,7 +780,36 @@ fn map_client_error(error: hyper_util::client::legacy::Error, host: &str) -> Net
         }
         return NetError::Transport(TransportError::Connect(error.to_string().into()));
     }
+    if closed_before_response(&error) {
+        return NetError::Transport(TransportError::Closed(error.to_string().into()));
+    }
     NetError::Transport(TransportError::Io(std::io::Error::other(error)))
+}
+
+// https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1
+// https://source.chromium.org/chromium/chromium/src/+/main:net/http/http_network_transaction.cc — ShouldResendRequest retries on a reset, closed, aborted or empty connection.
+fn closed_before_response(error: &hyper_util::client::legacy::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(hyper) = cause.downcast_ref::<hyper::Error>()
+            && (hyper.is_incomplete_message() || hyper.is_canceled())
+        {
+            return true;
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 #[cfg(test)]

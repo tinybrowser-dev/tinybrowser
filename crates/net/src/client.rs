@@ -1382,9 +1382,9 @@ struct CookieContext<'a> {
     cross_site_redirect: bool,
 }
 
-// https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1 — a connection can close after the request was sent but before any response arrives, so a safe request is retransmitted once; a non-safe method might already have been applied.
+// https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1 — a safe request is retransmitted once; a non-safe method might already have been applied.
 fn retry_on_closed_connection(error: &NetError, hop: &Hop) -> bool {
-    hop.method.is_safe() && matches!(error, NetError::Transport(TransportError::Io(_)))
+    hop.method.is_safe() && matches!(error, NetError::Transport(TransportError::Closed(_)))
 }
 
 struct Hop {

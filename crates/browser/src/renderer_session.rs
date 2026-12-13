@@ -1142,9 +1142,9 @@ impl Session {
         }
     }
 
-    fn assign_engine(&mut self, assignment: RendererAssignmentId) -> bool {
+    fn assign_engine(&mut self, assignment: RendererAssignmentId) {
         if self.engines.contains_key(&assignment) {
-            return true;
+            return;
         }
         let assignment_services = Arc::new(HostServices::new(assignment, Arc::clone(&self.client)));
         self.engines.insert(
@@ -1157,7 +1157,6 @@ impl Session {
                 self.identity.clone(),
             ),
         );
-        true
     }
 
     fn drain_pending_windows(&mut self) {

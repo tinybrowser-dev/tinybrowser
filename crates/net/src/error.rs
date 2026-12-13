@@ -22,6 +22,9 @@ pub enum TransportError {
     Capacity,
     #[error("response body exceeds the hop's cap")]
     BodyTooLarge,
+    // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1
+    #[error("connection closed before the response: {0}")]
+    Closed(Box<str>),
     #[error("io error: {0}")]
     Io(#[source] std::io::Error),
 }

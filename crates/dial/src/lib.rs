@@ -343,7 +343,9 @@ pub fn dial_failure(error: &net::NetError) -> DialFailure {
         NetError::Transport(TransportError::BodyTooLarge) | NetError::RedirectLimit => {
             DialFailure::Limit
         }
-        NetError::Transport(TransportError::Connect(_) | TransportError::Io(_))
+        NetError::Transport(
+            TransportError::Connect(_) | TransportError::Closed(_) | TransportError::Io(_),
+        )
         | NetError::RejectedRequest
         | NetError::RedirectBlocked { .. }
         | NetError::Decode(_) => DialFailure::Connect,
