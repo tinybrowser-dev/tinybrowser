@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
@@ -12,12 +13,15 @@ describe("deadlineDuration", () => {
     expect(deadlineDuration(null)).toBeNull();
   });
 
-  test("clamps a deadline to the timer range", () => {
+  test("clamps a past deadline to zero", () => {
     expect(deadlineDuration(-1n)).toEqual(deadlineDuration(0n));
+  });
+
+  test("keeps a deadline past the 2^31 ms timer range", () => {
     expect(deadlineDuration(3_000_000_000n)).toEqual(
-      deadlineDuration(2_147_483_647n),
+      Duration.millis(3_000_000_000),
     );
-    expect(deadlineDuration(250n)).toEqual(deadlineDuration(250n));
+    expect(deadlineDuration(250n)).toEqual(Duration.millis(250));
   });
 });
 

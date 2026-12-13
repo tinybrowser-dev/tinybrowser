@@ -19,8 +19,6 @@ export const FETCH_ERRORS: ReadonlySet<string> = new Set([
   "cancelled",
 ]);
 
-export const MAX_TIMER_DELAY_MS = 2_147_483_647;
-
 export function nowMs(): number {
   return typeof performance === "undefined" ? Date.now() : performance.now();
 }

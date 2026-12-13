@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import {
   fetchHttpClientLayer,
@@ -16,6 +18,7 @@ import {
   type NetworkOptions,
   type ProxyHttpClientOptions,
 } from "../src/index";
+import { expiration } from "../src/network";
 import { HostBridge } from "../src/host-bridge";
 import { encodeHopFrame } from "../src/hop-wire";
 import { createMockModule, unusedModuleLoader } from "./mock-engine";
@@ -300,6 +303,11 @@ describe("network", () => {
         new AbortController().signal,
       ),
     ).toEqual({ tag: "err", val: "timeout" });
+  });
+
+  test("does not clamp a deadline past the 2^31 ms timer range", () => {
+    const limit = Option.getOrThrow(expiration(2_147_483_648n));
+    expect(Duration.toMillis(limit)).toBe(2_147_483_648);
   });
 
   test("classifies DNS, TLS, and NetworkRefused failures", async () => {

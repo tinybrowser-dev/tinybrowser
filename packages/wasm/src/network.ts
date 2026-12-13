@@ -19,7 +19,6 @@ import {
   isFetchError,
   isReplayableRequest,
   isStaleConnectionError,
-  MAX_TIMER_DELAY_MS,
   nowMs,
   normalizeMaxBodyBytes,
   parseHttpUrl,
@@ -220,7 +219,7 @@ function classifyFailure(error: unknown): FetchError {
   return fetchErrorMarker(error) ?? classifyError(error);
 }
 
-function expiration(
+export function expiration(
   timeoutMs: bigint | undefined,
 ): Option.Option<Duration.Duration> {
   if (timeoutMs === undefined) return Option.none();
@@ -228,7 +227,7 @@ function expiration(
   if (!Number.isFinite(milliseconds) || milliseconds <= 0) {
     return Option.some(Duration.zero);
   }
-  return Option.some(Duration.millis(Math.min(milliseconds, MAX_TIMER_DELAY_MS)));
+  return Option.some(Duration.millis(milliseconds));
 }
 
 function abortFailure(signal: AbortSignal): Effect.Effect<FetchOutcome> {
