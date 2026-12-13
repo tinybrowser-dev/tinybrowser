@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 
+import { headerWebSocket } from "../dist/index.js";
 import {
   createPlaywright,
   PlaywrightStrictModeError,
@@ -268,6 +269,7 @@ describe("live Wasm Playwright", () => {
       instantiate,
       module: { bytes: await loadCoreModules() },
       fetch: globalThis.fetch,
+      webSocket: headerWebSocket,
     });
     browser = createPlaywright(engine, {
       defaultTimeoutMs: 10_000,

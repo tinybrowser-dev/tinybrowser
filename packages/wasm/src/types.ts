@@ -52,6 +52,19 @@ export interface WebsocketRequest {
   cookie?: string;
 }
 
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+export interface WebSocketHandshake {
+  readonly protocols: readonly string[];
+  readonly origin: string;
+  readonly cookie: string | undefined;
+}
+
+// https://websockets.spec.whatwg.org/#websocket-opening-handshake
+export type WebSocketConnect = (
+  url: string,
+  handshake: WebSocketHandshake,
+) => WebSocket;
+
 // https://websockets.spec.whatwg.org/#data-frames
 export type WebsocketMessage =
   | { tag: "text"; val: string }

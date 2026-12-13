@@ -22,7 +22,7 @@ const SCRIPT_SAMPLES = [
 const FONT_COUNT = 10;
 
 async function createBrowser(withFonts: boolean): Promise<TinyBrowserPromise> {
-  const [{ createTinyBrowser }, { instantiate }] = await Promise.all([
+  const [{ createTinyBrowser, headerWebSocket }, { instantiate }] = await Promise.all([
     import("@tinybrowser/wasm/promise"),
     import("@tinybrowser/wasm/instantiate"),
   ]);
@@ -44,6 +44,7 @@ async function createBrowser(withFonts: boolean): Promise<TinyBrowserPromise> {
     instantiate,
     module: { bytes },
     fetch: globalThis.fetch,
+    webSocket: headerWebSocket,
     ...(withFonts ? { fonts: executorFonts() } : {}),
   });
 }

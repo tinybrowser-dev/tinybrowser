@@ -16,7 +16,7 @@ const WASM_DIRECTORY = fileURLToPath(new URL("../../wasm/dist/wasm/", import.met
 const DATA_URL = "data:text/html,<title>sdk title</title><p>hello"
 
 async function launchBrowser() {
-  const { createTinyBrowser } = await import("@tinybrowser/wasm/promise")
+  const { createTinyBrowser, headerWebSocket } = await import("@tinybrowser/wasm/promise")
   const { instantiate } = await import("@tinybrowser/wasm/instantiate")
   const { readFile } = await import("node:fs/promises")
   const names = [
@@ -31,6 +31,7 @@ async function launchBrowser() {
     instantiate,
     module: { bytes: Object.fromEntries(modules) },
     fetch: globalThis.fetch,
+    webSocket: headerWebSocket,
   })
 }
 

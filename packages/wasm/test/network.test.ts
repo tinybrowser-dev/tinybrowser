@@ -4,7 +4,14 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
-import { fetchHttpClientLayer, makeFetchHttpClient, makeNetwork, Network, ProxyHttpClient } from "../src/index";
+import {
+  fetchHttpClientLayer,
+  headerWebSocket,
+  makeFetchHttpClient,
+  makeNetwork,
+  Network,
+  ProxyHttpClient,
+} from "../src/index";
 import type { FetchError, FetchLike, FetchOutcome, FetchRequest, NetworkOptions, ProxyHttpClientOptions } from "../src/index";
 import { expiration } from "../src/network";
 import { HostBridge } from "../src/host-bridge";
@@ -652,7 +659,7 @@ describe("host bridge", () => {
 
 describe("websocket handshake", () => {
   // https://websockets.spec.whatwg.org/#websocket-opening-handshake
-  test("a Bun host sends the Origin and Cookie the engine computed", async () => {
+  test("headerWebSocket sends the Origin and Cookie the engine computed", async () => {
     const seen: { origin: string | null; cookie: string | null } = {
       origin: null,
       cookie: null,
@@ -675,6 +682,7 @@ describe("websocket handshake", () => {
     const bridge = new HostBridge({
       exchange: async () => okOutcome(),
       cancelExchange: () => {},
+      webSocket: headerWebSocket,
       onError: rethrowBridgeError,
     });
     bridge.bind({
@@ -739,6 +747,7 @@ async function boundBridge(
   const bridge = new HostBridge({
     exchange,
     cancelExchange,
+    webSocket: headerWebSocket,
     ...(onWake === undefined ? {} : { onWake }),
     onError,
   });

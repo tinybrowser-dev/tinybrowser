@@ -127,6 +127,9 @@ function openBridge(): BridgeApp {
   const wakes: number[] = [];
   const errors: unknown[] = [];
   const bridge = new HostBridge({
+    webSocket: () => {
+      throw new Error("the tear fetch model starts no websockets");
+    },
     exchange: (request: FetchRequest): Promise<FetchOutcome> =>
       new Promise<FetchOutcome>((resolve, reject) => {
         const id = Number(request.id);

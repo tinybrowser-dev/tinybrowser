@@ -703,6 +703,54 @@ describe("driver lifecycle", () => {
     expect(() => tab.url()).toThrow(BrowserDisposedError);
   });
 
+  test("dispose closes an open WebSocket without an invalid code", async () => {
+    const closes: Array<{ arguments: number }> = [];
+    class SpecWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      readyState = SpecWebSocket.OPEN;
+      binaryType = "blob";
+      protocol = "";
+      extensions = "";
+      addEventListener(): void {}
+      send(): void {}
+      close(...args: [code?: number, reason?: string]): void {
+        const code = args[0];
+        if (
+          code !== undefined &&
+          code !== 1000 &&
+          (code < 3000 || code > 4999)
+        ) {
+          throw new DOMException("invalid code", "InvalidAccessError");
+        }
+        closes.push({ arguments: args.length });
+      }
+    }
+    const socket = new SpecWebSocket();
+    const { browser } = await createBrowser(
+      {},
+      { webSocket: () => socket as unknown as WebSocket },
+    );
+    const tab = browser
+      .createUserContext()
+      .createTab();
+
+    expect(
+      browser.bridge.startWebsocket({
+        id: 1n,
+        owner: tab.owner(),
+        url: "ws://example.com/socket",
+        origin: "https://example.com",
+        protocols: [],
+      }),
+    ).toBe(true);
+
+    expect(() => browser.dispose()).not.toThrow();
+
+    expect(closes.length).toBeGreaterThan(0);
+    expect(closes.every((close) => close.arguments === 0)).toBe(true);
+  });
+
   test("tracks disposal on the browser, context, and tab", async () => {
     const { browser } = await createBrowser();
     const firstContext = browser.createUserContext();

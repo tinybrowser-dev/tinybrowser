@@ -216,7 +216,7 @@ describe("act parsing", () => {
 
 describe.if(HAS_WASM_DIST)("live act actions", () => {
   beforeAll(async () => {
-    const [{ createTinyBrowser }, { instantiate }] = await Promise.all([
+    const [{ createTinyBrowser, headerWebSocket }, { instantiate }] = await Promise.all([
       import("@tinybrowser/wasm/promise"),
       import("@tinybrowser/wasm/instantiate"),
     ]);
@@ -239,6 +239,7 @@ describe.if(HAS_WASM_DIST)("live act actions", () => {
       instantiate,
       module: { bytes },
       fetch: globalThis.fetch,
+      webSocket: headerWebSocket,
     });
   });
 

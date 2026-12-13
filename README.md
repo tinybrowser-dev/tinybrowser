@@ -65,7 +65,7 @@ uses. Nothing reads the filesystem or a global on your behalf.
 import { readFile } from "node:fs/promises"
 
 import { instantiate } from "@tinybrowser/wasm/instantiate"
-import { createTinyBrowser } from "@tinybrowser/wasm/promise"
+import { createTinyBrowser, headerWebSocket } from "@tinybrowser/wasm/promise"
 
 const core = new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm"))
 const names = [
@@ -81,6 +81,7 @@ const browser = await createTinyBrowser({
   instantiate,
   module: { bytes },
   fetch,
+  webSocket: headerWebSocket,
 })
 
 const tab = browser.createUserContext().createTab()
@@ -90,8 +91,14 @@ console.log(result.ok, result.reason, tab.title())
 await browser.close()
 ```
 
+`headerWebSocket` opens page sockets with the `{ headers, protocols }`
+constructor form Bun and Node accept, so the engine's `Origin` and `Cookie`
+reach the server. Browsers, Deno, and Workers pass `domWebSocket` instead, which
+uses the DOM constructor and cannot set either header; an embedder that needs
+them supplies a factory that goes through its own relay.
+
 The same engine is available as Effect services: `TinyBrowser.layer`,
-`WasmModule`, `Network`, and `Wasi`. The Promise entry is a
+`WasmModule`, `Network`, `WebSocketFactory`, and `Wasi`. The Promise entry is a
 `ManagedRuntime` over that layer.
 
 The `waitUntil` modes and the full API are in

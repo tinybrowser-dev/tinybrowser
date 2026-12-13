@@ -85,6 +85,8 @@ export type {
   WebDriverClassicReply,
   WebDriverClassicResult,
   WebDriverCoreOutbound,
+  WebSocketConnect,
+  WebSocketHandshake,
   WheelEventPayload,
   WitCookie,
   WitHistoryEntry,
@@ -140,6 +142,11 @@ export type {
   TinyBrowserOptions,
 } from "./driver.js";
 
+export {
+  WebSocketFactory,
+  domWebSocket,
+  headerWebSocket,
+} from "./web-socket.js";
 export { Network, ProxyHttpClient, fetchHttpClientLayer, makeFetchHttpClient, makeNetwork } from "./network.js";
 export type {
   FetchLike,

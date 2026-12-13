@@ -8,9 +8,11 @@ import { TinyBrowserService } from "../driver.js";
 import type { TinyBrowser, TinyBrowserOptions } from "../driver.js";
 import { fetchHttpClientLayer, Network } from "../network.js";
 import type { FetchLike } from "../network.js";
+import type { WebSocketConnect } from "../types.js";
 import { WasmModule } from "../wasm-module.js";
 import { Wasi } from "../wasi.js";
 import type { WasiSinks } from "../wasi.js";
+import { WebSocketFactory } from "../web-socket.js";
 
 export type ModuleSource =
   | { readonly bytes: Readonly<Record<string, Uint8Array>> }
@@ -21,6 +23,7 @@ export interface TinyBrowserPromiseOptions extends TinyBrowserOptions {
   readonly module: ModuleSource;
   readonly wasi?: WasiSinks;
   readonly fetch: FetchLike;
+  readonly webSocket: WebSocketConnect;
 }
 
 export interface TinyBrowserPromise extends TinyBrowser {
@@ -39,10 +42,11 @@ function moduleLayer(
 export async function createTinyBrowser(
   options: TinyBrowserPromiseOptions,
 ): Promise<TinyBrowserPromise> {
-  const { module, wasi, fetch, ...engine } = options;
+  const { module, wasi, fetch, webSocket, ...engine } = options;
   const layer = TinyBrowserService.layer(engine).pipe(
     Layer.provide(moduleLayer(module)),
     Layer.provide(Network.layer()),
+    Layer.provide(WebSocketFactory.layer(webSocket)),
     Layer.provide(Wasi.layer(wasi ?? {})),
     Layer.provide(fetchHttpClientLayer(fetch)),
   );
@@ -65,6 +69,8 @@ export async function createTinyBrowser(
 }
 
 export type { Instantiate, TinyBrowser, TinyBrowserOptions };
+export type { WebSocketConnect, WebSocketHandshake } from "../types.js";
+export { WebSocketFactory, domWebSocket, headerWebSocket } from "../web-socket.js";
 
 export { serveCdp, serveWebDriver } from "./serve.js";
 export type {

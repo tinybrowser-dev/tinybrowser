@@ -54,11 +54,23 @@ There is no hidden singleton and no environment detection. You pass:
 - a module source: bytes for each core module, a base URL to fetch them from, or
   `WebAssembly.Module` values.
 - `fetch`: the HTTP implementation the engine uses (Promise API).
+- `webSocket`: the WebSocket constructor factory the engine uses for page
+  sockets (Promise API).
 - WASI sinks: `{ stdout, stderr }` (Promise API), or `Wasi.layerLogger` to send
   them through Effect's `Logger`.
 
-The Effect API takes the same pieces as services: `WasmModule`, `Network`, and
-`Wasi`. One process can host independent browsers with different configuration.
+The Effect API takes the same pieces as services: `WasmModule`, `Network`,
+`WebSocketFactory`, and `Wasi`. One process can host independent browsers with
+different configuration.
+
+Two WebSocket factories are exported. `headerWebSocket` uses the
+`{ headers: { Origin, Cookie }, protocols }` constructor form that Bun and Node
+accept, so the engine's handshake reaches the server unchanged. `domWebSocket`
+uses the DOM constructor, which takes only the URL and subprotocols; browsers,
+Deno, and Workers cannot send the engine's `Origin` or `Cookie` through it. A
+browser embedder that needs those headers passes its own factory that goes
+through a relay it controls. Import either one from `@tinybrowser/wasm` or
+`@tinybrowser/wasm/promise`.
 
 ## Node
 
@@ -66,7 +78,10 @@ The Effect API takes the same pieces as services: `WasmModule`, `Network`, and
 import { readFile } from "node:fs/promises";
 
 import { instantiate } from "@tinybrowser/wasm/instantiate";
-import { createTinyBrowser } from "@tinybrowser/wasm/promise";
+import {
+  createTinyBrowser,
+  headerWebSocket,
+} from "@tinybrowser/wasm/promise";
 
 const coreUrl = new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm"));
 const names = [
@@ -84,6 +99,7 @@ const browser = await createTinyBrowser({
   instantiate,
   module: { bytes },
   fetch,
+  webSocket: headerWebSocket,
   wasi: { stdout: (text) => console.log("[tinybrowser]", text) },
 });
 
@@ -192,6 +208,8 @@ import {
   TinyBrowser,
   WasmModule,
   Wasi,
+  WebSocketFactory,
+  domWebSocket,
 } from "@tinybrowser/wasm";
 
 const layer = TinyBrowser.layer({ instantiate }).pipe(
@@ -205,6 +223,7 @@ const layer = TinyBrowser.layer({ instantiate }).pipe(
       ),
     ),
   ),
+  Layer.provide(WebSocketFactory.layer(domWebSocket)),
   Layer.provide(Wasi.layer()),
 );
 
@@ -234,6 +253,8 @@ import {
   TinyBrowser,
   WasmModule,
   Wasi,
+  WebSocketFactory,
+  domWebSocket,
 } from "@tinybrowser/wasm";
 
 export default {
@@ -251,6 +272,7 @@ export default {
           Layer.provide(fetchHttpClientLayer(fetch)),
         ),
       ),
+      Layer.provide(WebSocketFactory.layer(domWebSocket)),
       Layer.provide(Wasi.layer()),
     );
     const runtime = ManagedRuntime.make(layer);
@@ -495,6 +517,17 @@ const layer = TinyBrowser.layer({ instantiate }).pipe(
 `onHopStart` and `onHopSettled` receive each exchange for logging or metrics.
 `validateUrl` is the last chance to reject a URL before any network call.
 `stripCloudflareHeaders: true` drops `cf-*` request headers.
+
+### WebSockets
+
+`WebSocketFactory.layer(connect)` provides the factory the engine calls to open
+a page `WebSocket`. The handshake carries the engine's `Origin`, optional
+`Cookie`, and subprotocols. Pass `headerWebSocket` on Bun and Node, and
+`domWebSocket` in a browser, Deno, or Worker. `domWebSocket` cannot send the
+`Origin` or `Cookie` because the DOM constructor accepts only the URL and
+subprotocols; an embedder that needs those headers supplies a factory that goes
+through its own relay. A factory that throws settles the engine's socket with
+the `connect` error.
 
 `makeFetchHttpClient(fetch)` returns the same fetch-backed `HttpClient` as a
 value, and `makeNetwork(client, options)` returns a `NetworkService` for a

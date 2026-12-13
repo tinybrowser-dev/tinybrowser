@@ -79,6 +79,7 @@ import type {
 } from "./types.js";
 import { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
 import { HostBridge } from "./host-bridge.js";
+import { WebSocketFactory } from "./web-socket.js";
 import type { Instantiate } from "./instantiate.js";
 
 export const HOST_INTERFACE = "tinybrowser:browser/host";
@@ -1938,7 +1939,11 @@ export class TinyBrowserService extends Context.Service<
 >()("@tinybrowser/wasm/TinyBrowser") {
   static layer(
     options: TinyBrowserOptions,
-  ): Layer.Layer<TinyBrowserService, TinyBrowserError, WasmModule | Network | Wasi> {
+  ): Layer.Layer<
+    TinyBrowserService,
+    TinyBrowserError,
+    WasmModule | Network | Wasi | WebSocketFactory
+  > {
     return Layer.effect(
       TinyBrowserService,
       Effect.gen(function* () {
@@ -1949,6 +1954,7 @@ export class TinyBrowserService extends Context.Service<
         });
         const moduleService = yield* WasmModule;
         const networkService = yield* Network;
+        const webSocket = yield* WebSocketFactory;
         const wasiService = yield* Wasi;
         const moduleContext = yield* Effect.context<WasmModule>();
 
@@ -1995,6 +2001,7 @@ export class TinyBrowserService extends Context.Service<
             const fiber = FiberMap.getUnsafe(fetches, requestId);
             if (Option.isSome(fiber)) fiber.value.interruptUnsafe();
           },
+          webSocket,
           onWake: (owner) => {
             wakeups.wake(owner);
             Queue.offerUnsafe(loopWake, undefined);

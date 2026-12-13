@@ -190,6 +190,7 @@ function openBridge(): SocketApp {
     exchange: () => {
       throw new Error("the tear socket model starts no fetches");
     },
+    webSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
     cancelExchange: () => undefined,
     onWake: (owner) => {
       wakes.push(Number(owner));

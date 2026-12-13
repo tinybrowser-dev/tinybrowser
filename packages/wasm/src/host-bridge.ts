@@ -3,6 +3,7 @@ import type {
   FetchOutcome,
   FetchRequest,
   RawBrowser,
+  WebSocketConnect,
   WebsocketMessage,
   WebsocketOutcome,
   WebsocketRequest,
@@ -11,19 +12,10 @@ import type {
 export interface HostBridgeOptions {
   exchange: (request: FetchRequest) => Promise<FetchOutcome>;
   cancelExchange: (requestId: bigint) => void;
+  webSocket: WebSocketConnect;
   onWake?: (owner: bigint) => void;
   onError: (error: unknown) => void;
 }
-
-// https://websockets.spec.whatwg.org/#websocket-opening-handshake — the DOM constructor has no handshake options, while Bun's has them
-interface HandshakeWebSocketConstructor {
-  new (
-    url: string,
-    options: { headers: Record<string, string>; protocols: string[] },
-  ): WebSocket;
-}
-
-const BunWebSocket = WebSocket as unknown as HandshakeWebSocketConstructor;
 
 function failure(error: FetchError): FetchOutcome {
   return { tag: "err", val: error };
@@ -32,6 +24,7 @@ function failure(error: FetchError): FetchOutcome {
 export class HostBridge {
   readonly #exchange: HostBridgeOptions["exchange"];
   readonly #cancelExchange: HostBridgeOptions["cancelExchange"];
+  readonly #webSocket: HostBridgeOptions["webSocket"];
   readonly #onWake: ((owner: bigint) => void) | undefined;
   readonly #onError: (error: unknown) => void;
   readonly #owners = new Map<bigint, bigint>();
@@ -43,6 +36,7 @@ export class HostBridge {
   constructor(options: HostBridgeOptions) {
     this.#exchange = options.exchange;
     this.#cancelExchange = options.cancelExchange;
+    this.#webSocket = options.webSocket;
     this.#onWake = options.onWake;
     this.#onError = options.onError;
   }
@@ -107,19 +101,12 @@ export class HostBridge {
     if (this.#sockets.has(request.id)) return false;
     let socket: WebSocket;
     try {
-      // https://websockets.spec.whatwg.org/#websocket-opening-handshake — the engine computes the Origin and Cookie headers; a browser WebSocket cannot set either, but Bun's host API takes both
-      socket =
-        typeof Bun === "undefined"
-          ? new WebSocket(request.url, request.protocols)
-          : new BunWebSocket(request.url, {
-              headers: {
-                Origin: request.origin,
-                ...(request.cookie === undefined
-                  ? {}
-                  : { Cookie: request.cookie }),
-              },
-              protocols: request.protocols,
-            });
+      // https://websockets.spec.whatwg.org/#websocket-opening-handshake
+      socket = this.#webSocket(request.url, {
+        protocols: request.protocols,
+        origin: request.origin,
+        cookie: request.cookie,
+      });
     } catch {
       queueMicrotask(() => {
         this.#completeSocket(request.id, request.owner, { tag: "err", val: "connect" });
@@ -209,7 +196,12 @@ export class HostBridge {
     if (entry.socket.readyState === WebSocket.CONNECTING) {
       entry.socket.close();
     } else if (entry.socket.readyState === WebSocket.OPEN) {
-      entry.socket.close(code === 0 ? undefined : code, reason);
+      // https://websockets.spec.whatwg.org/#dom-websocket-close — step 1 rejects any code other than 1000 or 3000-4999; 1001 is reserved for the user agent (https://websockets.spec.whatwg.org/#make-disappear).
+      if (code === 1000 || (code >= 3000 && code <= 4999)) {
+        entry.socket.close(code, reason);
+      } else {
+        entry.socket.close();
+      }
     }
   }
 

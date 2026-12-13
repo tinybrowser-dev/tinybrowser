@@ -151,9 +151,12 @@ browser can be driven with the same clients:
 
 ```ts
 import { Bidi, Cdp } from "@tinybrowser/sdk/promise"
-import { createTinyBrowser } from "@tinybrowser/wasm/promise"
+import { createTinyBrowser, headerWebSocket } from "@tinybrowser/wasm/promise"
 
-const browser = await createTinyBrowser({ /* bytes, instantiate, fetch */ })
+const browser = await createTinyBrowser({
+  /* bytes, instantiate, fetch */
+  webSocket: headerWebSocket,
+})
 const tab = browser.createUserContext().createTab()
 const cdp = await Cdp.connect(browser.cdpSocket(tab.raw.owner()))
 const bidi = await Bidi.connect(browser.bidiSocket())

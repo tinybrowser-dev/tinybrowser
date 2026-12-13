@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { headerWebSocket } from "../dist/index.js";
 import type { WasiSinks } from "../dist/index.js";
 import { createTinyBrowser } from "../dist/promise/index.js";
 import type { TinyBrowserOptions, TinyBrowserPromise } from "../dist/promise/index.js";
@@ -30,6 +31,7 @@ export async function launchLiveBrowser(
     instantiate,
     module: { bytes: Object.fromEntries(modules) },
     fetch: globalThis.fetch,
+    webSocket: headerWebSocket,
     ...options,
   });
 }

@@ -162,6 +162,7 @@ describe("live protocol end to end", () => {
   let serveCdp;
   let serveWebDriver;
   let createTinyBrowser;
+  let headerWebSocket;
   let instantiate;
 
   before(async () => {
@@ -169,13 +170,14 @@ describe("live protocol end to end", () => {
       const promise = await import("../dist/promise/index.js");
       const wasm = await import("../dist/wasm/tinybrowser.js");
       ({ serveCdp, serveWebDriver } = promise);
-      ({ createTinyBrowser } = promise);
+      ({ createTinyBrowser, headerWebSocket } = promise);
       ({ instantiate } = wasm);
       live = await startPageServer();
       browser = await createTinyBrowser({
         instantiate,
         module: { bytes: await loadCoreModules() },
         fetch: globalThis.fetch,
+        webSocket: headerWebSocket,
       });
     }
   });

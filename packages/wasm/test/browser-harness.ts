@@ -2,8 +2,21 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 
-import { Network, TinyBrowser, WasmModule, Wasi } from "../src/index.js";
-import type { FetchOutcome, Instantiate, NetworkService, TinyBrowserOptions } from "../src/index.js";
+import {
+  Network,
+  TinyBrowser,
+  WasmModule,
+  Wasi,
+  WebSocketFactory,
+  headerWebSocket,
+} from "../src/index.js";
+import type {
+  FetchOutcome,
+  Instantiate,
+  NetworkService,
+  TinyBrowserOptions,
+  WebSocketConnect,
+} from "../src/index.js";
 import { createMockModule, unusedModuleLoader } from "./mock-engine.js";
 import type { MockScenario } from "./mock-engine.js";
 
@@ -58,6 +71,7 @@ export function abortableDelayedNetwork(
 export interface CreateBrowserOptions
   extends Omit<TinyBrowserOptions, "instantiate"> {
   network?: NetworkService;
+  webSocket?: WebSocketConnect;
 }
 
 const runtimes: Array<{ dispose(): Promise<void> }> = [];
@@ -72,11 +86,12 @@ export async function launchBrowser(
   instantiate: Instantiate,
   options: CreateBrowserOptions = {},
 ): Promise<TinyBrowser> {
-  const { network, ...engineOptions } = options;
+  const { network, webSocket, ...engineOptions } = options;
   const engine: TinyBrowserOptions = { instantiate, ...engineOptions };
   const layer = TinyBrowser.layer(engine).pipe(
     Layer.provide(WasmModule.layerLoader(unusedModuleLoader)),
     Layer.provide(Layer.succeed(Network, network ?? immediateNetwork())),
+    Layer.provide(WebSocketFactory.layer(webSocket ?? headerWebSocket)),
     Layer.provide(Wasi.layer()),
   );
   const runtime = ManagedRuntime.make(layer);
