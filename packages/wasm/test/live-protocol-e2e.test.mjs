@@ -45,6 +45,18 @@ async function loadChromium() {
 
 const chromium = HAS_WASM ? await loadChromium() : undefined;
 
+const REQUIRE_LIVE = process.env.TINYBROWSER_REQUIRE_WASM_DIST === "1";
+if (REQUIRE_LIVE && !HAS_WASM) {
+  throw new Error(
+    "TINYBROWSER_REQUIRE_WASM_DIST=1 but dist/wasm/tinybrowser.core.wasm is not built",
+  );
+}
+if (REQUIRE_LIVE && chromium === undefined) {
+  throw new Error(
+    "TINYBROWSER_REQUIRE_WASM_DIST=1 but playwright-core is not installed",
+  );
+}
+
 const PAGE_HTML = `<!doctype html>
 <html>
 <head><title>Protocol E2E</title></head>

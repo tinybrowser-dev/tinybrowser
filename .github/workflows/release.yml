@@ -259,6 +259,8 @@ jobs:
     needs: [verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      TINYBROWSER_REQUIRE_WASM_DIST: "1"
     steps:
       - uses: actions/checkout@v7
       - name: Download the release artifacts
@@ -326,6 +328,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: tools/playwright/package-lock.json
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -337,6 +341,9 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
       - name: Install the wasm toolchain
         run: bun install --frozen-lockfile
+      - name: Install the Playwright bridge
+        working-directory: tools/playwright
+        run: npm ci --no-audit --no-fund
       - name: Verify the pinned wasm optimizer
         working-directory: packages/wasm
         run: |
@@ -369,8 +376,6 @@ jobs:
         run: bun run test:node
       - name: Executor tests
         working-directory: apps/executor
-        env:
-          TINYBROWSER_REQUIRE_WASM_DIST: "1"
         run: bun test
       - name: Verify the build output
         working-directory: packages/wasm
