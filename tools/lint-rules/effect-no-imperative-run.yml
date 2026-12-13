@@ -11,21 +11,33 @@ ignores:
   - packages/sdk/src/promise/**
   - apps/executor/test/**
   - apps/executor/wasm.d.ts
-  - packages/wasm/src/driver.ts
-  - packages/wasm/src/network.ts
-  - packages/wasm/src/cdp-socket.ts
-  - packages/wasm/src/bidi-socket.ts
 metadata:
   ignore-reasons:
     packages/sdk/src/promise/**: "the Promise entry points are where an Effect is run"
     apps/executor/test/**: "test code, not Effect source"
     apps/executor/wasm.d.ts: "a hand-written declaration file"
-    packages/wasm/src/driver.ts: "loadModule satisfies the Promise-based wasm instantiate callback, which has no Effect shape"
-    packages/wasm/src/network.ts: "makeFetchHttpClient is a sync factory for non-Effect embedders; FetchHttpClient.layer acquires no scoped resource"
-    packages/wasm/src/cdp-socket.ts: "createCdpSocket is a synchronous Socket factory and Queue has no unsafe constructor"
-    packages/wasm/src/bidi-socket.ts: "createBidiSocket is a synchronous Socket factory and Queue has no unsafe constructor"
+  allowed-sites:
+    "Effect.runSync(Queue.*(...))": "a synchronous factory building a Queue; Queue has no unsafe constructor"
+    "makeFetchHttpClient": "a sync factory for non-Effect embedders; FetchHttpClient.layer acquires no scoped resource"
+    "loadModule": "satisfies the Promise-based wasm instantiate callback, which has no Effect shape"
 rule:
   pattern: Effect.$RUN($$$)
+  not:
+    any:
+      - pattern: Effect.runSync(Queue.$QUEUE($$$))
+      - pattern: Effect.runSync(Queue.$QUEUE<$$$TYPES>($$$))
+      - inside:
+          stopBy: end
+          kind: function_declaration
+          has:
+            field: name
+            regex: ^makeFetchHttpClient$
+      - inside:
+          stopBy: end
+          kind: variable_declarator
+          has:
+            field: name
+            regex: ^loadModule$
 constraints:
   RUN:
     regex: ^run(Promise|Sync|Fork)

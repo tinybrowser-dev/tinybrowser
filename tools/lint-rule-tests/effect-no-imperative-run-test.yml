@@ -7,7 +7,17 @@ valid:
     const program = Effect.gen(function* () {
       return yield* work;
     });
+  - |
+    const wake = Effect.runSync(Queue.dropping<void>(1));
+  - |
+    export function makeFetchHttpClient(fetchImpl: FetchLike): HttpClient.HttpClient {
+      return Effect.runSync(build(fetchImpl));
+    }
 invalid:
+  - |
+    export function makeOtherClient(fetchImpl: FetchLike): HttpClient.HttpClient {
+      return Effect.runSync(build(fetchImpl));
+    }
   - |
     const value = Effect.runSync(effect);
   - |
