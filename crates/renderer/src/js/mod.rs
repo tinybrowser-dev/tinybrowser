@@ -3049,8 +3049,8 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
-    fn install_url_host_functions(
-        ctx: &Ctx<'_>,
+    fn install_url_host_functions<'js>(
+        ctx: &Ctx<'js>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
         let object_url_create = world.clone();
@@ -3062,10 +3062,11 @@ impl JsRealm {
 
         bridge::object(ctx)?.set(
             "__tbCreateObjectURL",
-            Func::from(move |contents: String, content_type: String| {
-                object_url_create
-                    .borrow_mut()
-                    .create_object_url(contents, content_type)
+            Func::from(move |contents: TypedArray<'_, u8>, content_type: String| {
+                object_url_create.borrow_mut().create_object_url(
+                    crate::js::bindings::buffer_source_copy(&contents),
+                    content_type,
+                )
             }),
         )?;
 
@@ -3078,13 +3079,14 @@ impl JsRealm {
 
         bridge::object(ctx)?.set(
             "__tbObjectUrlBytes",
-            Func::from(move |url: String| {
-                use base64::Engine as _;
-                object_url_bytes
-                    .borrow()
-                    .object_url_bytes(&url)
-                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
-            }),
+            Func::from(
+                move |ctx: Ctx<'js>, url: String| -> rquickjs::Result<Value<'js>> {
+                    match object_url_bytes.borrow().object_url_bytes(&url) {
+                        Some(bytes) => Ok(TypedArray::new(ctx, bytes)?.into_value()),
+                        None => Ok(Value::new_null(ctx)),
+                    }
+                },
+            ),
         )?;
 
         bridge::object(ctx)?.set(

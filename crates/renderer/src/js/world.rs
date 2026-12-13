@@ -150,19 +150,6 @@ impl SameObject {
 pub(crate) const MAX_CANVAS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_BITMAP_BYTES: usize = 256 * 1024 * 1024;
 
-// https://w3c.github.io/FileAPI/#dfn-createObjectURL — the blob URL store holds a string, so a blob's bytes travel through the bridge base64 encoded behind this prefix.
-pub(crate) const OBJECT_URL_BASE64_PREFIX: &str = "tb-blob-base64:";
-
-pub(crate) fn decode_object_url_contents(contents: &str) -> Vec<u8> {
-    if let Some(encoded) = contents.strip_prefix(OBJECT_URL_BASE64_PREFIX) {
-        use base64::Engine as _;
-        return base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .unwrap_or_default();
-    }
-    contents.as_bytes().to_vec()
-}
-
 pub(crate) fn canvas_bytes(width: u32, height: u32) -> Option<usize> {
     usize::try_from(width)
         .ok()?
@@ -3688,7 +3675,7 @@ impl World {
 
     pub(crate) fn create_object_url(
         &mut self,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Option<String> {
         let (scope, origin) = {
@@ -3703,7 +3690,7 @@ impl World {
             .create_object_url(scope, &origin, contents, content_type)
     }
 
-    // https://w3c.github.io/FileAPI/#dfn-createObjectURL — the blob URL store keeps the bytes, and the bridge sends them base64 encoded because an extension document can hold any binary payload.
+    // https://w3c.github.io/FileAPI/#blob-url-resolve
     pub(crate) fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
         let (scope, origin) = {
             let doc = self.doc.borrow();
@@ -3712,11 +3699,10 @@ impl World {
                 crate::protocol::SerializedOrigin::from(&doc.origin),
             )
         };
-        let record = self
-            .runtime
+        self.runtime
             .services
-            .resolve_object_url(scope, &origin, url)?;
-        Some(decode_object_url_contents(&record.contents))
+            .resolve_object_url(scope, &origin, url)
+            .map(|record| record.contents)
     }
 
     pub(crate) fn object_url_text(&self, url: &str) -> Option<String> {

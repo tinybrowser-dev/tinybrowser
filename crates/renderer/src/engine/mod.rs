@@ -4132,6 +4132,56 @@ mod messaging_tests {
         );
     }
 
+    // https://w3c.github.io/FileAPI/#blob-url-resolve — fetch and XMLHttpRequest read a blob URL's bytes unchanged, including bytes that are not UTF-8.
+    #[test]
+    fn fetch_and_xhr_read_a_binary_blob_url_unchanged() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><title>blob</title>",
+                ),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        evaluate(
+            &mut engine,
+            "(() => {\
+               const url = URL.createObjectURL(new Blob([new Uint8Array([0, 255, 128, 1, 254])]));\
+               const list = (buffer) => Array.from(new Uint8Array(buffer)).join(',');\
+               window.fetched = null;\
+               window.requested = null;\
+               fetch(url).then((response) => response.arrayBuffer())\
+                 .then((buffer) => { window.fetched = list(buffer); });\
+               const xhr = new XMLHttpRequest();\
+               xhr.open('GET', url);\
+               xhr.responseType = 'arraybuffer';\
+               xhr.onload = () => { window.requested = list(xhr.response); };\
+               xhr.send();\
+               const sync = new XMLHttpRequest();\
+               sync.open('GET', URL.createObjectURL(new Blob(['h\u{e9}llo \u{2713}'])), false);\
+               sync.send();\
+               window.synced = sync.responseText;\
+             })()",
+        );
+        drain_until(&mut engine, |engine| {
+            engine
+                .eval_in(
+                    FrameId::MAIN,
+                    "String(window.fetched !== null && window.requested !== null)",
+                )
+                .is_ok_and(|done| done == "true")
+        });
+        assert_eq!(evaluate(&mut engine, "window.fetched"), "0,255,128,1,254");
+        assert_eq!(evaluate(&mut engine, "window.requested"), "0,255,128,1,254");
+        assert_eq!(
+            evaluate(&mut engine, "window.synced"),
+            "h\u{e9}llo \u{2713}"
+        );
+    }
+
     fn cooperative_page(engine: &mut Engine) {
         engine
             .mount_frame(

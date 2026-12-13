@@ -483,7 +483,8 @@ pub enum StorageCall {
     BlobCreate {
         scope: u64,
         origin: SerializedOrigin,
-        contents: String,
+        #[serde(with = "net::wire_bytes::vec_u8")]
+        contents: Vec<u8>,
         content_type: String,
     },
     BlobResolve {

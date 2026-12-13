@@ -4674,6 +4674,7 @@ name = "webstorage"
 version = "0.0.20"
 dependencies = [
  "getrandom",
+ "net",
  "serde",
  "url",
  "web-origin",

@@ -83,7 +83,7 @@ globalThis.URL = class URL {
 };
 globalThis.URL.createObjectURL = function(blob) {
   const data = __tbBrand(blob, __tbBlobData, 'value is not a Blob');
-  const url = host.__tbCreateObjectURL('tb-blob-base64:' + __tbBase64Encode(data.bytes), data.type);
+  const url = host.__tbCreateObjectURL(data.bytes, data.type);
   if (url == null) throw new RangeError('object URL budget exceeded');
   return url;
 };

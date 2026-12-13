@@ -750,10 +750,10 @@ const __tbReadAllBytes = async stream => {
 Object.defineProperty(globalThis.Response.prototype, Symbol.toStringTag, { value: 'Response', writable: false, enumerable: false, configurable: true });
 const __tbLookupObjectUrl = url => {
   const key = url.split('#')[0];
-  const encoded = host.__tbObjectUrlBytes(key);
-  if (encoded === null || encoded === undefined) return null;
+  const contents = host.__tbObjectUrlBytes(key);
+  if (contents === null) return null;
   const content_type = host.__tbObjectUrlType(key);
-  return { contents: __tbBase64Bytes(encoded), type: content_type === null || content_type === undefined ? '' : content_type };
+  return { contents, type: content_type === null || content_type === undefined ? '' : content_type };
 };
 const __tbReferrerPolicy = value => {
   const policy = String(value);
@@ -1178,7 +1178,7 @@ globalThis.fetch = function(input, init) {
         finish(reject, new TypeError('Failed to fetch'));
         return;
       }
-      const contents = typeof entry.contents === 'string' ? __tbUtf8Encode(entry.contents) : entry.contents;
+      const contents = __tbBytesCopy(entry.contents);
       const range = __tbHeadersLookupRaw(headers, 'range');
       if (range === null) {
         const blobType = entry.type === null || entry.type === undefined ? '' : entry.type;

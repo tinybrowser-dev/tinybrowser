@@ -395,7 +395,7 @@ impl StorageHost for NullServices {
         &self,
         scope: u64,
         origin: &crate::protocol::SerializedOrigin,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Option<String> {
         let origin = match origin {

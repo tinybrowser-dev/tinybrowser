@@ -18,7 +18,8 @@ pub enum ObjectUrlError {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRecord {
-    pub contents: String,
+    #[serde(with = "net::wire_bytes::vec_u8")]
+    pub contents: Vec<u8>,
     pub content_type: String,
 }
 
@@ -30,7 +31,7 @@ pub enum BlobOrigin<Owner> {
 
 #[derive(Clone, Debug)]
 struct BlobEntry<Owner> {
-    contents: Arc<str>,
+    contents: Arc<[u8]>,
     content_type: Arc<str>,
     origin: BlobOrigin<Owner>,
     owner: Owner,
@@ -98,7 +99,7 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
         owner: Owner,
         scope: u64,
         origin: Option<url::Origin>,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Result<String, ObjectUrlError> {
         let length = contents
@@ -169,7 +170,7 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
         let table = self.lock();
         let entry = table.entries.get(object_url_key(url))?;
         Self::matches_caller(entry, owner, scope, caller_origin).then(|| BlobRecord {
-            contents: entry.contents.to_string(),
+            contents: entry.contents.to_vec(),
             content_type: entry.content_type.to_string(),
         })
     }
@@ -184,7 +185,7 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
             BlobOrigin::Opaque { .. } => None,
         };
         Some((
-            entry.contents.as_bytes().to_vec(),
+            entry.contents.to_vec(),
             entry.content_type.to_string(),
             origin,
         ))
@@ -249,13 +250,19 @@ mod tests {
         let a = Url::parse("https://a.test/").expect("url").origin();
         let b = Url::parse("https://b.test/").expect("url").origin();
         let url = store
-            .create(1, 10, Some(a.clone()), "hello".into(), "text/plain".into())
+            .create(
+                1,
+                10,
+                Some(a.clone()),
+                b"hello".to_vec(),
+                "text/plain".into(),
+            )
             .expect("blob");
         assert!(url.starts_with("blob:https://a.test/"));
         assert_eq!(
             store.resolve(2, 20, Some(&a), &format!("{url}#frag")),
             Some(BlobRecord {
-                contents: "hello".into(),
+                contents: b"hello".to_vec(),
                 content_type: "text/plain".into(),
             })
         );
@@ -270,7 +277,7 @@ mod tests {
     fn opaque_origin_blobs_only_match_their_creating_scope() {
         let store: ObjectUrlStore<u64> = ObjectUrlStore::default();
         let url = store
-            .create(1, 10, None, "secret".into(), "text/html".into())
+            .create(1, 10, None, b"secret".to_vec(), "text/html".into())
             .expect("blob");
         assert!(url.starts_with("blob:null/"));
         assert!(store.resolve(1, 10, None, &url).is_some());
@@ -288,7 +295,7 @@ mod tests {
                 1,
                 10,
                 None,
-                "x".repeat(MAX_OBJECT_URL_BYTES + 1),
+                vec![b'x'; MAX_OBJECT_URL_BYTES + 1],
                 String::new(),
             ),
             Err(ObjectUrlError::TooLarge),
@@ -300,13 +307,13 @@ mod tests {
                     1,
                     10,
                     None,
-                    "x".repeat(MAX_OBJECT_URL_BYTES - 1),
+                    vec![b'x'; MAX_OBJECT_URL_BYTES - 1],
                     String::new(),
                 )
                 .is_ok()
         );
         assert_eq!(
-            store.create(1, 10, None, "yy".into(), String::new()),
+            store.create(1, 10, None, b"yy".to_vec(), String::new()),
             Err(ObjectUrlError::QuotaExceeded),
             "an aggregate overflow reports the exhausted quota"
         );

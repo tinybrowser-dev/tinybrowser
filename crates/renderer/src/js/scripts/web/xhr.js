@@ -288,7 +288,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends EventTarget {
         if (entry === null) {
           __tbXhrSyncError(data, 'The request failed due to a network error.');
         }
-        const bytes = __tbUtf8Encode(String(entry.contents));
+        const bytes = __tbBytesCopy(entry.contents);
         // https://fetch.spec.whatwg.org/#scheme-fetch
         __tbXhrFinish(this, data, generation, 200, bytes, data.url, [['content-type', entry.type]], true);
         return;
@@ -316,9 +316,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends EventTarget {
           __tbXhrError(this, data, 'error');
           return;
         }
-        const bytes = typeof entry.contents === 'string'
-          ? __tbUtf8Encode(entry.contents)
-          : entry.contents;
+        const bytes = __tbBytesCopy(entry.contents);
         __tbXhrFinish(this, data, blobGeneration, 200, bytes, data.url,
           [['content-type', entry.type]], false);
       }, 0);

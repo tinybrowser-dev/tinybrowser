@@ -1595,7 +1595,7 @@ pub trait StorageHost: Send + Sync + 'static {
         &self,
         scope: u64,
         origin: &SerializedOrigin,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Option<String>;
 

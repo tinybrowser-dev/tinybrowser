@@ -2336,7 +2336,7 @@ impl StorageRouter<'_> {
         &self,
         scope: u64,
         origin: &renderer::SerializedOrigin,
-        contents: String,
+        contents: Vec<u8>,
         content_type: String,
     ) -> Result<ServiceReply, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
