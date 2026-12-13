@@ -5,7 +5,7 @@ import type {
   AxTreeOptions,
   NodeHandle,
   DomRect,
-  RawTab,
+  BrowserTab,
 } from "@tinybrowser/wasm"
 
 const AX_TREE_OPTIONS: AxTreeOptions = {
@@ -71,8 +71,8 @@ export interface AgentRefTarget {
   rect: DomRect
 }
 
-export function buildAgentSnapshot(tab: RawTab): AgentSnapshot {
-  const tree = tab.axTree(AX_TREE_OPTIONS)
+export function buildAgentSnapshot(tab: BrowserTab): AgentSnapshot {
+  const tree = tab.getFullAXTree(AX_TREE_OPTIONS)
   const rows = flattenAxTree(tree)
   const plain = rows.map((row) => row.line).join("\n")
   return {
@@ -98,9 +98,9 @@ export function buildAgentRefs(
   return refs
 }
 
-export function readNodeBox(tab: RawTab, handle: NodeHandle): DomRect | null {
+export function readNodeBox(tab: BrowserTab, handle: NodeHandle): DomRect | null {
   try {
-    return tab.nodeBox(handle) ?? null
+    return tab.nodeBox(handle)
   } catch {
     return null
   }

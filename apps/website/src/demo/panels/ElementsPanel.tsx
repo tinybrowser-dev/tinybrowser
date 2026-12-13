@@ -93,7 +93,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     if (tab === null || current === null) return null
     try {
       const own = tab.nodeBox(node.handle)
-      if (own !== undefined && own.width > 0 && own.height > 0) return own
+      if (own !== null && own.width > 0 && own.height > 0) return own
       const pending = [...(current.childIndices[node.index] ?? [])]
       let found: DomRect | null = null
       let visited = 0
@@ -104,7 +104,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
         const child = current.nodes[index]
         if (child === undefined) continue
         const rect = tab.nodeBox(child.handle)
-        if (rect !== undefined && rect.width > 0 && rect.height > 0) {
+        if (rect !== null && rect.width > 0 && rect.height > 0) {
           if (found === null) {
             found = { ...rect }
           } else {
@@ -145,7 +145,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     try {
       const state = tab.nodeState(node.handle)
       const box = boxFor(node)
-      const styles = parseStyleRows(tab.eval(styleExpression(selector)))
+      const styles = parseStyleRows(tab.evaluate(styleExpression(selector)))
       return { key, node, selector, state, box, styles, error: null }
     } catch (cause) {
       return {
@@ -192,8 +192,8 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
       return null
     }
     try {
-      const raw = parseSnapshot(tab.eval(snapshotExpression(MAX_ELEMENTS)))
-      const handles = tab.querySelectorAll(undefined, "*")
+      const raw = parseSnapshot(tab.evaluate(snapshotExpression(MAX_ELEMENTS)))
+      const handles = tab.querySelectorAll("*")
       const next = buildSnapshot(raw, handles)
       const first = !hasSnapshot
       const generation = next.nodes[0]?.handle.documentGeneration ?? null
@@ -301,7 +301,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     if (tab === null) return
     try {
       const handle = tab.hitTest(x, y)
-      if (handle === undefined) {
+      if (handle === null) {
         setNotice("No element at that point.")
         return
       }
@@ -326,7 +326,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
     if (tab === null) return
     try {
       const handle = tab.hitTest(x, y)
-      if (handle === undefined) {
+      if (handle === null) {
         clearHighlight()
         return
       }
@@ -336,7 +336,7 @@ export function ElementsPanel(props: { ctx: DemoContext; active?: () => boolean 
         return
       }
       const rect = tab.nodeBox(handle)
-      if (rect === undefined) {
+      if (rect === null) {
         clearHighlight()
         return
       }

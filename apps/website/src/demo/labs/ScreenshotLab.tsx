@@ -1,11 +1,11 @@
 import { Show, createMemo, createSignal, onSettled } from "solid-js"
+import type { ScreenshotFormat } from "@tinybrowser/wasm"
 import type { DemoContext } from "../panels/context"
 import { formatBytes } from "../shell/console"
 import "./labs.css"
 
 type FormatKind = "png" | "jpeg"
 type CaptureMode = "viewport" | "full"
-type ShotFormat = { tag: "png" } | { tag: "jpeg"; val: number }
 
 interface Capture {
   url: string
@@ -45,7 +45,7 @@ export function ScreenshotLab(props: { ctx: DemoContext }) {
     if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
   })
 
-  function captureScreenshot(): void {
+  async function captureScreenshot(): Promise<void> {
     if (busy()) return
     const tab = props.ctx.tab()
     if (tab === null) {
@@ -59,15 +59,15 @@ export function ScreenshotLab(props: { ctx: DemoContext }) {
       const width = Math.max(1, Math.round(size.width))
       let height = Math.max(1, Math.round(size.height))
       if (mode() === "full") {
-        const content = tab.contentSize(0n)
+        const content = tab.contentSize(0)
         height = Math.min(FULL_PAGE_MAX_HEIGHT, Math.max(height, Math.ceil(Number(content.height))))
       }
       const kind = formatKind()
-      const format: ShotFormat = kind === "png" ? { tag: "png" } : { tag: "jpeg", val: quality() }
+      const format: ScreenshotFormat =
+        kind === "png" ? { tag: "png" } : { tag: "jpeg", quality: quality() }
       // The renderer resizes its viewport to the requested capture size for the
       // paint and restores it afterwards, so full page needs no shell resize.
-      const bytes = tab.screenshot({
-        frame: 0n,
+      const bytes = await tab.captureScreenshot({
         width,
         height,
         format,
@@ -172,7 +172,7 @@ export function ScreenshotLab(props: { ctx: DemoContext }) {
           type="button"
           class="lab-shot-capture"
           disabled={!props.ctx.ready() || busy()}
-          onClick={captureScreenshot}
+          onClick={() => void captureScreenshot()}
         >
           {busy() ? "Encoding…" : "Capture"}
         </button>

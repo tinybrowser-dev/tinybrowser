@@ -1,4 +1,4 @@
-import type { DomRect, RawTab } from "@tinybrowser/wasm"
+import type { BrowserTab, DomRect } from "@tinybrowser/wasm"
 
 /**
  * Contract between the demo shell (`DemoApp.tsx`) and every DevTools panel or
@@ -10,7 +10,7 @@ export interface DemoContext {
   /** Engine finished booting and the active session has a tab. */
   ready: () => boolean
   /** Tab of the active session, or `null` before boot. */
-  tab: () => RawTab | null
+  tab: () => BrowserTab | null
   /** Label of the active session, e.g. "Profile A". */
   sessionLabel: () => string
   /**
@@ -22,7 +22,7 @@ export interface DemoContext {
   viewport: () => { width: number; height: number }
   /**
    * Draws a highlight box on the active viewport's overlay canvas. `rect` is in
-   * viewport CSS pixels (the same space as `RawTab.nodeBox`). `null` clears it.
+   * viewport CSS pixels (the same space as `BrowserTab.nodeBox`). `null` clears it.
    */
   highlight: (rect: DomRect | null, label?: string) => void
   /**

@@ -1,10 +1,9 @@
 import type {
-  BrowserContext,
+  UserContext,
   BrowserTab,
   FetchHeader,
   FetchOutcome,
   HopSettledInfo,
-  TinyBrowser,
 } from "@tinybrowser/wasm"
 import { drawPaintDiffOverlay } from "./overlays"
 import { canvasScale, setCanvasScale } from "./scale"
@@ -38,7 +37,7 @@ export type UserAgentPreset = "tinybrowser" | "chrome"
 export interface SessionState {
   slot: SessionSlot
   label: string
-  context: BrowserContext
+  context: UserContext
   tab: BrowserTab
   lastRgba: Uint8Array | null
   lastSource: { kind: "url"; url: string } | { kind: "html"; url: string; html: string }
@@ -233,19 +232,6 @@ export function canvasPoint(
   return {
     x: (((event.clientX - rect.left) / rect.width) * canvas.width) / scale,
     y: (((event.clientY - rect.top) / rect.height) * canvas.height) / scale,
-  }
-}
-
-export async function registerSiteFonts(browser: TinyBrowser): Promise<number> {
-  const fontUrl = document.querySelector<HTMLLinkElement>('link[rel="preload"][as="font"]')?.href
-  if (!fontUrl) return 0
-  try {
-    const response = await fetch(fontUrl)
-    if (!response.ok) return 0
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    return browser.registerFont(bytes)
-  } catch {
-    return 0
   }
 }
 

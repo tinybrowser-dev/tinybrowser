@@ -23,7 +23,7 @@ function loadedUrl(ctx: DemoContext): string | null {
   const tab = ctx.tab()
   if (!ctx.ready() || tab === null) return null
   try {
-    return tab.lastResponse() === undefined ? null : tab.url()
+    return tab.lastResponse() === null ? null : tab.url()
   } catch {
     return null
   }

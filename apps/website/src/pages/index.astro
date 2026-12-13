@@ -38,26 +38,61 @@ const browser = await chromium.connectOverCDP("http://127.0.0.1:41234")
 const page = browser.contexts()[0].pages()[0]
 await page.goto("https://example.com")
 console.log(await page.title())`
-const wasmQuickstart = `import { createTinyBrowser } from "@tinybrowser/wasm"
-import { instantiate } from "@tinybrowser/wasm/instantiate"
-import {
-  createNodeModuleLoader,
-  createNodeTransport,
-  createNodeWasi,
-} from "@tinybrowser/wasm/node"
+const wasmQuickstart = `import { readFile } from "node:fs/promises"
 
-const browser = await createTinyBrowser({
+import { instantiate } from "@tinybrowser/wasm/instantiate"
+import { createTinyBrowser, headerWebSocket } from "@tinybrowser/wasm/promise"
+
+const coreUrl = new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm"))
+const names = ["tinybrowser.core.wasm", "tinybrowser.core2.wasm", "tinybrowser.core3.wasm"]
+const bytes = Object.fromEntries(
+  await Promise.all(names.map(async (name) => [name, await readFile(new URL(name, coreUrl))])),
+)
+
+await using browser = await createTinyBrowser({
   instantiate,
-  module: createNodeModuleLoader(import.meta.resolve("@tinybrowser/wasm/core.wasm")),
-  wasi: createNodeWasi(),
-  transport: createNodeTransport(),
+  module: { bytes },
+  fetch,
+  webSocket: headerWebSocket,
+  files: {},
 })
 
 const tab = browser.createUserContext().createTab()
 const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
 
-console.log(result.ok, result.reason, tab.title())
-browser.dispose()`
+console.log(result.ok, result.reason, tab.title())`
+const wasmEffectQuickstart = `import { NodeFileSystem, NodePath } from "@effect/platform-node"
+import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
+
+import { instantiate } from "@tinybrowser/wasm/instantiate"
+import {
+  Network,
+  TinyBrowser,
+  Wasi,
+  WasmModule,
+  WebSocketFactory,
+  fetchHttpClientLayer,
+  headerWebSocket,
+} from "@tinybrowser/wasm"
+
+const Browser = TinyBrowser.layer({ instantiate }).pipe(
+  Layer.provide(WasmModule.layerFile(new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm")))),
+  Layer.provide(Network.layer().pipe(Layer.provide(fetchHttpClientLayer(fetch)))),
+  Layer.provide(WebSocketFactory.layer(headerWebSocket)),
+  Layer.provide(NodeFileSystem.layer),
+  Layer.provide(NodePath.layer),
+  Layer.provide(Wasi.layerLogger),
+)
+
+const program = Effect.gen(function* () {
+  const browser = yield* TinyBrowser
+  const tab = browser.createUserContext().createTab()
+  const result = yield* Effect.promise(() => tab.navigate("https://example.com/"))
+  return [result.reason, tab.title()]
+})
+
+console.log(await Effect.runPromise(program.pipe(Effect.provide(Browser))))`
 const repoBlob = "https://github.com/tinybrowser-dev/tinybrowser/blob/main"
 const wasmDocs = `${repoBlob}/packages/wasm/README.md`
 const docsUrl = "https://tinybrowser.ericc.ch/#documentation"
@@ -71,8 +106,12 @@ const waitModes = [
 
 const wasmApi = [
   [
-    "createTinyBrowser({ instantiate, module, transport, wasi, profile, logLevel })",
-    "Boots one browser with the daemon option set. fonts, loadFonts, onWake, and onError are optional.",
+    "createTinyBrowser({ instantiate, module, fetch, webSocket, files, wasi })",
+    "Promise API from @tinybrowser/wasm/promise. Boots one browser with the daemon option set: profile, identity, logLevel, fonts, and loadFonts are optional.",
+  ],
+  [
+    "TinyBrowser.layer({ instantiate })",
+    "Effect API from @tinybrowser/wasm. Needs WasmModule, Network, WebSocketFactory, Wasi, and FileSystem layers; the Promise API runs this layer on a ManagedRuntime.",
   ],
   [
     "browser.createUserContext({ identity, storageState })",
@@ -100,9 +139,10 @@ const wasmApi = [
     "Runs JS in the page and returns a string. timeoutMs gives the call its own wall clock.",
   ],
   [
-    "await tab.render(width, height)",
-    "One-shot RGBA frame: { width, height, rgba }. This is the screenshot path; bring your own PNG encoder.",
+    "await tab.captureScreenshot({ width, height, clip, format })",
+    'Encoded PNG or JPEG bytes. format is { tag: "png" } or { tag: "jpeg", quality }.',
   ],
+  ["await tab.render(width, height)", "One-shot RGBA frame: { width, height, rgba }."],
   [
     "context.exportStorageState() / context.importStorageState(state)",
     "Playwright-shaped cookies, origins, and optional IndexedDB.",
@@ -119,14 +159,22 @@ const wasmApi = [
     "extension.triggerAction(tab) / extension.uninstall()",
     "Opens the action popup as a tab tied to tab, or returns null when the extension declares no popup. navigate to chrome-extension://<id>/<page> to load an extension page.",
   ],
-  ["browser.dispose()", "Closes contexts, tabs, and the engine."],
+  [
+    "serveCdp(browser, { port }) / serveWebDriver(browser, { port })",
+    "Serves CDP or WebDriver (Classic and BiDi) on Node. The Effect API has layerCdpRoutes and layerWebDriverRoutes for any HttpServer.",
+  ],
+  [
+    "browser.cdpSocket(owner) / browser.bidiSocket()",
+    "In-process protocol sockets. Drive them with the typed clients in @tinybrowser/sdk.",
+  ],
+  ["await browser.close()", "Disposes the runtime, which closes contexts, tabs, and the engine."],
 ]
 
 const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed anywhere:
 
 1. To embed it (Cloudflare Workers, Node, Bun, or a web page), use the WebAssembly build:
    - \`npm install @tinybrowser/wasm\` (or \`bun add @tinybrowser/wasm\`)
-   - Read ${wasmDocs} and pick the loader that matches your runtime (Node, Bun, browser, or Workers).
+   - Read ${wasmDocs}. Use the Promise API (\`@tinybrowser/wasm/promise\`) or the Effect API (\`TinyBrowser.layer\`) and provide the module source, fetch, WebSocket factory, and file system for your runtime (Node, Bun, browser, or Workers).
 2. To drive it with Playwright, Selenium, CDP, or WebDriver, install the native binary:
    - npm (no global install): npx tinybrowser --help
    - macOS / Linux: ${unixCmd}
@@ -241,13 +289,16 @@ const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed an
     <h2>Documentation</h2>
     <h3>WebAssembly</h3>
     <p>
-      <code>@tinybrowser/wasm</code> ships as a WASI Preview 2 component. You pass the component,
-      the module loader, the WASI shims, and the transport.
+      <code>@tinybrowser/wasm</code> ships as a WASI Preview 2 component with two entries: the
+      Effect API at the package root, where the engine's dependencies are layers, and the Promise
+      API at <code>@tinybrowser/wasm/promise</code>. You pass the core modules, <code>fetch</code>,
+      the WebSocket factory, and the files protocol reads answer from. Nothing is fetched or
+      detected for you.
     </p>
     <p>
-      The Node entry needs Node 22 or later. Bun, browsers, and Workers use their own loaders. Keep
-      <code>core.wasm</code> next to its two companion modules because the glue reads all three from
-      one directory.
+      It needs Node 22 or later, and <code>effect</code> ^4.2.1 is a peer dependency. Keep
+      <code>core.wasm</code> next to its two companion modules when you load them from a directory
+      or a URL.
     </p>
     <div class="install-head">
       <span class="install-label">Node quickstart</span>
@@ -256,6 +307,13 @@ const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed an
       </button>
     </div>
     <CodeBlock code={wasmQuickstart} lang="js" />
+    <div class="install-head">
+      <span class="install-label">Effect quickstart</span>
+      <button type="button" class="copy-btn" data-copy={wasmEffectQuickstart} data-label="Copy">
+        Copy
+      </button>
+    </div>
+    <CodeBlock code={wasmEffectQuickstart} lang="js" />
     <h4><code>waitUntil</code> modes</h4>
     <div class="table-scroll">
       <table>
@@ -274,7 +332,7 @@ const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed an
       </table>
     </div>
     <p class="muted">
-      <code>goto</code>, <code>mount</code>, <code>back</code>, <code>forward</code>, and
+      <code>navigate</code>, <code>setContent</code>, <code>traverseHistory</code>, and
       <code>reload</code> default to <code>load</code>. <code>restoreTabState</code> and
       <code>waitForIdle</code> default to <code>quiet</code>.
     </p>
@@ -349,7 +407,9 @@ const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed an
             </td>
           </tr>
           <tr>
-            <td>Browser loader, Workers loader, hop proxy, storage state JSON schemas</td>
+            <td>
+              Layers for Node, Bun, browsers, and Workers, hop proxy, storage state JSON schemas
+            </td>
             <td>
               <a href={wasmDocs} rel="noreferrer">
                 <code>packages/wasm/README.md</code>

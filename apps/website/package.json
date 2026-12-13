@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "astro": "astro",
-    "build": "bun run sync:wpt-results",
+    "build": "bun run sync:wpt-results && bun run sync:ubol",
     "check": "bun run check:ci && bun run build",
     "check:ci": "bun run contrast && bun run typecheck && bun run lint && bun run format && bun run test",
     "contrast": "bun scripts/check-contrast.ts",
@@ -19,32 +19,35 @@
     "lint:fix": "oxlint --fix",
     "sync:wpt-results": "bun run scripts/sync-wpt-results.ts",
     "test": "vitest run",
-    "typecheck": "astro sync && tsc --noEmit"
+    "typecheck": "astro sync && tsc --noEmit",
+    "sync:ubol": "bun run scripts/sync-ubol.ts"
   },
   "dependencies": {
     "@astrojs/solid-js": "^8.0.0",
+    "@effect/atom-solid": "4.2.1",
     "@fontsource-variable/jetbrains-mono": "^5.3.0",
     "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
     "@solidjs/web": "^2.0.4",
-    "@tinybrowser/wasm": "https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.20.tgz",
+    "@tinybrowser/wasm": "https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.21.tgz",
     "astro": "^7.4.14",
+    "effect": "4.2.1",
+    "fflate": "0.8.4",
     "lucide-static": "^1.87.0",
     "solid-js": "^2.0.4"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
     "@alchemy.run/frontend-frameworks": "2.0.0-beta.87",
-    "@effect/platform-bun": "4.1.4",
-    "@effect/platform-node": "4.1.4",
+    "@effect/platform-bun": "4.2.1",
+    "@effect/platform-node": "4.2.1",
     "@types/node": "^26.6.11",
     "alchemy": "2.0.0-beta.87",
-    "effect": "4.1.4",
     "oxfmt": "^0.81.0",
     "oxlint": "^1.96.0",
     "typescript": "7.1.0-beta",
     "vitest": "5.1.2"
   },
   "overrides": {
-    "@effect/platform-node-shared": "4.1.4"
+    "@effect/platform-node-shared": "4.2.1"
   }
 }

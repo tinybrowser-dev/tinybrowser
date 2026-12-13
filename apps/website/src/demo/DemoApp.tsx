@@ -1,10 +1,10 @@
-import { For, Show, createSignal, flush, onSettled, untrack } from "solid-js"
+import { For, Show, createSignal, flush, onSettled, untrack, useContext } from "solid-js"
+import { RegistryContext, useAtomValue } from "@effect/atom-solid"
+import * as Effect from "effect/Effect"
+import * as AtomRegistry from "effect/reactivity/AtomRegistry"
 import type {
   BrowserTab,
   DomRect,
-  FetchLike,
-  HopInfo,
-  HopSettledInfo,
   InputEvent,
   NavigationResult,
   TinyBrowser,
@@ -31,9 +31,7 @@ import {
   canvasPoint,
   clearOverlayCanvas,
   formatError,
-  hopRecord,
   paintCanvas,
-  registerSiteFonts,
   safeRead,
   type HopEntry,
   type SessionSlot,
@@ -48,6 +46,7 @@ import { AgentPanel } from "./panels/AgentPanel"
 import { ElementsPanel } from "./panels/ElementsPanel"
 import { NotAnIframe, NOT_AN_IFRAME_URL } from "./labs/NotAnIframe"
 import { ScreenshotLab } from "./labs/ScreenshotLab"
+import { UbolLab } from "./labs/UbolLab"
 import { ConsolePanel } from "./shell/ConsolePanel"
 import { LabSwitch } from "./shell/LabSwitch"
 import { NetworkPanel } from "./shell/NetworkPanel"
@@ -55,7 +54,7 @@ import { SettingsPanel } from "./shell/SettingsPanel"
 import { StoragePanel } from "./shell/StoragePanel"
 import { formatConsoleArgs, type ConsoleEntry } from "./shell/console"
 import { drawHighlightBox } from "./shell/overlay"
-import { wasmModuleUrl } from "./wasm-assets"
+import { hopsAtom } from "./hops"
 
 const PROGRESSIVE_PAINT_INTERVAL_MS = 200
 const MAX_CONSOLE_ENTRIES = 400
@@ -136,8 +135,13 @@ export function DemoApp() {
   const [consoleEntries, setConsoleEntries] = createSignal<ReadonlyArray<ConsoleEntry>>([])
   const [sourceHtml, setSourceHtml] = createSignal(interactiveAppHtml)
 
-  const [hops, setHops] = createSignal<ReadonlyArray<HopEntry>>([])
-  const [requestCount, setRequestCount] = createSignal(0)
+  const registry = useContext(RegistryContext)
+  const [browserRuntime, setBrowserRuntime] = createSignal<
+    typeof import("./browser-runtime") | null
+  >(null)
+  const hopLog = useAtomValue(() => hopsAtom)
+  const hops = (): ReadonlyArray<HopEntry> => Array.from(hopLog().values()).reverse()
+  const requestCount = (): number => hopLog().size
 
   const [cookies, setCookies] = createSignal<ReadonlyArray<StorageCookie>>([])
   const [localEntries, setLocalEntries] = createSignal<ReadonlyArray<StorageEntry>>([])
@@ -167,11 +171,9 @@ export function DemoApp() {
   let overlayRefs: Array<RefLabel> | null = null
   let lastRenderError: string | null = null
   let diffTimer: ReturnType<typeof setTimeout> | null = null
-  let hopsFrame: number | null = null
   let viewportFrame: number | null = null
   let viewportResizeTimer: ReturnType<typeof setTimeout> | null = null
   let stackResizeObserver: ResizeObserver | null = null
-  const hopMap = new Map<number, HopEntry>()
 
   function getActiveSession(): SessionState | null {
     return activeSlotSignal() === "b" && sessionB !== null ? sessionB : sessionA
@@ -201,46 +203,7 @@ export function DemoApp() {
   }
 
   function clearHops(): void {
-    hopMap.clear()
-    setHops([])
-    setRequestCount(0)
-  }
-
-  function refreshHops(): void {
-    setHops(Array.from(hopMap.values()).reverse())
-  }
-
-  function scheduleHopsUpdate(): void {
-    if (hopsFrame !== null) return
-    hopsFrame = requestAnimationFrame(() => {
-      hopsFrame = null
-      refreshHops()
-    })
-  }
-
-  function recordHopStart(info: HopInfo): void {
-    const id = Number(info.request.id)
-    hopMap.set(id, {
-      id,
-      owner: Number(info.request.owner),
-      method: info.request.method,
-      url: info.request.url,
-    })
-    setRequestCount(hopMap.size)
-    scheduleHopsUpdate()
-  }
-
-  function recordHopSettled(info: HopSettledInfo): void {
-    const record = hopRecord(info)
-    hopMap.set(record.id, {
-      id: record.id,
-      owner: record.owner,
-      method: record.method,
-      url: record.url,
-      record,
-    })
-    setRequestCount(hopMap.size)
-    scheduleHopsUpdate()
+    registry.set(hopsAtom, new Map())
   }
 
   function activeOverlay(): HTMLCanvasElement | undefined {
@@ -291,7 +254,7 @@ export function DemoApp() {
     const active = getActiveSession()
     if (!active) return
     const currentUrl = safeRead(() => active.tab.url())
-    setCookies(active.context.cookies())
+    setCookies(active.context.getCookies())
     setLocalEntries(active.context.localStorage(currentUrl))
     setSessionEntries(active.tab.sessionStorage(currentUrl))
   }
@@ -419,11 +382,11 @@ export function DemoApp() {
     owner: TinyBrowser,
     seed: Pick<SessionState, "slot" | "label" | "lastSource">,
   ): SessionState {
-    const context = owner.createContext()
+    const context = owner.createUserContext()
     const session: SessionState = {
       ...seed,
       context,
-      tab: context.openTab("http://tinybrowser.invalid/", ""),
+      tab: context.createTab(),
       lastRgba: null,
       navigated: false,
       contentReady: false,
@@ -581,7 +544,7 @@ export function DemoApp() {
     session.lastSource = { kind: "url", url: normalized }
     return runPump(session, {
       freshNavigation: true,
-      run: (signal) => session.tab.goto(normalized, { signal, waitUntil: "quiet" }),
+      run: (signal) => session.tab.navigate(normalized, { signal, waitUntil: "quiet" }),
     })
   }
 
@@ -597,7 +560,7 @@ export function DemoApp() {
     session.lastSource = { kind: "html", url: targetUrl, html }
     return runPump(session, {
       freshNavigation: true,
-      run: (signal) => session.tab.mount(targetUrl, html, { signal, waitUntil: "quiet" }),
+      run: (signal) => session.tab.setContent(html, targetUrl, { signal, waitUntil: "quiet" }),
     })
   }
 
@@ -607,8 +570,8 @@ export function DemoApp() {
       freshNavigation: true,
       run: (signal) =>
         direction === "back"
-          ? session.tab.back({ signal, waitUntil: "quiet" })
-          : session.tab.forward({ signal, waitUntil: "quiet" }),
+          ? session.tab.traverseHistory(-1, { signal, waitUntil: "quiet" })
+          : session.tab.traverseHistory(1, { signal, waitUntil: "quiet" }),
     })
   }
 
@@ -691,7 +654,7 @@ export function DemoApp() {
     if (sourceOverride !== undefined) setEvalSource(sourceOverride)
     const started = performance.now()
     try {
-      const value = active.tab.eval(source)
+      const value = active.tab.evaluate(source)
       const elapsed = (performance.now() - started).toFixed(1)
       const prefix = label ? `${label} (${elapsed}ms)` : `eval (${elapsed}ms)`
       appendConsole({ kind: "eval", level: "eval", text: `${prefix} → ${value}` })
@@ -711,8 +674,8 @@ export function DemoApp() {
     const started = performance.now()
     setEvalSource("while (true) {}")
     try {
-      const value = active.tab.evalBounded("while (true) {}", 200)
-      appendConsole({ kind: "eval", level: "eval", text: `evalBounded returned: ${value}` })
+      const value = active.tab.evaluate("while (true) {}", { timeoutMs: 200 })
+      appendConsole({ kind: "eval", level: "eval", text: `evaluate returned: ${value}` })
     } catch (error: unknown) {
       const elapsed = Math.round(performance.now() - started)
       appendConsole({
@@ -723,18 +686,18 @@ export function DemoApp() {
     }
   }
 
-  function runMultiTabBenchmark(): void {
+  async function runMultiTabBenchmark(): Promise<void> {
     if (!browser) return
     const count = 8
     const started = performance.now()
     const results: Array<string> = []
     for (let index = 0; index < count; index += 1) {
       const t0 = performance.now()
-      const context = browser.createContext()
+      const context = browser.createUserContext()
       const html = `<!doctype html><title>Tab ${index + 1}</title><body><p id="n">${index + 1}</p></body><script>document.getElementById("n").textContent = "tab-" + (${index + 1} * 10);</script>`
-      const tab = context.openTab(`https://tab-${index + 1}.example/`, html)
-      tab.step()
-      const value = tab.eval('document.getElementById("n").textContent')
+      const tab = context.createTab()
+      await tab.setContent(html, `https://tab-${index + 1}.example/`, { waitUntil: "load" })
+      const value = tab.evaluate('document.getElementById("n").textContent')
       results.push(
         `tab[${index}] ${tab.title()} -> ${value} (${(performance.now() - t0).toFixed(1)}ms)`,
       )
@@ -756,7 +719,6 @@ export function DemoApp() {
 
   function selectTab(tab: DemoTab): void {
     setActiveTab(tab)
-    if (tab === "network") refreshHops()
     if (tab === "storage") refreshStorageView()
   }
 
@@ -852,7 +814,7 @@ export function DemoApp() {
   function applyUserAgent(preset: UserAgentPreset): void {
     const active = getActiveSession()
     if (!active) return
-    active.tab.setIdentity(preset)
+    active.tab.setUserAgentOverride(preset)
     setUaPreset(preset)
     if (active.lastSource.kind === "url") {
       void openUrlInActive(active.lastSource.url)
@@ -878,7 +840,7 @@ export function DemoApp() {
     const active = getActiveSession()
     if (!active) return
     const currentUrl = safeRead(() => active.tab.url())
-    active.context.clearCookies()
+    active.context.deleteCookies()
     active.context.clearLocalStorage(currentUrl)
     active.tab.raw.clearSessionStorage(currentUrl)
     refreshStorageView()
@@ -887,7 +849,7 @@ export function DemoApp() {
   function readLiveDom(): void {
     const active = getActiveSession()
     if (!active) return
-    setSourceHtml(safeRead(() => active.tab.eval("document.documentElement.outerHTML")))
+    setSourceHtml(safeRead(() => active.tab.evaluate("document.documentElement.outerHTML")))
   }
 
   function mountEditorHtml(): void {
@@ -903,7 +865,7 @@ export function DemoApp() {
   }
 
   function pickHitAt(session: SessionState, point: { x: number; y: number }): InspectHit | null {
-    return inspectElementAt((source) => session.tab.eval(source), point.x, point.y)
+    return inspectElementAt((source) => session.tab.evaluate(source), point.x, point.y)
   }
 
   function canvasHandlers(slot: SessionSlot) {
@@ -921,7 +883,7 @@ export function DemoApp() {
         if (!inspectEnabled() || slot !== "a" || !sessionA) return
         const point = canvasPoint(event.currentTarget, event)
         if (!point) return
-        const hit = inspectElementAt((src) => sessionA?.tab.eval(src) ?? "", point.x, point.y)
+        const hit = inspectElementAt((src) => sessionA?.tab.evaluate(src) ?? "", point.x, point.y)
         redrawOverlays(hit)
       },
       onPointerLeave: () => {
@@ -954,7 +916,11 @@ export function DemoApp() {
         event.currentTarget.focus()
 
         if (inspectEnabled() && slot === "a") {
-          pinnedInspect = inspectElementAt((src) => targetSession.tab.eval(src), point.x, point.y)
+          pinnedInspect = inspectElementAt(
+            (src) => targetSession.tab.evaluate(src),
+            point.x,
+            point.y,
+          )
           redrawOverlays(null)
           if (pinnedInspect) {
           }
@@ -1079,6 +1045,10 @@ export function DemoApp() {
         setStageMode("single")
         setActiveSlot("a")
         break
+      case "ubol":
+        setStageMode("single")
+        setActiveSlot("a")
+        break
       default: {
         const unhandled: never = id
         throw new Error(`unhandled lab: ${String(unhandled)}`)
@@ -1091,27 +1061,12 @@ export function DemoApp() {
 
   async function boot(): Promise<void> {
     try {
-      const [{ createTinyBrowser }, { instantiate }, wasmBrowser] = await Promise.all([
-        import("@tinybrowser/wasm"),
-        import("@tinybrowser/wasm/instantiate"),
-        import("@tinybrowser/wasm/browser"),
-      ])
-      const fetchFromPage: FetchLike = (input, init) => fetch(input, init)
-      const started = await createTinyBrowser({
-        instantiate,
-        module: (name) =>
-          wasmBrowser.loadBrowserWasmModule({ url: wasmModuleUrl(name), fetch: fetchFromPage }),
-        wasi: wasmBrowser.createBrowserWasi(),
-        transport: wasmBrowser.createProxyTransport({
-          endpoint: "/api/hop",
-          fetch: fetchFromPage,
-          onHopStart: recordHopStart,
-          onHopSettled: recordHopSettled,
-        }),
-      })
+      const runtime = await import("./browser-runtime")
+      const started = await Effect.runPromise(
+        AtomRegistry.getResult(registry, runtime.browserAtom, { suspendOnWaiting: true }),
+      )
       browser = started
-
-      await registerSiteFonts(started)
+      setBrowserRuntime(runtime)
       sessionA = openSession(started, {
         slot: "a",
         label: "Profile A",
@@ -1145,7 +1100,6 @@ export function DemoApp() {
     void boot()
     return () => {
       if (diffTimer !== null) clearTimeout(diffTimer)
-      if (hopsFrame !== null) cancelAnimationFrame(hopsFrame)
       if (viewportFrame !== null) cancelAnimationFrame(viewportFrame)
       if (viewportResizeTimer !== null) clearTimeout(viewportResizeTimer)
       stackResizeObserver?.disconnect()
@@ -1157,7 +1111,7 @@ export function DemoApp() {
 
   const ctx: DemoContext = {
     ready: () => ready(),
-    tab: () => getActiveSession()?.tab.raw ?? null,
+    tab: () => getActiveSession()?.tab ?? null,
     sessionLabel: () => getActiveSession()?.label ?? "Profile A",
     revision: () => revision(),
     viewport: () => ({ width: viewportWidth(), height: viewportHeight() }),
@@ -1416,6 +1370,10 @@ export function DemoApp() {
           <Show when={lab() === "screenshot"}>
             <ScreenshotLab ctx={ctx} />
           </Show>
+
+          <Show when={lab() === "ubol" ? browserRuntime() : null}>
+            {(runtime) => <UbolLab ctx={ctx} ubol={runtime().ubolAtom} />}
+          </Show>
         </div>
 
         <aside class="demo-devtools" id="demo-devtools" aria-label="DevTools">
@@ -1454,7 +1412,7 @@ export function DemoApp() {
                 onEvalSource={setEvalSource}
                 onRun={runEval}
                 onBoundedLoop={runBoundedInfiniteLoopTest}
-                onBenchmark={runMultiTabBenchmark}
+                onBenchmark={() => void runMultiTabBenchmark()}
               />
             </div>
 

@@ -5,7 +5,7 @@ import { canvasScale } from "../scale"
 /**
  * Overlay boxes are drawn in CSS pixels of the page. The canvases hold device
  * pixels, so drawing scales the context by the canvas's device scale and a rect
- * from `RawTab.nodeBox` maps straight onto it. Ink comes from the theme tokens so
+ * from `BrowserTab.nodeBox` maps straight onto it. Ink comes from the theme tokens so
  * the overlay follows light and dark mode.
  */
 function themeInk(canvas: HTMLCanvasElement): { ink: string; paper: string } {
