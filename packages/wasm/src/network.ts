@@ -27,6 +27,7 @@ import {
   shouldStripHeader,
 } from "./fetch-mapping.js";
 import { decodeHopFrame, encodeBase64 } from "./hop-wire.js";
+import { resolveProxyEndpoint } from "./proxy-endpoint.js";
 import type {
   FetchError,
   FetchHeader,
@@ -474,27 +475,6 @@ function decodeHopResponse(
   });
 }
 
-function resolveHopEndpoint(endpoint: string | URL, factory: string): string {
-  const raw = endpoint instanceof URL ? endpoint.href : endpoint;
-  if (raw.length === 0) {
-    throw new TypeError(`${factory} requires a non-empty endpoint`);
-  }
-  try {
-    return new URL(raw).href;
-  } catch {
-    if (
-      typeof location !== "undefined" &&
-      typeof location.origin === "string" &&
-      location.origin !== "null"
-    ) {
-      return new URL(raw, location.origin + location.pathname).href;
-    }
-  }
-  throw new TypeError(
-    `${factory} requires an absolute endpoint outside a browser: ${raw}`,
-  );
-}
-
 function preprocess(
   request: HttpClientRequest.HttpClientRequest,
 ): Effect.Effect<HttpClientRequest.HttpClientRequest> {
@@ -505,7 +485,7 @@ function makeProxyHttpClient(
   client: HttpClient.HttpClient,
   options: ProxyHttpClientOptions,
 ): HttpClient.HttpClient {
-  const endpoint = resolveHopEndpoint(options.endpoint, "ProxyHttpClient.layer");
+  const endpoint = resolveProxyEndpoint(options.endpoint, "ProxyHttpClient.layer").href;
   const headers = options.headers ?? {};
   const http = withoutTracerPropagation(client);
 
@@ -554,10 +534,10 @@ export const ProxyHttpClient = {
   layer(
     options: ProxyHttpClientOptions,
   ): Layer.Layer<HttpClient.HttpClient, never, HttpClient.HttpClient> {
-    const endpoint = resolveHopEndpoint(
+    const endpoint = resolveProxyEndpoint(
       options.endpoint,
       "ProxyHttpClient.layer",
-    );
+    ).href;
     return Layer.effect(
       HttpClient.HttpClient,
       Effect.map(HttpClient.HttpClient, (client) =>

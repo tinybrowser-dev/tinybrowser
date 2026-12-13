@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import type { WebSocketConnect, WebSocketHandshake, WebSocketLike } from "./types.js";
+import { resolveProxyEndpoint } from "./proxy-endpoint.js";
 import {
   closeMirrored,
   decodeRelayReply,
@@ -186,36 +187,14 @@ export interface ProxyWebSocketOptions {
 }
 
 function resolveRelayEndpoint(endpoint: string | URL): string {
-  const raw = endpoint instanceof URL ? endpoint.href : endpoint;
-  if (raw.length === 0) {
-    throw new TypeError(
-      "ProxyWebSocket.layer requires a non-empty endpoint",
-    );
-  }
-  let url: URL | null = null;
-  try {
-    url = new URL(raw);
-  } catch {
-    if (
-      typeof location !== "undefined" &&
-      typeof location.origin === "string" &&
-      location.origin !== "null"
-    ) {
-      url = new URL(raw, location.origin + location.pathname);
-    }
-  }
-  if (url === null) {
-    throw new TypeError(
-      `ProxyWebSocket.layer requires an absolute endpoint outside a browser: ${raw}`,
-    );
-  }
+  const url = resolveProxyEndpoint(endpoint, "ProxyWebSocket.layer");
   if (url.protocol === "http:") {
     url.protocol = "ws:";
   } else if (url.protocol === "https:") {
     url.protocol = "wss:";
   } else if (url.protocol !== "ws:" && url.protocol !== "wss:") {
     throw new TypeError(
-      `ProxyWebSocket.layer requires an http:, https:, ws:, or wss: endpoint: ${raw}`,
+      `ProxyWebSocket.layer requires an http:, https:, ws:, or wss: endpoint: ${url.href}`,
     );
   }
   return url.href;
