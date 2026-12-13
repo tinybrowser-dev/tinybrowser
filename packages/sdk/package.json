@@ -46,19 +46,20 @@
     "build": "tsc -p tsconfig.build.json",
     "generate": "bun run scripts/generate.ts",
     "check:generated": "bun run scripts/check-generated.ts",
-    "test": "bun test --path-ignore-patterns 'test/live-wasm.test.ts'",
-    "test:live": "bun test test/live-wasm.test.ts",
+    "test": "vitest run --config vitest.ci.config.ts",
+    "test:live": "vitest run test/live-wasm.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "bun run check:generated && bun run typecheck && bun run test",
-    "check:ci": "tsc -p tsconfig.ci.json && bun test --path-ignore-patterns 'test/live-wasm.test.ts'"
+    "check:ci": "tsc -p tsconfig.ci.json && vitest run --config vitest.ci.config.ts"
   },
   "peerDependencies": {
     "effect": "^4.2.1"
   },
   "devDependencies": {
     "@tinybrowser/wasm": "workspace:*",
-    "bun-types": "^1.4.5",
+    "@types/node": "26.6.12",
     "effect": "4.2.1",
-    "typescript": "7.1.0-beta"
+    "typescript": "7.1.0-beta",
+    "vitest": "5.1.2"
   }
 }

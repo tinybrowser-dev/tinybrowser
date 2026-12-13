@@ -97,7 +97,7 @@
             "include": ["**/test/**/*.ts"],
             "options": {
               "diagnosticSeverity": {
-                // bun tests are Promise-based and log to the test runner
+                // tests are Promise-based and log to the test runner
                 "newPromise": "off",
                 "globalTimers": "off",
                 "globalDate": "off",

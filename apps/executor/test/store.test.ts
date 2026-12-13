@@ -1,19 +1,25 @@
-import { Database } from "bun:sqlite";
+import { describe, test, expect, beforeEach, afterEach } from "vitest";
+
+import { readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 
 import type { StorageCookie, StorageState, TabState } from "@tinybrowser/wasm";
 
 import { appendLogs, cloneSession, configureSession, deleteSession, getSession, hasTab, listSessions, loadSession, loadSessionInfo, loadSnapshotState, readArtifact, readLogs, saveArtifact, saveSessionState, saveSnapshotState } from "../store.js";
 import type { SessionProfile, SqlCursor, SqlLike, SqlReaderLike, SqlRow, SqlValue, StoredSnapshot } from "../store.js";
 
-const migrationOne = await Bun.file(
+const migrationOne = await readFile(
   new URL("../migrations/0001_tinybrowser.sql", import.meta.url),
-).text();
-const migrationTwo = await Bun.file(
+  "utf8",
+);
+const migrationTwo = await readFile(
   new URL("../migrations/0002_profiles_and_artifacts.sql", import.meta.url),
-).text();
-const migrationThree = await Bun.file(
+  "utf8",
+);
+const migrationThree = await readFile(
   new URL("../migrations/0003_device_scale_factor.sql", import.meta.url),
-).text();
+  "utf8",
+);
 const migrationSql = `${migrationOne}\n${migrationTwo}\n${migrationThree}`;
 
 function toBinding(value: SqlValue): string | number | null | Uint8Array {
@@ -41,14 +47,14 @@ function createCursor<Row extends SqlRow>(
   };
 }
 
-function createSql(db: Database): SqlLike {
+function createSql(db: DatabaseSync): SqlLike {
   const exec = <Row extends SqlRow = SqlRow>(
     query: string,
     ...bindings: SqlValue[]
   ): SqlCursor<Row> => {
     const statement = db.prepare(query);
     const params = bindings.map(toBinding);
-    const columnNames = [...statement.columnNames];
+    const columnNames = statement.columns().map((column) => column.name);
     if (columnNames.length > 0) {
       const rows = statement.all(...params) as unknown as Row[];
       return createCursor(rows, columnNames, 0);
@@ -60,7 +66,15 @@ function createSql(db: Database): SqlLike {
   return {
     exec,
     transaction<T>(work: (tx: SqlReaderLike) => T): T {
-      return db.transaction(() => work(reader))();
+      db.exec("BEGIN");
+      try {
+        const result = work(reader);
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
     },
   };
 }
@@ -200,11 +214,11 @@ function snapshotFixture(): StoredSnapshot {
 }
 
 describe("store", () => {
-  let db: Database;
+  let db: DatabaseSync;
   let sql: SqlLike;
 
   beforeEach(() => {
-    db = new Database(":memory:");
+    db = new DatabaseSync(":memory:");
     db.exec(migrationSql);
     sql = createSql(db);
   });

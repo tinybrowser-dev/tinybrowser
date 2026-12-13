@@ -1,3 +1,5 @@
+import { describe, test, expect } from "vitest";
+
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";

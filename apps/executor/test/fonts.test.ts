@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test";
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
 
 import { join } from "node:path";
 
@@ -7,8 +7,6 @@ import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise";
 
 import { executorFonts } from "../fonts.js";
 import { HAS_WASM_DIST, WASM_DIRECTORY } from "./wasm-dist.js";
-
-setDefaultTimeout(30_000);
 
 const SCRIPT_SAMPLES = [
   ["latin", "\u00e9"],
@@ -100,7 +98,7 @@ test("bundles WOFF2 data for every required script", async () => {
   }
 });
 
-describe.if(HAS_WASM_DIST)("bundled font coverage", () => {
+describe.runIf(HAS_WASM_DIST)("bundled font coverage", () => {
   let withFonts: TinyBrowserPromise;
   let withoutFonts: TinyBrowserPromise;
 

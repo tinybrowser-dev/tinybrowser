@@ -144,10 +144,11 @@ The live act and font tests load the built engine, so they need
 
 ```sh
 bun run typecheck
-bun test
+bun run test
 ```
 
-The tests use `bun:sqlite` for store tests and a real Wasm tab for act tests.
+The store tests use Node's in-memory SQLite (`node:sqlite`), and the act tests
+use a real Wasm tab.
 
 ## Deploy locally
 
@@ -199,7 +200,7 @@ tools.
 
 Do not deploy this app until the published `@tinybrowser/wasm` ships the Effect
 entry (`TinyBrowser.layer`, `makeNetwork`, `makeFetchHttpClient`); 0.0.20 has
-the removed `/workers` loaders. The local proof for this milestone is `bun test`
+the removed `/workers` loaders. The local proof for this milestone is `bun run test`
 plus the TypeScript check above.
 
 ## Packaged skill

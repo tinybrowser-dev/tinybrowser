@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test";
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
 
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
@@ -11,8 +11,6 @@ import { parseActions, runActions } from "../act.js";
 import { collectScrollMetrics, formatSnapshot } from "../snapshot.js";
 import type { StoredRefEntry, StoredSnapshot } from "../store.js";
 import { HAS_WASM_DIST, WASM_DIRECTORY } from "./wasm-dist.js";
-
-setDefaultTimeout(30_000);
 
 const APP_PATH = "/app";
 const OTHER_PATH = "/other";
@@ -214,7 +212,7 @@ describe("act parsing", () => {
   });
 });
 
-describe.if(HAS_WASM_DIST)("live act actions", () => {
+describe.runIf(HAS_WASM_DIST)("live act actions", () => {
   beforeAll(async () => {
     const [{ createTinyBrowser, headerWebSocket }, { instantiate }] = await Promise.all([
       import("@tinybrowser/wasm/promise"),

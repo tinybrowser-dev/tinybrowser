@@ -5,6 +5,8 @@ valid:
   - |
     test.if(needEnvFlag("TINYBROWSER_LIVE_PLAYWRIGHT"), "live", () => {});
   - |
+    describe.runIf(requireEnv("TINYBROWSER_LIVE_WASM"))("live wasm", () => {});
+  - |
     describe("always", () => {
       test("runs", () => {});
     });
@@ -13,6 +15,10 @@ invalid:
     describe.if(HAS_WASM_DIST)("app router", () => {});
   - |
     test.if(process.env.LIVE === "1")("live", () => {});
+  - |
+    describe.runIf(HAS_WASM_DIST)("app router", () => {});
+  - |
+    test.runIf(process.env.LIVE === "1")("live", () => {});
   - |
     describe.skipIf(!HAS_WASM_DIST)("app router", () => {});
   - |

@@ -27,33 +27,32 @@ export default defineConfig({
     typeAware: true,
     typeCheck: false,
   },
-  plugins: [...(cloudflare.plugins ?? []), "jest", "effecttsgo"],
+  plugins: [...(cloudflare.plugins ?? []), "vitest", "effecttsgo"],
   overrides: [
     {
       files: testFiles,
-      env: { jest: true },
       rules: {
-        "jest/expect-expect": [
+        "vitest/expect-expect": [
           "error",
           { assertFunctionNames: ["expect", "expectConnectionRefused"] },
         ],
-        "jest/no-disabled-tests": "error",
-        "jest/no-standalone-expect": "error",
-        "jest/valid-title": "error",
-        "jest/no-identical-title": "error",
+        "vitest/no-disabled-tests": "error",
+        "vitest/no-standalone-expect": "error",
+        "vitest/valid-title": "error",
+        "vitest/no-identical-title": "error",
       },
     },
     {
       files: ["**/live-*.test.{ts,mjs}"],
       rules: {
         // live tests assert through shared helper classes that are not test blocks
-        "jest/no-standalone-expect": "off",
+        "vitest/no-standalone-expect": "off",
       },
     },
     {
       files: testSources,
       rules: {
-        // bun tests are Promise-based and log through the test runner
+        // tests are Promise-based and log through the test runner
         "effecttsgo/global-console": "off",
         "effecttsgo/global-date": "off",
         "effecttsgo/global-fetch": "off",

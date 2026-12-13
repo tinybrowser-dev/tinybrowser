@@ -376,7 +376,7 @@ jobs:
         run: bun run test:node
       - name: Executor tests
         working-directory: apps/executor
-        run: bun test
+        run: bun run test
       - name: Verify the build output
         working-directory: packages/wasm
         run: |

@@ -84,11 +84,11 @@
   },
   "scripts": {
     "build": "bun run scripts/build-wasm.ts",
-    "test": "bun test",
+    "test": "vitest run",
     "test:tear": "tear test --runs 300 --seed 7",
     "typecheck": "tsc --noEmit",
     "check": "bun run typecheck && bun run test",
-    "check:ci": "tsc -p tsconfig.ci.json && bun test --path-ignore-patterns 'test/live-wasm.test.ts' --path-ignore-patterns 'test/live-playwright.test.ts' --path-ignore-patterns 'test/live-bidi-wasm.test.ts'",
+    "check:ci": "tsc -p tsconfig.ci.json && vitest run --config vitest.ci.config.ts",
     "test:node": "node --test test/live-playwright-node.mjs",
     "verify-pack": "node -e \"const { existsSync } = require('node:fs'); const required = ['LICENSE', 'NOTICE', 'CREDITS.md', 'dist/index.js', 'dist/index.d.ts', 'dist/promise/index.js', 'dist/promise/index.d.ts', 'dist/playwright.js', 'dist/playwright.d.ts', 'dist/instantiate.d.ts', 'dist/wasm/tinybrowser.js', 'dist/wasm/tinybrowser.core.wasm', 'dist/wasm/tinybrowser.core2.wasm', 'dist/wasm/tinybrowser.core3.wasm', 'dist/wasm/tinybrowser.component.wasm']; const missing = required.filter((file) => !existsSync(file)); if (missing.length > 0) { console.error('verify-pack: missing ' + missing.join(', ')); console.error('verify-pack: run bun run build first'); process.exit(1); }\"",
     "prepack": "npm run verify-pack"
@@ -97,10 +97,11 @@
     "@anomaly/tear": "0.3.1",
     "@bytecodealliance/jco": "^1.42.0",
     "@effect/platform-node": "4.2.1",
+    "@types/node": "26.6.12",
     "binaryen": "^132.0.0",
-    "bun-types": "^1.4.5",
     "effect": "4.2.1",
-    "typescript": "7.1.0-beta"
+    "typescript": "7.1.0-beta",
+    "vitest": "5.1.2"
   },
   "peerDependencies": {
     "@effect/platform-node": "^4.2.1",

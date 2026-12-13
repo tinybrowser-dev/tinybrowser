@@ -1,7 +1,7 @@
 id: ts-test-no-conditional-skip
 language: Ts
 severity: error
-message: Do not skip a test with describe.if/test.if/describe.skipIf/test.skipIf; require the prerequisite or fail.
+message: Do not skip a test with describe.if/test.if/describe.runIf/test.runIf/describe.skipIf/test.skipIf; require the prerequisite or fail.
 note: A condition that is false in CI silently removes the suite. Read an explicit env var that fails when it is missing.
 files:
   - packages/**/test/**/*.ts
@@ -16,15 +16,19 @@ ignores:
   - apps/executor/test/act.test.ts
   - apps/executor/test/fonts.test.ts
   - apps/executor/test/index.test.ts
+  - packages/wasm/test/live-protocol-e2e.test.mjs
 metadata:
   ignore-reasons:
     apps/executor/test/act.test.ts: "skips only where the wasm dist is not built; the release job sets TINYBROWSER_REQUIRE_WASM_DIST=1 and test/wasm-dist.ts throws when the dist is missing"
     apps/executor/test/fonts.test.ts: "skips only where the wasm dist is not built; the release job sets TINYBROWSER_REQUIRE_WASM_DIST=1 and test/wasm-dist.ts throws when the dist is missing"
     apps/executor/test/index.test.ts: "skips only where the wasm dist is not built; the release job sets TINYBROWSER_REQUIRE_WASM_DIST=1 and test/wasm-dist.ts throws when the dist is missing"
+    packages/wasm/test/live-protocol-e2e.test.mjs: "skips only where the wasm dist or playwright-core is not built; the release job sets TINYBROWSER_REQUIRE_WASM_DIST=1 and the file throws when the dist is missing"
 rule:
   any:
     - pattern: describe.if($CONDITION)
     - pattern: test.if($CONDITION)
+    - pattern: describe.runIf($CONDITION)
+    - pattern: test.runIf($CONDITION)
     - pattern: describe.skipIf($CONDITION)
     - pattern: test.skipIf($CONDITION)
 constraints:

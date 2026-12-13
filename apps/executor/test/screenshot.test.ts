@@ -1,3 +1,5 @@
+import { describe, test, expect } from "vitest";
+
 import { screenshotOutput, screenshotResult } from "../screenshot.js";
 
 const PNG_BYTES = Uint8Array.from([

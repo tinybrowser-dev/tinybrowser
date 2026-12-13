@@ -1,3 +1,5 @@
+import { describe, test, expect } from "vitest";
+
 import type { NavigationResult } from "@tinybrowser/wasm";
 
 import {
@@ -92,7 +94,7 @@ function recordingTarget(): {
   };
 }
 
-describe.if(HAS_WASM_DIST)("app router", () => {
+describe.runIf(HAS_WASM_DIST)("app router", () => {
   test("exposes every browse and sessions operation", async () => {
     const found = operations(await appRouter());
     expect([...found.keys()].sort()).toEqual(

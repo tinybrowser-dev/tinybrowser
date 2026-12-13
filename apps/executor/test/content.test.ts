@@ -1,3 +1,5 @@
+import { describe, test, expect } from "vitest";
+
 import type { BrowserTab } from "@tinybrowser/wasm";
 
 import { extractMarkdown, extractStructured, renderContentBlocks } from "../content.js";

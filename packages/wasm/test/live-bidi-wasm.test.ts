@@ -1,9 +1,14 @@
+import { describe, test, expect } from "vitest";
+
+import { spawn, spawnSync } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { Server } from "node:http";
 import { createServer as createTcpServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import type { TinyBrowserPromise } from "../dist/promise/index.js";
@@ -40,7 +45,7 @@ const PIXEL = Buffer.from(
 );
 
 interface BrowseResult {
-  readonly code: number;
+  readonly code: number | null;
   readonly stdout: string;
   readonly stderr: string;
   readonly text: string;
@@ -171,6 +176,14 @@ function browseEnvironment(home: string, port: number): Record<string, string> {
   };
 }
 
+async function readStream(stream: Readable): Promise<string> {
+  let text = "";
+  for await (const chunk of stream) {
+    text += chunk.toString();
+  }
+  return text;
+}
+
 class Browse {
   readonly #binary: string;
   readonly #env: Record<string, string>;
@@ -181,17 +194,16 @@ class Browse {
   }
 
   async run(args: readonly string[]): Promise<BrowseResult> {
-    const child = Bun.spawn({
-      cmd: [this.#binary, ...args],
+    const child = spawn(this.#binary, args, {
       env: this.#env,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
+      stdio: ["ignore", "pipe", "pipe"],
     });
     const [stdout, stderr, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
+      readStream(child.stdout),
+      readStream(child.stderr),
+      new Promise<number | null>((resolve) => {
+        child.once("close", resolve);
+      }),
     ]);
     return { code, stdout, stderr, text: stdout + stderr };
   }
@@ -272,13 +284,8 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
         return;
       }
       const binary = process.env.BROWSE_BIN ?? "browse";
-      const version = Bun.spawnSync({
-        cmd: [binary, "--version"],
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-      });
-      if (version.exitCode !== 0) {
+      const version = spawnSync(binary, ["--version"], { stdio: "ignore" });
+      if (version.status !== 0) {
         console.log(
           "skipping the live Wasm browse BiDi flow: put the @opencode/browse binary on PATH or set BROWSE_BIN",
         );
@@ -293,7 +300,7 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
       const env = browseEnvironment(home, port);
       const server = await startServer();
       const page = `${server.baseUrl}/`;
-      let relay: ReturnType<typeof Bun.spawn> | undefined;
+      let relay: ChildProcess | undefined;
       let browser: TinyBrowserPromise | undefined;
       let driver: WebDriverServerHandle | undefined;
       try {
@@ -301,12 +308,9 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
           loadFonts: async () => [readFileSync(FONT_PATH)],
         });
         driver = await serveWebDriver(browser);
-        relay = Bun.spawn({
-          cmd: [binary, "serve"],
+        relay = spawn(binary, ["serve"], {
           env,
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
+          stdio: ["ignore", "ignore", "ignore"],
         });
         await waitForListening(port, 60_000);
 
@@ -489,7 +493,7 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
           )?.value;
         expect(header("user-agent")).toContain("tinybrowser");
         expect(header("accept")).toBeDefined();
-        expect(header("cookie")).toStartWith("a=");
+        expect(header("cookie")).toMatch(/^a=/);
 
         const shots = join(home, "files");
         const viewport = await browse.json([

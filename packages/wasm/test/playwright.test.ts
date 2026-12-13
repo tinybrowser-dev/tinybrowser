@@ -1,3 +1,5 @@
+import { describe, test, expect } from "vitest";
+
 import { readFile } from "node:fs/promises";
 
 import { launchBrowser } from "./browser-harness.js";

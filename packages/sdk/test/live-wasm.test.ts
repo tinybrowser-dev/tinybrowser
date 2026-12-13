@@ -1,3 +1,5 @@
+import { describe, test, expect } from "vitest";
+
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 

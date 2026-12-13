@@ -1,3 +1,5 @@
+import { test, expect } from "vitest";
+
 import * as Effect from "effect/Effect";
 import * as Socket from "effect/socket/Socket";
 

@@ -1,3 +1,9 @@
+import { describe, test, expect } from "vitest";
+
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { Duplex } from "node:stream";
+
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -665,20 +671,37 @@ describe("websocket handshake", () => {
       cookie: null,
     };
     let opened: unknown;
-    const server = Bun.serve({
-      port: 0,
-      fetch(request, upgrade) {
-        seen.origin = request.headers.get("origin");
-        seen.cookie = request.headers.get("cookie");
-        if (upgrade.upgrade(request)) return undefined;
-        return new Response("not a websocket");
-      },
-      websocket: {
-        open(socket) {
-          socket.close();
-        },
-      },
+    const upgraded = new Set<Duplex>();
+    const server = createServer((_request, response) => {
+      response.statusCode = 400;
+      response.end("not a websocket");
     });
+    server.on("upgrade", (request, socket) => {
+      seen.origin = request.headers.origin ?? null;
+      seen.cookie = request.headers.cookie ?? null;
+      const key = request.headers["sec-websocket-key"];
+      if (key === undefined) {
+        socket.destroy();
+        return;
+      }
+      // https://datatracker.ietf.org/doc/html/rfc6455#section-1.3
+      const accept = createHash("sha1")
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      upgraded.add(socket);
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("the websocket test server has no port");
+    }
     const bridge = new HostBridge({
       exchange: async () => okOutcome(),
       cancelExchange: () => {},
@@ -697,7 +720,7 @@ describe("websocket handshake", () => {
         bridge.startWebsocket({
           id: 1n,
           owner: 7n,
-          url: `ws://127.0.0.1:${server.port}/extension`,
+          url: `ws://127.0.0.1:${address.port}/extension`,
           origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
           protocols: [],
           cookie: "session=1",
@@ -713,7 +736,8 @@ describe("websocket handshake", () => {
         val: { extensions: "", setCookie: [] },
       });
     } finally {
-      void server.stop(true);
+      for (const socket of upgraded) socket.destroy();
+      server.close();
     }
   });
 });

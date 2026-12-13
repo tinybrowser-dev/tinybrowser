@@ -1,4 +1,6 @@
-import { createServer } from "node:http";
+import { describe, test, expect } from "vitest";
+
+import { createServer, request as httpRequest } from "node:http";
 
 import * as Data from "effect/Data";
 import * as Layer from "effect/Layer";
@@ -367,15 +369,39 @@ function httpCall(
   path: string,
   options: { method?: string; headers?: Record<string, string>; body?: string } = {},
 ): Promise<{ status: number; headers: Headers; body: string }> {
-  return fetch(`${base}${path}`, {
-    method: options.method ?? "GET",
-    ...(options.headers === undefined ? {} : { headers: options.headers }),
-    ...(options.body === undefined ? {} : { body: options.body }),
-  }).then(async (response) => ({
-    status: response.status,
-    headers: response.headers,
-    body: await response.text(),
-  }));
+  const url = new URL(`${base}${path}`);
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(
+      url,
+      {
+        method: options.method ?? "GET",
+        // https://nodejs.org/api/http.html#requestoptions — the raw array form sends a header verbatim, including an empty Host
+        headers: Object.entries({ host: url.host, ...options.headers }).flat(),
+      },
+      (response) => {
+        const chunks: Array<Buffer> = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("error", reject);
+        response.on("end", () => {
+          const headers = new Headers();
+          for (const [name, value] of Object.entries(response.headers)) {
+            if (value === undefined) continue;
+            for (const entry of Array.isArray(value) ? value : [value]) {
+              headers.append(name, entry);
+            }
+          }
+          resolve({
+            status: response.statusCode ?? 0,
+            headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    request.on("error", reject);
+    if (options.body !== undefined) request.write(options.body);
+    request.end();
+  });
 }
 
 function wsUrl(base: string, path: string): string {

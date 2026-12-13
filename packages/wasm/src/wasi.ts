@@ -21,7 +21,7 @@ export interface MinimalWasiOptions {
   clock?: Clock.Clock;
   nowMs?: () => number;
   monotonicNs?: () => bigint;
-  getRandomValues?: (bytes: Uint8Array) => void;
+  getRandomValues?: (bytes: Uint8Array<ArrayBuffer>) => void;
   onStdout?: (text: string) => void;
   onStderr?: (text: string) => void;
   onExit?: (code: number) => void;
@@ -162,7 +162,7 @@ function lengthToNumber(length: bigint): number {
   return Number(length);
 }
 
-function defaultGetRandomValues(bytes: Uint8Array): void {
+function defaultGetRandomValues(bytes: Uint8Array<ArrayBuffer>): void {
   crypto.getRandomValues(bytes);
 }
 

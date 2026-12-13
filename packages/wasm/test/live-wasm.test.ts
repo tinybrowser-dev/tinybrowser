@@ -1,3 +1,7 @@
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
+
+import { spawn, spawnSync } from "node:child_process";
+import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -5,6 +9,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createServer as createTcpServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import { DomNodeError, ExtensionInstallError } from "../dist/index.js";
@@ -3251,19 +3256,16 @@ class OutputLines {
   readonly #waiters: Array<() => void> = [];
   #closed = false;
 
-  constructor(stream: ReadableStream<Uint8Array>) {
+  constructor(stream: Readable) {
     this.#read(stream).catch(() => undefined);
   }
 
-  async #read(stream: ReadableStream<Uint8Array>): Promise<void> {
-    const reader = stream.getReader();
+  async #read(stream: Readable): Promise<void> {
     const decoder = new TextDecoder();
     let buffer = "";
     try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+      for await (const chunk of stream) {
+        buffer += decoder.decode(chunk, { stream: true });
         for (;;) {
           const index = buffer.indexOf("\n");
           if (index < 0) break;
@@ -3347,9 +3349,9 @@ function installBrowse(home: string): string {
   const prefix = join(home, "npm");
   const cached = join(home, "browse-binary");
   if (existsSync(cached)) return cached;
-  const installed = Bun.spawnSync({
-    cmd: [
-      "npm",
+  const installed = spawnSync(
+    "npm",
+    [
       "install",
       "--prefix",
       prefix,
@@ -3358,17 +3360,18 @@ function installBrowse(home: string): string {
       "--loglevel=error",
       `@opencode/browse@${OPENCODE_BROWSE_VERSION}`,
     ],
-    env: {
-      ...browseEnvironment(home, 19_990),
-      npm_config_cache: join(home, "npm-cache"),
-      npm_config_update_notifier: "false",
+    {
+      env: {
+        ...browseEnvironment(home, 19_990),
+        npm_config_cache: join(home, "npm-cache"),
+        npm_config_update_notifier: "false",
+      },
+      stdio: ["ignore", "ignore", "pipe"],
     },
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-  if (installed.exitCode !== 0) {
+  );
+  if (installed.status !== 0) {
     throw new Error(
-      `npm install @opencode/browse@${OPENCODE_BROWSE_VERSION} failed: ${new TextDecoder().decode(installed.stderr)}`,
+      `npm install @opencode/browse@${OPENCODE_BROWSE_VERSION} failed: ${installed.stderr.toString()}`,
     );
   }
   const native = join(
@@ -3396,17 +3399,14 @@ async function downloadBrowseExtension(): Promise<Uint8Array> {
 }
 
 class BrowseMcpClient {
-  readonly #child: Bun.Subprocess<"pipe", "pipe", "ignore">;
+  readonly #child: ChildProcessByStdio<Writable, Readable, null>;
   readonly #lines: OutputLines;
   #nextId = 1;
 
   constructor(binary: string, env: Record<string, string>) {
-    this.#child = Bun.spawn({
-      cmd: [binary, "mcp"],
+    this.#child = spawn(binary, ["mcp"], {
       env,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "ignore",
+      stdio: ["pipe", "pipe", "ignore"],
     });
     this.#lines = new OutputLines(this.#child.stdout);
   }
@@ -3425,8 +3425,13 @@ class BrowseMcpClient {
   ): Promise<Record<string, unknown>> {
     const id = this.#nextId;
     this.#nextId += 1;
-    void this.#child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    await this.#child.stdin.flush();
+    const line = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
+    await new Promise<void>((resolve, reject) => {
+      this.#child.stdin.write(line, (error) => {
+        if (error === null || error === undefined) resolve();
+        else reject(error);
+      });
+    });
     for (;;) {
       const line = await this.#lines.next(60_000);
       if (line.trim() === "") continue;
@@ -3488,7 +3493,13 @@ function snapshotRef(snapshot: string, needle: string): string {
   return rest.slice(0, end);
 }
 
-function startMcpTarget(): { baseUrl: string; apiHits: () => number; stop: () => void } {
+interface McpTarget {
+  readonly baseUrl: string;
+  readonly apiHits: () => number;
+  readonly stop: () => void;
+}
+
+async function startMcpTarget(): Promise<McpTarget> {
   let apiHits = 0;
   const page = `<!doctype html><title>Browse MCP target</title>
 <h1>Browse MCP target</h1>
@@ -3504,24 +3515,31 @@ function startMcpTarget(): { baseUrl: string; apiHits: () => number; stop: () =>
     document.getElementById('api').textContent = data.value;
   });
 </script>`;
-  const server = Bun.serve({
-    port: 0,
-    fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/data") {
-        apiHits += 1;
-        return new Response(JSON.stringify({ value: "from the api" }), {
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return new Response(page, { headers: { "content-type": "text/html" } });
-    },
+  const server = createServer((request, response) => {
+    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    if (path === "/api/data") {
+      apiHits += 1;
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ value: "from the api" }));
+      return;
+    }
+    response.setHeader("content-type", "text/html");
+    response.end(page);
   });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("the MCP target server has no port");
+  }
   return {
-    baseUrl: `http://127.0.0.1:${server.port}/`,
+    baseUrl: `http://127.0.0.1:${address.port}/`,
     apiHits: () => apiHits,
     stop: () => {
-      void server.stop(true);
+      server.closeAllConnections();
+      server.close();
     },
   };
 }
@@ -3572,32 +3590,26 @@ describe("live Wasm OpenCode Browse", () => {
       for (const directory of ["data", "config", "state", "cache", "run", "files", "browse"]) {
         mkdirSync(join(home, directory), { recursive: true });
       }
-      let serve: ReturnType<typeof Bun.spawn> | undefined;
-      let pair: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
+      let serve: ChildProcess | undefined;
+      let pair: ChildProcessByStdio<null, Readable, null> | undefined;
       let mcp: BrowseMcpClient | undefined;
       let browser: TinyBrowserPromise | undefined;
-      let target: ReturnType<typeof startMcpTarget> | undefined;
+      let target: McpTarget | undefined;
       let pumping = false;
       let pumpTask: Promise<void> | undefined;
       try {
         const binary = installBrowse(home);
         const port = await freeBrowsePort();
         const env = browseEnvironment(home, port);
-        serve = Bun.spawn({
-          cmd: [binary, "serve"],
+        serve = spawn(binary, ["serve"], {
           env,
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
+          stdio: ["ignore", "ignore", "ignore"],
         });
         await waitForListening(port, 60_000);
 
-        pair = Bun.spawn({
-          cmd: [binary, "pair", "--wait-seconds", "180"],
+        pair = spawn(binary, ["pair", "--wait-seconds", "180"], {
           env,
-          stdin: "ignore",
-          stdout: "pipe",
-          stderr: "ignore",
+          stdio: ["ignore", "pipe", "ignore"],
         });
         const pairLines = new OutputLines(pair.stdout);
         const codeLine = await pairLines.waitFor("Pairing code: ", 90_000);
@@ -3681,7 +3693,7 @@ describe("live Wasm OpenCode Browse", () => {
         );
         expect(status.pairingState).toBe("connected");
 
-        target = startMcpTarget();
+        target = await startMcpTarget();
         const pageUrl = target.baseUrl;
         const opened = await mcp.json("navigate", { url: pageUrl });
         expect(typeof opened.tab).toBe("number");

@@ -185,7 +185,7 @@ bun run check:generated  # fail when the committed output is stale
 ## Tests
 
 ```sh
-bun test            # unit tests against an in-memory socket
+bun run test        # unit tests against an in-memory socket
 bun run test:live   # end-to-end through a built @tinybrowser/wasm dist
 ```
 
