@@ -129,15 +129,18 @@ CLI sends the directory minus `.git` and `node_modules`.
 
 ## Typecheck and test
 
-`bun run typecheck` checks against the workspace `@tinybrowser/wasm` sources, so
-it needs no built Wasm. The live act and font tests load the built engine; build
-it once from the repository root:
+`bun run typecheck` resolves `@tinybrowser/wasm` through its real `exports`
+map, so it needs the package's declarations. Emit them from the repository root,
+or run the full Wasm build once:
 
 ```sh
+cd packages/wasm && bunx tsc -p tsconfig.build.json
+# or, for the live tests too:
 bun run build:wasm
 ```
 
-Run the checks from this directory:
+The live act and font tests load the built engine, so they need
+`packages/wasm/dist/wasm/` as well. Run the checks from this directory:
 
 ```sh
 bun run typecheck
