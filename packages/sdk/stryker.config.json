@@ -1,0 +1,29 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "inPlace": true,
+  "inPlace_comment": "Stryker's sandbox rewrites tsconfig extends through the TypeScript compiler API, which TypeScript 7 no longer ships (stryker-js#6110). In place mode skips both the sandbox and that rewrite, and Stryker restores the files on SIGINT/SIGTERM and at the end of the run.",
+  "testRunner": "vitest",
+  "plugins_comment": "Bun's isolated install puts vitest-runner beside core, not above it, so Stryker's plugin glob finds nothing; name the plugin.",
+  "plugins": ["@stryker-mutator/vitest-runner"],
+  "vitest": {
+    "configFile": "vitest.ci.config.ts"
+  },
+  "coverageAnalysis": "perTest",
+  "mutate": ["src/**/*.ts", "!src/**/generated/**"],
+  "mutate_comment": "src/**/generated/** is the generator's protocol-shaped output, not our logic.",
+  "reporters": ["clear-text", "json"],
+  "jsonReporter": {
+    "fileName": "reports/mutation/mutation.json"
+  },
+  "thresholds": {
+    "high": 90,
+    "low": 80,
+    "break": null
+  },
+  "thresholds_comment": "Nightly runs report; they do not fail on surviving mutants.",
+  "timeoutFactor": 2,
+  "timeoutMS": 60000,
+  "incremental": true,
+  "incrementalFile": "reports/stryker-incremental.json",
+  "tempDirName": ".stryker-tmp"
+}

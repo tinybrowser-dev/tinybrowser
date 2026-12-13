@@ -1,0 +1,211 @@
+name: Mutation testing (TypeScript)
+
+on:
+  schedule:
+    - cron: "0 20 * * 0-5"
+    - cron: "0 20 * * 6"
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "diff: mutants in code changed in the last day; full: every mutant in scope"
+        type: choice
+        options: [diff, full]
+        default: diff
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-typescript
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: plan the run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      package_count: ${{ steps.plan.outputs.package_count }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Plan the run
+        id: plan
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          DISPATCH_SCOPE: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_SCHEDULE" == "0 20 * * 6" || "$DISPATCH_SCOPE" == "full" ]]; then
+            scope="full"
+            base=""
+          else
+            scope="diff"
+            base="$(git rev-list -1 --before="24 hours ago" HEAD)"
+          fi
+          entries=()
+          for package in sdk wasm; do
+            root="packages/$package/src"
+            files=()
+            if [[ "$scope" == full ]]; then
+              mapfile -t files < <(git ls-files "$root" | grep -E '\.ts$' | grep -v '/generated/' || true)
+            else
+              mapfile -t files < <(git diff --name-only --diff-filter=AMR "$base" HEAD -- "$root" | grep -E '\.ts$' | grep -v '/generated/' || true)
+            fi
+            mutate=()
+            for file in "${files[@]}"; do
+              [[ -f "$file" ]] || continue
+              mutate+=("${file#"packages/$package/"}")
+            done
+            if (( ${#mutate[@]} == 0 )); then
+              if [[ "$scope" == full ]]; then
+                echo "::error::no TypeScript sources to mutate under $root"
+                exit 1
+              fi
+              continue
+            fi
+            if [[ "$scope" == full ]]; then
+              entries+=("$package"$'\t')
+            else
+              list="$(printf '%s,' "${mutate[@]}")"
+              entries+=("$package"$'\t'"${list%,}")
+            fi
+          done
+          matrix="$(printf '%s\n' "${entries[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | { package: .[0], mutate: (.[1] // "") })')"
+          echo "$scope run: ${#entries[@]} package(s)"
+          {
+            echo "scope=$scope"
+            echo "matrix=$matrix"
+            echo "package_count=${#entries[@]}"
+          } >> "$GITHUB_OUTPUT"
+
+  mutants:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.package_count != '0' }}
+    name: mutants (${{ needs.prepare.outputs.scope }}, ${{ matrix.package }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Bun cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Mutation tests
+        working-directory: packages/${{ matrix.package }}
+        env:
+          MUTATE: ${{ matrix.mutate }}
+        run: |
+          set -euo pipefail
+          args=(run)
+          if [[ -n "$MUTATE" ]]; then
+            args+=(--mutate "$MUTATE")
+          fi
+          bunx stryker "${args[@]}"
+      - name: Upload the mutation report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stryker-${{ matrix.package }}
+          path: packages/${{ matrix.package }}/reports/mutation/mutation.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  report:
+    name: report the survivors
+    needs: [prepare, mutants]
+    if: ${{ always() && needs.prepare.outputs.package_count != '0' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      SCOPE: ${{ needs.prepare.outputs.scope }}
+    steps:
+      - name: Download the mutation reports
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: stryker-*
+          path: reports
+      - name: Build the report and update the tracking issue
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/typescript-mutation.md"
+          rows=""
+          details=""
+          survivors_total=0
+          count_status() {
+            jq -r --arg status "$2" '[.files[].mutants[] | select(.status == $status)] | length' "$1"
+          }
+          for report in reports/stryker-*/mutation.json; do
+            [[ -f "$report" ]] || continue
+            package="$(basename "$(dirname "$report")")"
+            package="${package#stryker-}"
+            total="$(jq -r '[.files[].mutants[]] | length' "$report")"
+            killed="$(count_status "$report" Killed)"
+            survived="$(count_status "$report" Survived)"
+            nocoverage="$(count_status "$report" NoCoverage)"
+            timeout="$(count_status "$report" Timeout)"
+            errors="$(count_status "$report" CompileError)"
+            errors=$(( errors + $(count_status "$report" RuntimeError) ))
+            covered=$(( killed + survived + timeout ))
+            score="n/a"
+            if (( covered > 0 )); then
+              score="$(awk -v killed="$killed" -v covered="$covered" 'BEGIN { printf "%.1f%%", 100 * killed / covered }')"
+            fi
+            rows+="| $package | $total | $killed | $survived | $nocoverage | $timeout | $errors | $score |"$'\n'
+            survivors_total=$(( survivors_total + survived ))
+            if (( survived > 0 )); then
+              list="$(jq -r '.files | to_entries[] | .key as $file | .value.mutants[] | select(.status == "Survived") | "\($file):\(.location.start.line):\(.location.start.column) \(.mutatorName)"' "$report" | sort)"
+              details+="<details><summary>packages/$package: $survived survived</summary>"$'\n\n'"\`\`\`"$'\n'"$list"$'\n'"\`\`\`"$'\n\n'"</details>"$'\n\n'
+            fi
+          done
+          {
+            echo "### TypeScript mutation testing ($SCOPE)"
+            echo
+            echo "Run: $RUN_URL (commit $GITHUB_SHA). Survivors are reported here; they do not fail the run."
+            echo
+            if [[ -z "$rows" ]]; then
+              echo "The run produced no reports; check the run log."
+            else
+              echo "| package | mutants | killed | survived | no coverage | timeout | errors | covered score |"
+              echo "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+              printf '%s' "$rows"
+              echo
+              if (( ${#details} > 50000 )); then
+                printf '%s' "${details:0:50000}"
+                echo "... truncated; the full lists are in the run artifacts ..."
+              else
+                printf '%s' "$details"
+              fi
+            fi
+          } > "$body"
+          if [[ "$SCOPE" == "diff" && "$survivors_total" -eq 0 ]]; then
+            exit 0
+          fi
+          number="$(gh issue list --repo "$REPO" --state all --search 'in:title "Nightly mutation testing: missed mutants"' --limit 1 --json number --jq '.[0].number // empty')"
+          if [[ -z "$number" ]]; then
+            echo "::warning::the tracking issue was not found; the report was not posted"
+            cat "$body"
+            exit 0
+          fi
+          gh issue comment "$number" --repo "$REPO" --body-file "$body"

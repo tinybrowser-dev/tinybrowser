@@ -48,6 +48,7 @@
     "check:generated": "bun run scripts/check-generated.ts",
     "test": "vitest run --config vitest.ci.config.ts",
     "test:live": "vitest run test/live-wasm.test.ts",
+    "mutants": "stryker run",
     "typecheck": "tsc --noEmit",
     "check": "bun run check:generated && bun run typecheck && bun run test",
     "check:ci": "tsc -p tsconfig.ci.json && vitest run --config vitest.ci.config.ts"
@@ -56,6 +57,8 @@
     "effect": "^4.2.1"
   },
   "devDependencies": {
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/vitest-runner": "10.1.1",
     "@tinybrowser/wasm": "workspace:*",
     "@types/node": "26.6.12",
     "effect": "4.2.1",

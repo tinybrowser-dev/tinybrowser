@@ -1,6 +1,10 @@
 /target/
 /mutants.out*/
 /node_modules/
+# Stryker's in-place backups, reports, and per-worker setup files.
+/packages/*/.stryker-tmp/
+/packages/*/reports/
+/packages/*/stryker-setup-*.js
 .direnv/
 .playwright/
 __pycache__/
