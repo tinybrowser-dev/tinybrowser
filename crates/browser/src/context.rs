@@ -205,8 +205,6 @@ pub(crate) struct ContextEmulation {
     default_time_zone: Option<renderer::TimeZone>,
     // https://w3c.github.io/webdriver-bidi/#timezone-overrides-map
     time_zone: RwLock<Option<renderer::TimeZone>>,
-    // https://w3c.github.io/webdriver-bidi/#emulated-user-agent-user-context-user-agent
-    identity: RwLock<Option<net::ValidIdentity>>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
     config: Arc<RwLock<EmulationConfig>>,
 }
@@ -231,7 +229,6 @@ impl ContextEmulation {
             user_context,
             default_time_zone,
             time_zone: RwLock::new(None),
-            identity: RwLock::new(None),
             config,
         }
     }
@@ -283,17 +280,17 @@ impl ContextEmulation {
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
     #[must_use]
     pub(crate) fn identity(&self) -> Option<net::ValidIdentity> {
-        self.identity
+        self.config
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .identity(&self.user_context)
     }
 
     fn set_identity(&self, identity: Option<net::ValidIdentity>) {
-        *self
-            .identity
+        self.config
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = identity;
+            .unwrap_or_else(PoisonError::into_inner)
+            .store_identity(Target::UserContext(self.user_context.clone()), identity);
     }
 }
 
@@ -638,6 +635,21 @@ impl BrowserContext {
         self.partition(context)
             .map(|partition| partition.services.emulation.set_identity(identity))
             .is_some()
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    pub(crate) fn set_global_identity_override(
+        &self,
+        identity: renderer::Override<net::ValidIdentity>,
+    ) {
+        let identity = match identity {
+            renderer::Override::Set(identity) => Some(identity),
+            renderer::Override::Clear => None,
+        };
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store_identity(Target::Global, identity);
     }
 
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
@@ -1236,6 +1248,50 @@ mod tests {
             context.set_user_context_identity_override(&user_context, renderer::Override::Clear)
         );
         assert_eq!(after.identity(), base);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    #[test]
+    fn an_identity_override_resolves_global_then_user_context_then_tab() {
+        let context = context();
+        let global = identity("global-agent/1.0");
+        let user_context = context.create_user_context(ResolvedUserContextOptions::default());
+        let handle = context.tab_network(&user_context).expect("network");
+        let base = context
+            .user_context_identity(&user_context)
+            .expect("user context identity");
+
+        context.set_global_identity_override(renderer::Override::Set(global.clone()));
+        assert_eq!(handle.identity(), global, "a tab reads the global override");
+        assert_eq!(
+            context
+                .tab_network(&UserContextId::default_context())
+                .expect("network")
+                .identity(),
+            global,
+            "the global override reaches every user context"
+        );
+
+        let scoped = identity("context-agent/2.0");
+        assert!(context.set_user_context_identity_override(
+            &user_context,
+            renderer::Override::Set(scoped.clone())
+        ));
+        assert_eq!(handle.identity(), scoped, "a user context beats global");
+
+        let own = identity("tab-agent/3.0");
+        handle.set_identity(Some(own.clone()));
+        assert_eq!(handle.identity(), own, "a tab beats its user context");
+        handle.set_identity(None);
+        assert_eq!(handle.identity(), scoped);
+
+        assert!(
+            context.set_user_context_identity_override(&user_context, renderer::Override::Clear)
+        );
+        assert_eq!(handle.identity(), global, "clearing falls back to global");
+
+        context.set_global_identity_override(renderer::Override::Clear);
+        assert_eq!(handle.identity(), base);
     }
 
     #[test]

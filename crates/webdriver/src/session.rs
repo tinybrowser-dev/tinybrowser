@@ -663,6 +663,13 @@ pub(crate) struct Window {
     pub(crate) order: u64,
 }
 
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GlobalOverrides {
+    pub(crate) locale: bool,
+    pub(crate) user_agent: bool,
+}
+
 pub(crate) struct Session {
     pub(crate) user_context: UserContextId,
     pub(crate) owns_user_context: bool,
@@ -683,7 +690,7 @@ pub(crate) struct Session {
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
     pub(crate) emulated_tabs: HashSet<TabId>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — a connection owns its session, so ending it clears only the global values that session stored
-    pub(crate) global_locale: bool,
+    pub(crate) global_overrides: GlobalOverrides,
     pub(crate) global_emulation: Vec<browser::EmulationUpdate>,
     // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — insertion order is the order a user context created later runs them in.
     pub(crate) preload_scripts: Vec<(String, PreloadScriptEntry)>,
@@ -963,7 +970,7 @@ pub(crate) async fn create_session(
             permissions: HashMap::new(),
             emulated_user_contexts: HashSet::new(),
             emulated_tabs: HashSet::new(),
-            global_locale: false,
+            global_overrides: GlobalOverrides::default(),
             global_emulation: Vec::new(),
             preload_scripts: Vec::new(),
             strict_file_interactability: caps.strict_file_interactability,
@@ -1013,7 +1020,7 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         windows,
         emulated_user_contexts,
         emulated_tabs,
-        global_locale,
+        global_overrides,
         global_emulation,
         ..
     } = session;
@@ -1028,6 +1035,9 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
     }
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-navigables
     for tab in emulated_tabs {
+        if let Ok(tab) = browser.tab(tab) {
+            let _ = tab.set_identity(Override::Clear).await;
+        }
         clear_emulation(browser, &Target::Tab(tab));
     }
     for emulated in emulated_user_contexts {
@@ -1039,8 +1049,11 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
         clear_emulation(browser, &Target::UserContext(emulated));
     }
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global
-    if global_locale {
+    if global_overrides.locale {
         let _ = browser.store_locale(Target::Global, None);
+    }
+    if global_overrides.user_agent {
+        let _ = browser.set_global_identity_override(Override::Clear);
     }
     for update in global_emulation {
         let _ = browser.store_emulation(Target::Global, update.cleared());

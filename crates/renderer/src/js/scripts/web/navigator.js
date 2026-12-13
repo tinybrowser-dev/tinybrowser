@@ -193,8 +193,9 @@
   mimeTypeArrayBrand.set(mimeTypeArray, true);
 
   const [Navigator, navigator] = __tbInstallGlobal('Navigator', class Navigator {
+    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
     get userAgent() {
-      return identity.userAgent;
+      return host.__tbUserAgent();
     }
     get appVersion() { return this.userAgent.replace(/^Mozilla\//, ''); }
     get appCodeName() { return 'Mozilla'; }
@@ -203,7 +204,8 @@
     get productSub() { return identity.productSub; }
     get vendor() { return identity.vendor; }
     get vendorSub() { return ''; }
-    get platform() { return identity.navigatorPlatform; }
+    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-platform
+    get platform() { return host.__tbNavigatorPlatform(); }
     get language() { return currentLanguages()[0]; }
     get languages() { return currentLanguages(); }
     get onLine() { return true; }
@@ -255,7 +257,7 @@
     __tbDefineProperty(Navigator.prototype, 'oscpu', {
       get() {
         if (!navigatorBrand.has(this)) throw new TypeError('Illegal invocation');
-        return identity.navigatorPlatform;
+        return host.__tbNavigatorPlatform();
       },
       enumerable: true,
       configurable: true,

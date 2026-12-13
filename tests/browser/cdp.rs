@@ -1461,6 +1461,84 @@ fn cross_site_navigation_announces_the_new_context_before_frame_navigated() {
     assert_eq!(evaluated["result"]["value"], json!(42));
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+#[test]
+fn user_agent_override_updates_the_loaded_document() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok("text/html", b"<!doctype html><title>user agent</title>"),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-cdp-user-agent", &url);
+    let default_user_agent = evaluate(&mut client, &session, "navigator.userAgent");
+    let default_platform = evaluate(&mut client, &session, "navigator.platform");
+
+    client
+        .call(
+            "Emulation.setUserAgentOverride",
+            &json!({"userAgent": "live-agent/1.0", "platform": "LiveOS"}),
+            Some(&session),
+        )
+        .expect("set user agent");
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.userAgent"),
+        json!("live-agent/1.0"),
+        "the loaded document reads the override without a reload"
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.appVersion"),
+        json!("live-agent/1.0")
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.platform"),
+        json!("LiveOS")
+    );
+
+    client
+        .call(
+            "Emulation.setUserAgentOverride",
+            &json!({"userAgent": ""}),
+            Some(&session),
+        )
+        .expect("clear user agent");
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.userAgent"),
+        default_user_agent
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.platform"),
+        default_platform
+    );
+
+    client
+        .call(
+            "Network.setUserAgentOverride",
+            &json!({"userAgent": "network-agent/2.0"}),
+            Some(&session),
+        )
+        .expect("network set user agent");
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.userAgent"),
+        json!("network-agent/2.0"),
+        "Network.setUserAgentOverride reaches the loaded document too"
+    );
+    client
+        .call(
+            "Network.setUserAgentOverride",
+            &json!({"userAgent": ""}),
+            Some(&session),
+        )
+        .expect("network clear user agent");
+    assert_eq!(
+        evaluate(&mut client, &session, "navigator.userAgent"),
+        default_user_agent
+    );
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
 #[test]
 fn time_zone_override_survives_a_cross_site_renderer_swap() {

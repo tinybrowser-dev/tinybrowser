@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use tokio::sync::Notify;
@@ -22,8 +22,8 @@ pub(crate) struct SharedRuntime {
     pub(crate) animation_epoch: Instant,
     // https://drafts.csswg.org/web-animations-1/#timeline-current-time
     animation_time: AtomicU64,
-    // https://wicg.github.io/ua-client-hints/#http-ua-hints
-    pub(crate) initial_identity: net::ValidIdentity,
+    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+    identity: RwLock<net::ValidIdentity>,
     pub(crate) wake: Arc<Notify>,
     pub(crate) stop: Arc<Stop>,
     pub(crate) shared: SharedHandle,
@@ -39,7 +39,7 @@ pub(crate) struct SharedRuntime {
 impl SharedRuntime {
     pub(crate) fn new(
         services: Arc<dyn BrowserServices>,
-        initial_identity: net::ValidIdentity,
+        identity: net::ValidIdentity,
         wake: Arc<Notify>,
         stop: Arc<Stop>,
         font_ctx: parley::FontContext,
@@ -52,7 +52,7 @@ impl SharedRuntime {
             clock,
             animation_epoch,
             animation_time: AtomicU64::new(0.0_f64.to_bits()),
-            initial_identity,
+            identity: RwLock::new(identity),
             wake,
             stop,
             shared: SharedHandle::new(crate::messaging::Shared::default()),
@@ -68,6 +68,26 @@ impl SharedRuntime {
 
     pub(crate) fn now(&self) -> Instant {
         self.clock.monotonic()
+    }
+
+    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+    pub(crate) fn with_identity<T>(&self, read: impl FnOnce(&net::ValidIdentity) -> T) -> T {
+        let identity = self.identity.read().unwrap_or_else(PoisonError::into_inner);
+        read(&identity)
+    }
+
+    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+    #[must_use]
+    pub(crate) fn identity(&self) -> net::ValidIdentity {
+        self.with_identity(Clone::clone)
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
+    pub(crate) fn set_identity(&self, identity: net::ValidIdentity) {
+        *self
+            .identity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = identity;
     }
 
     // https://w3c.github.io/hr-time/#dfn-time-origin
@@ -141,8 +161,6 @@ pub(crate) fn date_now_millis(clock: &rt::Clock) -> i64 {
 pub(crate) struct FrameRuntime {
     pub(crate) common: Arc<SharedRuntime>,
     pub(crate) engine_id: u64,
-    // https://wicg.github.io/ua-client-hints/#http-ua-hints
-    pub(crate) identity: Rc<RefCell<net::ValidIdentity>>,
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     pub(crate) emulation: Rc<RefCell<crate::protocol::Emulation>>,
     pub(crate) js_runtime: JsRuntimeHandle,

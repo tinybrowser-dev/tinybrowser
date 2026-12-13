@@ -576,7 +576,6 @@ describe("live Wasm OpenCode Browse over WebDriver BiDi", () => {
         );
 
         await browse.ok(["emulate", "--tab", tab, "--userAgent", "tinybrowser-live/1.0"]);
-        await browse.ok(["navigate", "--tab", tab, "--action", "reload"]);
         expect(
           await browse.ok(["eval", "--tab", tab, "navigator.userAgent"]),
         ).toContain("tinybrowser-live/1.0");

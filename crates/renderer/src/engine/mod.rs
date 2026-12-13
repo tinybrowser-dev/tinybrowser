@@ -193,7 +193,7 @@ impl Engine {
         let bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let common = Arc::new(crate::js::SharedRuntime::new(
             services,
-            identity.clone(),
+            identity,
             wake,
             stop,
             group.fonts.font_context(),
@@ -207,7 +207,6 @@ impl Engine {
         let runtime = FrameRuntime {
             common,
             engine_id,
-            identity: Rc::new(RefCell::new(identity)),
             emulation: Rc::new(RefCell::new(crate::protocol::Emulation::default())),
             js_runtime: group.js_runtime.handle(),
             documents: Rc::clone(&group.documents),
@@ -276,7 +275,7 @@ impl Engine {
                 .shared()
                 .expect("a live opener keeps its JavaScript runtime");
             (
-                rt.identity.borrow().clone(),
+                rt.identity(),
                 Arc::clone(&rt.wake),
                 Arc::clone(&rt.stop),
                 js_runtime,
@@ -292,7 +291,7 @@ impl Engine {
         let bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let common = Arc::new(crate::js::SharedRuntime::new(
             services,
-            identity.clone(),
+            identity,
             wake,
             stop,
             font_ctx.clone(),
@@ -306,7 +305,6 @@ impl Engine {
         let runtime = FrameRuntime {
             common,
             engine_id,
-            identity: Rc::new(RefCell::new(identity)),
             emulation: Rc::new(RefCell::new(crate::protocol::Emulation::default())),
             js_runtime,
             documents,
@@ -1515,7 +1513,7 @@ impl Engine {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
     pub fn set_identity(&mut self, identity: net::ValidIdentity) {
-        *self.runtime.identity.borrow_mut() = identity;
+        self.runtime.set_identity(identity);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
@@ -3665,6 +3663,21 @@ mod navigator_tests {
         assert_eq!(evaluate("navigator.productSub"), "20100101");
         assert_eq!(evaluate("navigator.oscpu"), "ProbeOS 1.0");
         assert_eq!(evaluate("navigator.taintEnabled()"), "false");
+        drop(evaluate);
+
+        // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+        let live = net::ValidIdentity::try_from(net::Identity {
+            user_agent: net::UserAgent::parse("live/2").expect("user agent"),
+            navigator_platform: "LiveOS 2.0".to_owned(),
+            ..net::Identity::default()
+        })
+        .expect("identity");
+        engine.set_identity(live);
+        let mut evaluate = |source: &str| engine.eval_in(FrameId::MAIN, source).expect("evaluate");
+        assert_eq!(evaluate("navigator.userAgent"), "live/2");
+        assert_eq!(evaluate("navigator.appVersion"), "live/2");
+        assert_eq!(evaluate("navigator.platform"), "LiveOS 2.0");
+        assert_eq!(evaluate("navigator.oscpu"), "LiveOS 2.0");
     }
 }
 
@@ -5462,6 +5475,60 @@ mod messaging_tests {
             start_worker_script(&mut engine, worker, "1").is_err(),
             "a stopped worker runs no script"
         );
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#workernavigator
+    // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+    #[test]
+    fn a_worker_reads_the_live_user_agent() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount("https://example.test/", "<!doctype html><body>"),
+            )
+            .expect("mount");
+        let _ready = engine.drain_ready();
+        let _events = engine.take_browser_events();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.w = new Worker(URL.createObjectURL(new Blob(['self.ready = true'])))",
+            )
+            .expect("spawn");
+        let (
+            _,
+            crate::protocol::BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
+                worker,
+                ..
+            }),
+        ) = next_worker_event(&mut engine)
+        else {
+            panic!("the first worker event is its start");
+        };
+        let default = net::ValidIdentity::default()
+            .user_agent()
+            .as_str()
+            .to_owned();
+        assert_eq!(
+            start_worker_script(&mut engine, worker, "navigator.userAgent").expect("user agent"),
+            crate::RemoteValue::String(default)
+        );
+
+        let identity = net::ValidIdentity::try_from(net::IdentitySpec::Custom(
+            net::UserAgent::parse("worker-live/1.0").expect("user agent"),
+        ))
+        .expect("identity");
+        engine.set_identity(identity);
+        assert_eq!(
+            start_worker_script(&mut engine, worker, "navigator.userAgent").expect("user agent"),
+            crate::RemoteValue::String("worker-live/1.0".to_owned()),
+            "a worker reads the identity the engine holds now"
+        );
+
+        engine
+            .eval_in(FrameId::MAIN, "w.terminate()")
+            .expect("terminate");
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate

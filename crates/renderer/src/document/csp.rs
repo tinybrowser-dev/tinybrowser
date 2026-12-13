@@ -109,16 +109,9 @@ impl Document {
         for violation in violations {
             // https://w3c.github.io/webappsec-csp/#directive-report-to
             if let Some(url) = self.reporting_url(&violation.report_to) {
-                let user_agent = self
-                    .world
-                    .borrow()
-                    .runtime
-                    .identity
-                    .borrow()
-                    .as_identity()
-                    .user_agent
-                    .as_str()
-                    .to_owned();
+                let user_agent = self.world.borrow().runtime.with_identity(|identity| {
+                    identity.as_identity().user_agent.as_str().to_owned()
+                });
                 let body = Self::reporting_api_body(violation, &user_agent);
                 self.queue_report(
                     &url,

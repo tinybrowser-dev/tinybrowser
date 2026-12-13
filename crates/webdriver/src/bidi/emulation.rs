@@ -215,7 +215,7 @@ async fn record_global_configuration(state: &Arc<BidiState>, configuration: &Con
         return;
     };
     match configuration {
-        Configuration::Locale(_) => session.global_locale = true,
+        Configuration::Locale(_) => session.global_overrides.locale = true,
         Configuration::Emulation(update) => {
             session
                 .global_emulation
@@ -247,6 +247,27 @@ async fn record_emulated_tabs(state: &Arc<BidiState>, tabs: &[TabHandle]) {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — each connection owns its session, so a global value is cleared by the session that stored it
+async fn record_global_user_agent(state: &Arc<BidiState>) {
+    let Some(sid) = state.session_id().await else {
+        return;
+    };
+    let mut guard = state.sessions.lock().await;
+    if let Some(session) = guard.open.get_mut(&sid) {
+        session.global_overrides.user_agent = true;
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+fn emulated_identity_from(
+    base: &ValidIdentity,
+    user_agent: &UserAgent,
+) -> Result<ValidIdentity, BidiError> {
+    let mut identity = base.as_identity().clone();
+    identity.user_agent = user_agent.clone();
+    ValidIdentity::try_from(identity).map_err(|err| BidiError::invalid_argument(err.to_string()))
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
 fn emulated_identity(
     browser: &BrowserHandle,
@@ -256,9 +277,7 @@ fn emulated_identity(
     let base = browser
         .user_context_identity(user_context)
         .map_err(|error| user_context_error(error, user_context))?;
-    let mut identity = base.as_identity().clone();
-    identity.user_agent = user_agent.clone();
-    ValidIdentity::try_from(identity).map_err(|err| BidiError::invalid_argument(err.to_string()))
+    emulated_identity_from(&base, user_agent)
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
@@ -275,10 +294,10 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
             ));
         }
     };
-    match resolve_targets(state, map).await? {
-        Targets::Contexts(tabs) => {
+    match resolve_configuration_targets(state, map).await? {
+        Some(Targets::Contexts(tabs)) => {
             let mut overrides = Vec::with_capacity(tabs.len());
-            for tab in tabs {
+            for tab in &tabs {
                 let identity = user_agent
                     .as_ref()
                     .map(|user_agent| {
@@ -292,8 +311,9 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
                     .set_identity(identity.map_or(Override::Clear, Override::Set))
                     .await;
             }
+            record_emulated_tabs(state, &tabs).await;
         }
-        Targets::UserContexts(user_contexts) => {
+        Some(Targets::UserContexts(user_contexts)) => {
             record_emulated_user_contexts(state, &user_contexts).await;
             let mut overrides = Vec::with_capacity(user_contexts.len());
             for user_context in user_contexts {
@@ -315,6 +335,22 @@ pub(crate) async fn set_user_agent_override(state: &Arc<BidiState>, params: &Val
                     let _ = tab.sync_identity().await;
                 }
             }
+        }
+        None => {
+            let identity = user_agent
+                .as_ref()
+                .map(|user_agent| emulated_identity_from(state.browser.identity(), user_agent))
+                .transpose()?;
+            state
+                .browser
+                .set_global_identity_override(identity.map_or(Override::Clear, Override::Set))
+                .map_err(|error| BidiError::unknown_error(error.to_string()))?;
+            record_global_user_agent(state).await;
+            let mut results = Vec::new();
+            for tab in all_tabs(state) {
+                results.push(tab.sync_identity().await);
+            }
+            return first_failure(results);
         }
     }
     Ok(json!({}))

@@ -128,6 +128,8 @@ pub struct EmulationConfig {
     max_touch_points: Scoped<u32>,
     // https://w3c.github.io/webdriver-bidi/#emulated-network-conditions-struct
     offline: Scoped<bool>,
+    // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
+    identity: Scoped<net::ValidIdentity>,
 }
 
 impl EmulationConfig {
@@ -164,6 +166,17 @@ impl EmulationConfig {
             .resolve(tab, user_context)
             .copied()
             .unwrap_or(false)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    pub(crate) fn store_identity(&mut self, target: Target, identity: Option<net::ValidIdentity>) {
+        self.identity.store(target, identity);
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
+    #[must_use]
+    pub(crate) fn identity(&self, user_context: &UserContextId) -> Option<net::ValidIdentity> {
+        self.identity.resolve(None, user_context).cloned()
     }
 
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration

@@ -865,6 +865,16 @@ impl BrowserHandle {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+    pub fn set_global_identity_override(
+        &self,
+        identity: renderer::Override<net::ValidIdentity>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        self.context.set_global_identity_override(identity);
+        Ok(())
+    }
+
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
     pub fn store_emulation(
         &self,

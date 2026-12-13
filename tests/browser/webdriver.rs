@@ -2632,6 +2632,71 @@ fn bidi_a_worker_awaiting_a_promise_settles_when_the_page_terminates_it() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+#[test]
+fn bidi_user_agent_override_reaches_the_loaded_document() {
+    let server = TestServer::start(
+        vec![("/", ok("text/html", b"<!doctype html><title>ua</title>"))],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.open_tab("default", &url).await;
+        let default = bidi.evaluate(&context, "navigator.userAgent").await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.appVersion").await,
+            default
+                .as_str()
+                .strip_prefix("Mozilla/")
+                .unwrap_or(default.as_str()),
+        );
+
+        bidi.user_agent(json!("context-agent/1.0"), "contexts", &context)
+            .await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.userAgent").await,
+            "context-agent/1.0",
+            "the loaded document reads a context override without a reload"
+        );
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.appVersion").await,
+            "context-agent/1.0"
+        );
+
+        bidi.user_agent(json!(null), "contexts", &context).await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.userAgent").await,
+            default
+        );
+
+        bidi.ok(
+            "emulation.setUserAgentOverride",
+            json!({"userAgent": "global-agent/2.0"}),
+        )
+        .await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.userAgent").await,
+            "global-agent/2.0",
+            "the loaded document reads a global override without a reload"
+        );
+        let later = bidi.open_tab("default", &url).await;
+        assert_eq!(
+            bidi.evaluate(&later, "navigator.userAgent").await,
+            "global-agent/2.0",
+            "a tab opened after the global override reads it"
+        );
+        bidi.ok("emulation.setUserAgentOverride", json!({"userAgent": null}))
+            .await;
+        assert_eq!(
+            bidi.evaluate(&context, "navigator.userAgent").await,
+            default
+        );
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
 #[test]

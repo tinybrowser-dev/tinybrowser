@@ -938,6 +938,14 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::host_fn::function(ctx, 0, wrap_languages)?,
     )?;
     bridge.set(
+        "__tbUserAgent",
+        crate::js::host_fn::function(ctx, 0, wrap_user_agent)?,
+    )?;
+    bridge.set(
+        "__tbNavigatorPlatform",
+        crate::js::host_fn::function(ctx, 0, wrap_navigator_platform)?,
+    )?;
+    bridge.set(
         "__tbFullyActive",
         crate::js::host_fn::function(ctx, 0, wrap_fully_active)?,
     )?;
@@ -1205,34 +1213,30 @@ fn max_touch_points(ctx: Ctx<'_>) -> f64 {
 
 // https://wicg.github.io/ua-client-hints/#http-ua-hints
 fn identity(ctx: Ctx<'_>) -> Result<Object<'_>> {
-    let identity = world(&ctx)?
-        .borrow()
-        .runtime
-        .identity
-        .borrow()
-        .as_identity()
-        .clone();
-    let object = Object::new(ctx.clone())?;
-    object.set("userAgent", identity.user_agent.as_str().to_owned())?;
-    object.set("platform", identity.platform.clone())?;
-    object.set("platformVersion", identity.platform_version.clone())?;
-    object.set("architecture", identity.architecture.clone())?;
-    object.set("model", identity.model.clone())?;
-    object.set("mobile", identity.mobile)?;
-    object.set("bitness", identity.bitness.clone())?;
-    object.set("wow64", identity.wow64)?;
-    object.set("formFactors", identity.form_factors.clone())?;
-    object.set("navigatorPlatform", identity.navigator_platform.clone())?;
-    object.set("languages", identity.languages.clone())?;
-    object.set("vendor", identity.vendor.clone())?;
-    object.set("productSub", identity.product_sub.clone())?;
-    object.set("geckoCompat", identity.is_gecko_compatibility_mode())?;
-    object.set("brands", brand_array(&ctx, &identity.brands)?)?;
-    object.set(
-        "fullVersionList",
-        brand_array(&ctx, &identity.full_version_list)?,
-    )?;
-    Ok(object)
+    world(&ctx)?.borrow().runtime.with_identity(|identity| {
+        let identity = identity.as_identity();
+        let object = Object::new(ctx.clone())?;
+        object.set("userAgent", identity.user_agent.as_str().to_owned())?;
+        object.set("platform", identity.platform.clone())?;
+        object.set("platformVersion", identity.platform_version.clone())?;
+        object.set("architecture", identity.architecture.clone())?;
+        object.set("model", identity.model.clone())?;
+        object.set("mobile", identity.mobile)?;
+        object.set("bitness", identity.bitness.clone())?;
+        object.set("wow64", identity.wow64)?;
+        object.set("formFactors", identity.form_factors.clone())?;
+        object.set("navigatorPlatform", identity.navigator_platform.clone())?;
+        object.set("languages", identity.languages.clone())?;
+        object.set("vendor", identity.vendor.clone())?;
+        object.set("productSub", identity.product_sub.clone())?;
+        object.set("geckoCompat", identity.is_gecko_compatibility_mode())?;
+        object.set("brands", brand_array(&ctx, &identity.brands)?)?;
+        object.set(
+            "fullVersionList",
+            brand_array(&ctx, &identity.full_version_list)?,
+        )?;
+        Ok(object)
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-languages
@@ -1241,11 +1245,23 @@ fn languages(ctx: Ctx<'_>) -> Result<Vec<String>> {
     Ok(world(&ctx)?
         .borrow()
         .runtime
-        .identity
+        .with_identity(|identity| identity.as_identity().languages.clone()))
+}
+
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
+fn user_agent(ctx: Ctx<'_>) -> Result<String> {
+    Ok(world(&ctx)?
         .borrow()
-        .as_identity()
-        .languages
-        .clone())
+        .runtime
+        .with_identity(|identity| identity.as_identity().user_agent.as_str().to_owned()))
+}
+
+// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-platform
+fn navigator_platform(ctx: Ctx<'_>) -> Result<String> {
+    Ok(world(&ctx)?
+        .borrow()
+        .runtime
+        .with_identity(|identity| identity.as_identity().navigator_platform.clone()))
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
@@ -2461,7 +2477,7 @@ mod realm_tests {
         let identity = net::ValidIdentity::default();
         let common = Arc::new(crate::js::SharedRuntime::new(
             Arc::clone(services),
-            identity.clone(),
+            identity,
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(Stop::new()),
             crate::Fonts::system().into_font_context(),
@@ -2474,7 +2490,6 @@ mod realm_tests {
         let runtime = crate::js::FrameRuntime {
             common,
             engine_id: 0,
-            identity: Rc::new(RefCell::new(identity)),
             emulation: Rc::default(),
             js_runtime: js_runtime.handle(),
             documents: Rc::clone(documents),
@@ -5862,6 +5877,8 @@ crate::js::host_fn::host_fn!(wrap_deliver_mutations = deliver_mutations(ctx) -> 
 crate::js::host_fn::host_fn!(wrap_is_proxy = is_proxy(value: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_languages = languages(ctx) -> try Vec<String>);
+crate::js::host_fn::host_fn!(wrap_user_agent = user_agent(ctx) -> try String);
+crate::js::host_fn::host_fn!(wrap_navigator_platform = navigator_platform(ctx) -> try String);
 crate::js::host_fn::host_fn!(wrap_emulation = emulation(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_fully_active = fully_active(ctx) -> try bool);
 crate::js::host_fn::host_fn!(wrap_match_media_feature = match_media_feature(ctx, name: String, value: String) -> try Value<'js>);
