@@ -2,9 +2,11 @@
 
 [![Sponsor](https://img.shields.io/github/sponsors/ericc-ch?label=Sponsor&logo=GitHub)](https://github.com/sponsors/ericc-ch) [![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/ericc_ch)
 
-An explicit JavaScript driver for the `tinybrowser:browser@0.9.0` WebAssembly
-component. The driver fetches, compiles, and instantiates nothing until you ask
-for it, and it takes every input as a value you pass in.
+An explicit Effect-first JavaScript driver for the `tinybrowser:browser@0.9.0`
+WebAssembly component. The engine host is a set of Effect services and layers,
+and the Promise entry runs that same layer on a `ManagedRuntime`. The driver
+fetches, compiles, and instantiates nothing until you ask for it, and it takes
+every input as a value you pass in.
 
 Part of [tinybrowser](https://github.com/tinybrowser-dev/tinybrowser). See
 <https://tinybrowser.ericc.ch> for the project and its live demo.
@@ -33,41 +35,56 @@ component with `wasm-opt`, and compiles the TypeScript sources into `dist/`.
 Set `WASM_OPT_LEVEL=0` to skip `wasm-opt`. Set `TINYBROWSER_WASM_PATH` to point
 at a different component.
 
-## Why so much setup
+## Two entries
 
-The driver has no hidden module singleton and no runtime environment detection.
-You supply:
+- `@tinybrowser/wasm` is the Effect API. `TinyBrowser.layer` builds the host,
+  and you provide the engine's dependencies as layers.
+- `@tinybrowser/wasm/promise` is the Promise API, built on a `ManagedRuntime`
+  over the same layer. It takes plain values and never reads files.
+
+`effect` is a required peer dependency. There are no per-platform subpaths: the
+platform comes from the Effect platform layers you provide, such as
+`fetchHttpClientLayer` or an `@effect/platform-*` `HttpClient`.
+
+## What you supply
+
+There is no hidden singleton and no environment detection. You pass:
 
 - `instantiate`: the component's generated `instantiate` function.
-- `module`: a function that returns a `WebAssembly.Module` for each core module
-  the generated glue asks for.
-- `transport`: how the engine performs HTTP.
-- `wasi`: the WASI imports the component needs.
+- a module source: bytes for each core module, a base URL to fetch them from, or
+  `WebAssembly.Module` values.
+- `fetch`: the HTTP implementation the engine uses (Promise API).
+- WASI sinks: `{ stdout, stderr }` (Promise API), or `Wasi.layerLogger` to send
+  them through Effect's `Logger`.
 
-This keeps bundler behavior predictable and lets one process host multiple
-independent browsers.
+The Effect API takes the same pieces as services: `WasmModule`, `Network`, and
+`Wasi`. One process can host independent browsers with different configuration.
 
 ## Node
 
 ```ts
-import { createTinyBrowser } from "@tinybrowser/wasm";
+import { readFile } from "node:fs/promises";
+
 import { instantiate } from "@tinybrowser/wasm/instantiate";
-import {
-  createNodeModuleLoader,
-  createNodeTransport,
-  createNodeWasi,
-} from "@tinybrowser/wasm/node";
+import { createTinyBrowser } from "@tinybrowser/wasm/promise";
+
+const coreUrl = new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm"));
+const names = [
+  "tinybrowser.core.wasm",
+  "tinybrowser.core2.wasm",
+  "tinybrowser.core3.wasm",
+];
+const bytes = Object.fromEntries(
+  await Promise.all(
+    names.map(async (name) => [name, await readFile(new URL(name, coreUrl))]),
+  ),
+);
 
 const browser = await createTinyBrowser({
   instantiate,
-  module: createNodeModuleLoader(
-    import.meta.resolve("@tinybrowser/wasm/core.wasm"),
-  ),
-  wasi: createNodeWasi({
-    onStdout: (text) => console.log("[tinybrowser]", text),
-    onStderr: (text) => console.error("[tinybrowser]", text),
-  }),
-  transport: createNodeTransport(),
+  module: { bytes },
+  fetch,
+  wasi: { stdout: (text) => console.log("[tinybrowser]", text) },
 });
 
 const context = browser.createUserContext({
@@ -82,60 +99,71 @@ const result = await tab.navigate("https://example.com/", {
 
 console.log(result.reason, tab.title(), tab.url());
 
-browser.dispose();
+await browser.close();
 ```
+
+`module` also accepts `{ url }`, which fetches each core module relative to that
+URL through the HttpClient you provide. Nothing reads the filesystem
+implicitly, so a Node caller reads the bytes or supplies `WebAssembly.Module`
+values itself. `close()` (or `await using browser`) disposes the runtime, which
+disposes the engine.
 
 `identity` is `"tinybrowser"` (the default), `"chrome"`, or
 `{ userAgent: "..." }` for a literal `User-Agent` value. The two presets move
 the `User-Agent` header, the client hints, and the `navigator` values together;
 a custom string sets only the header.
 
-`createTinyBrowser` also accepts the daemon option set: `profile` (default
-`"default"`), `identity`, `userAgent`, `proxy`, `resolve`, `tlsCa`, `logLevel`
-(default `"info"`), `rendererRequestTimeoutMs`, `serviceWorkerIdleTimeoutMs`,
-and `allowUserScripts` (default `false`). Validation and defaults match
-`tinybrowser daemon serve`. The wasm surface has no native socket, so `proxy`,
-`resolve`, and `tlsCa` are accepted by the type and rejected with an error naming
-the option and the `wasm` surface.
-
-`createNodeTransport` uses global `fetch`. To inject another implementation,
-pass `{ fetch }`. Keep the directory containing `core.wasm` intact. The glue
-also loads two small companion modules from the same directory.
+The engine options are `profile` (default `"default"`), `identity`, `userAgent`,
+`proxy`, `resolve`, `tlsCa`, `logLevel` (default `"info"`),
+`rendererRequestTimeoutMs`, `serviceWorkerIdleTimeoutMs`, and `allowUserScripts`
+(default `false`). Validation and defaults match `tinybrowser daemon serve`. The
+wasm surface has no native socket, so `proxy`, `resolve`, and `tlsCa` are
+accepted by the type and rejected with an error naming the option and the
+`wasm` surface.
 
 ## Browser
 
-Browsers cannot call cross-origin HTTP directly. Use the hop proxy in the
-website (`apps/website/src/pages/api/hop.ts`) and let the proxy enforce its own
-allow-list.
+A browser page cannot call cross-origin HTTP directly, so the engine talks to
+the hop proxy in the website (`apps/website/src/pages/api/hop.ts`). Proxy mode
+is `ProxyHttpClient.layer`, so the host is the Effect API:
 
 ```ts
-import { createTinyBrowser } from "@tinybrowser/wasm";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+
 import { instantiate } from "@tinybrowser/wasm/instantiate";
 import {
-  createBrowserModuleLoader,
-  createBrowserWasi,
-  createProxyTransport,
-} from "@tinybrowser/wasm/browser";
+  fetchHttpClientLayer,
+  Network,
+  ProxyHttpClient,
+  TinyBrowser,
+  WasmModule,
+  Wasi,
+} from "@tinybrowser/wasm";
 
-const browser = await createTinyBrowser({
-  instantiate,
-  module: createBrowserModuleLoader({
-    baseUrl: new URL("/wasm/", location.href),
-    fetch,
-  }),
-  wasi: createBrowserWasi(),
-  transport: createProxyTransport({
-    endpoint: "/api/hop",
-    fetch,
-  }),
-});
+const layer = TinyBrowser.layer({ instantiate }).pipe(
+  Layer.provide(WasmModule.layerUrl(new URL("/wasm/", location.href))),
+  Layer.provide(
+    Network.layer().pipe(
+      Layer.provide(
+        ProxyHttpClient.layer({ endpoint: "/api/hop" }).pipe(
+          Layer.provide(fetchHttpClientLayer(fetch)),
+        ),
+      ),
+    ),
+  ),
+  Layer.provide(Wasi.layer()),
+);
 
+const runtime = ManagedRuntime.make(layer);
+const browser = await runtime.runPromise(TinyBrowser);
 const tab = browser.createUserContext().createTab();
 await tab.navigate("https://example.com/");
+await runtime.dispose();
 ```
 
-Copy the contents of `dist/wasm/` to the `baseUrl` you pass. Both loaders are
-explicit about fetching, so you choose the cache headers and the asset layout.
+Copy the contents of `dist/wasm/` to the `baseUrl` you pass. A relative hop
+endpoint resolves against the page origin; outside a page, pass an absolute URL.
 
 ## Workers
 
@@ -143,51 +171,57 @@ explicit about fetching, so you choose the cache headers and the asset layout.
 import coreWasm from "@tinybrowser/wasm/core.wasm";
 import core2Wasm from "@tinybrowser/wasm/core2.wasm";
 import core3Wasm from "@tinybrowser/wasm/core3.wasm";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+
 import { instantiate } from "@tinybrowser/wasm/instantiate";
 import {
-  createWorkersModules,
-  createWorkersTransport,
-  createWorkersWasi,
-  instantiateWorkers,
-} from "@tinybrowser/wasm/workers";
+  fetchHttpClientLayer,
+  Network,
+  TinyBrowser,
+  WasmModule,
+  Wasi,
+} from "@tinybrowser/wasm";
 
 export default {
-  async fetch(request, env) {
-    const browser = await instantiateWorkers({
-      instantiate,
-      modules: createWorkersModules({
-        core: coreWasm,
-        core2: core2Wasm,
-        core3: core3Wasm,
-      }),
-      wasi: createWorkersWasi({ onStdout: (text) => console.log(text) }),
-      transport: createWorkersTransport({ fetch }),
-    });
+  async fetch(request) {
+    const layer = TinyBrowser.layer({ instantiate }).pipe(
+      Layer.provide(
+        WasmModule.layerModules({
+          "tinybrowser.core.wasm": coreWasm,
+          "tinybrowser.core2.wasm": core2Wasm,
+          "tinybrowser.core3.wasm": core3Wasm,
+        }),
+      ),
+      Layer.provide(
+        Network.layer({ stripCloudflareHeaders: true }).pipe(
+          Layer.provide(fetchHttpClientLayer(fetch)),
+        ),
+      ),
+      Layer.provide(Wasi.layer()),
+    );
+    const runtime = ManagedRuntime.make(layer);
+    const browser = await runtime.runPromise(TinyBrowser);
 
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const tab = browser.createUserContext().createTab();
     await tab.navigate("https://example.com/");
     const title = tab.title();
-    browser.dispose();
+    await runtime.dispose();
     return new Response(title);
   },
 };
 ```
 
-`createWorkersModules` maps the three imported modules onto the filenames the
-generated glue asks for (`CORE_MODULE_NAMES`), so callers never type
-`"tinybrowser.core2.wasm"` by hand. The `.wasm` subpath imports ship their own
-`WebAssembly.Module` declarations, so `moduleResolution: nodenext` projects
-typecheck without a global `*.wasm` shim.
+The `.wasm` subpath imports ship their own `WebAssembly.Module` declarations, so
+`moduleResolution: nodenext` projects typecheck without a global `*.wasm` shim.
 
-In `workerd`, call `instantiateWorkers()` lazily inside a request handler, not
-at module scope. `workerd` forbids `crypto.getRandomValues` during global
-evaluation, and the WASI shim may use it while instantiating.
+In `workerd`, build the layer lazily inside a request handler, not at module
+scope. `workerd` forbids `crypto.getRandomValues` during global evaluation, and
+the WASI shim may use it while instantiating.
 
-`createWorkersModuleLoader(coreModule, auxModules)` is available when you want
-to build `createTinyBrowser` yourself. Workers have no filesystem, so you supply
-every module as an already-compiled `WebAssembly.Module`.
+Workers cannot read the response headers a page request carries beyond the
+engine's own; `Network.layer({ stripCloudflareHeaders: true })` drops `cf-*`
+request headers, the same default the old Workers transport had.
 
 ## State
 
@@ -333,7 +367,8 @@ and `mouse` send trusted input, including `dblclick` and Playwright key chords.
 `screenshot()` returns a PNG in a `Uint8Array`.
 
 The facade drives the main frame only. It does not provide `@playwright/test`,
-traces, or `page.route()`. To intercept hops, use `createFetchTransport`. The
+traces, or `page.route()`. To intercept hops, provide your own `HttpClient` to
+`Network.layer`. The
 engine embeds a 5.2 KiB Basic Latin sans-serif fallback font so layout, locator
 clicks, and ASCII screenshots work without passing `fonts`; any font registered
 through `fonts` or `loadFonts` takes priority ahead of it. Pass WOFF2 subsets
@@ -381,39 +416,50 @@ it rejects WebDriver BiDi `extensionData` types `path`, `archivePath`, and
 `missingPermissions` and `missingHostPermissions`), `"invalid-package"`, or
 `"persist"`.
 
-## Fetch transports
+## Network
 
-`createFetchTransport` maps the component's fetch requests onto `fetch`. The
-transport:
+`Network.layer(options)` is the engine's HTTP transport, built on Effect's
+`HttpClient`. `fetchHttpClientLayer(fetch)` provides a fetch-backed
+`HttpClient` with `redirect: "manual"` and `cache: "no-store"`:
 
-- forces `redirect: "manual"` and `cache: "no-store"`
+```ts
+const layer = TinyBrowser.layer({ instantiate }).pipe(
+  Layer.provide(Network.layer().pipe(Layer.provide(fetchHttpClientLayer(fetch)))),
+);
+```
+
+`Network.layer` keeps the engine's request and response rules:
+
 - strips `host`, `connection`, `content-length`, `transfer-encoding`,
-  `keep-alive`, `upgrade`, and optionally `cf-*` headers
-- strips `content-encoding` and `content-length` from responses, and keeps
+  `keep-alive`, `upgrade`, and optionally `cf-*` request headers
+- strips `content-encoding` and `content-length` from responses and keeps
   `Set-Cookie` lines separate
 - enforces `maxBodyBytes` by cancelling the response stream
 - maps failures to `dns`, `connect`, `tls`, `timeout`, `limit`, `queue-full`, or
   `cancelled`
+- never adds `b3` or `traceparent` to a page request
 
 `onHopStart` and `onHopSettled` receive each exchange for logging or metrics.
 `validateUrl` is the last chance to reject a URL before any network call.
+`stripCloudflareHeaders: true` drops `cf-*` request headers.
 
-`createProxyTransport` posts one JSON hop request to your endpoint and decodes
-the binary frame response from `apps/website/src/pages/api/hop.ts`. It expects
+`ProxyHttpClient.layer({ endpoint })` wraps another `HttpClient` and posts one
+JSON hop request per exchange to your endpoint, decoding the binary frame
+response from `apps/website/src/pages/api/hop.ts`. It expects
 `application/octet-stream` and maps framed `error` metadata back to the
 component's error variants. The frame code lives in
 `packages/wasm/src/hop-wire.ts`, and the website re-exports it from
-`apps/website/src/lib/hop-wire.ts`.
+`apps/website/src/lib/hop-wire.ts`. The endpoint is absolute outside a browser;
+inside a page a relative endpoint resolves against the page origin.
 
 ## Exports
 
 | Entry | Contents |
 | --- | --- |
-| `@tinybrowser/wasm` | driver, state conversion, transports, WASI shim |
+| `@tinybrowser/wasm` | Effect API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `Wasi`, and state conversion |
+| `@tinybrowser/wasm/promise` | Promise API over one `ManagedRuntime` |
 | `@tinybrowser/wasm/playwright` | Playwright-shaped browser, context, page, and locator facade over `TinyBrowser` |
-| `@tinybrowser/wasm/workers` | Workers module source helpers |
-| `@tinybrowser/wasm/node` | Node module loading and `fetch` transport |
-| `@tinybrowser/wasm/browser` | browser module loading and hop proxy |
+| `@tinybrowser/wasm/node` | `serveCdp` and `serveWebDriver` |
 | `@tinybrowser/wasm/wasi` | WASI shim and asset URLs |
 | `@tinybrowser/wasm/instantiate` | generated `instantiate` function |
 | `@tinybrowser/wasm/core.wasm` | main core Wasm module |
@@ -433,7 +479,10 @@ Playwright subpath is opt-in, and it wraps the browser you built.
 | Playwright-shaped API | [packages/wasm/src/playwright.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/playwright.ts) |
 | Locator parsing, strict mode, and auto-waiting | [packages/wasm/src/playwright-selectors.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/playwright-selectors.ts) |
 | Public TypeScript types and raw WIT bindings | [packages/wasm/src/types.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/types.ts) |
-| Fetch, proxy, and host-bridge transports | [packages/wasm/src/transport.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/transport.ts) |
+| Effect services and the engine step loop | [packages/wasm/src/driver.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/driver.ts) |
+| `HttpClient`-backed fetch and hop proxy | [packages/wasm/src/network.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/network.ts) |
+| Module loading layers | [packages/wasm/src/wasm-module.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/wasm-module.ts) |
+| Promise surface | [packages/wasm/src/promise/index.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/promise/index.ts) |
 | Minimal WASI shims | [packages/wasm/src/wasi.ts](https://github.com/tinybrowser-dev/tinybrowser/blob/main/packages/wasm/src/wasi.ts) |
 | Full project documentation and live demo | [tinybrowser.ericc.ch/#documentation](https://tinybrowser.ericc.ch/#documentation) |
 

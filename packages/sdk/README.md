@@ -151,11 +151,15 @@ browser can be driven with the same clients:
 
 ```ts
 import { Bidi, Cdp } from "@tinybrowser/sdk/promise"
+import { createTinyBrowser } from "@tinybrowser/wasm/promise"
 
-const browser = await createTinyBrowser({ /* ... */ })
+const browser = await createTinyBrowser({ /* bytes, instantiate, fetch */ })
 const tab = browser.createUserContext().createTab()
 const cdp = await Cdp.connect(browser.cdpSocket(tab.raw.owner()))
 const bidi = await Bidi.connect(browser.bidiSocket())
+await cdp.close()
+await bidi.close()
+await browser.close()
 ```
 
 The sockets are Effect `Socket`s; `@tinybrowser/wasm` imports only `effect`, not

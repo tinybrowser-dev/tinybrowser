@@ -58,31 +58,41 @@ Archives for every platform are on
 ## WebAssembly
 
 `@tinybrowser/wasm` ships as a WASI Preview 2 component. You pass the
-component, the module loader, the WASI shims, and the transport. The Node entry
-needs Node 22 or later; Bun, browsers, and Workers use their own loaders.
+component, the core module bytes, the WASI sinks, and the `fetch` the engine
+uses. Nothing reads the filesystem or a global on your behalf.
 
 ```js
-import { createTinyBrowser } from "@tinybrowser/wasm"
+import { readFile } from "node:fs/promises"
+
 import { instantiate } from "@tinybrowser/wasm/instantiate"
-import {
-  createNodeModuleLoader,
-  createNodeTransport,
-  createNodeWasi,
-} from "@tinybrowser/wasm/node"
+import { createTinyBrowser } from "@tinybrowser/wasm/promise"
+
+const core = new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm"))
+const names = [
+  "tinybrowser.core.wasm",
+  "tinybrowser.core2.wasm",
+  "tinybrowser.core3.wasm",
+]
+const bytes = Object.fromEntries(
+  await Promise.all(names.map(async (name) => [name, await readFile(new URL(name, core))])),
+)
 
 const browser = await createTinyBrowser({
   instantiate,
-  module: createNodeModuleLoader(import.meta.resolve("@tinybrowser/wasm/core.wasm")),
-  wasi: createNodeWasi(),
-  transport: createNodeTransport(),
+  module: { bytes },
+  fetch,
 })
 
 const tab = browser.createUserContext().createTab()
 const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
 
 console.log(result.ok, result.reason, tab.title())
-browser.dispose()
+await browser.close()
 ```
+
+The same engine is available as Effect services: `TinyBrowser.layer`,
+`WasmModule`, `Network`, and `Wasi`. The Promise entry is a
+`ManagedRuntime` over that layer.
 
 The `waitUntil` modes and the full API are in
 [packages/wasm/README.md](packages/wasm/README.md) and on the
