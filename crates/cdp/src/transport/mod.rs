@@ -17,9 +17,8 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::{Message, WebSocket as ClientSocket};
 
 use crate::core::files::BoxFuture;
-use crate::core::{
-    FileReadError, FileReader, Flow, Session, TargetEntry, create_page_target, page_targets,
-};
+use crate::core::targets::create_page_target;
+use crate::core::{FileReadError, FileReader, Flow, Session, TargetEntry, page_targets};
 
 #[derive(Clone)]
 pub struct Router {

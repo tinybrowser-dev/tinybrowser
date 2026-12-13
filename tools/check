@@ -35,6 +35,9 @@ run_rust() {
   # Standalone check prevents workspace feature unification from hiding
   # `tokio::time` or other non-`sync` tokio features inside `renderer`.
   run_tool cargo check -p renderer
+  # The wasm component builds without the native features, so code used only
+  # by native modules (the CDP HTTP transport, sockets) shows up unused there.
+  run_tool cargo check -p tinybrowser-wasm --target wasm32-wasip2
 }
 
 OXLINT_PIN="oxlint@1.89.0"
