@@ -535,6 +535,15 @@ impl AssignmentRegistry {
             .collect()
     }
 
+    #[must_use]
+    pub(crate) fn live_assignment(&self, id: RendererAssignmentId) -> Option<Arc<Assignment>> {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .and_then(Weak::upgrade)
+    }
+
     pub(crate) fn close_renderer(&self, renderer: crate::manager::RendererId) {
         let assignments: Vec<Arc<Assignment>> = self
             .live

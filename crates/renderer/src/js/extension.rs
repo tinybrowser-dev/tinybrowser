@@ -362,6 +362,9 @@ fn parse_tabs(ctx: &Ctx<'_>, method: &str, args: &[Value]) -> rquickjs::Result<E
                 .and_then(Value::as_f64)
                 .map(|value| js_u8(value.clamp(0.0, 100.0))),
         },
+        "getZoom" => TabsApiCall::GetZoom {
+            tab_id: optional_i64(args.first()),
+        },
         "group" => TabsApiCall::Group {
             options: tab_group_options(args.first()).ok_or_else(invalid)?,
         },

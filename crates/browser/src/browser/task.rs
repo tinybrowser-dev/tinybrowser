@@ -1110,6 +1110,17 @@ impl TabRegistry {
             .and_then(|record| record.frames.frame_url(frame))
     }
 
+    #[must_use]
+    pub(crate) fn frame_host(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+    ) -> Option<crate::wire::RendererAssignmentId> {
+        self.lock()
+            .get(&tab)
+            .and_then(|record| record.frames.frame_host(frame))
+    }
+
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a frame's URL and worlds are trusted only while the asking renderer still owns it, read under one lock so a commit cannot slip between the check and the read.
     pub(crate) fn hosted_frame(
         &self,

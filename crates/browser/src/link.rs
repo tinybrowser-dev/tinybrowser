@@ -3228,6 +3228,38 @@ impl ServiceContext {
         frames: Vec<crate::frames::FrameInfo>,
         source: renderer::ScriptSource<String>,
     ) -> ExtensionApiReply {
+        // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a script injected into the isolated world joins that extension's content-script worlds, so its chrome.runtime calls name a context the browser hosts and tabs.sendMessage reaches the listeners it registers.
+        if let renderer::ScriptSource::ExtensionIsolated { .. } = &source {
+            let world = crate::frames::ContentScriptWorld {
+                extension,
+                name: self.extension_api.extension_name(extension),
+            };
+            for frame in &frames {
+                let mut worlds = self.tabs.content_scripts(tab, frame.id);
+                if !worlds.contains(&world) {
+                    worlds.push(world.clone());
+                    if self
+                        .tabs
+                        .set_content_scripts(tab, frame.id, worlds)
+                        .is_ok()
+                    {
+                        self.tabs.emit(
+                            tab,
+                            crate::actor::TabEvent::ContentScriptWorld {
+                                frame: frame.id,
+                                extension,
+                                name: world.name.clone(),
+                            },
+                        );
+                    }
+                }
+                if let Some(host) = self.tabs.frame_host(tab, frame.id)
+                    && let Some(assignment) = self.registry.live_assignment(host)
+                {
+                    assignment.subscribe_content_script(extension);
+                }
+            }
+        }
         let request_id = self.extension_api.next_id();
         let api = Arc::clone(&self.extension_api);
         let browser = self.browser.clone();

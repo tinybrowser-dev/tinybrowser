@@ -1254,7 +1254,101 @@ fn the_windows_and_commands_namespaces_answer_and_the_popup_queries_its_source_t
     );
 }
 
+const CAPTURE_POPUP_SCRIPT: &str = r"
+globalThis.capture = (async () => {
+  const active = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = active[0];
+  const probe = { activeUrl: tab === undefined || tab.url === undefined ? null : tab.url };
+  probe.zoom = await chrome.tabs.getZoom(tab.id).then(
+    (factor) => factor,
+    (error) => error.message);
+  probe.capture = await chrome.tabs.captureVisibleTab().then(
+    (dataUrl) => (typeof dataUrl === 'string' ? dataUrl.slice(0, 30) : null),
+    (error) => error.message);
+  return JSON.stringify(probe);
+})().catch((error) => JSON.stringify({ failed: String(error) }));
+";
+
+fn write_capture_popup_extension(root: &Path) {
+    std::fs::create_dir_all(root).expect("extension dir");
+    std::fs::write(
+        root.join("manifest.json"),
+        br#"{"manifest_version": 3, "name": "Capture Popup", "version": "1.0",
+            "permissions": ["tabs"], "host_permissions": ["<all_urls>"],
+            "action": {"default_popup": "popup.html"}}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        root.join("popup.html"),
+        b"<!doctype html><title>Capture popup</title><script src=\"popup.js\"></script>",
+    )
+    .expect("popup");
+    std::fs::write(root.join("popup.js"), CAPTURE_POPUP_SCRIPT.as_bytes()).expect("popup script");
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-captureVisibleTab — a popup is not a tab, so it captures the page it covers and receives the image as a data URL.
+#[test]
+fn a_popup_captures_the_tab_it_covers_as_a_data_url() {
+    let mut fixture = Fixture::new("tinybrowser-extension-capture-popup");
+    let root = fixture.data().join("capture-popup-extension");
+    write_capture_popup_extension(&root);
+    fixture.spawn_daemon_args(
+        &[
+            "--extension",
+            root.to_str().expect("utf8 path"),
+            "--extension-grant-declared",
+        ],
+        &[],
+    );
+    fixture.wait_json();
+    let mut client = fixture.connect();
+    let ids = extension_ids(&mut client);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let extension = ids[0].clone();
+
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><title>Capture page</title>",
+            ),
+        )],
+        None,
+    );
+    let page = format!("http://{}/", server.address());
+    let created = client
+        .call("Target.createTarget", &json!({"url": "about:blank"}), None)
+        .expect("create");
+    let tab = created["targetId"].as_str().expect("target id").to_owned();
+    let web = attach(&mut client, &tab);
+    client
+        .call("Page.navigate", &json!({"url": &page}), Some(&web))
+        .expect("navigate");
+    crate::fixture::wait_for_load(&mut client, &web, Duration::from_secs(10));
+
+    let (_, popup) = trigger_popup(&mut client, &extension, &tab);
+    let probe = poll_until("the capture popup", || {
+        let value = evaluate(
+            &mut client,
+            &popup,
+            "globalThis.capture === undefined ? null : globalThis.capture",
+        );
+        let probe: serde_json::Value = serde_json::from_str(value.as_str()?).expect("probe json");
+        probe["failed"].is_null().then_some(probe)
+    });
+    assert_eq!(probe["activeUrl"], json!(page), "{probe}");
+    assert_eq!(probe["zoom"].as_f64(), Some(1.0), "{probe}");
+    assert!(
+        probe["capture"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:image/png;base64,")),
+        "captureVisibleTab returns a PNG data URL: {probe}"
+    );
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand — an install recorded while the browser was stopped delivers onInstalled when the profile loads.
+
 #[test]
 fn a_cli_install_activates_on_the_next_daemon_start() {
     let mut fixture = Fixture::new("tinybrowser-extension-pending-install");
@@ -4592,8 +4686,7 @@ fn scripting_execute_script_reaches_isolated_and_main_worlds() {
                 return results.map((result) => ({{ frameId: result.frameId, documentId: result.documentId, result: result.result }}));
             }})()"
         ),
-    );
-    let frames = isolated.as_array().expect("results");
+    );    let frames = isolated.as_array().expect("results");
     assert_eq!(frames.len(), 2, "the main frame and its child: {isolated}");
     assert_eq!(frames[0]["frameId"], json!(0));
     assert_eq!(frames[0]["result"]["href"], json!(scripting.target));
@@ -4616,6 +4709,40 @@ fn scripting_execute_script_reaches_isolated_and_main_worlds() {
         ),
         json!("undefined"),
         "the ISOLATED world is not the page world"
+    );
+
+    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-executeScript — a script injected into the ISOLATED world runs in the extension's world, so chrome.* names the extension and the listeners it registers receive extension messages.
+    let injected_id = evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!(
+            r"(async () => {{
+                const results = await chrome.scripting.executeScript({{
+                    target: {{tabId: {tab}}},
+                    func: () => {{
+                        const id = chrome.runtime.id;
+                        chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {{
+                            if (message && message.kind === 'ping') {{
+                                sendResponse({{ id, pong: true }});
+                            }}
+                        }});
+                        return id;
+                    }},
+                }});
+                return results[0].result;
+            }})()"
+        ),
+    );
+    assert_eq!(injected_id, json!(scripting.id));
+    let reply = evaluate(
+        &mut scripting.client,
+        &scripting.page,
+        &format!("chrome.tabs.sendMessage({tab}, {{kind: 'ping'}})"),
+    );
+    assert_eq!(
+        reply["pong"],
+        json!(true),
+        "tabs.sendMessage reaches the injected isolated world: {reply}"
     );
 
     evaluate(

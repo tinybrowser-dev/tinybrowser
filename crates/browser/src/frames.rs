@@ -152,12 +152,15 @@ impl FrameTree {
 
     #[must_use]
     pub(crate) fn hosts_frame(&self, host: RendererAssignmentId, frame: FrameId) -> bool {
+        self.frame_host(frame) == Some(host)
+    }
+
+    #[must_use]
+    pub(crate) fn frame_host(&self, frame: FrameId) -> Option<RendererAssignmentId> {
         if frame == FrameId::MAIN {
-            return self.main_host == Some(host);
+            return self.main_host;
         }
-        self.children
-            .get(&frame)
-            .is_some_and(|entry| entry.host == Some(host))
+        self.children.get(&frame).and_then(|entry| entry.host)
     }
 
     pub(crate) fn main_document(&self) -> MainDocument {

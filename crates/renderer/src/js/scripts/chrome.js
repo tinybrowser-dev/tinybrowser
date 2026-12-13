@@ -654,6 +654,16 @@
       }
       return invoke('tabs', 'move', [tabIds, moveProperties], callback);
     },
+    getZoom(tabId, callback) {
+      if (typeof tabId === 'function') {
+        callback = tabId;
+        tabId = null;
+      }
+      if (tabId !== undefined && tabId !== null && typeof tabId !== 'number') {
+        throw kNoSignature('tabs', 'getZoom');
+      }
+      return invoke('tabs', 'getZoom', [tabId === undefined ? null : tabId], callback);
+    },
     captureVisibleTab(...args) {
       let callback;
       if (typeof args[args.length - 1] === 'function') {

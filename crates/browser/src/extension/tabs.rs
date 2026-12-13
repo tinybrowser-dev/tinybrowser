@@ -44,6 +44,26 @@ impl TabsService<'_> {
                 format,
                 quality,
             } => self.capture_visible_tab(caller, window_id, format, quality),
+            TabsApiCall::GetZoom { tab_id } => self.get_zoom(caller, tab_id),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-getZoom — this embedder has no zoom control, so every document renders at the default factor.
+    fn get_zoom(&self, caller: &ExtensionCaller, tab_id: Option<i64>) -> ExtensionApiReply {
+        match tab_id {
+            Some(tab_id) => match self.lookup(tab_id) {
+                Some(_) => ExtensionApiReply::Value(StructuredValue::Number(1.0)),
+                None => no_tab(tab_id),
+            },
+            None => {
+                let context = self.caller_context(caller);
+                match self.registry.active_tab(&context) {
+                    Some(_) => ExtensionApiReply::Value(StructuredValue::Number(1.0)),
+                    None => ExtensionApiReply::Error {
+                        message: "No active web contents to read a zoom factor from".to_owned(),
+                    },
+                }
+            }
         }
     }
 
@@ -353,11 +373,13 @@ impl TabsService<'_> {
             },
             None => self.caller_context(caller),
         };
-        let Some(tab) = self.registry.active_tab(&context) else {
+        let Some(active) = self.registry.active_tab(&context) else {
             return ExtensionApiReply::Error {
                 message: "No active web contents to capture".to_owned(),
             };
         };
+        // https://developer.chrome.com/docs/extensions/reference/api/action — an action popup is not a tab, so the page the popup covers is the visible tab of its window.
+        let tab = self.browser.extension_popup_tied_tab(active).unwrap_or(active);
         let Some(snapshot) = self.registry.snapshot(tab) else {
             return ExtensionApiReply::Error {
                 message: "No active web contents to capture".to_owned(),
@@ -603,7 +625,16 @@ async fn capture(
     };
     match handle.screenshot(renderer::FrameId::MAIN, request).await {
         Ok(bytes) => {
-            ExtensionApiReply::Value(StructuredValue::String(BASE64_STANDARD.encode(bytes)))
+            // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-captureVisibleTab — the callback receives a data URL that an extension page can assign to an image source.
+            let media_type = match format {
+                renderer::ScreenshotFormat::Png => "image/png",
+                renderer::ScreenshotFormat::Jpeg { .. } => "image/jpeg",
+                renderer::ScreenshotFormat::Webp => "image/webp",
+            };
+            ExtensionApiReply::Value(StructuredValue::String(format!(
+                "data:{media_type};base64,{}",
+                BASE64_STANDARD.encode(bytes)
+            )))
         }
         Err(error) => ExtensionApiReply::Error {
             message: format!("Failed to capture tab: {error}"),

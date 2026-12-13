@@ -1593,7 +1593,8 @@ impl ExtensionApi {
             | TabsApiCall::Update { .. }
             | TabsApiCall::Remove { .. }
             | TabsApiCall::Reload { .. }
-            | TabsApiCall::CaptureVisibleTab { .. } => ExtensionApiReply::Error {
+            | TabsApiCall::CaptureVisibleTab { .. }
+            | TabsApiCall::GetZoom { .. } => ExtensionApiReply::Error {
                 message: "Extension context invalidated.".to_owned(),
             },
         }

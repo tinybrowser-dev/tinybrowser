@@ -1537,6 +1537,9 @@ pub enum TabsApiCall {
         format: ImageFormat,
         quality: Option<u8>,
     },
+    GetZoom {
+        tab_id: Option<i64>,
+    },
     Group {
         options: TabGroupOptions,
     },
