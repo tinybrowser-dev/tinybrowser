@@ -1,5 +1,6 @@
 import { describe, test, expect } from "vitest";
 
+import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -14,6 +15,20 @@ import type { BidiScriptEvaluateResult } from "../src/index.ts";
 import { Bidi as PromiseBidi, Cdp as PromiseCdp } from "../src/promise/index.ts"
 
 const WASM_DIRECTORY = fileURLToPath(new URL("../../wasm/dist/wasm/", import.meta.url))
+
+const WASM_FILES = [
+  "tinybrowser.js",
+  "tinybrowser.core.wasm",
+  "tinybrowser.core2.wasm",
+  "tinybrowser.core3.wasm",
+] as const
+
+const missing = WASM_FILES.filter((name) => !existsSync(join(WASM_DIRECTORY, name)))
+if (missing.length > 0) {
+  throw new Error(
+    `the live wasm tests need the @tinybrowser/wasm dist: missing ${missing.join(", ")} in ${WASM_DIRECTORY}. Run bun run build in packages/wasm.`,
+  )
+}
 
 const DATA_URL = "data:text/html,<title>sdk title</title><p>hello"
 

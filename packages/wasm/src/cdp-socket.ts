@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Socket from "effect/socket/Socket";
 
+import { deadlineDuration } from "./step-loop.js";
 import type { CdpSession } from "./cdp.js";
 
 export interface CdpSocketHost {
@@ -29,8 +30,9 @@ export function createCdpSocket(host: CdpSocketHost, targetTab?: bigint): Socket
     () => {
       if (closed) return Effect.fail(readError(new Error("CDP socket is closed")));
       let outbound: string[];
+      let deadline: bigint | null;
       try {
-        session.step();
+        deadline = session.step();
         outbound = session.takeOutbound();
       } catch (error) {
         closed = true;
@@ -39,7 +41,16 @@ export function createCdpSocket(host: CdpSocketHost, targetTab?: bigint): Socket
       if (outbound.length > 0) {
         return Effect.succeed(outbound as unknown as NonEmptyReadonlyArray<string>);
       }
-      return Effect.flatMap(Queue.take(wake), () => pull);
+      const delay = deadlineDuration(session.nextDeadline() ?? deadline);
+      if (delay === null) {
+        return Effect.flatMap(Queue.take(wake), () => pull);
+      }
+      return Effect.flatMap(
+        Queue.take(wake).pipe(
+          Effect.timeoutOrElse({ duration: delay, orElse: () => Effect.void }),
+        ),
+        () => pull,
+      );
     },
   );
 

@@ -371,6 +371,9 @@ jobs:
       - name: Check @tinybrowser/wasm
         working-directory: packages/wasm
         run: bun run check
+      - name: SDK live tests
+        working-directory: packages/sdk
+        run: bun run test:live
       - name: Node live Playwright tests
         working-directory: packages/wasm
         run: bun run test:node
