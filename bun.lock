@@ -79,6 +79,9 @@
         "@effect/platform-node": "^4.2.1",
         "effect": "^4.2.1",
       },
+      "optionalPeers": [
+        "@effect/platform-node",
+      ],
     },
   },
   "packages": {
