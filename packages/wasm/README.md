@@ -443,6 +443,25 @@ const layer = TinyBrowser.layer({ instantiate }).pipe(
 `validateUrl` is the last chance to reject a URL before any network call.
 `stripCloudflareHeaders: true` drops `cf-*` request headers.
 
+`makeFetchHttpClient(fetch)` returns the same fetch-backed `HttpClient` as a
+value, and `makeNetwork(client, options)` returns a `NetworkService` for a
+client you pick yourself. A host that routes each tab through a different
+`fetch` provides its own `Network`:
+
+```ts
+Layer.succeed(Network, {
+  exchange: (request, signal) => {
+    const client = clients.get(request.owner);
+    return client === undefined
+      ? Effect.succeed({ tag: "err", val: "cancelled" })
+      : makeNetwork(client, { maxBodyBytes: 4 * 1024 * 1024 }).exchange(
+          request,
+          signal,
+        );
+  },
+});
+```
+
 `ProxyHttpClient.layer({ endpoint })` wraps another `HttpClient` and posts one
 JSON hop request per exchange to your endpoint, decoding the binary frame
 response from `apps/website/src/pages/api/hop.ts`. It expects

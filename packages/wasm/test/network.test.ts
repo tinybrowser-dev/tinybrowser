@@ -5,6 +5,8 @@ import * as Layer from "effect/Layer";
 
 import {
   fetchHttpClientLayer,
+  makeFetchHttpClient,
+  makeNetwork,
   Network,
   ProxyHttpClient,
   type FetchError,
@@ -90,6 +92,25 @@ function proxyExchange(
 }
 
 describe("network", () => {
+  test("makeFetchHttpClient serves a request with the fetch defaults", async () => {
+    let init: RequestInit | undefined;
+    const client = makeFetchHttpClient(async (_url, next) => {
+      init = next;
+      return new Response("ok");
+    });
+    const outcome = await Effect.runPromise(
+      makeNetwork(client).exchange(
+        makeRequest(),
+        new AbortController().signal,
+      ),
+    );
+    if (outcome.tag !== "ok") throw new Error("expected an ok outcome");
+    expect(outcome.val.status).toBe(200);
+    expect(outcome.val.body).toEqual(encoder.encode("ok"));
+    expect(init?.redirect).toBe("manual");
+    expect(init?.cache).toBe("no-store");
+  });
+
   test("replays a bodyless GET once when a kept-alive socket closed", async () => {
     let calls = 0;
     const outcome = await exchange(

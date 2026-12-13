@@ -140,7 +140,7 @@ export type {
   TinyBrowserOptions,
 } from "./driver.js";
 
-export { Network, ProxyHttpClient, fetchHttpClientLayer } from "./network.js";
+export { Network, ProxyHttpClient, fetchHttpClientLayer, makeFetchHttpClient, makeNetwork } from "./network.js";
 export type {
   FetchLike,
   HopInfo,

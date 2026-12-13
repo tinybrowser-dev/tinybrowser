@@ -621,3 +621,15 @@ export function fetchHttpClientLayer(
   );
 }
 
+export function makeFetchHttpClient(
+  fetchImpl: FetchLike,
+): HttpClient.HttpClient {
+  return Effect.runSync(
+    Effect.scoped(
+      Layer.build(fetchHttpClientLayer(fetchImpl)).pipe(
+        Effect.map((context) => Context.get(context, HttpClient.HttpClient)),
+      ),
+    ),
+  );
+}
+
