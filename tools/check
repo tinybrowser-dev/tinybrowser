@@ -97,10 +97,13 @@ run_js() {
 run_typescript() {
   local bin="$ROOT/node_modules/.bin"
   local package status=0
-  if [[ ! -x "$bin/effect-tsgo" || ! -x "$bin/knip" ]]; then
+  local wasm_tsc="$ROOT/packages/wasm/node_modules/.bin/tsc"
+  if [[ ! -x "$bin/effect-tsgo" || ! -x "$bin/knip" || ! -x "$wasm_tsc" ]]; then
     echo "the TypeScript checks need the pinned tools (bun install)" >&2
     return 1
   fi
+  echo "ts: emitting packages/wasm/dist declarations, which apps/executor type-checks against"
+  ( cd "$ROOT/packages/wasm" && "$wasm_tsc" -p tsconfig.build.json ) || return 1
   for package in packages/wasm packages/sdk apps/executor; do
     ( cd "$ROOT/$package" && "$bin/effect-tsgo" diagnostics \
       --project tsconfig.json --strict --severity error,warning --format text ) \
