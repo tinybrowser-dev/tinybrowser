@@ -85,6 +85,7 @@
   "scripts": {
     "build": "bun run scripts/build-wasm.ts",
     "test": "bun test",
+    "test:tear": "tear test --runs 300 --seed 7",
     "typecheck": "tsc --noEmit",
     "check": "bun run typecheck && bun run test",
     "check:ci": "tsc -p tsconfig.ci.json && bun test --path-ignore-patterns 'test/live-wasm.test.ts' --path-ignore-patterns 'test/live-playwright.test.ts' --path-ignore-patterns 'test/live-bidi-wasm.test.ts'",
@@ -93,6 +94,7 @@
     "prepack": "npm run verify-pack"
   },
   "devDependencies": {
+    "@anomaly/tear": "0.3.1",
     "@bytecodealliance/jco": "^1.42.0",
     "@effect/platform-node": "4.2.1",
     "binaryen": "^132.0.0",

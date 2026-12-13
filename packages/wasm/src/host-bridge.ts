@@ -146,22 +146,33 @@ export class HostBridge {
         typeof event.data === "string"
           ? { tag: "text", val: event.data }
           : { tag: "binary", val: new Uint8Array(event.data as ArrayBuffer) };
+      let accepted: boolean;
       try {
-        engine.receiveWebsocket(request.id, message);
+        accepted = engine.receiveWebsocket(request.id, message);
       } catch (error) {
         this.#onError(error);
+        return;
       }
+      if (accepted) this.#wake(request.owner);
     });
     // https://websockets.spec.whatwg.org/#close-handshake
     socket.addEventListener("close", (event: CloseEvent) => {
       this.#sockets.delete(request.id);
       const engine = this.#engine;
       if (engine === undefined) return;
+      let accepted: boolean;
       try {
-        engine.closedWebsocket(request.id, event.wasClean, event.code, event.reason);
+        accepted = engine.closedWebsocket(
+          request.id,
+          event.wasClean,
+          event.code,
+          event.reason,
+        );
       } catch (error) {
         this.#onError(error);
+        return;
       }
+      if (accepted) this.#wake(request.owner);
     });
     socket.addEventListener("error", () => {
       // https://websockets.spec.whatwg.org/#feedback-from-the-protocol — an error before the handshake settles is the handshake failure.
@@ -215,9 +226,7 @@ export class HostBridge {
       this.#onError(error);
       return;
     }
-    if (accepted && this.#onWake !== undefined) {
-      this.#onWake(owner);
-    }
+    if (accepted) this.#wake(owner);
   }
 
   async #run(request: FetchRequest): Promise<void> {
@@ -251,9 +260,11 @@ export class HostBridge {
       this.#onError(error);
       return;
     }
-    if (accepted && this.#onWake !== undefined) {
-      this.#onWake(owner);
-    }
+    if (accepted) this.#wake(owner);
+  }
+
+  #wake(owner: bigint): void {
+    if (this.#onWake !== undefined) this.#onWake(owner);
   }
 
   #decrement(owner: bigint): void {

@@ -136,6 +136,14 @@ jobs:
       - name: Wasm package check
         working-directory: packages/wasm
         run: bun run check:ci
+      - name: Wasm tear models
+        working-directory: packages/wasm
+        run: |
+          set -euo pipefail
+          if ! bun run test:tear; then
+            echo "::error::a tear model failed; reproduce it from packages/wasm with 'bunx tear test <file> --test <id> --replay <token>' using the replay line tear printed"
+            exit 1
+          fi
       - name: SDK generated protocol check
         working-directory: packages/sdk
         run: bun run check:generated
