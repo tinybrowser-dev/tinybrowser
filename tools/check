@@ -98,12 +98,29 @@ run_typescript() {
   local bin="$ROOT/node_modules/.bin"
   local package status=0
   local wasm_tsc="$ROOT/packages/wasm/node_modules/.bin/tsc"
-  if [[ ! -x "$bin/effect-tsgo" || ! -x "$bin/knip" || ! -x "$wasm_tsc" ]]; then
+  local jco="$ROOT/packages/wasm/node_modules/.bin/jco"
+  if [[ ! -x "$bin/effect-tsgo" || ! -x "$bin/knip" || ! -x "$jco" ]]; then
     echo "the TypeScript checks need the pinned tools (bun install)" >&2
     return 1
   fi
+  for package in packages/wasm packages/sdk apps/executor; do
+    if [[ ! -x "$ROOT/$package/node_modules/.bin/tsc" ]]; then
+      echo "the TypeScript checks need $package/node_modules/.bin/tsc (bun install)" >&2
+      return 1
+    fi
+  done
   echo "ts: emitting packages/wasm/dist declarations, which apps/executor type-checks against"
   ( cd "$ROOT/packages/wasm" && "$wasm_tsc" -p tsconfig.build.json ) || return 1
+  echo "ts: generating packages/wasm/wit-types from crates/wasm/wit, which the live tests type-check against without a wasm build"
+  rm -rf "$ROOT/packages/wasm/wit-types"
+  "$jco" types "$ROOT/crates/wasm/wit" --name tinybrowser --instantiation async --quiet \
+    --out-dir "$ROOT/packages/wasm/wit-types/dist/wasm" || return 1
+  echo "ts: type-checking packages/wasm, live tests included"
+  ( cd "$ROOT/packages/wasm" && "$wasm_tsc" -p tsconfig.lint.json ) || status=1
+  for package in packages/sdk apps/executor; do
+    echo "ts: type-checking $package"
+    ( cd "$ROOT/$package" && node_modules/.bin/tsc --noEmit ) || status=1
+  done
   for package in packages/wasm packages/sdk apps/executor; do
     ( cd "$ROOT/$package" && "$bin/effect-tsgo" diagnostics \
       --project tsconfig.json --strict --severity error,warning --format text ) \

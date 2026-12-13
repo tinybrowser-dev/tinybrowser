@@ -3599,10 +3599,11 @@ describe("live Wasm OpenCode Browse", () => {
         }
 
         const archive = await downloadBrowseExtension();
-        browser = await launchLiveBrowser(WASM_DIRECTORY, {
+        const live = await launchLiveBrowser(WASM_DIRECTORY, {
           loadFonts: async () => [readFileSync(FONT_PATH)],
         });
-        const extension = browser.installExtension(
+        browser = live;
+        const extension = live.installExtension(
           { type: "archive", bytes: archive },
           { grant: "declared" },
         );
@@ -3610,7 +3611,7 @@ describe("live Wasm OpenCode Browse", () => {
         expect(extension.version).toBe(OPENCODE_BROWSE_VERSION);
         expect(extension.source).toBe("archive");
 
-        const context = browser.createUserContext();
+        const context = live.createUserContext();
         const tab = context.createTab();
         const onboarding = await tab.navigate(
           `chrome-extension://${extension.id}/onboarding.html#code=${code}&port=${port}`,
@@ -3631,14 +3632,14 @@ describe("live Wasm OpenCode Browse", () => {
         await waitUntil("the browse relay to pair", 110_000, () => {
           if (pairingFailure !== undefined) throw pairingFailure;
           if (paired) return true;
-          browser.step();
+          live.step();
           return undefined;
         });
 
         pumping = true;
         pumpTask = (async () => {
-          while (pumping && browser !== undefined) {
-            browser.step();
+          while (pumping) {
+            live.step();
             await new Promise((resolve) => { setTimeout(resolve, 5); });
           }
         })();
