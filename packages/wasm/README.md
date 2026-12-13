@@ -121,6 +121,59 @@ wasm surface has no native socket, so `proxy`, `resolve`, and `tlsCa` are
 accepted by the type and rejected with an error naming the option and the
 `wasm` surface.
 
+## CDP and WebDriver servers
+
+Two servers expose a browser over the Chrome DevTools Protocol and WebDriver
+(Classic HTTP plus BiDi). Both are route layers on Effect's `HttpRouter`, so the
+platform owns the socket, the HTTP parser, and WebSocket framing. `browser` is a
+`TinyBrowser` or the matching core adapter.
+
+The Promise entry starts one on Node and returns the bound address:
+
+```ts
+import { serveCdp, serveWebDriver } from "@tinybrowser/wasm/promise";
+
+const cdp = await serveCdp(browser, { port: 9222 });
+console.log(cdp.url, cdp.wsEndpoint);
+
+const driver = await serveWebDriver(browser, { port: 4444 });
+console.log(driver.url);
+
+await cdp.close();
+await driver.close();
+```
+
+`host` defaults to `127.0.0.1`, `port` to an ephemeral port.
+`maxMessageBytes` caps one WebSocket message (8 MiB by default) and
+`maxBodyBytes` caps one WebDriver Classic request body (2 MiB by default). The
+WebDriver engine asks for shutdown with `Browser.close`; the Promise handle then
+disposes its runtime.
+
+The Effect entry takes the platform yourself, so the same routes run on any
+`HttpServer`:
+
+```ts
+import { NodeHttpServer } from "@effect/platform-node";
+import { Layer } from "effect";
+import { HttpRouter } from "effect/http";
+import { createServer } from "node:http";
+import { layerCdpRoutes, layerWebDriverRoutes } from "@tinybrowser/wasm";
+
+const CdpServer = HttpRouter.serve(layerCdpRoutes(browser), {
+  disableLogger: true,
+  disableListenLog: true,
+}).pipe(
+  Layer.provide(
+    NodeHttpServer.layer(() => createServer(), { host: "127.0.0.1", port: 9222 }),
+  ),
+);
+```
+
+`layerWebDriverRoutes` also provides `WebDriverServing`, whose `stopped` effect
+completes when the engine asks to stop. Both servers reject non-loopback `Host`
+headers, any `Origin`, and browser `Sec-Fetch-*` metadata, the same guards as
+the native servers.
+
 ## Browser
 
 A browser page cannot call cross-origin HTTP directly, so the engine talks to
