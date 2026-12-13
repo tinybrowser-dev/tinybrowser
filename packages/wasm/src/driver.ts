@@ -1,4 +1,10 @@
 import type { Socket as EffectSocket } from "effect/socket/Socket";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 
 import {
   cookieFromWit,
@@ -12,6 +18,11 @@ import { CdpAdapter, CdpSession } from "./cdp.js";
 import { createCdpSocket } from "./cdp-socket.js";
 import { createBidiSocket } from "./bidi-socket.js";
 import { BrowserDisposedError, DomNodeError, resourceDispose } from "./types.js";
+import type { FetchOutcome } from "./types.js";
+import { Network } from "./network.js";
+import { WasmModule } from "./wasm-module.js";
+import { Wasi } from "./wasi.js";
+import { stepLoop } from "./step-loop.js";
 import type {
   AxNode,
   AxTree,
@@ -24,6 +35,7 @@ import type {
   EngineExports,
   EngineProtocol,
   FetchHeader,
+  FetchRequest,
   FrameEvent,
   FrameInfo,
   Identity,
@@ -68,7 +80,6 @@ import type {
 } from "./types.js";
 import { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
 import { HostBridge } from "./transport.js";
-import type { Transport } from "./transport.js";
 import { createMinimalWasi } from "./wasi.js";
 import type { WasiImports } from "./wasi.js";
 
@@ -156,11 +167,29 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-export interface TinyBrowserOptions {
+export interface TinyBrowserOptions
+  extends Omit<TinyBrowserLayerOptions, "instantiate"> {
   instantiate: Instantiate;
   module: CoreModuleLoader;
-  transport: Transport;
+  network?: LegacyNetwork;
+  /** @deprecated use `network` */
+  transport?: LegacyNetwork;
   wasi?: WasiImports;
+}
+
+export interface LegacyNetwork {
+  exchange(request: FetchRequest, signal: AbortSignal): Promise<FetchOutcome>;
+}
+
+export class TinyBrowserError extends Schema.TaggedError<TinyBrowserError>()(
+  "TinyBrowserError",
+  {
+    message: Schema.String,
+  },
+) {}
+
+export interface TinyBrowserLayerOptions {
+  instantiate: Instantiate;
   fonts?: readonly Uint8Array[];
   loadFonts?: () => Promise<readonly Uint8Array[]>;
   onWake?: (owner: bigint) => void;
@@ -179,7 +208,12 @@ export interface TinyBrowserOptions {
   allowUserScripts?: boolean;
 }
 
-function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
+type EngineOptions = Omit<
+  TinyBrowserLayerOptions,
+  "instantiate"
+>;
+
+function browserOptionsFrom(options: TinyBrowserLayerOptions): RawBrowserOptions {
   if (options.identity !== undefined && options.userAgent !== undefined) {
     throw new Error("identity and userAgent cannot be used together");
   }
@@ -679,7 +713,37 @@ function deviceScaleFactor(value: number, name: string): number {
   return value;
 }
 
-export class TinyBrowser {
+export interface TinyBrowser {
+  readonly raw: RawBrowser;
+  readonly bridge: HostBridge;
+  readonly fontFamilyCount: number;
+  createUserContext(options?: CreateUserContextOptions): UserContext;
+  registerFont(data: Uint8Array): number;
+  onWake(listener: () => void): () => void;
+  step(): bigint | null;
+  cdpJsonVersion(webSocketHost: string): string;
+  cdpJsonList(webSocketHost: string): string;
+  cdpJsonProtocol(): string;
+  createCdpSession(targetTab?: bigint): CdpSession;
+  cdpSocket(targetTab?: bigint): EffectSocket;
+  bidiSocket(): EffectSocket;
+  createWebDriverSession(wsBaseUrl?: string): WebDriverCore;
+  createCdpAdapter(): CdpAdapter;
+  installExtension(
+    source: ExtensionInstallSource,
+    options: InstallExtensionOptions,
+  ): BrowserExtension;
+  uninstallExtension(extension: BrowserExtension | string): void;
+  getExtensions(): BrowserExtension[];
+  createWebDriverAdapter(wsBaseUrl?: string): WebDriverAdapter;
+  isDisposed(): boolean;
+  dispose(): void;
+  readonly [Symbol.dispose]: () => void;
+  /** @internal */
+  retainStepLoop(): () => void;
+}
+
+class EngineHost implements TinyBrowser {
   readonly raw: RawBrowser;
   readonly bridge: HostBridge;
   readonly #root: EngineExports;
@@ -689,6 +753,8 @@ export class TinyBrowser {
   readonly #contexts = new Set<UserContext>();
   readonly #adapters = new Set<{ dispose(): void }>();
   readonly #loadFonts: (() => Promise<readonly Uint8Array[]>) | undefined;
+  readonly #retain: () => () => void;
+  #runtimeDispose: (() => Promise<void>) | undefined;
   #fontsLoading: Promise<void> | undefined;
   #fontsLoaded = false;
   #fontFamilyCount = 0;
@@ -702,7 +768,8 @@ export class TinyBrowser {
     wakeups: OwnerWakeups,
     router: PromptRouter,
     wake: WakeBus,
-    options: TinyBrowserOptions,
+    options: EngineOptions,
+    retain: () => () => void,
   ) {
     this.#root = root;
     this.raw = raw;
@@ -710,10 +777,19 @@ export class TinyBrowser {
     this.#wakeups = wakeups;
     this.#router = router;
     this.#wake = wake;
+    this.#retain = retain;
     this.#loadFonts = options.loadFonts;
     for (const font of options.fonts ?? []) {
       this.#fontFamilyCount += this.raw.registerFont(font);
     }
+  }
+
+  retainStepLoop(): () => void {
+    return this.#retain();
+  }
+
+  attachRuntime(dispose: () => Promise<void>): void {
+    this.#runtimeDispose = dispose;
   }
 
   get fontFamilyCount(): number {
@@ -873,6 +949,7 @@ export class TinyBrowser {
     for (const context of [...this.#contexts]) context.dispose();
     this.#contexts.clear();
     this.#root._util?.stop?.();
+    void this.#runtimeDispose?.();
   }
 
   [Symbol.dispose](): void {
@@ -1880,42 +1957,172 @@ export class BrowserExtension {
   }
 }
 
+export class TinyBrowserService extends Context.Service<
+  TinyBrowserService,
+  TinyBrowser
+>()("@tinybrowser/wasm/TinyBrowser") {
+  static layer(
+    options: TinyBrowserLayerOptions,
+  ): Layer.Layer<TinyBrowserService, TinyBrowserError, WasmModule | Network | Wasi> {
+    return Layer.effect(
+      TinyBrowserService,
+      Effect.gen(function* () {
+        const rawOptions = yield* Effect.try({
+          try: () => browserOptionsFrom(options),
+          catch: (cause) =>
+            new TinyBrowserError({ message: String(cause) }),
+        });
+        const moduleService = yield* WasmModule;
+        const networkService = yield* Network;
+        const wasiService = yield* Wasi;
+        const moduleContext = yield* Effect.context<WasmModule>();
+        const networkContext = yield* Effect.context<Network>();
+
+        const loadModule = (
+          name: string,
+        ): Promise<WebAssembly.Module> =>
+          Effect.runPromiseWith(moduleContext)(moduleService.load(name));
+
+        const wakeups = new OwnerWakeups();
+        const wake = new WakeBus();
+        const loopWake = yield* Queue.unbounded<void>();
+        const active = { count: 0 };
+        let engine: RawBrowser | undefined;
+        let lastDeadline: bigint | null = null;
+
+        yield* Effect.forkScoped(
+          stepLoop({
+            source: {
+              step: () => {
+                lastDeadline = engine?.step() ?? null;
+                return lastDeadline;
+              },
+              nextDeadline: () => {
+                if (engine === undefined) return null;
+                const next = engine.nextDeadline?.();
+                return next === undefined ? lastDeadline : (next ?? null);
+              },
+            },
+            wake: loopWake,
+            active: Effect.sync(() => active.count > 0),
+            ready: () => wake.emit(),
+          }),
+        );
+
+        const bridge = new HostBridge({
+          transport: {
+            exchange: (request, signal) =>
+              Effect.runPromiseWith(networkContext)(
+                networkService.exchange(request, signal),
+              ),
+          },
+          onWake: (owner) => {
+            wakeups.wake(owner);
+            Queue.offerUnsafe(loopWake, undefined);
+            options.onWake?.(owner);
+          },
+          ...(options.onError === undefined ? {} : { onError: options.onError }),
+        });
+        const router = new PromptRouter(options.onUserPrompt);
+        const imports = {
+          ...wasiService.imports,
+          [HOST_INTERFACE]: {
+            startFetch: bridge.startFetch,
+            cancelFetch: bridge.cancelFetch,
+            startWebsocket: bridge.startWebsocket,
+            sendWebsocket: bridge.sendWebsocket,
+            closeWebsocket: bridge.closeWebsocket,
+            userPrompt: (
+              frame: bigint,
+              kind: PromptKind,
+              message: string,
+              defaultValue: string | undefined,
+            ): PromptOutcome =>
+              router.handle(frame, kind, message, defaultValue),
+          },
+        };
+
+        const root = yield* Effect.tryPromise({
+          try: () => Promise.resolve(options.instantiate(loadModule, imports)),
+          catch: (cause) =>
+            new TinyBrowserError({
+              message: `failed to instantiate the engine: ${String(cause)}`,
+            }),
+        });
+        const raw = new root.engine.Browser(rawOptions);
+        engine = raw;
+        bridge.bind(raw);
+
+        const retain = (): (() => void) => {
+          active.count += 1;
+          Queue.offerUnsafe(loopWake, undefined);
+          let released = false;
+          return () => {
+            if (released) return;
+            released = true;
+            active.count = Math.max(0, active.count - 1);
+          };
+        };
+
+        const host = new EngineHost(
+          root,
+          raw,
+          bridge,
+          wakeups,
+          router,
+          wake,
+          options,
+          retain,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => host.dispose()));
+        return host;
+      }),
+    );
+  }
+}
+
+export const TinyBrowser = TinyBrowserService;
+
 export async function createTinyBrowser(
   options: TinyBrowserOptions,
 ): Promise<TinyBrowser> {
-  const rawOptions = browserOptionsFrom(options);
-  const wakeups = new OwnerWakeups();
-  const wake = new WakeBus();
-  const bridge = new HostBridge({
-    transport: options.transport,
-    onWake: (owner) => {
-      wakeups.wake(owner);
-      wake.emit();
-      options.onWake?.(owner);
-    },
-    ...(options.onError === undefined ? {} : { onError: options.onError }),
+  const network = options.network ?? options.transport;
+  if (network === undefined) {
+    throw new TypeError(
+      "createTinyBrowser requires options.network (or options.transport)",
+    );
+  }
+  if (options.network !== undefined && options.transport !== undefined) {
+    throw new TypeError(
+      "createTinyBrowser accepts network or transport, not both",
+    );
+  }
+  const networkLayer = Layer.succeed(Network, {
+    exchange: (request, signal) =>
+      Effect.tryPromise({
+        try: () => network.exchange(request, signal),
+        catch: (cause) => cause,
+      }).pipe(
+        Effect.orElseSucceed(
+          () => ({ tag: "err", val: "connect" }) satisfies FetchOutcome,
+        ),
+      ),
   });
-  const wasi = options.wasi ?? createMinimalWasi();
-  const router = new PromptRouter(options.onUserPrompt);
-  const imports = {
-    ...wasi,
-    [HOST_INTERFACE]: {
-      startFetch: bridge.startFetch,
-      cancelFetch: bridge.cancelFetch,
-      startWebsocket: bridge.startWebsocket,
-      sendWebsocket: bridge.sendWebsocket,
-      closeWebsocket: bridge.closeWebsocket,
-      userPrompt: (
-        frame: bigint,
-        kind: PromptKind,
-        message: string,
-        defaultValue: string | undefined,
-      ): PromptOutcome => router.handle(frame, kind, message, defaultValue),
-    },
-  };
-
-  const root = await options.instantiate(options.module, imports);
-  const raw = new root.engine.Browser(rawOptions);
-  bridge.bind(raw);
-  return new TinyBrowser(root, raw, bridge, wakeups, router, wake, options);
+  const wasiLayer = Layer.succeed(Wasi, {
+    imports: options.wasi ?? createMinimalWasi(),
+  });
+  const layer = TinyBrowserService.layer(options).pipe(
+    Layer.provide(WasmModule.layerLoader(options.module)),
+    Layer.provide(networkLayer),
+    Layer.provide(wasiLayer),
+  );
+  const runtime = ManagedRuntime.make(layer);
+  try {
+    const host = await runtime.runPromise(TinyBrowserService);
+    (host as EngineHost).attachRuntime(() => runtime.dispose());
+    return host;
+  } catch (error) {
+    await runtime.dispose();
+    throw error;
+  }
 }

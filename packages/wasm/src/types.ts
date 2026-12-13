@@ -576,6 +576,7 @@ export interface RawBrowser extends Partial<Disposable> {
     reason: string,
   ): boolean;
   step(): bigint | undefined;
+  nextDeadline?(): bigint | undefined;
   cdpJsonVersion(wsHost: string): string;
   cdpJsonList(wsHost: string): string;
   cdpJsonProtocol(): string;

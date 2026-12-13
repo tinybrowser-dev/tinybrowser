@@ -1,4 +1,19 @@
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+
 export type WasiImports = Record<string, Record<string, unknown>>;
+
+export interface WasiSinks {
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+}
+
+export interface WasiService {
+  readonly imports: WasiImports;
+}
 
 export interface MinimalWasiOptions {
   nowMs?: () => number;
@@ -251,6 +266,52 @@ export function createMinimalWasi(
       getRandomU64,
     },
   };
+}
+
+export class Wasi extends Context.Service<Wasi, WasiService>()(
+  "@tinybrowser/wasm/Wasi",
+) {
+  static layer(options: WasiSinks = {}): Layer.Layer<Wasi> {
+    return Layer.succeed(Wasi, {
+      imports: createMinimalWasi({
+        ...(options.stdout === undefined
+          ? {}
+          : { onStdout: options.stdout }),
+        ...(options.stderr === undefined
+          ? {}
+          : { onStderr: options.stderr }),
+      }),
+    });
+  }
+
+  static readonly layerLogger: Layer.Layer<Wasi> = Layer.effect(
+    Wasi,
+    Effect.gen(function* () {
+      const messages = yield* Queue.unbounded<{
+        readonly level: "info" | "warning";
+        readonly text: string;
+      }>();
+      yield* Effect.forkScoped(
+        Stream.fromQueue(messages).pipe(
+          Stream.runForEach((message) =>
+            message.level === "info"
+              ? Effect.logInfo(message.text)
+              : Effect.logWarning(message.text),
+          ),
+        ),
+      );
+      return {
+        imports: createMinimalWasi({
+          onStdout: (text) => {
+            Queue.offerUnsafe(messages, { level: "info", text });
+          },
+          onStderr: (text) => {
+            Queue.offerUnsafe(messages, { level: "warning", text });
+          },
+        }),
+      };
+    }),
+  );
 }
 
 export const WASI_IMPORT_NAMES = [

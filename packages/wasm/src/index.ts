@@ -122,6 +122,7 @@ export {
   ExtensionInstallError,
   HOST_INTERFACE,
   TinyBrowser,
+  TinyBrowserError,
   UserContext,
 } from "./driver.js";
 export type {
@@ -134,19 +135,35 @@ export type {
   ExtensionLifetime,
   ExtensionSourceKind,
   InstallExtensionOptions,
+  LegacyNetwork,
   IdleOptions,
   NavigationOptions,
   OpenedTab,
+  TinyBrowserLayerOptions,
   TinyBrowserOptions,
 } from "./driver.js";
+
+export { Network, ProxyHttpClient } from "./network.js";
+export type {
+  HopInfo,
+  HopSettledInfo,
+  NetworkOptions,
+  NetworkService,
+  ProxyHttpClientOptions,
+} from "./network.js";
+export {
+  CORE_MODULE_NAME,
+  CORE_MODULE_NAMES,
+  WasmModule,
+  WasmModuleError,
+} from "./wasm-module.js";
+export type { WasmModuleService } from "./wasm-module.js";
 
 export { createFetchTransport, HostBridge } from "./transport.js";
 export type {
   FetchLike,
   FetchTransportOptions,
-  HopInfo,
-  HopSettledInfo,
-  HostBridgeOptions,
+  ProxyTransportOptions,
   Transport,
 } from "./transport.js";
 
@@ -172,5 +189,10 @@ export type {
   WebDriverOutbound,
 } from "./protocol.js";
 
-export { createMinimalWasi, WASI_IMPORT_NAMES, WasiExitError } from "./wasi.js";
-export type { MinimalWasiOptions, WasiImports } from "./wasi.js";
+export { createMinimalWasi, WASI_IMPORT_NAMES, Wasi, WasiExitError } from "./wasi.js";
+export type {
+  MinimalWasiOptions,
+  WasiImports,
+  WasiService,
+  WasiSinks,
+} from "./wasi.js";

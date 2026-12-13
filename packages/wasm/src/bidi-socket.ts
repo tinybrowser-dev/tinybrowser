@@ -1,6 +1,5 @@
 // https://w3c.github.io/webdriver-bidi/#transport
 import type { NonEmptyReadonlyArray } from "effect/Array";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Socket from "effect/socket/Socket";
@@ -10,6 +9,7 @@ import type { WebDriverCore } from "./webdriver.js";
 export interface BidiSocketHost {
   createWebDriverSession(wsBaseUrl?: string): WebDriverCore;
   onWake(listener: () => void): () => void;
+  retainStepLoop?(): () => void;
 }
 
 function readError(cause: unknown): Socket.SocketError {
@@ -18,13 +18,6 @@ function readError(cause: unknown): Socket.SocketError {
 
 function writeError(cause: unknown): Socket.SocketError {
   return new Socket.SocketError({ reason: new Socket.SocketWriteError({ cause }) });
-}
-
-function deadlineDelay(deadline: bigint | null): number | null {
-  if (deadline === null) return null;
-  const milliseconds = Number(deadline);
-  if (!Number.isFinite(milliseconds)) return null;
-  return Math.max(0, Math.min(Math.trunc(milliseconds), 2_147_483_647));
 }
 
 export function createBidiSocket(host: BidiSocketHost): Socket.Socket {
@@ -72,29 +65,27 @@ export function createBidiSocket(host: BidiSocketHost): Socket.Socket {
       if (outbound.length > 0) {
         return Effect.succeed(outbound as unknown as NonEmptyReadonlyArray<string>);
       }
-      const delay = deadlineDelay(session.nextDeadline());
-      const wait =
-        delay === null
-          ? Queue.take(wake)
-          : Effect.race(Queue.take(wake), Effect.sleep(Duration.millis(delay)));
-      return Effect.flatMap(wait, () => pull);
+      return Effect.flatMap(Queue.take(wake), () => pull);
     },
   );
 
   const reader = Effect.acquireRelease(
-    Effect.sync(() => {
+    Effect.gen(function* () {
       const unsubscribe = host.onWake(() => {
         Queue.offerUnsafe(wake, undefined);
       });
+      const releaseStepLoop = host.retainStepLoop?.();
       return {
         pull,
         upgrade: Socket.SocketUpgradeError.unsupported,
         unsubscribe,
+        releaseStepLoop,
       };
     }),
     (acquired) =>
       Effect.sync(() => {
         acquired.unsubscribe();
+        acquired.releaseStepLoop?.();
         release();
       }),
   );
