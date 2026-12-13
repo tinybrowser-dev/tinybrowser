@@ -42,12 +42,6 @@ impl Tab {
         }
     }
 
-    pub(crate) fn blank(tab: TabHandle, browser: BrowserHandle) -> Result<Self, String> {
-        let view = Self::new(tab, browser);
-        view.set_content(String::new(), "about:blank".to_owned())?;
-        Ok(view)
-    }
-
     fn ensure_open(&self) -> Result<(), String> {
         if self.handle.is_closed() {
             Err("tab is closed".to_owned())
@@ -106,11 +100,11 @@ impl Tab {
 }
 
 fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
-    let frame = FrameId::MAIN.get();
-    let mapped = match event {
-        TabEvent::Navigated => Event::Navigated(url.unwrap_or_default()),
+    let main = FrameId::MAIN;
+    let (frame, event) = match event {
+        TabEvent::Navigated => (main, Event::Navigated(url.unwrap_or_default())),
+        TabEvent::NavigationBegan { frame, url } => (frame, Event::NavigationBegan(url)),
         TabEvent::SameDocumentNavigation { .. }
-        | TabEvent::NavigationBegan { .. }
         | TabEvent::NavigationRequested { .. }
         | TabEvent::NavigationResponded { .. }
         | TabEvent::FrameNavigated { .. }
@@ -125,84 +119,70 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
             url,
             replace,
             pending,
-        } => Event::NavigationStarted(NavigationStart {
-            url,
-            replace,
-            pending,
-        }),
+        } => (
+            main,
+            Event::NavigationStarted(NavigationStart {
+                url,
+                replace,
+                pending,
+            }),
+        ),
         TabEvent::HistoryUpdated {
             url,
             state,
             handling,
-        } => Event::HistoryUpdated((
-            url,
-            state,
-            match handling {
+        } => {
+            let handling = match handling {
                 HistoryHandling::Push => WitHistoryHandling::Push,
                 HistoryHandling::Replace => WitHistoryHandling::Replace,
-            },
-        )),
-        TabEvent::HistoryTraversal { delta } => Event::HistoryTraversal(delta),
-        TabEvent::Load => Event::Load,
-        TabEvent::LoadStopped => Event::LoadStopped,
-        TabEvent::DomContentLoaded => Event::DomContentLoaded,
-        TabEvent::NavigationFailed(failure) => Event::NavigationFailed(format!("{failure:?}")),
-        TabEvent::DocumentOpened => Event::DocumentOpened,
-        TabEvent::Binding { name, payload, .. } => Event::Binding((name, payload)),
+            };
+            (main, Event::HistoryUpdated((url, state, handling)))
+        }
+        TabEvent::HistoryTraversal { delta } => (main, Event::HistoryTraversal(delta)),
+        TabEvent::Load => (main, Event::Load),
+        TabEvent::LoadStopped => (main, Event::LoadStopped),
+        TabEvent::DomContentLoaded => (main, Event::DomContentLoaded),
+        TabEvent::NavigationFailed(failure) => {
+            (main, Event::NavigationFailed(format!("{failure:?}")))
+        }
+        TabEvent::DocumentOpened => (main, Event::DocumentOpened),
+        TabEvent::Binding { name, payload, .. } => (main, Event::Binding((name, payload))),
         TabEvent::Console { level, args, .. } => {
-            Event::Console((crate::console_level(level), args))
+            (main, Event::Console((crate::console_level(level), args)))
         }
-        TabEvent::FrameAttached { frame, url, .. } => {
-            if frame == FrameId::MAIN {
-                return None;
-            }
-            return Some(FrameEvent {
-                frame: frame.get(),
-                event: Event::FrameAdded(url),
-            });
+        TabEvent::FrameAttached { frame, .. } | TabEvent::FrameDetached { frame, .. }
+            if frame == main =>
+        {
+            return None;
         }
-        TabEvent::FrameDetached { frame, .. } => {
-            if frame == FrameId::MAIN {
-                return None;
-            }
-            return Some(FrameEvent {
-                frame: frame.get(),
-                event: Event::FrameRemoved,
-            });
-        }
-        TabEvent::FrameDomContentLoaded { frame, .. } => {
-            return Some(FrameEvent {
-                frame: frame.get(),
-                event: Event::DomContentLoaded,
-            });
-        }
-        TabEvent::FrameLoad { frame, .. } => {
-            return Some(FrameEvent {
-                frame: frame.get(),
-                event: Event::Load,
-            });
-        }
+        TabEvent::FrameAttached { frame, url, .. } => (frame, Event::FrameAdded(url)),
+        TabEvent::FrameDetached { frame, .. } => (frame, Event::FrameRemoved),
+        TabEvent::FrameDomContentLoaded { frame, .. } => (frame, Event::DomContentLoaded),
+        TabEvent::FrameLoad { frame, .. } => (frame, Event::Load),
         TabEvent::ExceptionThrown {
             text,
             filename,
             line,
             column,
             ..
-        } => Event::ExceptionThrown(WitException {
-            text,
-            filename,
-            line,
-            column,
-        }),
-        TabEvent::Timer(id) => Event::Timer(id),
-        TabEvent::Fetch { status } => Event::Fetch(status),
-        TabEvent::FetchFailed => Event::FetchFailed,
-        TabEvent::ScriptFailed => Event::ScriptFailed,
-        TabEvent::WindowOpened(id) => Event::WindowOpened(id),
+        } => (
+            main,
+            Event::ExceptionThrown(WitException {
+                text,
+                filename,
+                line,
+                column,
+            }),
+        ),
+        TabEvent::Timer(id) => (main, Event::Timer(id)),
+        TabEvent::Fetch { status } => (main, Event::Fetch(status)),
+        TabEvent::FetchFailed => (main, Event::FetchFailed),
+        TabEvent::ScriptFailed => (main, Event::ScriptFailed),
+        TabEvent::WindowOpened(id) => (main, Event::WindowOpened(id)),
     };
     Some(FrameEvent {
-        frame,
-        event: mapped,
+        frame: frame.get(),
+        event,
     })
 }
 

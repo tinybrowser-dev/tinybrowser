@@ -98,7 +98,8 @@ impl GuestUserContext for UserContext {
         let handle = runtime::drive_sync(self.browser.create_tab(&self.id))?;
         let handle = handle.map_err(|error| error.to_string())?;
         self.known_tabs.borrow_mut().insert(handle.id().get());
-        let tab = Tab::blank(handle, self.browser.clone())?;
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — the tab keeps its initial about:blank document until the first navigation replaces it.
+        let tab = Tab::new(handle, self.browser.clone());
         Ok(ExportTab::new(tab))
     }
 

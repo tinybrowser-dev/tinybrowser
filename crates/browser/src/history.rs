@@ -42,6 +42,12 @@ pub(crate) enum Commit {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
         name: Option<renderer::ContextName>,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-must-be-a-replace
+    Replace {
+        url: NavigableUrl,
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
+        name: Option<renderer::ContextName>,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     Traverse {
         entry: EntryId,
@@ -189,6 +195,8 @@ pub(crate) struct SessionHistory {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
     names: HashMap<u64, renderer::ContextName>,
+    // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+    initial_document: u64,
 }
 
 impl SessionHistory {
@@ -202,6 +210,7 @@ impl SessionHistory {
             next_document: 1,
             next_entry: 1,
             names: name.map_or_default(|name| HashMap::from([(0, name)])),
+            initial_document: 0,
         };
         history.entries.push(Entry {
             id: EntryId::new(0),
@@ -515,7 +524,7 @@ impl SessionHistory {
         }
         let active = self.active_entry(FrameId::MAIN)?;
         let entry = self.locate(active)?;
-        let replace = entry.url == url || self.is_pristine_initial(entry);
+        let replace = entry.url == url || entry.document == self.initial_document;
         if replace {
             let index = self.locate_index(active)?;
             let old_document = self.entries[index].document;
@@ -548,12 +557,11 @@ impl SessionHistory {
         Some(id)
     }
 
-    fn is_pristine_initial(&self, entry: &Entry) -> bool {
-        self.entries.len() == 1
-            && self.current_step == 0
-            && entry.step == 0
-            && entry.url.as_url() == &net::about_blank()
-            && entry.local_html.is_none()
+    // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+    pub(crate) fn main_document_is_initial_about_blank(&self) -> bool {
+        self.active_entry(FrameId::MAIN)
+            .and_then(|active| self.locate(active))
+            .is_some_and(|entry| entry.document == self.initial_document)
     }
 
     pub(crate) fn entry_local_html(&self, entry: EntryId) -> Option<&str> {
@@ -653,6 +661,13 @@ impl SessionHistory {
                     self.names.remove(&document);
                 }
                 self.current_step = step;
+                true
+            }
+            Commit::Replace { url, name } => {
+                let Some(active) = self.active_entry(FrameId::MAIN) else {
+                    return false;
+                };
+                self.replace_entry(FrameId::MAIN, active, None, url, name);
                 true
             }
             Commit::Push { url, name } => {
@@ -1494,6 +1509,30 @@ mod tests {
             );
         }
         assert!(history.total_bytes() <= super::MAX_HISTORY_TOTAL_BYTES);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-must-be-a-replace
+    #[test]
+    fn only_the_initial_about_blank_document_is_replaced() {
+        let mut history = SessionHistory::new(url("about:blank"), None);
+        assert!(history.main_document_is_initial_about_blank());
+        assert!(history.commit(Commit::Replace {
+            url: url("about:blank"),
+            name: None,
+        }));
+        assert!(
+            !history.main_document_is_initial_about_blank(),
+            "a navigation to about:blank creates a new document"
+        );
+        history.commit(push("https://example.com/a", None));
+        let snapshot = history.snapshot();
+        let urls: Vec<&str> = snapshot
+            .entries()
+            .iter()
+            .map(|entry| entry.url().as_str())
+            .collect();
+        assert_eq!(urls, ["about:blank", "https://example.com/a"]);
+        assert_eq!(snapshot.current_index(), 1);
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate

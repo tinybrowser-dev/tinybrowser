@@ -1311,6 +1311,48 @@ describe("live Wasm 0.9.0 surface", () => {
     });
   });
 
+  // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+  test("navigation-began reports navigations the embedder starts, reloads included", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      const url = `${live.baseUrl}${AX_PATH}`;
+      const began: string[] = [];
+      tab.setEventListener((entry) => {
+        if (entry.frame === 0n && entry.event.tag === "navigation-began") {
+          began.push(entry.event.val);
+        }
+      });
+      try {
+        expect((await tab.navigate(url)).ok).toBe(true);
+        expect((await tab.reload()).ok).toBe(true);
+        expect(began).toEqual([url, url]);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-must-be-a-replace
+  test("the first navigation replaces the initial about:blank entry", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      try {
+        expect((await tab.navigate(`${live.baseUrl}${AX_PATH}`)).ok).toBe(true);
+        expect(tab.evaluate("String(history.length)")).toBe("1");
+        expect(tab.canGoBack()).toBe(false);
+        expect((await tab.navigate(`${live.baseUrl}${APP_PATH}`)).ok).toBe(true);
+        expect(tab.evaluate("String(history.length)")).toBe("2");
+        expect(tab.canGoBack()).toBe(true);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
   test("screenshot formats and render preserving the live viewport", async () => {
     await withBrowser(async (browser) => {
       const context = browser.createUserContext();

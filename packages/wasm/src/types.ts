@@ -202,6 +202,8 @@ export interface NavigationStart {
 
 export type FrameEventType =
   | { tag: "navigated"; val: string }
+  // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+  | { tag: "navigation-began"; val: string }
   | { tag: "navigation-started"; val: NavigationStart }
   | { tag: "history-updated"; val: [string, string | undefined, RawHistoryHandling] }
   | { tag: "history-traversal"; val: number }

@@ -408,6 +408,8 @@ interface engine {
 
     variant event {
         navigated(string),
+        /// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+        navigation-began(string),
         navigation-started(navigation-start),
         /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-pushstate
         history-updated(tuple<string, option<string>, history-handling>),

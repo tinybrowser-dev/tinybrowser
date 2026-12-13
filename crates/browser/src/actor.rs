@@ -2421,10 +2421,8 @@ impl Tab {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
         self.history.sync_current_name(outgoing_name);
         let name = self.tabs.name(self.id);
-        self.history.commit(Commit::Push {
-            url: url.clone(),
-            name: name.clone(),
-        });
+        let commit = self.cross_document_commit(&url, name.clone());
+        self.history.commit(commit);
         if let Err(error) = self.tabs.settle_document_name(self.id, outgoing_name, name) {
             logging::debug!(target: "browser::tab", "document name skipped: {error}");
             return;
@@ -3207,10 +3205,26 @@ impl Tab {
                 entry,
                 url: url.clone(),
             },
-            None => Commit::Push {
+            None => self.cross_document_commit(url, state.name.clone()),
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-must-be-a-replace
+    fn cross_document_commit(
+        &self,
+        url: &NavigableUrl,
+        name: Option<renderer::ContextName>,
+    ) -> Commit {
+        if self.history.main_document_is_initial_about_blank() {
+            Commit::Replace {
                 url: url.clone(),
-                name: state.name.clone(),
-            },
+                name,
+            }
+        } else {
+            Commit::Push {
+                url: url.clone(),
+                name,
+            }
         }
     }
 
