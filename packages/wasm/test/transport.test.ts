@@ -346,7 +346,7 @@ describe("proxy transport", () => {
   test("posts one hop and decodes the binary response frame", async () => {
     let payload: unknown;
     const transport = createProxyTransport({
-      endpoint: "/api/hop",
+      endpoint: "https://proxy.example/api/hop",
       fetch: async (_url, init) => {
         payload = JSON.parse(String(init?.body));
         const frame = encodeHopFrame(
@@ -396,7 +396,7 @@ describe("proxy transport", () => {
 
   test("maps framed proxy errors and malformed responses", async () => {
     const timeoutProxy = createProxyTransport({
-      endpoint: "/api/hop",
+      endpoint: "https://proxy.example/api/hop",
       fetch: async () =>
         new Response(encodeHopFrame({ error: "timeout" }, new Uint8Array(0)), {
           headers: { "content-type": "application/octet-stream" },
@@ -407,7 +407,7 @@ describe("proxy transport", () => {
     ).toEqual({ tag: "err", val: "timeout" });
 
     const brokenProxy = createProxyTransport({
-      endpoint: "/api/hop",
+      endpoint: "https://proxy.example/api/hop",
       fetch: async () => new Response("not a frame"),
     });
     expect(

@@ -556,10 +556,14 @@ export const ProxyHttpClient = {
   layer(
     options: ProxyHttpClientOptions,
   ): Layer.Layer<HttpClient.HttpClient, never, HttpClient.HttpClient> {
+    const endpoint = resolveHopEndpoint(
+      options.endpoint,
+      "ProxyHttpClient.layer",
+    );
     return Layer.effect(
       HttpClient.HttpClient,
       Effect.map(HttpClient.HttpClient, (client) =>
-        makeProxyHttpClient(client, options),
+        makeProxyHttpClient(client, { ...options, endpoint }),
       ),
     );
   },
