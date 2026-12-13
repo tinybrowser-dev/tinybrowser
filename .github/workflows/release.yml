@@ -56,9 +56,10 @@ jobs:
           fi
           cli_version="$(node -p "require('./packages/cli/package.json').version")"
           wasm_version="$(node -p "require('./packages/wasm/package.json').version")"
+          sdk_version="$(node -p "require('./packages/sdk/package.json').version")"
           executor_wasm="$(node -p "require('./apps/executor/package.json').dependencies['@tinybrowser/wasm'] || ''")"
-          if [[ "$cli_version" != "$workspace_version" || "$wasm_version" != "$workspace_version" || "$executor_wasm" != "^$workspace_version" ]]; then
-            echo "::error::version mismatch: Cargo.toml $workspace_version, packages/cli $cli_version, packages/wasm $wasm_version, apps/executor @tinybrowser/wasm=$executor_wasm"
+          if [[ "$cli_version" != "$workspace_version" || "$wasm_version" != "$workspace_version" || "$sdk_version" != "$workspace_version" || "$executor_wasm" != "^$workspace_version" ]]; then
+            echo "::error::version mismatch: Cargo.toml $workspace_version, packages/cli $cli_version, packages/wasm $wasm_version, packages/sdk $sdk_version, apps/executor @tinybrowser/wasm=$executor_wasm"
             exit 1
           fi
           tag="${GITHUB_REF_NAME}"
@@ -371,6 +372,12 @@ jobs:
       - name: Check @tinybrowser/wasm
         working-directory: packages/wasm
         run: bun run check
+      - name: Check @tinybrowser/sdk
+        working-directory: packages/sdk
+        run: bun run check
+      - name: Build @tinybrowser/sdk
+        working-directory: packages/sdk
+        run: bun run build
       - name: SDK live tests
         working-directory: packages/sdk
         run: bun run test:live
@@ -401,17 +408,27 @@ jobs:
           node packages/cli/scripts/pack-cli.mjs \
             --binaries-dir cli-binaries --out-dir npm-artifacts
           ( cd packages/wasm && npm pack --dry-run && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-artifacts" )
+          ( cd packages/sdk && npm pack --dry-run && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-artifacts" )
           ls -lh npm-artifacts
       - name: Check the npm package shape
         run: |
           set -euo pipefail
           wasm_tarball=(npm-artifacts/tinybrowser-wasm-*.tgz)
           meta_tarball=(npm-artifacts/tinybrowser-0*.tgz)
+          sdk_tarball=(npm-artifacts/tinybrowser-sdk-*.tgz)
           node_modules/.bin/attw "${wasm_tarball[0]}" --profile esm-only \
             --exclude-entrypoints ./component.wasm
           node_modules/.bin/attw "${meta_tarball[0]}" --profile esm-only
+          node_modules/.bin/attw "${sdk_tarball[0]}" --profile esm-only
           node_modules/.bin/publint "${wasm_tarball[0]}"
           node_modules/.bin/publint "${meta_tarball[0]}"
+          node_modules/.bin/publint "${sdk_tarball[0]}"
+          for file in package/LICENSE package/NOTICE package/CREDITS.md package/dist/index.js package/dist/promise/index.js; do
+            if ! tar -tzf "${sdk_tarball[0]}" | grep -qx "$file"; then
+              echo "::error::${sdk_tarball[0]} is missing $file"
+              exit 1
+            fi
+          done
       - name: Verify the platform and meta tarballs
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -749,6 +766,7 @@ jobs:
           publish_tarball "npm-artifacts/tinybrowser-cli-win32-x64-${VERSION}.tgz"
           publish_tarball "npm-artifacts/tinybrowser-cli-android-arm64-${VERSION}.tgz"
           publish_tarball "npm-artifacts/tinybrowser-wasm-${VERSION}.tgz"
+          publish_tarball "npm-artifacts/tinybrowser-sdk-${VERSION}.tgz"
 
           # A fresh publish can be visible on one registry endpoint before
           # `npm view` resolves it everywhere, so wait for all four platform
