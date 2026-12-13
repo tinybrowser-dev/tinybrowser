@@ -627,7 +627,8 @@ impl BrowserHandle {
             }
             return Ok(crate::extension::ExtensionActionResult::Clicked(click));
         };
-        let popup = self.create_tab(source.user_context()).await?;
+        // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/extensions/extension_popup.cc — the popup is its own window, so the tab that opened it stays the active tab of the normal window.
+        let popup = self.create_tab_active(source.user_context(), false).await?;
         self.context.extension_api().actions().tie(popup.id(), tab);
         // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — a popup set from the API is already an absolute extension URL; a manifest one is a relative path.
         let url = if popup_path.starts_with("chrome-extension://") {
