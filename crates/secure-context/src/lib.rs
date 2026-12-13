@@ -41,11 +41,20 @@ fn is_trustworthy_origin(origin: &Origin) -> bool {
     let Origin::Tuple(scheme, host, _) = origin else {
         return false;
     };
-    matches!(scheme.as_str(), "https" | "wss") || is_localhost(host)
+    matches!(scheme.as_str(), "https" | "wss") || is_localhost_host(host)
 }
 
 // https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy
-fn is_localhost(host: &Host<String>) -> bool {
+#[must_use]
+pub fn is_localhost(url: &Url) -> bool {
+    let Origin::Tuple(_, host, _) = url.origin() else {
+        return false;
+    };
+    is_localhost_host(&host)
+}
+
+// https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy
+fn is_localhost_host(host: &Host<String>) -> bool {
     match host {
         Host::Ipv4(address) => address.is_loopback(),
         Host::Ipv6(address) => address.is_loopback(),

@@ -10,8 +10,9 @@ use browser::{
     ActivePromptInfo, AutomationSession, BrowserHandle, BrowserLifecycleEvent, ConsoleLevel,
     ExecuteScriptOptions, FrameId, FrameInfo, GotoOutcome, InterceptDecision, InterceptId,
     InterceptPhase, InterceptScope, NetworkEvent, NetworkRequestId, PromptBehavior,
-    PromptBehaviorMap, PromptEvent, RemoteValue, RunUntilJsTrueOptions, ScreencastFormat,
-    ScreencastFrame, ScreencastOptions, TabEvent, TabHandle, TabId, UrlPattern, UserContextId,
+    PromptBehaviorMap, PromptEvent, RemoteValue, RunUntilJsTrueOptions, SameDocumentKind,
+    ScreencastFormat, ScreencastFrame, ScreencastOptions, TabEvent, TabHandle, TabId, UrlPattern,
+    UserContextId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -21,10 +22,10 @@ use crate::core::dispatch::{
     BrowserHandler, DispatchError, Handler, PageHandler, RUNTIME_CLEAR_HANDLES, RUNTIME_HANDLE,
     RUNTIME_READ, RUNTIME_SCHEDULE, Target, accept, add_binding, arguments_expression,
     attach_session, capture_screenshot, cdp_cookie_json, cdp_frame_id, css_stylesheets,
-    delete_cdp_cookies, exception_reply, exception_text_reply, extensions, json_string,
-    missing_handles_expression, open_url, open_url_with_referrer, requested_frame, route,
-    run_script, runtime_release_object, runtime_release_object_group, set_cdp_cookies, target_id,
-    target_info, url_security_origin, wait_for_navigation,
+    delete_cdp_cookies, exception_reply, exception_text_reply, extensions, frame_object,
+    json_string, missing_handles_expression, open_url, open_url_with_referrer, requested_frame,
+    route, run_script, runtime_release_object, runtime_release_object_group, set_cdp_cookies,
+    target_id, target_info, url_security_origin, wait_for_navigation,
 };
 use crate::core::files::{BoxFuture, FileReader};
 use crate::core::params;
@@ -78,7 +79,6 @@ pub struct Session {
     compiled_scripts: HashMap<String, (TabId, String)>,
     compiled_script_order: VecDeque<String>,
     next_script: u64,
-    next_exception_id: u64,
     events: Vec<Value>,
     loader_ids: HashMap<TabId, String>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent
@@ -93,6 +93,8 @@ pub struct Session {
     isolated_contexts: HashMap<u64, (TabId, FrameId, String)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated — a content-script world reports its frame's document origin, so the session remembers the last committed URL of every frame.
     frame_urls: HashMap<(TabId, FrameId), String>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame — a frame inherits its secure context from every ancestor
+    frame_parents: HashMap<(TabId, FrameId), FrameId>,
     omit_background: HashMap<TabId, bool>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
     screencast: HashMap<TabId, ScreencastState>,
@@ -151,6 +153,7 @@ enum PendingEvent {
     SameDocument {
         tab: TabHandle,
         session: Option<String>,
+        kind: SameDocumentKind,
         url: BoxFuture<'static, String>,
     },
     DocumentOpened {
@@ -180,6 +183,7 @@ enum ResolvedWork {
     SameDocument {
         tab: TabHandle,
         session: Option<String>,
+        kind: SameDocumentKind,
         url: String,
     },
     DocumentOpened {
@@ -234,13 +238,22 @@ impl PendingEvent {
             PendingEvent::SameDocument {
                 tab,
                 session,
+                kind,
                 mut url,
             } => match url.as_mut().poll(cx) {
-                Poll::Ready(url) => {
-                    WorkState::Ready(Box::new(ResolvedWork::SameDocument { tab, session, url }))
-                }
+                Poll::Ready(url) => WorkState::Ready(Box::new(ResolvedWork::SameDocument {
+                    tab,
+                    session,
+                    kind,
+                    url,
+                })),
                 Poll::Pending => {
-                    *self = PendingEvent::SameDocument { tab, session, url };
+                    *self = PendingEvent::SameDocument {
+                        tab,
+                        session,
+                        kind,
+                        url,
+                    };
                     WorkState::Pending(self)
                 }
             },
@@ -439,7 +452,6 @@ impl Session {
             compiled_scripts: HashMap::new(),
             compiled_script_order: VecDeque::new(),
             next_script: 1,
-            next_exception_id: 1,
             events: Vec::new(),
             loader_ids: HashMap::new(),
             current_loaders: HashMap::new(),
@@ -448,6 +460,7 @@ impl Session {
             lifecycle_events: false,
             isolated_worlds: HashMap::new(),
             frame_urls: HashMap::new(),
+            frame_parents: HashMap::new(),
             isolated_contexts: HashMap::new(),
             omit_background: HashMap::new(),
             screencast: HashMap::new(),
@@ -792,11 +805,12 @@ impl Session {
                     }),
                 })
             }
-            TabEvent::SameDocumentNavigation { frame, .. } if frame == FrameId::MAIN => {
+            TabEvent::SameDocumentNavigation { frame, kind, .. } if frame == FrameId::MAIN => {
                 let page = tab.clone();
                 Some(PendingEvent::SameDocument {
                     tab,
                     session,
+                    kind,
                     url: Box::pin(async move {
                         page.document_url(FrameId::MAIN).await.unwrap_or_default()
                     }),
@@ -928,11 +942,13 @@ impl Session {
             }
             PromptEvent::Closed {
                 tab,
+                frame,
                 accepted,
                 user_text,
                 ..
             } => {
-                let messages = self.prompt_closed_messages(tab, accepted, user_text.as_deref());
+                let messages =
+                    self.prompt_closed_messages(tab, frame, accepted, user_text.as_deref());
                 self.events.extend(messages);
             }
         }
@@ -958,12 +974,27 @@ impl Session {
                 );
                 messages
             }
-            ResolvedWork::SameDocument { tab, session, url } => {
+            ResolvedWork::SameDocument {
+                tab,
+                session,
+                kind,
+                url,
+            } => {
                 let mut messages = Vec::new();
+                // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — NavigationTypeToProtocolString
+                let navigation_type = match kind {
+                    SameDocumentKind::Fragment => "fragment",
+                    SameDocumentKind::HistoryUpdate => "historyApi",
+                    SameDocumentKind::Traversal => "other",
+                };
                 push_event(
                     &mut messages,
                     "Page.navigatedWithinDocument",
-                    &json!({"frameId": tab.id().to_string(), "url": url}),
+                    &json!({
+                        "frameId": tab.id().to_string(),
+                        "url": url,
+                        "navigationType": navigation_type,
+                    }),
                     session.as_deref(),
                 );
                 messages
@@ -1045,6 +1076,7 @@ impl Session {
         }
         let params = json!({
             "url": url,
+            "frameId": cdp_frame_id(info.tab, info.frame),
             "message": info.message,
             "type": info.kind.as_str(),
             "hasBrowserHandler": true,
@@ -1064,6 +1096,7 @@ impl Session {
     fn prompt_closed_messages(
         &self,
         tab: TabId,
+        frame: FrameId,
         accepted: bool,
         user_text: Option<&str>,
     ) -> Vec<Value> {
@@ -1072,6 +1105,7 @@ impl Session {
             return messages;
         }
         let params = json!({
+            "frameId": cdp_frame_id(tab, frame),
             "result": accepted,
             "userInput": user_text.unwrap_or_default(),
         });
@@ -1164,27 +1198,14 @@ impl Session {
                 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
                 self.push_console_called(&mut messages, tab_id, level, &args, timestamp, sess);
             }
-            TabEvent::FrameAttached { frame, parent, .. } => {
-                push_frame_attached(&mut messages, tab_id, frame, parent, sess);
-                self.frame_urls
-                    .insert((tab_id, frame), "about:blank".to_owned());
-                self.replace_frame_contexts(&mut messages, tab, frame, "about:blank", sess);
-            }
-            TabEvent::FrameNavigated { frame, parent, url } => {
-                push_frame_navigated(&mut messages, tab_id, frame, parent, &url, sess);
-                self.frame_urls.insert((tab_id, frame), url.clone());
-                self.replace_frame_contexts(&mut messages, tab, frame, &url, sess);
+            event @ (TabEvent::FrameAttached { .. }
+            | TabEvent::FrameNavigated { .. }
+            | TabEvent::FrameDetached { .. }) => {
+                self.push_frame_event(&mut messages, tab, event, sess);
             }
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
             TabEvent::ContentScriptWorld { frame, name, .. } => {
                 self.push_content_script_context(&mut messages, tab_id, frame, &name, sess);
-            }
-            TabEvent::FrameDetached {
-                frame, descendants, ..
-            } => {
-                push_frame_detached(&mut messages, tab_id, frame, sess);
-                self.destroy_frame_contexts(&mut messages, tab_id, frame, sess);
-                self.forget_frame_urls(tab_id, frame, &descendants);
             }
             TabEvent::ScreencastFrame(frame) => {
                 self.push_screencast_frame(&mut messages, tab_id, &frame, sess);
@@ -1196,11 +1217,75 @@ impl Session {
         messages
     }
 
-    fn forget_frame_urls(&mut self, tab_id: TabId, frame: FrameId, descendants: &[FrameInfo]) {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
+    fn push_frame_event(
+        &mut self,
+        messages: &mut Vec<Value>,
+        tab: &TabHandle,
+        event: TabEvent,
+        sess: Option<&str>,
+    ) {
+        let tab_id = tab.id();
+        match event {
+            TabEvent::FrameAttached { frame, parent, .. } => {
+                self.frame_parents.insert((tab_id, frame), parent);
+                self.frame_urls
+                    .insert((tab_id, frame), "about:blank".to_owned());
+                push_frame_attached(messages, tab_id, frame, parent, sess);
+                self.replace_frame_contexts(messages, tab, frame, "about:blank", sess);
+            }
+            TabEvent::FrameNavigated { frame, parent, url } => {
+                self.frame_parents.insert((tab_id, frame), parent);
+                self.frame_urls.insert((tab_id, frame), url.clone());
+                let secure = self.frame_secure_context_type(tab_id, frame, &url);
+                push_frame_navigated(messages, tab_id, frame, parent, &url, secure, sess);
+                self.replace_frame_contexts(messages, tab, frame, &url, sess);
+            }
+            TabEvent::FrameDetached {
+                frame, descendants, ..
+            } => {
+                push_frame_detached(messages, tab_id, frame, sess);
+                self.destroy_frame_contexts(messages, tab_id, frame, sess);
+                self.forget_frame_state(tab_id, frame, &descendants);
+            }
+            _ => {}
+        }
+    }
+
+    fn forget_frame_state(&mut self, tab_id: TabId, frame: FrameId, descendants: &[FrameInfo]) {
         self.frame_urls.retain(|(owner, owner_frame), _| {
             *owner != tab_id
                 || (*owner_frame != frame && !descendants.iter().any(|d| d.id == *owner_frame))
         });
+        self.frame_parents.retain(|(owner, owner_frame), _| {
+            *owner != tab_id
+                || (*owner_frame != frame && !descendants.iter().any(|d| d.id == *owner_frame))
+        });
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — CreateProtocolSecureContextType
+    fn frame_secure_context_type(&self, tab: TabId, frame: FrameId, url: &str) -> &'static str {
+        dispatch::secure_context_type(url, self.insecure_ancestor(tab, frame))
+    }
+
+    // https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy
+    fn insecure_ancestor(&self, tab: TabId, frame: FrameId) -> bool {
+        let mut visited = HashSet::new();
+        let mut parent = self.frame_parents.get(&(tab, frame)).copied();
+        while let Some(id) = parent {
+            if !visited.insert(id) {
+                return false;
+            }
+            if self
+                .frame_urls
+                .get(&(tab, id))
+                .is_some_and(|url| !dispatch::is_potentially_trustworthy(url))
+            {
+                return true;
+            }
+            parent = self.frame_parents.get(&(tab, id)).copied();
+        }
+        false
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
@@ -1273,12 +1358,6 @@ impl Session {
         );
     }
 
-    fn next_exception_id(&mut self) -> u64 {
-        let id = self.next_exception_id;
-        self.next_exception_id = self.next_exception_id.saturating_add(1);
-        id
-    }
-
     fn push_exception_event(
         &mut self,
         messages: &mut Vec<Value>,
@@ -1302,7 +1381,7 @@ impl Session {
             .get(&tab_id)
             .copied()
             .unwrap_or_default();
-        let exception_id = self.next_exception_id();
+        let exception_id = dispatch::next_exception_id();
         push_event(
             messages,
             "Runtime.exceptionThrown",
@@ -1372,11 +1451,15 @@ impl Session {
                     "url": url,
                     "method": "GET",
                     "headers": {},
+                    "initialPriority": request_initial_priority(),
+                    "referrerPolicy": net::ReferrerPolicy::default().as_keyword(),
                 },
                 "timestamp": timestamp,
+                "wallTime": wall_time(),
                 "type": "Document",
                 "frameId": tab.to_string(),
                 "initiator": {"type": "other"},
+                "redirectHasExtraInfo": false,
             },
         });
         attach_session(&mut sent, session);
@@ -1397,6 +1480,8 @@ impl Session {
         };
         let encoded_len = response.body.len();
         let mime_type = browser::mime_from_headers(&response.headers);
+        let charset = response_charset(&response.headers);
+        let security_state = response_security_state(&response.url);
         if encoded_len <= 4 * 1024 * 1024 {
             while self.response_body_order.len() >= 32 {
                 if let Some(oldest) = self.response_body_order.pop_front() {
@@ -1418,19 +1503,23 @@ impl Session {
             "method": "Network.responseReceived",
             "params": {
                 "requestId": request_id,
+                "loaderId": request_id,
                 "timestamp": timestamp,
                 "type": "Document",
+                "hasExtraInfo": false,
                 "response": {
                     "url": response.url,
                     "status": response.status,
                     "statusText": response.status_text,
                     "headers": headers,
                     "mimeType": mime_type,
+                    "charset": charset,
                     "connectionReused": false,
                     "connectionId": 0,
                     "fromDiskCache": false,
                     "fromPrefetchCache": false,
                     "encodedDataLength": encoded_len,
+                    "securityState": security_state,
                     "timing": {
                         "requestTime": timestamp,
                         "proxyStart": -1,
@@ -1444,11 +1533,12 @@ impl Session {
                         "workerStart": -1,
                         "workerReady": -1,
                         "workerFetchStart": -1,
-                        "workerRespondWithSetCacheKey": -1,
+                        "workerRespondWithSettled": -1,
                         "sendStart": 0,
                         "sendEnd": 0,
                         "pushStart": 0,
                         "pushEnd": 0,
+                        "receiveHeadersStart": 0,
                         "receiveHeadersEnd": 0,
                     },
                 },
@@ -1497,7 +1587,11 @@ impl Session {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent
     fn current_loader(&self, tab: TabId) -> String {
-        self.current_loaders.get(&tab).cloned().unwrap_or_default()
+        self.current_loaders
+            .get(&tab)
+            .or_else(|| self.loader_ids.get(&tab))
+            .cloned()
+            .unwrap_or_default()
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame
@@ -1528,13 +1622,16 @@ impl Session {
         self.push_execution_contexts(messages, tab, url, session);
         let mut navigated = json!({
             "method": "Page.frameNavigated",
-            "params": {"frame": {
-                "id": frame_id,
-                "loaderId": loader_id,
-                "url": url,
-                "securityOrigin": url_security_origin(url),
-                "mimeType": "text/html",
-            }},
+            "params": {
+                "frame": frame_object(
+                    &frame_id,
+                    None,
+                    &loader_id,
+                    url,
+                    dispatch::secure_context_type(url, false),
+                ),
+                "type": "Navigation",
+            },
         });
         attach_session(&mut navigated, session);
         messages.push(navigated);
@@ -1550,13 +1647,13 @@ impl Session {
     ) {
         let mut opened = json!({
             "method": "Page.documentOpened",
-            "params": {"frame": {
-                "id": tab_id.to_string(),
-                "loaderId": self.current_loader(tab_id),
-                "url": url,
-                "securityOrigin": url_security_origin(url),
-                "mimeType": "text/html",
-            }},
+            "params": {"frame": frame_object(
+                &tab_id.to_string(),
+                None,
+                &self.current_loader(tab_id),
+                url,
+                dispatch::secure_context_type(url, false),
+            )},
         });
         attach_session(&mut opened, session);
         messages.push(opened);
@@ -1726,7 +1823,10 @@ impl Session {
         for context_id in destroyed {
             let mut event = json!({
                 "method": "Runtime.executionContextDestroyed",
-                "params": {"executionContextId": context_id},
+                "params": {
+                    "executionContextId": context_id,
+                    "executionContextUniqueId": format!("ctx-{context_id}"),
+                },
             });
             attach_session(&mut event, session);
             messages.push(event);
@@ -3138,7 +3238,7 @@ impl Session {
             .await
         {
             Ok(RemoteValue::String(err)) if !err.is_empty() => {
-                let exception_id = self.next_exception_id();
+                let exception_id = dispatch::next_exception_id();
                 Ok(json!({
                     "exceptionDetails": {
                         "exceptionId": exception_id,
@@ -3167,7 +3267,7 @@ impl Session {
                 }
             }
             Err(err) => {
-                let exception_id = self.next_exception_id();
+                let exception_id = dispatch::next_exception_id();
                 Ok(json!({
                     "exceptionDetails": {
                         "exceptionId": exception_id,
@@ -3336,6 +3436,8 @@ impl Session {
                     "url": url,
                     "method": method,
                     "headers": Value::Object(header_map.clone()),
+                    "initialPriority": request_initial_priority(),
+                    "referrerPolicy": net::ReferrerPolicy::default().as_keyword(),
                 },
                 "frameId": frame_id,
                 "resourceType": resource_type,
@@ -3353,11 +3455,15 @@ impl Session {
                     "url": url,
                     "method": method,
                     "headers": Value::Object(header_map),
+                    "initialPriority": request_initial_priority(),
+                    "referrerPolicy": net::ReferrerPolicy::default().as_keyword(),
                 },
                 "timestamp": timestamp,
+                "wallTime": wall_time(),
                 "type": resource_type,
                 "frameId": frame_id,
                 "initiator": {"type": "other"},
+                "redirectHasExtraInfo": false,
             });
             for sess in &sessions {
                 push_event(
@@ -3411,6 +3517,8 @@ impl Session {
                 "url": url,
                 "method": method,
                 "headers": Value::Object(req_header_map),
+                "initialPriority": request_initial_priority(),
+                "referrerPolicy": net::ReferrerPolicy::default().as_keyword(),
             },
             "frameId": cdp_frame_id(tab_id, frame),
             "resourceType": resource_type,
@@ -3451,6 +3559,8 @@ impl Session {
             return;
         }
         let net_id = format!("net-{request_id}");
+        let charset = response_charset(&headers);
+        let security_state = response_security_state(&url);
         let header_map: serde_json::Map<String, Value> = headers
             .into_iter()
             .map(|(k, v)| (k, Value::String(v)))
@@ -3461,17 +3571,20 @@ impl Session {
             "frameId": cdp_frame_id(tab_id, frame),
             "timestamp": timestamp,
             "type": resource_type,
+            "hasExtraInfo": false,
             "response": {
                 "url": url,
                 "status": status,
                 "statusText": status_text,
                 "headers": Value::Object(header_map),
                 "mimeType": mime_type,
+                "charset": charset,
                 "connectionReused": false,
                 "connectionId": 0,
                 "fromDiskCache": from_cache,
                 "fromPrefetchCache": false,
                 "encodedDataLength": encoded_data_length,
+                "securityState": security_state,
             },
         });
         let finished = json!({
@@ -3938,6 +4051,37 @@ fn target_user_context(target: &Target) -> UserContextId {
     }
 }
 
+// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — BuildObjectForResourceResponse maps the response SecurityStyle to Security.SecurityState
+fn response_security_state(url: &str) -> &'static str {
+    match url::Url::parse(url).map(|url| url.scheme().to_owned()) {
+        Ok(scheme) if scheme == "https" || scheme == "wss" => "secure",
+        Ok(scheme) if scheme == "http" || scheme == "ws" => "insecure",
+        _ => "neutral",
+    }
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — BuildObjectForResourceResponse reports ResourceResponse::TextEncodingName()
+fn response_charset(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, value)| net::mime::extract_mime_type(value))
+        .and_then(|mime| mime.parameter("charset").map(str::to_owned))
+        .unwrap_or_default()
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — ResourcePriorityJSON reports the resource's initial priority; the protocol has no unknown value and this engine has no priority scheduler, so every request reports Blink's default kMedium
+fn request_initial_priority() -> &'static str {
+    "Medium"
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-TimeSinceEpoch
+fn wall_time() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
 fn push_frame_attached(
     messages: &mut Vec<Value>,
     tab_id: TabId,
@@ -3962,20 +4106,21 @@ fn push_frame_navigated(
     frame: FrameId,
     parent: FrameId,
     url: &str,
+    secure_context: &str,
     sess: Option<&str>,
 ) {
     push_event(
         messages,
         "Page.frameNavigated",
         &json!({
-            "frame": {
-                "id": cdp_frame_id(tab_id, frame),
-                "parentId": cdp_frame_id(tab_id, parent),
-                "loaderId": "",
-                "url": url,
-                "securityOrigin": url_security_origin(url),
-                "mimeType": "text/html",
-            }
+            "frame": frame_object(
+                &cdp_frame_id(tab_id, frame),
+                Some(&cdp_frame_id(tab_id, parent)),
+                "",
+                url,
+                secure_context,
+            ),
+            "type": "Navigation",
         }),
         sess,
     );
@@ -5221,5 +5366,545 @@ mod tests {
 
         browser.close().await.expect("close");
         let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    const COVERAGE_PAGE: &str = "<!doctype html><html><head><style>body{color:red}</style></head>\
+<body><p>page</p><img src=\"/pixel.gif\"><iframe src=\"/frame.html\"></iframe>\
+<script>window.__page = true;</script></body></html>";
+    const FRAME_PAGE: &str = "<!doctype html><html><body><p>frame</p></body></html>";
+    // https://www.w3.org/Graphics/GIF/spec-gif89a.txt — a 1x1 transparent GIF
+    const ONE_PIXEL_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\
+!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+
+    async fn serve(routes: Vec<(&'static str, &'static str, &'static [u8])>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        rt::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let routes = routes.clone();
+                rt::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+                    let mut buffer = [0u8; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/");
+                    let route = routes.iter().find(|(name, _, _)| *name == path).copied();
+                    let (_, content_type, body) =
+                        route.unwrap_or(("", "text/plain", b"missing".as_slice()));
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    fn event<'a>(log: &'a [Value], method: &str) -> &'a Value {
+        log.iter()
+            .find(|message| message.get("method").and_then(Value::as_str) == Some(method))
+            .unwrap_or_else(|| panic!("no {method} in {log:?}"))
+    }
+
+    fn reply(log: &[Value], id: u64) -> &Value {
+        log.iter()
+            .find(|message| message.get("id") == Some(&json!(id)))
+            .unwrap_or_else(|| panic!("no reply {id} in {log:?}"))
+    }
+
+    fn request_will_be_sent<'a>(log: &'a [Value], resource_type: &str) -> &'a Value {
+        log.iter()
+            .find(|message| {
+                message.get("method").and_then(Value::as_str) == Some("Network.requestWillBeSent")
+                    && message["params"]["type"] == json!(resource_type)
+            })
+            .unwrap_or_else(|| panic!("no {resource_type} requestWillBeSent: {log:?}"))
+    }
+
+    fn response_received<'a>(log: &'a [Value], resource_type: &str) -> &'a Value {
+        log.iter()
+            .find(|message| {
+                message.get("method").and_then(Value::as_str) == Some("Network.responseReceived")
+                    && message["params"]["type"] == json!(resource_type)
+            })
+            .unwrap_or_else(|| panic!("no {resource_type} responseReceived: {log:?}"))
+    }
+
+    struct TestPage {
+        origin: String,
+        browser: Browser,
+        data_home: std::path::PathBuf,
+        session: Session,
+        tab: TabHandle,
+        session_id: String,
+        log: Vec<Value>,
+    }
+
+    impl TestPage {
+        async fn open() -> Self {
+            let origin = serve(vec![
+                ("/", "text/html; charset=utf-8", COVERAGE_PAGE.as_bytes()),
+                (
+                    "/frame.html",
+                    "text/html; charset=utf-8",
+                    FRAME_PAGE.as_bytes(),
+                ),
+                ("/pixel.gif", "image/gif", ONE_PIXEL_GIF),
+            ])
+            .await;
+            let (browser, data_home) = test_browser();
+            let mut session = test_session(&browser);
+            let tab = browser
+                .handle()
+                .create_tab(&UserContextId::default_context())
+                .await
+                .expect("tab");
+            tab.load_html("<!doctype html><p>start</p>")
+                .await
+                .expect("start page");
+            let session_id = session.mint(Target::Page(tab.clone()));
+            let mut page = Self {
+                origin,
+                browser,
+                data_home,
+                session,
+                tab,
+                session_id,
+                log: Vec::new(),
+            };
+            page.send(1, "Page.enable", json!({})).await;
+            page.send(
+                2,
+                "Page.setLifecycleEventsEnabled",
+                json!({"enabled": true}),
+            )
+            .await;
+            page.send(3, "Runtime.enable", json!({})).await;
+            page.send(4, "Network.enable", json!({})).await;
+            let url = format!("{}/", page.origin);
+            page.send(5, "Page.navigate", json!({"url": url})).await;
+            page.collect("the navigation reply", |message| {
+                message.get("id") == Some(&json!(5))
+            })
+            .await;
+            page
+        }
+
+        async fn send(&mut self, id: u64, method: &str, params: Value) {
+            let request = json!({
+                "id": id,
+                "method": method,
+                "params": params,
+                "sessionId": self.session_id,
+            });
+            self.log.extend(parsed(
+                self.session.handle(&request.to_string()).await.messages,
+            ));
+        }
+
+        async fn send_browser(&mut self, id: u64, method: &str, params: Value) {
+            let request = json!({"id": id, "method": method, "params": params});
+            self.log.extend(parsed(
+                self.session.handle(&request.to_string()).await.messages,
+            ));
+        }
+
+        async fn collect(&mut self, what: &str, matches: impl Fn(&Value) -> bool) {
+            loop {
+                if self.log.iter().any(&matches) {
+                    return;
+                }
+                let Ok(batch) = rt::timeout(Duration::from_secs(15), self.session.wait()).await
+                else {
+                    panic!("timed out waiting for {what}: {:?}", self.log);
+                };
+                self.log.extend(parsed(batch));
+            }
+        }
+
+        async fn close(self) {
+            self.browser.close().await.expect("close");
+            let _ = std::fs::remove_dir_all(self.data_home);
+        }
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-requestWillBeSent — the document and its subresource each report the timing, priority and policy the Network domain defines
+    #[tokio::test]
+    async fn network_events_describe_the_document_and_its_subresources() {
+        let mut page = TestPage::open().await;
+        page.collect("the image loading finished event", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Network.loadingFinished")
+                && message["params"]["requestId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("net-"))
+        })
+        .await;
+        page.collect("Runtime.executionContextDestroyed", |message| {
+            message.get("method").and_then(Value::as_str)
+                == Some("Runtime.executionContextDestroyed")
+        })
+        .await;
+
+        let document = request_will_be_sent(&page.log, "Document");
+        assert_eq!(
+            document["params"]["request"]["url"],
+            json!(format!("{}/", page.origin))
+        );
+        let image = request_will_be_sent(&page.log, "Image");
+        assert!(
+            image["params"]["request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/pixel.gif")),
+            "{image}"
+        );
+        for request in [document, image] {
+            assert!(
+                request["params"]["wallTime"]
+                    .as_f64()
+                    .is_some_and(|seconds| seconds > 1_600_000_000.0),
+                "{request}"
+            );
+            assert_eq!(request["params"]["redirectHasExtraInfo"], json!(false));
+            assert_eq!(
+                request["params"]["request"]["initialPriority"],
+                json!("Medium")
+            );
+            assert_eq!(
+                request["params"]["request"]["referrerPolicy"],
+                json!("strict-origin-when-cross-origin")
+            );
+        }
+
+        let document_response = response_received(&page.log, "Document");
+        assert_eq!(document_response["params"]["hasExtraInfo"], json!(false));
+        assert!(
+            document_response["params"]["loaderId"]
+                .as_str()
+                .is_some_and(|loader| !loader.is_empty()),
+            "{document_response}"
+        );
+        assert_eq!(
+            document_response["params"]["response"]["charset"],
+            json!("utf-8")
+        );
+        assert_eq!(
+            document_response["params"]["response"]["securityState"],
+            json!("insecure")
+        );
+        assert_eq!(
+            document_response["params"]["response"]["timing"]["workerRespondWithSettled"],
+            json!(-1)
+        );
+        assert_eq!(
+            document_response["params"]["response"]["timing"]["receiveHeadersStart"],
+            json!(0)
+        );
+
+        let image_response = response_received(&page.log, "Image");
+        assert_eq!(image_response["params"]["hasExtraInfo"], json!(false));
+        assert!(
+            image_response["params"]["loaderId"]
+                .as_str()
+                .is_some_and(|loader| !loader.is_empty()),
+            "{image_response}"
+        );
+        assert_eq!(image_response["params"]["response"]["charset"], json!(""));
+        assert_eq!(
+            image_response["params"]["response"]["securityState"],
+            json!("insecure")
+        );
+
+        let destroyed = event(&page.log, "Runtime.executionContextDestroyed");
+        assert_eq!(
+            destroyed["params"]["executionContextUniqueId"],
+            json!(format!(
+                "ctx-{}",
+                destroyed["params"]["executionContextId"]
+                    .as_u64()
+                    .expect("a context")
+            ))
+        );
+        page.close().await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame — every frame reports its registry, secure context and gated features
+    #[tokio::test]
+    async fn page_commands_describe_the_frame_and_document() {
+        let mut page = TestPage::open().await;
+        page.send(6, "Page.getFrameTree", json!({})).await;
+        page.send(7, "Page.getResourceTree", json!({})).await;
+        page.send(8, "Page.getLayoutMetrics", json!({})).await;
+        page.send(9, "Page.getNavigationHistory", json!({})).await;
+        page.send(10, "DOM.getDocument", json!({"depth": -1})).await;
+        let root = reply(&page.log, 10)["result"]["root"].clone();
+        let backend_node_id = root["backendNodeId"].as_u64().expect("a backend node id");
+        page.send(
+            11,
+            "DOM.describeNode",
+            json!({"backendNodeId": backend_node_id}),
+        )
+        .await;
+        page.send(12, "DOM.getNodeForLocation", json!({"x": 8, "y": 8}))
+            .await;
+        page.send(13, "CSS.enable", json!({})).await;
+        page.send(14, "Accessibility.getFullAXTree", json!({}))
+            .await;
+
+        let frame = &reply(&page.log, 6)["result"]["frameTree"]["frame"];
+        assert_eq!(frame["url"], json!(format!("{}/", page.origin)));
+        assert_eq!(frame["domainAndRegistry"], json!(""));
+        assert_eq!(frame["securityOrigin"], json!(page.origin));
+        assert_eq!(frame["mimeType"], json!("text/html"));
+        assert_eq!(frame["secureContextType"], json!("SecureLocalhost"));
+        assert_eq!(
+            frame["crossOriginIsolatedContextType"],
+            json!("NotIsolated")
+        );
+        assert_eq!(frame["gatedAPIFeatures"], json!([]));
+        let child = &reply(&page.log, 6)["result"]["frameTree"]["childFrames"][0]["frame"];
+        assert_eq!(child["parentId"], json!(page.tab.id().to_string()));
+        assert_eq!(child["secureContextType"], json!("SecureLocalhost"));
+
+        let resource_tree = &reply(&page.log, 7)["result"]["frameTree"];
+        assert_eq!(
+            resource_tree["frame"]["id"],
+            json!(page.tab.id().to_string())
+        );
+        assert_eq!(resource_tree["frame"]["loaderId"], json!(""));
+        assert_eq!(resource_tree["resources"], json!([]));
+
+        let metrics = &reply(&page.log, 8)["result"];
+        assert!(metrics["layoutViewport"]["clientWidth"].is_u64());
+        assert!(metrics["layoutViewport"]["clientHeight"].is_u64());
+        assert!(metrics["cssLayoutViewport"]["clientWidth"].is_u64());
+
+        assert_eq!(reply(&page.log, 9)["result"]["currentIndex"], json!(1));
+        let entry = &reply(&page.log, 9)["result"]["entries"][1];
+        assert_eq!(entry["url"], json!(format!("{}/", page.origin)));
+        assert_eq!(entry["userTypedURL"], entry["url"]);
+        assert_eq!(entry["transitionType"], json!("other"));
+
+        assert_eq!(root["nodeName"], json!("#document"));
+        assert_eq!(root["localName"], json!(""));
+        assert_eq!(root["nodeValue"], json!(""));
+        assert_eq!(root["documentURL"], json!(format!("{}/", page.origin)));
+        assert_eq!(root["baseURL"], json!(format!("{}/", page.origin)));
+        assert_eq!(root["compatibilityMode"], json!("NoQuirksMode"));
+
+        let described = &reply(&page.log, 11)["result"]["node"];
+        assert_eq!(described["backendNodeId"], json!(backend_node_id));
+        assert_eq!(described["localName"], json!(""));
+        assert_eq!(described["nodeValue"], json!(""));
+        let location = &reply(&page.log, 12)["result"];
+        assert_eq!(location["frameId"], json!(page.tab.id().to_string()));
+        assert_eq!(location["backendNodeId"], location["nodeId"]);
+        assert!(location["backendNodeId"].as_u64().is_some());
+
+        let sheets: Vec<&Value> = page
+            .log
+            .iter()
+            .filter(|message| {
+                message.get("method").and_then(Value::as_str) == Some("CSS.styleSheetAdded")
+            })
+            .collect();
+        let header = &sheets.first().expect("a stylesheet")["params"]["header"];
+        assert_eq!(header["isMutable"], json!(true));
+        assert_eq!(header["isConstructed"], json!(false));
+        assert_eq!(header["frameId"], json!(page.tab.id().to_string()));
+        assert!(
+            reply(&page.log, 14)["result"]["nodes"]
+                .as_array()
+                .is_some_and(|nodes| !nodes.is_empty())
+        );
+        page.close().await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetInfo — browser-level replies describe the engine and its targets
+    #[tokio::test]
+    async fn browser_commands_describe_the_target() {
+        let mut page = TestPage::open().await;
+        page.send_browser(15, "Browser.getVersion", json!({})).await;
+        page.send_browser(16, "Target.getTargets", json!({})).await;
+        let targets = reply(&page.log, 16)["result"]["targetInfos"]
+            .as_array()
+            .expect("target infos");
+        let target_id = targets
+            .iter()
+            .find(|target| target["targetId"] == json!(page.tab.id().to_string()))
+            .expect("the page target")["targetId"]
+            .clone();
+        page.send_browser(17, "Target.getTargetInfo", json!({"targetId": target_id}))
+            .await;
+
+        assert!(
+            reply(&page.log, 15)["result"]["product"]
+                .as_str()
+                .is_some_and(|product| !product.is_empty())
+        );
+        assert_eq!(
+            reply(&page.log, 17)["result"]["targetInfo"]["targetId"],
+            target_id
+        );
+        page.close().await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-navigatedWithinDocument — each same-document navigation names the kind that caused it
+    #[tokio::test]
+    async fn same_document_navigations_name_their_kind() {
+        let mut page = TestPage::open().await;
+        page.send(
+            18,
+            "Runtime.evaluate",
+            json!({"expression": "location.hash = '#fragment'"}),
+        )
+        .await;
+        page.collect("the fragment navigation", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Page.navigatedWithinDocument")
+                && message["params"]["navigationType"] == json!("fragment")
+        })
+        .await;
+        page.send(
+            19,
+            "Runtime.evaluate",
+            json!({"expression": "history.pushState({}, '', '/pushed')"}),
+        )
+        .await;
+        page.collect("the history navigation", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Page.navigatedWithinDocument")
+                && message["params"]["navigationType"] == json!("historyApi")
+        })
+        .await;
+        page.send(
+            20,
+            "Runtime.evaluate",
+            json!({"expression": "document.open(); document.write('<p>reopened</p>'); document.close()"}),
+        )
+        .await;
+        page.collect("Page.documentOpened", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Page.documentOpened")
+        })
+        .await;
+        let opened = event(&page.log, "Page.documentOpened")["params"]["frame"].clone();
+        assert_eq!(opened["id"], json!(page.tab.id().to_string()));
+        assert_eq!(opened["secureContextType"], json!("SecureLocalhost"));
+        assert_eq!(
+            opened["crossOriginIsolatedContextType"],
+            json!("NotIsolated")
+        );
+        assert_eq!(opened["gatedAPIFeatures"], json!([]));
+        assert_eq!(opened["domainAndRegistry"], json!(""));
+        page.close().await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#event-requestPaused — an intercepted request reports the priority and referrer policy the Network request defines
+    #[tokio::test]
+    async fn fetch_interception_reports_the_request_fields() {
+        let mut page = TestPage::open().await;
+        page.send(18, "Fetch.enable", json!({})).await;
+        page.send(
+            19,
+            "Runtime.evaluate",
+            json!({"expression": "(fetch('/pixel.gif'), 0)"}),
+        )
+        .await;
+        page.collect("Fetch.requestPaused", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
+                && message["params"]["request"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/pixel.gif"))
+        })
+        .await;
+        let paused = event(&page.log, "Fetch.requestPaused");
+        assert_eq!(
+            paused["params"]["request"]["initialPriority"],
+            json!("Medium")
+        );
+        assert_eq!(
+            paused["params"]["request"]["referrerPolicy"],
+            json!("strict-origin-when-cross-origin")
+        );
+        assert_eq!(
+            paused["params"]["frameId"],
+            json!(page.tab.id().to_string())
+        );
+        let request_id = paused["params"]["requestId"].clone();
+        page.send(
+            20,
+            "Fetch.continueRequest",
+            json!({"requestId": request_id}),
+        )
+        .await;
+        page.close().await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-javascriptDialogClosed — Page.enable makes this session the prompt owner, so both dialog events describe the frame the prompt opened in
+    #[tokio::test]
+    async fn prompts_name_the_frame_they_opened_in() {
+        let mut page = TestPage::open().await;
+        let tab = page.tab.id();
+        page.session.start_prompt_job(PromptEvent::Opened {
+            info: ActivePromptInfo {
+                tab,
+                frame: FrameId::MAIN,
+                kind: browser::PromptKind::Alert,
+                message: "hello".to_owned(),
+                default_value: None,
+            },
+            handler: PromptBehavior::AcceptAndNotify,
+            held: true,
+        });
+        page.collect("Page.javascriptDialogOpening", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogOpening")
+        })
+        .await;
+        let opening = event(&page.log, "Page.javascriptDialogOpening");
+        assert_eq!(opening["params"]["message"], json!("hello"));
+        assert_eq!(opening["params"]["type"], json!("alert"));
+        assert_eq!(opening["params"]["frameId"], json!(tab.to_string()));
+
+        page.session.start_prompt_job(PromptEvent::Closed {
+            tab,
+            frame: FrameId::MAIN,
+            kind: browser::PromptKind::Alert,
+            accepted: true,
+            user_text: None,
+        });
+        page.collect("Page.javascriptDialogClosed", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogClosed")
+        })
+        .await;
+        let closing = event(&page.log, "Page.javascriptDialogClosed");
+        assert_eq!(closing["params"]["frameId"], json!(tab.to_string()));
+        assert_eq!(closing["params"]["result"], json!(true));
+        page.close().await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExceptionDetails — a failed evaluation reports the protocol's identifier and line fields
+    #[test]
+    fn exception_details_carry_the_protocol_fields() {
+        let replies = [
+            exception_text_reply("boom"),
+            exception_reply(&browser::TabError::Dom {
+                message: "boom".to_owned(),
+            }),
+        ];
+        for (reply, text) in replies.into_iter().zip(["boom", "dom: boom"]) {
+            assert_eq!(reply["result"], json!({"type": "undefined"}));
+            let details = &reply["exceptionDetails"];
+            assert_eq!(details["text"], json!(text));
+            assert_eq!(details["lineNumber"], json!(0));
+            assert_eq!(details["columnNumber"], json!(0));
+            assert!(details["exceptionId"].as_u64().is_some_and(|id| id > 0));
+        }
     }
 }

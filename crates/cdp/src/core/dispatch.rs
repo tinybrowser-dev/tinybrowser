@@ -1123,31 +1123,95 @@ pub(crate) fn url_security_origin(url: &str) -> String {
     )
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — CreateProtocolSecureContextType
+pub(crate) fn secure_context_type(url: &str, insecure_ancestor: bool) -> &'static str {
+    let Ok(url) = url::Url::parse(url) else {
+        return "InsecureScheme";
+    };
+    if !secure_context::is_potentially_trustworthy(&url) {
+        return "InsecureScheme";
+    }
+    if insecure_ancestor {
+        return "InsecureAncestor";
+    }
+    if secure_context::is_localhost(&url) {
+        "SecureLocalhost"
+    } else {
+        "Secure"
+    }
+}
+
+// https://w3c.github.io/webappsec-secure-contexts/#is-url-trustworthy
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — the secure context mode is inherited from every ancestor frame
+pub(crate) fn is_potentially_trustworthy(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| secure_context::is_potentially_trustworthy(&url))
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — BuildObjectForFrame passes the document URL's host to GetDomainAndRegistry
+// https://source.chromium.org/chromium/chromium/src/+/main:net/base/registry_controlled_domains/registry_controlled_domain.cc — GetDomainAndRegistry reports no registry for an IP address or a host without a dot
+pub(crate) fn frame_domain_and_registry(url: &str) -> String {
+    let Ok(url) = url::Url::parse(url) else {
+        return String::new();
+    };
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return String::new();
+    };
+    if !host.contains('.') {
+        return String::new();
+    }
+    cookies::registrable_domain(host)
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame
+pub(crate) fn frame_object(
+    id: &str,
+    parent: Option<&str>,
+    loader_id: &str,
+    url: &str,
+    secure_context: &str,
+) -> Value {
+    let mut frame = json!({
+        "id": id,
+        "loaderId": loader_id,
+        "url": url,
+        "domainAndRegistry": frame_domain_and_registry(url),
+        "securityOrigin": url_security_origin(url),
+        "mimeType": "text/html",
+        "secureContextType": secure_context,
+        "crossOriginIsolatedContextType": "NotIsolated",
+        "gatedAPIFeatures": [],
+    });
+    if let Some(parent) = parent
+        && let Some(object) = frame.as_object_mut()
+    {
+        object.insert("parentId".into(), json!(parent));
+    }
+    frame
+}
+
 fn build_frame_tree_node(
     tab: TabId,
     frame: &FrameInfo,
     all: &[FrameInfo],
     with_resources: bool,
 ) -> Value {
-    let mut frame_obj = serde_json::Map::new();
-    frame_obj.insert("id".into(), json!(cdp_frame_id(tab, frame.id)));
-    if let Some(parent) = frame.parent {
-        frame_obj.insert("parentId".into(), json!(cdp_frame_id(tab, parent)));
-    }
-    frame_obj.insert("loaderId".into(), json!(""));
-    frame_obj.insert("url".into(), json!(frame.url));
-    frame_obj.insert(
-        "securityOrigin".into(),
-        json!(url_security_origin(&frame.url)),
+    let id = cdp_frame_id(tab, frame.id);
+    let parent = frame.parent.map(|parent| cdp_frame_id(tab, parent));
+    let insecure_ancestor = insecure_ancestor(frame, all);
+    let frame_obj = frame_object(
+        &id,
+        parent.as_deref(),
+        "",
+        &frame.url,
+        secure_context_type(&frame.url, insecure_ancestor),
     );
-    frame_obj.insert("mimeType".into(), json!("text/html"));
     let children: Vec<Value> = all
         .iter()
         .filter(|child| child.parent == Some(frame.id))
         .map(|child| build_frame_tree_node(tab, child, all, with_resources))
         .collect();
     let mut node = serde_json::Map::new();
-    node.insert("frame".into(), Value::Object(frame_obj));
+    node.insert("frame".into(), frame_obj);
     if !children.is_empty() {
         node.insert("childFrames".into(), Value::Array(children));
     }
@@ -1155,6 +1219,21 @@ fn build_frame_tree_node(
         node.insert("resources".into(), json!([]));
     }
     Value::Object(node)
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_page_agent.cc — a frame inherits its secure context from every ancestor frame
+fn insecure_ancestor(frame: &FrameInfo, all: &[FrameInfo]) -> bool {
+    let mut parent = frame.parent;
+    while let Some(id) = parent {
+        let Some(ancestor) = all.iter().find(|candidate| candidate.id == id) else {
+            return false;
+        };
+        if !is_potentially_trustworthy(&ancestor.url) {
+            return true;
+        }
+        parent = ancestor.parent;
+    }
+    false
 }
 
 async fn frame_tree(tab: &TabHandle, with_resources: bool) -> Result<Value, DispatchError> {
@@ -1171,15 +1250,14 @@ async fn frame_tree(tab: &TabHandle, with_resources: bool) -> Result<Value, Disp
         .document_url(FrameId::MAIN)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    let mut node = json!({
-        "frame": {
-            "id": tab.id().to_string(),
-            "loaderId": "",
-            "url": url,
-            "securityOrigin": url_security_origin(&url),
-            "mimeType": "text/html",
-        }
-    });
+    let frame = frame_object(
+        &tab.id().to_string(),
+        None,
+        "",
+        &url,
+        secure_context_type(&url, false),
+    );
+    let mut node = json!({ "frame": frame });
     if with_resources && let Some(obj) = node.as_object_mut() {
         obj.insert("resources".into(), json!([]));
     }
@@ -1195,30 +1273,39 @@ async fn layout_metrics(tab: &TabHandle) -> Result<Value, DispatchError> {
         .content_size(FrameId::MAIN)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    let width = f64::from(viewport.width);
-    let height = f64::from(viewport.height);
     let content_width = f64::from(content_width);
     let content_height = f64::from(content_height);
     Ok(json!({
-        "layoutViewport": viewport_rect(width, height),
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-LayoutViewport — clientWidth and clientHeight are integers
+        "layoutViewport": {
+            "pageX": 0,
+            "pageY": 0,
+            "clientWidth": viewport.width,
+            "clientHeight": viewport.height,
+        },
         "visualViewport": {
             "offsetX": 0,
             "offsetY": 0,
             "pageX": 0,
             "pageY": 0,
-            "clientWidth": width,
-            "clientHeight": height,
+            "clientWidth": viewport.width,
+            "clientHeight": viewport.height,
             "scale": 1,
         },
         "contentSize": {"x": 0, "y": 0, "width": content_width, "height": content_height},
-        "cssLayoutViewport": viewport_rect(width, height),
+        "cssLayoutViewport": {
+            "pageX": 0,
+            "pageY": 0,
+            "clientWidth": viewport.width,
+            "clientHeight": viewport.height,
+        },
         "cssVisualViewport": {
             "offsetX": 0,
             "offsetY": 0,
             "pageX": 0,
             "pageY": 0,
-            "clientWidth": width,
-            "clientHeight": height,
+            "clientWidth": viewport.width,
+            "clientHeight": viewport.height,
             "scale": 1,
         },
         "cssContentSize": {"x": 0, "y": 0, "width": content_width, "height": content_height},
@@ -1872,8 +1959,11 @@ fn document_node(node: &DomNode) -> Value {
     entry.insert("backendNodeId".to_owned(), json!(node.backend_node_id));
     entry.insert("nodeType".to_owned(), json!(node.node_type));
     entry.insert("nodeName".to_owned(), json!(node.node_name));
+    entry.insert(
+        "localName".to_owned(),
+        json!(node.local_name.as_deref().unwrap_or_default()),
+    );
     if node.node_type == 1 {
-        entry.insert("localName".to_owned(), json!(node.local_name));
         entry.insert("nodeValue".to_owned(), json!(""));
         entry.insert("attributes".to_owned(), json!(node.attributes));
     } else if node.node_type == 9 {
@@ -1882,7 +1972,11 @@ fn document_node(node: &DomNode) -> Value {
         entry.insert("baseURL".to_owned(), json!(node.base_url));
         entry.insert(
             "compatibilityMode".to_owned(),
-            json!(node.compatibility_mode),
+            json!(
+                node.compatibility_mode
+                    .as_deref()
+                    .map(protocol_compatibility_mode)
+            ),
         );
     } else {
         entry.insert("nodeValue".to_owned(), json!(node.node_value));
@@ -1897,15 +1991,29 @@ fn document_node(node: &DomNode) -> Value {
     Value::Object(entry)
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-CompatibilityMode
+fn protocol_compatibility_mode(mode: &str) -> &str {
+    match mode {
+        "NoQuirks" => "NoQuirksMode",
+        "LimitedQuirks" => "LimitedQuirksMode",
+        "Quirks" => "QuirksMode",
+        other => other,
+    }
+}
+
 fn described_node(node: &DomNode) -> Value {
     let mut entry = serde_json::Map::new();
     entry.insert("nodeId".to_owned(), json!(node.node_id));
     entry.insert("backendNodeId".to_owned(), json!(node.backend_node_id));
     entry.insert("nodeType".to_owned(), json!(node.node_type));
     entry.insert("nodeName".to_owned(), json!(node.node_name));
+    entry.insert(
+        "localName".to_owned(),
+        json!(node.local_name.as_deref().unwrap_or_default()),
+    );
+    entry.insert("nodeValue".to_owned(), json!(node.node_value));
     entry.insert("childNodeCount".to_owned(), json!(node.child_node_count));
     if node.node_type == 1 {
-        entry.insert("localName".to_owned(), json!(node.local_name));
         entry.insert("attributes".to_owned(), json!(node.attributes));
     }
     Value::Object(entry)
@@ -1957,15 +2065,16 @@ pub(crate) async fn dom_describe_node(
     let node = match target_node(tab, &target).await? {
         TargetNode::Default => 0,
         TargetNode::Node(id) => id,
-        TargetNode::Missing => return Ok(json!({"node": null})),
+        TargetNode::Missing => return Err(missing_node()),
     };
     let reply = dom_request(tab, DomRequest::DescribeNode { node }).await?;
     let DomReply::Described { node } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.describeNode"));
     };
-    Ok(json!({
-        "node": node.as_ref().map(described_node),
-    }))
+    let Some(node) = node.as_ref() else {
+        return Err(missing_node());
+    };
+    Ok(json!({"node": described_node(node)}))
 }
 
 pub(crate) async fn dom_outer_html(
@@ -2427,6 +2536,8 @@ pub(crate) async fn css_stylesheets(tab: &TabHandle) -> Result<Vec<Value>, Dispa
                 "title": sheet.title,
                 "disabled": sheet.disabled,
                 "isInline": sheet.is_inline,
+                "isMutable": true,
+                "isConstructed": false,
                 "startLine": 0,
                 "startColumn": 0,
                 "endLine": 0,
@@ -2534,10 +2645,6 @@ fn ax_node_json(node: &AxNode) -> Value {
         entry.insert("backendDOMNodeId".to_owned(), json!(backend_id));
     }
     Value::Object(entry)
-}
-
-fn viewport_rect(width: f64, height: f64) -> Value {
-    json!({"pageX": 0, "pageY": 0, "clientWidth": width, "clientHeight": height})
 }
 
 pub(crate) async fn capture_screenshot(
@@ -2730,17 +2837,33 @@ pub(crate) fn json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExceptionDetails
+pub(crate) fn next_exception_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn exception_reply(error: &TabError) -> Value {
     json!({
         "result": {"type": "undefined"},
-        "exceptionDetails": {"text": error.to_string()},
+        "exceptionDetails": {
+            "exceptionId": next_exception_id(),
+            "text": error.to_string(),
+            "lineNumber": 0,
+            "columnNumber": 0,
+        },
     })
 }
 
 pub(crate) fn exception_text_reply(text: &str) -> Value {
     json!({
         "result": {"type": "undefined"},
-        "exceptionDetails": {"text": text},
+        "exceptionDetails": {
+            "exceptionId": next_exception_id(),
+            "text": text,
+            "lineNumber": 0,
+            "columnNumber": 0,
+        },
     })
 }
 
@@ -2927,7 +3050,9 @@ pub(crate) fn attach_session(reply: &mut Value, session: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ROUTES, arguments_expression, capture_side, get_properties_script};
+    use super::{
+        ROUTES, arguments_expression, capture_side, get_properties_script, secure_context_type,
+    };
     use crate::core::params::{CallArgument, GetProperties, RawParams, SetDeviceMetrics};
     use serde_json::json;
 
@@ -3018,5 +3143,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/execution_context/security_context.cc — InitializeSecureContextMode checks the document's own origin before its ancestors
+    #[test]
+    fn secure_context_explanation_checks_the_origin_before_the_ancestors() {
+        assert_eq!(secure_context_type("https://example.com/", false), "Secure");
+        assert_eq!(
+            secure_context_type("https://example.com/", true),
+            "InsecureAncestor"
+        );
+        assert_eq!(
+            secure_context_type("http://example.com/", false),
+            "InsecureScheme"
+        );
+        assert_eq!(
+            secure_context_type("http://example.com/", true),
+            "InsecureScheme"
+        );
+        assert_eq!(
+            secure_context_type("http://127.0.0.1:8080/", false),
+            "SecureLocalhost"
+        );
+        assert_eq!(
+            secure_context_type("https://localhost/", true),
+            "InsecureAncestor"
+        );
     }
 }

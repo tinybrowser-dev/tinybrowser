@@ -411,11 +411,13 @@ version = "0.0.20"
 dependencies = [
  "base64",
  "browser",
+ "cookies",
  "futures-util",
  "http",
  "logging",
  "net",
  "rt",
+ "secure-context",
  "serde",
  "serde_json",
  "server",
