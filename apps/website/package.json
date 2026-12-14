@@ -28,7 +28,7 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.0",
     "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
     "@solidjs/web": "^2.0.4",
-    "@tinybrowser/wasm": "https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.22.tgz",
+    "@tinybrowser/wasm": "https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.23.tgz",
     "astro": "^7.4.14",
     "effect": "4.2.1",
     "fflate": "0.8.4",
