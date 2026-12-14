@@ -196,7 +196,7 @@ pub(crate) struct SessionHistory {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
     names: HashMap<u64, renderer::ContextName>,
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
-    initial_document: u64,
+    initial_document: Option<u64>,
 }
 
 impl SessionHistory {
@@ -210,7 +210,7 @@ impl SessionHistory {
             next_document: 1,
             next_entry: 1,
             names: name.map_or_default(|name| HashMap::from([(0, name)])),
-            initial_document: 0,
+            initial_document: Some(0),
         };
         history.entries.push(Entry {
             id: EntryId::new(0),
@@ -524,7 +524,7 @@ impl SessionHistory {
         }
         let active = self.active_entry(FrameId::MAIN)?;
         let entry = self.locate(active)?;
-        let replace = entry.url == url || entry.document == self.initial_document;
+        let replace = entry.url == url || Some(entry.document) == self.initial_document;
         if replace {
             let index = self.locate_index(active)?;
             let old_document = self.entries[index].document;
@@ -561,7 +561,21 @@ impl SessionHistory {
     pub(crate) fn main_document_is_initial_about_blank(&self) -> bool {
         self.active_entry(FrameId::MAIN)
             .and_then(|active| self.locate(active))
-            .is_some_and(|entry| entry.document == self.initial_document)
+            .is_some_and(|entry| Some(entry.document) == self.initial_document)
+    }
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    pub(crate) fn main_document_opened(&mut self) {
+        let Some(document) = self
+            .active_entry(FrameId::MAIN)
+            .and_then(|active| self.locate(active))
+            .map(|entry| entry.document)
+        else {
+            return;
+        };
+        if self.initial_document == Some(document) {
+            self.initial_document = None;
+        }
     }
 
     pub(crate) fn entry_local_html(&self, entry: EntryId) -> Option<&str> {

@@ -2804,10 +2804,7 @@ impl Tab {
                     .await;
                 let _result = self.traverse(HistoryStep::Delta(*delta), frame).await;
             }
-            // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-            BrowserEvent::DocumentOpened => {
-                self.record_event(TabEvent::DocumentOpened).await;
-            }
+            BrowserEvent::DocumentOpened => self.handle_document_opened(frame).await,
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
             BrowserEvent::LoadStopped => {
                 self.record_event(TabEvent::LoadStopped).await;
@@ -2963,8 +2960,20 @@ impl Tab {
         .await;
     }
 
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+    async fn handle_document_opened(&mut self, frame: FrameId) {
+        if frame == FrameId::MAIN {
+            self.history.main_document_opened();
+        }
+        self.record_event(TabEvent::DocumentOpened).await;
+    }
+
     async fn handle_dom_content_loaded(&mut self, frame: FrameId) {
         if frame == FrameId::MAIN {
+            // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context — the initial about:blank document is never parsed, so it fires no DOMContentLoaded.
+            if self.history.main_document_is_initial_about_blank() {
+                return;
+            }
             self.record_event(TabEvent::DomContentLoaded).await;
         } else {
             let url = self
@@ -3056,6 +3065,10 @@ impl Tab {
             return;
         }
         self.document_loaded = true;
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the initial about:blank document of a top-level traversable has no container, so nothing fires load.
+        if self.history.main_document_is_initial_about_blank() {
+            return;
+        }
         self.record_event(TabEvent::Load).await;
     }
 

@@ -1353,6 +1353,33 @@ describe("live Wasm 0.9.0 surface", () => {
     });
   });
 
+  // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context
+  test("the initial about:blank document reports no load lifecycle", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      const lifecycle: string[] = [];
+      tab.setEventListener((entry) => {
+        if (entry.frame !== 0n) return;
+        const tag = entry.event.tag;
+        if (tag === "dom-content-loaded" || tag === "load" || tag === "navigated") {
+          lifecycle.push(tag);
+        }
+      });
+      try {
+        tab.raw.render(64, 64);
+        settle(tab);
+        expect(lifecycle).toEqual([]);
+        expect((await tab.navigate(`${live.baseUrl}${AX_PATH}`)).ok).toBe(true);
+        expect(lifecycle).toContain("navigated");
+        expect(lifecycle).toContain("load");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
   test("screenshot formats and render preserving the live viewport", async () => {
     await withBrowser(async (browser) => {
       const context = browser.createUserContext();
