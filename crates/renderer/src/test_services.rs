@@ -484,6 +484,7 @@ impl BrowsingContextHost for NullServices {
         _target: &crate::protocol::TargetName,
         _opener: crate::protocol::OpenerPolicy,
         _source: &crate::protocol::NavigationSource,
+        _payload: &crate::protocol::NavigationPayload,
     ) -> Option<crate::protocol::OpenedWindow> {
         let local = self
             .local_window
@@ -527,6 +528,7 @@ impl BrowsingContextHost for NullServices {
         _url: Option<&Url>,
         _opener: crate::protocol::OpenerPolicy,
         _source: &crate::protocol::NavigationSource,
+        _payload: &crate::protocol::NavigationPayload,
     ) -> Option<crate::protocol::WindowId> {
         None
     }

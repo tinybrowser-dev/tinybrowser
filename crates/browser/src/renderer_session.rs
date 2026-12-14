@@ -407,6 +407,7 @@ impl BrowsingContextHost for HostServices {
         target: &renderer::TargetName,
         opener: OpenerPolicy,
         source: &renderer::NavigationSource,
+        payload: &renderer::NavigationPayload,
     ) -> Option<renderer::OpenedWindow> {
         match self.call(ServiceCall::BrowsingContext(
             BrowsingContextCall::WindowOpen {
@@ -414,6 +415,7 @@ impl BrowsingContextHost for HostServices {
                 target: target.clone(),
                 opener,
                 source: source.clone(),
+                payload: payload.clone(),
             },
         )) {
             Some(ServiceReply::OpenedWindow(window)) => window,
@@ -438,6 +440,7 @@ impl BrowsingContextHost for HostServices {
         url: Option<&Url>,
         opener: OpenerPolicy,
         source: &renderer::NavigationSource,
+        payload: &renderer::NavigationPayload,
     ) -> Option<WindowId> {
         match self.call(ServiceCall::BrowsingContext(
             BrowsingContextCall::NavigateNamed {
@@ -445,6 +448,7 @@ impl BrowsingContextHost for HostServices {
                 url: url.cloned(),
                 opener,
                 source: source.clone(),
+                payload: payload.clone(),
             },
         )) {
             Some(ServiceReply::Window(tab)) => tab,

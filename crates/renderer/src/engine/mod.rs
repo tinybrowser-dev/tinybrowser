@@ -1396,8 +1396,8 @@ impl Engine {
             document.begin_navigation();
         }
         document.set_history(&head.history);
-        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
-        document.set_document_referrer(None);
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+        document.set_document_referrer(head.referrer.clone());
         document.install_tab_state(tab);
         document.install_head(head, None);
         Ok(())

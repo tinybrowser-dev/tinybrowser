@@ -1747,15 +1747,29 @@ enum WindowOpenPlan {
     Open(Box<crate::browser::OpenWindowOptions>),
 }
 
-fn plan_window_open(
-    context: &ServiceContext,
-    assignment: &Assignment,
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
+struct WindowOpenRequest {
     url: Option<Url>,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
+    payload: renderer::NavigationPayload,
     target: renderer::TargetName,
     opener: renderer::OpenerPolicy,
     source: renderer::NavigationSource,
+}
+
+fn plan_window_open(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    request: WindowOpenRequest,
     opener_assignment: Option<Arc<Assignment>>,
 ) -> Result<WindowOpenPlan, RendererViolation> {
+    let WindowOpenRequest {
+        url,
+        payload,
+        target,
+        opener,
+        source,
+    } = request;
     if matches!(
         target,
         renderer::TargetName::Current | renderer::TargetName::Parent | renderer::TargetName::Top
@@ -1793,6 +1807,7 @@ fn plan_window_open(
     Ok(WindowOpenPlan::Open(Box::new(
         crate::browser::OpenWindowOptions {
             url,
+            payload,
             target,
             source: Some(tab),
             source_frame: calling_frame,
@@ -1830,6 +1845,7 @@ fn sync_window_open(
     context: &ServiceContext,
     assignment: &Arc<Assignment>,
     url: Option<Url>,
+    payload: renderer::NavigationPayload,
     target: renderer::TargetName,
     opener: renderer::OpenerPolicy,
     source: renderer::NavigationSource,
@@ -1837,10 +1853,13 @@ fn sync_window_open(
     let plan = plan_window_open(
         context,
         assignment,
-        url,
-        target,
-        opener,
-        source,
+        WindowOpenRequest {
+            url,
+            payload,
+            target,
+            opener,
+            source,
+        },
         Some(Arc::clone(assignment)),
     )
     .ok()?;
@@ -1971,6 +1990,7 @@ impl WindowRouter<'_> {
     async fn open(
         self,
         url: Option<Url>,
+        payload: renderer::NavigationPayload,
         target: renderer::TargetName,
         opener: renderer::OpenerPolicy,
         source: renderer::NavigationSource,
@@ -1983,10 +2003,13 @@ impl WindowRouter<'_> {
         let plan = plan_window_open(
             context,
             assignment,
-            url,
-            target,
-            opener,
-            source,
+            WindowOpenRequest {
+                url,
+                payload,
+                target,
+                opener,
+                source,
+            },
             Some(Arc::clone(assignment)),
         )?;
         match plan {
@@ -2004,6 +2027,7 @@ impl WindowRouter<'_> {
         self,
         name: renderer::ContextName,
         url: Option<Url>,
+        payload: renderer::NavigationPayload,
         opener: renderer::OpenerPolicy,
         source: renderer::NavigationSource,
     ) -> Result<(), RendererViolation> {
@@ -2034,7 +2058,7 @@ impl WindowRouter<'_> {
                 let initiator = window_initiator(&context.tabs, assignment, source, opener)?;
                 if let Ok(handle) = context.browser.tab(target) {
                     rt::spawn(async move {
-                        let _result = handle.goto_from(url.as_str(), initiator).await;
+                        let _result = handle.goto_from(url.as_str(), initiator, payload).await;
                     });
                 }
             }
@@ -2057,6 +2081,7 @@ async fn route_window_call(
     match call {
         BrowsingContextCall::WindowOpen {
             url,
+            payload,
             target,
             opener,
             source,
@@ -2066,7 +2091,7 @@ async fn route_window_call(
                 assignment,
                 request: id,
             }
-            .open(url, target, opener, source)
+            .open(url, payload, target, opener, source)
             .await?;
         }
         BrowsingContextCall::WindowName { change } => {
@@ -2083,6 +2108,7 @@ async fn route_window_call(
         BrowsingContextCall::NavigateNamed {
             name,
             url,
+            payload,
             opener,
             source,
         } => {
@@ -2091,7 +2117,7 @@ async fn route_window_call(
                 assignment,
                 request: id,
             }
-            .navigate(name, url, opener, source)
+            .navigate(name, url, payload, opener, source)
             .await?;
         }
         BrowsingContextCall::NavigateTopLevel { url, source } => {
@@ -2174,7 +2200,9 @@ async fn route_navigate_top_level(
         )?;
         if let Ok(handle) = context.browser.tab(tab) {
             rt::spawn(async move {
-                let _result = handle.goto_from(url.as_str(), initiator).await;
+                let _result = handle
+                    .goto_from(url.as_str(), initiator, renderer::NavigationPayload::get())
+                    .await;
             });
         }
     }
@@ -3608,7 +3636,13 @@ impl ServiceContext {
                     .ok()?;
                     if let Ok(handle) = self.browser.tab(caller) {
                         rt::spawn(async move {
-                            let _result = handle.goto_from(url.as_str(), initiator).await;
+                            let _result = handle
+                                .goto_from(
+                                    url.as_str(),
+                                    initiator,
+                                    renderer::NavigationPayload::get(),
+                                )
+                                .await;
                         });
                     }
                 }
@@ -3617,6 +3651,7 @@ impl ServiceContext {
             BrowsingContextCall::NavigateNamed {
                 name,
                 url,
+                payload,
                 opener,
                 source,
             } => {
@@ -3630,7 +3665,8 @@ impl ServiceContext {
                             window_initiator(&self.tabs, assignment, source, opener).ok()?;
                         if let Ok(handle) = self.browser.tab(target) {
                             rt::spawn(async move {
-                                let _result = handle.goto_from(url.as_str(), initiator).await;
+                                let _result =
+                                    handle.goto_from(url.as_str(), initiator, payload).await;
                             });
                         }
                     }
@@ -3663,10 +3699,11 @@ impl ServiceContext {
             }
             BrowsingContextCall::WindowOpen {
                 url,
+                payload,
                 target,
                 opener,
                 source,
-            } => sync_window_open(self, assignment, url, target, opener, source),
+            } => sync_window_open(self, assignment, url, payload, target, opener, source),
             BrowsingContextCall::UserPrompt {
                 frame,
                 kind,

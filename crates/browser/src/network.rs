@@ -790,6 +790,7 @@ impl TabNetworkHandle {
         epoch: u64,
         url: Url,
         initiator: Option<NavigationInitiator>,
+        navigation: renderer::NavigationPayload,
         reply: UnboundedSender<(u64, Result<NavOutcome, DialFailure>)>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> rt::JoinHandle<()> {
@@ -798,7 +799,7 @@ impl TabNetworkHandle {
             let result = tokio::select! {
                 biased;
                 _ = cancel.changed() => Err(DialFailure::Cancelled),
-                result = network.navigate(&url, initiator.as_ref()) => result,
+                result = network.navigate(&url, initiator.as_ref(), &navigation) => result,
             };
             let _send_result = reply.send((epoch, result));
         })
@@ -809,8 +810,12 @@ impl TabNetworkHandle {
         &self,
         url: &Url,
         source: Option<&NavigationInitiator>,
+        navigation: &renderer::NavigationPayload,
         deadline: Instant,
     ) -> Option<RequestMeta> {
+        let body_size = (!navigation.body.is_empty())
+            .then(|| u64::try_from(navigation.body.len()).ok())
+            .flatten();
         let mut meta = self.broker.is_active().then(|| RequestMeta {
             request_id: self.broker.next_request_id(),
             tab: self.tab_id(),
@@ -818,20 +823,21 @@ impl TabNetworkHandle {
             frame: renderer::FrameId::MAIN,
             is_navigation: true,
             url: url.clone(),
-            method: Method::GET.as_str().to_owned(),
+            method: navigation.method.as_str().to_owned(),
             headers: Vec::new(),
             cookies: Vec::new(),
             resource_type: "Document".to_owned(),
             initiator_type: None,
-            body_size: None,
+            body_size,
         })?;
         let Ok(probe) = self.build_nav_request(
             PreparedNavRequest {
                 url: url.clone(),
-                method: Method::GET,
+                method: navigation.method.clone(),
                 headers: None,
                 header_modifications: Vec::new(),
-                body: None,
+                body: (!navigation.body.is_empty()).then(|| navigation.body.clone()),
+                content_type: navigation.content_type.clone(),
                 credentials: None,
                 cookie_header: None,
             },
@@ -853,6 +859,7 @@ impl TabNetworkHandle {
         &self,
         url: &Url,
         source: Option<&NavigationInitiator>,
+        navigation: &renderer::NavigationPayload,
     ) -> Result<NavOutcome, DialFailure> {
         let started = Instant::now();
         let redacted = crate::actor::log_url(url);
@@ -861,7 +868,7 @@ impl TabNetworkHandle {
         let permits =
             Self::acquire(&self.permits.navigation, started + dial::PAGE_FETCH_TIMEOUT).await?;
         let tab = self.tab_id();
-        let mut request_meta = self.begin_navigation(url, source, deadline);
+        let mut request_meta = self.begin_navigation(url, source, navigation, deadline);
         if self.broker.is_blocked_url(tab, url.as_str()) {
             if let Some(ref meta) = request_meta {
                 self.broker.emit_before_request_unblocked(meta);
@@ -881,10 +888,11 @@ impl TabNetworkHandle {
         )?;
         let prepared = PreparedNavRequest {
             url: preflight.url,
-            method: Method::GET,
+            method: navigation.method.clone(),
             headers: None,
             header_modifications: preflight.header_modifications,
-            body: None,
+            body: (!navigation.body.is_empty()).then(|| navigation.body.clone()),
+            content_type: navigation.content_type.clone(),
             credentials: None,
             cookie_header: preflight.cookie_header,
         };
@@ -1091,6 +1099,10 @@ impl TabNetworkHandle {
         }
         if let Some(body) = prepared.body {
             request.body = Some(body);
+        }
+        if let Some(content_type) = prepared.content_type {
+            request.headers.remove("content-type");
+            let _ = request.headers.append("Content-Type", content_type);
         }
         request.cookie_header = prepared.cookie_header;
         if let Some(source) = source {
@@ -2372,6 +2384,8 @@ struct PreparedNavRequest {
     headers: Option<Vec<(String, String)>>,
     header_modifications: Vec<net::HeaderModification>,
     body: Option<Vec<u8>>,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
+    content_type: Option<String>,
     credentials: Option<AuthCredentials>,
     cookie_header: Option<String>,
 }
@@ -2382,6 +2396,7 @@ impl PreparedNavRequest {
         let bodyless = method != self.method;
         if bodyless {
             self.body = None;
+            self.content_type = None;
             if let Some(headers) = self.headers.as_mut() {
                 headers.retain(|(name, _)| !is_body_header(name));
             }
@@ -4413,7 +4428,7 @@ mod tests {
         let url = Url::parse(&format!("{}/start", start.url)).expect("start URL");
         let outcome = rt::timeout(
             Duration::from_secs(5),
-            Box::pin(handle.navigate(&url, None)),
+            Box::pin(handle.navigate(&url, None, &renderer::NavigationPayload::get())),
         )
         .await
         .expect("the retry finishes")

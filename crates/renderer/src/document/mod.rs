@@ -2434,7 +2434,8 @@ impl Document {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
         self.set_history(&mount.head.history);
-        self.set_document_referrer(None);
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+        self.set_document_referrer(mount.head.referrer.clone());
         self.install_tab_state(&mount.tab);
         self.install_response(&mount.head, &mount.body, None);
     }

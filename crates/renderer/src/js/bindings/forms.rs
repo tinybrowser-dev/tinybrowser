@@ -10,7 +10,7 @@ use crate::dom::input::{
     value_in_units,
 };
 use crate::dom::tree::{NodeId, is_html_element};
-use crate::js::{FrameNavigation, World};
+use crate::js::World;
 use rquickjs::prelude::Opt;
 use rquickjs::{Array, Ctx, Exception, IntoJs, Object, Persistent, Result, TypedArray, Value};
 use std::cell::RefCell;
@@ -547,11 +547,16 @@ pub(super) fn form_plan<'js>(
     else {
         return Ok(Value::new_null(ctx.clone()));
     };
+    let target = crate::links::form_target(
+        &parsed.document.base,
+        id.node,
+        submitter.map(|submitter| submitter.node),
+    );
     let array = Array::new(ctx.clone())?;
     array.set(0, plan.action.to_string())?;
     array.set(1, plan.method.as_str())?;
     array.set(2, plan.enctype.as_str())?;
-    array.set(3, plan.target.unwrap_or_default())?;
+    array.set(3, target)?;
     Ok(array.into_value())
 }
 
@@ -700,15 +705,50 @@ pub(super) fn form_navigate<'js>(
     {
         return Ok(());
     }
-    let mut navigation = FrameNavigation::get(
-        crate::js::NavigationTarget::Target(crate::protocol::TargetName::parse(&target)),
-        url,
-    )
-    .with_user_activation(world_rc.borrow().user_activation_active());
-    navigation.method = method;
-    navigation.body = crate::js::bindings::buffer_source_copy(&body);
-    navigation.content_type = content_type;
-    world_rc.borrow_mut().queue_frame_navigation(navigation);
+    let (url, rel) = {
+        let world = world_rc.borrow();
+        let Some(url) = world.resolve_relative(&url) else {
+            return Ok(());
+        };
+        let rel = world
+            .document(node)
+            .and_then(|parsed| {
+                crate::dom::tree::attr(&parsed.document.base, node.node, "rel").map(str::to_owned)
+            })
+            .unwrap_or_default();
+        (url, rel)
+    };
+    let noreferrer = rel
+        .split_ascii_whitespace()
+        .any(|token| token.eq_ignore_ascii_case("noreferrer"));
+    let blob_severs = {
+        let world = world_rc.borrow();
+        crate::links::blob_severs(&world, &url)
+    };
+    // https://html.spec.whatwg.org/multipage/links.html#get-an-element's-noopener
+    let opener = if noreferrer {
+        crate::protocol::OpenerPolicy::NoReferrer
+    } else if crate::links::element_noopener(&rel, &target, blob_severs) {
+        crate::protocol::OpenerPolicy::NoOpener
+    } else {
+        crate::protocol::OpenerPolicy::Keep
+    };
+    let payload = crate::protocol::NavigationPayload {
+        method,
+        body: crate::js::bindings::buffer_source_copy(&body),
+        content_type,
+    };
+    let referrer_policy = noreferrer.then_some(net::ReferrerPolicy::NoReferrer);
+    let _ = crate::js::world::World::open_navigable(
+        &world_rc,
+        crate::js::world::NavigationIntent {
+            url: Some(&url),
+            target: &crate::protocol::TargetName::parse(&target),
+            opener,
+            payload: &payload,
+            referrer_policy,
+        },
+    );
     Ok(())
 }
 

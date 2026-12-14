@@ -12,10 +12,10 @@ use url::Url;
 
 use crate::exchange::{Frame, RequestId};
 use renderer::{
-    DialFailure, DialOutcome, DialRequest, EntryId, FrameId, NavigationSource, OpenerPolicy,
-    PostedMessage, RemoteValue, RendererEvent, SerializedOrigin, StorageChange, StorageError,
-    StorageKey, StorageKind, StreamId, TabError, TargetName, WebSocketEvent, WebSocketPayload,
-    WindowId,
+    DialFailure, DialOutcome, DialRequest, EntryId, FrameId, NavigationPayload, NavigationSource,
+    OpenerPolicy, PostedMessage, RemoteValue, RendererEvent, SerializedOrigin, StorageChange,
+    StorageError, StorageKey, StorageKind, StreamId, TabError, TargetName, WebSocketEvent,
+    WebSocketPayload, WindowId,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -524,6 +524,8 @@ pub enum BrowsingContextCall {
         // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
         // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing
         source: NavigationSource,
+        // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
+        payload: NavigationPayload,
     },
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
     WindowName {
@@ -534,6 +536,7 @@ pub enum BrowsingContextCall {
         url: Option<Url>,
         opener: OpenerPolicy,
         source: NavigationSource,
+        payload: NavigationPayload,
     },
     NavigateTopLevel {
         url: Url,

@@ -256,6 +256,8 @@ impl fmt::Display for TabId {
 
 struct GotoRequest {
     url: String,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
+    navigation: renderer::NavigationPayload,
     initiator: Option<NavigationInitiator>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     unload_checked: bool,
@@ -715,6 +717,7 @@ impl TabHandle {
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
                 url: url.to_owned(),
+                navigation: renderer::NavigationPayload::get(),
                 initiator,
                 unload_checked: false,
             },
@@ -728,10 +731,12 @@ impl TabHandle {
         &self,
         url: &str,
         initiator: NavigationInitiator,
+        navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
                 url: url.to_owned(),
+                navigation,
                 initiator: Some(initiator),
                 unload_checked: false,
             },
@@ -749,6 +754,7 @@ impl TabHandle {
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
                 url: url.to_owned(),
+                navigation: renderer::NavigationPayload::get(),
                 initiator: Some(initiator),
                 unload_checked: true,
             },
@@ -1294,8 +1300,17 @@ pub(crate) struct NavigationInitiator {
     pub(crate) user_activated: bool,
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+fn document_referrer(initiator: &NavigationInitiator) -> Option<Url> {
+    if initiator.referrer_policy == net::ReferrerPolicy::NoReferrer {
+        return None;
+    }
+    initiator.referrer.clone()
+}
+
 struct ActiveNavigation {
     url: NavigableUrl,
+    navigation: renderer::NavigationPayload,
     initiator: Option<NavigationInitiator>,
     epoch: u64,
     submitted: bool,
@@ -1648,7 +1663,7 @@ impl Tab {
             return self.mount_local(None, url, html, tab).await;
         }
         if self.document_url != *url.as_url() {
-            self.begin_navigation(url, None);
+            self.begin_navigation(url, None, renderer::NavigationPayload::get());
             self.traversal = Some(current);
         }
         Ok(())
@@ -1741,18 +1756,24 @@ impl Tab {
         }
     }
 
-    fn begin_navigation(&mut self, url: NavigableUrl, initiator: Option<NavigationInitiator>) {
+    fn begin_navigation(
+        &mut self,
+        url: NavigableUrl,
+        initiator: Option<NavigationInitiator>,
+        navigation: renderer::NavigationPayload,
+    ) {
         let began = initiator.is_some()
             && self
                 .main_navigation_reports
                 .page_navigation_began(url.as_str());
-        self.begin_reported_navigation(url, initiator, began);
+        self.begin_reported_navigation(url, initiator, navigation, began);
     }
 
     fn begin_reported_navigation(
         &mut self,
         url: NavigableUrl,
         initiator: Option<NavigationInitiator>,
+        navigation: renderer::NavigationPayload,
         began: bool,
     ) {
         self.traversal = None;
@@ -1761,6 +1782,7 @@ impl Tab {
         self.navigation_failed = false;
         self.nav = Some(ActiveNavigation {
             url,
+            navigation,
             initiator,
             epoch,
             submitted: false,
@@ -1817,10 +1839,10 @@ impl Tab {
                     .await;
                 return Err(TabError::NavigationCanceled);
             }
-            self.begin_reported_navigation(url, request.initiator, true);
+            self.begin_reported_navigation(url, request.initiator, request.navigation, true);
             return Ok(GotoOutcome::CrossDocument);
         }
-        self.begin_navigation(url, request.initiator);
+        self.begin_navigation(url, request.initiator, request.navigation);
         Ok(GotoOutcome::CrossDocument)
     }
 
@@ -2583,6 +2605,7 @@ impl Tab {
         let epoch = nav.epoch;
         let url = nav.url.as_url().clone();
         let initiator = nav.initiator.clone();
+        let navigation = nav.navigation.clone();
         let began = nav.began;
         self.cancel_dial();
         let (cancel, cancel_rx) = watch::channel(false);
@@ -2590,6 +2613,7 @@ impl Tab {
             epoch,
             url.clone(),
             initiator,
+            navigation,
             self.dial_tx.clone(),
             cancel_rx,
         );
@@ -2632,6 +2656,11 @@ impl Tab {
             return;
         }
         let url = self.nav.as_ref().map(|nav| nav.url.as_url().clone());
+        let referrer = self
+            .nav
+            .as_ref()
+            .and_then(|nav| nav.initiator.as_ref())
+            .and_then(document_referrer);
         self.dial_cancel = None;
         self.dial_guard = None;
         self.nav = None;
@@ -2666,7 +2695,11 @@ impl Tab {
         };
         self.document_loaded = false;
         match result {
-            Ok(outcome) => self.handle_navigation_ok(outcome).await,
+            Ok(mut outcome) => {
+                // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+                outcome.head.referrer = referrer;
+                self.handle_navigation_ok(outcome).await;
+            }
             Err(failure) => self.handle_navigation_err(url.as_ref(), &failure).await,
         }
     }
@@ -3132,24 +3165,26 @@ impl Tab {
         };
         let attribute = filename.map(str::to_owned);
         let network = self.network.clone();
+        let navigation = renderer::NavigationPayload::get();
         drop(rt::spawn(async move {
-            let outcome = if let Ok(response) = network.navigate(&url, Some(&initiator)).await {
-                let suggested_filename = download::suggested_filename(
-                    download::attachment_filename(&response.headers).as_deref(),
-                    attribute.as_deref(),
-                    &response.final_url,
-                );
-                job.begin(suggested_filename.clone()).await;
-                save_response(&network, response, &folder, &suggested_filename).await
-            } else {
-                job.begin(download::suggested_filename(
-                    None,
-                    attribute.as_deref(),
-                    &url,
-                ))
-                .await;
-                DownloadOutcome::Canceled
-            };
+            let outcome =
+                if let Ok(response) = network.navigate(&url, Some(&initiator), &navigation).await {
+                    let suggested_filename = download::suggested_filename(
+                        download::attachment_filename(&response.headers).as_deref(),
+                        attribute.as_deref(),
+                        &response.final_url,
+                    );
+                    job.begin(suggested_filename.clone()).await;
+                    save_response(&network, response, &folder, &suggested_filename).await
+                } else {
+                    job.begin(download::suggested_filename(
+                        None,
+                        attribute.as_deref(),
+                        &url,
+                    ))
+                    .await;
+                    DownloadOutcome::Canceled
+                };
             job.end(outcome).await;
         }));
     }
@@ -3664,7 +3699,7 @@ impl Tab {
                 self.traverse_local(entry, url, html).await?;
             } else {
                 main_reloads = true;
-                self.begin_navigation(url, None);
+                self.begin_navigation(url, None, renderer::NavigationPayload::get());
                 self.traversal = Some(entry);
             }
         }
@@ -3733,7 +3768,7 @@ impl Tab {
                 };
                 return self.mount_local(None, url, html, tab).await;
             }
-            self.begin_navigation(url, None);
+            self.begin_navigation(url, None, renderer::NavigationPayload::get());
             self.traversal = Some(entry);
             return Ok(());
         }

@@ -809,6 +809,7 @@ mod tests {
             let call = crate::wire::ServiceCall::BrowsingContext(
                 crate::wire::BrowsingContextCall::WindowOpen {
                     url: url.clone(),
+                    payload: renderer::NavigationPayload::get(),
                     target: target.clone(),
                     opener,
                     source: source.clone(),
@@ -831,6 +832,7 @@ mod tests {
                     target: back_target,
                     opener: back_opener,
                     source: back_source,
+                    payload: back_payload,
                 },
             ) = body.call
             else {
@@ -840,6 +842,7 @@ mod tests {
             assert_eq!(back_target, target);
             assert_eq!(back_opener, opener);
             assert_eq!(back_source, source);
+            assert_eq!(back_payload, renderer::NavigationPayload::get());
         }
     }
 }

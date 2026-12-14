@@ -12,8 +12,8 @@ use rquickjs::{Ctx, Exception, Function, Result, Value, prelude::This};
 use crate::documents::JournalEntry;
 use crate::dom::input::InputType;
 use crate::dom::tree::{BlitzId, NodeId, attr, form_owner_of, html_namespace, is_connected};
+use crate::js::World;
 use crate::js::world::EventTargetKey;
-use crate::js::{FrameNavigation, NavigationTarget, World};
 
 // https://html.spec.whatwg.org/multipage/dom.html#node-remove-focus-fixup
 pub(crate) fn fixup_focus_after_removal(ctx: &Ctx<'_>, removed: NodeId) -> Result<()> {
@@ -876,20 +876,31 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     if cannot_navigate(&world.borrow(), node) {
         return Ok(());
     }
-    let (spec, target, referrer_policy, download) = {
+    let (spec, target, rel, referrer_policy, download, url) = {
         let world = world.borrow();
         let Some(parsed) = world.document(node) else {
             return Ok(());
         };
         let base = &parsed.document.base;
-        (
-            crate::dom::tree::attr(base, node.node, "href").map(str::to_owned),
-            crate::dom::tree::attr(base, node.node, "target").map(str::to_owned),
-            hyperlink_referrer_policy(base, node.node),
-            crate::dom::tree::attr(base, node.node, "download").map(str::to_owned),
-        )
+        let spec = crate::dom::tree::attr(base, node.node, "href").map(str::to_owned);
+        let target = crate::links::resolve_target(
+            crate::dom::tree::attr(base, node.node, "target"),
+            crate::links::document_base_target(base).as_deref(),
+        );
+        let rel = crate::dom::tree::attr(base, node.node, "rel")
+            .unwrap_or_default()
+            .to_owned();
+        let referrer_policy = hyperlink_referrer_policy(base, node.node);
+        let download = crate::dom::tree::attr(base, node.node, "download").map(str::to_owned);
+        let url = spec
+            .as_deref()
+            .and_then(|spec| world.resolve_relative(spec));
+        (spec, target, rel, referrer_policy, download, url)
     };
     let Some(spec) = spec else {
+        return Ok(());
+    };
+    let Some(url) = url else {
         return Ok(());
     };
     if let Some(filename) = download
@@ -897,16 +908,31 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     {
         return Ok(());
     }
-    let user_activated = world.borrow().user_activation_active();
-    let navigation = FrameNavigation::get(
-        NavigationTarget::Target(crate::protocol::TargetName::parse(
-            target.as_deref().unwrap_or_default(),
-        )),
-        spec,
-    )
-    .with_referrer_policy(referrer_policy)
-    .with_user_activation(user_activated);
-    world.borrow_mut().queue_frame_navigation(navigation);
+    let blob_severs = {
+        let world = world.borrow();
+        crate::links::blob_severs(&world, &url)
+    };
+    let opener = if rel
+        .split_ascii_whitespace()
+        .any(|token| token.eq_ignore_ascii_case("noreferrer"))
+    {
+        crate::protocol::OpenerPolicy::NoReferrer
+    } else if crate::links::element_noopener(&rel, &target, blob_severs) {
+        crate::protocol::OpenerPolicy::NoOpener
+    } else {
+        crate::protocol::OpenerPolicy::Keep
+    };
+    let payload = crate::protocol::NavigationPayload::get();
+    let _ = crate::js::world::World::open_navigable(
+        &world,
+        crate::js::world::NavigationIntent {
+            url: Some(&url),
+            target: &crate::protocol::TargetName::parse(&target),
+            opener,
+            payload: &payload,
+            referrer_policy,
+        },
+    );
     Ok(())
 }
 

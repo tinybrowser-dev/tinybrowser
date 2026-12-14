@@ -1775,6 +1775,7 @@ impl BrowserTask {
         }
         let OpenWindowOptions {
             url,
+            payload,
             target,
             source,
             source_frame,
@@ -1833,7 +1834,7 @@ impl BrowserTask {
         {
             let handle = handle.clone();
             rt::spawn(async move {
-                let _result = handle.goto_from(url.as_str(), initiator).await;
+                let _result = handle.goto_from(url.as_str(), initiator, payload).await;
             });
         }
         Ok(crate::browser::OpenedTab { handle, local })

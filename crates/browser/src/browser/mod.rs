@@ -150,6 +150,8 @@ pub struct ExtensionServiceWorker {
 
 pub(crate) struct OpenWindowOptions {
     pub(crate) url: Option<Url>,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
+    pub(crate) payload: renderer::NavigationPayload,
     pub(crate) target: renderer::TargetName,
     pub(crate) source: Option<TabId>,
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-navigation-browsing-context-flag

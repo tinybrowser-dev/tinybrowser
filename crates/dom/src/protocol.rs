@@ -899,6 +899,8 @@ impl Viewport {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResponseHead {
     pub url: Url,
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    pub referrer: Option<Url>,
     // https://fetch.spec.whatwg.org/#concept-header-list-get-decode-split
     pub content_type: Option<String>,
     pub history: HistorySnapshot,
@@ -1033,6 +1035,7 @@ impl ResponseHead {
     ) -> Self {
         Self {
             url: final_url,
+            referrer: None,
             content_type,
             history: HistorySnapshot::default(),
             viewport: None,
@@ -1087,6 +1090,7 @@ impl ResponseHead {
     ) -> Self {
         Self {
             url: final_url,
+            referrer: None,
             content_type,
             history: HistorySnapshot::default(),
             viewport: None,
@@ -1747,6 +1751,27 @@ impl TargetName {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigationPayload {
+    pub method: net::Method,
+    #[serde(with = "net::wire_bytes::vec_u8")]
+    pub body: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+impl NavigationPayload {
+    #[must_use]
+    pub fn get() -> Self {
+        Self {
+            method: net::Method::GET,
+            body: Vec::new(),
+            content_type: None,
+        }
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
 // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1851,6 +1876,7 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
         target: &TargetName,
         opener: OpenerPolicy,
         source: &NavigationSource,
+        payload: &NavigationPayload,
     ) -> Option<OpenedWindow>;
 
     fn for_assignment(&self, assignment: u64) -> Option<std::sync::Arc<dyn BrowserServices>>;
@@ -1876,6 +1902,7 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
         url: Option<&Url>,
         opener: OpenerPolicy,
         source: &NavigationSource,
+        payload: &NavigationPayload,
     ) -> Option<WindowId>;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -1915,6 +1942,7 @@ impl BrowsingContextHost for NoBrowsingContextHost {
         _target: &TargetName,
         _opener: OpenerPolicy,
         _source: &NavigationSource,
+        _payload: &NavigationPayload,
     ) -> Option<OpenedWindow> {
         None
     }
@@ -1947,6 +1975,7 @@ impl BrowsingContextHost for NoBrowsingContextHost {
         _url: Option<&Url>,
         _opener: OpenerPolicy,
         _source: &NavigationSource,
+        _payload: &NavigationPayload,
     ) -> Option<WindowId> {
         None
     }

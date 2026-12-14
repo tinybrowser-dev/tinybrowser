@@ -1715,7 +1715,22 @@ pub(crate) struct WindowOpenPlan {
     pub(crate) opener: crate::protocol::OpenerPolicy,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     pub(crate) withholds: bool,
-    pub(crate) source: crate::protocol::NavigationSource,
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+pub(crate) struct NavigationIntent<'a> {
+    pub(crate) url: Option<&'a Url>,
+    pub(crate) target: &'a TargetName,
+    pub(crate) opener: crate::protocol::OpenerPolicy,
+    pub(crate) payload: &'a crate::protocol::NavigationPayload,
+    pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenedNavigable {
+    Frame(FrameId),
+    Tab(crate::protocol::WindowId),
 }
 
 impl World {
@@ -2695,21 +2710,90 @@ impl World {
             .and_then(|url| self.object_url_origin(url.as_str()));
         let opener = crate::window_features::WindowFeatures::parse(features)
             .opener_policy(blob_origin.as_ref(), &self.top_level_origin());
-        let user_activated = self.user_activation_active();
-        let doc = self.doc.borrow();
         Some(WindowOpenPlan {
             url,
             opener,
             withholds: opener != crate::protocol::OpenerPolicy::Keep && target.noopener_withholds(),
-            source: crate::protocol::NavigationSource {
-                origin: crate::protocol::SerializedOrigin::from(&doc.origin),
-                referrer: doc.referrer_url.clone(),
-                referrer_policy: doc.policy.referrer_policy.unwrap_or_default(),
-                frame: self.frame(),
-                secure_context: doc.policy.secure_context,
-                user_activated,
-            },
         })
+    }
+
+    // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
+    pub(crate) fn navigation_source(&self) -> crate::protocol::NavigationSource {
+        let doc = self.doc.borrow();
+        crate::protocol::NavigationSource {
+            origin: crate::protocol::SerializedOrigin::from(&doc.origin),
+            referrer: doc.referrer_url.clone(),
+            referrer_policy: doc.policy.referrer_policy.unwrap_or_default(),
+            frame: self.frame(),
+            secure_context: doc.policy.secure_context,
+            user_activated: self.user_activation_active(),
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    pub(crate) fn open_navigable(
+        world_rc: &Rc<RefCell<World>>,
+        intent: NavigationIntent<'_>,
+    ) -> Option<OpenedNavigable> {
+        let NavigationIntent {
+            url,
+            target,
+            opener,
+            payload,
+            referrer_policy,
+        } = intent;
+        let (selected, source) = {
+            let world = world_rc.borrow();
+            let selected = world
+                .runtime
+                .shared
+                .lock()
+                .tree
+                .choose_navigable(target, world.frame());
+            let mut source = world.navigation_source();
+            if let Some(policy) = referrer_policy {
+                source.referrer_policy = policy;
+            }
+            (selected, source)
+        };
+        if let Some(frame) = selected {
+            World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy);
+            return Some(OpenedNavigable::Frame(frame));
+        }
+        let services = world_rc.borrow().runtime.services.clone();
+        if let TargetName::Named(name) = target
+            && let Some(tab) = services.navigate_named(name, url, opener, &source, payload)
+        {
+            return Some(OpenedNavigable::Tab(tab));
+        }
+        // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-auxiliary-navigation-browsing-context-flag
+        if !world_rc.borrow().allows_auxiliary_navigation() {
+            return None;
+        }
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+        world_rc.borrow_mut().consume_user_activation();
+        if !services.opens_window_as_tab()
+            && let Some(frame) = World::create_auxiliary(
+                world_rc,
+                url,
+                target,
+                opener,
+                true,
+                payload,
+                referrer_policy,
+            )
+        {
+            return Some(OpenedNavigable::Frame(frame));
+        }
+        let opened = services.window_open(url, target, opener, &source, payload)?;
+        if let Some(local) = opened.local
+            && let Some(popup_services) = services.for_assignment(local.assignment)
+            && let Some(pending) = world_rc.borrow().runtime.pending_windows.upgrade()
+        {
+            let popup = crate::Engine::for_local_popup(world_rc, popup_services, &local, opener);
+            pending.borrow_mut().push((local.assignment, popup));
+        }
+        Some(OpenedNavigable::Tab(opened.id))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
@@ -2718,13 +2802,19 @@ impl World {
         frame: FrameId,
         url: Option<&Url>,
         opener: crate::protocol::OpenerPolicy,
+        payload: &crate::protocol::NavigationPayload,
+        referrer_policy: Option<net::ReferrerPolicy>,
     ) {
         let Some(url) = url else {
             return;
         };
         let user_activated = world_rc.borrow().user_activation_active();
         let mut navigation = FrameNavigation::get(NavigationTarget::Frame(frame), url.to_string())
-            .with_user_activation(user_activated);
+            .with_user_activation(user_activated)
+            .with_referrer_policy(referrer_policy);
+        navigation.method.clone_from(&payload.method);
+        navigation.body.clone_from(&payload.body);
+        navigation.content_type.clone_from(&payload.content_type);
         if opener == crate::protocol::OpenerPolicy::NoReferrer {
             navigation = navigation.without_referrer();
         }
@@ -2738,6 +2828,8 @@ impl World {
         target: &TargetName,
         opener: crate::protocol::OpenerPolicy,
         allow_cross_origin: bool,
+        payload: &crate::protocol::NavigationPayload,
+        referrer_policy: Option<net::ReferrerPolicy>,
     ) -> Option<FrameId> {
         let current = world_rc.borrow().frame();
         if !world_rc.borrow().allows_auxiliary_navigation()
@@ -2772,7 +2864,7 @@ impl World {
             return None;
         };
         (host.auxiliary)(world_rc, frame, opener);
-        World::navigate_selected(world_rc, frame, url, opener);
+        World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy);
         Some(frame)
     }
 

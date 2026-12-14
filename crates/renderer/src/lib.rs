@@ -10,6 +10,7 @@ mod document;
 mod engine;
 mod history_url;
 mod js;
+mod links;
 mod locale;
 mod messaging;
 mod remote;
@@ -778,16 +779,16 @@ pub use protocol::{
     HistoryHandling, HistorySnapshot, HistoryUpdateKind, HttpHead, LocalWindowInit,
     LocalWindowScripts, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES, MAX_RESPONSE_BODY_BYTES,
     MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch, MessagingHost, Mount, NameChange,
-    NavigationSource, NetworkHost, NoExtensionHost, OpenedWindow, OpenerPolicy, OrientationType,
-    PolicyContainer, PostedMessage, PromptKind, PromptOutcome, ReferrerRequest, RendererEvent,
-    RequestCache, RequestInitiator, RequestPolicy, ResourceLimit, ResponseBody, ResponseHead,
-    ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation, ScreencastFormat,
-    ScreencastFrame, ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource, SerializedOrigin,
-    ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome, StackFrame, StorageChange,
-    StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError, TabState, TargetName,
-    TargetOrigin, TimeZone, TimerId, UnloadCheck, Viewport, WebSocketEvent, WebSocketId,
-    WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId, WorkerStart,
+    NavigationPayload, NavigationSource, NetworkHost, NoExtensionHost, OpenedWindow, OpenerPolicy,
+    OrientationType, PolicyContainer, PostedMessage, PromptKind, PromptOutcome, ReferrerRequest,
+    RendererEvent, RequestCache, RequestInitiator, RequestPolicy, ResourceLimit, ResponseBody,
+    ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation,
+    ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource,
+    SerializedOrigin, ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome, StackFrame,
+    StorageChange, StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError,
+    TabState, TargetName, TargetOrigin, TimeZone, TimerId, UnloadCheck, Viewport, WebSocketEvent,
+    WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId, WorkerStart,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

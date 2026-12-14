@@ -3669,58 +3669,22 @@ fn open_window(
 ) -> Option<WindowOpenAnswer> {
     let target = TargetName::for_window_open(name);
     let plan = world.borrow().plan_window_open(url, &target, features)?;
-    let services = world.borrow().runtime.services.clone();
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-    let selected = {
-        let world = world.borrow();
-        world
-            .runtime
-            .shared
-            .lock()
-            .tree
-            .choose_navigable(&target, world.frame())
-    };
-    if let Some(frame) = selected {
-        World::navigate_selected(world, frame, plan.url.as_ref(), plan.opener);
-        return Some(WindowOpenAnswer {
-            context: OpenedContext::Frame(frame),
-            withholds: plan.withholds,
-        });
-    }
-    if let TargetName::Named(name) = &target
-        && let Some(tab) =
-            services.navigate_named(name, plan.url.as_ref(), plan.opener, &plan.source)
-    {
-        return Some(WindowOpenAnswer {
-            context: OpenedContext::Tab(tab),
-            withholds: plan.withholds,
-        });
-    }
-    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-auxiliary-navigation-browsing-context-flag
-    if !world.borrow().allows_auxiliary_navigation() {
-        return None;
-    }
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-    world.borrow_mut().consume_user_activation();
-    if !services.opens_window_as_tab()
-        && let Some(frame) =
-            World::create_auxiliary(world, plan.url.as_ref(), &target, plan.opener, true)
-    {
-        return Some(WindowOpenAnswer {
-            context: OpenedContext::Frame(frame),
-            withholds: plan.withholds,
-        });
-    }
-    let opened = services.window_open(plan.url.as_ref(), &target, plan.opener, &plan.source)?;
-    if let Some(local) = opened.local
-        && let Some(popup_services) = services.for_assignment(local.assignment)
-        && let Some(pending) = world.borrow().runtime.pending_windows.upgrade()
-    {
-        let popup = crate::Engine::for_local_popup(world, popup_services, &local, plan.opener);
-        pending.borrow_mut().push((local.assignment, popup));
-    }
+    let payload = crate::protocol::NavigationPayload::get();
+    let opened = World::open_navigable(
+        world,
+        crate::js::world::NavigationIntent {
+            url: plan.url.as_ref(),
+            target: &target,
+            opener: plan.opener,
+            payload: &payload,
+            referrer_policy: None,
+        },
+    )?;
     Some(WindowOpenAnswer {
-        context: OpenedContext::Tab(opened.id),
+        context: match opened {
+            crate::js::world::OpenedNavigable::Frame(frame) => OpenedContext::Frame(frame),
+            crate::js::world::OpenedNavigable::Tab(tab) => OpenedContext::Tab(tab),
+        },
         withholds: plan.withholds,
     })
 }
