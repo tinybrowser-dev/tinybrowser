@@ -36,12 +36,12 @@
     "solid-js": "^2.0.4"
   },
   "devDependencies": {
-    "@alchemy.run/cloudflare": "2.0.0-beta.87",
-    "@alchemy.run/frontend-frameworks": "2.0.0-beta.87",
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@alchemy.run/frontend-frameworks": "2.0.0-beta.88",
     "@effect/platform-bun": "4.2.1",
     "@effect/platform-node": "4.2.1",
     "@types/node": "^26.6.11",
-    "alchemy": "2.0.0-beta.87",
+    "alchemy": "2.0.0-beta.88",
     "oxfmt": "^0.81.0",
     "oxlint": "^1.96.0",
     "typescript": "7.1.0-beta",
