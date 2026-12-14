@@ -12,6 +12,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use crate::bindings::exports::tinybrowser::browser::engine::{
     Cookie, GuestUserContext, OpenedTab, StorageEntry, StorageState, Tab as ExportTab,
 };
+use crate::browser_resource::extension_id;
 use crate::runtime;
 use crate::tab::Tab;
 
@@ -238,6 +239,26 @@ impl GuestUserContext for UserContext {
 
     fn set_cache_disabled(&self, disabled: bool) {
         let _ = self.browser.set_cache_disabled(&self.id, disabled);
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action
+    fn trigger_extension_action(&self, id: String, tab: u64) -> Result<Option<ExportTab>, String> {
+        let id = extension_id(&id)?;
+        let source = self
+            .browser
+            .tab(TabId::new(tab))
+            .map_err(|error| error.to_string())?;
+        if *source.user_context() != self.id {
+            return Err(format!("tab {tab} is not in this user context"));
+        }
+        let result = runtime::drive_sync(self.browser.trigger_extension_action(id, source.id()))?;
+        Ok(match result.map_err(|error| error.to_string())? {
+            browser::ExtensionActionResult::Popup(popup) => {
+                self.known_tabs.borrow_mut().insert(popup.id().get());
+                Some(ExportTab::new(Tab::new(popup, self.browser.clone())))
+            }
+            browser::ExtensionActionResult::Clicked(_) => None,
+        })
     }
 
     fn take_opened_tabs(&self) -> Vec<OpenedTab> {

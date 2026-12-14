@@ -102,6 +102,7 @@ export interface MockState {
   contextInitScriptIds: Map<bigint, string>;
   tabInitScriptIds: Map<bigint, string>;
   bindingNames: string[];
+  extensions: RawInstalledExtension[];
   inputEvents: RawInputEvent[];
   evalInCalls: Array<{ frame: bigint; source: string }>;
   evaluateInCalls: Array<{
@@ -769,6 +770,20 @@ export class MockUserContext implements RawUserContext {
     this.state.cacheDisabled = disabled;
   }
 
+  lastTriggeredExtension: { id: string; tab: bigint } | undefined;
+
+  triggerExtensionAction(id: string, tab: bigint): RawTab | undefined {
+    this.lastTriggeredExtension = { id, tab };
+    if (!this.state.extensions.some((extension) => extension.id === id)) {
+      return undefined;
+    }
+    return new MockTab(
+      this.state,
+      `chrome-extension://${id}/popup.html`,
+      "<title>Mock Popup</title>",
+    );
+  }
+
   takeOpenedTabs(): RawOpenedTab[] {
     return this.state.openedTabs.splice(0, this.state.openedTabs.length);
   }
@@ -810,6 +825,7 @@ export function createMockState(scenario: MockScenario = {}): MockState {
     contextInitScriptIds: new Map(),
     tabInitScriptIds: new Map(),
     bindingNames: [],
+    extensions: [],
     inputEvents: [],
     evalInCalls: [],
     evaluateInCalls: [],
@@ -853,7 +869,6 @@ export function createMockState(scenario: MockScenario = {}): MockState {
 
 export class MockBrowser implements RawBrowser {
   readonly state: MockState;
-  #extensions: RawInstalledExtension[] = [];
 
   constructor(state: MockState, options: RawBrowserOptions) {
     this.state = state;
@@ -886,8 +901,8 @@ export class MockBrowser implements RawBrowser {
       });
       throw error;
     }
-    const id = `mock-extension-${this.#extensions.length + 1}`;
-    this.#extensions.push({
+    const id = `mock-extension-${this.state.extensions.length + 1}`;
+    this.state.extensions.push({
       id,
       name: "Mock Extension",
       version: "1.0.0",
@@ -898,25 +913,11 @@ export class MockBrowser implements RawBrowser {
   }
 
   uninstallExtension(id: string): void {
-    this.#extensions = this.#extensions.filter((extension) => extension.id !== id);
+    this.state.extensions = this.state.extensions.filter((extension) => extension.id !== id);
   }
 
   extensions(): RawInstalledExtension[] {
-    return [...this.#extensions];
-  }
-
-  lastTriggeredExtension: { id: string; tab: bigint } | undefined;
-
-  triggerExtensionAction(id: string, tab: bigint): RawTab | undefined {
-    this.lastTriggeredExtension = { id, tab };
-    if (!this.#extensions.some((extension) => extension.id === id)) {
-      return undefined;
-    }
-    return new MockTab(
-      this.state,
-      `chrome-extension://${id}/popup.html`,
-      "<title>Mock Popup</title>",
-    );
+    return [...this.state.extensions];
   }
 
   actionViews: Array<{ id: string; tab: bigint | undefined }> = [];

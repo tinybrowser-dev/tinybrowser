@@ -515,6 +515,8 @@ interface engine {
         remove-preload-script: func(id: u64);
         clear-cache: func();
         set-cache-disabled: func(disabled: bool);
+        /// https://developer.chrome.com/docs/extensions/reference/api/action — the popup opens in the context of the tab it acts on, and is never reported again by take-opened-tabs.
+        trigger-extension-action: func(id: string, tab: u64) -> result<option<tab>, string>;
         take-opened-tabs: func() -> list<opened-tab>;
         take-closed-tabs: func() -> list<u64>;
     }
@@ -606,8 +608,6 @@ interface engine {
         /// https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
         uninstall-extension: func(id: string) -> result<_, string>;
         extensions: func() -> list<installed-extension>;
-        /// https://developer.chrome.com/docs/extensions/reference/api/action
-        trigger-extension-action: func(id: string, tab: u64) -> result<option<tab>, string>;
         /// https://developer.chrome.com/docs/extensions/reference/api/action — the state the embedder draws, per tab when given one.
         extension-action-view: func(id: string, tab: option<u64>) -> result<extension-action, string>;
         register-font: func(data: list<u8>) -> u32;

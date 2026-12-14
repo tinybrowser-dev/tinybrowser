@@ -10,7 +10,6 @@ import type {
   RawExtensionGrant,
   RawExtensionSource,
   RawInstalledExtension,
-  RawTab,
   RawUserContext,
   RawUserContextOptions,
   RawWebDriverCore,
@@ -59,10 +58,6 @@ class RecordingEngine implements RawBrowser {
 
   extensions(): RawInstalledExtension[] {
     return [];
-  }
-
-  triggerExtensionAction(_id: string, _tab: bigint): RawTab | undefined {
-    throw new Error("the tear fetch model does not trigger extension actions");
   }
 
   extensionActionView(_id: string, _tab?: bigint): RawExtensionAction {

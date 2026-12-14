@@ -1982,6 +1982,7 @@ describe("live Wasm extensions", () => {
           `chrome-extension://${extension.id}/popup.html`,
         );
         expect(popup?.title()).toBe("Live Popup");
+        expect(context.takeOpenedTabs()).toEqual([]);
         popup?.dispose();
 
         extension.uninstall();

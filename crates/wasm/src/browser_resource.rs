@@ -15,7 +15,7 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, ExtensionAction,
     ExtensionGrant, ExtensionInstallError as WireExtensionInstallError, ExtensionSource,
     FetchError, FetchResponse, GuestBrowser, InstallLifetime as WireInstallLifetime,
-    InstalledExtension, Tab as ExportTab, UserContext as ExportUserContext,
+    InstalledExtension, UserContext as ExportUserContext,
     UserContextOptions as WireUserContextOptions, WebdriverCore as ExportWebdriverCore,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
@@ -28,7 +28,6 @@ use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
 use crate::protocol::{CdpSession, WebdriverCore};
 use crate::runtime;
-use crate::tab::Tab;
 
 const SURFACE: &str = "wasm";
 
@@ -144,7 +143,7 @@ fn extension_source_kind(kind: ExtensionSourceKind) -> &'static str {
     kind.protocol_name()
 }
 
-fn extension_id(raw: &str) -> Result<ExtensionId, String> {
+pub(crate) fn extension_id(raw: &str) -> Result<ExtensionId, String> {
     ExtensionId::parse(raw).map_err(|error| format!("extension id {raw:?}: {error}"))
 }
 
@@ -340,19 +339,6 @@ impl GuestBrowser for BrowserResource {
                 source: extension_source_kind(extension.source).to_owned(),
             })
             .collect()
-    }
-
-    fn trigger_extension_action(&self, id: String, tab: u64) -> Result<Option<ExportTab>, String> {
-        let id = extension_id(&id)?;
-        let result =
-            runtime::drive_sync(self.handle.trigger_extension_action(id, TabId::new(tab)))?;
-        let result = result.map_err(|error| error.to_string())?;
-        Ok(match result {
-            browser::ExtensionActionResult::Popup(popup) => {
-                Some(ExportTab::new(Tab::new(popup, self.browser())))
-            }
-            browser::ExtensionActionResult::Clicked(_) => None,
-        })
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/action — the embedder polls the effective state and draws the badge itself.

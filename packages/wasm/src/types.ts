@@ -476,6 +476,7 @@ export interface RawUserContext extends Partial<Disposable> {
   removePreloadScript(id: bigint): void;
   clearCache(): void;
   setCacheDisabled(disabled: boolean): void;
+  triggerExtensionAction(id: string, tab: bigint): RawTab | undefined;
   takeOpenedTabs(): RawOpenedTab[];
   takeClosedTabs(): BigUint64Array;
 }
@@ -613,7 +614,6 @@ export interface RawBrowser extends Partial<Disposable> {
   installExtension(source: RawExtensionSource, grant: RawExtensionGrant): string;
   uninstallExtension(id: string): void;
   extensions(): RawInstalledExtension[];
-  triggerExtensionAction(id: string, tab: bigint): RawTab | undefined;
   extensionActionView(id: string, tab?: bigint): RawExtensionAction;
   registerFont(data: Uint8Array): number;
   completeFetch(id: bigint, outcome: FetchOutcome): boolean;

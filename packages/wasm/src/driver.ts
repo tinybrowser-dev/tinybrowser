@@ -1089,9 +1089,10 @@ export class UserContext {
   }
 
   /** @internal */
-  adoptTab(rawTab: RawTab): BrowserTab {
+  triggerExtensionAction(extension: string, tab: BrowserTab): BrowserTab | null {
     this.#assertLive();
-    return this.#wrapTab(rawTab);
+    const raw = this.raw.triggerExtensionAction(extension, tab.owner());
+    return raw === undefined ? null : this.#wrapTab(raw);
   }
 
   #wrapTab(rawTab: RawTab): BrowserTab {
@@ -1901,8 +1902,7 @@ export class BrowserExtension {
   // https://developer.chrome.com/docs/extensions/reference/api/action
   triggerAction(tab: BrowserTab): BrowserTab | null {
     this.#assertLive();
-    const raw = this.#browser.raw.triggerExtensionAction(this.id, tab.owner());
-    return raw === undefined ? null : tab.context.adoptTab(raw);
+    return tab.context.triggerExtensionAction(this.id, tab);
   }
 
   // https://developer.chrome.com/docs/extensions/reference/api/action — the effective badge, title, popup and enabled state for a tab (or globally).
