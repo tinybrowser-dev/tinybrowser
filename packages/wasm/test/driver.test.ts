@@ -552,9 +552,12 @@ describe("driver navigation", () => {
   });
 
   test("starts the networkidle window when a delayed fetch finishes", async () => {
+    const fetchDelayMs = 400;
+    const networkIdleMs = 500;
+    const nodeTimerEarlyMs = 1;
     const { browser } = await createBrowser(
       { network: true },
-      { network: delayedNetwork(400) },
+      { network: delayedNetwork(fetchDelayMs) },
     );
     const tab = browser
       .createUserContext()
@@ -567,7 +570,9 @@ describe("driver navigation", () => {
 
     expect(result.ok).toBe(true);
     expect(result.reason).toBe("networkidle");
-    expect(result.elapsedMs).toBeGreaterThanOrEqual(900);
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(
+      fetchDelayMs + networkIdleMs - nodeTimerEarlyMs,
+    );
     browser.dispose();
   });
 
