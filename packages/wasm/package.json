@@ -1,6 +1,6 @@
 {
   "name": "@tinybrowser/wasm",
-  "version": "0.0.22",
+  "version": "0.0.23",
   "description": "A tiny web browser as a WebAssembly component. Embed it in Workers, Node, Bun, or a web page.",
   "license": "MIT",
   "funding": [

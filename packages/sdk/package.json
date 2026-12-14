@@ -1,6 +1,6 @@
 {
   "name": "@tinybrowser/sdk",
-  "version": "0.0.22",
+  "version": "0.0.23",
   "description": "Typed Chrome DevTools Protocol and WebDriver BiDi clients for tinybrowser, as Effect services and Promise wrappers.",
   "license": "MIT",
   "funding": [

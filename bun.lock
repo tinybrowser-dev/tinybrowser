@@ -18,7 +18,7 @@
       "name": "@erick.executor.community/tinybrowser",
       "version": "0.1.0",
       "dependencies": {
-        "@tinybrowser/wasm": "^0.0.22",
+        "@tinybrowser/wasm": "^0.0.23",
         "apps": "0.0.1-beta.148",
         "effect": "^4.2.1",
       },
@@ -59,14 +59,14 @@
     },
     "packages/cli": {
       "name": "tinybrowser",
-      "version": "0.0.22",
+      "version": "0.0.23",
       "bin": {
         "tinybrowser": "bin/tinybrowser.mjs",
       },
     },
     "packages/sdk": {
       "name": "@tinybrowser/sdk",
-      "version": "0.0.22",
+      "version": "0.0.23",
       "devDependencies": {
         "@stryker-mutator/core": "10.1.1",
         "@stryker-mutator/vitest-runner": "10.1.1",
@@ -82,7 +82,7 @@
     },
     "packages/wasm": {
       "name": "@tinybrowser/wasm",
-      "version": "0.0.22",
+      "version": "0.0.23",
       "devDependencies": {
         "@anomaly/tear": "0.3.1",
         "@bytecodealliance/jco": "^1.42.0",

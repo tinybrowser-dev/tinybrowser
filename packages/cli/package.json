@@ -1,6 +1,6 @@
 {
   "name": "tinybrowser",
-  "version": "0.0.22",
+  "version": "0.0.23",
   "description": "Tiny headless browser binary for Playwright, CDP, and WebDriver.",
   "license": "MIT",
   "funding": [

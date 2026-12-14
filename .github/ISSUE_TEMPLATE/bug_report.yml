@@ -20,7 +20,7 @@ body:
     id: version
     attributes:
       label: tinybrowser version & platform
-      placeholder: "e.g. tinybrowser 0.0.22, Linux x86_64 (musl)"
+      placeholder: "e.g. tinybrowser 0.0.23, Linux x86_64 (musl)"
     validations:
       required: true
   - type: textarea
