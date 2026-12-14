@@ -30,6 +30,38 @@
   background: #fff;
 }
 
+/* WebExtensionLab */
+
+.lab-ext-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--fg-2);
+  background: var(--bg-1);
+}
+
+.lab-ext-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 24rem;
+  overflow: hidden;
+}
+
+.lab-ext-box canvas {
+  display: block;
+  cursor: pointer;
+}
+
+.lab-ext-box canvas[hidden] {
+  display: none;
+}
+
+.lab-ext-pane > .lab-note,
+.lab-ext-box > .lab-note {
+  padding: var(--space-3);
+}
+
 /* ScreenshotLab */
 
 .lab-shot-controls {

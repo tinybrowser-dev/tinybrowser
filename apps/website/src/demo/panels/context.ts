@@ -1,4 +1,4 @@
-import type { BrowserTab, DomRect } from "@tinybrowser/wasm"
+import type { BrowserTab, DomRect, OpenedTab } from "@tinybrowser/wasm"
 
 /**
  * Contract between the demo shell (`DemoApp.tsx`) and every DevTools panel or
@@ -32,6 +32,18 @@ export interface DemoContext {
   overlayRefs?: (items: Array<{ rect: DomRect; label: string }> | null) => void
   /** Repaints the active viewport now (after a DOM-changing action). */
   repaint: () => void
+  /**
+   * Pumps the active session until it is quiet, then repaints. For changes the
+   * shell did not start, such as an extension reloading the page.
+   */
+  settle: () => void
+  /**
+   * Sets the claim for tabs the active session's page or extensions open. The
+   * shell offers each opened tab to `claim` first; an unclaimed tab is
+   * disposed and its http(s) URL loads in the session's viewport. `null`
+   * removes the claim.
+   */
+  setOpenedTabClaim: (claim: ((opened: OpenedTab) => boolean) | null) => void
   /** Navigates the active session and pumps until idle. */
   navigate: (url: string) => Promise<boolean>
   /** Mounts inline HTML in the active session under `url`. */

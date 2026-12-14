@@ -742,7 +742,8 @@ body:has(.demo) astro-dev-toolbar {
 
   .demo-workspace[data-lab="iframe"],
   .demo-workspace[data-lab="profiles"],
-  .demo-workspace[data-lab="viewports"] {
+  .demo-workspace[data-lab="viewports"],
+  .demo-workspace[data-lab="web-extension"] {
     grid-template-columns: minmax(0, 1fr) minmax(18rem, 24rem);
   }
 
@@ -777,6 +778,10 @@ body:has(.demo) astro-dev-toolbar {
   .lab-panes[data-panes="two"] > .lab-x-pane {
     grid-column: 1;
     grid-row: 1;
+  }
+
+  .lab-panes[data-panes="extension"] {
+    grid-template-columns: minmax(0, 1fr) minmax(17rem, 22rem);
   }
 }
 

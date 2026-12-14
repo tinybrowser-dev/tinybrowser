@@ -87,6 +87,10 @@ export const WEBDRIVER_KEYS: Record<string, string> = {
   Delete: "\uE017",
 }
 
+export function inputModifiers(event: KeyboardEvent): number {
+  return (event.altKey ? 1 : 0) + (event.shiftKey ? 8 : 0)
+}
+
 export const HIGHLIGHT_SCRIPT = `(() => {
   const id = '__tb_hl';
   const existing = document.getElementById(id);

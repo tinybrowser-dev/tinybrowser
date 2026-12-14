@@ -6,7 +6,7 @@ export type LabId =
   | "profiles"
   | "viewports"
   | "screenshot"
-  | "ubol"
+  | "web-extension"
 
 export interface LabDefinition {
   id: LabId
@@ -43,8 +43,8 @@ export const LABS: ReadonlyArray<LabDefinition> = [
     title: "Screenshot",
   },
   {
-    id: "ubol",
-    title: "uBlock Origin Lite",
+    id: "web-extension",
+    title: "Web Extension",
   },
 ]
 

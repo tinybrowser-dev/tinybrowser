@@ -7,6 +7,7 @@ import type {
   DomRect,
   InputEvent,
   NavigationResult,
+  OpenedTab,
   TinyBrowser,
   StorageCookie,
   StorageEntry,
@@ -31,6 +32,7 @@ import {
   canvasPoint,
   clearOverlayCanvas,
   formatError,
+  inputModifiers,
   paintCanvas,
   safeRead,
   type HopEntry,
@@ -46,7 +48,7 @@ import { AgentPanel } from "./panels/AgentPanel"
 import { ElementsPanel } from "./panels/ElementsPanel"
 import { NotAnIframe, NOT_AN_IFRAME_URL } from "./labs/NotAnIframe"
 import { ScreenshotLab } from "./labs/ScreenshotLab"
-import { UbolLab } from "./labs/UbolLab"
+import { ExtensionPane, WebExtensionControls } from "./labs/WebExtensionLab"
 import { ConsolePanel } from "./shell/ConsolePanel"
 import { LabSwitch } from "./shell/LabSwitch"
 import { NetworkPanel } from "./shell/NetworkPanel"
@@ -102,11 +104,18 @@ function documentHasContent(tab: BrowserTab): boolean {
   }
 }
 
-function inputModifiers(event: KeyboardEvent): number {
-  return (event.altKey ? 1 : 0) + (event.shiftKey ? 8 : 0)
-}
-
 const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false")
+
+function panesFor(lab: LabId): "one" | "two" | "extension" {
+  switch (lab) {
+    case "iframe":
+      return "two"
+    case "web-extension":
+      return "extension"
+    default:
+      return "one"
+  }
+}
 
 export function DemoApp() {
   const [ready, setReady] = createSignal(false)
@@ -161,6 +170,7 @@ export function DemoApp() {
 
   let browser: TinyBrowser | null = null
   let sessionA: SessionState | null = null
+  let openedTabClaim: ((opened: OpenedTab) => boolean) | null = null
   let sessionB: SessionState | null = null
   let pinnedInspect: InspectHit | null = null
   let pinHighlight: { rect: DomRect; label?: string } | null = null
@@ -402,6 +412,9 @@ export function DemoApp() {
       if (entry.frame !== 0n) return
       const event = entry.event
       switch (event.tag) {
+        case "navigation-began":
+          if (session === getActiveSession()) clearHops()
+          break
         case "navigated":
           overlayRefs = null
           session.navigated = true
@@ -460,11 +473,23 @@ export function DemoApp() {
     }
     session.pump = entry
     void entry.settled.then(() => {
-      if (session.pump !== entry) return
-      session.pump = null
-      if (entry.settleAgain && !controller.signal.aborted) settleSession(session)
+      if (session.pump === entry) {
+        session.pump = null
+        if (entry.settleAgain && !controller.signal.aborted) settleSession(session)
+      }
+      routeOpenedTabs(session)
     })
     return done
+  }
+
+  // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — the demo shows one viewport per session, so a tab the page opens loads in that viewport.
+  function routeOpenedTabs(session: SessionState): void {
+    for (const opened of session.tab.context.takeOpenedTabs()) {
+      if (session === getActiveSession() && openedTabClaim?.(opened) === true) continue
+      const url = safeRead(() => opened.tab.url())
+      opened.tab.dispose()
+      if (/^https?:\/\//i.test(url)) void navigateSession(session, url)
+    }
   }
 
   async function drivePump(
@@ -1045,7 +1070,7 @@ export function DemoApp() {
         setStageMode("single")
         setActiveSlot("a")
         break
-      case "ubol":
+      case "web-extension":
         setStageMode("single")
         setActiveSlot("a")
         break
@@ -1075,8 +1100,10 @@ export function DemoApp() {
 
       setReady(true)
 
-      const loadedLive = await openUrlInActive("https://news.ycombinator.com/")
-      if (!loadedLive) {
+      const live = sessionA
+      const loadedLive = await openUrlInActive(LIVE_PAGE_URL)
+      const replaced = live.lastSource.kind !== "url" || live.lastSource.url !== LIVE_PAGE_URL
+      if (!loadedLive && !replaced) {
         await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
         note("Could not reach /api/hop. Loaded the playground fixture instead.", "error")
       }
@@ -1128,6 +1155,14 @@ export function DemoApp() {
         redrawOverlays(null)
       }),
     repaint: () => untrack(() => void renderStage()),
+    settle: () =>
+      untrack(() => {
+        const active = getActiveSession()
+        if (active) settleSession(active)
+      }),
+    setOpenedTabClaim: (claim) => {
+      openedTabClaim = claim
+    },
     navigate: (targetUrl) => untrack(() => openUrlInActive(targetUrl)),
     mountHtml: (targetUrl, html) => untrack(() => openFixtureInActive(targetUrl, html)),
     clickAt: (x, y) =>
@@ -1224,7 +1259,7 @@ export function DemoApp() {
         <div class="demo-stage-col">
           <Show when={lab() === "iframe"}>{addressBar()}</Show>
 
-          <div class="lab-panes" data-panes={lab() === "iframe" ? "two" : "one"}>
+          <div class="lab-panes" data-panes={panesFor(lab())}>
             <section class="engine-pane" aria-label="tinybrowser viewport">
               <Show when={lab() !== "iframe"}>{addressBar()}</Show>
               <Show when={lab() === "browse"}>
@@ -1316,6 +1351,10 @@ export function DemoApp() {
             <Show when={lab() === "iframe"}>
               <NotAnIframe ctx={ctx} />
             </Show>
+
+            <Show when={lab() === "web-extension" ? browserRuntime() : null}>
+              {(runtime) => <ExtensionPane ctx={ctx} ubol={runtime().ubolAtom} />}
+            </Show>
           </div>
 
           <Show when={lab() === "html"}>
@@ -1371,8 +1410,8 @@ export function DemoApp() {
             <ScreenshotLab ctx={ctx} />
           </Show>
 
-          <Show when={lab() === "ubol" ? browserRuntime() : null}>
-            {(runtime) => <UbolLab ctx={ctx} ubol={runtime().ubolAtom} />}
+          <Show when={lab() === "web-extension" ? browserRuntime() : null}>
+            {(runtime) => <WebExtensionControls ctx={ctx} ubol={runtime().ubolAtom} />}
           </Show>
         </div>
 
