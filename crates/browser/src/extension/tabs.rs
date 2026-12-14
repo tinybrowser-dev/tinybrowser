@@ -419,11 +419,10 @@ impl TabsService<'_> {
     }
 
     fn caller_context(&self, caller: &ExtensionCaller) -> UserContextId {
-        caller
-            .tab
-            .map_or_else(UserContextId::default_context, |tab| {
-                self.registry.user_context(TabId::new(tab))
-            })
+        caller.tab.map_or_else(
+            || self.registry.last_focused_context(),
+            |tab| self.registry.user_context(TabId::new(tab)),
+        )
     }
 
     fn caller_active_tab(&self, caller: &ExtensionCaller) -> Option<TabId> {

@@ -720,10 +720,7 @@ fn parse_permissions(fields: &mut Fields<'_>, key: &str) -> Result<PermissionSet
         if let Some(permission) = Permission::from_name(&value) {
             set.api.push(permission);
         } else if is_pattern_text(&value) {
-            match MatchPattern::parse(&value) {
-                Ok(pattern) => set.hosts.push(pattern),
-                Err(_) => set.ignored.push(value),
-            }
+            push_host_permission(&mut set, value);
         } else {
             set.ignored.push(value);
         }
@@ -739,12 +736,17 @@ fn parse_host_permissions(
     let values = fields.string_array(key)?;
     let mut set = PermissionSet::default();
     for value in values {
-        match MatchPattern::parse(&value) {
-            Ok(pattern) => set.hosts.push(pattern),
-            Err(_) => set.ignored.push(value),
-        }
+        push_host_permission(&mut set, value);
     }
     Ok(set)
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/manifest_handlers/permissions_parser.cc — a pattern outside the host permission schemes, or a chrome:// host (no permitted chrome scheme hosts, no component extensions), becomes an install warning.
+fn push_host_permission(set: &mut PermissionSet, value: String) {
+    match MatchPattern::parse(&value) {
+        Ok(pattern) if pattern.is_valid_host_permission() => set.hosts.push(pattern),
+        Ok(_) | Err(_) => set.ignored.push(value),
+    }
 }
 
 fn is_pattern_text(value: &str) -> bool {
@@ -970,7 +972,7 @@ mod tests {
         let parsed = manifest(
             r#"{"manifest_version": 3, "name": "x", "version": "1.0",
                 "permissions": ["storage", "chrome://favicon/"],
-                "host_permissions": ["<all_urls>", "https://bad"]}"#,
+                "host_permissions": ["<all_urls>", "https://bad", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/*"]}"#,
         )
         .expect("manifest");
         assert_eq!(
@@ -979,7 +981,10 @@ mod tests {
         );
         assert_eq!(
             parsed.host_permissions.ignored,
-            vec!["https://bad".to_owned()]
+            vec![
+                "https://bad".to_owned(),
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/*".to_owned()
+            ]
         );
         assert_eq!(parsed.permissions.hosts.len(), 0);
         assert_eq!(parsed.host_permissions.hosts.len(), 1);

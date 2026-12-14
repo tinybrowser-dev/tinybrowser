@@ -66,6 +66,18 @@ impl MatchPattern {
         Self::parse_allowing(value, &VALID_SCHEMES)
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/manifest_handlers/permissions_parser.cc — host permissions parse with `Extension::kValidHostPermissionSchemes`, and `CanSpecifyHostPermission` then refuses a chrome:// host that is not <all_urls>.
+    #[must_use]
+    pub fn is_valid_host_permission(&self) -> bool {
+        match self.scheme {
+            Scheme::AllUrls | Scheme::Wildcard => true,
+            Scheme::Literal(scheme) => matches!(
+                scheme,
+                "http" | "https" | "file" | "ftp" | "ws" | "wss" | "uuid-in-package"
+            ),
+        }
+    }
+
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/user_script.cc — a content script pattern accepts only the schemes `ValidUserScriptSchemes` lists.
     pub fn parse_content_script(value: &str) -> Result<Self, MatchPatternError> {
         Self::parse_allowing(value, &CONTENT_SCRIPT_SCHEMES)
@@ -310,8 +322,12 @@ fn valid_scheme(scheme: &str, schemes: &[&str]) -> Result<&'static str, MatchPat
         .ok_or_else(|| MatchPatternError::InvalidScheme(scheme.to_owned()))
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/url_pattern.cc — IsStandardScheme is url::IsStandard, and Chrome registers chrome (content/common/url_schemes.cc) and chrome-extension (chrome/common/chrome_content_client.cc) as standard schemes with a host.
 fn is_standard_scheme(scheme: &str) -> bool {
-    matches!(scheme, "http" | "https" | "file" | "ftp" | "ws" | "wss")
+    matches!(
+        scheme,
+        "http" | "https" | "file" | "ftp" | "ws" | "wss" | "chrome" | "chrome-extension"
+    )
 }
 
 fn port_scheme(scheme: Scheme) -> bool {
@@ -625,6 +641,25 @@ mod tests {
         assert_eq!(
             MatchPattern::parse("https://example.com:notaport/*").expect_err("port"),
             MatchPatternError::InvalidPort("notaport".to_owned())
+        );
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query
+    #[test]
+    fn extension_page_patterns_use_the_standard_separator() {
+        assert!(matches(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/report.html",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/report.html"
+        ));
+        assert!(!matches(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/report.html",
+            "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba/report.html"
+        ));
+        assert!(matches("chrome://*/*", "chrome://settings/"));
+        assert_eq!(
+            MatchPattern::parse("chrome-extension:abcdefghijklmnopabcdefghijklmnop/x")
+                .expect_err("separator"),
+            crate::error::MatchPatternError::WrongSchemeSeparator("chrome-extension".to_owned())
         );
     }
 

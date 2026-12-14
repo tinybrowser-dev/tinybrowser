@@ -304,6 +304,8 @@ pub(crate) struct TabRegistry {
     records: Arc<Mutex<HashMap<TabId, TabRecord>>>,
     windows: Arc<Mutex<WindowMap>>,
     active: Arc<Mutex<HashMap<UserContextId, TabId>>>,
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window — a caller without a window of its own, such as a service worker, acts on the last focused window.
+    last_focused: Arc<Mutex<Option<UserContextId>>>,
     changes: broadcast::Sender<TabChange>,
     next_created: Arc<std::sync::atomic::AtomicU64>,
     // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
@@ -322,6 +324,7 @@ impl TabRegistry {
             records: Arc::new(Mutex::new(HashMap::new())),
             windows: Arc::new(Mutex::new(windows)),
             active: Arc::new(Mutex::new(HashMap::new())),
+            last_focused: Arc::new(Mutex::new(None)),
             changes,
             next_created: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
@@ -495,11 +498,27 @@ impl TabRegistry {
                 .map(|record| record.user_context.clone())
                 .ok_or(RegistryError::UnknownTab(id))?
         };
+        self.last_focused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(context.clone());
         Ok(self
             .active
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(context, id))
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window — the window of the most recently activated tab, or the default window once that one is gone.
+    pub(crate) fn last_focused_context(&self) -> UserContextId {
+        let last = self
+            .last_focused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        last.filter(|context| windows.ids.contains_key(context))
+            .unwrap_or_else(UserContextId::default_context)
     }
 
     pub(crate) fn announce_active(&self, id: TabId) {
@@ -1963,6 +1982,32 @@ mod tests {
     ) -> bool {
         tabs.register_frame(tab, frame, parent, kind, sandbox, host())
             .expect("a fixture tab registers frames")
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window
+    #[tokio::test]
+    async fn the_last_activated_tab_names_the_current_window() {
+        let tabs = TabRegistry::new();
+        let default = crate::UserContextId::default_context();
+        let other = crate::UserContextId::parse("user-context-b").expect("user context id");
+        assert_eq!(tabs.last_focused_context(), default);
+        let first = TabId::new(1);
+        let second = TabId::new(2);
+        tabs.add_fixture(first);
+        tabs.create(second, other.clone(), None, false);
+        tabs.attach(second, super::TabTask::fixture(second))
+            .expect("a fixture tab is registered");
+        tabs.set_active(first).expect("a live tab activates");
+        assert_eq!(tabs.last_focused_context(), default);
+        tabs.set_active(second).expect("a live tab activates");
+        assert_eq!(tabs.last_focused_context(), other);
+        let window = tabs.window_id(&other);
+        assert_eq!(tabs.remove_window(window), Some(other));
+        assert_eq!(
+            tabs.last_focused_context(),
+            default,
+            "a removed window is no longer current"
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName

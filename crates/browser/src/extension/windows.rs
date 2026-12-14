@@ -246,13 +246,14 @@ impl WindowsService<'_> {
     }
 
     fn caller_context(&self, caller: &ExtensionCaller) -> UserContextId {
-        caller
-            .tab
-            .map_or_else(UserContextId::default_context, |tab| {
+        caller.tab.map_or_else(
+            || self.registry.last_focused_context(),
+            |tab| {
                 let tab = TabId::new(tab);
                 let tab = self.browser.extension_popup_tied_tab(tab).unwrap_or(tab);
                 self.registry.user_context(tab)
-            })
+            },
+        )
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#property-WINDOW_ID_CURRENT — the renderer cannot know the caller's window, so the browser resolves it here for every method.
