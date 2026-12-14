@@ -1301,11 +1301,13 @@ pub(crate) struct NavigationInitiator {
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
-fn document_referrer(initiator: &NavigationInitiator) -> Option<Url> {
-    if initiator.referrer_policy == net::ReferrerPolicy::NoReferrer {
-        return None;
-    }
-    initiator.referrer.clone()
+// https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
+fn document_referrer(initiator: &NavigationInitiator, url: &Url) -> Option<Url> {
+    let referrer = net::Referrer::Client(net::ReferrerClient {
+        origin: initiator.origin.clone(),
+        url: initiator.referrer.clone()?,
+    });
+    net::determine_referrer(initiator.referrer_policy, &referrer, url)
 }
 
 struct ActiveNavigation {
@@ -2656,11 +2658,7 @@ impl Tab {
             return;
         }
         let url = self.nav.as_ref().map(|nav| nav.url.as_url().clone());
-        let referrer = self
-            .nav
-            .as_ref()
-            .and_then(|nav| nav.initiator.as_ref())
-            .and_then(document_referrer);
+        let initiator = self.nav.as_ref().and_then(|nav| nav.initiator.clone());
         self.dial_cancel = None;
         self.dial_guard = None;
         self.nav = None;
@@ -2697,7 +2695,9 @@ impl Tab {
         match result {
             Ok(mut outcome) => {
                 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
-                outcome.head.referrer = referrer;
+                outcome.head.referrer = initiator
+                    .as_ref()
+                    .and_then(|initiator| document_referrer(initiator, &outcome.final_url));
                 self.handle_navigation_ok(outcome).await;
             }
             Err(failure) => self.handle_navigation_err(url.as_ref(), &failure).await,
@@ -5211,15 +5211,43 @@ mod tests {
     use url::Url;
 
     use super::{
-        MainNavigationReports, TabError, TabEvent, TabId, TabTask, frame_document_origin,
-        frame_url_can_be_rewritten, main_navigation_claim, same_document, seed_child_navigable,
-        unmounted_document_origin,
+        MainNavigationReports, NavigationInitiator, TabError, TabEvent, TabId, TabTask,
+        document_referrer, frame_document_origin, frame_url_can_be_rewritten,
+        main_navigation_claim, same_document, seed_child_navigable, unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
     use crate::navigable::NavigableUrl;
     use crate::site::Site;
     use renderer::{EntryId, FrameId, FrameKind, SandboxFlags};
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    #[test]
+    fn document_referrer_follows_the_referrer_policy() {
+        let source = Url::parse("https://a.test/private/path?q=1").expect("source URL");
+        let initiator = |referrer_policy| NavigationInitiator {
+            origin: source.origin(),
+            referrer: Some(source.clone()),
+            referrer_policy,
+            secure_context: true,
+            user_activated: true,
+        };
+        let same_site = Url::parse("https://a.test/next").expect("same-origin URL");
+        let cross_site = Url::parse("https://b.test/next").expect("cross-origin URL");
+        let default = initiator(net::ReferrerPolicy::default());
+        assert_eq!(
+            document_referrer(&default, &same_site).map(String::from),
+            Some("https://a.test/private/path?q=1".to_owned())
+        );
+        assert_eq!(
+            document_referrer(&default, &cross_site).map(String::from),
+            Some("https://a.test/".to_owned())
+        );
+        assert_eq!(
+            document_referrer(&initiator(net::ReferrerPolicy::NoReferrer), &same_site),
+            None
+        );
+    }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag

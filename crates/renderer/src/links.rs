@@ -5,9 +5,7 @@ use crate::dom::tree::{attr, is_html_element};
 
 // https://infra.spec.whatwg.org/#ascii-tab-or-newline
 fn contains_ascii_tab_or_newline(value: &str) -> bool {
-    value
-        .chars()
-        .any(|c| matches!(c, '\t' | '\n' | '\u{000C}' | '\r'))
+    value.chars().any(|c| matches!(c, '\t' | '\n' | '\r'))
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#get-an-element's-target
@@ -142,11 +140,12 @@ mod tests {
     // https://html.spec.whatwg.org/multipage/semantics.html#get-an-element's-target — a target with a tab, newline and "<" can smuggle dangling markup, so it is reset
     #[test]
     fn a_target_that_can_smuggle_dangling_markup_is_reset() {
-        for value in ["\n<x", "\r<x", "\t<x", "\u{000C}<x"] {
+        for value in ["\n<x", "\r<x", "\t<x"] {
             assert_eq!(resolve_target(Some(value), None), "_blank");
             assert_eq!(resolve_target(None, Some(value)), "_blank");
         }
         assert_eq!(resolve_target(Some("<x"), None), "<x");
+        assert_eq!(resolve_target(Some("\u{000C}<x"), None), "\u{000C}<x");
         assert_eq!(resolve_target(Some("\n x"), None), "\n x");
         assert_eq!(resolve_target(Some("\n<x"), Some("named")), "_blank");
     }
