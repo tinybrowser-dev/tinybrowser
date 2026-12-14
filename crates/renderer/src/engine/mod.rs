@@ -3327,7 +3327,7 @@ impl Engine {
                         .frame_for_container(*container)
                         .map(|frame| (frame, Some(*container))),
                     NavigationTarget::Frame(frame) => tree
-                        .contains(*frame)
+                        .is_alive(*frame)
                         .then(|| (*frame, tree.container(*frame))),
                     NavigationTarget::Target(target) => tree
                         .choose_navigable(target, queued_on)
