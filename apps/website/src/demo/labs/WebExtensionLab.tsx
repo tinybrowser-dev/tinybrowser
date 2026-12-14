@@ -4,11 +4,8 @@ import * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import type { BrowserExtension, BrowserTab, InputEvent, OpenedTab } from "@tinybrowser/wasm"
 
-import { UBOL_VERSION } from "@/lib/ubol"
-
 import type { ubolAtom } from "../browser-runtime"
 import { WEBDRIVER_KEYS, canvasPoint, formatError, inputModifiers, safeRead } from "../engine"
-import { hopsAtom } from "../hops"
 import type { DemoContext } from "../panels/context"
 import { setCanvasScale } from "../scale"
 
@@ -48,30 +45,17 @@ function installedExtension(
 export function WebExtensionControls(props: { ctx: DemoContext; ubol: typeof ubolAtom }) {
   const ubol = useAtomValue(() => props.ubol)
   const setEnabled = useAtomSet(() => props.ubol, { mode: "promise" })
-  const hops = useAtomValue(() => hopsAtom)
 
   const enabled = (): boolean => installedExtension(ubol()) !== null
 
-  const status = (): string => {
+  const installError = (): string | null => {
     const result = ubol()
-    if (result.waiting) return "Installing…"
+    if (result.waiting) return null
     return AsyncResult.match(result, {
-      onInitial: () => "Not installed",
+      onInitial: () => null,
       onFailure: (failure) => `Install failed: ${Cause.pretty(failure.cause)}`,
-      onSuccess: (success) =>
-        success.value === null || success.value.isUninstalled()
-          ? "Off: the extension is uninstalled"
-          : `On: ${success.value.name} ${success.value.version}`,
+      onSuccess: () => null,
     })
-  }
-
-  const pageRequests = (): number => {
-    const tab = props.ctx.tab()
-    if (tab === null) return 0
-    const owner = Number(tab.owner())
-    let count = 0
-    for (const hop of hops().values()) if (hop.owner === owner) count += 1
-    return count
   }
 
   async function apply(next: boolean): Promise<void> {
@@ -104,10 +88,9 @@ export function WebExtensionControls(props: { ctx: DemoContext; ubol: typeof ubo
           Reload the page
         </button>
       </div>
+      <Show when={installError()}>{(message) => <p class="lab-note">{message()}</p>}</Show>
       <p class="lab-note">
-        {status()}. {pageRequests()} requests on this page. The real uBlock Origin Lite{" "}
-        {UBOL_VERSION} runs inside the WebAssembly engine with its own rulesets, service worker,
-        storage and pages. The element zapper and picker don't work yet (
+        The element zapper and picker don't work yet (
         <a href="https://github.com/tinybrowser-dev/tinybrowser/issues/697">#697</a>).
       </p>
     </div>
@@ -396,9 +379,7 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
       <div class="lab-ext-box" ref={(el) => (boxEl = el)}>
         <Show
           when={extension() !== null}
-          fallback={
-            <p class="lab-note">uBlock Origin Lite is off. Turn it on to open its pages.</p>
-          }
+          fallback={<p class="lab-note">uBlock Origin Lite is off.</p>}
         >
           <canvas
             ref={(el) => (canvasEl = el)}
