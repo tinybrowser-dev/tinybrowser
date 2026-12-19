@@ -275,3 +275,30 @@ pub(crate) async fn unsubscribe(
     }
     Ok(EmptyResult::default())
 }
+
+#[cfg(test)]
+mod tests {
+    use bidi_protocol::FromValue as _;
+    use bidi_protocol::session::UnsubscribeParameters;
+    use serde_json::json;
+
+    #[test]
+    fn unsubscribe_prefers_subscriptions_over_events_and_contexts() {
+        let parsed = UnsubscribeParameters::from_value(&json!({
+            "subscriptions": ["sub-1"],
+            "events": ["log.entryAdded"],
+            "contexts": ["ctx-1"],
+        }))
+        .expect("unsubscribe parameters should parse");
+
+        match parsed {
+            UnsubscribeParameters::UnsubscribeByIdRequest(request) => {
+                assert_eq!(request.subscriptions.as_slice().len(), 1);
+                assert_eq!(request.subscriptions.as_slice()[0].0, "sub-1");
+            }
+            UnsubscribeParameters::UnsubscribeByAttributesRequest(_) => {
+                panic!("expected UnsubscribeByIdRequest when subscriptions is present");
+            }
+        }
+    }
+}

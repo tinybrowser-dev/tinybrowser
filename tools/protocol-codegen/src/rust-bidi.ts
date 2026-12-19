@@ -714,6 +714,11 @@ function derives(traits: ReadonlyArray<string>): string {
 // https://www.rfc-editor.org/rfc/rfc8610#section-3.5.1 — a map without \`* text => any\` is closed; the engine ignores unknown keys like Chromium and Firefox, except in the maps WPT checks as closed (emulation/set_media_features_override/invalid.py)
 const CLOSED_MAPS: ReadonlySet<string> = new Set(["emulation.MediaFeatures"])
 
+// https://w3c.github.io/webdriver-bidi/#command-session-unsubscribe — "subscriptions" takes precedence over "events" and "contexts" even though CDDL lists UnsubscribeByAttributesRequest first
+const UNION_PRECEDENCE: ReadonlyMap<string, ReadonlyArray<string>> = new Map([
+  ["session.UnsubscribeParameters", ["UnsubscribeByIdRequest"]],
+])
+
 function emitItem(model: Model, key: string, item: Item, directions: Directions): string {
   const docs = `/// <${link(item.cddl.split("#")[0] ?? item.cddl)}> — \`${item.cddl}\`\n`
   const from = item.module
@@ -956,8 +961,19 @@ function emitUnion(model: Model, item: Item, body: UnionItem, docs: string, want
         .join("")
       dispatch = `        match (${presence}) {\n${arms}            _ => Err(crate::err(${rustString(`invalid ${item.rustName}`)})),\n        }\n`
     } else if (keys !== undefined) {
-      const arms = typed
-        .map((variant, index) => `        if value.get(${rustString(keys[index] ?? "")}).is_some() {\n            return crate::FromValue::from_value(value).map(Self::${variant.name});\n        }\n`)
+      const preferred = UNION_PRECEDENCE.get(item.cddl) ?? []
+      const ordered = typed
+        .map((variant, index) => ({ variant, key: keys[index] ?? "" }))
+        .sort((a, b) => {
+          const ai = preferred.indexOf(a.variant.name)
+          const bi = preferred.indexOf(b.variant.name)
+          if (ai === -1 && bi === -1) return 0
+          if (ai === -1) return 1
+          if (bi === -1) return -1
+          return ai - bi
+        })
+      const arms = ordered
+        .map(({ variant, key }) => `        if value.get(${rustString(key)}).is_some() {\n            return crate::FromValue::from_value(value).map(Self::${variant.name});\n        }\n`)
         .join("")
       dispatch = `${arms}        Err(crate::err(${rustString(`invalid ${item.rustName}`)}))\n`
     } else if (typed.length === 0) {

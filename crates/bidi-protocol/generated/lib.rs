@@ -11860,11 +11860,11 @@ pub mod session {
 
     impl crate::FromValue for UnsubscribeParameters {
         fn from_value(value: &serde_json::Value) -> core::result::Result<Self, crate::ParseError> {
-            if value.get("events").is_some() {
-                return crate::FromValue::from_value(value).map(Self::UnsubscribeByAttributesRequest);
-            }
             if value.get("subscriptions").is_some() {
                 return crate::FromValue::from_value(value).map(Self::UnsubscribeByIdRequest);
+            }
+            if value.get("events").is_some() {
+                return crate::FromValue::from_value(value).map(Self::UnsubscribeByAttributesRequest);
             }
             Err(crate::err("invalid UnsubscribeParameters"))
         }
