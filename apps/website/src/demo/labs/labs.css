@@ -281,19 +281,16 @@
 }
 
 .lab-snap-primary {
-  border: 1px solid var(--fg-0);
-  background: var(--bg-2);
   color: var(--fg-0);
-  font-family: var(--font-mono);
   font-weight: 600;
-  padding: 3px 12px;
-  text-decoration: none;
 }
 
-.lab-snap-primary:hover:not(:disabled) {
-  background: var(--bg-1);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+.lab-snap-secondary .demo-action {
+  color: var(--fg-1);
+}
+
+.lab-snap-secondary .demo-action:hover:not(:disabled) {
+  color: var(--fg-0);
 }
 
 .lab-snap-secondary {
@@ -366,20 +363,28 @@
 
 .lab-snap-promote,
 .lab-snap-close {
-  border: 1px solid var(--fg-2);
-  background: var(--bg-1);
+  padding: 0;
+  border: 0;
+  background: none;
   color: var(--fg-0);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  padding: 2px 8px;
+  line-height: 1.5;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+  text-decoration-color: color-mix(in oklab, currentcolor 40%, transparent);
   cursor: pointer;
+}
+
+.lab-snap-close {
+  color: var(--fg-1);
 }
 
 .lab-snap-promote:hover:not(:disabled),
 .lab-snap-close:hover:not(:disabled) {
-  background: var(--fg-0);
-  color: var(--bg-0);
-  border-color: var(--fg-0);
+  color: var(--fg-0);
+  text-decoration-color: currentcolor;
 }
 
 .lab-snap-promote:disabled {
