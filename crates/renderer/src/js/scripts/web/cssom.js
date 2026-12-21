@@ -1614,8 +1614,6 @@ let __tbCssomRuleAddress;
     writable: true, configurable: true,
   });
   // https://drafts.csswg.org/cssom-view/#dom-window-matchmedia
-  // https://drafts.csswg.org/mediaqueries-5/#mq-syntax
-  const __tbColorScheme = 'dark';
   const __tbSplitMedia = (text, separator) => {
     const parts = [];
     let current = '';
@@ -1635,124 +1633,7 @@ let __tbCssomRuleAddress;
     parts.push(current);
     return parts;
   };
-  const __tbPx = (raw) => {
-    const value = String(raw).trim().toLowerCase();
-    if (value.endsWith('px')) return Number(value.slice(0, -2));
-    if (value.endsWith('em')) return Number(value.slice(0, -2)) * 16;
-    return Number(value);
-  };
-  const __tbDppx = (raw) => {
-    const value = String(raw).trim().toLowerCase();
-    const number = Number.parseFloat(value);
-    if (!Number.isFinite(number)) return Number.NaN;
-    if (value === String(number)) return number;
-    if (value.endsWith('dppx') || value.endsWith('x')) return number;
-    if (value.endsWith('dpi')) return number / 96;
-    if (value.endsWith('dpcm')) return number / 2.54;
-    return Number.NaN;
-  };
-  const __tbFeature = (raw) => {
-    const inner = raw.trim().replace(/^\(/, '').replace(/\)$/, '').trim();
-    if (!inner) return 'unknown';
-    const colon = inner.indexOf(':');
-    const name = (colon < 0 ? inner : inner.slice(0, colon)).trim().toLowerCase();
-    const value = colon < 0 ? '' : inner.slice(colon + 1).trim().toLowerCase();
-    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
-    const overridden = host.__tbMatchMediaFeature(name, value);
-    if (overridden !== undefined) return overridden;
-    // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
-    const forcedColors = host.__tbEmulation().forcedColors;
-    if (name === 'prefers-color-scheme') {
-      if (value === '') return true;
-      // https://drafts.csswg.org/css-color-adjust-1/#forced-colors-mode
-      const scheme = forcedColors === null ? __tbColorScheme : forcedColors;
-      if (value === 'dark' || value === 'light') return value === scheme;
-      if (value === 'no-preference') return false;
-      return 'unknown';
-    }
-    // https://drafts.csswg.org/mediaqueries-5/#forced-colors
-    if (name === 'forced-colors') {
-      if (value === '') return forcedColors !== null;
-      if (value === 'active') return forcedColors !== null;
-      if (value === 'none') return forcedColors === null;
-      return 'unknown';
-    }
-    const width = Number(globalThis.innerWidth);
-    const height = Number(globalThis.innerHeight);
-    if (name === 'width' || name === 'min-width' || name === 'max-width') {
-      const px = __tbPx(value);
-      if (!Number.isFinite(px)) return 'unknown';
-      if (name === 'min-width') return width >= px;
-      if (name === 'max-width') return width <= px;
-      return width === px;
-    }
-    if (name === 'height' || name === 'min-height' || name === 'max-height') {
-      const px = __tbPx(value);
-      if (!Number.isFinite(px)) return 'unknown';
-      if (name === 'min-height') return height >= px;
-      if (name === 'max-height') return height <= px;
-      return height === px;
-    }
-    if (name === 'resolution' || name === 'min-resolution' || name === 'max-resolution') {
-      if (value === '') return true;
-      const asked = __tbDppx(value);
-      if (!Number.isFinite(asked) || asked < 0) return 'unknown';
-      const current = Number(globalThis.devicePixelRatio) || 1;
-      if (name === 'min-resolution') return current >= asked;
-      if (name === 'max-resolution') return current <= asked;
-      return Math.abs(current - asked) < 1e-9;
-    }
-    if (name.endsWith('device-pixel-ratio')) {
-      if (value === '') return true;
-      const asked = Number(value);
-      if (!Number.isFinite(asked) || asked < 0) return 'unknown';
-      const current = Number(globalThis.devicePixelRatio) || 1;
-      if (name.includes('min-')) return current >= asked;
-      if (name.includes('max-')) return current <= asked;
-      return Math.abs(current - asked) < 1e-9;
-    }
-    if (name === 'hover') {
-      if (value === '' || value === 'hover') return true;
-      if (value === 'none') return false;
-      return 'unknown';
-    }
-    if (name === 'pointer') {
-      if (value === '' || value === 'fine') return true;
-      if (value === 'coarse' || value === 'none') return false;
-      return 'unknown';
-    }
-    return 'unknown';
-  };
-  const __tbMediaQuery = (text) => {
-    text = String(text).trim().toLowerCase();
-    if (!text) return true;
-    let negated = false;
-    if (text.startsWith('only ')) text = text.slice(5).trim();
-    if (text.startsWith('not ')) {
-      negated = true;
-      text = text.slice(4).trim();
-    }
-    const parts = __tbSplitMedia(text, ' and ').map(part => part.trim()).filter(part => part);
-    let known = true;
-    let matches = true;
-    for (const part of parts) {
-      if (part.startsWith('(')) {
-        const feature = __tbFeature(part);
-        if (feature === 'unknown') {
-          known = false;
-          matches = false;
-        } else if (!feature) {
-          matches = false;
-        }
-      } else if (part !== 'all' && part !== 'screen') {
-        matches = false;
-      }
-    }
-    // https://drafts.csswg.org/mediaqueries-5/#error-handling
-    if (!known) return false;
-    return negated ? !matches : matches;
-  };
-  const __tbMediaQueryList = (text) => __tbSplitMedia(String(text), ',').some(__tbMediaQuery);
+  const __tbMediaQueryList = (text) => Boolean(host.__tbMatchMedia(String(text)));
   // https://drafts.csswg.org/cssom-view/#mediaquerylist
   const __tbMediaSlots = host.slots('MediaQueryList');
   const __tbMediaLists = [];

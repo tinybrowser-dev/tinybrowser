@@ -979,6 +979,7 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbNavigatorPlatform", 0, wrap_navigator_platform),
             ("__tbFullyActive", 0, wrap_fully_active),
             ("__tbEmulation", 0, wrap_emulation),
+            ("__tbMatchMedia", 1, wrap_match_media),
             ("__tbMatchMediaFeature", 2, wrap_match_media_feature),
             ("__tbMaxTouchPoints", 0, wrap_max_touch_points),
             ("__tb_deliver_mutations", 0, wrap_deliver_mutations),
@@ -1168,6 +1169,52 @@ fn device_pixel_ratio(ctx: Ctx<'_>) -> f64 {
             world.borrow().win().viewport.get().device_scale_factor
         })
         .get()
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-window-matchmedia
+// https://drafts.csswg.org/mediaqueries-5/#evaluating
+fn match_media(ctx: Ctx<'_>, query: String) -> bool {
+    let Ok(world) = world(&ctx) else {
+        return false;
+    };
+    let world = world.borrow();
+    let trimmed = query.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        && !inner.contains('(')
+        && !inner.contains(')')
+    {
+        let (name, value) = match inner.split_once(':') {
+            Some((name, value)) => (
+                name.trim().to_ascii_lowercase(),
+                value.trim().to_ascii_lowercase(),
+            ),
+            None => (inner.trim().to_ascii_lowercase(), String::new()),
+        };
+        let emulation = world.runtime.emulation.borrow();
+        if name == "forced-colors" {
+            return match value.as_str() {
+                "" | "active" => emulation.forced_colors.is_some(),
+                "none" => emulation.forced_colors.is_none(),
+                _ => false,
+            };
+        }
+        if !matches!(
+            name.as_str(),
+            "prefers-color-scheme"
+                | "prefers-contrast"
+                | "prefers-reduced-motion"
+                | "prefers-reduced-transparency"
+        ) && let Some(matched) = emulation.match_media_feature(&name, &value)
+        {
+            return matches!(matched, crate::protocol::MediaMatch::Matched);
+        }
+    }
+    let Some(mut parsed) = world.main_document_mut() else {
+        return false;
+    };
+    blitz_dom::parse_media_query(&query).matches(&mut parsed.document.base)
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
@@ -3577,6 +3624,7 @@ crate::js::host_fn::host_fn!(wrap_user_agent = user_agent(ctx) -> try String);
 crate::js::host_fn::host_fn!(wrap_navigator_platform = navigator_platform(ctx) -> try String);
 crate::js::host_fn::host_fn!(wrap_emulation = emulation(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_fully_active = fully_active(ctx) -> try bool);
+crate::js::host_fn::host_fn!(wrap_match_media = match_media(ctx, query: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_match_media_feature = match_media_feature(ctx, name: String, value: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_max_touch_points = max_touch_points(ctx) -> f64);
 crate::js::host_fn::host_fn!(wrap_viewport_size = viewport_size(ctx) -> Vec<f64>);
