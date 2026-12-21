@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 // https://w3c.github.io/webdriver/
 // https://w3c.github.io/webdriver-bidi/
 
