@@ -55,6 +55,34 @@ pub(crate) fn log_url(url: &Url) -> String {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TabId(u64);
 
+static NEXT_NAVIGATION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+// https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NavigationId(u64);
+
+impl NavigationId {
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub fn mint() -> Self {
+        Self(NEXT_NAVIGATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl fmt::Display for NavigationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GotoOutcome {
@@ -84,17 +112,20 @@ pub enum SameDocumentKind {
 pub enum TabEvent {
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
     DocumentCommitted {
+        navigation: NavigationId,
         url: String,
     },
     Navigated,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
     SameDocumentNavigation {
+        navigation: NavigationId,
         frame: FrameId,
         url: String,
         kind: SameDocumentKind,
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     NavigationStarted {
+        navigation: NavigationId,
         url: String,
         replace: bool,
         pending: bool,
@@ -117,15 +148,18 @@ pub enum TabEvent {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     NavigationBegan {
+        navigation: NavigationId,
         frame: FrameId,
         url: String,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-requestWillBeSent
     NavigationRequested {
+        navigation: NavigationId,
         url: String,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-responseReceived
     NavigationResponded {
+        navigation: NavigationId,
         status: u16,
         status_text: String,
         url: String,
@@ -1396,6 +1430,7 @@ fn document_referrer(initiator: &NavigationInitiator, url: &Url) -> Option<Url> 
 }
 
 struct ActiveNavigation {
+    id: NavigationId,
     url: NavigableUrl,
     navigation: renderer::NavigationPayload,
     initiator: Option<NavigationInitiator>,
@@ -1892,6 +1927,7 @@ impl Tab {
         let epoch = self.nav_epoch;
         self.navigation_failed = false;
         self.nav = Some(ActiveNavigation {
+            id: NavigationId::mint(),
             url,
             navigation,
             initiator,
@@ -1911,7 +1947,9 @@ impl Tab {
                 return Err(TabError::InvalidUrl { spec: request.url });
             }
             Err(ResolveUrlError::Unsupported(url)) => {
+                let navigation = NavigationId::mint();
                 self.record_event(TabEvent::NavigationBegan {
+                    navigation,
                     frame: FrameId::MAIN,
                     url: url.to_string(),
                 })
@@ -1937,7 +1975,9 @@ impl Tab {
                     .main_navigation_reports
                     .page_navigation_began(url.as_str());
             if !reported {
+                let navigation = NavigationId::mint();
                 self.record_event(TabEvent::NavigationBegan {
+                    navigation,
                     frame: FrameId::MAIN,
                     url: url.to_string(),
                 })
@@ -2124,7 +2164,9 @@ impl Tab {
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted
     async fn record_commit(&self, url: &Url) {
+        let navigation = self.nav.as_ref().map_or_else(NavigationId::mint, |n| n.id);
         self.record_event(TabEvent::DocumentCommitted {
+            navigation,
             url: url.to_string(),
         })
         .await;
@@ -2442,7 +2484,9 @@ impl Tab {
 
     async fn run_data_navigation(&mut self, url: NavigableUrl, began: bool) {
         if !began {
+            let navigation = NavigationId::mint();
             self.record_event(TabEvent::NavigationBegan {
+                navigation,
                 frame: FrameId::MAIN,
                 url: url.to_string(),
             })
@@ -2765,8 +2809,10 @@ impl Tab {
             nav.submitted = true;
             nav.began = true;
         }
+        let navigation = self.nav.as_ref().map_or_else(NavigationId::mint, |n| n.id);
         if !began {
             self.record_event(TabEvent::NavigationBegan {
+                navigation,
                 frame: FrameId::MAIN,
                 url: url.to_string(),
             })
@@ -2776,6 +2822,7 @@ impl Tab {
             .events
             .notify(
                 TabEvent::NavigationRequested {
+                    navigation,
                     url: url.to_string(),
                 },
                 Queue::Data,
@@ -2797,6 +2844,7 @@ impl Tab {
         if !active {
             return;
         }
+        let nav_id = self.nav.as_ref().map(|nav| nav.id);
         let url = self.nav.as_ref().map(|nav| nav.url.as_url().clone());
         let initiator = self.nav.as_ref().and_then(|nav| nav.initiator.clone());
         self.dial_cancel = None;
@@ -2838,13 +2886,13 @@ impl Tab {
                 outcome.head.referrer = initiator
                     .as_ref()
                     .and_then(|initiator| document_referrer(initiator, &outcome.final_url));
-                self.handle_navigation_ok(outcome).await;
+                self.handle_navigation_ok(nav_id, outcome).await;
             }
             Err(failure) => self.handle_navigation_err(url.as_ref(), &failure).await,
         }
     }
 
-    async fn handle_navigation_ok(&mut self, outcome: NavOutcome) {
+    async fn handle_navigation_ok(&mut self, nav_id: Option<NavigationId>, outcome: NavOutcome) {
         let status = outcome.status;
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
         if status == 204 || status == 205 {
@@ -2895,7 +2943,9 @@ impl Tab {
                     .response_completed(req_meta, &resp_meta, body.len());
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-responseReceived
+            let navigation = nav_id.unwrap_or_else(NavigationId::mint);
             self.record_event(TabEvent::NavigationResponded {
+                navigation,
                 status,
                 status_text,
                 url,
@@ -3088,12 +3138,15 @@ impl Tab {
         else {
             return;
         };
+        let navigation = NavigationId::mint();
         self.record_event(TabEvent::NavigationBegan {
+            navigation,
             frame,
             url: url.to_string(),
         })
         .await;
         self.record_event(TabEvent::NavigationStarted {
+            navigation,
             url: url.to_string(),
             replace,
             pending,
@@ -3216,7 +3269,9 @@ impl Tab {
         };
         let url = url.to_string();
         if !self.main_navigation_reports.report(&url) {
+            let navigation = NavigationId::mint();
             self.record_event(TabEvent::NavigationBegan {
+                navigation,
                 frame: FrameId::MAIN,
                 url,
             })
@@ -3668,7 +3723,9 @@ impl Tab {
             logging::debug!(target: "browser::tab", "child frame url skipped: {error}");
             return;
         }
+        let navigation = NavigationId::mint();
         self.record_event(TabEvent::SameDocumentNavigation {
+            navigation,
             frame,
             url: url.to_string(),
             kind,
@@ -3844,7 +3901,9 @@ impl Tab {
                 {
                     self.tabs.set_main_url(self.id, url.to_string())?;
                     self.document_url = url.as_url().clone();
+                    let navigation = NavigationId::mint();
                     self.record_event(TabEvent::SameDocumentNavigation {
+                        navigation,
                         frame: FrameId::MAIN,
                         url: url.to_string(),
                         kind: SameDocumentKind::Traversal,
@@ -3923,7 +3982,9 @@ impl Tab {
                     ..self.current_tab_state()
                 };
                 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+                let navigation = NavigationId::mint();
                 self.record_event(TabEvent::NavigationBegan {
+                    navigation,
                     frame: FrameId::MAIN,
                     url: url.to_string(),
                 })
@@ -3945,7 +4006,9 @@ impl Tab {
         };
         self.history.discard_pending(frame);
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+        let navigation = NavigationId::mint();
         self.record_event(TabEvent::NavigationBegan {
+            navigation,
             frame,
             url: url.to_string(),
         })
@@ -4010,6 +4073,7 @@ impl Tab {
             TabEvent::NavigationBegan {
                 frame: FrameId::MAIN,
                 url,
+                ..
             } => {
                 let _ = self.tabs.begin_navigation(self.id, url);
             }

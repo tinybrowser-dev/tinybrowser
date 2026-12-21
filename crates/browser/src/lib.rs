@@ -39,8 +39,8 @@ pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub use ::extensions::DetachReason;
 pub use ::extensions::{ExtensionId, MatchPattern, Permission};
 pub use actor::{
-    ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, SameDocumentKind,
-    TabEvent, TabHandle, TabId, TabTargetInfo,
+    ExecuteScriptOptions, GotoOutcome, NavigationFailure, NavigationId, RunUntilJsTrueOptions,
+    SameDocumentKind, TabEvent, TabHandle, TabId, TabTargetInfo,
 };
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{

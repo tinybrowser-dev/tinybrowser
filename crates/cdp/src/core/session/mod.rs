@@ -72,9 +72,8 @@ pub struct Session {
     compiled_script_order: VecDeque<String>,
     next_script: u64,
     events: Vec<Value>,
-    loader_ids: HashMap<TabId, String>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent
-    current_loaders: HashMap<TabId, String>,
+    current_loaders: HashMap<TabId, browser::NavigationId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
     default_contexts: HashMap<TabId, protocol::runtime::ExecutionContextId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
@@ -95,7 +94,6 @@ pub struct Session {
     next_screencast: u64,
     response_bodies: HashMap<String, (TabId, Vec<u8>)>,
     response_body_order: VecDeque<String>,
-    next_loader: u64,
     next_context: i64,
 }
 
@@ -390,7 +388,6 @@ impl Session {
             compiled_script_order: VecDeque::new(),
             next_script: 1,
             events: Vec::new(),
-            loader_ids: HashMap::new(),
             current_loaders: HashMap::new(),
             default_contexts: HashMap::new(),
             frame_contexts: HashMap::new(),
@@ -405,7 +402,6 @@ impl Session {
             next_screencast: 0,
             response_bodies: HashMap::new(),
             response_body_order: VecDeque::new(),
-            next_loader: 1,
             next_context: 1000,
         }
     }
@@ -1103,10 +1099,8 @@ impl Session {
             TabEvent::Navigated
             | TabEvent::SameDocumentNavigation { .. }
             | TabEvent::NavigationStarted { .. }
-            | TabEvent::NavigationBegan { .. }
             | TabEvent::HistoryUpdated { .. }
             | TabEvent::HistoryTraversal { .. }
-            | TabEvent::DocumentCommitted { .. }
             | TabEvent::DocumentOpened
             | TabEvent::LoadStopped
             | TabEvent::NavigationFailed(_)
@@ -1149,24 +1143,12 @@ impl Session {
                 );
                 self.start_idle_detector(tab_id);
             }
-            TabEvent::NavigationRequested { url } => {
-                self.push_navigation_requested(&mut messages, tab_id, &url, timestamp, sess);
+            TabEvent::NavigationBegan { navigation, .. }
+            | TabEvent::DocumentCommitted { navigation, .. } => {
+                self.current_loaders.insert(tab_id, navigation);
             }
-            TabEvent::NavigationResponded {
-                status,
-                status_text,
-                url,
-                headers,
-                body,
-            } => {
-                let response = NavigationResponse {
-                    status,
-                    status_text,
-                    url,
-                    headers,
-                    body,
-                };
-                self.push_navigation_responded(&mut messages, tab_id, response, timestamp, sess);
+            TabEvent::NavigationRequested { .. } | TabEvent::NavigationResponded { .. } => {
+                self.push_navigation_event(&mut messages, tab_id, event, timestamp, sess);
             }
             TabEvent::Binding { name, payload, .. } => {
                 self.push_binding_called(&mut messages, tab_id, &name, &payload, sess);
@@ -1529,21 +1511,52 @@ impl Session {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-requestWillBeSent
+    fn push_navigation_event(
+        &mut self,
+        messages: &mut Vec<Value>,
+        tab: TabId,
+        event: TabEvent,
+        timestamp: f64,
+        session: Option<&str>,
+    ) {
+        match event {
+            TabEvent::NavigationRequested { navigation, url } => {
+                self.push_navigation_requested(messages, tab, navigation, &url, timestamp, session);
+            }
+            TabEvent::NavigationResponded {
+                navigation,
+                status,
+                status_text,
+                url,
+                headers,
+                body,
+            } => {
+                let response = NavigationResponse {
+                    status,
+                    status_text,
+                    url,
+                    headers,
+                    body,
+                };
+                self.push_navigation_responded(
+                    messages, tab, navigation, response, timestamp, session,
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn push_navigation_requested(
         &mut self,
         messages: &mut Vec<Value>,
         tab: TabId,
+        navigation: browser::NavigationId,
         url: &str,
         timestamp: f64,
         session: Option<&str>,
     ) {
-        let loader_id = if let Some(id) = self.loader_ids.get(&tab) {
-            id.clone()
-        } else {
-            let id = self.next_loader_id();
-            self.loader_ids.insert(tab, id.clone());
-            id
-        };
+        self.current_loaders.insert(tab, navigation);
+        let loader_id = navigation.to_string();
         push_event(
             messages,
             session,
@@ -1570,19 +1583,13 @@ impl Session {
         &mut self,
         messages: &mut Vec<Value>,
         tab: TabId,
+        navigation: browser::NavigationId,
         response: NavigationResponse,
         timestamp: f64,
         session: Option<&str>,
     ) {
-        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-responseReceived — a streamed document commits on open before its body finishes, moving its loader id to current_loaders before NavigationResponded arrives.
-        let Some(request_id) = self
-            .loader_ids
-            .get(&tab)
-            .or_else(|| self.current_loaders.get(&tab))
-            .cloned()
-        else {
-            return;
-        };
+        self.current_loaders.insert(tab, navigation);
+        let request_id = navigation.to_string();
         let encoded_len = response.body.len();
         let mime_type = browser::mime_from_headers(&response.headers);
         let charset = response_charset(&response.headers);
@@ -1682,16 +1689,7 @@ impl Session {
     fn current_loader(&self, tab: TabId) -> String {
         self.current_loaders
             .get(&tab)
-            .or_else(|| self.loader_ids.get(&tab))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame
-    fn next_loader_id(&mut self) -> String {
-        let id = format!("{}", self.next_loader);
-        self.next_loader = self.next_loader.saturating_add(1);
-        id
+            .map_or_default(ToString::to_string)
     }
 
     fn push_navigated(
@@ -1704,11 +1702,11 @@ impl Session {
         let tab_id = tab.id();
         let frame_id = tab_id.to_string();
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame
-        let loader_id = match self.loader_ids.remove(&tab_id) {
-            Some(id) => id,
-            None => self.next_loader_id(),
-        };
-        self.current_loaders.insert(tab_id, loader_id.clone());
+        let loader_id = self
+            .current_loaders
+            .entry(tab_id)
+            .or_insert_with(browser::NavigationId::mint)
+            .to_string();
         // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated
         self.frame_urls
             .insert((tab_id, FrameId::MAIN), url.to_owned());
@@ -2111,7 +2109,6 @@ impl Session {
             self.prompt_rx = None;
         }
         self.clear_fetch_intercepts(id);
-        self.loader_ids.remove(&id);
         self.current_loaders.remove(&id);
         self.default_contexts.remove(&id);
         self.frame_contexts.retain(|(owner, _), _| *owner != id);

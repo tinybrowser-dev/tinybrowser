@@ -51,7 +51,7 @@ impl NavigationState {
     ) -> Vec<WebNavigationApiEvent> {
         let process_id = super::renderer_process_id();
         match event {
-            TabEvent::NavigationBegan { frame, url } => {
+            TabEvent::NavigationBegan { frame, url, .. } => {
                 let (parent, parent_document_id) = if *frame == FrameId::MAIN {
                     (FrameId::MAIN, None)
                 } else {
@@ -166,7 +166,9 @@ impl NavigationState {
                     error: failure_name(*failure).to_owned(),
                 }]
             }
-            TabEvent::SameDocumentNavigation { frame, url, kind } => {
+            TabEvent::SameDocumentNavigation {
+                frame, url, kind, ..
+            } => {
                 self.ensure_url(tab, *frame, url);
                 let transition_qualifiers = match kind {
                     SameDocumentKind::Traversal => {
