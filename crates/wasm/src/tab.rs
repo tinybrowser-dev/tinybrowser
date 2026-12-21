@@ -490,14 +490,9 @@ impl GuestTab for TabBinding {
 
     fn dispatch_input(&self, event: InputEvent) -> Result<(), String> {
         self.ensure_open()?;
-        let script = input::action_script(&event)?;
-        runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
-            source: ScriptSource::BrowserStrict(&script),
-            timeout: None,
-        }))?
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        let events = input::input_events(&event)?;
+        runtime::drive_sync(self.handle.dispatch_input(FrameId::MAIN, events, None))?
+            .map_err(|error| error.to_string())
     }
 
     fn set_user_agent_override(&self, value: Option<WireIdentitySpec>) -> Result<(), String> {

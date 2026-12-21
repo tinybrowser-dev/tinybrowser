@@ -1,6 +1,5 @@
-use browser::{FrameId, TabHandle};
+use browser::{FrameId, InputEvent, PointerActionProps, TabHandle};
 use cdp_protocol::input as cdp;
-use serde_json::{Value, json};
 
 use crate::core::dispatch::{DispatchError, DispatchResult, Target, reply};
 
@@ -49,54 +48,59 @@ async fn mouse_event(
         cdp::MouseButton::Back => 3,
         cdp::MouseButton::Forward => 4,
     };
-    let modifiers = params.modifiers.unwrap_or(0);
-    let click_count = params.click_count.unwrap_or(1);
-    let item = match params.r#type {
-        cdp::DispatchMouseEventType::MouseWheel => {
-            return run_actions(
-                tab,
-                &[json!({"type": "wheel", "id": "wheel", "actions": [{
-                    "type": "scroll", "x": params.x, "y": params.y,
-                    "deltaX": params.delta_x.unwrap_or(0.0),
-                    "deltaY": params.delta_y.unwrap_or(0.0),
-                    "modifiers": modifiers,
-                }]})],
-            )
-            .await;
-        }
-        cdp::DispatchMouseEventType::MousePressed => json!({
-            "type": "pointerDown",
-            "x": params.x,
-            "y": params.y,
-            "button": button,
-            "clickCount": click_count,
-            "modifiers": modifiers,
-        }),
-        cdp::DispatchMouseEventType::MouseReleased => json!({
-            "type": "pointerUp",
-            "x": params.x,
-            "y": params.y,
-            "button": button,
-            "clickCount": click_count,
-            "modifiers": modifiers,
-        }),
-        cdp::DispatchMouseEventType::MouseMoved => json!({
-            "type": "pointerMove",
-            "origin": "viewport",
-            "x": params.x,
-            "y": params.y,
-            "modifiers": modifiers,
-        }),
+    let props = PointerActionProps {
+        modifiers: Some(unsigned(params.modifiers.unwrap_or(0), "modifiers")?),
+        ..PointerActionProps::default()
     };
-    run_actions(
-        tab,
-        &[json!({
-            "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
-            "actions": [item],
-        })],
-    )
-    .await
+    let click_count = Some(unsigned(params.click_count.unwrap_or(1), "clickCount")?);
+    let event = match params.r#type {
+        cdp::DispatchMouseEventType::MouseWheel => InputEvent::WheelScroll {
+            x: params.x,
+            y: params.y,
+            delta_x: params.delta_x.unwrap_or(0.0),
+            delta_y: params.delta_y.unwrap_or(0.0),
+        },
+        cdp::DispatchMouseEventType::MousePressed => InputEvent::PointerDown {
+            id: MOUSE.to_owned(),
+            pointer_type: Some(MOUSE.to_owned()),
+            button,
+            at: Some([params.x, params.y]),
+            click_count,
+            props,
+        },
+        cdp::DispatchMouseEventType::MouseReleased => InputEvent::PointerUp {
+            id: MOUSE.to_owned(),
+            pointer_type: Some(MOUSE.to_owned()),
+            button,
+            at: Some([params.x, params.y]),
+            click_count,
+            props,
+        },
+        cdp::DispatchMouseEventType::MouseMoved => InputEvent::PointerMove {
+            id: MOUSE.to_owned(),
+            pointer_type: Some(MOUSE.to_owned()),
+            x: params.x,
+            y: params.y,
+            props,
+        },
+    };
+    dispatch(tab, vec![event]).await
 }
+
+fn unsigned(value: i64, name: &str) -> Result<u32, DispatchError> {
+    u32::try_from(value).map_err(|_| DispatchError::InvalidParams(name.to_owned()))
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-emulateTouchFromMouseEvent — x and y are integers in CSS pixels.
+fn integer_coordinate(value: i64, name: &str) -> Result<f64, DispatchError> {
+    i32::try_from(value)
+        .map(f64::from)
+        .map_err(|_| DispatchError::InvalidParams(name.to_owned()))
+}
+
+const MOUSE: &str = "mouse";
+const TOUCH: &str = "touch";
+const KEYBOARD: &str = "keyboard";
 
 // https://w3c.github.io/webdriver/#keyboard-actions
 fn key_value<'a>(key: &'a str, text: &'a str, kind: cdp::DispatchKeyEventType) -> &'a str {
@@ -140,21 +144,22 @@ async fn key_event(
     if value.is_empty() {
         return Ok(());
     }
-    let kind = match params.r#type {
-        cdp::DispatchKeyEventType::KeyUp => "keyUp",
+    let modifiers = Some(unsigned(params.modifiers.unwrap_or(0), "modifiers")?);
+    let event = match params.r#type {
+        cdp::DispatchKeyEventType::KeyUp => InputEvent::KeyUp {
+            id: KEYBOARD.to_owned(),
+            value: value.to_owned(),
+            modifiers,
+        },
         cdp::DispatchKeyEventType::KeyDown
         | cdp::DispatchKeyEventType::RawKeyDown
-        | cdp::DispatchKeyEventType::Char => "keyDown",
+        | cdp::DispatchKeyEventType::Char => InputEvent::KeyDown {
+            id: KEYBOARD.to_owned(),
+            value: value.to_owned(),
+            modifiers,
+        },
     };
-    run_actions(
-        tab,
-        &[json!({"type": "key", "id": "keyboard", "actions": [{
-            "type": kind,
-            "value": value,
-            "modifiers": params.modifiers.unwrap_or(0),
-        }]})],
-    )
-    .await
+    dispatch(tab, vec![event]).await
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-insertText
@@ -162,11 +167,12 @@ async fn insert_text(tab: &TabHandle, params: &cdp::InsertTextParams) -> Result<
     if params.text.is_empty() {
         return Ok(());
     }
-    run_actions(
+    dispatch(
         tab,
-        &[json!({"type": "key", "id": "keyboard", "actions": [
-            {"type": "insertText", "value": params.text},
-        ]})],
+        vec![InputEvent::InsertText {
+            id: KEYBOARD.to_owned(),
+            value: params.text.clone(),
+        }],
     )
     .await
 }
@@ -179,26 +185,17 @@ async fn touch_event(
     let Some(point) = params.touch_points.first() else {
         return Ok(());
     };
-    let mut items =
-        vec![json!({"type": "pointerMove", "origin": "viewport", "x": point.x, "y": point.y})];
+    let mut events = vec![touch_move(point.x, point.y)];
     match params.r#type {
-        cdp::DispatchTouchEventType::TouchStart => {
-            items.push(json!({"type": "pointerDown", "button": 0}));
-        }
-        cdp::DispatchTouchEventType::TouchEnd => {
-            items.push(json!({"type": "pointerUp", "button": 0}));
-        }
-        cdp::DispatchTouchEventType::TouchCancel => items.push(json!({"type": "pointerCancel"})),
+        cdp::DispatchTouchEventType::TouchStart => events.push(touch_down()),
+        cdp::DispatchTouchEventType::TouchEnd => events.push(touch_up()),
+        cdp::DispatchTouchEventType::TouchCancel => events.push(InputEvent::PointerCancel {
+            id: TOUCH.to_owned(),
+            pointer_type: Some(TOUCH.to_owned()),
+        }),
         cdp::DispatchTouchEventType::TouchMove => {}
     }
-    run_actions(
-        tab,
-        &[json!({
-            "type": "pointer", "id": "touch", "parameters": {"pointerType": "touch"},
-            "actions": items,
-        })],
-    )
-    .await
+    dispatch(tab, events).await
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-emulateTouchFromMouseEvent
@@ -206,56 +203,54 @@ async fn emulate_touch_from_mouse(
     tab: &TabHandle,
     params: &cdp::EmulateTouchFromMouseEventParams,
 ) -> Result<(), DispatchError> {
-    let mut items =
-        vec![json!({"type": "pointerMove", "origin": "viewport", "x": params.x, "y": params.y})];
+    let mut events = vec![touch_move(
+        integer_coordinate(params.x, "x")?,
+        integer_coordinate(params.y, "y")?,
+    )];
     match params.r#type {
-        cdp::EmulateTouchFromMouseEventType::MousePressed => {
-            items.push(json!({"type": "pointerDown", "button": 0}));
-        }
-        cdp::EmulateTouchFromMouseEventType::MouseReleased => {
-            items.push(json!({"type": "pointerUp", "button": 0}));
-        }
+        cdp::EmulateTouchFromMouseEventType::MousePressed => events.push(touch_down()),
+        cdp::EmulateTouchFromMouseEventType::MouseReleased => events.push(touch_up()),
         cdp::EmulateTouchFromMouseEventType::MouseMoved
         | cdp::EmulateTouchFromMouseEventType::MouseWheel => {}
     }
-    run_actions(
-        tab,
-        &[json!({
-            "type": "pointer", "id": "touch", "parameters": {"pointerType": "touch"},
-            "actions": items,
-        })],
-    )
-    .await
+    dispatch(tab, events).await
+}
+
+fn touch_move(x: f64, y: f64) -> InputEvent {
+    InputEvent::PointerMove {
+        id: TOUCH.to_owned(),
+        pointer_type: Some(TOUCH.to_owned()),
+        x,
+        y,
+        props: PointerActionProps::default(),
+    }
+}
+
+fn touch_down() -> InputEvent {
+    InputEvent::PointerDown {
+        id: TOUCH.to_owned(),
+        pointer_type: Some(TOUCH.to_owned()),
+        button: 0,
+        at: None,
+        click_count: None,
+        props: PointerActionProps::default(),
+    }
+}
+
+fn touch_up() -> InputEvent {
+    InputEvent::PointerUp {
+        id: TOUCH.to_owned(),
+        pointer_type: Some(TOUCH.to_owned()),
+        button: 0,
+        at: None,
+        click_count: None,
+        props: PointerActionProps::default(),
+    }
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
-async fn run_actions(tab: &TabHandle, sources: &[Value]) -> Result<(), DispatchError> {
-    let mut entries = Vec::new();
-    for source in sources {
-        let meta = json!({
-            "type": source.get("type").cloned().unwrap_or(Value::Null),
-            "id": source.get("id").cloned().unwrap_or(Value::Null),
-            "parameters": source.get("parameters").cloned().unwrap_or(Value::Null),
-        });
-        for item in source
-            .get("actions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            entries.push(json!({ "source": &meta, "item": item }));
-        }
-    }
-    let script = format!(
-        "(function(){{return host.__tbWebDriverActionTick({}, null);}})()",
-        Value::Array(entries)
-    );
-    tab.execute_script(browser::ExecuteScriptOptions {
-        frame: FrameId::MAIN,
-        source: browser::ScriptSource::BrowserStrict(&script),
-        timeout: None,
-    })
-    .await
-    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-    Ok(())
+async fn dispatch(tab: &TabHandle, events: Vec<InputEvent>) -> Result<(), DispatchError> {
+    tab.dispatch_input(FrameId::MAIN, events, None)
+        .await
+        .map_err(|error| DispatchError::Failed(error.to_string()))
 }

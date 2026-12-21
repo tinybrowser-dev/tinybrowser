@@ -5331,26 +5331,24 @@ fn build_input_entry<'js>(
             id,
             pointer_type,
             button,
+            at,
+            click_count,
             props,
         } => {
             entry.set("source", pointer_source(ctx, id, pointer_type.as_deref())?)?;
-            let item = rquickjs::Object::new(ctx.clone())?;
-            item.set("type", "pointerDown")?;
-            item.set("button", *button)?;
-            apply_pointer_props(&item, props)?;
+            let item = pointer_button_item(ctx, "pointerDown", *button, *at, *click_count, props)?;
             entry.set("item", item)?;
         }
         crate::InputEvent::PointerUp {
             id,
             pointer_type,
             button,
+            at,
+            click_count,
             props,
         } => {
             entry.set("source", pointer_source(ctx, id, pointer_type.as_deref())?)?;
-            let item = rquickjs::Object::new(ctx.clone())?;
-            item.set("type", "pointerUp")?;
-            item.set("button", *button)?;
-            apply_pointer_props(&item, props)?;
+            let item = pointer_button_item(ctx, "pointerUp", *button, *at, *click_count, props)?;
             entry.set("item", item)?;
         }
         crate::InputEvent::PointerCancel { id, pointer_type } => {
@@ -5369,6 +5367,9 @@ fn build_input_entry<'js>(
             value,
             modifiers,
         } => set_key_entry(ctx, &entry, id, "keyUp", value, *modifiers)?,
+        crate::InputEvent::InsertText { id, value } => {
+            set_key_entry(ctx, &entry, id, "insertText", value, None)?;
+        }
         crate::InputEvent::WheelScroll {
             x,
             y,
@@ -5390,6 +5391,29 @@ fn build_input_entry<'js>(
         }
     }
     Ok(entry)
+}
+
+// https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
+fn pointer_button_item<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    kind: &str,
+    button: u32,
+    at: Option<[f64; 2]>,
+    click_count: Option<u32>,
+    props: &crate::PointerActionProps,
+) -> rquickjs::Result<rquickjs::Object<'js>> {
+    let item = rquickjs::Object::new(ctx.clone())?;
+    item.set("type", kind)?;
+    item.set("button", button)?;
+    if let Some([x, y]) = at {
+        item.set("x", x)?;
+        item.set("y", y)?;
+    }
+    if let Some(count) = click_count {
+        item.set("clickCount", count)?;
+    }
+    apply_pointer_props(&item, props)?;
+    Ok(item)
 }
 
 fn set_key_entry<'js>(

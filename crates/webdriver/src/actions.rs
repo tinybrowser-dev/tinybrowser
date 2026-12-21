@@ -332,12 +332,16 @@ async fn dispatch_tick(
                 id: source_id.to_owned(),
                 pointer_type,
                 button: item_u32(item, "button").unwrap_or(0),
+                at: None,
+                click_count: None,
                 props: pointer_props(item),
             }),
             "pointerUp" => immediate.push(InputEvent::PointerUp {
                 id: source_id.to_owned(),
                 pointer_type,
                 button: item_u32(item, "button").unwrap_or(0),
+                at: None,
+                click_count: None,
                 props: pointer_props(item),
             }),
             "pointerCancel" => immediate.push(InputEvent::PointerCancel {
