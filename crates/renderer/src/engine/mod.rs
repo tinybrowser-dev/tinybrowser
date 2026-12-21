@@ -1090,9 +1090,6 @@ impl Engine {
                     .map(str::to_owned),
             )
         };
-        if width.is_none() && height.is_none() {
-            return;
-        }
         let Some(document) = self.frames.get_mut(&child) else {
             return;
         };
@@ -1101,54 +1098,10 @@ impl Engine {
         let Some(mut parsed) = world.main_document_mut() else {
             return;
         };
-        let base = &mut parsed.document.base;
-        let Some(body) = base
-            .try_root_element()
-            .and_then(|html| {
-                html.children
-                    .iter()
-                    .filter_map(|id| base.get_node(*id))
-                    .find(|node| {
-                        node.data
-                            .is_element_with_tag_name(&markup5ever::local_name!("body"))
-                    })
-            })
-            .map(|body| body.id)
-        else {
-            return;
-        };
-        let has = |name: &str| {
-            base.get_node(body)
-                .is_some_and(|node| node.attr(markup5ever::LocalName::from(name)).is_some())
-        };
-        let set_width = width.is_some() && !has("marginwidth") && !has("leftmargin");
-        let set_height = height.is_some() && !has("marginheight") && !has("topmargin");
-        if !set_width && !set_height {
-            return;
-        }
-        let mut mutator = base.mutate();
-        if let (true, Some(value)) = (set_width, width) {
-            mutator.set_attribute(
-                body,
-                markup5ever::QualName::new(
-                    None,
-                    markup5ever::ns!(),
-                    markup5ever::LocalName::from("marginwidth"),
-                ),
-                &value,
-            );
-        }
-        if let (true, Some(value)) = (set_height, height) {
-            mutator.set_attribute(
-                body,
-                markup5ever::QualName::new(
-                    None,
-                    markup5ever::ns!(),
-                    markup5ever::LocalName::from("marginheight"),
-                ),
-                &value,
-            );
-        }
+        parsed
+            .document
+            .base
+            .set_frame_margins(width.as_deref(), height.as_deref());
     }
 
     fn frame_container_size(
@@ -7759,6 +7712,27 @@ mod paint_tests {
                 .eval_in(FrameId::MAIN, "String(window.inner.built === true)")
                 .expect("evaluate"),
             "true"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-page
+    #[test]
+    fn frame_margin_hints_apply_without_mutating_body_attributes() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><body>             <iframe id=a marginwidth=20 marginheight=12 srcdoc='<!doctype html><body>hi</body>'></iframe>             <iframe id=b marginwidth=20 marginheight=12 srcdoc='<!doctype html><body leftmargin=3 marginheight=5>hi</body>'></iframe>             </body>",
+        );
+        let _ready = engine.drain_ready();
+        let out = engine
+            .eval_in(
+                FrameId::MAIN,
+                "const read = (id) => {                   const doc = document.getElementById(id).contentDocument;                   const cs = doc.defaultView.getComputedStyle(doc.body);                   return [cs.marginLeft, cs.marginRight, cs.marginTop, cs.marginBottom, doc.body.hasAttribute('marginwidth'), doc.body.hasAttribute('marginheight')].join(',');                 };                 read('a') + '|' + read('b')",
+            )
+            .expect("evaluate");
+        assert_eq!(
+            out,
+            "20px,20px,12px,12px,false,false|3px,8px,5px,5px,false,true"
         );
     }
 }
