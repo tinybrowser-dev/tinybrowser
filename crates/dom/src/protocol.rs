@@ -500,12 +500,19 @@ pub enum BrowserEvent {
     },
 }
 
+// https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WorkerOwner {
+    Document(FrameId),
+    Worker(u64),
+}
+
 // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
 // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerStart {
     pub worker: u64,
-    pub owner: FrameId,
+    pub owner: WorkerOwner,
     pub url: String,
     pub shared: bool,
 }

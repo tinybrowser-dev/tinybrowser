@@ -503,12 +503,12 @@ impl Engine {
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     fn record_worker_started(&mut self, worker: WorkerId, owner: FrameId, url: &Url, shared: bool) {
         // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set — a nested worker inherits its parent worker's documents; a shared worker is owned by the document that constructed it.
-        let document = match owner.as_worker() {
+        let (document, owner) = match owner.as_worker() {
             Some(raw) => match self.worker_documents.get(&WorkerId::new(raw)) {
-                Some(&document) => document,
+                Some(&document) => (document, crate::protocol::WorkerOwner::Worker(raw)),
                 None => return,
             },
-            None => owner,
+            None => (owner, crate::protocol::WorkerOwner::Document(owner)),
         };
         if !self.frames.contains_key(&document) {
             return;
@@ -5244,12 +5244,13 @@ mod messaging_tests {
             panic!("the first worker event is its start");
         };
         assert_eq!(
-            frame, owner,
+            owner,
+            crate::protocol::WorkerOwner::Document(frame),
             "a dedicated worker's events belong to the creating document"
         );
         assert_eq!(
             owner,
-            FrameId::MAIN,
+            crate::protocol::WorkerOwner::Document(FrameId::MAIN),
             "the creating document owns the worker"
         );
         assert!(url.starts_with("blob:"), "the worker script URL: {url}");
