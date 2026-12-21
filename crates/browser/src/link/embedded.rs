@@ -15,7 +15,7 @@ use crate::prompt::PromptHandler;
 use crate::renderer_session::{HostClient, Session, SyncServiceHost};
 use crate::wire::{
     BrowserCall, FromRenderer, NetworkCall, RendererAssignmentId, RendererNotice, ServiceCall,
-    ServiceReply, ToRenderer,
+    ServicePayload, ToRenderer, service::{network, websocket},
 };
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — UA-defined: each embedded renderer is one OS thread with its own event loop and stack, so the cap bounds the stack and event-loop state the embedded carrier reserves.
@@ -172,7 +172,7 @@ struct EmbeddedClient {
     expose_gc: bool,
 }
 
-type Pending = Box<dyn FnOnce(Result<ServiceReply, exchange::Error>) + Send + 'static>;
+type Pending = Box<dyn FnOnce(Result<ServicePayload, exchange::Error>) + Send + 'static>;
 
 struct ClientInner {
     from_renderer: exchange::Sender<FromRenderer>,
@@ -184,7 +184,7 @@ struct ClientInner {
 }
 
 impl ClientInner {
-    fn deliver(&self, id: RequestId, body: ServiceReply) {
+    fn deliver(&self, id: RequestId, body: ServicePayload) {
         if let Some(callback) = lock(&self.pending).remove(&id) {
             callback(Ok(body));
         }
@@ -229,13 +229,13 @@ impl ClientInner {
 }
 
 impl HostClient for EmbeddedClient {
-    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
+    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload> {
         // https://websockets.spec.whatwg.org/#concept-websocket-establish — the dial spawns on the runtime that owns the network stack, so a worker's synchronous host call must take the renderer's asynchronous service path instead of running the dial on the worker thread.
         if matches!(call, ServiceCall::WebSocket(_)) {
             return self
                 .inner
                 .send_with(assignment, call, Box::new(|_| {}))
-                .map(|_| ServiceReply::Unit);
+                .map(|_| ServicePayload::reply::<websocket::Open>(&()));
         }
         self.inner.services.call(assignment, call)
     }
@@ -256,10 +256,11 @@ impl HostClient for EmbeddedClient {
     ) -> DialCancellation {
         let id = self.inner.send_with(
             assignment,
-            ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
-            Box::new(move |reply| match reply {
-                Ok(ServiceReply::Dial(outcome)) => completion(*outcome),
-                Ok(_) | Err(_) => completion(Err(DialFailure::Connect)),
+            ServiceCall::Network(NetworkCall::Dial(network::Dial(Box::new(request)))),
+            Box::new(move |reply| match reply.map(|payload| payload.decode::<network::Dial>()) {
+                Ok(Ok(Ok(outcome))) => completion(outcome),
+                Ok(Ok(Err(_))) => completion(Err(DialFailure::Cancelled)),
+                Ok(Err(_)) | Err(_) => completion(Err(DialFailure::Connect)),
             }),
         );
         let inner = Arc::clone(&self.inner);
@@ -267,7 +268,7 @@ impl HostClient for EmbeddedClient {
             if let Some(id) = id {
                 let _sent = inner.send_with(
                     assignment,
-                    ServiceCall::Network(NetworkCall::CancelDial { id }),
+                    ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial { id })),
                     Box::new(|_| {}),
                 );
             }
@@ -288,10 +289,14 @@ impl HostClient for EmbeddedClient {
         }
         match self.inner.services.call(
             assignment,
-            ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
+            ServiceCall::Network(NetworkCall::Dial(network::Dial(Box::new(request)))),
         ) {
-            Some(ServiceReply::Dial(outcome)) => *outcome,
-            Some(_) | None => Err(DialFailure::Connect),
+            Some(payload) => match payload.decode::<network::Dial>() {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => Err(DialFailure::Cancelled),
+                Err(_) => Err(DialFailure::Connect),
+            },
+            None => Err(DialFailure::Connect),
         }
     }
 
@@ -310,10 +315,14 @@ impl HostClient for EmbeddedClient {
             }
             return match self.inner.services.call(
                 assignment,
-                ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
+                ServiceCall::Network(NetworkCall::Dial(network::Dial(Box::new(request)))),
             ) {
-                Some(ServiceReply::Dial(outcome)) => *outcome,
-                Some(_) | None => Err(DialFailure::Connect),
+                Some(payload) => match payload.decode::<network::Dial>() {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(_)) => Err(DialFailure::Cancelled),
+                    Err(_) => Err(DialFailure::Connect),
+                },
+                None => Err(DialFailure::Connect),
             };
         }
         let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -524,7 +533,7 @@ mod tests {
     use crate::prompt::{PromptHandler, PromptRequest};
     use crate::renderer_session::SyncServiceHost;
     use crate::wire::{
-        Command, RendererAssignmentId, RendererCall, ServiceCall, ServiceReply, ToRenderer,
+        Command, RendererAssignmentId, RendererCall, ServiceCall, ServicePayload, ToRenderer,
     };
 
     const FALLBACK_FONT: &[u8] = include_bytes!(concat!(
@@ -650,7 +659,7 @@ mod tests {
             &self,
             _assignment: RendererAssignmentId,
             _call: ServiceCall,
-        ) -> Option<ServiceReply> {
+        ) -> Option<ServicePayload> {
             None
         }
 

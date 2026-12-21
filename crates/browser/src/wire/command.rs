@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use renderer::{EntryId, FrameId, RemoteValue, TabError};
 
 use super::RgbaSize;
+use super::payload::{self, ReplyMismatch};
 
 pub trait RendererRequest: Into<Command> {
     type Reply: Serialize + DeserializeOwned;
@@ -331,63 +332,25 @@ pub struct ReplyPayload(#[serde(with = "net::wire_bytes::vec_u8")] Vec<u8>);
 
 impl ReplyPayload {
     pub(crate) fn reply<R: RendererRequest>(result: &Result<R::Reply, TabError>) -> Self {
-        Self::encode(result)
+        Self(payload::encode(result))
     }
 
     pub(crate) fn unit(result: &Result<(), TabError>) -> Self {
-        Self::encode(result)
+        Self(payload::encode(result))
     }
 
     pub(crate) fn error(error: TabError) -> Self {
-        Self::encode(&Err::<(), TabError>(error))
-    }
-
-    fn encode<T: Serialize>(result: &Result<T, TabError>) -> Self {
-        match postcard::to_allocvec(result) {
-            Ok(bytes) => Self(bytes),
-            Err(error) => Self(
-                postcard::to_allocvec(&Err::<(), TabError>(TabError::ProtocolMismatch {
-                    message: format!("reply did not encode: {error}"),
-                }))
-                .unwrap_or_default(),
-            ),
-        }
+        Self(payload::encode(&Err::<(), TabError>(error)))
     }
 
     pub(crate) fn decode<R: RendererRequest>(
         &self,
     ) -> Result<Result<R::Reply, TabError>, ReplyMismatch> {
-        self.decode_as::<R::Reply>()
+        payload::decode(&self.0)
     }
 
     pub(crate) fn decode_unit(&self) -> Result<Result<(), TabError>, ReplyMismatch> {
-        self.decode_as::<()>()
-    }
-
-    fn decode_as<T: DeserializeOwned>(&self) -> Result<Result<T, TabError>, ReplyMismatch> {
-        let mismatch = |detail: String| ReplyMismatch {
-            message: format!(
-                "reply did not decode as {}: {detail}",
-                std::any::type_name::<T>()
-            ),
-        };
-        match postcard::take_from_bytes::<Result<T, TabError>>(&self.0) {
-            Ok((result, [])) => Ok(result),
-            Ok((_, trailing)) => Err(mismatch(format!("{} trailing bytes", trailing.len()))),
-            Err(error) => Err(mismatch(error.to_string())),
-        }
-    }
-}
-
-// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/bad_message.h — a reply that does not match its request is a renderer protocol violation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplyMismatch {
-    pub message: String,
-}
-
-impl From<ReplyMismatch> for TabError {
-    fn from(ReplyMismatch { message }: ReplyMismatch) -> Self {
-        Self::ProtocolMismatch { message }
+        payload::decode(&self.0)
     }
 }
 

@@ -2126,7 +2126,7 @@ impl ExtensionHost for NoExtensionHost {
 }
 
 // https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceWorkerOutcome {
     // https://w3c.github.io/ServiceWorker/#register-algorithm — step 5 — an identical registration resolves immediately.
     Registration(RegistrationSnapshot),

@@ -25,9 +25,12 @@ use crate::storage::SessionStorage;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall,
     NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply,
-    RendererRequest, ReplyMismatch, ReplyPayload, ResponseStart, ServiceCall, ServiceReply,
-    ServiceWorkerCall, ServiceWorkerNotice, ServiceWorkerReply, ServiceWorkerTarget, StorageCall,
-    WebSocketCall, WebSocketOpen, command,
+    RendererRequest, ReplyMismatch, ReplyPayload, ResponseStart, ServiceCall, ServicePayload,
+    ServiceWorkerCall, ServiceWorkerNotice, ServiceWorkerTarget, StorageCall, WebSocketCall,
+    command,
+    service::{
+        ContentScripts, Extension, browsing, messaging, network, storage, websocket, worker,
+    },
 };
 use ::extensions::{
     ActionApiCall, CssInjection, ExtensionApiCall, ExtensionApiReply, ExtensionContext,
@@ -946,22 +949,32 @@ async fn route_service_call(
         return Err(RendererViolation);
     };
     match call {
-        ServiceCall::Network(NetworkCall::Dial(request)) => {
+        ServiceCall::Network(NetworkCall::Dial(network::Dial(request))) => {
             return route_dial_call(context, id, assignment_id, &assignment, request);
         }
-        ServiceCall::Network(NetworkCall::DialRead { id: stream }) => {
+        ServiceCall::Network(NetworkCall::DialRead(network::DialRead { id: stream })) => {
             let result = assignment
                 .network
                 .read_stream(assignment_id, stream)
                 .await
                 .map(|chunk| chunk.map(BodyChunk::new));
-            send_reply(&context.responder, id, ServiceReply::StreamChunk(result)).await?;
+            send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<network::DialRead>(&result),
+            )
+            .await?;
         }
-        ServiceCall::Network(NetworkCall::CancelStream { id: stream }) => {
+        ServiceCall::Network(NetworkCall::CancelStream(network::CancelStream { id: stream })) => {
             assignment.network.cancel_stream(assignment_id, stream);
-            send_reply(&context.responder, id, ServiceReply::Unit).await?;
+            send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<network::CancelStream>(&()),
+            )
+            .await?;
         }
-        ServiceCall::Network(NetworkCall::CancelDial { id: target }) => {
+        ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial { id: target })) => {
             if let Some(dial) = context
                 .dials
                 .lock()
@@ -973,19 +986,24 @@ async fn route_service_call(
                 }
                 let _sent = dial.cancel.send(true);
             }
-            send_reply(&context.responder, id, ServiceReply::Unit).await?;
+            send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<network::CancelDial>(&()),
+            )
+            .await?;
         }
         ServiceCall::ServiceWorker(call) => {
             logging::trace!(target: "browser::service_worker", "async call {:?}", call);
             let reply = route_service_worker_call(context, &assignment, call)?;
-            send_reply(&context.responder, id, ServiceReply::ServiceWorker(reply)).await?;
+            send_reply(&context.responder, id, reply).await?;
         }
-        ServiceCall::Messaging(MessagingCall::BroadcastPost {
+        ServiceCall::Messaging(MessagingCall::BroadcastPost(messaging::BroadcastPost {
             origin,
             name,
             payload,
             channel,
-        }) => {
+        })) => {
             let origin = assignment
                 .storage_key(&context.tabs, &origin)
                 .ok_or(RendererViolation)?;
@@ -998,7 +1016,12 @@ async fn route_service_call(
                     payload,
                     source: (assignment_id, channel),
                 }));
-            send_reply(&context.responder, id, ServiceReply::Unit).await?;
+            send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<messaging::BroadcastPost>(&()),
+            )
+            .await?;
         }
         ServiceCall::Storage(call) => {
             return route_storage_call(context, assignment_id, &assignment, id, call).await;
@@ -1009,20 +1032,25 @@ async fn route_service_call(
         ServiceCall::WebSocket(call) => {
             return route_websocket_call(context, id, assignment_id, &assignment, call).await;
         }
-        ServiceCall::Extension {
+        ServiceCall::Extension(Extension {
             context: extension_context,
             frame,
             call,
-        } => {
+        }) => {
             let reply = context.extension_call(&assignment, extension_context, frame, call);
-            send_reply(&context.responder, id, ServiceReply::Extension(reply)).await?;
+            send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<Extension>(&reply),
+            )
+            .await?;
         }
-        ServiceCall::ContentScripts { frame, url } => {
+        ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
             let injections = context.document_content_scripts(&assignment, frame, &url);
             send_reply(
                 &context.responder,
                 id,
-                ServiceReply::ContentScripts(injections),
+                ServicePayload::reply::<ContentScripts>(&injections),
             )
             .await?;
         }
@@ -1330,27 +1358,27 @@ fn websocket_control(
     context: &ServiceContext,
     assignment: &Assignment,
     call: WebSocketCall,
-) -> Result<ServiceReply, RendererViolation> {
+) -> Result<ServicePayload, RendererViolation> {
     match call {
         WebSocketCall::Open(open) => {
             open_websocket(context, assignment, *open)?;
-            Ok(ServiceReply::Unit)
+            Ok(ServicePayload::reply::<websocket::Open>(&()))
         }
-        WebSocketCall::Send { id, payload } => {
+        WebSocketCall::Send(websocket::Send { id, payload }) => {
             let _sent = assignment
                 .websockets
                 .send(id, crate::websocket::SocketCommand::Send(payload));
-            Ok(ServiceReply::Unit)
+            Ok(ServicePayload::reply::<websocket::Send>(&()))
         }
-        WebSocketCall::Close { id, code, reason } => {
+        WebSocketCall::Close(websocket::Close { id, code, reason }) => {
             let _sent = assignment
                 .websockets
                 .send(id, crate::websocket::SocketCommand::Close { code, reason });
-            Ok(ServiceReply::Unit)
+            Ok(ServicePayload::reply::<websocket::Close>(&()))
         }
-        WebSocketCall::Cancel { id } => {
+        WebSocketCall::Cancel(websocket::Cancel { id }) => {
             let _removed = assignment.websockets.remove(id);
-            Ok(ServiceReply::Unit)
+            Ok(ServicePayload::reply::<websocket::Cancel>(&()))
         }
     }
 }
@@ -1359,7 +1387,7 @@ fn websocket_control(
 fn open_websocket(
     context: &ServiceContext,
     assignment: &Assignment,
-    open: WebSocketOpen,
+    open: websocket::Open,
 ) -> Result<(), RendererViolation> {
     let initiator = match assignment.site.authorize_origin(&open.initiator) {
         Some(initiator) => initiator,
@@ -1540,7 +1568,7 @@ fn route_dial_call(
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
         if responder
-            .reply(id, ServiceReply::Dial(Box::new(outcome)), Queue::Data)
+            .reply(id, ServicePayload::reply::<network::Dial>(&outcome), Queue::Data)
             .await
             .is_err()
         {
@@ -1870,7 +1898,7 @@ fn sync_window_open(
     target: renderer::TargetName,
     opener: renderer::OpenerPolicy,
     source: renderer::NavigationSource,
-) -> Option<ServiceReply> {
+) -> Option<ServicePayload> {
     let plan = plan_window_open(
         context,
         assignment,
@@ -1885,13 +1913,13 @@ fn sync_window_open(
     )
     .ok()?;
     match plan {
-        WindowOpenPlan::Refused => Some(ServiceReply::Window(None)),
+        WindowOpenPlan::Refused => Some(ServicePayload::reply::<browsing::WindowOpen>(&None)),
         WindowOpenPlan::Open(options) => {
             #[cfg(target_family = "wasm")]
             {
                 let window =
                     rt::local::block_on(open_browser_window(context, assignment, options)).ok()?;
-                Some(ServiceReply::OpenedWindow(window))
+                Some(ServicePayload::reply::<browsing::WindowOpen>(&window))
             }
             #[cfg(not(target_family = "wasm"))]
             {
@@ -1902,7 +1930,7 @@ fn sync_window_open(
                     without_task_budget(open_browser_window(context, assignment, options)),
                 )
                 .flatten();
-                Some(ServiceReply::OpenedWindow(window))
+                Some(ServicePayload::reply::<browsing::WindowOpen>(&window))
             }
         }
     }
@@ -1914,11 +1942,11 @@ fn sync_dial_read(
     authority: &Assignment,
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
-) -> ServiceReply {
+) -> ServicePayload {
     let result = rt::local::block_on(authority.network.read_stream(assignment, id))
         .unwrap_or(Err(renderer::DialFailure::Connect))
         .map(|chunk| chunk.map(BodyChunk::new));
-    ServiceReply::StreamChunk(result)
+    ServicePayload::reply::<network::DialRead>(&result)
 }
 
 // https://fetch.spec.whatwg.org/#concept-stream
@@ -1928,7 +1956,7 @@ fn sync_dial_read(
     authority: &Assignment,
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
-) -> ServiceReply {
+) -> ServicePayload {
     // https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body on its own thread while the browser runtime keeps the stream producer running, and a chunk may take arbitrarily long to arrive, so only the kill watch may end the wait.
     let result = block_on_host_call_until_killed(
         kill,
@@ -1936,7 +1964,7 @@ fn sync_dial_read(
     )
     .unwrap_or(Err(renderer::DialFailure::Timeout))
     .map(|chunk| chunk.map(BodyChunk::new));
-    ServiceReply::StreamChunk(result)
+    ServicePayload::reply::<network::DialRead>(&result)
 }
 
 // https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html — a host read blocks the renderer task, whose cooperative budget is never replenished inside a nested block_on, so the read must opt out or it starves on a ready channel.
@@ -2035,11 +2063,21 @@ impl WindowRouter<'_> {
         )?;
         match plan {
             WindowOpenPlan::Refused => {
-                send_reply(&context.responder, id, ServiceReply::Window(None)).await
+                send_reply(
+                    &context.responder,
+                    id,
+                    ServicePayload::reply::<browsing::WindowOpen>(&None),
+                )
+                .await
             }
             WindowOpenPlan::Open(options) => {
                 let window = open_browser_window(context, assignment, options).await;
-                send_reply(&context.responder, id, ServiceReply::OpenedWindow(window)).await
+                send_reply(
+                    &context.responder,
+                    id,
+                    ServicePayload::reply::<browsing::WindowOpen>(&window),
+                )
+                .await
             }
         }
     }
@@ -2061,7 +2099,12 @@ impl WindowRouter<'_> {
             return Err(RendererViolation);
         };
         let Some(target) = context.tabs.find_by_name(caller, &name) else {
-            return send_reply(&context.responder, id, ServiceReply::Window(None)).await;
+            return send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<browsing::NavigateNamed>(&None),
+            )
+            .await;
         };
         if let Some(url) = url.and_then(navigable_popup_url) {
             // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-navigation-browsing-context-flag
@@ -2085,7 +2128,12 @@ impl WindowRouter<'_> {
             }
         }
         let tab = target.window();
-        send_reply(&context.responder, id, ServiceReply::Window(Some(tab))).await
+        send_reply(
+            &context.responder,
+            id,
+            ServicePayload::reply::<browsing::NavigateNamed>(&Some(tab)),
+        )
+        .await
     }
 }
 
@@ -2100,13 +2148,13 @@ async fn route_window_call(
         return Err(RendererViolation);
     };
     match call {
-        BrowsingContextCall::WindowOpen {
+        BrowsingContextCall::WindowOpen(browsing::WindowOpen {
             url,
             payload,
             target,
             opener,
             source,
-        } => {
+        }) => {
             WindowRouter {
                 context,
                 assignment,
@@ -2115,7 +2163,7 @@ async fn route_window_call(
             .open(url, payload, target, opener, source)
             .await?;
         }
-        BrowsingContextCall::WindowName { change } => {
+        BrowsingContextCall::WindowName(browsing::WindowName { change }) => {
             // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
             match context.tabs.rename(tab, change) {
                 Ok(())
@@ -2124,15 +2172,20 @@ async fn route_window_call(
                     | crate::browser::RegistryError::TabClosed(_),
                 ) => {}
             }
-            send_reply(&context.responder, id, ServiceReply::Unit).await?;
+            send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<browsing::WindowName>(&()),
+            )
+            .await?;
         }
-        BrowsingContextCall::NavigateNamed {
+        BrowsingContextCall::NavigateNamed(browsing::NavigateNamed {
             name,
             url,
             payload,
             opener,
             source,
-        } => {
+        }) => {
             WindowRouter {
                 context,
                 assignment,
@@ -2141,44 +2194,54 @@ async fn route_window_call(
             .navigate(name, url, payload, opener, source)
             .await?;
         }
-        BrowsingContextCall::NavigateTopLevel {
+        BrowsingContextCall::NavigateTopLevel(browsing::NavigateTopLevel {
             url,
             source,
             payload,
-        } => {
+        }) => {
             route_navigate_top_level(context, assignment, id, url, source, payload).await?;
         }
-        BrowsingContextCall::FrameCreated {
+        BrowsingContextCall::FrameCreated(browsing::FrameCreated {
             frame,
             parent,
             kind,
             sandbox,
-        } => {
+        }) => {
             route_frame_created(context, assignment, id, frame, parent, kind, sandbox).await?;
         }
-        BrowsingContextCall::FrameDestroyed { frame } => {
+        BrowsingContextCall::FrameDestroyed(browsing::FrameDestroyed { frame }) => {
             route_frame_destroyed(context, assignment, id, frame).await?;
         }
-        BrowsingContextCall::WindowClose { window } => {
+        BrowsingContextCall::WindowClose(browsing::WindowClose { window }) => {
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-            send_reply(&context.responder, id, ServiceReply::Unit).await?;
+            send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<browsing::WindowClose>(&()),
+            )
+            .await?;
             if let Ok(target) = TabId::try_from(window) {
                 spawn_window_close(context.browser.clone(), context.tabs.clone(), tab, target);
             }
         }
-        BrowsingContextCall::Opener => {
+        BrowsingContextCall::Opener(_) => {
             let opener = context.tabs.opener(tab).map(TabId::window);
-            send_reply(&context.responder, id, ServiceReply::Window(opener)).await?;
+            send_reply(
+                &context.responder,
+                id,
+                ServicePayload::reply::<browsing::Opener>(&opener),
+            )
+            .await?;
         }
-        BrowsingContextCall::WindowMessage { window, message } => {
+        BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
             route_window_message(context, assignment, id, window, message).await?;
         }
-        BrowsingContextCall::UserPrompt {
+        BrowsingContextCall::UserPrompt(browsing::UserPrompt {
             frame,
             kind,
             message,
             default_value,
-        } => {
+        }) => {
             spawn_user_prompt(context, tab, id, frame, kind, message, default_value);
         }
     }
@@ -2202,7 +2265,12 @@ async fn route_window_message(
             .tabs
             .deliver(target, crate::actor::RemoteWindowMessage { message });
     }
-    send_reply(&context.responder, id, ServiceReply::Unit).await
+    send_reply(
+        &context.responder,
+        id,
+        ServicePayload::reply::<browsing::WindowMessage>(&()),
+    )
+    .await
 }
 
 async fn route_navigate_top_level(
@@ -2231,7 +2299,12 @@ async fn route_navigate_top_level(
             });
         }
     }
-    send_reply(&context.responder, id, ServiceReply::Unit).await
+    send_reply(
+        &context.responder,
+        id,
+        ServicePayload::reply::<browsing::NavigateTopLevel>(&()),
+    )
+    .await
 }
 
 fn spawn_user_prompt(
@@ -2253,7 +2326,7 @@ fn spawn_user_prompt(
             .open_prompt(tab, &user_context, frame, kind, message, default_value)
             .await;
         if responder
-            .reply(id, ServiceReply::Prompt(outcome), Queue::Data)
+            .reply(id, ServicePayload::reply::<browsing::UserPrompt>(&outcome), Queue::Data)
             .await
             .is_err()
         {
@@ -2285,7 +2358,12 @@ async fn route_frame_created(
             | crate::browser::RegistryError::TabClosed(_),
         ) => {}
     }
-    send_reply(&context.responder, id, ServiceReply::Unit).await
+    send_reply(
+        &context.responder,
+        id,
+        ServicePayload::reply::<browsing::FrameCreated>(&()),
+    )
+    .await
 }
 
 async fn route_frame_destroyed(
@@ -2305,7 +2383,12 @@ async fn route_frame_destroyed(
             | crate::browser::RegistryError::TabClosed(_),
         ) => {}
     }
-    send_reply(&context.responder, id, ServiceReply::Unit).await
+    send_reply(
+        &context.responder,
+        id,
+        ServicePayload::reply::<browsing::FrameDestroyed>(&()),
+    )
+    .await
 }
 
 struct StorageRouter<'a> {
@@ -2315,85 +2398,85 @@ struct StorageRouter<'a> {
 }
 
 impl StorageRouter<'_> {
-    fn route(&self, call: StorageCall) -> Result<ServiceReply, RendererViolation> {
+    fn route(&self, call: StorageCall) -> Result<ServicePayload, RendererViolation> {
         match call {
-            StorageCall::Get { kind, origin, key } => {
+            StorageCall::Get(storage::Get { kind, origin, key }) => {
                 let origin = self.key(&origin)?;
                 Ok(self.get(kind, &origin, &key))
             }
-            StorageCall::Keys { kind, origin } => {
+            StorageCall::Keys(storage::Keys { kind, origin }) => {
                 let origin = self.key(&origin)?;
                 Ok(self.keys(kind, &origin))
             }
-            StorageCall::Set {
+            StorageCall::Set(storage::Set {
                 kind,
                 origin,
                 url,
                 key,
                 value,
                 source,
-            } => {
+            }) => {
                 let origin = self.key(&origin)?;
                 self.set(kind, &origin, &url, &key, &value, source)
             }
-            StorageCall::Remove {
+            StorageCall::Remove(storage::Remove {
                 kind,
                 origin,
                 url,
                 key,
                 source,
-            } => {
+            }) => {
                 let origin = self.key(&origin)?;
                 self.remove(kind, &origin, &url, &key, source)
             }
-            StorageCall::Clear {
+            StorageCall::Clear(storage::Clear {
                 kind,
                 origin,
                 url,
                 source,
-            } => {
+            }) => {
                 let origin = self.key(&origin)?;
                 self.clear(kind, &origin, &url, source)
             }
-            StorageCall::RemoteSessionGet {
+            StorageCall::RemoteSessionGet(storage::RemoteSessionGet {
                 window,
                 origin,
                 key,
-            } => {
+            }) => {
                 let origin = self.key(&origin)?;
                 Ok(self.remote_session_get(window, &origin, &key))
             }
-            StorageCall::CookieGet {
+            StorageCall::CookieGet(storage::CookieGet {
                 url,
                 partition_key: _,
-            } => self.cookie_get(&url),
-            StorageCall::CookieSet {
+            }) => self.cookie_get(&url),
+            StorageCall::CookieSet(storage::CookieSet {
                 value,
                 url,
                 partition_key: _,
-            } => self.cookie_set(&value, &url),
-            StorageCall::CookieStoreGet {
+            }) => self.cookie_set(&value, &url),
+            StorageCall::CookieStoreGet(storage::CookieStoreGet {
                 url,
                 partition_key: _,
-            } => self.cookie_store_get(&url),
-            StorageCall::CookieStoreSet {
+            }) => self.cookie_store_get(&url),
+            StorageCall::CookieStoreSet(storage::CookieStoreSet {
                 write,
                 url,
                 partition_key: _,
-            } => self.cookie_store_set(&write, &url),
-            StorageCall::BlobCreate {
+            }) => self.cookie_store_set(&write, &url),
+            StorageCall::BlobCreate(storage::BlobCreate {
                 scope,
                 origin,
                 contents,
                 content_type,
-            } => self.blob_create(scope, &origin, contents, content_type),
-            StorageCall::BlobResolve { scope, origin, url } => {
+            }) => self.blob_create(scope, &origin, contents, content_type),
+            StorageCall::BlobResolve(storage::BlobResolve { scope, origin, url }) => {
                 self.blob_resolve(scope, &origin, &url)
             }
-            StorageCall::BlobRevoke { scope, origin, url } => {
+            StorageCall::BlobRevoke(storage::BlobRevoke { scope, origin, url }) => {
                 self.blob_revoke(scope, &origin, &url)
             }
-            StorageCall::BlobUnload { scope } => Ok(self.blob_unload(scope)),
+            StorageCall::BlobUnload(storage::BlobUnload { scope }) => Ok(self.blob_unload(scope)),
         }
     }
 
@@ -2403,7 +2486,7 @@ impl StorageRouter<'_> {
         origin: &renderer::SerializedOrigin,
         contents: Vec<u8>,
         content_type: String,
-    ) -> Result<ServiceReply, RendererViolation> {
+    ) -> Result<ServicePayload, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
         let url = self
             .authority
@@ -2411,7 +2494,7 @@ impl StorageRouter<'_> {
             .object_urls
             .create(self.assignment, scope, origin, contents, content_type)
             .ok();
-        Ok(ServiceReply::BlobUrl(url))
+        Ok(ServicePayload::reply::<storage::BlobCreate>(&url))
     }
 
     fn blob_resolve(
@@ -2419,7 +2502,7 @@ impl StorageRouter<'_> {
         scope: u64,
         origin: &renderer::SerializedOrigin,
         url: &str,
-    ) -> Result<ServiceReply, RendererViolation> {
+    ) -> Result<ServicePayload, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
         let record = self.authority.partition.object_urls.resolve(
             self.assignment,
@@ -2427,7 +2510,7 @@ impl StorageRouter<'_> {
             origin.as_ref(),
             url,
         );
-        Ok(ServiceReply::Blob(record))
+        Ok(ServicePayload::reply::<storage::BlobResolve>(&record))
     }
 
     fn blob_revoke(
@@ -2435,21 +2518,21 @@ impl StorageRouter<'_> {
         scope: u64,
         origin: &renderer::SerializedOrigin,
         url: &str,
-    ) -> Result<ServiceReply, RendererViolation> {
+    ) -> Result<ServicePayload, RendererViolation> {
         let origin = self.authorize_blob_origin(origin)?;
         self.authority
             .partition
             .object_urls
             .revoke(self.assignment, scope, origin.as_ref(), url);
-        Ok(ServiceReply::Unit)
+        Ok(ServicePayload::reply::<storage::BlobRevoke>(&()))
     }
 
-    fn blob_unload(&self, scope: u64) -> ServiceReply {
+    fn blob_unload(&self, scope: u64) -> ServicePayload {
         self.authority
             .partition
             .object_urls
             .unload_scope(self.assignment, scope);
-        ServiceReply::Unit
+        ServicePayload::reply::<storage::BlobUnload>(&())
     }
 
     fn authorize_blob_origin(
@@ -2468,17 +2551,17 @@ impl StorageRouter<'_> {
         window: renderer::WindowId,
         origin: &StorageKey,
         key: &str,
-    ) -> ServiceReply {
+    ) -> ServicePayload {
         let value = TabId::try_from(window)
             .ok()
             .filter(|target| message_related(self.context, self.authority, *target))
             .and_then(|target| self.context.sessions.get(target, origin, key));
-        ServiceReply::StorageValue(value)
+        ServicePayload::reply::<storage::RemoteSessionGet>(&value)
     }
 
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
     // https://privacycg.github.io/CHIPS/
-    fn cookie_get(&self, url: &str) -> Result<ServiceReply, RendererViolation> {
+    fn cookie_get(&self, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
         let partition_key = self.authority.site.as_partition_key();
         let cookies = self
@@ -2486,20 +2569,20 @@ impl StorageRouter<'_> {
             .partition
             .cookies
             .cookies_for(&url, partition_key.as_deref());
-        Ok(ServiceReply::Cookie(cookies))
+        Ok(ServicePayload::reply::<storage::CookieGet>(&cookies))
     }
 
-    fn cookie_set(&self, value: &str, url: &str) -> Result<ServiceReply, RendererViolation> {
+    fn cookie_set(&self, value: &str, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
         let partition_key = self.authority.site.as_partition_key();
         self.authority
             .partition
             .cookies
             .set_cookie(value, &url, partition_key.as_deref());
-        Ok(ServiceReply::Unit)
+        Ok(ServicePayload::reply::<storage::CookieSet>(&()))
     }
 
-    fn cookie_store_get(&self, url: &str) -> Result<ServiceReply, RendererViolation> {
+    fn cookie_store_get(&self, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
         let partition_key = self.authority.site.as_partition_key();
         let records = self
@@ -2507,21 +2590,21 @@ impl StorageRouter<'_> {
             .partition
             .cookies
             .cookie_store_records(&url, partition_key.as_deref());
-        Ok(ServiceReply::CookieStore(records))
+        Ok(ServicePayload::reply::<storage::CookieStoreGet>(&records))
     }
 
     fn cookie_store_set(
         &self,
         write: &net::ScriptCookieWrite,
         url: &str,
-    ) -> Result<ServiceReply, RendererViolation> {
+    ) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
         let partition_key = self.authority.site.as_partition_key();
         self.authority
             .partition
             .cookies
             .cookie_store_store(write, &url, partition_key.as_deref());
-        Ok(ServiceReply::Unit)
+        Ok(ServicePayload::reply::<storage::CookieStoreSet>(&()))
     }
 
     fn key(&self, origin: &renderer::SerializedOrigin) -> Result<StorageKey, RendererViolation> {
@@ -2548,7 +2631,7 @@ impl StorageRouter<'_> {
             .ok_or(RendererViolation)
     }
 
-    fn get(&self, kind: StorageKind, origin: &StorageKey, key: &str) -> ServiceReply {
+    fn get(&self, kind: StorageKind, origin: &StorageKey, key: &str) -> ServicePayload {
         let value = match kind {
             StorageKind::Local => self.authority.partition.local_storage.get(origin, key),
             StorageKind::Session => self
@@ -2557,10 +2640,10 @@ impl StorageRouter<'_> {
                 .and_then(|tab| self.context.sessions.get(tab, origin, key)),
             StorageKind::IndexedDb => self.authority.partition.indexed_db.get(origin, key),
         };
-        ServiceReply::StorageValue(value)
+        ServicePayload::reply::<storage::Get>(&value)
     }
 
-    fn keys(&self, kind: StorageKind, origin: &StorageKey) -> ServiceReply {
+    fn keys(&self, kind: StorageKind, origin: &StorageKey) -> ServicePayload {
         let keys = match kind {
             StorageKind::Local => self.authority.partition.local_storage.keys(origin),
             StorageKind::Session => self
@@ -2569,7 +2652,7 @@ impl StorageRouter<'_> {
                 .map_or_else(Vec::new, |tab| self.context.sessions.keys(tab, origin)),
             StorageKind::IndexedDb => self.authority.partition.indexed_db.keys(origin),
         };
-        ServiceReply::StorageKeys(keys)
+        ServicePayload::reply::<storage::Keys>(&keys)
     }
 
     fn set(
@@ -2580,7 +2663,7 @@ impl StorageRouter<'_> {
         key: &str,
         value: &str,
         source: FrameId,
-    ) -> Result<ServiceReply, RendererViolation> {
+    ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self
@@ -2601,7 +2684,7 @@ impl StorageRouter<'_> {
             url,
             change.as_ref().ok().and_then(Option::as_ref),
         );
-        Ok(ServiceReply::StorageChanged(change))
+        Ok(ServicePayload::reply::<storage::Set>(&change))
     }
 
     fn remove(
@@ -2611,7 +2694,7 @@ impl StorageRouter<'_> {
         url: &str,
         key: &str,
         source: FrameId,
-    ) -> Result<ServiceReply, RendererViolation> {
+    ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self.authority.partition.local_storage.remove(origin, key),
@@ -2622,7 +2705,7 @@ impl StorageRouter<'_> {
             StorageKind::IndexedDb => self.authority.partition.indexed_db.remove(origin, key),
         };
         self.publish(source, kind, origin, url, change.as_ref());
-        Ok(ServiceReply::StorageChanged(Ok(change)))
+        Ok(ServicePayload::reply::<storage::Remove>(&change))
     }
 
     fn clear(
@@ -2631,7 +2714,7 @@ impl StorageRouter<'_> {
         origin: &StorageKey,
         url: &str,
         source: FrameId,
-    ) -> Result<ServiceReply, RendererViolation> {
+    ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
             StorageKind::Local => self.authority.partition.local_storage.clear(origin),
@@ -2642,7 +2725,7 @@ impl StorageRouter<'_> {
             StorageKind::IndexedDb => self.authority.partition.indexed_db.clear(origin),
         };
         self.publish(source, kind, origin, url, change.as_ref());
-        Ok(ServiceReply::StorageChanged(Ok(change)))
+        Ok(ServicePayload::reply::<storage::Clear>(&change))
     }
 
     fn publish(
@@ -2690,7 +2773,7 @@ struct SyncRouter {
 }
 
 impl SyncServiceHost for SyncRouter {
-    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
+    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload> {
         self.context.sync_call(assignment, call)
     }
 
@@ -2704,13 +2787,13 @@ impl ServiceContext {
         &self,
         assignment: RendererAssignmentId,
         call: ServiceCall,
-    ) -> Option<ServiceReply> {
+    ) -> Option<ServicePayload> {
         let authority = self
             .registry
             .resolve(assignment)
             .filter(|authority| authority.hosted_by(self.renderer));
         let Some(authority) = authority else {
-            return Some(ServiceReply::benign(&call));
+            return Some(ServicePayload::released());
         };
         match call {
             ServiceCall::Storage(call) => StorageRouter {
@@ -2720,12 +2803,12 @@ impl ServiceContext {
             }
             .route(call)
             .ok(),
-            ServiceCall::Messaging(MessagingCall::BroadcastPost {
+            ServiceCall::Messaging(MessagingCall::BroadcastPost(messaging::BroadcastPost {
                 origin,
                 name,
                 payload,
                 channel,
-            }) => {
+            })) => {
                 let origin = authority.storage_key(&self.tabs, &origin)?;
                 authority
                     .partition
@@ -2736,57 +2819,63 @@ impl ServiceContext {
                         payload,
                         source: (assignment, channel),
                     }));
-                Some(ServiceReply::Unit)
+                Some(ServicePayload::reply::<messaging::BroadcastPost>(&()))
             }
-            ServiceCall::ServiceWorker(call) => Some(ServiceReply::ServiceWorker(
-                route_service_worker_call(self, &authority, call).ok()?,
-            )),
+            ServiceCall::ServiceWorker(call) => {
+                route_service_worker_call(self, &authority, call).ok()
+            }
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
             // https://websockets.spec.whatwg.org/#concept-websocket-establish — establishment spawns on the browser runtime, so a synchronous host call leaves it to the asynchronous service path.
             ServiceCall::WebSocket(_) => None,
-            ServiceCall::Extension {
+            ServiceCall::Extension(Extension {
                 context: extension_context,
                 frame,
                 call,
-            } => Some(ServiceReply::Extension(self.extension_call(
+            }) => Some(ServicePayload::reply::<Extension>(&self.extension_call(
                 &authority,
                 extension_context,
                 frame,
                 call,
             ))),
-            ServiceCall::ContentScripts { frame, url } => Some(ServiceReply::ContentScripts(
-                self.document_content_scripts(&authority, frame, &url),
-            )),
-            ServiceCall::Network(NetworkCall::CancelStream { id }) => {
+            ServiceCall::ContentScripts(ContentScripts { frame, url }) => Some(
+                ServicePayload::reply::<ContentScripts>(&self.document_content_scripts(
+                    &authority,
+                    frame,
+                    &url,
+                )),
+            ),
+            ServiceCall::Network(NetworkCall::CancelStream(network::CancelStream { id })) => {
                 authority.network.cancel_stream(assignment, id);
-                Some(ServiceReply::Unit)
+                Some(ServicePayload::reply::<network::CancelStream>(&()))
             }
-            ServiceCall::Network(NetworkCall::DialRead { id }) => {
+            ServiceCall::Network(NetworkCall::DialRead(network::DialRead { id })) => {
                 Some(sync_dial_read(&self.kill, &authority, assignment, id))
             }
-            ServiceCall::Network(NetworkCall::Dial(request)) => {
+            ServiceCall::Network(NetworkCall::Dial(network::Dial(request))) => {
                 if request.url.scheme() != crate::extension::EXTENSION_SCHEME
                     || !destination_matches_policy(&request)
                     || !main_frame_load_allowed(&authority.site, &request)
                 {
-                    return Some(ServiceReply::Dial(Box::new(Err(
+                    return Some(ServicePayload::reply::<network::Dial>(&Err(
                         renderer::DialFailure::Connect,
-                    ))));
+                    )));
                 }
                 let initiator = match authority.authorize_origin(&self.tabs, &request.initiator) {
                     Some(initiator) => initiator,
                     None if request.initiator.is_opaque() => url::Origin::new_opaque(),
                     None => {
-                        return Some(ServiceReply::Dial(Box::new(Err(
+                        return Some(ServicePayload::reply::<network::Dial>(&Err(
                             renderer::DialFailure::Connect,
-                        ))));
+                        )));
                     }
                 };
-                Some(ServiceReply::Dial(Box::new(
-                    authority.network.extension_dial_sync(&request, &initiator),
-                )))
+                Some(ServicePayload::reply::<network::Dial>(
+                    &authority.network.extension_dial_sync(&request, &initiator),
+                ))
             }
-            ServiceCall::Network(NetworkCall::CancelDial { .. }) => Some(ServiceReply::Unit),
+            ServiceCall::Network(NetworkCall::CancelDial(_)) => {
+                Some(ServicePayload::reply::<network::CancelDial>(&()))
+            }
         }
     }
 
@@ -2797,7 +2886,7 @@ impl ServiceContext {
         parent: FrameId,
         kind: renderer::FrameKind,
         sandbox: renderer::SandboxFlags,
-    ) -> Option<ServiceReply> {
+    ) -> Option<ServicePayload> {
         // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context.
         let tab = assignment.tab()?;
         match self
@@ -2808,7 +2897,7 @@ impl ServiceContext {
             | Err(
                 crate::browser::RegistryError::UnknownTab(_)
                 | crate::browser::RegistryError::TabClosed(_),
-            ) => Some(ServiceReply::Unit),
+            ) => Some(ServicePayload::reply::<browsing::FrameCreated>(&())),
             Ok(false) => None,
         }
     }
@@ -2817,17 +2906,17 @@ impl ServiceContext {
         &self,
         assignment: &Assignment,
         frame: FrameId,
-    ) -> Option<ServiceReply> {
+    ) -> Option<ServicePayload> {
         let tab = assignment.tab()?;
         match self.tabs.remove_frame(tab, frame) {
             Ok(true) => {
                 assignment.refresh_grants(&self.tabs);
-                Some(ServiceReply::Unit)
+                Some(ServicePayload::reply::<browsing::FrameDestroyed>(&()))
             }
             Err(
                 crate::browser::RegistryError::UnknownTab(_)
                 | crate::browser::RegistryError::TabClosed(_),
-            ) => Some(ServiceReply::Unit),
+            ) => Some(ServicePayload::reply::<browsing::FrameDestroyed>(&())),
             Ok(false) => None,
         }
     }
@@ -3610,11 +3699,11 @@ impl ServiceContext {
         &self,
         assignment: &Arc<Assignment>,
         call: BrowsingContextCall,
-    ) -> Option<ServiceReply> {
+    ) -> Option<ServicePayload> {
         // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context.
         let caller = assignment.tab()?;
         match call {
-            BrowsingContextCall::WindowName { change } => {
+            BrowsingContextCall::WindowName(browsing::WindowName { change }) => {
                 match self.tabs.rename(caller, change) {
                     Ok(())
                     | Err(
@@ -3622,13 +3711,13 @@ impl ServiceContext {
                         | crate::browser::RegistryError::TabClosed(_),
                     ) => {}
                 }
-                Some(ServiceReply::Unit)
+                Some(ServicePayload::reply::<browsing::WindowName>(&()))
             }
-            BrowsingContextCall::NavigateTopLevel {
+            BrowsingContextCall::NavigateTopLevel(browsing::NavigateTopLevel {
                 url,
                 source,
                 payload,
-            } => {
+            }) => {
                 if let Some(url) = navigable_popup_url(url) {
                     let initiator = window_initiator(
                         &self.tabs,
@@ -3645,15 +3734,15 @@ impl ServiceContext {
                         });
                     }
                 }
-                Some(ServiceReply::Unit)
+                Some(ServicePayload::reply::<browsing::NavigateTopLevel>(&()))
             }
-            BrowsingContextCall::NavigateNamed {
+            BrowsingContextCall::NavigateNamed(browsing::NavigateNamed {
                 name,
                 url,
                 payload,
                 opener,
                 source,
-            } => {
+            }) => {
                 let target = self.tabs.find_by_name(caller, &name)?;
                 if let Some(url) = url.and_then(navigable_popup_url) {
                     let active = self.tabs.frame_sandbox(caller, source.frame)?;
@@ -3672,42 +3761,44 @@ impl ServiceContext {
                         }
                     }
                 }
-                Some(ServiceReply::Window(Some(target.window())))
+                Some(ServicePayload::reply::<browsing::NavigateNamed>(&Some(
+                    target.window(),
+                )))
             }
-            BrowsingContextCall::FrameCreated {
+            BrowsingContextCall::FrameCreated(browsing::FrameCreated {
                 frame,
                 parent,
                 kind,
                 sandbox,
-            } => self.sync_frame_created(assignment, frame, parent, kind, sandbox),
-            BrowsingContextCall::FrameDestroyed { frame } => {
+            }) => self.sync_frame_created(assignment, frame, parent, kind, sandbox),
+            BrowsingContextCall::FrameDestroyed(browsing::FrameDestroyed { frame }) => {
                 self.sync_frame_destroyed(assignment, frame)
             }
-            BrowsingContextCall::WindowClose { window } => {
+            BrowsingContextCall::WindowClose(browsing::WindowClose { window }) => {
                 if let Ok(target) = TabId::try_from(window) {
                     spawn_window_close(self.browser.clone(), self.tabs.clone(), caller, target);
                 }
-                Some(ServiceReply::Unit)
+                Some(ServicePayload::reply::<browsing::WindowClose>(&()))
             }
-            BrowsingContextCall::Opener => Some(ServiceReply::Window(
-                self.tabs.opener(caller).map(TabId::window),
+            BrowsingContextCall::Opener(_) => Some(ServicePayload::reply::<browsing::Opener>(
+                &self.tabs.opener(caller).map(TabId::window),
             )),
-            BrowsingContextCall::WindowMessage { window, message } => {
+            BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
                 self.sync_window_message(assignment, window, message)
             }
-            BrowsingContextCall::WindowOpen {
+            BrowsingContextCall::WindowOpen(browsing::WindowOpen {
                 url,
                 payload,
                 target,
                 opener,
                 source,
-            } => sync_window_open(self, assignment, url, payload, target, opener, source),
-            BrowsingContextCall::UserPrompt {
+            }) => sync_window_open(self, assignment, url, payload, target, opener, source),
+            BrowsingContextCall::UserPrompt(browsing::UserPrompt {
                 frame,
                 kind,
                 message,
                 default_value,
-            } => Some(self.sync_user_prompt(frame, kind, message, default_value)),
+            }) => Some(self.sync_user_prompt(frame, kind, message, default_value)),
         }
     }
 
@@ -3716,7 +3807,7 @@ impl ServiceContext {
         assignment: &Assignment,
         window: renderer::WindowId,
         message: renderer::PostedMessage,
-    ) -> Option<ServiceReply> {
+    ) -> Option<ServicePayload> {
         if !assignment.allows_message_origin(&self.tabs, &message.origin) {
             return None;
         }
@@ -3727,7 +3818,7 @@ impl ServiceContext {
                 .tabs
                 .deliver(target, crate::actor::RemoteWindowMessage { message });
         }
-        Some(ServiceReply::Unit)
+        Some(ServicePayload::reply::<browsing::WindowMessage>(&()))
     }
 
     fn sync_user_prompt(
@@ -3736,8 +3827,8 @@ impl ServiceContext {
         kind: renderer::PromptKind,
         message: String,
         default_value: Option<String>,
-    ) -> ServiceReply {
-        ServiceReply::Prompt(match &self.prompt {
+    ) -> ServicePayload {
+        ServicePayload::reply::<browsing::UserPrompt>(&(match &self.prompt {
             Some(handler) => handler(crate::prompt::PromptRequest {
                 frame,
                 kind,
@@ -3749,7 +3840,7 @@ impl ServiceContext {
                 renderer::PromptOutcome::Accepted { text: None }
             }
             None => renderer::PromptOutcome::Dismissed,
-        })
+        }))
     }
 }
 
@@ -3790,21 +3881,15 @@ fn broadcast_local_storage_event(
 async fn send_released_reply(
     responder: &BrowserServiceResponder,
     id: RequestId,
-    call: &ServiceCall,
+    _call: &ServiceCall,
 ) -> Result<(), RendererViolation> {
-    let reply = match call {
-        ServiceCall::Network(NetworkCall::Dial(_)) => {
-            ServiceReply::Dial(Box::new(Err(renderer::DialFailure::Cancelled)))
-        }
-        call => ServiceReply::benign(call),
-    };
-    send_reply(responder, id, reply).await
+    send_reply(responder, id, ServicePayload::released()).await
 }
 
 async fn send_reply(
     responder: &BrowserServiceResponder,
     id: RequestId,
-    reply: ServiceReply,
+    reply: ServicePayload,
 ) -> Result<(), RendererViolation> {
     responder
         .reply(id, reply, Queue::Data)
@@ -4176,79 +4261,89 @@ fn route_service_worker_call(
     context: &ServiceContext,
     assignment: &Assignment,
     call: ServiceWorkerCall,
-) -> Result<ServiceWorkerReply, RendererViolation> {
+) -> Result<ServicePayload, RendererViolation> {
     let broker = Arc::clone(&assignment.partition.service_workers);
     match call {
-        ServiceWorkerCall::Register {
+        ServiceWorkerCall::Register(worker::Register {
             frame,
             script_url,
             scope,
             worker_type,
             update_via_cache,
             client_url,
-        } => {
+        }) => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            door.register(&script_url, scope.as_deref(), worker_type, update_via_cache)
+            let outcome =
+                door.register(&script_url, scope.as_deref(), worker_type, update_via_cache)?;
+            Ok(ServicePayload::reply::<worker::Register>(&outcome))
         }
-        ServiceWorkerCall::GetRegistration { frame, client_url } => {
+        ServiceWorkerCall::GetRegistration(worker::GetRegistration { frame, client_url }) => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            Ok(door.registration())
+            Ok(ServicePayload::reply::<worker::GetRegistration>(
+                &door.registration(),
+            ))
         }
-        ServiceWorkerCall::GetRegistrations { frame, client_url } => {
+        ServiceWorkerCall::GetRegistrations(worker::GetRegistrations { frame, client_url }) => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            Ok(door.registrations())
+            Ok(ServicePayload::reply::<worker::GetRegistrations>(
+                &door.registrations(),
+            ))
         }
-        ServiceWorkerCall::Update {
+        ServiceWorkerCall::Update(worker::Update {
             frame,
             scope,
             client_url,
-        } => {
+        }) => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            door.update(&scope)
+            Ok(ServicePayload::reply::<worker::Update>(&door.update(&scope)?))
         }
-        ServiceWorkerCall::Unregister {
+        ServiceWorkerCall::Unregister(worker::Unregister {
             frame,
             scope,
             client_url,
-        } => {
+        }) => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            door.unregister(&scope)
+            Ok(ServicePayload::reply::<worker::Unregister>(
+                &door.unregister(&scope)?,
+            ))
         }
-        ServiceWorkerCall::PostMessage {
+        ServiceWorkerCall::PostMessage(worker::PostMessage {
             frame,
             scope,
             data,
             client_url,
             ports,
             worker_id,
-        } => {
+        }) => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            door.post_message(&scope, data, ports, worker_id)
+            Ok(ServicePayload::reply::<worker::PostMessage>(
+                &door.post_message(&scope, data, ports, worker_id)?,
+            ))
         }
-        ServiceWorkerCall::PortRegister {
+        ServiceWorkerCall::PortRegister(worker::PortRegister {
             frame,
             client_url,
             endpoint,
-        } => {
+        }) => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            Ok(ServiceWorkerReply::PortRegistered(Some(
+            Ok(ServicePayload::reply::<worker::PortRegister>(&Some(
                 door.register_port(endpoint),
             )))
         }
-        ServiceWorkerCall::WorkerPortRegister {
+        ServiceWorkerCall::WorkerPortRegister(worker::WorkerPortRegister {
             worker,
             client,
             endpoint,
-        } => Ok(ServiceWorkerReply::PortRegistered(
-            broker.register_worker_port(worker, &client, endpoint, context.renderer),
+        }) => Ok(ServicePayload::reply::<worker::WorkerPortRegister>(
+            &broker.register_worker_port(worker, &client, endpoint, context.renderer),
         )),
-        ServiceWorkerCall::PortPost { token, data } => {
+        ServiceWorkerCall::PortPost(worker::PortPost { token, data }) => {
             broker.post_port(&token, data, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::PortPost>(&()))
         }
-        ServiceWorkerCall::FocusFrame { frame } => {
+        ServiceWorkerCall::FocusFrame(worker::FocusFrame { frame }) => {
             broker.focus_frame(context.renderer, assignment.id(), frame);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::FocusFrame>(&()))
         }
         other => route_service_worker_worker_call(context, assignment, &broker, other),
     }
@@ -4259,97 +4354,101 @@ fn route_service_worker_worker_call(
     assignment: &Assignment,
     broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
     call: ServiceWorkerCall,
-) -> Result<ServiceWorkerReply, RendererViolation> {
+) -> Result<ServicePayload, RendererViolation> {
     match call {
         // https://w3c.github.io/ServiceWorker/#service-workerglobalscope-interface
-        ServiceWorkerCall::ClientCreated {
+        ServiceWorkerCall::ClientCreated(worker::ClientCreated {
             frame,
             client_url,
             frame_type,
             focused,
             visibility_state,
-        } => {
+        }) => {
             let Some(door) =
                 ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
             else {
-                return Ok(ServiceWorkerReply::ClientCreated(None));
+                return Ok(ServicePayload::reply::<worker::ClientCreated>(&None));
             };
-            Ok(ServiceWorkerReply::ClientCreated(Some(
+            Ok(ServicePayload::reply::<worker::ClientCreated>(&Some(
                 door.client_created(&frame_type, focused, &visibility_state),
             )))
         }
-        ServiceWorkerCall::Clients {
+        ServiceWorkerCall::Clients(worker::Clients {
             worker,
             include_uncontrolled,
             client_type,
-        } => Ok(ServiceWorkerReply::Clients(broker.clients_for_worker(
-            worker,
-            context.renderer,
-            include_uncontrolled,
-            client_type.as_deref(),
-        ))),
-        ServiceWorkerCall::WorkerClientCreated {
+        }) => Ok(ServicePayload::reply::<worker::Clients>(
+            &broker.clients_for_worker(
+                worker,
+                context.renderer,
+                include_uncontrolled,
+                client_type.as_deref(),
+            ),
+        )),
+        ServiceWorkerCall::WorkerClientCreated(worker::WorkerClientCreated {
             frame,
             client_url,
             client_type,
-        } => {
+        }) => {
             let Some(door) =
                 ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
             else {
-                return Ok(ServiceWorkerReply::ClientCreated(None));
+                return Ok(ServicePayload::reply::<worker::WorkerClientCreated>(&None));
             };
-            Ok(ServiceWorkerReply::ClientCreated(Some(
+            Ok(ServicePayload::reply::<worker::WorkerClientCreated>(&Some(
                 door.worker_client_created(&client_type),
             )))
         }
-        ServiceWorkerCall::Claim { worker } => {
+        ServiceWorkerCall::Claim(worker::Claim { worker }) => {
             broker.claim(worker, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::Claim>(&()))
         }
-        ServiceWorkerCall::SkipWaiting { worker } => {
+        ServiceWorkerCall::SkipWaiting(worker::SkipWaiting { worker }) => {
             broker.skip_waiting(worker, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::SkipWaiting>(&()))
         }
-        ServiceWorkerCall::ClientMessage {
+        ServiceWorkerCall::ClientMessage(worker::ClientMessage {
             worker,
             client,
             data,
             ports,
-        } => {
+        }) => {
             broker.client_message(worker, &client, data, ports, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::ClientMessage>(&()))
         }
-        ServiceWorkerCall::ScriptLoaded { worker, loaded } => {
+        ServiceWorkerCall::ScriptLoaded(worker::ScriptLoaded { worker, loaded }) => {
             broker.script_loaded(worker, loaded, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::ScriptLoaded>(&()))
         }
-        ServiceWorkerCall::InstallFinished { worker, success } => {
+        ServiceWorkerCall::InstallFinished(worker::InstallFinished { worker, success }) => {
             broker.install_finished(worker, success, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::InstallFinished>(&()))
         }
-        ServiceWorkerCall::ActivateFinished { worker } => {
+        ServiceWorkerCall::ActivateFinished(worker::ActivateFinished { worker }) => {
             broker.activate_finished(worker, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::ActivateFinished>(&()))
         }
-        ServiceWorkerCall::WorkerStopped { worker } => {
+        ServiceWorkerCall::WorkerStopped(worker::WorkerStopped { worker }) => {
             broker.worker_stopped(worker, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::WorkerStopped>(&()))
         }
         // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DidDispatchEvent resets the idle timer once the task has reached the worker
-        ServiceWorkerCall::ExtensionEventDispatched { worker } => {
+        ServiceWorkerCall::ExtensionEventDispatched(worker::ExtensionEventDispatched {
+            worker,
+        }) => {
             broker.extension_event_dispatched(worker, context.renderer);
-            Ok(ServiceWorkerReply::Unit)
+            Ok(ServicePayload::reply::<worker::ExtensionEventDispatched>(&()))
         }
-        ServiceWorkerCall::Register { .. }
-        | ServiceWorkerCall::GetRegistration { .. }
-        | ServiceWorkerCall::GetRegistrations { .. }
-        | ServiceWorkerCall::Update { .. }
-        | ServiceWorkerCall::Unregister { .. }
-        | ServiceWorkerCall::PostMessage { .. }
-        | ServiceWorkerCall::PortRegister { .. }
-        | ServiceWorkerCall::WorkerPortRegister { .. }
-        | ServiceWorkerCall::PortPost { .. }
-        | ServiceWorkerCall::FocusFrame { .. } => Err(RendererViolation),
+        ServiceWorkerCall::Register(_)
+        | ServiceWorkerCall::GetRegistration(_)
+        | ServiceWorkerCall::GetRegistrations(_)
+        | ServiceWorkerCall::Update(_)
+        | ServiceWorkerCall::Unregister(_)
+        | ServiceWorkerCall::PostMessage(_)
+        | ServiceWorkerCall::PortRegister(_)
+        | ServiceWorkerCall::WorkerPortRegister(_)
+        | ServiceWorkerCall::PortPost(_)
+        | ServiceWorkerCall::FocusFrame(_) => Err(RendererViolation),
     }
 }
 
@@ -4426,11 +4525,9 @@ impl ServiceWorkerDoor {
         scope: Option<&str>,
         worker_type: service_workers::WorkerType,
         update_via_cache: service_workers::UpdateViaCache,
-    ) -> Result<ServiceWorkerReply, RendererViolation> {
+    ) -> Result<Result<renderer::ServiceWorkerOutcome, service_workers::JobError>, RendererViolation> {
         let Some(storage_key) = self.storage else {
-            return Ok(ServiceWorkerReply::Error(
-                service_workers::JobError::Security,
-            ));
+            return Ok(Err(service_workers::JobError::Security));
         };
         let input = service_workers::RegisterInput {
             script_url: parse_service_worker_url(script_url)?,
@@ -4439,61 +4536,41 @@ impl ServiceWorkerDoor {
             update_via_cache,
             service_worker_allowed: None,
         };
-        Ok(
-            match self
-                .broker
-                .register(&storage_key, &self.client_url, input, self.client)
-            {
-                Ok(reply) => reply,
-                Err(error) => ServiceWorkerReply::Error(error),
-            },
-        )
+        Ok(self
+            .broker
+            .register(&storage_key, &self.client_url, input, self.client))
     }
 
     // https://w3c.github.io/ServiceWorker/#get-registration-algorithm
-    fn registration(&self) -> ServiceWorkerReply {
+    fn registration(&self) -> Option<service_workers::RegistrationSnapshot> {
         self.storage
             .as_ref()
-            .map_or(ServiceWorkerReply::Registration(None), |storage_key| {
-                ServiceWorkerReply::Registration(
-                    self.broker.registration(storage_key, &self.client_url),
-                )
-            })
+            .and_then(|storage_key| self.broker.registration(storage_key, &self.client_url))
     }
 
     // https://w3c.github.io/ServiceWorker/#get-registrations-algorithm
-    fn registrations(&self) -> ServiceWorkerReply {
-        self.storage.as_ref().map_or(
-            ServiceWorkerReply::Registrations(Vec::new()),
-            |storage_key| ServiceWorkerReply::Registrations(self.broker.registrations(storage_key)),
-        )
+    fn registrations(&self) -> Vec<service_workers::RegistrationSnapshot> {
+        self.storage
+            .as_ref()
+            .map_or_else(Vec::new, |storage_key| self.broker.registrations(storage_key))
     }
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm
-    fn update(&self, scope: &str) -> Result<ServiceWorkerReply, RendererViolation> {
+    fn update(&self, scope: &str) -> Result<Result<u64, service_workers::JobError>, RendererViolation> {
         let Some(storage_key) = self.storage.as_ref() else {
-            return Ok(ServiceWorkerReply::Error(
-                service_workers::JobError::Security,
-            ));
+            return Ok(Err(service_workers::JobError::Security));
         };
         let scope = parse_service_worker_url(scope)?;
-        Ok(match self.broker.update(storage_key, &scope, self.client) {
-            Ok(job) => ServiceWorkerReply::Queued { job },
-            Err(error) => ServiceWorkerReply::Error(error),
-        })
+        Ok(self.broker.update(storage_key, &scope, self.client))
     }
 
     // https://w3c.github.io/ServiceWorker/#unregister-algorithm
-    fn unregister(&self, scope: &str) -> Result<ServiceWorkerReply, RendererViolation> {
+    fn unregister(&self, scope: &str) -> Result<Result<u64, service_workers::JobError>, RendererViolation> {
         let Some(storage_key) = self.storage.as_ref() else {
-            return Ok(ServiceWorkerReply::Error(
-                service_workers::JobError::Security,
-            ));
+            return Ok(Err(service_workers::JobError::Security));
         };
         let scope = parse_service_worker_url(scope)?;
-        Ok(ServiceWorkerReply::Queued {
-            job: self.broker.unregister(storage_key, &scope, self.client),
-        })
+        Ok(Ok(self.broker.unregister(storage_key, &scope, self.client)))
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
@@ -4548,28 +4625,20 @@ impl ServiceWorkerDoor {
         data: String,
         ports: Vec<String>,
         worker_id: Option<u64>,
-    ) -> Result<ServiceWorkerReply, RendererViolation> {
+    ) -> Result<bool, RendererViolation> {
         let Some(storage_key) = self.storage else {
-            return Ok(ServiceWorkerReply::Error(
-                service_workers::JobError::Security,
-            ));
+            return Ok(false);
         };
         let scope = parse_service_worker_url(scope)?;
-        Ok(
-            if self.broker.post_message(
-                &storage_key,
-                &scope,
-                &self.client_url,
-                data,
-                ports,
-                worker_id,
-                self.client,
-            ) {
-                ServiceWorkerReply::Posted
-            } else {
-                ServiceWorkerReply::Error(service_workers::JobError::NotFound)
-            },
-        )
+        Ok(self.broker.post_message(
+            &storage_key,
+            &scope,
+            &self.client_url,
+            data,
+            ports,
+            worker_id,
+            self.client,
+        ))
     }
 }
 
