@@ -681,6 +681,7 @@ pub(crate) struct Window {
 pub(crate) struct GlobalOverrides {
     pub(crate) locale: bool,
     pub(crate) user_agent: bool,
+    pub(crate) download_behavior: bool,
 }
 
 pub(crate) struct Session {
@@ -1065,6 +1066,9 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
     if global_overrides.locale {
         let _ = browser.store_locale(Target::Global, None);
     }
+    if global_overrides.download_behavior {
+        let _ = browser.set_download_behavior(Target::Global, None);
+    }
     if global_overrides.user_agent {
         let _ = browser.set_global_identity_override(Override::Clear);
     }
@@ -1082,13 +1086,14 @@ pub(crate) async fn teardown_session(browser: &BrowserHandle, session: Session) 
 // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
 fn clear_emulation(browser: &BrowserHandle, target: &Target) {
     let _ = browser.store_locale(target.clone(), None);
+    let _ = browser.set_download_behavior(target.clone(), None);
     for update in cleared_emulation() {
         let _ = browser.store_emulation(target.clone(), update);
     }
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
-fn cleared_emulation() -> [browser::EmulationUpdate; 9] {
+fn cleared_emulation() -> [browser::EmulationUpdate; 8] {
     [
         browser::EmulationUpdate::ScriptingDisabled(None),
         browser::EmulationUpdate::Geolocation(None),
@@ -1098,7 +1103,6 @@ fn cleared_emulation() -> [browser::EmulationUpdate; 9] {
         browser::EmulationUpdate::MediaFeatures(None),
         browser::EmulationUpdate::MaxTouchPoints(None),
         browser::EmulationUpdate::Offline(None),
-        browser::EmulationUpdate::DownloadBehavior(None),
     ]
 }
 

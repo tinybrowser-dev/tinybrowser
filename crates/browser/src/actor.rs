@@ -3289,9 +3289,11 @@ impl Tab {
             events: self.events.clone(),
         };
         let suggested_filename = download::suggested_filename(None, filename, &url);
-        let Some(folder) =
-            download::destination(self.partition.emulation.download_behavior(Some(self.id)))
-        else {
+        let Some(folder) = download::destination(
+            self.partition
+                .downloads
+                .behavior(Some(self.id), &self.user_context),
+        ) else {
             job.begin(suggested_filename).await;
             job.end(DownloadOutcome::Canceled).await;
             return;
@@ -3321,7 +3323,7 @@ impl Tab {
         let attribute = filename.map(str::to_owned);
         let network = self.network.clone();
         let navigation = renderer::NavigationPayload::get();
-        drop(rt::spawn(async move {
+        self.partition.downloads.spawn(job.download, async move {
             let outcome =
                 if let Ok(response) = network.navigate(&url, Some(&initiator), &navigation).await {
                     let suggested_filename = download::suggested_filename(
@@ -3341,7 +3343,7 @@ impl Tab {
                     DownloadOutcome::Canceled
                 };
             job.end(outcome).await;
-        }));
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
@@ -3368,7 +3370,9 @@ impl Tab {
         let suggested_filename = download::suggested_filename(filename, None, &url);
         job.begin(suggested_filename.clone()).await;
         let outcome = match download::destination(
-            self.partition.emulation.download_behavior(Some(self.id)),
+            self.partition
+                .downloads
+                .behavior(Some(self.id), &self.user_context),
         ) {
             Some(folder) => save_bytes(&folder, &suggested_filename, body),
             None => DownloadOutcome::Canceled,
@@ -3392,9 +3396,11 @@ impl Tab {
             &url,
         );
         job.begin(suggested_filename.clone()).await;
-        let Some(folder) =
-            download::destination(self.partition.emulation.download_behavior(Some(self.id)))
-        else {
+        let Some(folder) = download::destination(
+            self.partition
+                .downloads
+                .behavior(Some(self.id), &self.user_context),
+        ) else {
             if let Some(ref meta) = outcome.request_meta
                 && matches!(outcome.body, NavBody::Stream(_))
             {
@@ -3406,10 +3412,10 @@ impl Tab {
             return;
         };
         let network = self.network.clone();
-        drop(rt::spawn(async move {
+        self.partition.downloads.spawn(job.download, async move {
             let outcome = save_response(&network, outcome, &folder, &suggested_filename).await;
             job.end(outcome).await;
-        }));
+        });
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened

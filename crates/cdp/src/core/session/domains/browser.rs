@@ -29,8 +29,40 @@ impl Session {
                 result.map_err(|error| DispatchError::Failed(error.to_string()))?;
                 reply::<cdp::CloseParams>(cdp::CloseResult {})
             }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior — the engine has no download pipeline to configure
-            cdp::Command::SetDownloadBehavior(_) => {
+            // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior
+            cdp::Command::SetDownloadBehavior(params) => {
+                let target = match params.browser_context_id {
+                    Some(id) => {
+                        let context = browser::UserContextId::parse(id.0).ok_or_else(|| {
+                            DispatchError::InvalidParams(
+                                "browserContextId must not be empty".to_owned(),
+                            )
+                        })?;
+                        browser::Target::UserContext(context)
+                    }
+                    None => browser::Target::Global,
+                };
+                let behavior = match params.behavior {
+                    cdp::SetDownloadBehaviorBehavior::Deny => {
+                        Some(browser::DownloadBehavior::Denied)
+                    }
+                    cdp::SetDownloadBehaviorBehavior::Allow
+                    | cdp::SetDownloadBehaviorBehavior::AllowAndName => {
+                        let path = params.download_path.ok_or_else(|| {
+                            DispatchError::InvalidParams(
+                                "downloadPath is required when behavior is allow or allowAndName"
+                                    .to_owned(),
+                            )
+                        })?;
+                        Some(browser::DownloadBehavior::Allowed {
+                            destination_folder: std::path::PathBuf::from(path),
+                        })
+                    }
+                    cdp::SetDownloadBehaviorBehavior::Default => None,
+                };
+                self.browser
+                    .set_download_behavior(target, behavior)
+                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
                 reply::<cdp::SetDownloadBehaviorParams>(cdp::SetDownloadBehaviorResult {})
             }
         }

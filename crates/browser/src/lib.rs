@@ -53,8 +53,10 @@ pub use config::{
 };
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use dnr;
-pub use download::{DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted};
-pub use emulation::{DownloadBehavior, EmulationUpdate, MediaFeatures, Target};
+pub use download::{
+    DownloadBehavior, DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted,
+};
+pub use emulation::{EmulationUpdate, MediaFeatures, Target};
 #[cfg(not(target_family = "wasm"))]
 pub use extension::ExtensionProfile;
 #[cfg(not(target_family = "wasm"))]

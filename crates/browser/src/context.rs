@@ -9,7 +9,8 @@ use url::Url;
 
 use crate::actor::TabId;
 use crate::broadcast::RendererEventHub;
-use crate::emulation::{DownloadBehavior, EmulationConfig, EmulationUpdate, Target};
+use crate::download::{DownloadBehavior, DownloadManager};
+use crate::emulation::{EmulationConfig, EmulationUpdate, Target};
 use crate::extension::{ExtensionApi, ExtensionRegistry};
 use crate::intercept::NetworkBroker;
 use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
@@ -260,15 +261,6 @@ impl ContextEmulation {
             .offline(tab, &self.user_context)
     }
 
-    // https://w3c.github.io/webdriver-bidi/#get-download-behavior
-    #[must_use]
-    pub(crate) fn download_behavior(&self, tab: Option<TabId>) -> Option<DownloadBehavior> {
-        self.config
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .download_behavior(tab, &self.user_context)
-    }
-
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
     #[must_use]
     pub(crate) fn time_zone(&self) -> Option<renderer::TimeZone> {
@@ -312,6 +304,7 @@ pub(crate) struct PartitionServices {
     pub(crate) events: Arc<RendererEventHub>,
     pub(crate) init_scripts: Arc<ContextInitScripts>,
     pub(crate) emulation: Arc<ContextEmulation>,
+    pub(crate) downloads: Arc<DownloadManager>,
     pub(crate) extensions: Arc<ExtensionApi>,
     // https://w3c.github.io/ServiceWorker/#service-worker-registration-concept — registrations belong to a storage partition, not a renderer.
     pub(crate) service_workers: Arc<crate::service_worker::ServiceWorkerBroker>,
@@ -344,6 +337,7 @@ pub(crate) struct BrowserContext {
     sessions: Arc<SessionStorage>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
     emulation: Arc<RwLock<EmulationConfig>>,
+    downloads: Arc<DownloadManager>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — every user context of this browser shares the configured idle limit
     service_worker_idle_timeout: std::time::Duration,
 }
@@ -395,6 +389,7 @@ impl BrowserContext {
             Arc::clone(&cookie_stores),
         )?;
         let config = Arc::new(RwLock::new(EmulationConfig::default()));
+        let downloads = Arc::new(DownloadManager::default());
         let emulation = Arc::new(ContextEmulation::new(
             UserContextId::default_context(),
             None,
@@ -438,6 +433,7 @@ impl BrowserContext {
                     events: Arc::new(RendererEventHub::default()),
                     init_scripts: Arc::new(ContextInitScripts::default()),
                     emulation,
+                    downloads: Arc::clone(&downloads),
                     extensions: extension_api,
                     service_workers,
                 },
@@ -447,6 +443,7 @@ impl BrowserContext {
             next_user_context: AtomicU64::new(1),
             sessions: Arc::new(SessionStorage::default()),
             emulation: config,
+            downloads,
             service_worker_idle_timeout,
         })
     }
@@ -527,6 +524,7 @@ impl BrowserContext {
                         events: Arc::new(RendererEventHub::default()),
                         init_scripts: Arc::new(ContextInitScripts::default()),
                         emulation,
+                        downloads: Arc::clone(&self.downloads),
                         extensions: Arc::clone(&self.extension_api),
                         service_workers: Arc::new(
                             crate::service_worker::ServiceWorkerBroker::with_idle_timeout(
@@ -558,11 +556,13 @@ impl BrowserContext {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .forget_user_context(id);
+        self.downloads.forget_user_context(id);
         true
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — every storage partition of the context is destroyed at browser shutdown, so every one of their service workers stops here.
     pub(crate) fn shutdown_service_workers(&self) {
+        self.downloads.cancel_all();
         self.default_partition.services.service_workers.shutdown();
         let ephemeral: Vec<Arc<StoragePartition>> = self
             .ephemeral
@@ -688,6 +688,22 @@ impl BrowserContext {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .store_locale(target, locale);
+        true
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
+    #[must_use]
+    pub(crate) fn set_download_behavior(
+        &self,
+        target: Target,
+        behavior: Option<DownloadBehavior>,
+    ) -> bool {
+        if let Target::UserContext(context) = &target
+            && !self.has_user_context(context)
+        {
+            return false;
+        }
+        self.downloads.set_behavior(target, behavior);
         true
     }
 
@@ -860,6 +876,7 @@ impl BrowserContext {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .forget_tab(tab);
+        self.downloads.forget_tab(tab);
         self.default_partition.network.dnr_forget_tab(tab);
         for partition in self
             .ephemeral

@@ -1,14 +1,105 @@
+use std::collections::HashMap;
+use std::future::Future;
 #[cfg(not(target_family = "wasm"))]
 use std::io::Write;
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use renderer::FrameId;
 use url::Url;
 
-use crate::emulation::DownloadBehavior;
+use crate::actor::TabId;
+use crate::context::UserContextId;
+use crate::emulation::{Scoped, Target};
+
+// https://w3c.github.io/webdriver-bidi/#download-behavior-struct
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadBehavior {
+    Allowed { destination_folder: PathBuf },
+    Denied,
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/download/download_manager_impl.cc — downloads belong to the browser profile so policy and in-flight jobs outlive individual tabs and cancel cleanly on shutdown.
+#[derive(Default)]
+pub(crate) struct DownloadManager {
+    policy: RwLock<Scoped<DownloadBehavior>>,
+    active: Mutex<HashMap<DownloadId, rt::JoinHandle<()>>>,
+}
+
+impl DownloadManager {
+    pub(crate) fn set_behavior(&self, target: Target, behavior: Option<DownloadBehavior>) {
+        self.policy
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store(target, behavior);
+    }
+
+    #[must_use]
+    pub(crate) fn behavior(
+        &self,
+        tab: Option<TabId>,
+        user_context: &UserContextId,
+    ) -> Option<DownloadBehavior> {
+        self.policy
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve(tab, user_context)
+            .cloned()
+    }
+
+    pub(crate) fn forget_tab(&self, tab: TabId) {
+        self.policy
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_tab(tab);
+    }
+
+    pub(crate) fn forget_user_context(&self, user_context: &UserContextId) {
+        self.policy
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_user_context(user_context);
+    }
+
+    pub(crate) fn spawn<F>(self: &Arc<Self>, id: DownloadId, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let manager = Arc::clone(self);
+        let handle = rt::spawn(async move {
+            future.await;
+            manager.complete(id);
+        });
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        active.retain(|_, existing| !existing.is_finished());
+        if let Some(previous) = active.insert(id, handle) {
+            previous.abort();
+        }
+    }
+
+    fn complete(&self, id: DownloadId) {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, handle) in active.drain() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for DownloadManager {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
 
 // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Download
 static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
@@ -335,5 +426,51 @@ mod tests {
             Some(PathBuf::from("/tmp/x"))
         );
         assert!(destination(None).is_some());
+    }
+
+    #[test]
+    fn download_manager_resolves_and_forgets_scoped_behavior() {
+        let manager = DownloadManager::default();
+        let ctx = UserContextId::parse("ctx-1".to_owned()).expect("ctx");
+        let tab = TabId::new(42);
+        assert_eq!(manager.behavior(Some(tab), &ctx), None);
+
+        manager.set_behavior(Target::Global, Some(DownloadBehavior::Denied));
+        assert_eq!(
+            manager.behavior(Some(tab), &ctx),
+            Some(DownloadBehavior::Denied)
+        );
+
+        let folder = PathBuf::from("/tmp/dl");
+        manager.set_behavior(
+            Target::UserContext(ctx.clone()),
+            Some(DownloadBehavior::Allowed {
+                destination_folder: folder.clone(),
+            }),
+        );
+        assert_eq!(
+            manager.behavior(Some(tab), &ctx),
+            Some(DownloadBehavior::Allowed {
+                destination_folder: folder,
+            })
+        );
+
+        manager.set_behavior(Target::Tab(tab), Some(DownloadBehavior::Denied));
+        assert_eq!(
+            manager.behavior(Some(tab), &ctx),
+            Some(DownloadBehavior::Denied)
+        );
+
+        manager.forget_tab(tab);
+        assert!(matches!(
+            manager.behavior(Some(tab), &ctx),
+            Some(DownloadBehavior::Allowed { .. })
+        ));
+
+        manager.forget_user_context(&ctx);
+        assert_eq!(
+            manager.behavior(Some(tab), &ctx),
+            Some(DownloadBehavior::Denied)
+        );
     }
 }
