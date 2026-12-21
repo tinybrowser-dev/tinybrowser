@@ -95,6 +95,19 @@ const MAX_PENDING_JS_FETCHES: usize = 256;
 const MAX_PENDING_EVENTS: usize = 2048;
 
 pub(crate) fn blitz_viewport(viewport: Viewport) -> blitz_traits::shell::Viewport {
+    blitz_viewport_for_emulation(viewport, &crate::protocol::Emulation::default())
+}
+
+pub(crate) fn blitz_viewport_for_emulation(
+    viewport: Viewport,
+    emulation: &crate::protocol::Emulation,
+) -> blitz_traits::shell::Viewport {
+    use crate::protocol::{ForcedColorsTheme, MediaFeature, MediaFeatureValue, MediaKeyword};
+    use blitz_traits::shell::{
+        ColorScheme, ContrastPreference, MediaOverrides, ReducedMotionPreference,
+        ReducedTransparencyPreference,
+    };
+
     let (physical_width, physical_height) = viewport.physical_size();
     #[expect(
         clippy::cast_possible_truncation,
@@ -106,13 +119,47 @@ pub(crate) fn blitz_viewport(viewport: Viewport) -> blitz_traits::shell::Viewpor
         reason = "the CSS viewport sides are capped at 4096, exactly representable"
     )]
     let (width, height) = (viewport.width as f32, viewport.height as f32);
-    blitz_traits::shell::Viewport::new(
-        physical_width,
-        physical_height,
-        scale,
-        blitz_traits::shell::ColorScheme::Light,
-    )
-    .with_layout_size(width, height)
+    let color_scheme = match emulation
+        .media_features
+        .get(&MediaFeature::PrefersColorScheme)
+    {
+        Some(MediaFeatureValue::Keyword(MediaKeyword::Dark)) => ColorScheme::Dark,
+        Some(MediaFeatureValue::Keyword(MediaKeyword::Light)) => ColorScheme::Light,
+        _ => match emulation.forced_colors {
+            Some(ForcedColorsTheme::Dark) => ColorScheme::Dark,
+            Some(ForcedColorsTheme::Light) | None => ColorScheme::Light,
+        },
+    };
+    let prefers_contrast = match emulation.media_features.get(&MediaFeature::PrefersContrast) {
+        Some(MediaFeatureValue::Keyword(MediaKeyword::More)) => ContrastPreference::More,
+        Some(MediaFeatureValue::Keyword(MediaKeyword::Less)) => ContrastPreference::Less,
+        Some(MediaFeatureValue::Keyword(MediaKeyword::Custom)) => ContrastPreference::Custom,
+        _ => ContrastPreference::NoPreference,
+    };
+    let prefers_reduced_motion = match emulation
+        .media_features
+        .get(&MediaFeature::PrefersReducedMotion)
+    {
+        Some(MediaFeatureValue::Keyword(MediaKeyword::Reduce)) => ReducedMotionPreference::Reduce,
+        _ => ReducedMotionPreference::NoPreference,
+    };
+    let prefers_reduced_transparency = match emulation
+        .media_features
+        .get(&MediaFeature::PrefersReducedTransparency)
+    {
+        Some(MediaFeatureValue::Keyword(MediaKeyword::Reduce)) => {
+            ReducedTransparencyPreference::Reduce
+        }
+        _ => ReducedTransparencyPreference::NoPreference,
+    };
+    let media_overrides = MediaOverrides {
+        prefers_contrast,
+        prefers_reduced_motion,
+        prefers_reduced_transparency,
+    };
+    blitz_traits::shell::Viewport::new(physical_width, physical_height, scale, color_scheme)
+        .with_layout_size(width, height)
+        .with_media_overrides(media_overrides)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -3582,10 +3629,11 @@ impl Document {
         let Some(mut parsed) = world.main_document_mut() else {
             return;
         };
+        let emulation = world.runtime.emulation.borrow();
         parsed
             .document
             .base
-            .set_viewport(blitz_viewport(self.viewport));
+            .set_viewport(blitz_viewport_for_emulation(self.viewport, &emulation));
     }
 
     fn restart_images(&mut self) {
@@ -3624,6 +3672,7 @@ impl Document {
 
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     pub(crate) fn report_emulation_changes(&mut self) {
+        self.apply_viewport();
         self.fire_js(super::js::JsRealm::report_emulation_changes);
         self.fire_js(super::js::JsRealm::report_network_state_changes);
         let failed = self
