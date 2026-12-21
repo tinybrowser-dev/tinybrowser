@@ -3280,13 +3280,6 @@ impl Document {
     }
 
     fn close_js_realms(&mut self) {
-        self.world
-            .borrow()
-            .doc
-            .borrow_mut()
-            .state
-            .module_map
-            .clear();
         self.js = None;
         self.isolated_js.clear();
         self.isolated_names.clear();

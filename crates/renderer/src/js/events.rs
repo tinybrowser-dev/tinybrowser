@@ -483,7 +483,7 @@ pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
 // https://dom.spec.whatwg.org/#window-current-event
 fn current_event(ctx: Ctx<'_>) -> Result<Value<'_>> {
     let world = bindings::world(&ctx)?;
-    let saved = world.borrow().current_event.clone();
+    let saved = world.borrow().handles.current_event.clone();
     match saved {
         Some(saved) => Ok(saved.restore(&ctx)?),
         None => Ok(Value::new_undefined(ctx)),
@@ -650,6 +650,7 @@ fn set_exposed_event_prototype<'js>(
 ) -> Result<()> {
     let pinned = bindings::world(ctx)?
         .borrow()
+        .handles
         .event_ctors
         .get(interface)
         .cloned();
@@ -743,6 +744,7 @@ pub(crate) fn construct_security_policy_violation_event<'js>(
     let class = event_from_constructor_args(&ctx, args)?;
     if bindings::world(&ctx)?
         .borrow()
+        .handles
         .event_ctors
         .contains_key("SecurityPolicyViolationEvent")
     {
@@ -763,6 +765,7 @@ pub(crate) fn fire_security_policy_violation(
     )?;
     if bindings::world(ctx)?
         .borrow()
+        .handles
         .event_ctors
         .contains_key("SecurityPolicyViolationEvent")
     {
@@ -1029,6 +1032,7 @@ pub(crate) fn fire_animation_event(
     // https://webidl.spec.whatwg.org/#idl-read-only-attributes
     if bindings::world(ctx)?
         .borrow()
+        .handles
         .event_ctors
         .contains_key(interface)
     {
@@ -1087,6 +1091,7 @@ fn dispatch_toggle(
     let class = realm_event(ctx, JsEvent::trusted(typ, false, cancelable))?;
     if bindings::world(ctx)?
         .borrow()
+        .handles
         .event_ctors
         .contains_key("ToggleEvent")
     {
@@ -1920,15 +1925,15 @@ fn call_with_current_event<'js>(
         }
         return;
     };
-    let previous = world.borrow().current_event.clone();
+    let previous = world.borrow().handles.current_event.clone();
     if !invocation_target_in_shadow_tree {
-        world.borrow_mut().current_event = Some(Persistent::save(&realm, event.clone()));
+        world.borrow_mut().handles.current_event = Some(Persistent::save(&realm, event.clone()));
     }
     let outcome = call(&realm);
     if let Err(error) = outcome {
         report_exception(&realm, &error);
     }
-    world.borrow_mut().current_event = previous;
+    world.borrow_mut().handles.current_event = previous;
 }
 
 fn listener_realm<'js>(callback: &Value<'js>) -> Ctx<'js> {
@@ -2638,7 +2643,7 @@ fn is_event_of<'js>(ctx: &Ctx<'js>, event: &Value<'js>, interface: &str) -> bool
     };
     let Some(pinned) = bindings::world(ctx)
         .ok()
-        .and_then(|world| world.borrow().event_ctors.get(interface).cloned())
+        .and_then(|world| world.borrow().handles.event_ctors.get(interface).cloned())
     else {
         return false;
     };

@@ -1218,7 +1218,7 @@ pub(crate) struct World {
     pub(crate) driver_timers: RefCell<HashSet<i32>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     pub(crate) isolated: Option<IsolatedRealm>,
-    isolated_wrappers: RefCell<HashMap<NodeId, Persistent<Value<'static>>>>,
+    pub(crate) handles: RealmHandles,
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
     pub(crate) timer_string: Cell<bool>,
     pub(crate) outbox: Outbox,
@@ -1227,16 +1227,27 @@ pub(crate) struct World {
     pub(crate) observations_pending: Rc<Cell<bool>>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
     task_sink: crate::task_queue::TaskSink,
-    window_object: Option<Persistent<Object<'static>>>,
-    standalone_targets: HashMap<u64, Persistent<Object<'static>>>,
-    standalone_listeners: HashMap<u64, Vec<Rc<Listener>>>,
-    // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
-    standalone_managed_handlers: HashSet<(u64, String)>,
-    next_standalone_target: u64,
     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
     proxy_replay: ProxyReplay,
+    // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
+    pub(crate) shared_buffers: RefCell<SharedBufferState>,
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+    file_pickers: BTreeMap<u64, NodeId>,
+    next_file_picker: u64,
+}
+
+// https://tc39.es/ecma262/#sec-code-realms
+#[derive(Default)]
+pub(crate) struct RealmHandles {
+    pub(crate) isolated_wrappers: RefCell<HashMap<NodeId, Persistent<Value<'static>>>>,
+    pub(crate) window_object: Option<Persistent<Object<'static>>>,
+    pub(crate) standalone_targets: HashMap<u64, Persistent<Object<'static>>>,
+    pub(crate) standalone_listeners: HashMap<u64, Vec<Rc<Listener>>>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
+    pub(crate) standalone_managed_handlers: HashSet<(u64, String)>,
+    pub(crate) next_standalone_target: u64,
     pub(crate) caches: RealmCaches,
-    brands: HashMap<String, Persistent<Object<'static>>>,
+    pub(crate) brands: HashMap<String, Persistent<Object<'static>>>,
     pub(crate) bridge: Option<Persistent<Object<'static>>>,
     pub(crate) location_object: Option<Persistent<Object<'static>>>,
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
@@ -1251,11 +1262,6 @@ pub(crate) struct World {
     pub(crate) event_ctors: HashMap<String, Persistent<Object<'static>>>,
     pub(crate) weak_references: Option<WeakReferences>,
     pub(crate) deliver_mutations_fn: Option<Persistent<Function<'static>>>,
-    // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-    pub(crate) shared_buffers: RefCell<SharedBufferState>,
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
-    file_pickers: BTreeMap<u64, NodeId>,
-    next_file_picker: u64,
 }
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
@@ -1781,32 +1787,12 @@ macro_rules! build_world {
             browser_eval_depth: Cell::new(0),
             driver_timers: RefCell::new(HashSet::new()),
             isolated: $isolated,
-            isolated_wrappers: RefCell::new(HashMap::new()),
+            handles: RealmHandles::default(),
             timer_string: Cell::new(false),
             outbox: $outbox,
             observations_pending: $observations_pending,
             task_sink: $task_sink,
-            window_object: None,
-            standalone_targets: HashMap::new(),
-            standalone_listeners: HashMap::new(),
-            standalone_managed_handlers: HashSet::new(),
-            next_standalone_target: 0,
             proxy_replay: $proxy_replay,
-            caches: RealmCaches::default(),
-            brands: HashMap::new(),
-            bridge: None,
-            location_object: None,
-            current_event: None,
-            pristine_number: None,
-            pristine_boolean: None,
-            pristine_reflect_set: None,
-            pristine_queue_microtask: None,
-            pristine_eval_error: None,
-            pristine_blob: None,
-            pristine_set_timeout: None,
-            event_ctors: HashMap::new(),
-            weak_references: None,
-            deliver_mutations_fn: None,
             shared_buffers: RefCell::new(SharedBufferState::default()),
             file_pickers: BTreeMap::new(),
             next_file_picker: 0,
@@ -2121,7 +2107,7 @@ impl World {
                 .borrow_mut()
                 .set_frame_document(container, root);
         }
-        self.caches.clear();
+        self.handles.caches.clear();
         self.clear_outbox();
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
         self.win.borrow_mut().events.reset_for_navigation();
@@ -2162,7 +2148,7 @@ impl World {
                 std::mem::replace(&mut doc.blob_scope, self.runtime.next_blob_scope());
             (old, old_blob_scope)
         };
-        self.caches.forget_document(old);
+        self.handles.caches.forget_document(old);
         self.runtime.services.unload_object_urls(old_blob_scope);
         self.runtime.documents.borrow_mut().remove(old);
         self.runtime.registry.borrow_mut().forget_document(old);
@@ -2184,7 +2170,7 @@ impl World {
                         .retain(|node, _| node.document_id() != id);
                     doc.state.forget_document(id);
                 }
-                self.caches.forget_document(id);
+                self.handles.caches.forget_document(id);
                 self.runtime.documents.borrow_mut().remove(id);
                 self.runtime.registry.borrow_mut().forget_document(id);
                 self.win.borrow_mut().events.forget_document(id);
@@ -2219,14 +2205,17 @@ impl World {
 
     pub(crate) fn shared_wrapper(&self, id: NodeId) -> Option<Persistent<Value<'static>>> {
         if self.isolated.is_some() {
-            return self.isolated_wrappers.borrow().get(&id).cloned();
+            return self.handles.isolated_wrappers.borrow().get(&id).cloned();
         }
         self.runtime.registry.borrow().wrapper(id)
     }
 
     pub(crate) fn intern_shared_wrapper(&self, id: NodeId, value: Persistent<Value<'static>>) {
         if self.isolated.is_some() {
-            self.isolated_wrappers.borrow_mut().insert(id, value);
+            self.handles
+                .isolated_wrappers
+                .borrow_mut()
+                .insert(id, value);
             return;
         }
         self.runtime.registry.borrow_mut().intern_wrapper(id, value);
@@ -2246,11 +2235,18 @@ impl World {
     }
 
     pub(crate) fn implementation(&self, id: NodeId) -> Option<Persistent<Value<'static>>> {
-        self.caches.implementations.get(&id.document_id()).cloned()
+        self.handles
+            .caches
+            .implementations
+            .get(&id.document_id())
+            .cloned()
     }
 
     pub(crate) fn intern_implementation(&mut self, id: NodeId, value: Persistent<Value<'static>>) {
-        self.caches.implementations.insert(id.document_id(), value);
+        self.handles
+            .caches
+            .implementations
+            .insert(id.document_id(), value);
     }
 
     pub(crate) fn document(&self, id: NodeId) -> Option<Ref<'_, Parsed>> {
@@ -3935,7 +3931,8 @@ impl World {
                 }
             }
             EventTargetKey::Standalone(id) => {
-                self.standalone_listeners
+                self.handles
+                    .standalone_listeners
                     .entry(id)
                     .or_default()
                     .push(listener);
@@ -3964,6 +3961,7 @@ impl World {
                 .get(&id)
                 .map_or_default(|entry| entry.listeners.clone()),
             EventTargetKey::Standalone(id) => self
+                .handles
                 .standalone_listeners
                 .get(&id)
                 .cloned()
@@ -3996,7 +3994,7 @@ impl World {
                 }
             }
             EventTargetKey::Standalone(id) => {
-                if let Some(list) = self.standalone_listeners.get_mut(&id) {
+                if let Some(list) = self.handles.standalone_listeners.get_mut(&id) {
                     list.retain(|existing| !Rc::ptr_eq(existing, listener));
                 }
             }
@@ -4009,8 +4007,8 @@ impl World {
     }
 
     pub(crate) fn next_standalone_target(&mut self) -> u64 {
-        let id = self.next_standalone_target;
-        self.next_standalone_target = self.next_standalone_target.wrapping_add(1);
+        let id = self.handles.next_standalone_target;
+        self.handles.next_standalone_target = self.handles.next_standalone_target.wrapping_add(1);
         id
     }
 
@@ -4019,30 +4017,31 @@ impl World {
         id: u64,
         target: Persistent<Object<'static>>,
     ) {
-        self.standalone_targets.insert(id, target);
+        self.handles.standalone_targets.insert(id, target);
     }
 
     pub(crate) fn standalone_target(&self, id: u64) -> Option<Persistent<Object<'static>>> {
-        self.standalone_targets.get(&id).cloned()
+        self.handles.standalone_targets.get(&id).cloned()
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
     pub(crate) fn mark_managed_handler(&mut self, id: u64, typ: String) {
-        self.standalone_managed_handlers.insert((id, typ));
+        self.handles.standalone_managed_handlers.insert((id, typ));
     }
 
     pub(crate) fn is_managed_handler(&self, id: u64, typ: &str) -> bool {
-        self.standalone_managed_handlers
+        self.handles
+            .standalone_managed_handlers
             .iter()
             .any(|(target, name)| *target == id && name == typ)
     }
 
     pub(crate) fn set_window(&mut self, window: Persistent<Object<'static>>) {
-        self.window_object = Some(window);
+        self.handles.window_object = Some(window);
     }
 
     pub(crate) fn window_object(&self) -> Option<Persistent<Object<'static>>> {
-        self.window_object.clone()
+        self.handles.window_object.clone()
     }
 
     // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness
@@ -4086,51 +4085,26 @@ impl World {
         })
     }
 
-    pub(crate) fn clear_listeners(&mut self) {
+    pub(crate) fn forget_realm_registrations(&mut self) {
         if self.isolated.is_some() {
             self.win.borrow_mut().events.forget_realm(self.realm);
-        } else {
-            self.win.borrow_mut().events.clear_realm();
-            self.clear_observers();
-            // https://w3c.github.io/FileAPI/#file
-            let mut doc = self.doc.borrow_mut();
-            doc.input_files.clear();
-            doc.input_file_list.clear();
+            return;
         }
-        self.window_object = None;
-        self.standalone_targets.clear();
-        self.standalone_listeners.clear();
-        self.standalone_managed_handlers.clear();
-        self.next_standalone_target = 0;
-        self.isolated_wrappers.borrow_mut().clear();
-        self.caches.clear();
-        self.brands.clear();
-        self.current_event = None;
-    }
-
-    pub(crate) fn release_host_primitives(&mut self) {
-        if self.isolated.is_none() {
-            let frame = self.frame();
-            self.runtime
-                .registry
-                .borrow_mut()
-                .reactions
-                .forget_frame(frame);
-            self.clear_outbox();
-        }
-        self.pristine_number = None;
-        self.pristine_boolean = None;
-        self.pristine_reflect_set = None;
-        self.pristine_queue_microtask = None;
-        self.pristine_eval_error = None;
-        self.pristine_blob = None;
-        self.pristine_set_timeout = None;
-        self.event_ctors.clear();
-        self.weak_references = None;
-        self.deliver_mutations_fn = None;
-        self.bridge = None;
-        self.location_object = None;
-        self.current_event = None;
+        self.win.borrow_mut().events.clear_realm();
+        self.clear_observers();
+        let frame = self.frame();
+        self.runtime
+            .registry
+            .borrow_mut()
+            .reactions
+            .forget_frame(frame);
+        self.clear_outbox();
+        let mut doc = self.doc.borrow_mut();
+        // https://w3c.github.io/FileAPI/#file
+        doc.input_files.clear();
+        doc.input_file_list.clear();
+        // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+        doc.state.module_map.clear();
     }
 
     pub(crate) fn same_object(
@@ -4365,11 +4339,11 @@ impl World {
         name: impl Into<String>,
         proto: Persistent<Object<'static>>,
     ) {
-        self.brands.insert(name.into(), proto);
+        self.handles.brands.insert(name.into(), proto);
     }
 
     pub(crate) fn brand(&self, name: &str) -> Option<Persistent<Object<'static>>> {
-        self.brands.get(name).cloned()
+        self.handles.brands.get(name).cloned()
     }
 }
 

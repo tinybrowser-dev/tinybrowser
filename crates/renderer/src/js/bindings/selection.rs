@@ -41,6 +41,7 @@ fn selection_range<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js
     let Some(slot) = slot else {
         caller
             .borrow_mut()
+            .handles
             .caches
             .selection_range
             .remove(&document.document);
@@ -48,6 +49,7 @@ fn selection_range<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js
     };
     let cached = caller
         .borrow()
+        .handles
         .caches
         .selection_range
         .get(&document.document)
@@ -67,7 +69,7 @@ fn selection_range<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js
         return Ok(Value::new_null(ctx));
     }
     let range = wrap_range(&ctx, document.document, slot)?;
-    caller.borrow_mut().caches.selection_range.insert(
+    caller.borrow_mut().handles.caches.selection_range.insert(
         document.document,
         (slot, Persistent::save(&ctx, range.clone())),
     );
@@ -115,6 +117,7 @@ fn add_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>) ->
     if attached {
         caller
             .borrow_mut()
+            .handles
             .caches
             .selection_range
             .insert(document.document, (slot, Persistent::save(&ctx, candidate)));
@@ -180,6 +183,7 @@ fn set_range<'js>(
     }
     caller
         .borrow_mut()
+        .handles
         .caches
         .selection_range
         .remove(&document.document);
@@ -218,6 +222,7 @@ fn remove_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>)
     if matched {
         caller
             .borrow_mut()
+            .handles
             .caches
             .selection_range
             .remove(&document.document);
@@ -239,6 +244,7 @@ fn clear<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<()> {
     }
     caller
         .borrow_mut()
+        .handles
         .caches
         .selection_range
         .remove(&document.document);

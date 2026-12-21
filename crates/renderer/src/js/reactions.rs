@@ -251,7 +251,7 @@ impl Bridge {
                     (
                         world.registry(),
                         world.frame(),
-                        world.pristine_queue_microtask.clone(),
+                        world.handles.pristine_queue_microtask.clone(),
                     )
                 };
                 let schedule = {

@@ -1,0 +1,18 @@
+id: rust-world-handles-in-realm-handles
+language: Rust
+severity: error
+message: Put JS handles in RealmHandles, not directly on World.
+note: JsRealm::drop takes RealmHandles and drops it before the QuickJS context, so a Persistent field on World outlives the context it belongs to.
+files:
+  - crates/renderer/src/**/*.rs
+rule:
+  kind: field_declaration
+  has:
+    field: type
+    regex: \bPersistent<
+  inside:
+    kind: struct_item
+    stopBy: end
+    has:
+      field: name
+      regex: ^World$

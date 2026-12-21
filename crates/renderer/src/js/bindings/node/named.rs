@@ -138,6 +138,7 @@ fn named_value<'js>(ctx: &Ctx<'js>, document: NodeId, name: &str) -> Result<Opti
             let caller = super::super::world(ctx)?;
             let cached = caller
                 .borrow()
+                .handles
                 .caches
                 .document_named
                 .get(&(document, name.to_owned()))
@@ -156,6 +157,7 @@ fn named_value<'js>(ctx: &Ctx<'js>, document: NodeId, name: &str) -> Result<Opti
             let weak = make_weak(ctx, value.clone())?;
             caller
                 .borrow_mut()
+                .handles
                 .caches
                 .document_named
                 .insert((document, name.to_owned()), Persistent::save(ctx, weak));
