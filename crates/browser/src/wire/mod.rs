@@ -7,16 +7,18 @@ const MAX_EVENT_BATCH_OVERHEAD_BYTES: usize = 4 * 1024;
 
 const MAX_EVENT_BATCH_BYTES: usize = MAX_CONTROL_BYTES - MAX_EVENT_BATCH_OVERHEAD_BYTES;
 
+pub mod command;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::exchange::{Frame, RequestId};
 use crate::extension::ExtensionApiReplyExt;
+pub use command::{Command, RendererRequest, ReplyMismatch, ReplyPayload};
 use renderer::{
-    DialFailure, DialOutcome, DialRequest, EntryId, FrameId, NavigationPayload, NavigationSource,
-    OpenerPolicy, PostedMessage, RemoteValue, RendererEvent, SerializedOrigin, StorageChange,
-    StorageError, StorageKey, StorageKind, StreamId, TabError, TargetName, WebSocketEvent,
-    WebSocketPayload, WindowId,
+    DialFailure, DialOutcome, DialRequest, FrameId, NavigationPayload, NavigationSource,
+    OpenerPolicy, PostedMessage, RendererEvent, SerializedOrigin, StorageChange, StorageError,
+    StorageKey, StorageKind, StreamId, TargetName, WebSocketEvent, WebSocketPayload, WindowId,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -32,179 +34,6 @@ impl RendererAssignmentId {
     pub(crate) const fn get(self) -> u64 {
         self.0
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum Command {
-    ExecuteScript {
-        frame: FrameId,
-        source: renderer::ScriptSource,
-        timeout_ms: Option<u64>,
-    },
-    // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS — the browser names the insertion so a later removeCSS from any target frame can withdraw it.
-    InsertContentCss {
-        frame: FrameId,
-        id: u64,
-        css: String,
-        origin: ::extensions::StyleOrigin,
-    },
-    RemoveContentCss {
-        frame: FrameId,
-        id: u64,
-    },
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector reaches an extension worker by the browser's worker id, which has no frame
-    ExecuteServiceWorkerScript {
-        worker: u64,
-        source: renderer::ScriptSource,
-        timeout_ms: Option<u64>,
-    },
-    // https://tc39.es/ecma262/#sec-tostring
-    Evaluate {
-        frame: FrameId,
-        source: String,
-    },
-    Screenshot {
-        frame: FrameId,
-        request: renderer::ScreenshotRequest,
-    },
-    Screencast(ScreencastCommand),
-    Render {
-        frame: FrameId,
-        request: renderer::ScreenshotRequest,
-    },
-    DocumentGeneration {
-        frame: FrameId,
-    },
-    WaitForJs {
-        id: u64,
-        frame: FrameId,
-        source: renderer::ScriptSource,
-    },
-    CancelWait {
-        id: u64,
-    },
-    WindowMessage(renderer::PostedMessage),
-    HistoryTraverse {
-        url: String,
-        history: renderer::HistorySnapshot,
-    },
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-    NavigateFragment {
-        url: String,
-    },
-    HistoryTraverseFrame {
-        frame: FrameId,
-        entry: EntryId,
-        url: String,
-        history: renderer::HistorySnapshot,
-        same_document: bool,
-        reload: bool,
-    },
-    HistoryEvicted {
-        entries: Vec<EntryId>,
-    },
-    SetHistory {
-        frame: FrameId,
-        history: renderer::HistorySnapshot,
-    },
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
-    StopLoading {
-        frame: FrameId,
-    },
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    PromptToUnload {
-        frame: FrameId,
-    },
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    NavigateFrame {
-        frame: FrameId,
-        url: String,
-    },
-    AddInitScript {
-        id: u64,
-        source: Box<renderer::ScriptSource>,
-        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-        timing: renderer::ScriptInstallTiming,
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
-    AddBinding {
-        name: String,
-        timing: renderer::ScriptInstallTiming,
-    },
-    RemoveInitScript {
-        id: u64,
-    },
-    SetViewport {
-        frame: FrameId,
-        viewport: renderer::Viewport,
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
-    SetIdentity {
-        identity: Box<net::ValidIdentity>,
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
-    SetTimeZone {
-        time_zone: renderer::Override<renderer::TimeZone>,
-    },
-    // https://tc39.es/ecma262/#sec-math.random
-    ReseedRandom {
-        seed: u64,
-    },
-    // https://w3c.github.io/webdriver-bidi/#module-emulation
-    SetEmulation {
-        emulation: Box<renderer::Emulation>,
-    },
-    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
-    SetPageState {
-        state: renderer::PageState,
-    },
-    ContentSize {
-        frame: FrameId,
-    },
-    DocumentState {
-        frame: FrameId,
-    },
-    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loops
-    ScheduleState,
-    Dom {
-        frame: FrameId,
-        request: renderer::DomRequest,
-    },
-    // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
-    CancelFilePicker {
-        frame: FrameId,
-        picker: u64,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum ScreencastCommand {
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
-    Start {
-        options: renderer::ScreencastOptions,
-    },
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
-    Stop,
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
-    FrameAck {
-        session_id: u64,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum Reply {
-    Unit(Result<(), TabError>),
-    Value(Result<RemoteValue, TabError>),
-    Text(Result<String, TabError>),
-    Screenshot { result: Result<u32, TabError> },
-    Rgba { result: Result<RgbaSize, TabError> },
-    Generation(Result<u64, TabError>),
-    ContentSize(Result<(f32, f32), TabError>),
-    DocumentState(Result<renderer::DocumentLoadState, TabError>),
-    ScheduleState(Result<renderer::ScheduleState, TabError>),
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    UnloadCheck(Result<renderer::protocol::UnloadCheck, TabError>),
-    Dom(Result<Box<renderer::DomReply>, TabError>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,7 +140,7 @@ pub struct BrowserCall {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RendererReply {
     pub assignment: RendererAssignmentId,
-    pub reply: Reply,
+    pub reply: ReplyPayload,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

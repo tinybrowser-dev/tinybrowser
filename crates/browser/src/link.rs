@@ -23,11 +23,11 @@ use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceH
 use crate::site::Site;
 use crate::storage::SessionStorage;
 use crate::wire::{
-    BodyChunk, BrowserCall, BrowsingContextCall, Command as RendererCommand, FromRenderer,
-    HostNotice, MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice,
-    RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, ServiceWorkerCall,
-    ServiceWorkerNotice, ServiceWorkerReply, ServiceWorkerTarget, StorageCall, WebSocketCall,
-    WebSocketOpen,
+    BodyChunk, BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall,
+    NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply,
+    RendererRequest, ReplyMismatch, ReplyPayload, ResponseStart, ServiceCall, ServiceReply,
+    ServiceWorkerCall, ServiceWorkerNotice, ServiceWorkerReply, ServiceWorkerTarget, StorageCall,
+    WebSocketCall, WebSocketOpen, command,
 };
 use ::extensions::{
     ActionApiCall, CssInjection, ExtensionApiCall, ExtensionApiReply, ExtensionContext,
@@ -229,17 +229,20 @@ impl ResponseWriter {
         self.process.bounded(self.upload.write(payload)).await
     }
 
-    pub(crate) async fn finish(self) -> Result<Reply, TabError> {
+    pub(crate) async fn finish(self) -> Result<(), TabError> {
         let Self {
             assignment,
             process,
             upload,
         } = self;
         let response = process.bounded(upload.finish()).await?;
-        decode_reply(assignment, response)
+        settle_reply(
+            &process.kill,
+            assigned_reply(assignment, &response).and_then(ReplyPayload::decode_unit),
+        )
     }
 
-    pub(crate) async fn abort(self, failure: renderer::DialFailure) -> Result<Reply, TabError> {
+    pub(crate) async fn abort(self, failure: renderer::DialFailure) -> Result<(), TabError> {
         let Self {
             assignment,
             process,
@@ -248,7 +251,10 @@ impl ResponseWriter {
         let response = process
             .bounded(upload.abort(format!("{failure:?}")))
             .await?;
-        decode_reply(assignment, response)
+        settle_reply(
+            &process.kill,
+            assigned_reply(assignment, &response).and_then(ReplyPayload::decode_unit),
+        )
     }
 }
 
@@ -298,12 +304,10 @@ impl RendererHandle {
                     .call(RendererCall::Assign { assignment }, Queue::Data),
             )
             .await?;
-        decode_reply(assignment, response).and_then(|reply| match reply {
-            Reply::Unit(result) => result,
-            other => Err(TabError::RendererUnavailable {
-                message: format!("unexpected assignment reply: {other:?}"),
-            }),
-        })
+        settle_reply(
+            &self.kill,
+            assigned_reply(assignment, &response).and_then(ReplyPayload::decode_unit),
+        )
     }
 
     pub(crate) fn notify_lossy(&self, notice: HostNotice) -> bool {
@@ -332,90 +336,95 @@ impl RendererHandle {
         }
     }
 
-    pub(crate) async fn request(
+    pub(crate) async fn request<R: RendererRequest>(
         &self,
         assignment: RendererAssignmentId,
-        command: RendererCommand,
-    ) -> Result<Reply, TabError> {
+        request: R,
+    ) -> Result<R::Reply, TabError> {
         let response = self
             .bounded(self.client.call(
                 RendererCall::Command {
                     assignment,
-                    command,
+                    command: request.into(),
                 },
                 Queue::Data,
             ))
             .await?;
-        decode_reply(assignment, response)
+        settle_reply(
+            &self.kill,
+            assigned_reply(assignment, &response).and_then(ReplyPayload::decode::<R>),
+        )
     }
 
     pub(crate) async fn request_bytes(
         &self,
         assignment: RendererAssignmentId,
-        command: RendererCommand,
+        request: command::Screenshot,
     ) -> Result<Vec<u8>, TabError> {
         let (response, bytes) = self
             .bounded(self.client.call_download(
                 RendererCall::Command {
                     assignment,
-                    command,
+                    command: request.into(),
                 },
                 MAX_RENDERER_STREAM_BYTES,
                 Queue::Data,
             ))
             .await?;
-        match decode_reply(assignment, response)? {
-            Reply::Screenshot {
-                result: Ok(expected),
-            } if usize::try_from(expected).ok() == Some(bytes.len()) => Ok(bytes),
-            Reply::Screenshot { result: Ok(_) } => Err(TabError::RendererUnavailable {
-                message: "screenshot stream length mismatch".into(),
-            }),
-            Reply::Screenshot { result: Err(error) } => Err(error),
-            other => Err(TabError::RendererUnavailable {
-                message: format!("unexpected reply for byte request: {other:?}"),
-            }),
+        let expected = settle_reply(
+            &self.kill,
+            assigned_reply(assignment, &response)
+                .and_then(ReplyPayload::decode::<command::Screenshot>),
+        )?;
+        if usize::try_from(expected).ok() == Some(bytes.len()) {
+            Ok(bytes)
+        } else {
+            settle_reply(
+                &self.kill,
+                Err(ReplyMismatch {
+                    message: "screenshot stream length mismatch".into(),
+                }),
+            )
         }
     }
 
     pub(crate) async fn request_rgba(
         &self,
         assignment: RendererAssignmentId,
-        command: RendererCommand,
+        request: command::Render,
     ) -> Result<crate::wire::RgbaFrame, TabError> {
         let (response, bytes) = self
             .bounded(self.client.call_download(
                 RendererCall::Command {
                     assignment,
-                    command,
+                    command: request.into(),
                 },
                 MAX_RENDERER_STREAM_BYTES,
                 Queue::Data,
             ))
             .await?;
-        match decode_reply(assignment, response)? {
-            Reply::Rgba { result: Ok(size) } => {
-                let expected = usize::try_from(size.width)
-                    .ok()
-                    .zip(usize::try_from(size.height).ok())
-                    .and_then(|(width, height)| width.checked_mul(height))
-                    .and_then(|pixels| pixels.checked_mul(4));
-                if expected == Some(bytes.len()) {
-                    Ok(crate::wire::RgbaFrame {
-                        width: size.width,
-                        height: size.height,
-                        pixels: bytes,
-                    })
-                } else {
-                    Err(TabError::RendererUnavailable {
-                        message: "rendered frame stream length mismatch".into(),
-                    })
-                }
-            }
-            Reply::Rgba { result: Err(error) } => Err(error),
-            other => Err(TabError::RendererUnavailable {
-                message: format!("unexpected reply for RGBA request: {other:?}"),
-            }),
+        let size = settle_reply(
+            &self.kill,
+            assigned_reply(assignment, &response).and_then(ReplyPayload::decode::<command::Render>),
+        )?;
+        let expected = usize::try_from(size.width)
+            .ok()
+            .zip(usize::try_from(size.height).ok())
+            .and_then(|(width, height)| width.checked_mul(height))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if expected == Some(bytes.len()) {
+            Ok(crate::wire::RgbaFrame {
+                width: size.width,
+                height: size.height,
+                pixels: bytes,
+            })
+        } else {
+            settle_reply(
+                &self.kill,
+                Err(ReplyMismatch {
+                    message: "rendered frame stream length mismatch".into(),
+                }),
+            )
         }
     }
 
@@ -425,7 +434,7 @@ impl RendererHandle {
         frame: FrameId,
         generation: u64,
         mount: Mount,
-    ) -> Result<Reply, TabError> {
+    ) -> Result<(), TabError> {
         let response = self
             .start_response(assignment, frame, generation, &mount)
             .await?;
@@ -488,14 +497,33 @@ impl RendererHandle {
     }
 }
 
-fn decode_reply(
+fn assigned_reply(
     assignment: RendererAssignmentId,
-    response: RendererReply,
-) -> Result<Reply, TabError> {
+    response: &RendererReply,
+) -> Result<&ReplyPayload, ReplyMismatch> {
     if response.assignment == assignment {
-        Ok(response.reply)
+        Ok(&response.reply)
     } else {
-        Err(TabError::ActorStopped)
+        Err(ReplyMismatch {
+            message: format!(
+                "reply for assignment {:?} arrived on assignment {assignment:?}",
+                response.assignment
+            ),
+        })
+    }
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/bad_message.cc — a renderer that breaks the reply protocol is terminated, as for any other violation.
+fn settle_reply<T>(
+    kill: &watch::Sender<bool>,
+    decoded: Result<Result<T, TabError>, ReplyMismatch>,
+) -> Result<T, TabError> {
+    match decoded {
+        Ok(result) => result,
+        Err(mismatch) => {
+            let _sent = kill.send(true);
+            Err(mismatch.into())
+        }
     }
 }
 
@@ -3957,6 +3985,7 @@ fn attach_service_workers(
         renderer,
         Arc::new(LinkServiceWorkerPort {
             client: client.clone(),
+            kill: kill.clone(),
         }),
     );
     detach
@@ -3964,6 +3993,7 @@ fn attach_service_workers(
 
 struct LinkServiceWorkerPort {
     client: RendererClient,
+    kill: watch::Sender<bool>,
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api — an event a context waits on must not be dropped when the bounded queue is full, so delivery waits for room instead.
@@ -4042,28 +4072,14 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
         Box<dyn std::future::Future<Output = Result<renderer::RemoteValue, TabError>> + Send>,
     > {
         let client = self.client.clone();
-        Box::pin(async move {
-            let reply = client
-                .call(
-                    RendererCall::Command {
-                        assignment,
-                        command: RendererCommand::ExecuteServiceWorkerScript {
-                            worker,
-                            source,
-                            timeout_ms: timeout.map(|timeout| {
-                                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
-                            }),
-                        },
-                    },
-                    Queue::Data,
-                )
-                .await
-                .map_err(|_| TabError::RendererCrashed)?;
-            match reply.reply {
-                Reply::Value(result) => result,
-                _ => Err(TabError::ActorStopped),
-            }
-        })
+        let kill = self.kill.clone();
+        let request = command::ExecuteServiceWorkerScript {
+            worker,
+            source,
+            timeout_ms: timeout
+                .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+        };
+        Box::pin(async move { worker_request(&client, &kill, assignment, request).await })
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the worker's renderer owns the wait and reports it settled
@@ -4075,22 +4091,9 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
         source: renderer::ScriptSource,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TabError>> + Send>> {
         let client = self.client.clone();
-        Box::pin(async move {
-            let reply = client
-                .call(
-                    RendererCall::Command {
-                        assignment,
-                        command: RendererCommand::WaitForJs { id, frame, source },
-                    },
-                    Queue::Data,
-                )
-                .await
-                .map_err(|_| TabError::RendererCrashed)?;
-            match reply.reply {
-                Reply::Unit(result) => result,
-                _ => Err(TabError::ActorStopped),
-            }
-        })
+        let kill = self.kill.clone();
+        let request = command::WaitForJs { id, frame, source };
+        Box::pin(async move { worker_request(&client, &kill, assignment, request).await })
     }
 
     fn schedule_state(
@@ -4100,22 +4103,10 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
         Box<dyn std::future::Future<Output = Result<renderer::ScheduleState, TabError>> + Send>,
     > {
         let client = self.client.clone();
-        Box::pin(async move {
-            let reply = client
-                .call(
-                    RendererCall::Command {
-                        assignment,
-                        command: RendererCommand::ScheduleState,
-                    },
-                    Queue::Data,
-                )
-                .await
-                .map_err(|_| TabError::RendererCrashed)?;
-            match reply.reply {
-                Reply::ScheduleState(result) => result,
-                _ => Err(TabError::ActorStopped),
-            }
-        })
+        let kill = self.kill.clone();
+        Box::pin(
+            async move { worker_request(&client, &kill, assignment, command::ScheduleState).await },
+        )
     }
 
     // https://tc39.es/ecma262/#sec-math.random
@@ -4125,23 +4116,32 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
         seed: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TabError>> + Send>> {
         let client = self.client.clone();
-        Box::pin(async move {
-            let reply = client
-                .call(
-                    RendererCall::Command {
-                        assignment,
-                        command: RendererCommand::ReseedRandom { seed },
-                    },
-                    Queue::Data,
-                )
-                .await
-                .map_err(|_| TabError::RendererCrashed)?;
-            match reply.reply {
-                Reply::Unit(result) => result,
-                _ => Err(TabError::ActorStopped),
-            }
-        })
+        let kill = self.kill.clone();
+        let request = command::ReseedRandom { seed };
+        Box::pin(async move { worker_request(&client, &kill, assignment, request).await })
     }
+}
+
+async fn worker_request<R: RendererRequest>(
+    client: &RendererClient,
+    kill: &watch::Sender<bool>,
+    assignment: RendererAssignmentId,
+    request: R,
+) -> Result<R::Reply, TabError> {
+    let response = client
+        .call(
+            RendererCall::Command {
+                assignment,
+                command: request.into(),
+            },
+            Queue::Data,
+        )
+        .await
+        .map_err(|_| TabError::RendererCrashed)?;
+    settle_reply(
+        kill,
+        assigned_reply(assignment, &response).and_then(ReplyPayload::decode::<R>),
+    )
 }
 
 async fn complete_handshake(

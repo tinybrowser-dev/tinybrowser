@@ -11,7 +11,7 @@ use crate::link::{RendererHandle, ResponseWriter};
 use crate::manager::RendererId;
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
-use crate::wire::{Command as RendererCommand, HostNotice, RendererAssignmentId, Reply};
+use crate::wire::{HostNotice, RendererAssignmentId, RendererRequest, command};
 use renderer::{FrameId, Mount, RendererEvent, TabError};
 
 const EVENT_SUBSCRIBER_CAPACITY: usize = 4096;
@@ -204,22 +204,25 @@ impl Assignment {
         events.insert(extension, subscription);
     }
 
-    pub(crate) async fn request(&self, command: RendererCommand) -> Result<Reply, TabError> {
-        self.process.request(self.id, command).await
+    pub(crate) async fn request<R: RendererRequest>(
+        &self,
+        request: R,
+    ) -> Result<R::Reply, TabError> {
+        self.process.request(self.id, request).await
     }
 
     pub(crate) async fn request_bytes(
         &self,
-        command: RendererCommand,
+        request: command::Screenshot,
     ) -> Result<Vec<u8>, TabError> {
-        self.process.request_bytes(self.id, command).await
+        self.process.request_bytes(self.id, request).await
     }
 
     pub(crate) async fn request_rgba(
         &self,
-        command: RendererCommand,
+        request: command::Render,
     ) -> Result<crate::wire::RgbaFrame, TabError> {
-        self.process.request_rgba(self.id, command).await
+        self.process.request_rgba(self.id, request).await
     }
 
     pub(crate) async fn mount(
@@ -227,7 +230,7 @@ impl Assignment {
         frame: FrameId,
         generation: u64,
         mount: Mount,
-    ) -> Result<Reply, TabError> {
+    ) -> Result<(), TabError> {
         self.process.mount(self.id, frame, generation, mount).await
     }
 

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use renderer::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
-    EntryId, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext,
-    ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost,
+    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext, ExtensionHost,
+    FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost,
     ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost, StorageKind,
     TURN_SCRIPT_BUDGET, TabError,
 };
@@ -18,9 +18,9 @@ use crate::extension::ExtensionApiReplyExt;
 use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, Command, FromRenderer, HostNotice, MessagingCall,
-    NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply, Reply,
-    ResponseStart, ScreencastCommand, ServiceCall, ServiceReply, ServiceWorkerCall,
-    ServiceWorkerReply, StorageCall, ToRenderer, WebSocketCall, WebSocketOpen,
+    NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply,
+    RendererRequest, ReplyPayload, ResponseStart, ServiceCall, ServiceReply, ServiceWorkerCall,
+    ServiceWorkerReply, StorageCall, ToRenderer, WebSocketCall, WebSocketOpen, command,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -43,7 +43,7 @@ impl crate::exchange::Direction for RendererToBrowser {
 const MAX_CANCELLED_STREAMS: usize = 256;
 
 enum Handled {
-    Reply(Reply),
+    Reply(ReplyPayload),
     Deferred,
     Screenshot(Vec<u8>),
     Render(renderer::RgbaImage),
@@ -1073,7 +1073,7 @@ impl Session {
                     id: RequestId::new(id),
                     body: RendererReply {
                         assignment: *assignment,
-                        reply: Reply::Value(result),
+                        reply: ReplyPayload::reply::<command::ExecuteScript>(&result),
                     },
                 }) {
                     failed = true;
@@ -1176,57 +1176,7 @@ impl Session {
         command: Command,
     ) -> bool {
         let Some(engine) = self.engines.get_mut(&assignment) else {
-            let reply = match command {
-                Command::ExecuteScript { .. } | Command::ExecuteServiceWorkerScript { .. } => {
-                    Reply::Value(Err(stream_error("unknown assignment")))
-                }
-                Command::PromptToUnload { .. } => {
-                    Reply::UnloadCheck(Err(stream_error("unknown assignment")))
-                }
-                Command::Evaluate { .. } => Reply::Text(Err(stream_error("unknown assignment"))),
-                Command::Screenshot { .. } => Reply::Screenshot {
-                    result: Err(stream_error("unknown assignment")),
-                },
-                Command::Render { .. } => Reply::Rgba {
-                    result: Err(stream_error("unknown assignment")),
-                },
-                Command::DocumentGeneration { .. } => {
-                    Reply::Generation(Err(stream_error("unknown assignment")))
-                }
-                Command::Dom { .. } => Reply::Dom(Err(stream_error("unknown assignment"))),
-                Command::DocumentState { .. } => {
-                    Reply::DocumentState(Err(stream_error("unknown assignment")))
-                }
-                Command::ScheduleState => {
-                    Reply::ScheduleState(Err(stream_error("unknown assignment")))
-                }
-                Command::AddInitScript { .. }
-                | Command::AddBinding { .. }
-                | Command::InsertContentCss { .. }
-                | Command::RemoveContentCss { .. }
-                | Command::RemoveInitScript { .. }
-                | Command::Screencast(..)
-                | Command::SetViewport { .. }
-                | Command::SetIdentity { .. }
-                | Command::SetTimeZone { .. }
-                | Command::ReseedRandom { .. }
-                | Command::SetEmulation { .. }
-                | Command::SetPageState { .. }
-                | Command::ContentSize { .. }
-                | Command::WaitForJs { .. }
-                | Command::CancelWait { .. }
-                | Command::WindowMessage(..)
-                | Command::HistoryTraverse { .. }
-                | Command::NavigateFragment { .. }
-                | Command::HistoryTraverseFrame { .. }
-                | Command::HistoryEvicted { .. }
-                | Command::SetHistory { .. }
-                | Command::StopLoading { .. }
-                | Command::NavigateFrame { .. }
-                | Command::CancelFilePicker { .. } => {
-                    Reply::Unit(Err(stream_error("unknown assignment")))
-                }
-            };
+            let reply = ReplyPayload::error(stream_error("unknown assignment"));
             return out(Frame::Reply {
                 id,
                 body: RendererReply { assignment, reply },
@@ -1326,7 +1276,7 @@ fn reply_result(
         id,
         body: RendererReply {
             assignment,
-            reply: Reply::Unit(result),
+            reply: ReplyPayload::unit(&result),
         },
     })
 }
@@ -1525,196 +1475,310 @@ fn stream_error(message: &str) -> TabError {
     }
 }
 
-fn applied(apply: impl FnOnce()) -> Handled {
-    apply();
-    Handled::Reply(Reply::Unit(Ok(())))
-}
-
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc
 fn execute_service_worker_script(
     engine: &mut Engine,
     id: u64,
-    worker: u64,
-    source: &renderer::ScriptSource,
-    timeout_ms: Option<u64>,
+    request: &command::ExecuteServiceWorkerScript,
 ) -> Handled {
-    let timeout = timeout_ms.map(Duration::from_millis);
-    match engine.start_service_worker_execute(id, worker, source.as_ref(), timeout) {
+    let timeout = request.timeout_ms.map(Duration::from_millis);
+    let source = request.source.as_ref();
+    match engine.start_service_worker_execute(id, request.worker, source, timeout) {
         Ok(()) => Handled::Deferred,
-        Err(error) => Handled::Reply(Reply::Value(Err(error))),
+        Err(error) => reply::<command::ExecuteServiceWorkerScript>(&Err(error)),
     }
+}
+
+fn reply<R: RendererRequest>(result: &Result<R::Reply, TabError>) -> Handled {
+    Handled::Reply(ReplyPayload::reply::<R>(result))
+}
+
+trait Apply: RendererRequest + Sized {
+    fn apply(self, engine: &mut Engine) -> Result<Self::Reply, TabError>;
+}
+
+fn answer<R: Apply>(engine: &mut Engine, request: R) -> Handled {
+    reply::<R>(&request.apply(engine))
 }
 
 fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
     match command {
-        Command::ExecuteScript {
-            frame,
-            source,
-            timeout_ms,
-        } => execute_script(engine, id, frame, &source, timeout_ms),
-        Command::InsertContentCss {
-            frame,
-            id,
-            css,
-            origin,
-        } => Handled::Reply(Reply::Unit(
-            engine.insert_content_css(frame, id, &css, origin),
-        )),
-        Command::RemoveContentCss { frame, id } => {
-            Handled::Reply(Reply::Unit(engine.remove_content_css(frame, id)))
+        Command::ExecuteScript(request) => execute_script(engine, id, &request),
+        Command::ExecuteServiceWorkerScript(request) => {
+            execute_service_worker_script(engine, id, &request)
         }
-        Command::ExecuteServiceWorkerScript {
-            worker,
-            source,
-            timeout_ms,
-        } => execute_service_worker_script(engine, id, worker, &source, timeout_ms),
-        Command::Evaluate { frame, source } => {
-            Handled::Reply(Reply::Text(engine.eval_in(frame, &source)))
-        }
-        Command::AddInitScript { id, source, timing } => {
-            engine.add_init_script(id, &source, timing);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
-        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
-        Command::AddBinding { name, timing } => {
-            engine.add_binding(&name, timing);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
-        Command::RemoveInitScript { id } => applied(|| engine.remove_init_script(id)),
-        Command::SetViewport { frame, viewport } => {
-            Handled::Reply(Reply::Unit(engine.set_viewport(frame, viewport)))
-        }
-        Command::SetIdentity { identity } => applied(|| engine.set_identity(*identity)),
-        Command::SetTimeZone { time_zone } => applied(|| engine.set_time_zone(time_zone)),
-        Command::ReseedRandom { seed } => applied(|| engine.reseed_random(seed)),
-        Command::SetEmulation { emulation } => applied(|| engine.set_emulation(*emulation)),
-        Command::SetPageState { state } => applied(|| engine.set_page_state(state)),
-        Command::ContentSize { frame } => {
-            Handled::Reply(Reply::ContentSize(engine.content_size(frame)))
-        }
-        Command::DocumentState { frame } => {
-            Handled::Reply(Reply::DocumentState(engine.document_state(frame)))
-        }
-        Command::ScheduleState => Handled::Reply(Reply::ScheduleState(Ok(engine.schedule_state()))),
-        Command::Dom { frame, request } => {
-            Handled::Reply(Reply::Dom(engine.dom(frame, &request).map(Box::new)))
-        }
-        Command::WaitForJs { id, frame, source } => {
-            Handled::Reply(Reply::Unit(engine.add_js_waiter(id, frame, source)))
-        }
-        Command::CancelWait { id } => applied(|| engine.cancel_js_waiter(id)),
-        Command::Screenshot { frame, request } => screenshot(engine, frame, &request),
-        Command::Render { frame, request } => render(engine, frame, &request),
-        Command::Screencast(screencast) => screencast.handle(engine),
-        Command::DocumentGeneration { frame } => {
-            Handled::Reply(Reply::Generation(engine.document_generation(frame)))
-        }
-        Command::WindowMessage(message) => {
-            applied(|| engine.receive_remote_window_message(message))
-        }
-        Command::HistoryTraverse { url, history } => {
-            Handled::Reply(Reply::Unit(engine.traverse_history(&url, &history)))
-        }
-        Command::NavigateFragment { url } => {
-            Handled::Reply(Reply::Unit(engine.navigate_fragment(&url)))
-        }
-        Command::HistoryTraverseFrame {
-            frame,
-            entry,
-            url,
-            history,
-            same_document,
-            reload,
-        } => traverse_frame(engine, frame, entry, &url, &history, same_document, reload),
-        Command::HistoryEvicted { entries } => {
-            engine.evict_history_entries(&entries);
-            Handled::Reply(Reply::Unit(Ok(())))
-        }
-        Command::SetHistory { frame, history } => applied(|| engine.set_history(frame, &history)),
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
-        Command::StopLoading { frame } => Handled::Reply(Reply::Unit(engine.stop_loading(frame))),
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-        Command::PromptToUnload { frame } => {
-            Handled::Reply(Reply::UnloadCheck(Ok(engine.prompt_to_unload(frame))))
-        }
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-        Command::NavigateFrame { frame, url } => {
-            Handled::Reply(Reply::Unit(engine.navigate_frame_to(frame, &url)))
-        }
-        // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
-        Command::CancelFilePicker { frame, picker } => {
-            Handled::Reply(Reply::Unit(engine.cancel_file_picker(frame, picker)))
-        }
+        Command::Screenshot(request) => screenshot(engine, &request),
+        Command::Render(request) => render(engine, &request),
+        Command::InsertContentCss(request) => answer(engine, request),
+        Command::RemoveContentCss(request) => answer(engine, request),
+        Command::Evaluate(request) => answer(engine, request),
+        Command::AddInitScript(request) => answer(engine, request),
+        Command::AddBinding(request) => answer(engine, request),
+        Command::RemoveInitScript(request) => answer(engine, request),
+        Command::SetViewport(request) => answer(engine, request),
+        Command::SetIdentity(request) => answer(engine, request),
+        Command::SetTimeZone(request) => answer(engine, request),
+        Command::ReseedRandom(request) => answer(engine, request),
+        Command::SetEmulation(request) => answer(engine, request),
+        Command::SetPageState(request) => answer(engine, request),
+        Command::ContentSize(request) => answer(engine, request),
+        Command::DocumentState(request) => answer(engine, request),
+        Command::ScheduleState(request) => answer(engine, request),
+        Command::Dom(request) => answer(engine, request),
+        Command::WaitForJs(request) => answer(engine, request),
+        Command::CancelWait(request) => answer(engine, request),
+        Command::Screencast(request) => answer(engine, request),
+        Command::DocumentGeneration(request) => answer(engine, request),
+        Command::WindowMessage(request) => answer(engine, request),
+        Command::HistoryTraverse(request) => answer(engine, request),
+        Command::NavigateFragment(request) => answer(engine, request),
+        Command::HistoryTraverseFrame(request) => answer(engine, request),
+        Command::HistoryEvicted(request) => answer(engine, request),
+        Command::SetHistory(request) => answer(engine, request),
+        Command::StopLoading(request) => answer(engine, request),
+        Command::PromptToUnload(request) => answer(engine, request),
+        Command::NavigateFrame(request) => answer(engine, request),
+        Command::CancelFilePicker(request) => answer(engine, request),
     }
 }
 
-impl ScreencastCommand {
-    fn handle(self, engine: &mut Engine) -> Handled {
+impl Apply for command::InsertContentCss {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.insert_content_css(self.frame, self.id, &self.css, self.origin)
+    }
+}
+
+impl Apply for command::RemoveContentCss {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.remove_content_css(self.frame, self.id)
+    }
+}
+
+impl Apply for command::Evaluate {
+    fn apply(self, engine: &mut Engine) -> Result<String, TabError> {
+        engine.eval_in(self.frame, &self.source)
+    }
+}
+
+impl Apply for command::AddInitScript {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.add_init_script(self.id, &self.source, self.timing);
+        Ok(())
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
+impl Apply for command::AddBinding {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.add_binding(&self.name, self.timing);
+        Ok(())
+    }
+}
+
+impl Apply for command::RemoveInitScript {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.remove_init_script(self.id);
+        Ok(())
+    }
+}
+
+impl Apply for command::SetViewport {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.set_viewport(self.frame, self.viewport)
+    }
+}
+
+impl Apply for command::SetIdentity {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.set_identity(*self.identity);
+        Ok(())
+    }
+}
+
+impl Apply for command::SetTimeZone {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.set_time_zone(self.time_zone);
+        Ok(())
+    }
+}
+
+impl Apply for command::ReseedRandom {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.reseed_random(self.seed);
+        Ok(())
+    }
+}
+
+impl Apply for command::SetEmulation {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.set_emulation(*self.emulation);
+        Ok(())
+    }
+}
+
+impl Apply for command::SetPageState {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.set_page_state(self.state);
+        Ok(())
+    }
+}
+
+impl Apply for command::ContentSize {
+    fn apply(self, engine: &mut Engine) -> Result<(f32, f32), TabError> {
+        engine.content_size(self.frame)
+    }
+}
+
+impl Apply for command::DocumentState {
+    fn apply(self, engine: &mut Engine) -> Result<renderer::DocumentLoadState, TabError> {
+        engine.document_state(self.frame)
+    }
+}
+
+impl Apply for command::ScheduleState {
+    fn apply(self, engine: &mut Engine) -> Result<renderer::ScheduleState, TabError> {
+        Ok(engine.schedule_state())
+    }
+}
+
+impl Apply for command::Dom {
+    fn apply(self, engine: &mut Engine) -> Result<renderer::DomReply, TabError> {
+        engine.dom(self.frame, &self.request)
+    }
+}
+
+impl Apply for command::WaitForJs {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.add_js_waiter(self.id, self.frame, self.source)
+    }
+}
+
+impl Apply for command::CancelWait {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.cancel_js_waiter(self.id);
+        Ok(())
+    }
+}
+
+impl Apply for command::Screencast {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
         match self {
-            Self::Start { options } => {
-                Handled::Reply(Reply::Unit(engine.start_screencast(&options)))
+            Self::Start { options } => engine.start_screencast(&options),
+            Self::Stop => {
+                engine.stop_screencast();
+                Ok(())
             }
-            Self::Stop => applied(|| engine.stop_screencast()),
-            Self::FrameAck { session_id } => applied(|| engine.screencast_frame_ack(session_id)),
+            Self::FrameAck { session_id } => {
+                engine.screencast_frame_ack(session_id);
+                Ok(())
+            }
         }
     }
 }
 
-fn execute_script(
-    engine: &mut Engine,
-    id: u64,
-    frame: FrameId,
-    source: &renderer::ScriptSource,
-    timeout_ms: Option<u64>,
-) -> Handled {
-    let timeout = timeout_ms.map(Duration::from_millis);
-    if frame.as_worker().is_some() {
-        return match engine.start_worker_execute(id, frame, source.as_ref(), timeout) {
+impl Apply for command::DocumentGeneration {
+    fn apply(self, engine: &mut Engine) -> Result<u64, TabError> {
+        engine.document_generation(self.frame)
+    }
+}
+
+impl Apply for command::WindowMessage {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.receive_remote_window_message(self.message);
+        Ok(())
+    }
+}
+
+impl Apply for command::HistoryTraverse {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.traverse_history(&self.url, &self.history)
+    }
+}
+
+impl Apply for command::NavigateFragment {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.navigate_fragment(&self.url)
+    }
+}
+
+impl Apply for command::HistoryTraverseFrame {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.traverse_frame_history(
+            self.frame,
+            self.entry,
+            &self.url,
+            &self.history,
+            self.same_document,
+            self.reload,
+        )
+    }
+}
+
+impl Apply for command::HistoryEvicted {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.evict_history_entries(&self.entries);
+        Ok(())
+    }
+}
+
+impl Apply for command::SetHistory {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.set_history(self.frame, &self.history);
+        Ok(())
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+impl Apply for command::StopLoading {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.stop_loading(self.frame)
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+impl Apply for command::PromptToUnload {
+    fn apply(self, engine: &mut Engine) -> Result<renderer::protocol::UnloadCheck, TabError> {
+        Ok(engine.prompt_to_unload(self.frame))
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+impl Apply for command::NavigateFrame {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.navigate_frame_to(self.frame, &self.url)
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
+impl Apply for command::CancelFilePicker {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.cancel_file_picker(self.frame, self.picker)
+    }
+}
+
+fn execute_script(engine: &mut Engine, id: u64, request: &command::ExecuteScript) -> Handled {
+    let timeout = request.timeout_ms.map(Duration::from_millis);
+    let source = request.source.as_ref();
+    if request.frame.as_worker().is_some() {
+        return match engine.start_worker_execute(id, request.frame, source, timeout) {
             Ok(()) => Handled::Deferred,
-            Err(error) => Handled::Reply(Reply::Value(Err(error))),
+            Err(error) => reply::<command::ExecuteScript>(&Err(error)),
         };
     }
-    Handled::Reply(Reply::Value(engine.execute_remote_in(
-        frame,
-        source.as_ref(),
-        timeout,
-    )))
+    reply::<command::ExecuteScript>(&engine.execute_remote_in(request.frame, source, timeout))
 }
 
-fn traverse_frame(
-    engine: &mut Engine,
-    frame: FrameId,
-    entry: EntryId,
-    url: &str,
-    history: &renderer::HistorySnapshot,
-    same_document: bool,
-    reload: bool,
-) -> Handled {
-    Handled::Reply(Reply::Unit(engine.traverse_frame_history(
-        frame,
-        entry,
-        url,
-        history,
-        same_document,
-        reload,
-    )))
-}
-
-fn screenshot(
-    engine: &mut Engine,
-    frame: FrameId,
-    request: &renderer::ScreenshotRequest,
-) -> Handled {
-    match engine.screenshot_frame(frame, request) {
+fn screenshot(engine: &mut Engine, request: &command::Screenshot) -> Handled {
+    match engine.screenshot_frame(request.frame, &request.request) {
         Ok(png) => Handled::Screenshot(png),
-        Err(error) => Handled::Reply(Reply::Screenshot { result: Err(error) }),
+        Err(error) => reply::<command::Screenshot>(&Err(error)),
     }
 }
 
-fn render(engine: &mut Engine, frame: FrameId, request: &renderer::ScreenshotRequest) -> Handled {
-    match engine.render_frame(frame, request) {
+fn render(engine: &mut Engine, request: &command::Render) -> Handled {
+    match engine.render_frame(request.frame, &request.request) {
         Ok(image) => Handled::Render(image),
-        Err(error) => Handled::Reply(Reply::Rgba { result: Err(error) }),
+        Err(error) => reply::<command::Render>(&Err(error)),
     }
 }
 
@@ -1729,9 +1793,9 @@ fn stream_screenshot(
             id,
             body: RendererReply {
                 assignment,
-                reply: Reply::Screenshot {
-                    result: Err(stream_error("screenshot exceeds the IPC length cap")),
-                },
+                reply: ReplyPayload::reply::<command::Screenshot>(&Err(stream_error(
+                    "screenshot exceeds the IPC length cap",
+                ))),
             },
         });
     };
@@ -1742,7 +1806,7 @@ fn stream_screenshot(
         id,
         body: RendererReply {
             assignment,
-            reply: Reply::Screenshot { result: Ok(len) },
+            reply: ReplyPayload::reply::<command::Screenshot>(&Ok(len)),
         },
     })
 }
@@ -1758,9 +1822,9 @@ fn stream_render(
             id,
             body: RendererReply {
                 assignment,
-                reply: Reply::Rgba {
-                    result: Err(stream_error("rendered frame exceeds the IPC length cap")),
-                },
+                reply: ReplyPayload::reply::<command::Render>(&Err(stream_error(
+                    "rendered frame exceeds the IPC length cap",
+                ))),
             },
         });
     }
@@ -1771,12 +1835,10 @@ fn stream_render(
         id,
         body: RendererReply {
             assignment,
-            reply: Reply::Rgba {
-                result: Ok(crate::wire::RgbaSize {
-                    width: image.width,
-                    height: image.height,
-                }),
-            },
+            reply: ReplyPayload::reply::<command::Render>(&Ok(crate::wire::RgbaSize {
+                width: image.width,
+                height: image.height,
+            })),
         },
     })
 }
@@ -1959,11 +2021,11 @@ mod tests {
                 id: RequestId::new(request),
                 body: RendererCall::Command {
                     assignment,
-                    command: Command::ExecuteScript {
+                    command: Command::ExecuteScript(command::ExecuteScript {
                         frame: FrameId::MAIN,
                         source: ScriptSource::Page(source.to_owned()),
                         timeout_ms: None,
-                    },
+                    }),
                 },
             }),
             out,
@@ -1984,8 +2046,8 @@ mod tests {
                 | Frame::Cancel { .. } => None,
             })
             .expect("reply");
-        match reply {
-            Reply::Value(Ok(RemoteValue::String(actual))) => assert_eq!(actual, expected),
+        match reply.decode::<command::ExecuteScript>() {
+            Ok(Ok(RemoteValue::String(actual))) => assert_eq!(actual, expected),
             other => panic!("unexpected reply: {other:?}"),
         }
     }
@@ -2067,11 +2129,11 @@ mod tests {
                 id: RequestId::new(request),
                 body: RendererCall::Command {
                     assignment,
-                    command: Command::ExecuteScript {
+                    command: Command::ExecuteScript(command::ExecuteScript {
                         frame: FrameId::worker(worker),
                         source: ScriptSource::BrowserStrict("'w' + (self.counter + 1)".to_owned()),
                         timeout_ms: Some(5_000),
-                    },
+                    }),
                 },
             }),
             &mut sink,

@@ -256,7 +256,9 @@ mod tests {
             id: crate::exchange::RequestId::new(9),
             body: crate::wire::RendererReply {
                 assignment: crate::wire::RendererAssignmentId::new(1),
-                reply: crate::wire::Reply::Value(Ok(renderer::RemoteValue::Number(f64::NAN))),
+                reply: crate::wire::ReplyPayload::reply::<crate::wire::command::ExecuteScript>(
+                    &Ok(renderer::RemoteValue::Number(f64::NAN)),
+                ),
             },
         };
         let back: crate::wire::FromRenderer = round_trip(&message);
@@ -267,8 +269,8 @@ mod tests {
         else {
             panic!("expected a reply frame");
         };
-        match reply {
-            crate::wire::Reply::Value(Ok(renderer::RemoteValue::Number(number))) => {
+        match reply.decode::<crate::wire::command::ExecuteScript>() {
+            Ok(Ok(renderer::RemoteValue::Number(number))) => {
                 assert!(number.is_nan());
             }
             other => panic!("expected NaN, got {other:?}"),
@@ -297,7 +299,9 @@ mod tests {
                 id: crate::exchange::RequestId::new(raw_id),
                 body: crate::wire::RendererReply {
                     assignment: crate::wire::RendererAssignmentId::new(1),
-                    reply: crate::wire::Reply::Value(Ok(value.clone())),
+                    reply: crate::wire::ReplyPayload::reply::<crate::wire::command::ExecuteScript>(
+                        &Ok(value.clone()),
+                    ),
                 },
             };
             let back: crate::wire::FromRenderer = round_trip(&message);
@@ -308,7 +312,7 @@ mod tests {
             else {
                 panic!("expected a reply frame");
             };
-            let crate::wire::Reply::Value(Ok(back)) = reply else {
+            let Ok(Ok(back)) = reply.decode::<crate::wire::command::ExecuteScript>() else {
                 panic!("expected a value reply");
             };
             assert_eq!(back, value, "round trip");
@@ -595,11 +599,11 @@ mod tests {
             id: crate::exchange::RequestId::new(7),
             body: crate::wire::RendererCall::Command {
                 assignment: crate::wire::RendererAssignmentId::new(1),
-                command: crate::wire::Command::ExecuteScript {
+                command: crate::wire::Command::ExecuteScript(crate::wire::command::ExecuteScript {
                     frame: renderer::FrameId::MAIN,
                     source: renderer::ScriptSource::Page("1+1".into()),
                     timeout_ms: None,
-                },
+                }),
             },
         };
         let bytes = (0..=255).collect::<Vec<u8>>();
@@ -673,11 +677,11 @@ mod tests {
             id: crate::exchange::RequestId::new(1),
             body: crate::wire::RendererCall::Command {
                 assignment: crate::wire::RendererAssignmentId::new(1),
-                command: crate::wire::Command::ExecuteScript {
+                command: crate::wire::Command::ExecuteScript(crate::wire::command::ExecuteScript {
                     frame: renderer::FrameId::MAIN,
                     source: renderer::ScriptSource::Page("x".repeat(MAX_CONTROL_BYTES)),
                     timeout_ms: None,
-                },
+                }),
             },
         };
         let error = write_control(&mut Vec::new(), &message).expect_err("oversized control");

@@ -961,9 +961,9 @@ mod tests {
                     id: RequestId::new(1),
                     body: RendererCall::Command {
                         assignment: RendererAssignmentId::new(1),
-                        command: Command::ContentSize {
+                        command: Command::ContentSize(crate::wire::command::ContentSize {
                             frame: FrameId::MAIN,
-                        },
+                        }),
                     },
                 };
                 assert!(

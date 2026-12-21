@@ -250,6 +250,7 @@ pub enum TabError {
     Dom { message: String },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     NavigationCanceled,
+    ProtocolMismatch { message: String },
 }
 
 impl fmt::Display for TabError {
@@ -276,6 +277,9 @@ impl fmt::Display for TabError {
             Self::Render { message } => write!(f, "render: {message}"),
             Self::Dom { message } => write!(f, "dom: {message}"),
             Self::NavigationCanceled => f.write_str("navigation canceled by beforeunload"),
+            Self::ProtocolMismatch { message } => {
+                write!(f, "renderer protocol mismatch: {message}")
+            }
         }
     }
 }
