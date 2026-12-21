@@ -1031,7 +1031,7 @@ struct NewWorld {
 fn new_world(
     frame: FrameId,
     runtime: &FrameRuntime,
-    init_scripts: &Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+    init_scripts: &crate::js::world::SharedInitScripts,
     bindings: &Rc<RefCell<Vec<String>>>,
 ) -> NewWorld {
     let world = Rc::new(RefCell::new(World::new(
@@ -1064,7 +1064,7 @@ impl Document {
     pub(crate) fn with_shared(
         frame: FrameId,
         runtime: &FrameRuntime,
-        init_scripts: &Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+        init_scripts: &crate::js::world::SharedInitScripts,
         bindings: &Rc<RefCell<Vec<String>>>,
     ) -> Self {
         runtime.shared.lock().begin_document(frame);
@@ -3199,14 +3199,14 @@ impl Document {
 
     fn run_init_scripts(&mut self) {
         let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
-        let scripts: Vec<crate::ScriptSource> = self
+        let scripts: Vec<std::sync::Arc<crate::ScriptSource>> = self
             .world
             .borrow()
             .win()
             .init_scripts
             .borrow()
             .iter()
-            .map(|(_, source)| source.clone())
+            .map(|(_, source)| std::sync::Arc::clone(source))
             .collect();
         for source in scripts {
             if self.js.is_none() {

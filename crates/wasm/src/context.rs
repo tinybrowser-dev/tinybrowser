@@ -1,4 +1,5 @@
 use rt::SyncMutex;
+use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,12 +97,49 @@ impl ContextState {
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                Err(TryRecvError::Lagged(skipped)) => {
+                    logging::warn!(
+                        target: "wasm",
+                        "lifecycle broadcast lagged by {skipped} events; resyncing tabs"
+                    );
+                    self.resync_tabs(registry);
+                }
                 Ok(
                     BrowserLifecycleEvent::RendererCrashed { .. }
                     | BrowserLifecycleEvent::RendererReloadedAfterCrash { .. },
-                )
-                | Err(TryRecvError::Lagged(_)) => {}
+                ) => {}
             }
+        }
+    }
+
+    fn resync_tabs(&self, registry: &Registry) {
+        let live: Vec<_> = self
+            .browser
+            .all_tabs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|tab| self.browser.tab(tab).ok())
+            .filter(|tab| tab.user_context() == &self.id)
+            .collect();
+        let live_ids: HashSet<u64> = live.iter().map(|tab| u64::from(tab.id().get())).collect();
+        for stale in registry.tab_ids_in(self.id.as_str()) {
+            if !live_ids.contains(&stale) {
+                registry.remove_tab(stale);
+                self.pending_closed.lock().push(stale);
+            }
+        }
+        for handle in live {
+            let id = u64::from(handle.id().get());
+            if registry.contains_tab(id) {
+                continue;
+            }
+            let Ok(Ok(opener)) = runtime::drive_sync(handle.opener()) else {
+                continue;
+            };
+            registry.insert_tab(TabState::open(handle, self.browser.clone()));
+            self.pending_opened
+                .lock()
+                .push((id, opener.map(|opener| u64::from(opener.get()))));
         }
     }
 }
@@ -291,16 +329,30 @@ impl GuestUserContext for UserContextBinding {
         let _ = self.browser.clear_local_storage(&self.id, &origin);
     }
 
-    fn add_preload_script(&self, script: String) -> u64 {
-        self.browser
-            .add_context_init_script(&self.id, script)
-            .map_or(0, InitScriptId::get)
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    fn add_preload_script(&self, script: String) -> Result<u64, String> {
+        self.ensure_open()?;
+        let id = runtime::drive_sync(self.browser.add_context_init_script(&self.id, script))?
+            .map_err(|error| error.to_string())?;
+        match id {
+            InitScriptId::Context(id) => Ok(id),
+            InitScriptId::Tab(_) => Err(format!("user context returned a tab script id {id:?}")),
+        }
     }
 
-    fn remove_preload_script(&self, id: u64) {
-        let _ = self
-            .browser
-            .remove_context_init_script(&self.id, InitScriptId::from_raw(id));
+    // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+    fn remove_preload_script(&self, id: u64) -> Result<(), String> {
+        self.ensure_open()?;
+        let removed = runtime::drive_sync(
+            self.browser
+                .remove_context_init_script(&self.id, InitScriptId::Context(id)),
+        )?
+        .map_err(|error| error.to_string())?;
+        if removed {
+            Ok(())
+        } else {
+            Err(format!("no such preload script: {id}"))
+        }
     }
 
     fn clear_cache(&self) {

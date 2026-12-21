@@ -353,7 +353,18 @@ async fn session_loop(
                     reason: DetachReason::TargetClosed,
                 };
             }
-            Step::Lifecycle(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            Step::Lifecycle(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                logging::warn!(
+                    target: "cdp",
+                    "lifecycle broadcast lagged by {skipped} events; checking the debugged tab"
+                );
+                if browser.tab(tab).is_err() {
+                    return Ending::DetachEvent {
+                        reason: DetachReason::TargetClosed,
+                    };
+                }
+            }
+            Step::Lifecycle(Ok(_)) => {}
         }
     }
 }

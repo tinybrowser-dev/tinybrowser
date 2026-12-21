@@ -154,8 +154,8 @@ pub struct NavigateFrame {
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddInitScript {
-    pub id: u64,
-    pub source: Box<renderer::ScriptSource>,
+    pub id: renderer::InitScriptId,
+    pub source: std::sync::Arc<renderer::ScriptSource>,
     pub timing: renderer::ScriptInstallTiming,
 }
 
@@ -168,7 +168,7 @@ pub struct AddBinding {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoveInitScript {
-    pub id: u64,
+    pub id: renderer::InitScriptId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
