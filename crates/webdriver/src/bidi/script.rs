@@ -742,13 +742,6 @@ async fn install_context_preload_script(
         }
         return;
     }
-    let Ok(id) = state
-        .browser
-        .add_context_init_script_source(user_context, entry.source.clone())
-    else {
-        return;
-    };
-    entry.context_script_ids.push((user_context.clone(), id));
     for tab_id in state.browser.all_tabs().unwrap_or_default() {
         let Ok(tab) = state.browser.tab(tab_id) else {
             continue;
@@ -759,8 +752,15 @@ async fn install_context_preload_script(
         let _ = tab
             .add_binding(BIDI_CHANNEL_BINDING, ScriptInstallTiming::OnlyNextDocument)
             .await;
-        let _ = tab.mount_init_script(id, entry.source.clone()).await;
     }
+    let Ok(id) = state
+        .browser
+        .add_context_init_script_source(user_context, entry.source.clone())
+        .await
+    else {
+        return;
+    };
+    entry.context_script_ids.push((user_context.clone(), id));
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
@@ -824,14 +824,10 @@ pub(crate) async fn remove_preload_script(
         }
     }
     for (user_context, id) in entry.context_script_ids {
-        let _ = state.browser.remove_context_init_script(&user_context, id);
-        for tab_id in state.browser.all_tabs().unwrap_or_default() {
-            if let Ok(tab) = state.browser.tab(tab_id)
-                && tab.user_context() == &user_context
-            {
-                let _ = tab.remove_init_script(id.get()).await;
-            }
-        }
+        let _ = state
+            .browser
+            .remove_context_init_script(&user_context, id)
+            .await;
     }
     Ok(EmptyResult::default())
 }

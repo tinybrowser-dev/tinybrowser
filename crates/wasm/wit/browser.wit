@@ -532,9 +532,9 @@ interface engine {
         local-storage: func(origin: string) -> list<storage-entry>;
         clear-local-storage: func(origin: string);
         /// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
-        add-preload-script: func(script: string) -> u64;
+        add-preload-script: func(script: string) -> result<u64, string>;
         /// https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
-        remove-preload-script: func(id: u64);
+        remove-preload-script: func(id: u64) -> result<_, string>;
         clear-cache: func();
         set-cache-disabled: func(disabled: bool);
         /// https://developer.chrome.com/docs/extensions/reference/api/action — the popup opens in the context of the tab it acts on, and is never reported again by take-opened-tabs.
@@ -558,9 +558,9 @@ interface engine {
         url: func() -> result<string, string>;
         last-response: func() -> option<navigation-response>;
         /// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
-        add-preload-script: func(script: string) -> u64;
+        add-preload-script: func(script: string) -> result<u64, string>;
         /// https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
-        remove-preload-script: func(id: u64);
+        remove-preload-script: func(id: u64) -> result<_, string>;
         add-binding: func(name: string);
         /// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
         evaluate: func(expression: string, frame: option<u64>, timeout-ms: option<u64>) -> result<string, string>;

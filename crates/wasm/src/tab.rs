@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use browser::{
     AutomationSession, BrowserHandle, ExecuteScriptOptions, FrameInfo, ImportedHistoryEntry,
-    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle, UserContextId,
+    InitScriptId, NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle, UserContextId,
 };
 use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
 
@@ -294,18 +294,27 @@ impl GuestTab for TabBinding {
         self.last_response.lock().clone()
     }
 
-    fn add_preload_script(&self, script: String) -> u64 {
-        runtime::drive_sync(
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    fn add_preload_script(&self, script: String) -> Result<u64, String> {
+        self.ensure_open()?;
+        let id = runtime::drive_sync(
             self.handle
                 .add_init_script(script, ScriptInstallTiming::OnlyNextDocument),
-        )
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
+        )?
+        .map_err(|error| error.to_string())?;
+        match id {
+            InitScriptId::Tab(id) => Ok(id),
+            InitScriptId::Context(_) => {
+                Err(format!("tab returned a user-context script id {id:?}"))
+            }
+        }
     }
 
-    fn remove_preload_script(&self, id: u64) {
-        let _ = runtime::drive_sync(self.handle.remove_init_script(id));
+    // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+    fn remove_preload_script(&self, id: u64) -> Result<(), String> {
+        self.ensure_open()?;
+        runtime::drive_sync(self.handle.remove_init_script(InitScriptId::Tab(id)))?
+            .map_err(|error| error.to_string())
     }
 
     fn add_binding(&self, name: String) {

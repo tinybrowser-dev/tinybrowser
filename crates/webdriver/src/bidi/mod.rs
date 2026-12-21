@@ -825,7 +825,7 @@ impl BidiState {
             self.attaching_tabs.lock().remove(&tab_id);
             return;
         };
-        let Ok(rx) = tab.subscribe() else {
+        let Ok(subscription) = tab.subscribe_with_backlog() else {
             self.attaching_tabs.lock().remove(&tab_id);
             return;
         };
@@ -834,10 +834,13 @@ impl BidiState {
         self.attaching_tabs.lock().remove(&tab_id);
         let state = Arc::clone(self);
         self.pending_tasks.lock().push(Box::pin(async move {
+            let Ok(rx) = subscription.await else {
+                state.attached_tabs.lock().remove(&tab_id);
+                return;
+            };
             if attach == TabAttach::Existing {
                 realm::register_existing(&state, &tab).await;
             }
-            let _ = tab.release_held_bindings().await;
             forward_tab_events(&state, tab_id, tab, rx, cancel_rx).await;
             state.attached_tabs.lock().remove(&tab_id);
         }));

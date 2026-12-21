@@ -373,11 +373,12 @@ enum Command {
     AddInitScript {
         source: renderer::ScriptSource,
         timing: ScriptInstallTiming,
-        reply: ReplySender<u64>,
+        reply: ReplySender<crate::InitScriptId>,
     },
-    MountInitScript {
-        id: u64,
-        source: renderer::ScriptSource,
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    InstallContextScript {
+        id: crate::InitScriptId,
+        source: Arc<renderer::ScriptSource>,
         reply: ReplySender<()>,
     },
     ReleaseHeldBindings {
@@ -390,7 +391,7 @@ enum Command {
         reply: ReplySender<()>,
     },
     RemoveInitScript {
-        id: u64,
+        id: crate::InitScriptId,
         reply: ReplySender<()>,
     },
     SetViewport {
@@ -1079,17 +1080,21 @@ impl TabHandle {
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — the live renderer only; later mounts read the user context.
-    pub async fn mount_init_script(
+    pub(crate) async fn install_context_script(
         &self,
         id: crate::InitScriptId,
-        source: renderer::ScriptSource,
+        source: Arc<renderer::ScriptSource>,
     ) -> Result<(), TabError> {
-        self.ask(|reply| Command::MountInitScript {
-            id: id.get(),
-            source,
-            reply,
-        })
-        .await
+        self.ask(|reply| Command::InstallContextScript { id, source, reply })
+            .await
+    }
+
+    pub(crate) async fn remove_context_script(
+        &self,
+        id: crate::InitScriptId,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| Command::RemoveInitScript { id, reply })
+            .await
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
@@ -1260,7 +1265,7 @@ impl TabHandle {
         &self,
         source: String,
         timing: ScriptInstallTiming,
-    ) -> Result<u64, TabError> {
+    ) -> Result<crate::InitScriptId, TabError> {
         self.add_init_script_source(renderer::ScriptSource::Page(source), timing)
             .await
     }
@@ -1270,7 +1275,7 @@ impl TabHandle {
         &self,
         source: renderer::ScriptSource,
         timing: ScriptInstallTiming,
-    ) -> Result<u64, TabError> {
+    ) -> Result<crate::InitScriptId, TabError> {
         self.ask(|reply| Command::AddInitScript {
             source,
             timing,
@@ -1279,7 +1284,10 @@ impl TabHandle {
         .await
     }
 
-    pub async fn remove_init_script(&self, id: u64) -> Result<(), TabError> {
+    pub async fn remove_init_script(&self, id: crate::InitScriptId) -> Result<(), TabError> {
+        if let crate::InitScriptId::Context(_) = id {
+            return Err(TabError::ForeignInitScript { id });
+        }
         self.ask(|reply| Command::RemoveInitScript { id, reply })
             .await
     }
@@ -1521,10 +1529,20 @@ impl TabHandle {
             })
     }
 
-    // https://w3c.github.io/webdriver-bidi/#event-script-message — release after `subscribe`; a popup's preload can call its channel earlier.
-    pub async fn release_held_bindings(&self) -> Result<(), TabError> {
-        self.ask(|reply| Command::ReleaseHeldBindings { reply })
-            .await
+    // https://w3c.github.io/webdriver-bidi/#event-script-message — subscribes now; awaiting the returned future replays the channel calls a popup's preload made before anyone subscribed.
+    pub fn subscribe_with_backlog(
+        &self,
+    ) -> Result<
+        impl Future<Output = Result<mpsc::Receiver<TabEvent>, TabError>> + Send + 'static,
+        TabError,
+    > {
+        let events = self.subscribe()?;
+        let tab = self.clone();
+        Ok(async move {
+            tab.ask(|reply| Command::ReleaseHeldBindings { reply })
+                .await?;
+            Ok(events)
+        })
     }
 
     pub async fn last_navigation_failed(&self) -> Result<bool, TabError> {
@@ -1546,7 +1564,7 @@ impl TabHandle {
 pub(crate) struct AdoptedRenderer {
     pub(crate) tab: renderer::TabState,
     // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
-    pub(crate) init_scripts: Vec<(u64, renderer::ScriptSource)>,
+    pub(crate) init_scripts: Vec<crate::InitScript>,
     pub(crate) bindings: Vec<String>,
 }
 
@@ -1967,7 +1985,7 @@ struct Tab {
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride — override is tab state and outlives the CDP session, unlike Chromium
     viewport: renderer::Viewport,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    init_scripts: Vec<(u64, renderer::ScriptSource)>,
+    init_scripts: Vec<crate::InitScript>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     bindings: Vec<String>,
     next_init_script: u64,
@@ -2087,7 +2105,7 @@ impl Tab {
         }
     }
 
-    fn init_scripts_for_mount(&self) -> Vec<(u64, renderer::ScriptSource)> {
+    fn init_scripts_for_mount(&self) -> Vec<crate::InitScript> {
         self.partition.init_scripts.compose(&self.init_scripts)
     }
 
@@ -2513,8 +2531,8 @@ impl Tab {
         // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
         Some(AdoptedRenderer {
             tab: pending.mount.tab,
-            init_scripts: self.init_scripts_for_mount(),
-            bindings: self.bindings_for_mount(),
+            init_scripts: pending.mount.head.init_scripts,
+            bindings: pending.mount.head.bindings,
         })
     }
 
@@ -3605,6 +3623,7 @@ impl Tab {
             payload: payload.to_string(),
         };
         if self.subscribers.has_subscribers() {
+            self.release_held_bindings().await;
             self.record_event(event).await;
         } else {
             if self.held_bindings.len() >= MAX_HELD_BINDINGS {
@@ -4776,7 +4795,7 @@ impl Command {
                 Self::Screencast(screencast) => screencast.abandoned(),
                 Self::Input(input) => input.abandoned(),
             },
-            Execute, AddInitScript, MountInitScript,
+            Execute, AddInitScript, InstallContextScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
             SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom,
             Screenshot, Render,
@@ -4830,8 +4849,8 @@ impl Command {
                 tab.release_held_bindings().await;
                 answer(reply, Ok(()));
             }
-            Command::MountInitScript { id, source, reply } => {
-                answer(reply, mount_init_script(tab, id, source).await);
+            Command::InstallContextScript { id, source, reply } => {
+                answer(reply, install_context_script(tab, id, source).await);
             }
             Command::RemoveInitScript { id: script, reply } => {
                 answer(reply, remove_init_script(tab, script).await);
@@ -5037,17 +5056,32 @@ async fn evaluate(tab: &mut Tab, frame: FrameId, source: String) -> Result<Strin
         .await
 }
 
-async fn mount_init_script(
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+async fn install_context_script(
     tab: &mut Tab,
-    id: u64,
-    source: renderer::ScriptSource,
+    id: crate::InitScriptId,
+    source: Arc<renderer::ScriptSource>,
 ) -> Result<(), TabError> {
+    if let Some(pending) = tab.binding.pending_mut()
+        && !pending
+            .mount
+            .head
+            .init_scripts
+            .iter()
+            .any(|(script, _)| *script == id)
+    {
+        pending
+            .mount
+            .head
+            .init_scripts
+            .push((id, Arc::clone(&source)));
+    }
     if !tab.binding.is_attached() {
         return Ok(());
     }
     tab.renderer_request(command::AddInitScript {
         id,
-        source: Box::new(source),
+        source,
         timing: ScriptInstallTiming::OnlyNextDocument,
     })
     .await
@@ -5057,28 +5091,32 @@ async fn add_init_script(
     tab: &mut Tab,
     source: renderer::ScriptSource,
     timing: ScriptInstallTiming,
-) -> Result<u64, TabError> {
-    let id = tab.next_init_script;
+) -> Result<crate::InitScriptId, TabError> {
+    let id = crate::InitScriptId::Tab(tab.next_init_script);
     tab.next_init_script = tab
         .next_init_script
         .checked_add(1)
         .expect("init script id counter overflow");
-    tab.init_scripts.push((id, source.clone()));
+    let source = Arc::new(source);
+    tab.init_scripts.push((id, Arc::clone(&source)));
     if tab.binding.is_attached() {
-        tab.renderer_request(command::AddInitScript {
-            id,
-            source: Box::new(source),
-            timing,
-        })
-        .await
-        .map(|()| id)
+        tab.renderer_request(command::AddInitScript { id, source, timing })
+            .await
+            .map(|()| id)
     } else {
         Ok(id)
     }
 }
 
-async fn remove_init_script(tab: &mut Tab, id: u64) -> Result<(), TabError> {
+async fn remove_init_script(tab: &mut Tab, id: crate::InitScriptId) -> Result<(), TabError> {
     tab.init_scripts.retain(|(script_id, _)| *script_id != id);
+    if let Some(pending) = tab.binding.pending_mut() {
+        pending
+            .mount
+            .head
+            .init_scripts
+            .retain(|(script_id, _)| *script_id != id);
+    }
     if tab.binding.is_attached() {
         tab.renderer_request(command::RemoveInitScript { id }).await
     } else {

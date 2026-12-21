@@ -117,7 +117,7 @@ pub struct Engine {
     frames: BTreeMap<FrameId, Document>,
     js_runtime: Rc<SharedJsRuntime>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+    init_scripts: crate::js::world::SharedInitScripts,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     bindings: Rc<RefCell<Vec<String>>>,
     entry_cache: HashMap<EntryId, FrameHistoryEntry>,
@@ -194,7 +194,7 @@ impl Engine {
     fn with_main(
         runtime: FrameRuntime,
         js_runtime: Rc<SharedJsRuntime>,
-        init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+        init_scripts: crate::js::world::SharedInitScripts,
         bindings: Rc<RefCell<Vec<String>>>,
         main: Document,
         last_rendering: Instant,
@@ -237,8 +237,7 @@ impl Engine {
         wake: Arc<Notify>,
         identity: net::ValidIdentity,
     ) -> Self {
-        let init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>> =
-            Rc::new(RefCell::new(Vec::new()));
+        let init_scripts: crate::js::world::SharedInitScripts = Rc::new(RefCell::new(Vec::new()));
         let bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let common = Arc::new(crate::js::SharedRuntime::new(
             services,
@@ -317,8 +316,7 @@ impl Engine {
                 rt.font_ctx.clone(),
             )
         };
-        let init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>> =
-            Rc::new(RefCell::new(Vec::new()));
+        let init_scripts: crate::js::world::SharedInitScripts = Rc::new(RefCell::new(Vec::new()));
         let bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let common = Arc::new(crate::js::SharedRuntime::new(
             services,
@@ -1631,8 +1629,8 @@ impl Engine {
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
     pub fn add_init_script(
         &mut self,
-        id: u64,
-        source: &crate::ScriptSource,
+        id: crate::InitScriptId,
+        source: &std::sync::Arc<crate::ScriptSource>,
         timing: ScriptInstallTiming,
     ) {
         {
@@ -1640,7 +1638,7 @@ impl Engine {
             if scripts.iter().any(|(script_id, _)| *script_id == id) {
                 return;
             }
-            scripts.push((id, source.clone()));
+            scripts.push((id, std::sync::Arc::clone(source)));
         }
         if timing == ScriptInstallTiming::OnlyNextDocument {
             return;
@@ -1653,7 +1651,7 @@ impl Engine {
         }
     }
 
-    pub fn remove_init_script(&mut self, id: u64) {
+    pub fn remove_init_script(&mut self, id: crate::InitScriptId) {
         self.init_scripts
             .borrow_mut()
             .retain(|(script_id, _)| *script_id != id);
@@ -5831,21 +5829,23 @@ mod messaging_tests {
         );
         page.head.init_scripts = vec![
             (
-                1,
-                crate::ScriptSource::Page("window.fromPage = 'page'".to_owned()),
-            ),
-            (
-                2,
-                crate::ScriptSource::DriverEval(crate::DriverScript::new(
-                    "(() => { window.fromBrowser = 'browser'; })()".to_owned(),
+                crate::InitScriptId::Tab(1),
+                std::sync::Arc::new(crate::ScriptSource::Page(
+                    "window.fromPage = 'page'".to_owned(),
                 )),
             ),
             (
-                3,
-                crate::ScriptSource::Isolated {
+                crate::InitScriptId::Tab(2),
+                std::sync::Arc::new(crate::ScriptSource::DriverEval(crate::DriverScript::new(
+                    "(() => { window.fromBrowser = 'browser'; })()".to_owned(),
+                ))),
+            ),
+            (
+                crate::InitScriptId::Context(3),
+                std::sync::Arc::new(crate::ScriptSource::Isolated {
                     world: "preload".to_owned(),
                     source: "(() => { window.fromSandbox = 'sandbox'; })()".to_owned(),
-                },
+                }),
             ),
         ];
         engine.mount_frame(FrameId::MAIN, &page).expect("mount");
@@ -5881,9 +5881,12 @@ mod messaging_tests {
     #[test]
     fn adding_an_init_script_twice_keeps_one_copy() {
         let mut engine = engine();
-        let source = crate::ScriptSource::Page("window.count = (window.count || 0) + 1".to_owned());
-        engine.add_init_script(9, &source, crate::ScriptInstallTiming::OnlyNextDocument);
-        engine.add_init_script(9, &source, crate::ScriptInstallTiming::OnlyNextDocument);
+        let source = std::sync::Arc::new(crate::ScriptSource::Page(
+            "window.count = (window.count || 0) + 1".to_owned(),
+        ));
+        let id = crate::InitScriptId::Tab(9);
+        engine.add_init_script(id, &source, crate::ScriptInstallTiming::OnlyNextDocument);
+        engine.add_init_script(id, &source, crate::ScriptInstallTiming::OnlyNextDocument);
         engine
             .mount_frame(FrameId::MAIN, &{
                 let mut page = mount("https://example.test/twice", "<!doctype html>");

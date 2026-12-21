@@ -32,7 +32,7 @@ markup5ever = { workspace = true }
 net = { workspace = true }
 parley = { version = "0.14", default-features = false, features = ["libm"] }
 rt = { workspace = true }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 service-workers = { workspace = true }
 style = { package = "stylo", version = "0.26.0" }
 style_traits = { package = "stylo_traits", version = "0.26.0" }

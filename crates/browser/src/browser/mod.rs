@@ -16,8 +16,7 @@ use crate::automation::{AutomationSession, AutomationSessionId};
 use crate::carrier::RendererCarrier;
 use crate::config::BrowserConfig;
 use crate::context::{
-    BrowserContext, ExtensionOptions, InitScriptId, ResolvedUserContextOptions, UserContextId,
-    UserContextOptions,
+    BrowserContext, ExtensionOptions, ResolvedUserContextOptions, UserContextId, UserContextOptions,
 };
 use crate::intercept::NetworkBroker;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
@@ -28,6 +27,7 @@ use crate::storage::{
     OriginStorage, StorageState, changed_origins, group_origin_rows, origin_storage_rows,
 };
 use crate::window::{TabPlacement, TabSlot, Window, WindowError, WindowId, WindowStateRequest};
+use renderer::InitScriptId;
 use webstorage::{StorageChange, StorageKey, StorageKind};
 
 const BROWSER_COMMAND_CAPACITY: usize = 256;
@@ -1243,25 +1243,39 @@ impl BrowserHandle {
         known_download(self.services.context.downloads().resume(download))
     }
 
-    pub fn add_context_init_script(
+    pub async fn add_context_init_script(
         &self,
         user_context: &UserContextId,
         source: String,
     ) -> Result<InitScriptId, BrowserError> {
         self.add_context_init_script_source(user_context, renderer::ScriptSource::Page(source))
+            .await
     }
 
-    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — later mounts in the user context carry it; a live tab needs `TabHandle::mount_init_script`.
-    pub fn add_context_init_script_source(
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    pub async fn add_context_init_script_source(
         &self,
         user_context: &UserContextId,
         source: renderer::ScriptSource,
     ) -> Result<InitScriptId, BrowserError> {
         self.ensure_open()?;
-        self.services
+        let id = self
+            .services
             .context
             .add_context_init_script(user_context, source)
-            .ok_or(BrowserError::UnknownUserContext)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        let Some(source) = self.services.context.context_init_script(user_context, id) else {
+            return Ok(id);
+        };
+        for tab in self.services.tabs.ids_in(user_context) {
+            let Ok(tab) = self.services.tab(tab) else {
+                continue;
+            };
+            if let Err(error) = tab.install_context_script(id, Arc::clone(&source)).await {
+                logging::debug!(target: "browser::init_scripts", "context script not pushed to tab {}: {error}", tab.id());
+            }
+        }
+        Ok(id)
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
@@ -1277,16 +1291,30 @@ impl BrowserHandle {
             .ok_or(BrowserError::UnknownUserContext)
     }
 
-    pub fn remove_context_init_script(
+    // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+    pub async fn remove_context_init_script(
         &self,
         user_context: &UserContextId,
         id: InitScriptId,
     ) -> Result<bool, BrowserError> {
         self.ensure_open()?;
-        self.services
+        let removed = self
+            .services
             .context
             .remove_context_init_script(user_context, id)
-            .ok_or(BrowserError::UnknownUserContext)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        if !removed {
+            return Ok(false);
+        }
+        for tab in self.services.tabs.ids_in(user_context) {
+            let Ok(tab) = self.services.tab(tab) else {
+                continue;
+            };
+            if let Err(error) = tab.remove_context_script(id).await {
+                logging::debug!(target: "browser::init_scripts", "context script not withdrawn from tab {}: {error}", tab.id());
+            }
+        }
+        Ok(true)
     }
 
     pub async fn remove_user_context(&self, id: &UserContextId) -> Result<(), BrowserError> {

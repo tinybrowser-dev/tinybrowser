@@ -31,6 +31,8 @@ use crate::{Parsed, ReadyState};
 
 const FILE_PICKER_CAPACITY: usize = 32;
 
+pub(crate) type SharedInitScripts = Rc<RefCell<Vec<crate::InitScript>>>;
+
 #[derive(Default)]
 pub(crate) struct RealmRegistry {
     pub(crate) attributes: AttributeRegistry,
@@ -1183,7 +1185,7 @@ pub(crate) struct WindowData {
     pub(crate) frame: FrameId,
     pub(crate) own_window: Option<crate::protocol::WindowId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    pub(crate) init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+    pub(crate) init_scripts: SharedInitScripts,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     pub(crate) bindings: Rc<RefCell<Vec<String>>>,
     pub(crate) viewport: Cell<crate::protocol::Viewport>,
@@ -1805,7 +1807,7 @@ impl World {
         document_url: Url,
         frame: FrameId,
         runtime: &FrameRuntime,
-        init_scripts: Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+        init_scripts: SharedInitScripts,
         bindings: Rc<RefCell<Vec<String>>>,
     ) -> Self {
         let secure_context = secure_context::is_secure_environment(

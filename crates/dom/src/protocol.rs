@@ -189,6 +189,16 @@ impl<'a> DriverScript<&'a str> {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-ScriptIdentifier
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InitScriptId {
+    Context(u64),
+    Tab(u64),
+}
+
+pub type InitScript = (InitScriptId, std::sync::Arc<ScriptSource>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptSource<T = String> {
     Page(T),
@@ -292,6 +302,8 @@ pub enum TabError {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     NavigationCanceled,
     ProtocolMismatch { message: String },
+    // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+    ForeignInitScript { id: InitScriptId },
 }
 
 impl fmt::Display for TabError {
@@ -318,6 +330,12 @@ impl fmt::Display for TabError {
             Self::Render { message } => write!(f, "render: {message}"),
             Self::Dom { message } => write!(f, "dom: {message}"),
             Self::NavigationCanceled => f.write_str("navigation canceled by beforeunload"),
+            Self::ForeignInitScript { id } => {
+                write!(
+                    f,
+                    "init script {id:?} belongs to the user context, not the tab"
+                )
+            }
             Self::ProtocolMismatch { message } => {
                 write!(f, "renderer protocol mismatch: {message}")
             }
@@ -976,7 +994,7 @@ pub struct ResponseHead {
     pub history: HistorySnapshot,
     pub viewport: Option<Viewport>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    pub init_scripts: Vec<(u64, ScriptSource)>,
+    pub init_scripts: Vec<InitScript>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     pub bindings: Vec<String>,
     pub source: ResponseSource,
@@ -1955,7 +1973,7 @@ pub struct LocalWindowInit {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalWindowScripts {
-    pub init_scripts: Vec<(u64, ScriptSource)>,
+    pub init_scripts: Vec<InitScript>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     pub bindings: Vec<String>,
 }

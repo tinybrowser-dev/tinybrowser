@@ -487,7 +487,7 @@ async fn navigate(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16
                     snapshot.page_load_timeout,
                     events,
                 ) => res,
-                () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => ok(Value::Null),
+                () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => ok(Value::Null),
             }
         }
         Err(TabError::InvalidUrl { spec }) => error(400, "invalid argument", &spec),
@@ -568,7 +568,7 @@ async fn traverse_history(sessions: &Mutex<Sessions>, session: &str, delta: i32)
             snapshot.page_load_timeout,
             events,
         ) => res,
-        () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => ok(Value::Null),
+        () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => ok(Value::Null),
     }
 }
 
@@ -591,7 +591,7 @@ async fn refresh(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
                     snapshot.page_load_timeout,
                     events,
                 ) => res,
-                () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => ok(Value::Null),
+                () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => ok(Value::Null),
             }
         }
         Err(err) => error(500, "unknown error", &err.to_string()),
@@ -881,7 +881,7 @@ async fn execute(
         });
         tokio::select! {
             res = exec_fut => Some(res),
-            () = wait_for_prompt_opened(&mut prompt_rx, snapshot.tab.id()) => None,
+            () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), snapshot.tab.id()) => None,
         }
     };
     let Some(exec_result) = exec_result else {
@@ -913,12 +913,13 @@ async fn wait_for_script(
 ) -> (u16, Value) {
     tokio::select! {
         res = wait_for_async(snapshot, slot_id, remaining_opt(started, snapshot.script_timeout)) => res,
-        () = wait_for_prompt_opened(prompt_rx, snapshot.tab.id()) => ok(Value::Null),
+        () = wait_for_prompt_opened(prompt_rx, snapshot.browser.prompt_broker(), snapshot.tab.id()) => ok(Value::Null),
     }
 }
 
 async fn wait_for_prompt_opened(
     rx: &mut tokio::sync::broadcast::Receiver<PromptEvent>,
+    broker: &browser::PromptBroker,
     tab: TabId,
 ) {
     loop {
@@ -930,7 +931,16 @@ async fn wait_for_prompt_opened(
             }) if info.tab == tab && (held || handler.notifies()) => {
                 return;
             }
-            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                logging::warn!(
+                    target: "webdriver::classic",
+                    "prompt broadcast lagged by {skipped} events; checking the tab's open prompt"
+                );
+                if broker.active_prompt(tab).is_some() {
+                    return;
+                }
+            }
+            Ok(_) => {}
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                 std::future::pending::<()>().await;
             }
@@ -1014,6 +1024,7 @@ fn script_error(err: &TabError) -> (u16, Value) {
         | TabError::RendererCrashed
         | TabError::RendererUnavailable { .. }
         | TabError::ProtocolMismatch { .. }
+        | TabError::ForeignInitScript { .. }
         | TabError::NavigationCanceled => error(500, "unknown error", &err.to_string()),
         TabError::Script(
             ScriptFailure::Engine { .. } | ScriptFailure::BadTimerId | ScriptFailure::HostMissing,
@@ -1642,7 +1653,7 @@ async fn element_script_until_prompt(
     let tab_id = snapshot.tab.id();
     tokio::select! {
         res = exec_in_frame(snapshot, script) => Some(res),
-        () = wait_for_prompt_opened(&mut prompt_rx, tab_id) => None,
+        () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => None,
     }
 }
 
@@ -3065,7 +3076,8 @@ mod tests {
             let _ = tx.send(event);
         }
         drop(tx);
-        let mut waiter = std::pin::pin!(wait_for_prompt_opened(&mut rx, tab));
+        let broker = browser::PromptBroker::new();
+        let mut waiter = std::pin::pin!(wait_for_prompt_opened(&mut rx, &broker, tab));
         let waker = Waker::noop();
         matches!(
             waiter.as_mut().poll(&mut Context::from_waker(waker)),

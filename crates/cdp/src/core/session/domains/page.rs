@@ -403,6 +403,11 @@ async fn add_init_script(
         .add_init_script(params.source, timing)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
+    let browser::InitScriptId::Tab(id) = id else {
+        return Err(DispatchError::Failed(format!(
+            "tab returned a user-context script id {id:?}"
+        )));
+    };
     Ok(cdp::AddScriptToEvaluateOnNewDocumentResult {
         identifier: cdp::ScriptIdentifier(id.to_string()),
     })
@@ -693,7 +698,7 @@ async fn remove_init_script(
         .0
         .parse::<u64>()
         .map_err(|_| DispatchError::InvalidParams("identifier".to_owned()))?;
-    tab.remove_init_script(id)
+    tab.remove_init_script(browser::InitScriptId::Tab(id))
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))
 }

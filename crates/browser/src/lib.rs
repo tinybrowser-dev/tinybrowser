@@ -53,7 +53,7 @@ pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{
     BrowserConfig, ServiceWorkerIdleTimeout, TransportOnlyOption, ZeroServiceWorkerIdleTimeout,
 };
-pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
+pub use context::{DEFAULT_USER_CONTEXT, UserContextId, UserContextOptions};
 pub use dnr;
 pub use download::{
     Download, DownloadBehavior, DownloadEvent, DownloadId, DownloadNaming, DownloadOutcome,
@@ -110,13 +110,14 @@ pub use renderer::{
     AxTreeOptions, ConsoleLevel, ContextName, DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel,
     DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest, DomStyleSheet,
     DriverScript, EventOverflow, FiniteF64, FontConfig, ForcedColorsTheme, FrameId,
-    GeolocationCoordinates, GeolocationEmulation, InputEvent, MediaFeature, MediaFeatureValue,
-    MediaKeyword, MediaMatch, NodeFlag, NodeFlags, OrientationType, Override, PageState,
-    PointerActionProps, PromptKind, PromptOutcome, RemoteValue, RenderRequest, RequestInitiator,
-    ResolvedActionOrigin, ResourceLimit, ScreenOrientation, ScreencastFormat, ScreencastFrame,
-    ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
-    ScriptFailure, ScriptInstallTiming, ScriptSource, SerializedOrigin, StackFrame, TabError,
-    TimeZone, Viewport, WorkerOwner, WorkerStart, is_structurally_valid_language_tag,
+    GeolocationCoordinates, GeolocationEmulation, InitScript, InitScriptId, InputEvent,
+    MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch, NodeFlag, NodeFlags,
+    OrientationType, Override, PageState, PointerActionProps, PromptKind, PromptOutcome,
+    RemoteValue, RenderRequest, RequestInitiator, ResolvedActionOrigin, ResourceLimit,
+    ScreenOrientation, ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions,
+    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure, ScriptInstallTiming,
+    ScriptSource, SerializedOrigin, StackFrame, TabError, TimeZone, Viewport, WorkerOwner,
+    WorkerStart, is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use service_workers::{
