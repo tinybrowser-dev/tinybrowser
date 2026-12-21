@@ -1143,7 +1143,10 @@ fn match_media(ctx: Ctx<'_>, query: String) -> bool {
         && !inner.contains(')')
     {
         let (name, value) = match inner.split_once(':') {
-            Some((name, value)) => (name.trim().to_ascii_lowercase(), value.trim().to_ascii_lowercase()),
+            Some((name, value)) => (
+                name.trim().to_ascii_lowercase(),
+                value.trim().to_ascii_lowercase(),
+            ),
             None => (inner.trim().to_ascii_lowercase(), String::new()),
         };
         let emulation = world.runtime.emulation.borrow();

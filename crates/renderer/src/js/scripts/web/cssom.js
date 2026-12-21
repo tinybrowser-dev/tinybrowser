@@ -1614,6 +1614,25 @@ let __tbCssomRuleAddress;
     writable: true, configurable: true,
   });
   // https://drafts.csswg.org/cssom-view/#dom-window-matchmedia
+  const __tbSplitMedia = (text, separator) => {
+    const parts = [];
+    let current = '';
+    let depth = 0;
+    for (let index = 0; index < text.length; index++) {
+      const ch = text[index];
+      if (ch === '(') depth++;
+      if (ch === ')') depth = Math.max(0, depth - 1);
+      if (depth === 0 && text.slice(index, index + separator.length).toLowerCase() === separator) {
+        parts.push(current);
+        current = '';
+        index += separator.length - 1;
+        continue;
+      }
+      current += ch;
+    }
+    parts.push(current);
+    return parts;
+  };
   const __tbMediaQueryList = (text) => Boolean(host.__tbMatchMedia(String(text)));
   // https://drafts.csswg.org/cssom-view/#mediaquerylist
   const __tbMediaSlots = host.slots('MediaQueryList');
