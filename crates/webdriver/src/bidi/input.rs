@@ -12,10 +12,9 @@ use bidi_protocol::input::{
 use bidi_protocol::{EmptyResult, ErrorCode};
 use browser::RemoteValue;
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::actions::{self, ActionError, InputStates};
+use crate::actions::{self, ActionError};
 use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::protocol::{
@@ -105,7 +104,7 @@ pub(crate) async fn perform_actions(
 ) -> BidiResult<EmptyResult> {
     let (tab, frame) = resolve_context(state, &params.context.0).await?;
     let normalized = normalize_action_sources(&params.actions)?;
-    let (states, queue) = input_runtime(state).await;
+    let states = Arc::clone(&state.sessions.lock().await.input_states);
     let target = actions::Target {
         tab: &tab,
         frame,
@@ -113,19 +112,10 @@ pub(crate) async fn perform_actions(
         runtime: runtime_js(),
         timeout: Some(SCRIPT_TIMEOUT),
     };
-    match actions::perform(&target, &normalized, &states, &queue).await {
+    match actions::perform(&target, &normalized, &states).await {
         Ok(()) => Ok(EmptyResult::default()),
         Err(err) => Err(action_error(state, &params.context.0, err).await),
     }
-}
-
-// https://w3c.github.io/webdriver/#dfn-input-state
-async fn input_runtime(state: &Arc<BidiState>) -> (Arc<InputStates>, Arc<Mutex<()>>) {
-    let sessions = state.sessions.lock().await;
-    (
-        Arc::clone(&sessions.input_states),
-        Arc::clone(&sessions.actions_queue),
-    )
 }
 
 async fn action_error(state: &Arc<BidiState>, ctx: &str, err: ActionError) -> BidiError {
@@ -151,7 +141,7 @@ pub(crate) async fn release_actions(
     params: &ReleaseActionsParameters,
 ) -> BidiResult<EmptyResult> {
     let (tab, frame) = resolve_context(state, &params.context.0).await?;
-    let (states, queue) = input_runtime(state).await;
+    let states = Arc::clone(&state.sessions.lock().await.input_states);
     let target = actions::Target {
         tab: &tab,
         frame,
@@ -159,8 +149,10 @@ pub(crate) async fn release_actions(
         runtime: "",
         timeout: Some(RELEASE_TIMEOUT),
     };
-    drop(actions::release(&target, &states, &queue).await);
-    Ok(EmptyResult::default())
+    match actions::release(&target, &states).await {
+        Ok(()) => Ok(EmptyResult::default()),
+        Err(err) => Err(action_error(state, &params.context.0, err).await),
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-input-setFiles
