@@ -230,6 +230,7 @@ pub(crate) struct NetworkContext {
     emulation: Arc<crate::context::ContextEmulation>,
     extensions: Arc<crate::extension::ExtensionRegistry>,
     dnr_frames: Arc<Mutex<HashMap<TabId, dnr::FrameState>>>,
+    cookies: Option<Arc<crate::storage::CookieStore>>,
 }
 
 impl NetworkContext {
@@ -240,6 +241,7 @@ impl NetworkContext {
         user_context: crate::context::UserContextId,
         emulation: Arc<crate::context::ContextEmulation>,
         extensions: Arc<crate::extension::ExtensionRegistry>,
+        cookies: Option<Arc<crate::storage::CookieStore>>,
     ) -> Self {
         if options.timeout_per_call.is_none() {
             options.timeout_per_call = Some(dial::PAGE_FETCH_TIMEOUT);
@@ -256,6 +258,7 @@ impl NetworkContext {
             emulation,
             extensions,
             dnr_frames: Arc::new(Mutex::new(HashMap::new())),
+            cookies,
         }
     }
 
@@ -275,6 +278,7 @@ impl NetworkContext {
             emulation: Arc::clone(&self.emulation),
             extensions: Arc::clone(&self.extensions),
             dnr_frames: Arc::clone(&self.dnr_frames),
+            cookies: self.cookies.clone(),
         }
     }
 
@@ -355,9 +359,15 @@ pub(crate) struct TabNetworkHandle {
     emulation: Arc<crate::context::ContextEmulation>,
     extensions: Arc<crate::extension::ExtensionRegistry>,
     dnr_frames: Arc<Mutex<HashMap<TabId, dnr::FrameState>>>,
+    cookies: Option<Arc<crate::storage::CookieStore>>,
 }
 
 impl TabNetworkHandle {
+    fn flush_cookies(&self) {
+        if let Some(cookies) = &self.cookies {
+            cookies.flush_if_dirty();
+        }
+    }
     #[must_use]
     pub(crate) fn with_tab(mut self, tab: crate::TabId) -> Self {
         self.tab_id = Some(tab);
@@ -931,7 +941,10 @@ impl TabNetworkHandle {
                 self.build_nav_request(attempt.prepared.clone(), attempt.source, attempt.deadline)?;
             let probe = request.clone();
             let response = match self.dialer.agent().send(request).await {
-                Ok(response) => response,
+                Ok(response) => {
+                    self.flush_cookies();
+                    response
+                }
                 Err(error) => {
                     logging::trace!(
                         target: "browser::net",
@@ -1544,11 +1557,14 @@ impl TabNetworkHandle {
         }
         // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — the opening handshake shares the page's fetch budget
         request.deadline = Some(deadline);
-        self.dialer
+        let result = self
+            .dialer
             .agent()
             .websocket(request)
             .await
-            .map_err(|error| dial_failure(&error))
+            .map_err(|error| dial_failure(&error));
+        self.flush_cookies();
+        result
     }
 
     pub(crate) async fn dial_request(
@@ -1679,6 +1695,9 @@ impl TabNetworkHandle {
                     outcome,
                     from_cache,
                 }) => {
+                    if outcome.cookies_stored {
+                        self.flush_cookies();
+                    }
                     match self
                         .intercept_dial_response(
                             request_meta.as_ref(),
@@ -2104,11 +2123,15 @@ impl TabNetworkHandle {
                 None => added.push(value.clone()),
             }
         }
-        !added.is_empty()
+        let stored = !added.is_empty()
             && self
                 .dialer
                 .agent()
-                .store_response_cookies(request, url, &added)
+                .store_response_cookies(request, url, &added);
+        if stored {
+            self.flush_cookies();
+        }
+        stored
     }
 
     fn start_stream(&self, start: StreamStart<'_>) -> DialOutcome {
@@ -2884,6 +2907,7 @@ mod tests {
             crate::context::UserContextId::default_context(),
             Arc::new(crate::context::ContextEmulation::default()),
             extensions,
+            None,
         )
     }
 
@@ -3878,6 +3902,7 @@ mod tests {
             crate::context::UserContextId::default_context(),
             Arc::new(crate::context::ContextEmulation::default()),
             Arc::clone(&registry),
+            None,
         );
         (
             DnrHarness {

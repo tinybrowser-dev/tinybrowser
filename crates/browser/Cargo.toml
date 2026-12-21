@@ -41,6 +41,7 @@ test-support = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 net = { workspace = true, features = ["native"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 tokio = { version = "1.53", default-features = false, features = ["net", "process"] }
 
 [target.'cfg(unix)'.dependencies]

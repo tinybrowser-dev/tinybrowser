@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 // https://html.spec.whatwg.org/multipage/webstorage.html#disk-space-2 — spec leaves quota to the user agent; tinybrowser uses 5 MiB per origin, 64 MiB aggregate, 16 MiB per tab session.
@@ -159,25 +160,31 @@ pub struct ImportReport {
     pub quota_exceeded: Vec<String>,
 }
 
+pub trait StoragePersistence: Send + Sync {
+    fn put(&self, origin: &str, key: &str, value: &str);
+    fn remove(&self, origin: &str, key: &str);
+    fn clear_origin(&self, origin: &str);
+    fn clear_all(&self);
+    fn replace_all(&self, rows: &[(String, String, String)]);
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StorageArea {
-    entries: Vec<(String, String)>,
+    entries: IndexMap<String, String>,
+    used_bytes: usize,
 }
 
 impl StorageArea {
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-getitem
     #[must_use]
     pub fn get(&self, key: &str) -> Option<String> {
-        self.entries
-            .iter()
-            .find(|(stored, _)| stored == key)
-            .map(|(_, value)| value.clone())
+        self.entries.get(key).cloned()
     }
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-key
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
-        self.entries.iter().map(|(key, _)| key.clone()).collect()
+        self.entries.keys().cloned().collect()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -188,10 +195,7 @@ impl StorageArea {
 
     #[must_use]
     pub fn used_bytes(&self) -> usize {
-        self.entries
-            .iter()
-            .map(|(stored_key, stored_value)| stored_key.len() + stored_value.len())
-            .sum()
+        self.used_bytes
     }
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-setitem
@@ -201,34 +205,45 @@ impl StorageArea {
         value: &str,
         limits: StorageLimits,
     ) -> Result<Option<StorageChange>, StorageError> {
-        let existing = self.entries.iter().position(|(stored, _)| stored == key);
-        let old = existing.map(|index| self.entries[index].1.clone());
-        if old.as_deref() == Some(value) {
-            return Ok(None);
+        if let Some(existing) = self.entries.get(key) {
+            if existing == value {
+                return Ok(None);
+            }
+            let replaced = key.len() + existing.len();
+            let next_used = self.used_bytes - replaced + key.len() + value.len();
+            if next_used > limits.effective_bytes() {
+                return Err(StorageError::QuotaExceeded);
+            }
+            let old = existing.clone();
+            if let Some(slot) = self.entries.get_mut(key) {
+                value.clone_into(slot);
+            }
+            self.used_bytes = next_used;
+            return Ok(Some(StorageChange::Set {
+                key: key.to_owned(),
+                old_value: Some(old),
+                new_value: value.to_owned(),
+            }));
         }
-        let used = self.used_bytes();
-        let replaced = old.as_ref().map_or(0, |old| key.len() + old.len());
-        if used - replaced + key.len() + value.len() > limits.effective_bytes() {
+        let next_used = self.used_bytes + key.len() + value.len();
+        if next_used > limits.effective_bytes() {
             return Err(StorageError::QuotaExceeded);
         }
-        if let Some(index) = existing {
-            value.clone_into(&mut self.entries[index].1);
-        } else {
-            self.entries.push((key.to_owned(), value.to_owned()));
-        }
+        self.entries.insert(key.to_owned(), value.to_owned());
+        self.used_bytes = next_used;
         Ok(Some(StorageChange::Set {
             key: key.to_owned(),
-            old_value: old,
+            old_value: None,
             new_value: value.to_owned(),
         }))
     }
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-removeitem
     pub fn remove(&mut self, key: &str) -> Option<StorageChange> {
-        let index = self.entries.iter().position(|(stored, _)| stored == key)?;
-        let (_, old) = self.entries.remove(index);
+        let (removed_key, old) = self.entries.shift_remove_entry(key)?;
+        self.used_bytes -= removed_key.len() + old.len();
         Some(StorageChange::Remove {
-            key: key.to_owned(),
+            key: removed_key,
             old_value: old,
         })
     }
@@ -239,6 +254,7 @@ impl StorageArea {
             return None;
         }
         self.entries.clear();
+        self.used_bytes = 0;
         Some(StorageChange::Clear)
     }
 }
@@ -246,6 +262,7 @@ impl StorageArea {
 #[derive(Clone, Default)]
 struct StorageMap {
     areas: HashMap<StorageKey, StorageArea>,
+    total_used_bytes: usize,
 }
 
 impl StorageMap {
@@ -279,34 +296,39 @@ impl StorageMap {
         value: &str,
         aggregate_limit: usize,
     ) -> Result<Option<StorageChange>, StorageError> {
-        let other_used: usize = self
-            .areas
-            .iter()
-            .filter(|(key_origin, _)| *key_origin != origin)
-            .map(|(_, area)| area.used_bytes())
-            .sum();
+        let current_used = self.areas.get(origin).map_or(0, StorageArea::used_bytes);
+        let other_used = self.total_used_bytes - current_used;
         let limits = StorageLimits {
             per_origin: STORAGE_QUOTA_BYTES,
             aggregate_remaining: aggregate_limit.saturating_sub(other_used),
         };
-        self.areas
-            .entry(origin.clone())
-            .or_default()
-            .set(key, value, limits)
+        let area = self.areas.entry(origin.clone()).or_default();
+        let change = area.set(key, value, limits)?;
+        self.total_used_bytes = other_used + area.used_bytes();
+        Ok(change)
     }
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-removeitem
     fn remove(&mut self, origin: &StorageKey, key: &str) -> Option<StorageChange> {
-        self.areas.get_mut(origin)?.remove(key)
+        let area = self.areas.get_mut(origin)?;
+        let before = area.used_bytes();
+        let change = area.remove(key)?;
+        self.total_used_bytes -= before - area.used_bytes();
+        Some(change)
     }
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-clear
     fn clear(&mut self, origin: &StorageKey) -> Option<StorageChange> {
-        self.areas.get_mut(origin)?.clear()
+        let area = self.areas.get_mut(origin)?;
+        let before = area.used_bytes();
+        let change = area.clear()?;
+        self.total_used_bytes -= before;
+        Some(change)
     }
 
     fn clear_all(&mut self) {
         self.areas.clear();
+        self.total_used_bytes = 0;
     }
 
     fn export(&self) -> Vec<(String, String, String)> {
@@ -326,6 +348,7 @@ impl StorageMap {
         aggregate_limit: usize,
     ) -> ImportReport {
         self.areas.clear();
+        self.total_used_bytes = 0;
         let mut report = ImportReport::default();
         for (origin, key, value) in rows {
             let Some(parsed) = StorageKey::parse(&origin) else {
@@ -345,9 +368,19 @@ impl StorageMap {
 pub struct StorageAreas {
     areas: Mutex<StorageMap>,
     dirty: AtomicBool,
+    persistence: Option<Arc<dyn StoragePersistence>>,
 }
 
 impl StorageAreas {
+    #[must_use]
+    pub fn with_persistence(persistence: Arc<dyn StoragePersistence>) -> Self {
+        Self {
+            areas: Mutex::new(StorageMap::default()),
+            dirty: AtomicBool::new(false),
+            persistence: Some(persistence),
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-getitem
     #[must_use]
     pub fn get(&self, origin: &StorageKey, key: &str) -> Option<String> {
@@ -386,7 +419,11 @@ impl StorageAreas {
             return Ok(None);
         };
         drop(areas);
-        self.dirty.store(true, Ordering::SeqCst);
+        if let Some(persistence) = &self.persistence {
+            persistence.put(&origin.to_string(), key, value);
+        } else {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
         Ok(Some(change))
     }
 
@@ -395,7 +432,11 @@ impl StorageAreas {
         let mut areas = self.areas.lock().unwrap_or_else(PoisonError::into_inner);
         let change = areas.remove(origin, key)?;
         drop(areas);
-        self.dirty.store(true, Ordering::SeqCst);
+        if let Some(persistence) = &self.persistence {
+            persistence.remove(&origin.to_string(), key);
+        } else {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
         Some(change)
     }
 
@@ -404,7 +445,11 @@ impl StorageAreas {
         let mut areas = self.areas.lock().unwrap_or_else(PoisonError::into_inner);
         let change = areas.clear(origin)?;
         drop(areas);
-        self.dirty.store(true, Ordering::SeqCst);
+        if let Some(persistence) = &self.persistence {
+            persistence.clear_origin(&origin.to_string());
+        } else {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
         Some(change)
     }
 
@@ -413,7 +458,11 @@ impl StorageAreas {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear_all();
-        self.dirty.store(true, Ordering::SeqCst);
+        if let Some(persistence) = &self.persistence {
+            persistence.clear_all();
+        } else {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
     }
 
     #[must_use]
@@ -434,10 +483,29 @@ impl StorageAreas {
     }
 
     pub fn import(&self, rows: impl IntoIterator<Item = (String, String, String)>) -> ImportReport {
-        self.areas
+        let mut areas = self.areas.lock().unwrap_or_else(PoisonError::into_inner);
+        let report = areas.import(rows, TOTAL_STORAGE_QUOTA_BYTES);
+        let snapshot = self.persistence.as_ref().map(|_| areas.export());
+        drop(areas);
+        if let (Some(persistence), Some(snapshot)) = (&self.persistence, snapshot) {
+            persistence.replace_all(&snapshot);
+        } else {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
+        report
+    }
+
+    pub fn import_loaded(
+        &self,
+        rows: impl IntoIterator<Item = (String, String, String)>,
+    ) -> ImportReport {
+        let report = self
+            .areas
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .import(rows, TOTAL_STORAGE_QUOTA_BYTES)
+            .import(rows, TOTAL_STORAGE_QUOTA_BYTES);
+        self.dirty.store(false, Ordering::SeqCst);
+        report
     }
 }
 
@@ -906,5 +974,117 @@ mod tests {
             }
         );
         assert_eq!(storage.export().len(), 1);
+    }
+
+    #[test]
+    fn storage_area_preserves_insertion_order_and_tracks_used_bytes() {
+        let limits = StorageLimits {
+            per_origin: STORAGE_QUOTA_BYTES,
+            aggregate_remaining: STORAGE_QUOTA_BYTES,
+        };
+        let mut area = StorageArea::default();
+        assert_eq!(area.used_bytes(), 0);
+        assert!(area.set("first", "11", limits).is_ok());
+        assert!(area.set("second", "222", limits).is_ok());
+        assert!(area.set("third", "3333", limits).is_ok());
+        assert_eq!(area.keys(), vec!["first", "second", "third"]);
+        assert_eq!(area.used_bytes(), (5 + 2) + (6 + 3) + (5 + 4));
+
+        assert!(area.set("second", "2", limits).is_ok());
+        assert_eq!(area.keys(), vec!["first", "second", "third"]);
+        assert_eq!(area.used_bytes(), (5 + 2) + (6 + 1) + (5 + 4));
+
+        assert!(area.remove("second").is_some());
+        assert_eq!(area.keys(), vec!["first", "third"]);
+        assert_eq!(area.used_bytes(), (5 + 2) + (5 + 4));
+
+        assert!(area.clear().is_some());
+        assert_eq!(area.keys(), Vec::<String>::new());
+        assert_eq!(area.used_bytes(), 0);
+    }
+
+    #[test]
+    fn storage_areas_forward_mutations_to_persistence_without_dirtying_on_load() {
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        use super::StoragePersistence;
+
+        #[derive(Default)]
+        struct RecordingPersistence(Mutex<Vec<String>>);
+
+        impl StoragePersistence for RecordingPersistence {
+            fn put(&self, origin: &str, key: &str, value: &str) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(format!("put:{origin}:{key}={value}"));
+            }
+
+            fn remove(&self, origin: &str, key: &str) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(format!("remove:{origin}:{key}"));
+            }
+
+            fn clear_origin(&self, origin: &str) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(format!("clear:{origin}"));
+            }
+
+            fn clear_all(&self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("clear_all".to_owned());
+            }
+
+            fn replace_all(&self, rows: &[(String, String, String)]) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(format!("replace:{}", rows.len()));
+            }
+        }
+
+        let log = Arc::new(RecordingPersistence::default());
+        let storage =
+            StorageAreas::with_persistence(Arc::clone(&log) as Arc<dyn StoragePersistence>);
+        let origin = StorageKey::parse("https://app.test").expect("origin");
+
+        storage.import_loaded(vec![(
+            "https://app.test".to_owned(),
+            "loaded".to_owned(),
+            "1".to_owned(),
+        )]);
+        assert!(!storage.is_dirty());
+        assert_eq!(
+            *log.0.lock().unwrap_or_else(PoisonError::into_inner),
+            Vec::<String>::new()
+        );
+
+        assert!(storage.set(&origin, "a", "1").is_ok());
+        assert_eq!(storage.set(&origin, "a", "1"), Ok(None));
+        assert!(storage.remove(&origin, "a").is_some());
+        assert!(storage.clear(&origin).is_some());
+        storage.clear_all();
+        storage.import(vec![(
+            "https://app.test".to_owned(),
+            "b".to_owned(),
+            "2".to_owned(),
+        )]);
+
+        assert_eq!(
+            *log.0.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![
+                "put:https://app.test:a=1",
+                "remove:https://app.test:a",
+                "clear:https://app.test",
+                "clear_all",
+                "replace:1",
+            ]
+        );
     }
 }
