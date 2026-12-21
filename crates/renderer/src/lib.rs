@@ -62,7 +62,7 @@ pub use protocol::{
     BrowserServices, BrowsingContextHost, ConsoleLevel, ContextName, CorsMode, CorsRequest,
     DeviceScaleFactor, DialCancellation, DialCompletion, DialFailure, DialKind, DialOutcome,
     DialRequest, DomBoxModel, DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest,
-    DomStyleSheet, DownloadRequest, Emulation, EntryId, ExtensionHost, FiniteF64,
+    DomStyleSheet, DownloadRequest, DriverScript, Emulation, EntryId, ExtensionHost, FiniteF64,
     ForcedColorsTheme, FrameId, FrameKind, GeolocationCoordinates, GeolocationEmulation,
     HistoryHandling, HistorySnapshot, HistoryUpdateKind, HttpHead, LocalWindowInit,
     LocalWindowScripts, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES, MAX_RESPONSE_BODY_BYTES,

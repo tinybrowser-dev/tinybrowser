@@ -400,7 +400,7 @@ fn evaluation_source<'a>(
 ) -> browser::ScriptSource<&'a str> {
     match sandbox {
         Some(world) => browser::ScriptSource::Isolated { world, source },
-        None => browser::ScriptSource::Browser(source),
+        None => browser::ScriptSource::DriverEval(browser::DriverScript::new(source)),
     }
 }
 
@@ -603,7 +603,7 @@ fn preload_script_source(
             world: world.to_owned(),
             source: script,
         },
-        None => browser::ScriptSource::Browser(script),
+        None => browser::ScriptSource::DriverEval(browser::DriverScript::new(script)),
     }
 }
 
@@ -914,7 +914,7 @@ mod tests {
         assert!(
             matches!(
                 preload_script_source("() => {}", &[], sandbox),
-                browser::ScriptSource::Browser(_)
+                browser::ScriptSource::DriverEval(_)
             ),
             "an empty sandbox runs with browser privileges"
         );
@@ -933,9 +933,10 @@ mod tests {
     #[test]
     fn a_preload_channel_serializes_against_its_own_context() {
         let source = preload_script_source("() => {}", &[], None);
-        let browser::ScriptSource::Browser(source) = source else {
+        let browser::ScriptSource::DriverEval(source) = source else {
             panic!("a preload without a sandbox runs with browser privileges");
         };
+        let source = source.as_str();
         assert!(
             source.contains("__tbBidi.ownContextId()"),
             "a node serialized by a channel needs the tab and frame ids: {source}"

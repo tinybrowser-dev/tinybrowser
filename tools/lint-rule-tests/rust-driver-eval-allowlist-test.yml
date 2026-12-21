@@ -1,0 +1,27 @@
+id: rust-driver-eval-allowlist
+valid:
+  - |
+    fn internal_helper(code: &str) -> ScriptSource<&str> {
+        ScriptSource::BrowserStrict(code)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn run() {
+            let _ = ScriptSource::DriverEval(DriverScript::new("1 + 1"));
+        }
+    }
+  - |
+    #[test]
+    fn unit_test_can_construct_driver_script() {
+        let _ = browser::DriverScript::new("1 + 1");
+    }
+invalid:
+  - |
+    fn internal_helper(code: &str) -> ScriptSource<&str> {
+        ScriptSource::DriverEval(DriverScript::new(code))
+    }
+  - |
+    fn internal_helper(code: &str) -> browser::ScriptSource<&str> {
+        browser::ScriptSource::DriverEval(browser::DriverScript::new(code))
+    }

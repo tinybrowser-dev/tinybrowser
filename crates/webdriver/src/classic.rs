@@ -880,7 +880,7 @@ async fn execute(
     let exec_result = {
         let exec_fut = snapshot.tab.execute_script(browser::ExecuteScriptOptions {
             frame: snapshot.frame,
-            source: browser::ScriptSource::Browser(&wrapped),
+            source: browser::ScriptSource::DriverEval(browser::DriverScript::new(&wrapped)),
             timeout: snapshot.script_timeout,
         });
         tokio::select! {

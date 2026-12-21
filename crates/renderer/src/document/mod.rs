@@ -2517,16 +2517,13 @@ impl Document {
     ) -> Result<ScriptValue, TabError> {
         self.ensure_js()?;
         match source {
-            crate::ScriptSource::Isolated {
-                world: name,
-                source,
-            } => {
+            crate::ScriptSource::Isolated { world: name, .. } => {
                 self.ensure_isolated(name)?;
                 let Some(isolated_realm) = self.isolated_realm(name) else {
                     return Err(TabError::Script(ScriptFailure::HostMissing));
                 };
                 let out = isolated_realm
-                    .eval_value_deadline(crate::ScriptSource::Browser(source), deadline)
+                    .eval_value_deadline(source, deadline)
                     .map_err(TabError::from);
                 self.adopt_js_work();
                 return out;
@@ -2534,14 +2531,14 @@ impl Document {
             crate::ScriptSource::ExtensionIsolated {
                 extension,
                 world: name,
-                source,
+                ..
             } => {
                 let realm = self.ensure_extension_world(extension, name, true)?;
                 let Some((_, isolated_realm)) = self.isolated_js.get(&realm) else {
                     return Err(TabError::Script(ScriptFailure::HostMissing));
                 };
                 let out = isolated_realm
-                    .eval_value_deadline(crate::ScriptSource::Browser(source), deadline)
+                    .eval_value_deadline(source, deadline)
                     .map_err(TabError::from);
                 self.adopt_js_work();
                 return out;
@@ -2549,20 +2546,20 @@ impl Document {
             crate::ScriptSource::ExtensionUserScript {
                 extension,
                 world: name,
-                source,
+                ..
             } => {
                 let realm = self.ensure_extension_world(extension, name, false)?;
                 let Some((_, isolated_realm)) = self.isolated_js.get(&realm) else {
                     return Err(TabError::Script(ScriptFailure::HostMissing));
                 };
                 let out = isolated_realm
-                    .eval_value_deadline(crate::ScriptSource::Browser(source), deadline)
+                    .eval_value_deadline(source, deadline)
                     .map_err(TabError::from);
                 self.adopt_js_work();
                 return out;
             }
             crate::ScriptSource::Page(_)
-            | crate::ScriptSource::Browser(_)
+            | crate::ScriptSource::DriverEval(_)
             | crate::ScriptSource::BrowserStrict(_) => {}
         }
         let Some(js) = self.js.as_ref() else {
