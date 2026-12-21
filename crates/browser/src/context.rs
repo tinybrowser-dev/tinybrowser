@@ -124,8 +124,8 @@ impl InitScriptId {
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — `None` means every tab in the user context.
-type ContextInitScript = (InitScriptId, renderer::ScriptSource, Option<crate::TabId>);
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — context-wide scripts only; tab-scoped scripts live on `Tab`.
+type ContextInitScript = (InitScriptId, renderer::ScriptSource);
 
 #[derive(Default)]
 pub(crate) struct ContextInitScripts {
@@ -137,20 +137,16 @@ pub(crate) struct ContextInitScripts {
 }
 
 impl ContextInitScripts {
-    pub(crate) fn add_scoped(
-        &self,
-        source: renderer::ScriptSource,
-        only: Option<crate::TabId>,
-    ) -> InitScriptId {
+    pub(crate) fn add(&self, source: renderer::ScriptSource) -> InitScriptId {
         let id = InitScriptId::context(self.next.fetch_add(1, Ordering::Relaxed));
-        self.lock().push((id, source, only));
+        self.lock().push((id, source));
         id
     }
 
     pub(crate) fn remove(&self, id: InitScriptId) -> bool {
         let mut scripts = self.lock();
         let before = scripts.len();
-        scripts.retain(|(script, _, _)| *script != id);
+        scripts.retain(|(script, _)| *script != id);
         scripts.len() != before
     }
 
@@ -177,7 +173,6 @@ impl ContextInitScripts {
 
     pub(crate) fn compose(
         &self,
-        tab: crate::TabId,
         tab_scripts: &[(u64, renderer::ScriptSource)],
     ) -> Vec<(u64, renderer::ScriptSource)> {
         let context_scripts = self.lock();
@@ -185,8 +180,7 @@ impl ContextInitScripts {
         mounted.extend(
             context_scripts
                 .iter()
-                .filter(|(_, _, only)| only.is_none_or(|only| only == tab))
-                .map(|(id, source, _)| (id.get(), source.clone())),
+                .map(|(id, source)| (id.get(), source.clone())),
         );
         mounted.extend(tab_scripts.iter().cloned());
         mounted
@@ -704,10 +698,9 @@ impl BrowserContext {
         &self,
         context: &UserContextId,
         source: renderer::ScriptSource,
-        only: Option<crate::TabId>,
     ) -> Option<InitScriptId> {
         self.partition(context)
-            .map(|partition| partition.services.init_scripts.add_scoped(source, only))
+            .map(|partition| partition.services.init_scripts.add(source))
     }
 
     pub(crate) fn add_context_binding(&self, context: &UserContextId, name: &str) -> Option<()> {
@@ -1326,10 +1319,9 @@ mod tests {
     fn context_init_scripts_precede_tab_scripts_and_remove_by_id() {
         let page = |source: &str| renderer::ScriptSource::Page(source.to_owned());
         let scripts = ContextInitScripts::default();
-        let first = scripts.add_scoped(page("context-one"), None);
-        let second = scripts.add_scoped(page("context-two"), None);
-        let tab = crate::TabId::new(1);
-        let mounted = scripts.compose(tab, &[(7, page("tab"))]);
+        let first = scripts.add(page("context-one"));
+        let second = scripts.add(page("context-two"));
+        let mounted = scripts.compose(&[(7, page("tab"))]);
 
         assert_eq!(
             mounted,
@@ -1346,34 +1338,8 @@ mod tests {
             "removing a missing script reports false"
         );
         assert_eq!(
-            scripts.compose(tab, &[]),
+            scripts.compose(&[]),
             vec![(second.get(), page("context-two"))]
-        );
-    }
-
-    #[test]
-    fn a_tab_scoped_context_script_mounts_only_in_its_tab_and_keeps_its_place() {
-        let page = |source: &str| renderer::ScriptSource::Page(source.to_owned());
-        let scripts = ContextInitScripts::default();
-        let one = crate::TabId::new(1);
-        let two = crate::TabId::new(2);
-        let first = scripts.add_scoped(page("global"), None);
-        let scoped = scripts.add_scoped(page("only-one"), Some(one));
-        let last = scripts.add_scoped(page("global-two"), None);
-        assert_eq!(
-            scripts.compose(one, &[]),
-            vec![
-                (first.get(), page("global")),
-                (scoped.get(), page("only-one")),
-                (last.get(), page("global-two")),
-            ]
-        );
-        assert_eq!(
-            scripts.compose(two, &[]),
-            vec![
-                (first.get(), page("global")),
-                (last.get(), page("global-two"))
-            ]
         );
     }
 
@@ -1396,8 +1362,7 @@ mod tests {
         assert_eq!(
             context.add_context_init_script(
                 &missing,
-                renderer::ScriptSource::Page("script".to_owned()),
-                None
+                renderer::ScriptSource::Page("script".to_owned())
             ),
             None
         );

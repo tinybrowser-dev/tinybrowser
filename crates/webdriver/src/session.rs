@@ -719,6 +719,7 @@ pub(crate) struct PreloadScriptEntry {
     pub(crate) contexts: Option<Vec<TabId>>,
     pub(crate) user_contexts: Option<Vec<UserContextId>>,
     pub(crate) context_script_ids: Vec<(UserContextId, browser::InitScriptId)>,
+    pub(crate) tab_script_ids: Vec<(TabId, u64)>,
 }
 
 pub(crate) struct WindowSnapshot {
