@@ -1582,6 +1582,7 @@ struct Tab {
     document_loaded: bool,
     navigation_failed: bool,
     nav: Option<ActiveNavigation>,
+    committing_nav: Option<NavigationId>,
     nav_epoch: u64,
     main_navigation_reports: MainNavigationReports,
     mount_generation: u64,
@@ -1661,6 +1662,7 @@ impl Tab {
             document_loaded: false,
             navigation_failed: false,
             nav: None,
+            committing_nav: None,
             nav_epoch: 0,
             main_navigation_reports: MainNavigationReports::default(),
             mount_generation: 0,
@@ -2164,7 +2166,12 @@ impl Tab {
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted
     async fn record_commit(&self, url: &Url) {
-        let navigation = self.nav.as_ref().map_or_else(NavigationId::mint, |n| n.id);
+        let navigation = self
+            .nav
+            .as_ref()
+            .map(|n| n.id)
+            .or(self.committing_nav)
+            .unwrap_or_else(NavigationId::mint);
         self.record_event(TabEvent::DocumentCommitted {
             navigation,
             url: url.to_string(),
@@ -2850,6 +2857,7 @@ impl Tab {
         self.dial_cancel = None;
         self.dial_guard = None;
         self.nav = None;
+        self.committing_nav = nav_id;
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry — a response with an attachment disposition is handed to the download path.
         let result = match result {
             Ok(outcome) if download::is_attachment(&outcome.headers) => {
@@ -2872,6 +2880,7 @@ impl Tab {
                     self.navigation_failed = true;
                     self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
                         .await;
+                    self.committing_nav = None;
                     return;
                 }
                 self.download_navigation(outcome).await;
@@ -2890,6 +2899,7 @@ impl Tab {
             }
             Err(failure) => self.handle_navigation_err(url.as_ref(), &failure).await,
         }
+        self.committing_nav = None;
     }
 
     async fn handle_navigation_ok(&mut self, nav_id: Option<NavigationId>, outcome: NavOutcome) {
