@@ -1,5 +1,5 @@
+use rt::SyncMutex;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
 
 use ::extensions::{ExtensionId, StructuredValue};
 
@@ -73,34 +73,27 @@ pub(crate) struct PendingTestMessage {
 
 #[derive(Default)]
 pub(crate) struct TestState {
-    config: Mutex<ExtensionTestConfig>,
-    pending: Mutex<BTreeMap<u64, PendingTestMessage>>,
+    config: SyncMutex<ExtensionTestConfig>,
+    pending: SyncMutex<BTreeMap<u64, PendingTestMessage>>,
 }
 
 impl TestState {
     pub(crate) fn config(&self) -> ExtensionTestConfig {
-        self.config
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.config.lock().clone()
     }
 
     pub(crate) fn set_config(&self, config: ExtensionTestConfig) {
-        *self.config.lock().unwrap_or_else(PoisonError::into_inner) = config;
+        *self.config.lock() = config;
     }
 
     pub(crate) fn insert_pending(&self, id: u64, extension: ExtensionId) {
         self.pending
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .insert(id, PendingTestMessage { extension });
     }
 
     pub(crate) fn remove_pending(&self, id: u64) -> Option<PendingTestMessage> {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id)
+        self.pending.lock().remove(&id)
     }
 }
 

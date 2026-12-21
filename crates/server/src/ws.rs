@@ -1,7 +1,7 @@
 // https://www.rfc-editor.org/rfc/rfc6455#section-4.2.1
 
+use rt::SyncMutex;
 use std::future::Future;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -85,14 +85,14 @@ pub async fn accept(upgraded: OnUpgrade) -> Option<WebSocket> {
 }
 
 pub struct SocketTasks {
-    tasks: Mutex<JoinSet<()>>,
+    tasks: SyncMutex<JoinSet<()>>,
 }
 
 impl SocketTasks {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            tasks: Mutex::new(JoinSet::new()),
+            tasks: SyncMutex::new(JoinSet::new()),
         }
     }
 
@@ -119,7 +119,7 @@ impl SocketTasks {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
-        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+        self.tasks.lock()
     }
 }
 

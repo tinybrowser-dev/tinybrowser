@@ -1,8 +1,9 @@
+use rt::SyncMutex;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser::{
@@ -6072,8 +6073,8 @@ fn browse_binary(home: &Path) -> PathBuf {
 struct BrowseLines {
     child: std::process::Child,
     lines: std::sync::mpsc::Receiver<String>,
-    stdout_tail: Arc<Mutex<VecDeque<String>>>,
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stdout_tail: Arc<SyncMutex<VecDeque<String>>>,
+    stderr_tail: Arc<SyncMutex<VecDeque<String>>>,
     stdout_reader: Option<std::thread::JoinHandle<()>>,
     stderr_reader: Option<std::thread::JoinHandle<()>>,
     relay_log: PathBuf,
@@ -6081,20 +6082,16 @@ struct BrowseLines {
 
 const BROWSE_TAIL_LINES: usize = 20;
 
-fn remember_line(tail: &Mutex<VecDeque<String>>, line: String) {
-    let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+fn remember_line(tail: &SyncMutex<VecDeque<String>>, line: String) {
+    let mut tail = tail.lock();
     if tail.len() == BROWSE_TAIL_LINES {
         tail.pop_front();
     }
     tail.push_back(line);
 }
 
-fn tail_lines(tail: &Mutex<VecDeque<String>>) -> Vec<String> {
-    tail.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .cloned()
-        .collect()
+fn tail_lines(tail: &SyncMutex<VecDeque<String>>) -> Vec<String> {
+    tail.lock().iter().cloned().collect()
 }
 
 fn tail_of_file(path: &Path, lines: usize) -> String {
@@ -6129,7 +6126,7 @@ impl BrowseLines {
         let stdout = child.stdout.take().expect("browse stdout");
         let stderr = child.stderr.take().expect("browse stderr");
         let (sender, lines) = std::sync::mpsc::channel();
-        let stdout_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stdout_tail = Arc::new(SyncMutex::new(VecDeque::new()));
         let reader_tail = Arc::clone(&stdout_tail);
         let stdout_reader = std::thread::spawn(move || {
             use std::io::BufRead as _;
@@ -6143,7 +6140,7 @@ impl BrowseLines {
                 }
             }
         });
-        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_tail = Arc::new(SyncMutex::new(VecDeque::new()));
         let writer_tail = Arc::clone(&stderr_tail);
         let stderr_reader = std::thread::spawn(move || {
             use std::io::BufRead as _;

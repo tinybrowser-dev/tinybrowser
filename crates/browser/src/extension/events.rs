@@ -1,6 +1,7 @@
+use rt::SyncMutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 
 use ::extensions::{ExtensionApiEvent, ExtensionId, WakeableEvent};
 
@@ -13,7 +14,7 @@ pub(crate) type ExtensionEventSink =
 #[derive(Default)]
 pub(crate) struct ExtensionEventHub {
     next: AtomicU64,
-    listeners: Mutex<BTreeMap<u64, Listener>>,
+    listeners: SyncMutex<BTreeMap<u64, Listener>>,
 }
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/messaging — an extension page or worker and a content script are different receivers: runtime.sendMessage reaches only the extension's own contexts, tabs.sendMessage only the content scripts of one tab.
@@ -64,19 +65,16 @@ impl ExtensionEventHub {
         sink: ExtensionEventSink,
     ) -> ExtensionEventSubscription {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                id,
-                Listener {
-                    extension,
-                    assignment,
-                    kind,
-                    events: BTreeSet::new(),
-                    sink,
-                },
-            );
+        self.listeners.lock().insert(
+            id,
+            Listener {
+                extension,
+                assignment,
+                kind,
+                events: BTreeSet::new(),
+                sink,
+            },
+        );
         ExtensionEventSubscription {
             hub: Arc::downgrade(self),
             id,
@@ -84,10 +82,7 @@ impl ExtensionEventHub {
     }
 
     fn unsubscribe(&self, id: u64) {
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        self.listeners.lock().remove(&id);
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-sendMessage — every other context of the extension receives the event; the sender's own context never does.
@@ -126,10 +121,7 @@ impl ExtensionEventHub {
         event: WakeableEvent,
         added: bool,
     ) {
-        let mut listeners = self
-            .listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut listeners = self.listeners.lock();
         for listener in listeners.values_mut() {
             if listener.extension != extension
                 || listener.assignment != assignment
@@ -170,10 +162,7 @@ impl ExtensionEventHub {
         assignment: RendererAssignmentId,
         event: &ExtensionApiEvent,
     ) -> bool {
-        let listeners = self
-            .listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let listeners = self.listeners.lock();
         listeners
             .values()
             .filter(|listener| listener.extension == extension && listener.assignment == assignment)
@@ -192,10 +181,7 @@ impl ExtensionEventHub {
         let mut saturated = Vec::new();
         let mut delivered = 0;
         {
-            let listeners = self
-                .listeners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let listeners = self.listeners.lock();
             for (id, listener) in listeners.iter() {
                 if listener.extension != extension {
                     continue;
@@ -231,10 +217,7 @@ impl ExtensionEventHub {
             }
         }
         if !saturated.is_empty() {
-            let mut listeners = self
-                .listeners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut listeners = self.listeners.lock();
             for id in saturated {
                 listeners.remove(&id);
             }

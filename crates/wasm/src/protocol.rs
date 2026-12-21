@@ -1,5 +1,6 @@
+use rt::SyncMutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use browser::{BrowserHandle, TabHandle, TabId};
@@ -12,7 +13,6 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     GuestCdpSession, GuestWebdriverCore, WebdriverClassicResult, WebdriverHttpReply,
     WebdriverOutbound,
 };
-use crate::exchange::lock;
 use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
 use crate::runtime;
@@ -64,7 +64,7 @@ pub(crate) fn cdp_json_protocol() -> String {
 
 pub(crate) struct CdpSession {
     commands: mpsc::UnboundedSender<String>,
-    outbound: Arc<Mutex<Vec<String>>>,
+    outbound: Arc<SyncMutex<Vec<String>>>,
     transport: Arc<HostTransport>,
     _task: rt::JoinHandle<()>,
     _guard: SessionGuard,
@@ -74,7 +74,7 @@ impl CdpSession {
     async fn drive(
         mut session: Session,
         mut commands: mpsc::UnboundedReceiver<String>,
-        outbound: Arc<Mutex<Vec<String>>>,
+        outbound: Arc<SyncMutex<Vec<String>>>,
     ) {
         enum CdpStep {
             Messages(Vec<String>),
@@ -95,11 +95,11 @@ impl CdpSession {
             };
             match step {
                 CdpStep::Messages(messages) => {
-                    lock(&outbound).extend(messages);
+                    outbound.lock().extend(messages);
                 }
                 CdpStep::Command(text) => {
                     let reply = session.handle(&text).await;
-                    lock(&outbound).extend(reply.messages);
+                    outbound.lock().extend(reply.messages);
                     if reply.flow == Flow::CloseBrowser {
                         break;
                     }
@@ -129,7 +129,7 @@ impl CdpSession {
         };
         let session = Session::new(browser, tab, Arc::new(files));
         let (commands, receiver) = mpsc::unbounded_channel();
-        let outbound = Arc::new(Mutex::new(Vec::new()));
+        let outbound = Arc::new(SyncMutex::new(Vec::new()));
         let task = rt::spawn(Self::drive(session, receiver, Arc::clone(&outbound)));
         Ok(Self {
             commands,
@@ -149,11 +149,11 @@ impl GuestCdpSession for CdpSession {
     }
 
     fn take_outbound(&self) -> Vec<String> {
-        std::mem::take(&mut *lock(&self.outbound))
+        std::mem::take(&mut *self.outbound.lock())
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        deadline_with_pending(!lock(&self.outbound).is_empty(), &self.transport)
+        deadline_with_pending(!self.outbound.lock().is_empty(), &self.transport)
     }
 
     fn step(&self) -> Option<u64> {
@@ -181,8 +181,8 @@ struct WebdriverState {
 
 pub(crate) struct WebdriverCore {
     core: Arc<Core>,
-    state: Mutex<WebdriverState>,
-    outbound: Arc<Mutex<Vec<WebdriverOutbound>>>,
+    state: SyncMutex<WebdriverState>,
+    outbound: Arc<SyncMutex<Vec<WebdriverOutbound>>>,
     transport: Arc<HostTransport>,
     _guard: SessionGuard,
 }
@@ -203,12 +203,12 @@ impl WebdriverCore {
         );
         Self {
             core: Arc::new(core),
-            state: Mutex::new(WebdriverState {
+            state: SyncMutex::new(WebdriverState {
                 connections: HashMap::new(),
                 next_connection: 1,
                 next_request: 1,
             }),
-            outbound: Arc::new(Mutex::new(Vec::new())),
+            outbound: Arc::new(SyncMutex::new(Vec::new())),
             transport,
             _guard: guard,
         }
@@ -217,7 +217,7 @@ impl WebdriverCore {
     fn connection_outbound(&self, ran: &mut bool) {
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         let mut closed = Vec::new();
         for (id, connection) in &mut state.connections {
             if connection.poll(&mut context) == Poll::Ready(()) {
@@ -226,7 +226,7 @@ impl WebdriverCore {
             let messages = connection.take_outbound();
             if !messages.is_empty() {
                 *ran = true;
-                lock(&self.outbound).extend(
+                self.outbound.lock().extend(
                     messages
                         .into_iter()
                         .map(|text| WebdriverOutbound::Bidi((*id, text))),
@@ -238,14 +238,14 @@ impl WebdriverCore {
                 rt::spawn(connection.close());
             }
             *ran = true;
-            lock(&self.outbound).push(WebdriverOutbound::BidiClose(id));
+            self.outbound.lock().push(WebdriverOutbound::BidiClose(id));
         }
     }
 }
 
 impl Drop for WebdriverCore {
     fn drop(&mut self) {
-        for connection in std::mem::take(&mut lock(&self.state).connections).into_values() {
+        for connection in std::mem::take(&mut self.state.lock().connections).into_values() {
             rt::spawn(connection.close());
         }
     }
@@ -265,7 +265,7 @@ impl GuestWebdriverCore for WebdriverCore {
             Err(pending) => pending,
         };
         let id = {
-            let mut state = lock(&self.state);
+            let mut state = self.state.lock();
             let id = state.next_request;
             state.next_request = state.next_request.saturating_add(1);
             id
@@ -273,7 +273,9 @@ impl GuestWebdriverCore for WebdriverCore {
         let outbound = Arc::clone(&self.outbound);
         rt::spawn(async move {
             let (status, value) = pending.await;
-            lock(&outbound).push(WebdriverOutbound::Http((id, status, value.to_string())));
+            outbound
+                .lock()
+                .push(WebdriverOutbound::Http((id, status, value.to_string())));
         });
         WebdriverClassicResult::Pending(id)
     }
@@ -284,7 +286,7 @@ impl GuestWebdriverCore for WebdriverCore {
 
     fn open_bidi(&self, session_id: Option<String>) -> Result<u64, String> {
         let connection = runtime::drive_sync(self.core.connection(session_id))?;
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         let id = state.next_connection;
         state.next_connection = state.next_connection.saturating_add(1);
         state.connections.insert(id, connection);
@@ -292,14 +294,14 @@ impl GuestWebdriverCore for WebdriverCore {
     }
 
     fn close_bidi(&self, connection_id: u64) {
-        let connection = lock(&self.state).connections.remove(&connection_id);
+        let connection = self.state.lock().connections.remove(&connection_id);
         if let Some(connection) = connection {
             let _ = runtime::drive_sync(connection.close());
         }
     }
 
     fn handle_bidi(&self, connection_id: u64, text: String) -> Result<(), String> {
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         let connection = state
             .connections
             .get_mut(&connection_id)
@@ -309,7 +311,7 @@ impl GuestWebdriverCore for WebdriverCore {
     }
 
     fn take_outbound(&self) -> Vec<WebdriverOutbound> {
-        std::mem::take(&mut *lock(&self.outbound))
+        std::mem::take(&mut *self.outbound.lock())
     }
 
     fn shutdown_requested(&self) -> bool {
@@ -317,7 +319,7 @@ impl GuestWebdriverCore for WebdriverCore {
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        deadline_with_pending(!lock(&self.outbound).is_empty(), &self.transport)
+        deadline_with_pending(!self.outbound.lock().is_empty(), &self.transport)
     }
 
     fn step(&self) -> Option<u64> {

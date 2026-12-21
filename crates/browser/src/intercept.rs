@@ -2,10 +2,10 @@
 // https://chromedevtools.github.io/devtools-protocol/tot/Network/
 // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/
 
+use rt::SyncMutex;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use renderer::FrameId;
@@ -608,12 +608,7 @@ struct PendingGuard<'a> {
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        self.broker
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending
-            .remove(&self.request_id);
+        self.broker.state.lock().pending.remove(&self.request_id);
     }
 }
 
@@ -684,7 +679,7 @@ fn continue_unblocked(unblocked: Vec<PendingIntercept>) {
 pub struct NetworkBroker {
     next_request: AtomicU64,
     next_intercept: AtomicU64,
-    state: Mutex<BrokerState>,
+    state: SyncMutex<BrokerState>,
     events: broadcast::Sender<NetworkEvent>,
 }
 
@@ -701,7 +696,7 @@ impl NetworkBroker {
         Self {
             next_request: AtomicU64::new(1),
             next_intercept: AtomicU64::new(1),
-            state: Mutex::new(BrokerState::default()),
+            state: SyncMutex::new(BrokerState::default()),
             events,
         }
     }
@@ -721,7 +716,7 @@ impl NetworkBroker {
         if self.events.receiver_count() > 0 {
             return true;
         }
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock();
         !state.intercepts.is_empty() || !state.blocked_urls.is_empty()
     }
 
@@ -733,23 +728,19 @@ impl NetworkBroker {
         patterns: Vec<UrlPattern>,
     ) -> InterceptId {
         let id = InterceptId(self.next_intercept.fetch_add(1, Ordering::Relaxed));
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .intercepts
-            .push(InterceptRule {
-                id,
-                owner,
-                phases,
-                scope,
-                patterns,
-            });
+        self.state.lock().intercepts.push(InterceptRule {
+            id,
+            owner,
+            phases,
+            scope,
+            patterns,
+        });
         id
     }
 
     pub fn remove_intercept(&self, owner: AutomationSessionId, id: InterceptId) -> bool {
         let (removed, unblocked) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             let before = state.intercepts.len();
             state
                 .intercepts
@@ -770,7 +761,7 @@ impl NetworkBroker {
 
     pub fn clear_owner_intercepts(&self, owner: AutomationSessionId) {
         let unblocked = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state.intercepts.retain(|rule| rule.owner != owner);
             state.drain_unblocked_where(|_, item_owner| item_owner == owner)
         };
@@ -779,7 +770,7 @@ impl NetworkBroker {
 
     pub fn clear_owner_tab(&self, owner: AutomationSessionId, tab: TabId) {
         let unblocked = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state.blocked_urls.remove(&(owner, tab));
             let mut removed_ids = Vec::new();
             state.intercepts.retain(|rule| {
@@ -805,7 +796,7 @@ impl NetworkBroker {
 
     pub fn clear_owner(&self, owner: AutomationSessionId) {
         let unblocked = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state.intercepts.retain(|rule| rule.owner != owner);
             state
                 .blocked_urls
@@ -816,7 +807,7 @@ impl NetworkBroker {
     }
 
     pub fn set_blocked_urls(&self, owner: AutomationSessionId, tab: TabId, patterns: Vec<String>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         if patterns.is_empty() {
             state.blocked_urls.remove(&(owner, tab));
         } else {
@@ -829,7 +820,7 @@ impl NetworkBroker {
         let Some(tab) = tab else {
             return false;
         };
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock();
         state.blocked_urls.iter().any(|((_, rule_tab), patterns)| {
             *rule_tab == tab
                 && patterns
@@ -843,7 +834,7 @@ impl NetworkBroker {
         owner: AutomationSessionId,
         request_id: NetworkRequestId,
     ) -> Result<InterceptPhase, InterceptResolveError> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock();
         owned_pending_phase(&state, owner, request_id)
     }
 
@@ -853,7 +844,7 @@ impl NetworkBroker {
         request_id: NetworkRequestId,
         decision: InterceptDecision,
     ) -> Result<(), InterceptResolveError> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         let phase = owned_pending_phase(&state, owner, request_id)?;
         if !decision.allowed_in(phase) {
             return Err(InterceptResolveError::WrongPhase);
@@ -869,7 +860,7 @@ impl NetworkBroker {
         &self,
         request_id: NetworkRequestId,
     ) -> Option<(Option<TabId>, Vec<u8>)> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock();
         state
             .bodies
             .iter()
@@ -881,7 +872,7 @@ impl NetworkBroker {
         if self.events.receiver_count() == 0 || body.len() > MAX_CACHED_BODY_BYTES {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         if state.bodies.len() >= MAX_CACHED_BODIES {
             state.bodies.pop_front();
         }
@@ -905,7 +896,7 @@ impl NetworkBroker {
         {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         if state.request_bodies.len() >= MAX_CACHED_BODIES {
             state.request_bodies.pop_front();
         }
@@ -924,7 +915,7 @@ impl NetworkBroker {
         &self,
         request_id: NetworkRequestId,
     ) -> Option<(Option<TabId>, Vec<u8>)> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock();
         state
             .request_bodies
             .iter()
@@ -934,7 +925,7 @@ impl NetworkBroker {
 
     pub fn clear_tab(&self, tab: TabId) {
         let removed: Vec<PendingIntercept> = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state
                 .blocked_urls
                 .retain(|(_, rule_tab), _| *rule_tab != tab);
@@ -983,7 +974,7 @@ impl NetworkBroker {
 
     pub(crate) async fn before_request_sent(&self, meta: &RequestMeta) -> BeforeRequestAction {
         let (matching, rx) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             let matched_rules: Vec<(InterceptId, AutomationSessionId)> = state
                 .intercepts
                 .iter()
@@ -1108,7 +1099,7 @@ impl NetworkBroker {
         resp: &ResponseMeta,
     ) -> ResponseAction {
         let (matching, rx) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             let matched_rules: Vec<(InterceptId, AutomationSessionId)> = state
                 .intercepts
                 .iter()
@@ -1209,7 +1200,7 @@ impl NetworkBroker {
         req: &RequestMeta,
         url: &Url,
     ) -> (Vec<InterceptId>, Option<oneshot::Receiver<PendingDecision>>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         let matched_rules: Vec<(InterceptId, AutomationSessionId)> = state
             .intercepts
             .iter()

@@ -1,6 +1,7 @@
+use rt::SyncMutex;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 use std::time::Instant;
 
 use ::extensions::{TabChangeInfo, TabStatus};
@@ -308,17 +309,17 @@ pub(crate) struct HostedFrame {
 
 #[derive(Clone)]
 pub(crate) struct TabRegistry {
-    records: Arc<Mutex<HashMap<TabId, TabRecord>>>,
-    windows: Arc<Mutex<WindowMap>>,
-    active: Arc<Mutex<HashMap<UserContextId, TabId>>>,
+    records: Arc<SyncMutex<HashMap<TabId, TabRecord>>>,
+    windows: Arc<SyncMutex<WindowMap>>,
+    active: Arc<SyncMutex<HashMap<UserContextId, TabId>>>,
     // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window — a caller without a window of its own, such as a service worker, acts on the last focused window.
-    last_focused: Arc<Mutex<Option<UserContextId>>>,
+    last_focused: Arc<SyncMutex<Option<UserContextId>>>,
     changes: broadcast::Sender<TabChange>,
     next_created: Arc<std::sync::atomic::AtomicU64>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — group 0 is never assigned, so a missing record can never collide with a live group.
     next_group: Arc<std::sync::atomic::AtomicU64>,
     // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
-    offscreen: Arc<Mutex<std::collections::BTreeMap<::extensions::ExtensionId, TabId>>>,
+    offscreen: Arc<SyncMutex<std::collections::BTreeMap<::extensions::ExtensionId, TabId>>>,
 }
 
 impl TabRegistry {
@@ -330,15 +331,15 @@ impl TabRegistry {
         windows.ids.insert(UserContextId::default_context(), 1);
         let (changes, _) = broadcast::channel(TAB_CHANGE_CAPACITY);
         Self {
-            records: Arc::new(Mutex::new(HashMap::new())),
-            windows: Arc::new(Mutex::new(windows)),
-            active: Arc::new(Mutex::new(HashMap::new())),
-            last_focused: Arc::new(Mutex::new(None)),
+            records: Arc::new(SyncMutex::new(HashMap::new())),
+            windows: Arc::new(SyncMutex::new(windows)),
+            active: Arc::new(SyncMutex::new(HashMap::new())),
+            last_focused: Arc::new(SyncMutex::new(None)),
             changes,
             next_created: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             next_group: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
-            offscreen: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            offscreen: Arc::new(SyncMutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -351,7 +352,7 @@ impl TabRegistry {
     }
 
     pub(crate) fn window_id(&self, context: &UserContextId) -> i64 {
-        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut windows = self.windows.lock();
         if let Some(id) = windows.ids.get(context) {
             return *id;
         }
@@ -364,7 +365,6 @@ impl TabRegistry {
     pub(crate) fn window_context(&self, window_id: i64) -> Option<UserContextId> {
         self.windows
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .ids
             .iter()
             .find(|(_, id)| **id == window_id)
@@ -373,7 +373,7 @@ impl TabRegistry {
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#method-remove — a removed window is forgotten, and asking for its context again allocates a fresh id.
     pub(crate) fn remove_window(&self, window_id: i64) -> Option<UserContextId> {
-        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut windows = self.windows.lock();
         let context = windows
             .ids
             .iter()
@@ -385,7 +385,7 @@ impl TabRegistry {
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#method-getAll — the window map is the single source of window ids, and a context keeps its id for its lifetime.
     pub(crate) fn window_ids(&self) -> Vec<i64> {
-        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let windows = self.windows.lock();
         let mut ids: Vec<i64> = windows.ids.values().copied().collect();
         ids.sort_unstable();
         ids
@@ -480,11 +480,7 @@ impl TabRegistry {
     }
 
     pub(crate) fn active_tab(&self, context: &UserContextId) -> Option<TabId> {
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(context)
-            .copied()
+        self.active.lock().get(context).copied()
     }
 
     pub(crate) fn set_active(&self, id: TabId) -> Result<(), RegistryError> {
@@ -504,24 +500,14 @@ impl TabRegistry {
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onCreated — a tab created active is reported active before its onActivated event follows.
     fn mark_active(&self, context: UserContextId, id: TabId) -> Option<TabId> {
-        self.last_focused
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(context.clone());
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(context, id)
+        self.last_focused.lock().replace(context.clone());
+        self.active.lock().insert(context, id)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window — the window of the most recently activated tab, or the default window once that one is gone.
     pub(crate) fn last_focused_context(&self) -> UserContextId {
-        let last = self
-            .last_focused
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = self.last_focused.lock().clone();
+        let windows = self.windows.lock();
         last.filter(|context| windows.ids.contains_key(context))
             .unwrap_or_else(UserContextId::default_context)
     }
@@ -732,32 +718,22 @@ impl TabRegistry {
     }
 
     pub(crate) fn offscreen_tab(&self, extension: ::extensions::ExtensionId) -> Option<TabId> {
-        self.offscreen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&extension)
-            .copied()
+        self.offscreen.lock().get(&extension).copied()
     }
 
     pub(crate) fn set_offscreen_tab(&self, extension: ::extensions::ExtensionId, tab: TabId) {
-        self.offscreen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(extension, tab);
+        self.offscreen.lock().insert(extension, tab);
     }
 
     pub(crate) fn remove_offscreen_tab(
         &self,
         extension: ::extensions::ExtensionId,
     ) -> Option<TabId> {
-        self.offscreen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&extension)
+        self.offscreen.lock().remove(&extension)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<TabId, TabRecord>> {
-        self.records.lock().unwrap_or_else(PoisonError::into_inner)
+        self.records.lock()
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#find-a-navigable-by-target-name — only navigables in the caller's browsing context group are searched.
@@ -1420,7 +1396,7 @@ impl TabRegistry {
             }
         }
         drop(records);
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = self.active.lock();
         if active.get(&record.user_context) == Some(&id) {
             active.remove(&record.user_context);
         }

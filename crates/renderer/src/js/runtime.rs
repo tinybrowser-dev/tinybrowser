@@ -1,9 +1,10 @@
+use rt::{SyncMutex, SyncRwLock};
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use tokio::sync::Notify;
@@ -23,12 +24,12 @@ pub(crate) struct SharedRuntime {
     // https://drafts.csswg.org/web-animations-1/#timeline-current-time
     animation_time: AtomicU64,
     // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
-    identity: RwLock<net::ValidIdentity>,
+    identity: SyncRwLock<net::ValidIdentity>,
     pub(crate) wake: Arc<Notify>,
     pub(crate) stop: Arc<Stop>,
     pub(crate) shared: SharedHandle,
     worker_requests_tx: Sender<WorkerRequest>,
-    worker_requests_rx: Mutex<Receiver<WorkerRequest>>,
+    worker_requests_rx: SyncMutex<Receiver<WorkerRequest>>,
     pending_worker_requests: AtomicUsize,
     pub(crate) next_worker: Arc<AtomicU64>,
     pub(crate) next_broadcast: Arc<AtomicU64>,
@@ -52,12 +53,12 @@ impl SharedRuntime {
             clock,
             animation_epoch,
             animation_time: AtomicU64::new(0.0_f64.to_bits()),
-            identity: RwLock::new(identity),
+            identity: SyncRwLock::new(identity),
             wake,
             stop,
             shared: SharedHandle::new(crate::messaging::Shared::default()),
             worker_requests_tx,
-            worker_requests_rx: Mutex::new(worker_requests_rx),
+            worker_requests_rx: SyncMutex::new(worker_requests_rx),
             pending_worker_requests: AtomicUsize::new(0),
             next_worker: Arc::new(AtomicU64::new(1)),
             next_broadcast: Arc::new(AtomicU64::new(1)),
@@ -72,7 +73,7 @@ impl SharedRuntime {
 
     // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
     pub(crate) fn with_identity<T>(&self, read: impl FnOnce(&net::ValidIdentity) -> T) -> T {
-        let identity = self.identity.read().unwrap_or_else(PoisonError::into_inner);
+        let identity = self.identity.read();
         read(&identity)
     }
 
@@ -84,10 +85,7 @@ impl SharedRuntime {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
     pub(crate) fn set_identity(&self, identity: net::ValidIdentity) {
-        *self
-            .identity
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = identity;
+        *self.identity.write() = identity;
     }
 
     // https://w3c.github.io/hr-time/#dfn-time-origin
@@ -123,10 +121,7 @@ impl SharedRuntime {
     }
 
     pub(crate) fn take_worker_requests(&self) -> Vec<WorkerRequest> {
-        let rx = self
-            .worker_requests_rx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let rx = self.worker_requests_rx.lock();
         let mut out = Vec::new();
         while let Ok(request) = rx.try_recv() {
             self.pending_worker_requests.fetch_sub(1, Ordering::AcqRel);

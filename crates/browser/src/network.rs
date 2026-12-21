@@ -1,6 +1,7 @@
+use rt::SyncMutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dial::body::{BodyEvent, BodyMode, BodyReader};
@@ -159,7 +160,7 @@ struct StreamEntry {
     task: rt::JoinHandle<()>,
 }
 
-type StreamMap = Arc<Mutex<HashMap<StreamId, StreamEntry>>>;
+type StreamMap = Arc<SyncMutex<HashMap<StreamId, StreamEntry>>>;
 
 fn abort_stream(entry: Option<StreamEntry>) {
     if let Some(entry) = entry {
@@ -229,7 +230,7 @@ pub(crate) struct NetworkContext {
     user_context: crate::context::UserContextId,
     emulation: Arc<crate::context::ContextEmulation>,
     extensions: Arc<crate::extension::ExtensionRegistry>,
-    dnr_frames: Arc<Mutex<HashMap<TabId, dnr::FrameState>>>,
+    dnr_frames: Arc<SyncMutex<HashMap<TabId, dnr::FrameState>>>,
     cookies: Option<Arc<crate::storage::CookieStore>>,
 }
 
@@ -251,13 +252,13 @@ impl NetworkContext {
             agent: Agent::with_transport(options, transport),
             cache: Arc::new(HttpCache::new(clock)),
             permits: NetworkPermits::new(),
-            streams: Arc::new(Mutex::new(HashMap::new())),
+            streams: Arc::new(SyncMutex::new(HashMap::new())),
             next_stream: Arc::new(AtomicU64::new(1)),
             broker,
             user_context,
             emulation,
             extensions,
-            dnr_frames: Arc::new(Mutex::new(HashMap::new())),
+            dnr_frames: Arc::new(SyncMutex::new(HashMap::new())),
             cookies,
         }
     }
@@ -274,7 +275,7 @@ impl NetworkContext {
             broker: Arc::clone(&self.broker),
             user_context: self.user_context.clone(),
             tab_id: None,
-            overrides: Arc::new(Mutex::new(net::RequestOverrides::default())),
+            overrides: Arc::new(SyncMutex::new(net::RequestOverrides::default())),
             emulation: Arc::clone(&self.emulation),
             extensions: Arc::clone(&self.extensions),
             dnr_frames: Arc::clone(&self.dnr_frames),
@@ -283,10 +284,7 @@ impl NetworkContext {
     }
 
     pub(crate) fn dnr_forget_tab(&self, tab: TabId) {
-        self.dnr_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&tab);
+        self.dnr_frames.lock().remove(&tab);
     }
 
     pub(crate) fn identity(&self) -> net::ValidIdentity {
@@ -355,10 +353,10 @@ pub(crate) struct TabNetworkHandle {
     broker: Arc<NetworkBroker>,
     user_context: crate::context::UserContextId,
     tab_id: Option<TabId>,
-    overrides: Arc<Mutex<net::RequestOverrides>>,
+    overrides: Arc<SyncMutex<net::RequestOverrides>>,
     emulation: Arc<crate::context::ContextEmulation>,
     extensions: Arc<crate::extension::ExtensionRegistry>,
-    dnr_frames: Arc<Mutex<HashMap<TabId, dnr::FrameState>>>,
+    dnr_frames: Arc<SyncMutex<HashMap<TabId, dnr::FrameState>>>,
     cookies: Option<Arc<crate::storage::CookieStore>>,
 }
 
@@ -423,10 +421,7 @@ impl TabNetworkHandle {
         let Some(tab) = self.tab_id() else {
             return engine.evaluate(request, &dnr::FrameState::new(), state);
         };
-        let mut frames = self
-            .dnr_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frames = self.dnr_frames.lock();
         engine.evaluate(request, frames.entry(tab).or_default(), state)
     }
 
@@ -441,10 +436,7 @@ impl TabNetworkHandle {
         let Some(tab) = self.tab_id() else {
             return engine.evaluate_response(request, &response, &dnr::FrameState::new(), state);
         };
-        let mut frames = self
-            .dnr_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frames = self.dnr_frames.lock();
         let state_for_frames = frames.entry(tab).or_default();
         engine.evaluate_response(request, &response, state_for_frames, state)
     }
@@ -465,10 +457,7 @@ impl TabNetworkHandle {
             return;
         };
         let response = dnr::ResponseHeaders::from_pairs(headers.iter().cloned());
-        let mut frames = self
-            .dnr_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frames = self.dnr_frames.lock();
         let state = frames.entry(tab).or_default();
         if frame == renderer::FrameId::MAIN {
             *state = dnr::FrameState::new();
@@ -490,10 +479,7 @@ impl TabNetworkHandle {
         let Ok(engine) = self.dnr_engine() else {
             return;
         };
-        let mut frames = self
-            .dnr_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frames = self.dnr_frames.lock();
         engine.remove_frame(
             frames.entry(tab).or_default(),
             dnr::FrameId::new(frame.get()),
@@ -504,28 +490,19 @@ impl TabNetworkHandle {
         let Some(tab) = self.tab_id() else {
             return;
         };
-        self.dnr_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&tab);
+        self.dnr_frames.lock().remove(&tab);
     }
 
     pub(crate) fn dnr_take_tab_state(&self) -> Option<dnr::FrameState> {
         let tab = self.tab_id()?;
-        self.dnr_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&tab)
+        self.dnr_frames.lock().remove(&tab)
     }
 
     pub(crate) fn dnr_restore_tab_state(&self, state: Option<dnr::FrameState>) {
         let Some(tab) = self.tab_id() else {
             return;
         };
-        let mut frames = self
-            .dnr_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frames = self.dnr_frames.lock();
         match state {
             Some(state) => {
                 frames.insert(tab, state);
@@ -743,11 +720,7 @@ impl TabNetworkHandle {
     }
 
     fn current_overrides(&self) -> net::RequestOverrides {
-        let mut overrides = self
-            .overrides
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut overrides = self.overrides.lock().clone();
         if overrides.identity.is_none() {
             overrides.identity = self.emulation.identity();
         }
@@ -769,10 +742,7 @@ impl TabNetworkHandle {
     }
 
     pub(crate) fn set_identity(&self, identity: Option<net::ValidIdentity>) {
-        self.overrides
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .identity = identity;
+        self.overrides.lock().identity = identity;
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
@@ -781,10 +751,7 @@ impl TabNetworkHandle {
         headers: &[(String, String)],
     ) -> Result<(), net::HeaderError> {
         let parsed = net::RequestOverrides::parse_extra_headers(headers)?;
-        self.overrides
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extra_headers = parsed;
+        self.overrides.lock().extra_headers = parsed;
         Ok(())
     }
 
@@ -2177,17 +2144,14 @@ impl TabNetworkHandle {
                 .map(|request_id| (request_id, self.tab_id)),
         });
         let id = StreamId::mint(self.next_stream.fetch_add(1, Ordering::Relaxed));
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                id,
-                StreamEntry {
-                    owner,
-                    rx: Arc::new(tokio::sync::Mutex::new(rx)),
-                    task,
-                },
-            );
+        self.streams.lock().insert(
+            id,
+            StreamEntry {
+                owner,
+                rx: Arc::new(tokio::sync::Mutex::new(rx)),
+                task,
+            },
+        );
         outcome.body = ResponseBody::Streamed(id);
         outcome
     }
@@ -2200,7 +2164,6 @@ impl TabNetworkHandle {
         let rx = self
             .streams
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&id)
             .filter(|entry| entry.owner == owner)
             .map(|entry| Arc::clone(&entry.rx));
@@ -2223,10 +2186,7 @@ impl TabNetworkHandle {
 
     pub(crate) fn cancel_stream(&self, owner: RendererAssignmentId, id: StreamId) {
         use std::collections::hash_map::Entry;
-        let mut streams = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut streams = self.streams.lock();
         if let Entry::Occupied(entry) = streams.entry(id)
             && entry.get().owner == owner
         {
@@ -2235,18 +2195,12 @@ impl TabNetworkHandle {
     }
 
     fn remove_stream(&self, id: StreamId) {
-        let mut streams = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut streams = self.streams.lock();
         abort_stream(streams.remove(&id));
     }
 
     pub(crate) fn release_streams(&self, owner: RendererAssignmentId) {
-        let mut streams = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut streams = self.streams.lock();
         let abandoned: Vec<StreamId> = streams
             .iter()
             .filter(|(_, entry)| entry.owner == owner)
@@ -3739,14 +3693,14 @@ mod tests {
 
     struct TestOrigin {
         url: String,
-        requests: Arc<Mutex<Vec<String>>>,
+        requests: Arc<SyncMutex<Vec<String>>>,
         task: rt::JoinHandle<()>,
     }
 
     async fn serve(responses: Vec<Vec<u8>>) -> TestOrigin {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
-        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(SyncMutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let task = rt::spawn(async move {
             for response in responses {
@@ -3754,7 +3708,6 @@ mod tests {
                 let mut buffer = [0u8; 4096];
                 let read = socket.read(&mut buffer).await.expect("read");
                 log.lock()
-                    .unwrap()
                     .push(String::from_utf8_lossy(&buffer[..read]).into_owned());
                 socket.write_all(&response).await.expect("write");
                 socket.shutdown().await.expect("shutdown");
@@ -3797,9 +3750,9 @@ mod tests {
 
     #[derive(Default)]
     struct ScriptedTransport {
-        script: Mutex<VecDeque<ScriptedResponse>>,
-        seen: Mutex<Vec<SeenRequest>>,
-        websocket_seen: Mutex<Vec<net::WireWebSocketRequest>>,
+        script: SyncMutex<VecDeque<ScriptedResponse>>,
+        seen: SyncMutex<Vec<SeenRequest>>,
+        websocket_seen: SyncMutex<Vec<net::WireWebSocketRequest>>,
     }
 
     impl net::Transport for ScriptedTransport {
@@ -3814,24 +3767,20 @@ mod tests {
                     + '_,
             >,
         > {
-            self.seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(SeenRequest {
-                    method: request.method.as_str().to_owned(),
-                    url: request.url.to_string(),
-                    headers: request
-                        .headers
-                        .iter()
-                        .map(|(name, value)| {
-                            (name.to_owned(), String::from_utf8_lossy(value).into_owned())
-                        })
-                        .collect(),
-                });
+            self.seen.lock().push(SeenRequest {
+                method: request.method.as_str().to_owned(),
+                url: request.url.to_string(),
+                headers: request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (name.to_owned(), String::from_utf8_lossy(value).into_owned())
+                    })
+                    .collect(),
+            });
             let (status, headers) = self
                 .script
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .pop_front()
                 .expect("one scripted response per exchange");
             Box::pin(async move {
@@ -3860,10 +3809,7 @@ mod tests {
                     + '_,
             >,
         > {
-            self.websocket_seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(request);
+            self.websocket_seen.lock().push(request);
             Box::pin(async { Err(net::NetError::RejectedRequest) })
         }
     }
@@ -4057,21 +4003,11 @@ mod tests {
         .expect_err("the rule blocks the script");
         assert_eq!(blocked, DialFailure::Cancelled);
         assert!(
-            harness
-                .transport
-                .seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
+            harness.transport.seen.lock().is_empty(),
             "a blocked request never reaches the transport"
         );
 
-        harness
-            .transport
-            .script
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((200, Vec::new()));
+        harness.transport.script.lock().push_back((200, Vec::new()));
         let allowed = dial_script(
             &harness,
             "http://a.test/allowed.js",
@@ -4081,12 +4017,7 @@ mod tests {
         .expect("an unmatched script still loads");
         assert_eq!(allowed.status, 200);
         assert_eq!(
-            harness
-                .transport
-                .seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
+            harness.transport.seen.lock().len(),
             1,
             "only the unblocked request opens a connection"
         );
@@ -4105,21 +4036,12 @@ mod tests {
                 "condition": {"urlFilter": "||a.test/start.js"}
             })],
         );
-        harness
-            .transport
-            .script
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((200, Vec::new()));
+        harness.transport.script.lock().push_back((200, Vec::new()));
         let outcome = dial_script(&harness, "http://a.test/start.js", renderer::FrameId::MAIN)
             .await
             .expect("the redirect target loads");
         assert_eq!(outcome.final_url.as_str(), "http://a.test/final.js");
-        let seen = harness
-            .transport
-            .seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = harness.transport.seen.lock();
         assert_eq!(seen.len(), 1, "the redirect is internal");
         assert_eq!(seen[0].url, "http://a.test/final.js");
     }
@@ -4173,12 +4095,7 @@ mod tests {
         ));
         assert_eq!(outcome.final_url.as_str(), "http://b.test/away.json");
         assert!(
-            harness
-                .transport
-                .seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
+            harness.transport.seen.lock().is_empty(),
             "the synthetic opaque redirect never opens a connection"
         );
     }
@@ -4209,12 +4126,7 @@ mod tests {
             .expect("the rule blocks the handshake");
         assert_eq!(failure, DialFailure::Cancelled);
         assert!(
-            harness
-                .transport
-                .websocket_seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
+            harness.transport.websocket_seen.lock().is_empty(),
             "a blocked handshake never reaches the transport"
         );
     }
@@ -4246,11 +4158,7 @@ mod tests {
             .await
             .err()
             .expect("the scripted transport refuses the handshake");
-        let seen = harness
-            .transport
-            .websocket_seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = harness.transport.websocket_seen.lock();
         assert_eq!(seen.len(), 1);
         assert_eq!(
             seen[0].header_modifications,
@@ -4305,23 +4213,14 @@ mod tests {
                 }),
             ],
         );
-        harness
-            .transport
-            .script
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((
-                200,
-                vec![("x-dnr-response".to_owned(), "original".to_owned())],
-            ));
+        harness.transport.script.lock().push_back((
+            200,
+            vec![("x-dnr-response".to_owned(), "original".to_owned())],
+        ));
         let outcome = dial_script(&harness, "http://a.test/header.js", renderer::FrameId::MAIN)
             .await
             .expect("the script loads");
-        let seen = harness
-            .transport
-            .seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = harness.transport.seen.lock();
         assert!(
             seen[0]
                 .headers
@@ -4382,12 +4281,7 @@ mod tests {
             &[],
         );
 
-        harness
-            .transport
-            .script
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((200, Vec::new()));
+        harness.transport.script.lock().push_back((200, Vec::new()));
         dial_script(
             &harness,
             "http://a.test/blocked.js",
@@ -4413,22 +4307,12 @@ mod tests {
             &child_request,
             &[],
         );
-        harness
-            .transport
-            .script
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((200, Vec::new()));
+        harness.transport.script.lock().push_back((200, Vec::new()));
         dial_script(&harness, "http://a.test/blocked.js", child)
             .await
             .expect("the child frame inherits the allowlist");
         assert_eq!(
-            harness
-                .transport
-                .seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
+            harness.transport.seen.lock().len(),
             2,
             "both the frame and its child reach the transport"
         );
@@ -4487,17 +4371,12 @@ mod tests {
         start.task.await.expect("start server");
         target.task.await.expect("target server");
 
-        let start_requests = start
-            .requests
-            .lock()
-            .unwrap()
-            .join("\n")
-            .to_ascii_lowercase();
+        let start_requests = start.requests.lock().join("\n").to_ascii_lowercase();
         assert!(
             !start_requests.contains("authorization"),
             "the redirecting origin never sees the challenge credentials"
         );
-        let target_requests = target.requests.lock().unwrap();
+        let target_requests = target.requests.lock();
         assert_eq!(target_requests.len(), 2, "the challenge is retried once");
         assert!(
             !target_requests[0]
@@ -4560,7 +4439,6 @@ mod tests {
             !server
                 .requests
                 .lock()
-                .unwrap()
                 .join("\n")
                 .to_ascii_lowercase()
                 .contains("authorization"),

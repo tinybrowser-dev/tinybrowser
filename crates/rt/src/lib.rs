@@ -1,6 +1,8 @@
 mod clock;
+mod sync;
 
 pub use clock::{Clock, ClockSource};
+pub use sync::{SyncMutex, SyncRwLock};
 
 #[cfg(not(target_family = "wasm"))]
 mod native;

@@ -140,7 +140,7 @@ pub(crate) async fn create(
     let _ = tab.load_html("<!doctype html><title></title>").await;
     state.attach_tab(tab.id(), crate::bidi::TabAttach::Created);
     let live = state.browser.all_tabs().unwrap_or_default();
-    crate::lock(&state.client_windows).open(
+    state.client_windows.lock().open(
         tab.id(),
         matches!(params.r#type, CreateType::Tab),
         background,
@@ -447,7 +447,7 @@ pub(crate) async fn activate(
         ));
     }
     let _transition = state.client_window_transition.lock().await;
-    crate::lock(&state.client_windows).activate(tab.id());
+    state.client_windows.lock().activate(tab.id());
     crate::bidi::browser_mod::sync_page_focus(state).await;
     Ok(EmptyResult::default())
 }

@@ -1,6 +1,7 @@
+use rt::SyncMutex;
 use std::ops::Deref;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use browser::{
@@ -13,7 +14,6 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     BindError, Cookie, GuestUserContext, OpenedTab, StorageEntry, StorageState, Tab as ExportTab,
 };
 use crate::browser_resource::extension_id;
-use crate::exchange::lock;
 use crate::registry::Registry;
 use crate::runtime;
 use crate::tab::{TabBinding, TabState};
@@ -23,9 +23,9 @@ const CLOSED_ERROR: &str = "user context is closed";
 pub(crate) struct ContextState {
     browser: BrowserHandle,
     id: UserContextId,
-    lifecycle: Mutex<broadcast::Receiver<BrowserLifecycleEvent>>,
-    pending_opened: Mutex<Vec<(u64, Option<u64>)>>,
-    pending_closed: Mutex<Vec<u64>>,
+    lifecycle: SyncMutex<broadcast::Receiver<BrowserLifecycleEvent>>,
+    pending_opened: SyncMutex<Vec<(u64, Option<u64>)>>,
+    pending_closed: SyncMutex<Vec<u64>>,
     closed: AtomicBool,
 }
 
@@ -46,9 +46,9 @@ impl ContextState {
         Ok(Arc::new(Self {
             browser,
             id,
-            lifecycle: Mutex::new(lifecycle),
-            pending_opened: Mutex::new(Vec::new()),
-            pending_closed: Mutex::new(Vec::new()),
+            lifecycle: SyncMutex::new(lifecycle),
+            pending_opened: SyncMutex::new(Vec::new()),
+            pending_closed: SyncMutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         }))
     }
@@ -68,7 +68,7 @@ impl ContextState {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextCreated
     pub(crate) fn drain_lifecycle(&self, registry: &Registry) {
         loop {
-            let event = lock(&self.lifecycle).try_recv();
+            let event = self.lifecycle.lock().try_recv();
             match event {
                 Ok(BrowserLifecycleEvent::TabCreated {
                     tab,
@@ -81,7 +81,7 @@ impl ContextState {
                     }
                     if let Ok(handle) = self.browser.tab(tab) {
                         registry.insert_tab(TabState::open(handle, self.browser.clone()));
-                        lock(&self.pending_opened).push((
+                        self.pending_opened.lock().push((
                             u64::from(tab.get()),
                             opener.map(|opener| u64::from(opener.get())),
                         ));
@@ -92,7 +92,7 @@ impl ContextState {
                 }) => {
                     if user_context == self.id {
                         registry.remove_tab(u64::from(tab.get()));
-                        lock(&self.pending_closed).push(u64::from(tab.get()));
+                        self.pending_closed.lock().push(u64::from(tab.get()));
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
@@ -335,7 +335,7 @@ impl GuestUserContext for UserContextBinding {
 
     fn take_opened_tabs(&self) -> Vec<OpenedTab> {
         self.drain_lifecycle(&self.registry);
-        let opened = std::mem::take(&mut *lock(&self.pending_opened));
+        let opened = std::mem::take(&mut *self.pending_opened.lock());
         opened
             .into_iter()
             .filter_map(|(id, opener)| {
@@ -351,6 +351,6 @@ impl GuestUserContext for UserContextBinding {
 
     fn take_closed_tabs(&self) -> Vec<u64> {
         self.drain_lifecycle(&self.registry);
-        std::mem::take(&mut *lock(&self.pending_closed))
+        std::mem::take(&mut *self.pending_closed.lock())
     }
 }

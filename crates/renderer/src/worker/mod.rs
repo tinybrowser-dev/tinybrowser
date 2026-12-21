@@ -6,12 +6,13 @@ mod threaded;
 
 pub use threaded::WorkerHosting;
 
+use rt::SyncMutex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use url::Url;
@@ -518,8 +519,8 @@ pub(crate) struct WorkerDirectory {
     // https://tc39.es/ecma262/#sec-local-time-zone-adjustment
     time_zone: TimeZoneCell,
     hosting: WorkerHosting,
-    workers: Mutex<BTreeMap<WorkerId, WorkerHandle>>,
-    pending_inline: Mutex<VecDeque<InlineStart>>,
+    workers: SyncMutex<BTreeMap<WorkerId, WorkerHandle>>,
+    pending_inline: SyncMutex<VecDeque<InlineStart>>,
 }
 
 impl WorkerDirectory {
@@ -532,8 +533,8 @@ impl WorkerDirectory {
             runtime,
             time_zone,
             hosting,
-            workers: Mutex::new(BTreeMap::new()),
-            pending_inline: Mutex::new(VecDeque::new()),
+            workers: SyncMutex::new(BTreeMap::new()),
+            pending_inline: SyncMutex::new(VecDeque::new()),
         }
     }
 
@@ -546,13 +547,11 @@ impl WorkerDirectory {
     }
 
     fn workers(&self) -> MutexGuard<'_, BTreeMap<WorkerId, WorkerHandle>> {
-        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+        self.workers.lock()
     }
 
     fn pending_inline(&self) -> MutexGuard<'_, VecDeque<InlineStart>> {
-        self.pending_inline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.pending_inline.lock()
     }
 
     pub(crate) fn take_inline_starts(&self) -> Vec<InlineStart> {

@@ -1,12 +1,13 @@
 // https://w3c.github.io/webdriver-bidi/#command-input-setFiles
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
 
+use rt::SyncMutex;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use base64::Engine as _;
@@ -22,7 +23,7 @@ use crate::bindings::tinybrowser::browser::host;
 use crate::bindings::tinybrowser::browser::types::{
     ExtensionFiles, FileReadError as WireFileReadError,
 };
-use crate::exchange::{Exchange, lock};
+use crate::exchange::Exchange;
 use crate::input::MAX_UPLOAD_BYTES;
 
 type FilesAnswer = Result<Vec<(String, Vec<u8>)>, WireFileReadError>;
@@ -36,8 +37,8 @@ pub(crate) struct HostFiles {
 }
 
 struct Exchanges {
-    files: Mutex<HashMap<u64, Arc<Exchange<FilesAnswer>>>>,
-    extensions: Mutex<HashMap<u64, Arc<Exchange<ExtensionAnswer>>>>,
+    files: SyncMutex<HashMap<u64, Arc<Exchange<FilesAnswer>>>>,
+    extensions: SyncMutex<HashMap<u64, Arc<Exchange<ExtensionAnswer>>>>,
     next_id: AtomicU64,
 }
 
@@ -45,15 +46,15 @@ impl HostFiles {
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(Exchanges {
-                files: Mutex::new(HashMap::new()),
-                extensions: Mutex::new(HashMap::new()),
+                files: SyncMutex::new(HashMap::new()),
+                extensions: SyncMutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
             }),
         }
     }
 
     pub(crate) fn complete_files(&self, id: u64, answer: FilesAnswer) -> bool {
-        let Some(exchange) = lock(&self.inner.files).remove(&id) else {
+        let Some(exchange) = self.inner.files.lock().remove(&id) else {
             return false;
         };
         exchange.complete(answer);
@@ -61,7 +62,7 @@ impl HostFiles {
     }
 
     pub(crate) fn complete_extension(&self, id: u64, answer: ExtensionAnswer) -> bool {
-        let Some(exchange) = lock(&self.inner.extensions).remove(&id) else {
+        let Some(exchange) = self.inner.extensions.lock().remove(&id) else {
             return false;
         };
         exchange.complete(answer);
@@ -69,22 +70,28 @@ impl HostFiles {
     }
 
     pub(crate) fn pending_file_read_count(&self) -> u32 {
-        u32::try_from(lock(&self.inner.files).len()).unwrap_or(u32::MAX)
+        u32::try_from(self.inner.files.lock().len()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn pending_extension_read_count(&self) -> u32 {
-        u32::try_from(lock(&self.inner.extensions).len()).unwrap_or(u32::MAX)
+        u32::try_from(self.inner.extensions.lock().len()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn abort_all(&self) {
-        let files: Vec<Arc<Exchange<FilesAnswer>>> = lock(&self.inner.files)
+        let files: Vec<Arc<Exchange<FilesAnswer>>> = self
+            .inner
+            .files
+            .lock()
             .drain()
             .map(|(_, exchange)| exchange)
             .collect();
         for exchange in files {
             exchange.complete(Err(WireFileReadError::Failed(ABORTED.to_owned())));
         }
-        let extensions: Vec<Arc<Exchange<ExtensionAnswer>>> = lock(&self.inner.extensions)
+        let extensions: Vec<Arc<Exchange<ExtensionAnswer>>> = self
+            .inner
+            .extensions
+            .lock()
             .drain()
             .map(|(_, exchange)| exchange)
             .collect();
@@ -96,9 +103,9 @@ impl HostFiles {
     async fn read(self, paths: Vec<String>) -> Result<Vec<(String, Vec<u8>)>, FileReadError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let exchange = Arc::new(Exchange::new());
-        lock(&self.inner.files).insert(id, Arc::clone(&exchange));
+        self.inner.files.lock().insert(id, Arc::clone(&exchange));
         if !host::read_files(id, &paths) {
-            let _removed = lock(&self.inner.files).remove(&id);
+            let _removed = self.inner.files.lock().remove(&id);
             return Err(FileReadError::Failed(
                 "the host refused the file read".to_owned(),
             ));
@@ -125,9 +132,12 @@ impl HostFiles {
     async fn read_extension(self, path: String) -> Result<ExtensionFiles, FileReadError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let exchange = Arc::new(Exchange::new());
-        lock(&self.inner.extensions).insert(id, Arc::clone(&exchange));
+        self.inner
+            .extensions
+            .lock()
+            .insert(id, Arc::clone(&exchange));
         if !host::read_extension_directory(id, &path) {
-            let _removed = lock(&self.inner.extensions).remove(&id);
+            let _removed = self.inner.extensions.lock().remove(&id);
             return Err(FileReadError::Failed(
                 "the host refused the extension read".to_owned(),
             ));
@@ -275,7 +285,7 @@ fn file_name(path: &str) -> String {
 
 struct SlotFuture<'a, T> {
     id: u64,
-    exchanges: &'a Mutex<HashMap<u64, Arc<Exchange<T>>>>,
+    exchanges: &'a SyncMutex<HashMap<u64, Arc<Exchange<T>>>>,
     exchange: &'a Exchange<T>,
     done: bool,
 }
@@ -297,7 +307,7 @@ impl<T> Future for SlotFuture<'_, T> {
 impl<T> Drop for SlotFuture<'_, T> {
     fn drop(&mut self) {
         if !self.done {
-            let _removed = lock(self.exchanges).remove(&self.id);
+            let _removed = self.exchanges.lock().remove(&self.id);
         }
     }
 }
@@ -313,7 +323,7 @@ mod tests {
     fn a_completion_wakes_the_registered_waker_and_settles_once() {
         let files = HostFiles::new();
         let exchange = Arc::new(Exchange::new());
-        lock(&files.inner.files).insert(7, Arc::clone(&exchange));
+        files.inner.files.lock().insert(7, Arc::clone(&exchange));
 
         let flag = Arc::new(FlagWaker::new());
         let waker = Waker::from(Arc::clone(&flag));
@@ -345,7 +355,11 @@ mod tests {
     fn a_dropped_slot_stops_accepting_completions() {
         let files = HostFiles::new();
         let exchange = Arc::new(Exchange::new());
-        lock(&files.inner.extensions).insert(9, Arc::clone(&exchange));
+        files
+            .inner
+            .extensions
+            .lock()
+            .insert(9, Arc::clone(&exchange));
         let mut slot = SlotFuture {
             id: 9,
             exchanges: &files.inner.extensions,
@@ -401,8 +415,12 @@ mod tests {
         let files = HostFiles::new();
         let read = Arc::new(Exchange::new());
         let extension = Arc::new(Exchange::new());
-        lock(&files.inner.files).insert(4, Arc::clone(&read));
-        lock(&files.inner.extensions).insert(5, Arc::clone(&extension));
+        files.inner.files.lock().insert(4, Arc::clone(&read));
+        files
+            .inner
+            .extensions
+            .lock()
+            .insert(5, Arc::clone(&extension));
 
         files.abort_all();
         assert!(read.is_completed());

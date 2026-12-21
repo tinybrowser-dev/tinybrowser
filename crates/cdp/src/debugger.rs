@@ -1,5 +1,6 @@
+use rt::SyncMutex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use browser::ExtensionId;
 use browser::{
@@ -16,11 +17,11 @@ use crate::{Session, page_targets};
 pub fn debugger_transport(browser: BrowserHandle) -> Arc<dyn DebuggerTransport> {
     Arc::new(CdpDebuggerTransport {
         browser,
-        sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        sessions: Arc::new(SyncMutex::new(BTreeMap::new())),
     })
 }
 
-type Sessions = Arc<Mutex<BTreeMap<(ExtensionId, TabId), SessionChannels>>>;
+type Sessions = Arc<SyncMutex<BTreeMap<(ExtensionId, TabId), SessionChannels>>>;
 
 struct CdpDebuggerTransport {
     browser: BrowserHandle,
@@ -66,7 +67,7 @@ impl DebuggerTransport for CdpDebuggerTransport {
         let (control, control_receiver) = mpsc::unbounded_channel();
         let (commands, command_receiver) = mpsc::unbounded_channel();
         {
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut sessions = self.sessions.lock();
             // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/debugger/debugger_api.cc — a target carries one extension debugger client, whichever extension asks second.
             if sessions.keys().any(|(_, attached)| *attached == tab) {
                 return Err(format!(
@@ -101,12 +102,7 @@ impl DebuggerTransport for CdpDebuggerTransport {
     }
 
     fn detach(&self, tab: TabId, extension: ExtensionId, request_id: u64) -> Result<(), String> {
-        let Some(channels) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(extension, tab))
-        else {
+        let Some(channels) = self.sessions.lock().remove(&(extension, tab)) else {
             return Err(format!(
                 "Debugger is not attached to the tab with id: {}.",
                 tab.get()
@@ -125,7 +121,7 @@ impl DebuggerTransport for CdpDebuggerTransport {
         method: &str,
         params: Option<&Value>,
     ) -> Result<(), String> {
-        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let sessions = self.sessions.lock();
         let Some(channels) = sessions.get(&(extension, tab)) else {
             return Err(format!(
                 "Debugger is not attached to the tab with id: {}.",
@@ -143,13 +139,7 @@ impl DebuggerTransport for CdpDebuggerTransport {
 
     fn targets(&self, request_id: u64, sink: Arc<dyn DebuggerSink>) {
         let browser = self.browser.clone();
-        let attached: BTreeSet<TabId> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .map(|(_, tab)| *tab)
-            .collect();
+        let attached: BTreeSet<TabId> = self.sessions.lock().keys().map(|(_, tab)| *tab).collect();
         rt::spawn(async move {
             let mut targets = Vec::new();
             for target in page_targets(&browser).await {
@@ -176,25 +166,20 @@ impl DebuggerTransport for CdpDebuggerTransport {
     fn attached_client(&self, tab: TabId) -> Option<ExtensionId> {
         self.sessions
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .find(|(_, attached)| *attached == tab)
             .map(|(extension, _)| *extension)
     }
 
     fn force_detach(&self, tab: TabId, extension: ExtensionId, reason: DetachReason) {
-        let removed = self
-            .sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(extension, tab));
+        let removed = self.sessions.lock().remove(&(extension, tab));
         if let Some(channels) = removed {
             let _ = channels.control.send(Control::Revoke { reason });
         }
     }
 
     fn detach_extension(&self, extension: ExtensionId) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sessions = self.sessions.lock();
         let keys: Vec<(ExtensionId, TabId)> = sessions
             .keys()
             .filter(|(owner, _)| *owner == extension)
@@ -257,7 +242,7 @@ async fn run_session(
         key,
         sender,
     } = registration;
-    let mut sessions = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut sessions = sessions.lock();
     if sessions
         .get(&key)
         .is_some_and(|held| held.commands.same_channel(&sender))

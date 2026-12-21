@@ -1,8 +1,9 @@
+use rt::SyncRwLock;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Weak};
 
 use rt::JoinHandle;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -123,24 +124,18 @@ enum Acquired {
 
 #[derive(Default)]
 struct RegisteredFonts {
-    blobs: RwLock<Vec<Arc<[u8]>>>,
+    blobs: SyncRwLock<Vec<Arc<[u8]>>>,
 }
 
 impl RegisteredFonts {
     fn register(&self, bytes: Vec<u8>) -> Arc<[u8]> {
         let bytes: Arc<[u8]> = bytes.into();
-        self.blobs
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::clone(&bytes));
+        self.blobs.write().push(Arc::clone(&bytes));
         bytes
     }
 
     fn snapshot(&self) -> Vec<Arc<[u8]>> {
-        self.blobs
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.blobs.read().clone()
     }
 }
 

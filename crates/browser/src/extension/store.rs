@@ -1,6 +1,7 @@
+use rt::SyncRwLock;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
 
 use ::extensions::{ExtensionId, ExtensionPackage};
 
@@ -55,7 +56,7 @@ pub(crate) struct PersistentExtension {
 
 #[derive(Default)]
 pub(crate) struct ExtensionState {
-    records: RwLock<BTreeMap<ExtensionId, StoredExtension>>,
+    records: SyncRwLock<BTreeMap<ExtensionId, StoredExtension>>,
     dirty: AtomicBool,
     // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/updater/local_extension_cache.cc — an installed package is content-addressed and never rewritten in place; only its metadata and rules change afterwards
     packages_dirty: AtomicBool,
@@ -66,26 +67,16 @@ impl ExtensionState {
         let id = stored.package.id();
         self.mark_dirty();
         self.packages_dirty.store(true, Ordering::Release);
-        self.records
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, stored)
+        self.records.write().insert(id, stored)
     }
 
     pub(crate) fn insert_loaded(&self, stored: StoredExtension) {
         let id = stored.package.id();
-        self.records
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, stored);
+        self.records.write().insert(id, stored);
     }
 
     pub(crate) fn remove(&self, id: ExtensionId) -> Option<StoredExtension> {
-        let removed = self
-            .records
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        let removed = self.records.write().remove(&id);
         if removed.is_some() {
             self.mark_dirty();
             self.packages_dirty.store(true, Ordering::Release);
@@ -94,11 +85,7 @@ impl ExtensionState {
     }
 
     pub(crate) fn get(&self, id: ExtensionId) -> Option<StoredExtension> {
-        self.records
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
-            .cloned()
+        self.records.read().get(&id).cloned()
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/permissions — a runtime grant changes what the extension may call, so the profile records it next to the install.
@@ -107,7 +94,7 @@ impl ExtensionState {
         id: ExtensionId,
         granted: GrantedPermissions,
     ) -> Option<GrantedPermissions> {
-        let mut records = self.records.write().unwrap_or_else(PoisonError::into_inner);
+        let mut records = self.records.write();
         let record = records.get_mut(&id)?;
         let previous = record.granted.clone();
         record.granted = granted;
@@ -116,19 +103,13 @@ impl ExtensionState {
     }
 
     pub(crate) fn installed(&self) -> Vec<StoredExtension> {
-        self.records
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect()
+        self.records.read().values().cloned().collect()
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn persistent(&self) -> Vec<PersistentExtension> {
         self.records
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|(_, stored)| stored.lifetime == InstallLifetime::Persistent)
             .map(|(id, stored)| PersistentExtension {

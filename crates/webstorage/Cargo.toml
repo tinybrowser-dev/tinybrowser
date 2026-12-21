@@ -12,6 +12,7 @@ workspace = true
 getrandom = "0.4"
 indexmap = "2"
 net = { workspace = true }
+rt = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 url = { version = "2", features = ["serde"] }
 web-origin = { workspace = true }

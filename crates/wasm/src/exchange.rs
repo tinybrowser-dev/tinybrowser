@@ -1,9 +1,5 @@
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use rt::SyncMutex;
 use std::task::{Context, Poll, Waker};
-
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 pub(crate) struct Slot<T> {
     answer: Option<T>,
@@ -44,31 +40,31 @@ impl<T> Slot<T> {
 }
 
 pub(crate) struct Exchange<T> {
-    slot: Mutex<Slot<T>>,
+    slot: SyncMutex<Slot<T>>,
 }
 
 impl<T> Exchange<T> {
     pub(crate) fn new() -> Self {
         Self {
-            slot: Mutex::new(Slot::new()),
+            slot: SyncMutex::new(Slot::new()),
         }
     }
 
     pub(crate) fn complete(&self, answer: T) {
-        let waker = lock(&self.slot).store(answer);
+        let waker = self.slot.lock().store(answer);
         if let Some(waker) = waker {
             waker.wake();
         }
     }
 
     pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<T> {
-        lock(&self.slot).poll(cx)
+        self.slot.lock().poll(cx)
     }
 
     #[cfg(test)]
     #[must_use]
     pub(crate) fn is_completed(&self) -> bool {
-        lock(&self.slot).answer.is_some()
+        self.slot.lock().answer.is_some()
     }
 }
 

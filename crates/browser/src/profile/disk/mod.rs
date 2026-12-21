@@ -1,11 +1,12 @@
 mod sqlite;
 
+use rt::SyncMutex;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::Profile;
@@ -23,11 +24,11 @@ const EXTENSION_PREFS_VERSION: &str = "tinybrowser-extension-prefs-v1";
 static EXTENSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html — record locks never conflict within one process, so this registry refuses a second open of a profile.
-static OPEN_PROFILES: LazyLock<Mutex<HashSet<PathBuf>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static OPEN_PROFILES: LazyLock<SyncMutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| SyncMutex::new(HashSet::new()));
 
 fn open_profiles() -> MutexGuard<'static, HashSet<PathBuf>> {
-    OPEN_PROFILES.lock().unwrap_or_else(PoisonError::into_inner)
+    OPEN_PROFILES.lock()
 }
 
 struct ProfileLock {
@@ -178,8 +179,8 @@ impl ProfileStorage for ProfileStore {
 pub(crate) struct ProfileStore {
     lock: ProfileLock,
     db: sqlite::SqliteProfileDb,
-    cookies_write: Mutex<()>,
-    extensions_lock: Mutex<()>,
+    cookies_write: SyncMutex<()>,
+    extensions_lock: SyncMutex<()>,
 }
 
 impl ProfileStore {
@@ -194,8 +195,8 @@ impl ProfileStore {
         Ok(Self {
             lock,
             db,
-            cookies_write: Mutex::new(()),
-            extensions_lock: Mutex::new(()),
+            cookies_write: SyncMutex::new(()),
+            extensions_lock: SyncMutex::new(()),
         })
     }
 
@@ -215,10 +216,7 @@ impl ProfileStore {
     }
 
     pub(crate) fn save_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
-        let _write = self
-            .cookies_write
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _write = self.cookies_write.lock();
         let Some((records, revision)) = cookies.export_dirty() else {
             return Ok(());
         };
@@ -228,9 +226,7 @@ impl ProfileStore {
     }
 
     fn lock_extensions(&self) -> MutexGuard<'_, ()> {
-        self.extensions_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.extensions_lock.lock()
     }
 
     pub(crate) fn load_local_storage(&self, storage: &StorageAreas) -> io::Result<()> {

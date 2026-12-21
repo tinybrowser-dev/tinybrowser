@@ -1,4 +1,4 @@
-use std::sync::{Mutex, PoisonError};
+use rt::SyncMutex;
 use std::time::{Duration, Instant};
 
 pub const GRACE: Duration = Duration::from_secs(30);
@@ -7,7 +7,7 @@ pub const GRACE: Duration = Duration::from_secs(30);
 pub const CLOSING: usize = usize::MAX;
 
 struct Slot {
-    active: Mutex<Option<(usize, u64)>>,
+    active: SyncMutex<Option<(usize, u64)>>,
 }
 
 pub struct Watchdog {
@@ -22,7 +22,7 @@ impl Watchdog {
             epoch: Instant::now(),
             slots: (0..workers)
                 .map(|_| Slot {
-                    active: Mutex::new(None),
+                    active: SyncMutex::new(None),
                 })
                 .collect(),
         }
@@ -39,17 +39,11 @@ impl Watchdog {
 
     fn arm(&self, worker: usize, case: usize, window: Duration) {
         let expires = self.millis(Instant::now() + window);
-        *self.slots[worker]
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((case, expires));
+        *self.slots[worker].active.lock() = Some((case, expires));
     }
 
     pub fn leave(&self, worker: usize) {
-        *self.slots[worker]
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self.slots[worker].active.lock() = None;
     }
 
     pub fn expired(&self) -> Option<usize> {
@@ -59,7 +53,7 @@ impl Watchdog {
     fn expired_at(&self, now: Instant) -> Option<usize> {
         let now = self.millis(now);
         self.slots.iter().find_map(|slot| {
-            let (case, expires) = (*slot.active.lock().unwrap_or_else(PoisonError::into_inner))?;
+            let (case, expires) = (*slot.active.lock())?;
             (now > expires).then_some(case)
         })
     }

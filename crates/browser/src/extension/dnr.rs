@@ -1,8 +1,9 @@
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
 
+use rt::SyncRwLock;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
 
 use ::extensions::{ExtensionId, ExtensionPackage, MatchPattern, Permission};
 use dnr::{
@@ -229,7 +230,7 @@ pub(crate) struct ExtensionDnr {
     enabled: bool,
     host_permissions_always_required: bool,
     host_permissions: Vec<MatchPattern>,
-    rules: RwLock<DnrRules>,
+    rules: SyncRwLock<DnrRules>,
 }
 
 impl ExtensionDnr {
@@ -253,7 +254,7 @@ impl ExtensionDnr {
             enabled: plain || host_access,
             host_permissions_always_required: !plain && host_access,
             host_permissions: host_permissions.to_vec(),
-            rules: RwLock::new(DnrRules {
+            rules: SyncRwLock::new(DnrRules {
                 static_rulesets,
                 dynamic: RuleList::default(),
                 session: RuleList::default(),
@@ -274,7 +275,7 @@ impl ExtensionDnr {
     }
 
     pub(crate) fn extension(&self) -> Result<Extension, StaticRulesetError> {
-        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut rules = self.rules.write();
         let mut rulesets = Vec::new();
         for static_ruleset in &mut rules.static_rulesets {
             if !static_ruleset.enabled {
@@ -319,21 +320,11 @@ impl ExtensionDnr {
     }
 
     pub(crate) fn get_dynamic_rules(&self) -> Vec<dnr::Rule> {
-        self.rules
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .dynamic
-            .entries
-            .clone()
+        self.rules.read().dynamic.entries.clone()
     }
 
     pub(crate) fn get_session_rules(&self) -> Vec<dnr::Rule> {
-        self.rules
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .session
-            .entries
-            .clone()
+        self.rules.read().session.entries.clone()
     }
 
     pub(crate) fn update_dynamic_rules(
@@ -359,7 +350,7 @@ impl ExtensionDnr {
         remove: &[RuleId],
         add: Vec<dnr::Rule>,
     ) -> Result<(), DnrApiError> {
-        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut rules = self.rules.write();
         let (rule_limit, unsafe_limit) = match kind {
             RulesetKind::Dynamic => (
                 MAX_NUMBER_OF_DYNAMIC_RULES,
@@ -443,7 +434,7 @@ impl ExtensionDnr {
     }
 
     pub(crate) fn static_rulesets(&self) -> Result<Vec<RulesetSummary>, StaticRulesetError> {
-        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut rules = self.rules.write();
         let mut summaries = Vec::with_capacity(rules.static_rulesets.len());
         for ruleset in &mut rules.static_rulesets {
             ruleset.parsed(&self.package, &self.base_url)?;
@@ -459,7 +450,6 @@ impl ExtensionDnr {
     pub(crate) fn enabled_static_ruleset_ids(&self) -> Vec<String> {
         self.rules
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .static_rulesets
             .iter()
             .filter(|ruleset| ruleset.enabled)
@@ -473,7 +463,7 @@ impl ExtensionDnr {
         enable: &[String],
         disable: &[String],
     ) -> Result<(), DnrApiError> {
-        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut rules = self.rules.write();
         for id in enable.iter().chain(disable) {
             if !rules
                 .static_rulesets
@@ -522,7 +512,7 @@ impl ExtensionDnr {
         disable: &[RuleId],
         enable: &[RuleId],
     ) -> Result<bool, DnrApiError> {
-        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut rules = self.rules.write();
         let Some(index) = rules
             .static_rulesets
             .iter()
@@ -560,7 +550,6 @@ impl ExtensionDnr {
     pub(crate) fn disabled_rule_ids(&self, ruleset_id: &str) -> Result<Vec<RuleId>, DnrApiError> {
         self.rules
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .static_rulesets
             .iter()
             .find(|ruleset| ruleset.id.as_str() == ruleset_id)
@@ -569,7 +558,7 @@ impl ExtensionDnr {
     }
 
     pub(crate) fn enabled_static_rule_count(&self) -> Result<usize, StaticRulesetError> {
-        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut rules = self.rules.write();
         let mut total = 0;
         for ruleset in &mut rules.static_rulesets {
             if !ruleset.enabled {
@@ -625,7 +614,7 @@ impl ExtensionDnr {
     }
 
     pub(crate) fn persisted(&self) -> PersistedDnr {
-        let rules = self.rules.read().unwrap_or_else(PoisonError::into_inner);
+        let rules = self.rules.read();
         PersistedDnr {
             install_order: self.install_order(),
             dynamic: rules.dynamic.values(),
@@ -663,7 +652,7 @@ impl ExtensionDnr {
                     return;
                 }
             };
-        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let mut rules = self.rules.write();
         rules.dynamic.entries = added;
         for ruleset in &mut rules.static_rulesets {
             ruleset.enabled = persisted

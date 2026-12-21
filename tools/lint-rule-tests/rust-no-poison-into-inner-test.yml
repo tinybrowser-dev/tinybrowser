@@ -1,0 +1,23 @@
+id: rust-no-poison-into-inner
+valid:
+  - |
+    fn read(mutex: &rt::SyncMutex<u32>) -> u32 {
+        *mutex.lock()
+    }
+  - |
+    fn read_rw(lock: &rt::SyncRwLock<u32>) -> u32 {
+        *lock.read()
+    }
+invalid:
+  - |
+    fn read(mutex: &std::sync::Mutex<u32>) -> u32 {
+        *mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+  - |
+    fn read(mutex: &std::sync::Mutex<u32>) -> u32 {
+        *mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+  - |
+    fn read(mutex: &std::sync::Mutex<u32>) -> u32 {
+        *mutex.lock().unwrap_or_else(|err| err.into_inner())
+    }

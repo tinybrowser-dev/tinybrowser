@@ -1,8 +1,9 @@
 // https://fetch.spec.whatwg.org/#concept-main-fetch
 
+use rt::SyncMutex;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use net::{Agent, DialFailure, DialKind, DialOutcome, DialRequest, Request, ResponseBody};
@@ -80,7 +81,7 @@ pub struct Dialer {
     agent: Agent,
     cache: Arc<HttpCache>,
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
-    sheets: Arc<Mutex<HashMap<url::Origin, HashSet<Url>>>>,
+    sheets: Arc<SyncMutex<HashMap<url::Origin, HashSet<Url>>>>,
     owner: Option<u64>,
 }
 
@@ -90,7 +91,7 @@ impl Dialer {
         Self {
             agent,
             cache,
-            sheets: Arc::new(Mutex::new(HashMap::new())),
+            sheets: Arc::new(SyncMutex::new(HashMap::new())),
             owner: None,
         }
     }
@@ -332,10 +333,7 @@ impl Dialer {
         if !initiator.is_tuple() {
             return;
         }
-        let mut sheets = self
-            .sheets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sheets = self.sheets.lock();
         let loaded = sheets.entry(initiator.clone()).or_default();
         for url in [&request.url, final_url] {
             // https://w3c.github.io/webappsec-referrer-policy/#strip-url
@@ -351,10 +349,7 @@ impl Dialer {
         initiator: Initiator<'_>,
         deadline: Instant,
     ) -> Result<Request, DialFailure> {
-        let sheets = self
-            .sheets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sheets = self.sheets.lock();
         outbound_request(request, initiator, deadline, &sheets)
     }
 }
@@ -415,16 +410,16 @@ mod tests {
 
     struct RecordingTransport {
         calls: AtomicUsize,
-        last_extra: Mutex<Option<String>>,
-        last_referer: Mutex<Option<String>>,
+        last_extra: SyncMutex<Option<String>>,
+        last_referer: SyncMutex<Option<String>>,
     }
 
     impl RecordingTransport {
         fn new() -> Self {
             Self {
                 calls: AtomicUsize::new(0),
-                last_extra: Mutex::new(None),
-                last_referer: Mutex::new(None),
+                last_extra: SyncMutex::new(None),
+                last_referer: SyncMutex::new(None),
             }
         }
     }
@@ -436,12 +431,12 @@ mod tests {
             _budget: HopBudget,
         ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            *self.last_extra.lock().unwrap() = request
+            *self.last_extra.lock() = request
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("x-tab"))
                 .map(|(_, value)| net::isomorphic_decode(value));
-            *self.last_referer.lock().unwrap() = request
+            *self.last_referer.lock() = request
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
@@ -489,7 +484,7 @@ mod tests {
 
     struct RevalidatingTransport {
         calls: AtomicUsize,
-        conditional: Mutex<Option<String>>,
+        conditional: SyncMutex<Option<String>>,
     }
 
     impl Transport for RevalidatingTransport {
@@ -499,7 +494,7 @@ mod tests {
             _budget: HopBudget,
         ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            *self.conditional.lock().unwrap() = request
+            *self.conditional.lock() = request
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
@@ -550,7 +545,7 @@ mod tests {
     async fn a_304_revalidation_merges_the_stored_response() {
         let transport = Arc::new(RevalidatingTransport {
             calls: AtomicUsize::new(0),
-            conditional: Mutex::new(None),
+            conditional: SyncMutex::new(None),
         });
         let options = AgentOptions::default();
         let cache = Arc::new(HttpCache::new(options.clock.clone()));
@@ -600,10 +595,7 @@ mod tests {
             .expect("revalidated dial");
         assert!(!revalidated.from_cache, "a 304 is validated, not local");
         let revalidated = revalidated.outcome;
-        assert_eq!(
-            transport.conditional.lock().unwrap().as_deref(),
-            Some("\"e\"")
-        );
+        assert_eq!(transport.conditional.lock().as_deref(), Some("\"e\""));
         assert_eq!(revalidated.status, 200);
         assert!(
             matches!(&revalidated.body, ResponseBody::Bytes(bytes) if bytes == b"body{}"),
@@ -690,7 +682,7 @@ mod tests {
             .outcome;
         assert_eq!(first.status, 200);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(transport.last_extra.lock().unwrap().as_deref(), Some("99"));
+        assert_eq!(transport.last_extra.lock().as_deref(), Some("99"));
 
         let cached = dialer
             .dial(
@@ -832,7 +824,7 @@ mod tests {
             .expect("font dial")
             .outcome;
         assert_eq!(
-            transport.last_referer.lock().unwrap().as_deref(),
+            transport.last_referer.lock().as_deref(),
             Some("https://cdn.test/style.css")
         );
     }

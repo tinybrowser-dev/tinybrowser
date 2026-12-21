@@ -1,3 +1,4 @@
+use crate::SyncMutex;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -6,7 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,7 @@ impl Ord for Timer {
 }
 
 struct TaskWaker {
-    executor: Weak<Mutex<Executor>>,
+    executor: Weak<SyncMutex<Executor>>,
     id: u64,
     queued: Arc<AtomicBool>,
 }
@@ -70,13 +71,13 @@ impl Wake for TaskWaker {
             self.queued.store(false, Ordering::SeqCst);
             return;
         };
-        lock(&executor).ready.push_back(self.id);
+        executor.lock().ready.push_back(self.id);
     }
 }
 
 struct Slot<T> {
     abort: Arc<AtomicBool>,
-    state: Mutex<SlotState<T>>,
+    state: SyncMutex<SlotState<T>>,
 }
 
 struct SlotState<T> {
@@ -98,7 +99,7 @@ impl<T> Slot<T> {
 
     fn store(&self, result: Result<T, JoinError>) {
         let waker = {
-            let mut state = lock(&self.state);
+            let mut state = self.state.lock();
             if state.result.is_some() {
                 return;
             }
@@ -111,7 +112,7 @@ impl<T> Slot<T> {
     }
 
     fn poll(&self, context: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         if let Some(result) = state.result.take() {
             return Poll::Ready(result);
         }
@@ -120,7 +121,7 @@ impl<T> Slot<T> {
     }
 
     fn is_finished(&self) -> bool {
-        lock(&self.state).result.is_some()
+        self.state.lock().result.is_some()
     }
 }
 
@@ -200,7 +201,7 @@ impl Error for BlockOnError {}
 
 pub struct Sleep {
     deadline: Instant,
-    executor: Weak<Mutex<Executor>>,
+    executor: Weak<SyncMutex<Executor>>,
     registration: Option<Arc<AtomicBool>>,
 }
 
@@ -225,7 +226,7 @@ impl Future for Sleep {
         if this.registration.is_none() {
             let cancelled = Arc::new(AtomicBool::new(false));
             if let Some(executor) = this.executor.upgrade() {
-                lock(&executor).timers.push(Reverse(Timer {
+                executor.lock().timers.push(Reverse(Timer {
                     deadline: this.deadline,
                     waker: context.waker().clone(),
                     cancelled: Arc::clone(&cancelled),
@@ -246,15 +247,15 @@ impl Drop for Sleep {
 }
 
 thread_local! {
-    static EXECUTOR: RefCell<Option<Arc<Mutex<Executor>>>> = const { RefCell::new(None) };
+    static EXECUTOR: RefCell<Option<Arc<SyncMutex<Executor>>>> = const { RefCell::new(None) };
     static TASKS: RefCell<HashMap<u64, Task>> = RefCell::new(HashMap::new());
 }
 
-fn current_executor() -> Arc<Mutex<Executor>> {
+fn current_executor() -> Arc<SyncMutex<Executor>> {
     EXECUTOR.with(|slot| {
         slot.borrow_mut()
             .get_or_insert_with(|| {
-                Arc::new(Mutex::new(Executor {
+                Arc::new(SyncMutex::new(Executor {
                     next_task: 0,
                     ready: VecDeque::new(),
                     timers: BinaryHeap::new(),
@@ -264,10 +265,6 @@ fn current_executor() -> Arc<Mutex<Executor>> {
             })
             .clone()
     })
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[must_use]
@@ -301,14 +298,14 @@ where
 {
     let executor = current_executor();
     let id = {
-        let mut state = lock(&executor);
+        let mut state = executor.lock();
         let id = state.next_task;
         state.next_task += 1;
         id
     };
     let slot = Arc::new(Slot {
         abort: Arc::new(AtomicBool::new(false)),
-        state: Mutex::new(SlotState {
+        state: SyncMutex::new(SlotState {
             result: None,
             waker: None,
         }),
@@ -336,7 +333,7 @@ where
         );
     });
     queued.store(true, Ordering::SeqCst);
-    lock(&executor).ready.push_back(id);
+    executor.lock().ready.push_back(id);
     JoinHandle { id, slot }
 }
 
@@ -391,7 +388,7 @@ pub fn run_ready(budget: Duration) -> bool {
     loop {
         ran |= poll_ready(&executor);
         ran |= fire_timers(&executor);
-        let pending = !lock(&executor).ready.is_empty();
+        let pending = !executor.lock().ready.is_empty();
         if !pending || started.elapsed() >= budget {
             return ran;
         }
@@ -416,7 +413,7 @@ pub fn block_on<F: Future>(future: F) -> Result<F::Output, BlockOnError> {
 #[must_use]
 pub fn next_deadline() -> Option<Instant> {
     let executor = current_executor();
-    let mut state = lock(&executor);
+    let mut state = executor.lock();
     let runnable = state.ready.iter().copied().any(|id| {
         TASKS.with(|tasks| {
             tasks
@@ -441,13 +438,13 @@ pub fn next_deadline() -> Option<Instant> {
     }
 }
 
-fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
-    let mut ids = std::mem::take(&mut lock(executor).ready);
+fn poll_ready(executor: &Arc<SyncMutex<Executor>>) -> bool {
+    let mut ids = std::mem::take(&mut executor.lock().ready);
     let mut polled = false;
     while let Some(id) = ids.pop_front() {
         let task = TASKS.with(|tasks| tasks.borrow_mut().remove(&id));
         let Some(mut task) = task else {
-            let mut state = lock(executor);
+            let mut state = executor.lock();
             if state.polling.contains(&id) {
                 state.woken_while_polling.insert(id);
             }
@@ -459,15 +456,15 @@ fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
         }
         polled = true;
         let mut context = Context::from_waker(&task.waker);
-        lock(executor).polling.insert(id);
+        executor.lock().polling.insert(id);
         let pending = task.future.as_mut().poll(&mut context).is_pending();
         let woken = {
-            let mut state = lock(executor);
+            let mut state = executor.lock();
             state.polling.remove(&id);
             state.woken_while_polling.remove(&id)
         };
         if pending && !task.abort.load(Ordering::SeqCst) {
-            let mut state = lock(executor);
+            let mut state = executor.lock();
             if woken {
                 state.ready.push_back(id);
             }
@@ -483,7 +480,7 @@ fn poll_ready(executor: &Arc<Mutex<Executor>>) -> bool {
     polled
 }
 
-fn fire_timers(executor: &Arc<Mutex<Executor>>) -> bool {
+fn fire_timers(executor: &Arc<SyncMutex<Executor>>) -> bool {
     let mut fired = false;
     while let Some(timer) = pop_due_timer(executor) {
         if timer.cancelled.load(Ordering::SeqCst) {
@@ -495,8 +492,8 @@ fn fire_timers(executor: &Arc<Mutex<Executor>>) -> bool {
     fired
 }
 
-fn pop_due_timer(executor: &Arc<Mutex<Executor>>) -> Option<Timer> {
-    let mut state = lock(executor);
+fn pop_due_timer(executor: &Arc<SyncMutex<Executor>>) -> Option<Timer> {
+    let mut state = executor.lock();
     if state.timers.is_empty() {
         return None;
     }
@@ -511,12 +508,13 @@ fn pop_due_timer(executor: &Arc<Mutex<Executor>>) -> Option<Timer> {
 
 #[cfg(test)]
 mod tests {
+    use crate::SyncMutex;
     use std::cell::{Cell, RefCell};
     use std::future::{Future, pending, poll_fn};
     use std::pin::Pin;
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::task::{Context, Poll, Waker};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -524,7 +522,7 @@ mod tests {
     fn reset() {
         super::EXECUTOR.with(|slot| {
             if let Some(executor) = slot.borrow_mut().take() {
-                let mut state = super::lock(&executor);
+                let mut state = executor.lock();
                 state.ready.clear();
                 state.timers.clear();
             }
@@ -548,10 +546,6 @@ mod tests {
         }
     }
 
-    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-        mutex.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     struct WakeTwice {
         polls: Arc<AtomicU64>,
     }
@@ -572,15 +566,15 @@ mod tests {
     #[test]
     fn ready_tasks_run_in_spawn_order() {
         reset();
-        let order = Arc::new(Mutex::new(Vec::new()));
+        let order = Arc::new(SyncMutex::new(Vec::new()));
         for id in 0..3 {
             let order = Arc::clone(&order);
             let _handle = super::spawn(async move {
-                lock(&order).push(id);
+                order.lock().push(id);
             });
         }
         assert!(super::run_ready(Duration::from_millis(50)));
-        assert_eq!(*lock(&order), [0, 1, 2]);
+        assert_eq!(*order.lock(), [0, 1, 2]);
     }
 
     #[test]
@@ -619,13 +613,13 @@ mod tests {
     #[test]
     fn timers_wake_in_deadline_order() {
         reset();
-        let order = Arc::new(Mutex::new(Vec::new()));
+        let order = Arc::new(SyncMutex::new(Vec::new()));
         let base = Instant::now();
         for (id, delay) in [(0, 30), (1, 10), (2, 20)] {
             let order = Arc::clone(&order);
             let _handle = super::spawn(async move {
                 super::sleep_until(base + Duration::from_millis(delay)).await;
-                lock(&order).push(id);
+                order.lock().push(id);
             });
         }
         let _started = super::run_ready(Duration::ZERO);
@@ -635,7 +629,7 @@ mod tests {
         );
         thread::sleep(Duration::from_millis(60));
         assert!(super::run_ready(Duration::from_millis(10)));
-        assert_eq!(*lock(&order), [1, 2, 0]);
+        assert_eq!(*order.lock(), [1, 2, 0]);
     }
 
     #[test]

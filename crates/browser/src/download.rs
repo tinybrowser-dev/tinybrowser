@@ -1,3 +1,5 @@
+use rt::SyncMutex;
+use rt::SyncRwLock;
 use std::collections::HashMap;
 use std::future::Future;
 #[cfg(not(target_family = "wasm"))]
@@ -5,8 +7,8 @@ use std::io::Write;
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use renderer::FrameId;
 use url::Url;
@@ -25,16 +27,13 @@ pub enum DownloadBehavior {
 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/download/download_manager_impl.cc — downloads belong to the browser profile so policy and in-flight jobs outlive individual tabs and cancel cleanly on shutdown.
 #[derive(Default)]
 pub(crate) struct DownloadManager {
-    policy: RwLock<Scoped<DownloadBehavior>>,
-    active: Mutex<HashMap<DownloadId, rt::JoinHandle<()>>>,
+    policy: SyncRwLock<Scoped<DownloadBehavior>>,
+    active: SyncMutex<HashMap<DownloadId, rt::JoinHandle<()>>>,
 }
 
 impl DownloadManager {
     pub(crate) fn set_behavior(&self, target: Target, behavior: Option<DownloadBehavior>) {
-        self.policy
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .store(target, behavior);
+        self.policy.write().store(target, behavior);
     }
 
     #[must_use]
@@ -43,25 +42,15 @@ impl DownloadManager {
         tab: Option<TabId>,
         user_context: &UserContextId,
     ) -> Option<DownloadBehavior> {
-        self.policy
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .resolve(tab, user_context)
-            .cloned()
+        self.policy.read().resolve(tab, user_context).cloned()
     }
 
     pub(crate) fn forget_tab(&self, tab: TabId) {
-        self.policy
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .forget_tab(tab);
+        self.policy.write().forget_tab(tab);
     }
 
     pub(crate) fn forget_user_context(&self, user_context: &UserContextId) {
-        self.policy
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .forget_user_context(user_context);
+        self.policy.write().forget_user_context(user_context);
     }
 
     pub(crate) fn spawn<F>(self: &Arc<Self>, id: DownloadId, future: F)
@@ -73,7 +62,7 @@ impl DownloadManager {
             future.await;
             manager.complete(id);
         });
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = self.active.lock();
         active.retain(|_, existing| !existing.is_finished());
         if let Some(previous) = active.insert(id, handle) {
             previous.abort();
@@ -81,14 +70,11 @@ impl DownloadManager {
     }
 
     fn complete(&self, id: DownloadId) {
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        self.active.lock().remove(&id);
     }
 
     pub(crate) fn cancel_all(&self) {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = self.active.lock();
         for (_, handle) in active.drain() {
             handle.abort();
         }

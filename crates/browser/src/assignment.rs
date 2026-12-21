@@ -1,6 +1,7 @@
+use rt::SyncMutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 
 use ::extensions::ExtensionId;
 use tokio::sync::mpsc;
@@ -72,9 +73,10 @@ pub(crate) struct Assignment {
     pub(crate) partition: PartitionServices,
     // https://websockets.spec.whatwg.org/#concept-websocket-connection — the assignment owns its sockets, so releasing it drops every command sender and ends the drivers.
     pub(crate) websockets: Arc<crate::websocket::WebSocketRegistry>,
-    subscribers: Mutex<Vec<mpsc::Sender<RendererWake>>>,
+    subscribers: SyncMutex<Vec<mpsc::Sender<RendererWake>>>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web document that hosts a content script listens for that extension's events, one subscription per hosted extension.
-    extension_events: Mutex<BTreeMap<ExtensionId, crate::extension::ExtensionEventSubscription>>,
+    extension_events:
+        SyncMutex<BTreeMap<ExtensionId, crate::extension::ExtensionEventSubscription>>,
 }
 
 impl Assignment {
@@ -172,16 +174,12 @@ impl Assignment {
         self.registry
             .grants
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .updated(self.process.id, key, sites);
     }
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a document that hosts a content script listens for that extension's events.
     pub(crate) fn subscribe_content_script(&self, extension: ExtensionId) {
-        let mut events = self
-            .extension_events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut events = self.extension_events.lock();
         if events.contains_key(&extension) {
             return;
         }
@@ -248,10 +246,7 @@ impl Assignment {
     #[must_use]
     pub(crate) fn subscribe(&self) -> mpsc::Receiver<RendererWake> {
         let (tx, rx) = mpsc::channel(EVENT_SUBSCRIBER_CAPACITY);
-        self.subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(tx);
+        self.subscribers.lock().push(tx);
         rx
     }
 
@@ -273,17 +268,13 @@ impl Assignment {
     }
 
     pub(crate) fn close_subscribers(&self) {
-        self.subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.subscribers.lock().clear();
     }
 
     fn publish(&self, wake: &RendererWake) -> bool {
         let mut saturated = false;
         self.subscribers
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .retain(|subscriber| match subscriber.try_send(wake.clone()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -312,20 +303,12 @@ impl Drop for Assignment {
         self.partition.extensions.release_assignment(self.id);
         self.network.release_streams(self.id);
         self.partition.object_urls.unload_owner(self.id);
-        self.registry
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
+        self.registry.live.lock().remove(&self.id);
         let key = match self.client.tab() {
             Some(tab) => GrantKey::Tab(tab),
             None => GrantKey::Assignment(self.id),
         };
-        self.registry
-            .grants
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .released(self.process.id, key);
+        self.registry.grants.lock().released(self.process.id, key);
         self.process.try_notify_release(self.id);
         self.process.assignments.fetch_sub(1, Ordering::Relaxed);
         // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the last tab lets go of the process now; its slot starts leaving the budget before the teardown finishes, and a waiting page may take it as soon as it is freed.
@@ -337,8 +320,8 @@ impl Drop for Assignment {
 }
 
 pub(crate) struct AssignmentRegistry {
-    live: Mutex<HashMap<RendererAssignmentId, Weak<Assignment>>>,
-    grants: Mutex<RendererGrants>,
+    live: SyncMutex<HashMap<RendererAssignmentId, Weak<Assignment>>>,
+    grants: SyncMutex<RendererGrants>,
     next: AtomicU64,
     max_released: AtomicU64,
     releases: mpsc::UnboundedSender<Arc<RendererHandle>>,
@@ -409,8 +392,8 @@ impl RendererGrants {
 impl AssignmentRegistry {
     pub(crate) fn new(releases: mpsc::UnboundedSender<Arc<RendererHandle>>) -> Self {
         Self {
-            live: Mutex::new(HashMap::new()),
-            grants: Mutex::new(RendererGrants::default()),
+            live: SyncMutex::new(HashMap::new()),
+            grants: SyncMutex::new(RendererGrants::default()),
             next: AtomicU64::new(1),
             max_released: AtomicU64::new(0),
             releases,
@@ -422,7 +405,6 @@ impl AssignmentRegistry {
         let closing: Vec<Arc<Assignment>> = self
             .live
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter_map(Weak::upgrade)
             .filter(|assignment| assignment.client.tab() == Some(tab))
@@ -443,7 +425,7 @@ impl AssignmentRegistry {
         partition: PartitionServices,
     ) -> Arc<Assignment> {
         let id = RendererAssignmentId::new(self.next.fetch_add(1, Ordering::Relaxed));
-        let extension_events = Mutex::new(BTreeMap::new());
+        let extension_events = SyncMutex::new(BTreeMap::new());
         match site {
             // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a worker is a task queue, not a context hub subscriber, so the browser hands its events to the broker.
             Site::Extension(extension)
@@ -451,25 +433,22 @@ impl AssignmentRegistry {
             {
                 // https://developer.chrome.com/docs/extensions/reference/api — each extension context listens for itself, so a broadcast counts contexts, not renderers.
                 let process = Arc::clone(&process);
-                extension_events
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(
+                extension_events.lock().insert(
+                    extension,
+                    partition.extensions.hub().subscribe(
                         extension,
-                        partition.extensions.hub().subscribe(
-                            extension,
-                            id,
-                            crate::extension::ExtensionListenerKind::ExtensionContext,
-                            Box::new(move |event, frame| {
-                                process.notify_reliable(HostNotice::ExtensionEvent {
-                                    extension,
-                                    target: id,
-                                    frame,
-                                    event: event.clone(),
-                                })
-                            }),
-                        ),
-                    );
+                        id,
+                        crate::extension::ExtensionListenerKind::ExtensionContext,
+                        Box::new(move |event, frame| {
+                            process.notify_reliable(HostNotice::ExtensionEvent {
+                                extension,
+                                target: id,
+                                frame,
+                                event: event.clone(),
+                            })
+                        }),
+                    ),
+                );
             }
             Site::Extension(_) | Site::Tuple(_) | Site::Opaque(_) => {}
         }
@@ -482,13 +461,10 @@ impl AssignmentRegistry {
             network,
             partition,
             websockets: Arc::new(crate::websocket::WebSocketRegistry::default()),
-            subscribers: Mutex::new(Vec::new()),
+            subscribers: SyncMutex::new(Vec::new()),
             extension_events,
         });
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, Arc::downgrade(&assignment));
+        self.live.lock().insert(id, Arc::downgrade(&assignment));
         let mut sites = HashSet::new();
         if !matches!(site, Site::Opaque(_)) {
             sites.insert(site);
@@ -499,7 +475,6 @@ impl AssignmentRegistry {
         };
         self.grants
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .inserted(assignment.process.id, key, sites);
         assignment
             .process
@@ -509,7 +484,7 @@ impl AssignmentRegistry {
     }
 
     pub(crate) fn resolve(&self, id: RendererAssignmentId) -> Option<Arc<Assignment>> {
-        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut live = self.live.lock();
         let weak = live.get(&id)?;
         if let Some(assignment) = weak.upgrade() {
             return Some(assignment);
@@ -522,16 +497,12 @@ impl AssignmentRegistry {
 
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
     pub(crate) fn renderer_hosts_origin(&self, renderer: RendererId, origin: &url::Origin) -> bool {
-        self.grants
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .hosts(renderer, origin)
+        self.grants.lock().hosts(renderer, origin)
     }
 
     pub(crate) fn assignments_for_site(&self, site: &Site) -> Vec<Arc<Assignment>> {
         self.live
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter_map(Weak::upgrade)
             .filter(|assignment| assignment.site == *site)
@@ -540,18 +511,13 @@ impl AssignmentRegistry {
 
     #[must_use]
     pub(crate) fn live_assignment(&self, id: RendererAssignmentId) -> Option<Arc<Assignment>> {
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
-            .and_then(Weak::upgrade)
+        self.live.lock().get(&id).and_then(Weak::upgrade)
     }
 
     pub(crate) fn close_renderer(&self, renderer: crate::manager::RendererId) {
         let assignments: Vec<Arc<Assignment>> = self
             .live
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter_map(Weak::upgrade)
             .filter(|assignment| assignment.hosted_by(renderer))

@@ -1,6 +1,7 @@
 // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use rt::SyncMutex;
+use std::sync::{Arc, Weak};
 
 use renderer::{FrameId, StorageKey, StorageKind};
 
@@ -44,7 +45,7 @@ pub(crate) type EventSink = Box<dyn Fn(&ContextEvent) -> bool + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct RendererEventHub {
-    listeners: Mutex<Listeners>,
+    listeners: SyncMutex<Listeners>,
 }
 
 #[derive(Default)]
@@ -69,10 +70,7 @@ impl Drop for EventSubscription {
 
 impl RendererEventHub {
     pub(crate) fn subscribe(self: &Arc<Self>, sink: EventSink) -> EventSubscription {
-        let mut listeners = self
-            .listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut listeners = self.listeners.lock();
         let id = listeners.next;
         listeners.next += 1;
         listeners.sinks.push((id, sink));
@@ -84,10 +82,7 @@ impl RendererEventHub {
 
     fn unsubscribe(&self, id: u64) {
         let removed: Vec<EventSink> = {
-            let mut listeners = self
-                .listeners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut listeners = self.listeners.lock();
             let (removed, kept) = std::mem::take(&mut listeners.sinks)
                 .into_iter()
                 .partition(|(listener, _)| *listener == id);
@@ -99,10 +94,7 @@ impl RendererEventHub {
 
     pub(crate) fn broadcast(&self, event: &ContextEvent) {
         let removed: Vec<EventSink> = {
-            let mut listeners = self
-                .listeners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut listeners = self.listeners.lock();
             let (kept, removed) = std::mem::take(&mut listeners.sinks)
                 .into_iter()
                 .partition(|(_, listener)| listener(event));
@@ -114,11 +106,7 @@ impl RendererEventHub {
 
     #[cfg(test)]
     pub(crate) fn listener_count(&self) -> usize {
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sinks
-            .len()
+        self.listeners.lock().sinks.len()
     }
 }
 

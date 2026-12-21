@@ -143,6 +143,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 tokio-tungstenite = "0.30"
 # The screenshot tests decode the CDP PNG to assert pixels.
 png = "0.18"
+rt = { workspace = true }
 test-support = { workspace = true }
 
 # ─── Lints ────────────────────────────────────────────────────────────────────

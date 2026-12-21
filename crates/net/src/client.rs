@@ -1,7 +1,8 @@
+use rt::SyncMutex;
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -32,7 +33,7 @@ pub struct AgentOptions {
     pub timeout_per_call: Option<Duration>,
     pub max_redirects: u32,
     pub clock: Clock,
-    pub cookie_jar: Option<Arc<Mutex<CookieJar>>>,
+    pub cookie_jar: Option<Arc<SyncMutex<CookieJar>>>,
 }
 
 impl std::fmt::Debug for AgentOptions {
@@ -92,9 +93,9 @@ impl RequestOverrides {
 pub struct Agent {
     transport: Arc<dyn Transport>,
     identity: crate::ValidIdentity,
-    preflight_cache: Arc<Mutex<crate::cors::PreflightCache>>,
+    preflight_cache: Arc<SyncMutex<crate::cors::PreflightCache>>,
     max_redirects: u32,
-    jar: Arc<Mutex<CookieJar>>,
+    jar: Arc<SyncMutex<CookieJar>>,
     clock: Clock,
     timeout_global: Option<Duration>,
     timeout_per_call: Option<Duration>,
@@ -119,11 +120,11 @@ impl Agent {
         Agent {
             transport,
             identity: options.identity,
-            preflight_cache: Arc::new(Mutex::new(crate::cors::PreflightCache::default())),
+            preflight_cache: Arc::new(SyncMutex::new(crate::cors::PreflightCache::default())),
             max_redirects: options.max_redirects,
             jar: options
                 .cookie_jar
-                .unwrap_or_else(|| Arc::new(Mutex::new(CookieJar::default()))),
+                .unwrap_or_else(|| Arc::new(SyncMutex::new(CookieJar::default()))),
             clock,
             timeout_global: options.timeout_global,
             timeout_per_call: options.timeout_per_call,
@@ -150,7 +151,7 @@ impl Agent {
     }
 
     fn jar(&self) -> MutexGuard<'_, CookieJar> {
-        self.jar.lock().unwrap_or_else(PoisonError::into_inner)
+        self.jar.lock()
     }
 
     fn fetch_op<'a>(
@@ -476,7 +477,6 @@ impl Agent {
         let cached = self
             .preflight_cache
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .allows(&key, method, &unsafe_names, now);
         if cached {
             return Ok(());
@@ -514,10 +514,7 @@ impl Agent {
             Ok(response) => response,
             Err(error) => {
                 // https://fetch.spec.whatwg.org/#main-fetch
-                self.preflight_cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear(&key);
+                self.preflight_cache.lock().clear(&key);
                 return Err(error);
             }
         };
@@ -533,16 +530,10 @@ impl Agent {
             &unsafe_names,
         ) else {
             // https://fetch.spec.whatwg.org/#main-fetch
-            self.preflight_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear(&key);
+            self.preflight_cache.lock().clear(&key);
             return Err(NetError::RejectedRequest);
         };
-        self.preflight_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .store(key, grant, now);
+        self.preflight_cache.lock().store(key, grant, now);
         Ok(())
     }
 
@@ -874,7 +865,7 @@ impl Agent {
                 inner: reader,
                 current: None,
                 offset: 0,
-                shared_error: Arc::new(Mutex::new(None)),
+                shared_error: Arc::new(SyncMutex::new(None)),
                 shared_input: Arc::new(AtomicBool::new(false)),
             },
             content_encoding,
@@ -1527,7 +1518,7 @@ impl<'a> FilteredResponse<'a> {
 // https://fetch.spec.whatwg.org/#cors-check
 // https://fetch.spec.whatwg.org/#main-fetch
 fn cors_gate(
-    preflight_cache: &Mutex<crate::cors::PreflightCache>,
+    preflight_cache: &SyncMutex<crate::cors::PreflightCache>,
     response: &Response,
     dial: &Dial<'_>,
     hop: &Hop,
@@ -1545,7 +1536,6 @@ fn cors_gate(
     }
     preflight_cache
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .clear(&crate::cors::PreflightKey::new(
             dial.partition_key,
             &origin,
@@ -1558,7 +1548,7 @@ fn cors_gate(
 // https://fetch.spec.whatwg.org/#http-fetch
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
 fn classify_response(
-    preflight_cache: &Mutex<crate::cors::PreflightCache>,
+    preflight_cache: &SyncMutex<crate::cors::PreflightCache>,
     response: Response,
     current_url: &Url,
     dial: &Dial<'_>,
@@ -1660,7 +1650,7 @@ fn parse_content_encoding(headers: &HeaderMap) -> Result<Vec<String>, NetError> 
 
 pub struct Body {
     reader: Box<dyn AsyncRead + Send + Unpin>,
-    shared_error: Arc<Mutex<Option<NetError>>>,
+    shared_error: Arc<SyncMutex<Option<NetError>>>,
     shared_input: Arc<AtomicBool>,
 }
 
@@ -1680,7 +1670,7 @@ impl Body {
     async fn wrap(
         mut reader: Box<dyn AsyncRead + Send + Unpin>,
         codings: &[String],
-        shared_error: Arc<Mutex<Option<NetError>>>,
+        shared_error: Arc<SyncMutex<Option<NetError>>>,
         shared_input: Arc<AtomicBool>,
     ) -> Self {
         let mut applied = 0usize;
@@ -1748,11 +1738,7 @@ impl Body {
                 Ok(Some(buffer))
             }
             Err(error) => {
-                let shared = self
-                    .shared_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
+                let shared = self.shared_error.lock().take();
                 if shared.is_none()
                     && error.kind() == std::io::ErrorKind::UnexpectedEof
                     && !self.shared_input.load(Ordering::Relaxed)
@@ -1769,7 +1755,7 @@ struct RawBody {
     inner: WireBody,
     current: Option<Bytes>,
     offset: usize,
-    shared_error: Arc<Mutex<Option<NetError>>>,
+    shared_error: Arc<SyncMutex<Option<NetError>>>,
     shared_input: Arc<AtomicBool>,
 }
 
@@ -1817,8 +1803,8 @@ impl AsyncRead for RawBody {
     }
 }
 
-fn set_body_error(slot: &Mutex<Option<NetError>>, error: NetError) {
-    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+fn set_body_error(slot: &SyncMutex<Option<NetError>>, error: NetError) {
+    let mut slot = slot.lock();
     if slot.is_none() {
         *slot = Some(error);
     }
@@ -2088,7 +2074,7 @@ mod redirect_policy_tests {
 
 #[cfg(test)]
 mod decode_tests {
-    use super::{Arc, AtomicBool, Body, Mutex, NetError};
+    use super::{Arc, AtomicBool, Body, NetError, SyncMutex};
     use flate2::Compression;
     use flate2::write::{DeflateEncoder, GzEncoder};
     use std::io::Write as _;
@@ -2109,7 +2095,7 @@ mod decode_tests {
         let body = Body::wrap(
             Box::new(reader),
             &[coding.to_owned()],
-            Arc::new(Mutex::new(None)),
+            Arc::new(SyncMutex::new(None)),
             Arc::new(AtomicBool::new(true)),
         )
         .await;
@@ -2153,7 +2139,7 @@ mod decode_tests {
         let body = Body::wrap(
             Box::new(tokio::io::empty()),
             &["gzip".to_owned()],
-            Arc::new(Mutex::new(None)),
+            Arc::new(SyncMutex::new(None)),
             Arc::new(AtomicBool::new(false)),
         )
         .await;
@@ -2163,9 +2149,9 @@ mod decode_tests {
 
 #[cfg(test)]
 mod transport_port_tests {
-
+    use rt::SyncMutex;
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::Arc;
 
     use bytes::Bytes;
     use http_body_util::BodyExt as _;
@@ -2177,7 +2163,7 @@ mod transport_port_tests {
 
     pub(super) struct FakeTransport {
         pub(super) allow_origin: Option<&'static str>,
-        pub(super) seen: Arc<Mutex<Vec<(String, String)>>>,
+        pub(super) seen: Arc<SyncMutex<Vec<(String, String)>>>,
     }
 
     impl Transport for FakeTransport {
@@ -2189,7 +2175,7 @@ mod transport_port_tests {
             let allow_origin = self.allow_origin;
             let seen = Arc::clone(&self.seen);
             Box::pin(async move {
-                let mut recorded = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut recorded = seen.lock();
                 for (name, value) in request.headers.iter() {
                     recorded.push((
                         name.to_ascii_lowercase(),
@@ -2251,7 +2237,7 @@ mod transport_port_tests {
     // https://w3c.github.io/webdriver-bidi/#type-network-RequestData
     #[tokio::test]
     async fn preview_request_headers_match_the_wire_request() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(FakeTransport {
@@ -2275,7 +2261,7 @@ mod transport_port_tests {
             .into_iter()
             .map(|(name, value)| (name.to_ascii_lowercase(), value))
             .collect();
-        let wire = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let wire = seen.lock().clone();
         assert_eq!(preview, wire, "the preview names every wire header once");
         for name in [
             "user-agent",
@@ -2300,7 +2286,7 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#cors-check
     #[tokio::test]
     async fn a_cross_origin_cors_response_without_acao_is_rejected() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(FakeTransport {
@@ -2313,7 +2299,7 @@ mod transport_port_tests {
             .await
             .expect_err("no ACAO");
         assert!(matches!(error, NetError::RejectedRequest));
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         assert!(
             seen.iter().all(|(name, _)| !name.starts_with("sec-fetch-")),
             "a plain-http target gets no Fetch metadata headers" // <https://w3c.github.io/webappsec-fetch-metadata/#fetch-integration>
@@ -2333,7 +2319,7 @@ mod transport_port_tests {
             AgentOptions::default(),
             Arc::new(FakeTransport {
                 allow_origin: Some("*"),
-                seen: Arc::new(Mutex::new(Vec::new())),
+                seen: Arc::new(SyncMutex::new(Vec::new())),
             }),
         );
         let response = agent
@@ -2351,7 +2337,7 @@ mod transport_port_tests {
             AgentOptions::default(),
             Arc::new(FakeTransport {
                 allow_origin: None,
-                seen: Arc::new(Mutex::new(Vec::new())),
+                seen: Arc::new(SyncMutex::new(Vec::new())),
             }),
         );
         let mut request = cross_origin_request();
@@ -2364,8 +2350,8 @@ mod transport_port_tests {
     type ScriptedResponse = (u16, Vec<(&'static str, &'static str)>);
 
     struct ScriptedTransport {
-        script: Mutex<std::collections::VecDeque<ScriptedResponse>>,
-        seen: Arc<Mutex<Vec<(String, String)>>>,
+        script: SyncMutex<std::collections::VecDeque<ScriptedResponse>>,
+        seen: Arc<SyncMutex<Vec<(String, String)>>>,
     }
 
     impl Transport for ScriptedTransport {
@@ -2376,12 +2362,10 @@ mod transport_port_tests {
         ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
             self.seen
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .push((request.method.as_str().to_owned(), request.url.to_string()));
             let (status, scripted) = self
                 .script
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .pop_front()
                 .expect("one scripted response per exchange");
             Box::pin(async move {
@@ -2419,11 +2403,11 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#http-redirect-fetch
     #[tokio::test]
     async fn a_redirect_crosses_the_same_port() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(ScriptedTransport {
-                script: Mutex::new(std::collections::VecDeque::from([
+                script: SyncMutex::new(std::collections::VecDeque::from([
                     (302, vec![("location", "http://b.test/final")]),
                     (200, vec![]),
                 ])),
@@ -2439,7 +2423,7 @@ mod transport_port_tests {
             .expect("redirect followed");
         assert_eq!(response.final_url().as_str(), "http://b.test/final");
         assert_eq!(response.redirect_count(), 1);
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         assert_eq!(seen.len(), 2, "one exchange per hop");
         assert_eq!(seen[0].1, "http://b.test/start");
         assert_eq!(seen[1].1, "http://b.test/final");
@@ -2448,11 +2432,11 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#cors-preflight-fetch
     #[tokio::test]
     async fn a_cors_preflight_uses_the_same_port() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(ScriptedTransport {
-                script: Mutex::new(std::collections::VecDeque::from([
+                script: SyncMutex::new(std::collections::VecDeque::from([
                     (
                         204,
                         vec![
@@ -2474,7 +2458,7 @@ mod transport_port_tests {
             .expect("a test header");
         let response = agent.send(request).await.expect("preflight then request");
         assert_eq!(response.status(), 200);
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         assert_eq!(seen[0].0, "OPTIONS", "the preflight goes first");
         assert_eq!(seen[1].0, "PUT", "then the actual request");
     }
@@ -2482,11 +2466,11 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#cors-preflight-fetch
     #[tokio::test]
     async fn a_preflight_that_refuses_the_method_rejects_the_request() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(ScriptedTransport {
-                script: Mutex::new(std::collections::VecDeque::from([(
+                script: SyncMutex::new(std::collections::VecDeque::from([(
                     204,
                     vec![
                         ("access-control-allow-origin", "http://a.test"),
@@ -2503,7 +2487,7 @@ mod transport_port_tests {
             .await
             .expect_err("the preflight does not list PUT");
         assert!(matches!(error, NetError::RejectedRequest));
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         assert_eq!(
             seen.iter()
                 .map(|entry| entry.0.as_str())
@@ -2516,11 +2500,11 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#cors-preflight-fetch
     #[tokio::test]
     async fn a_preflight_that_refuses_a_header_rejects_the_request() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(ScriptedTransport {
-                script: Mutex::new(std::collections::VecDeque::from([(
+                script: SyncMutex::new(std::collections::VecDeque::from([(
                     204,
                     vec![
                         ("access-control-allow-origin", "http://a.test"),
@@ -2541,7 +2525,7 @@ mod transport_port_tests {
             .await
             .expect_err("the preflight does not list x-custom");
         assert!(matches!(error, NetError::RejectedRequest));
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         assert_eq!(
             seen.iter()
                 .map(|entry| entry.0.as_str())
@@ -2554,11 +2538,11 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#cors-preflight-cache
     #[tokio::test]
     async fn a_cached_cors_preflight_is_reused_on_the_second_request() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(ScriptedTransport {
-                script: Mutex::new(std::collections::VecDeque::from([
+                script: SyncMutex::new(std::collections::VecDeque::from([
                     (
                         204,
                         vec![
@@ -2584,7 +2568,7 @@ mod transport_port_tests {
             let response = agent.send(request).await.expect("request succeeds");
             assert_eq!(response.status(), 200);
         }
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         let methods: Vec<&str> = seen.iter().map(|entry| entry.0.as_str()).collect();
         assert_eq!(methods, vec!["OPTIONS", "PUT", "PUT"]);
     }
@@ -2592,7 +2576,7 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#main-fetch
     #[tokio::test]
     async fn a_failed_cors_check_clears_the_preflight_cache() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let grant = vec![
             ("access-control-allow-origin", "http://a.test"),
             ("access-control-allow-methods", "PUT"),
@@ -2602,7 +2586,7 @@ mod transport_port_tests {
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(ScriptedTransport {
-                script: Mutex::new(std::collections::VecDeque::from([
+                script: SyncMutex::new(std::collections::VecDeque::from([
                     (204, grant.clone()),
                     (200, vec![("access-control-allow-origin", "http://a.test")]),
                     (200, vec![]),
@@ -2631,7 +2615,7 @@ mod transport_port_tests {
             .send(put_request())
             .await
             .expect("the cleared grant forces a new preflight");
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         let methods: Vec<&str> = seen.iter().map(|entry| entry.0.as_str()).collect();
         assert_eq!(
             methods,
@@ -2643,11 +2627,11 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#cors-preflight-cache
     #[tokio::test]
     async fn an_uncredentialed_preflight_grant_is_not_reused_with_credentials() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(ScriptedTransport {
-                script: Mutex::new(std::collections::VecDeque::from([
+                script: SyncMutex::new(std::collections::VecDeque::from([
                     (
                         204,
                         vec![
@@ -2689,7 +2673,7 @@ mod transport_port_tests {
             let response = agent.send(request).await.expect("request succeeds");
             assert_eq!(response.status(), 200);
         }
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         let methods: Vec<&str> = seen.iter().map(|entry| entry.0.as_str()).collect();
         assert_eq!(methods, vec!["OPTIONS", "PUT", "OPTIONS", "PUT"]);
     }
@@ -2697,7 +2681,7 @@ mod transport_port_tests {
     // https://fetch.spec.whatwg.org/#main-fetch
     #[tokio::test]
     async fn a_failed_preflight_clears_both_credentials_grants() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let grant = vec![
             ("access-control-allow-origin", "http://a.test"),
             ("access-control-allow-methods", "PUT"),
@@ -2707,7 +2691,7 @@ mod transport_port_tests {
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(ScriptedTransport {
-                script: Mutex::new(std::collections::VecDeque::from([
+                script: SyncMutex::new(std::collections::VecDeque::from([
                     (204, grant.clone()),
                     (200, vec![("access-control-allow-origin", "http://a.test")]),
                     (204, vec![]),
@@ -2740,7 +2724,7 @@ mod transport_port_tests {
             .send(put_request(CredentialsMode::SameOrigin))
             .await
             .expect("the failed preflight cleared the other grant");
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         let methods: Vec<&str> = seen.iter().map(|entry| entry.0.as_str()).collect();
         assert_eq!(
             methods,
@@ -2752,7 +2736,7 @@ mod transport_port_tests {
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
     #[tokio::test]
     async fn request_override_extra_headers_are_sent_on_outbound_requests() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let agent = Agent::with_transport(
             AgentOptions::default(),
             Arc::new(FakeTransport {
@@ -2775,7 +2759,7 @@ mod transport_port_tests {
         };
         let response = agent.send(request).await.expect("request succeeds");
         assert_eq!(response.status(), 200);
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         assert!(
             seen.iter()
                 .any(|(name, value)| name == "x-test-header" && value == "tinybrowser"),
@@ -2786,7 +2770,8 @@ mod transport_port_tests {
 
 #[cfg(test)]
 mod cookie_response_tests {
-    use std::sync::{Arc, Mutex};
+    use rt::SyncMutex;
+    use std::sync::Arc;
 
     use super::{Agent, AgentOptions, Method, Request, Url};
     use crate::cors::{CorsSettings, CredentialsMode, RedirectMode, RequestMode};
@@ -2819,7 +2804,7 @@ mod cookie_response_tests {
             AgentOptions::default(),
             Arc::new(super::transport_port_tests::FakeTransport {
                 allow_origin: None,
-                seen: Arc::new(Mutex::new(Vec::new())),
+                seen: Arc::new(SyncMutex::new(Vec::new())),
             }),
         )
     }

@@ -1,7 +1,8 @@
 // https://websockets.spec.whatwg.org/#concept-websocket-connection
 
+use rt::SyncMutex;
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError, Weak};
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use net::{WireWebSocket, WireWebSocketPayload, WireWebSocketReceived};
@@ -26,7 +27,7 @@ pub(crate) enum SocketCommand {
 // https://websockets.spec.whatwg.org/#concept-websocket-connection — every socket belongs to one renderer assignment, so releasing the assignment drops every command sender and ends the drivers.
 #[derive(Default)]
 pub(crate) struct WebSocketRegistry {
-    sockets: Mutex<HashMap<renderer::WebSocketId, UnboundedSender<SocketCommand>>>,
+    sockets: SyncMutex<HashMap<renderer::WebSocketId, UnboundedSender<SocketCommand>>>,
 }
 
 impl WebSocketRegistry {
@@ -35,7 +36,7 @@ impl WebSocketRegistry {
         id: renderer::WebSocketId,
         sender: UnboundedSender<SocketCommand>,
     ) -> bool {
-        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sockets = self.sockets.lock();
         match sockets.entry(id) {
             std::collections::hash_map::Entry::Occupied(_) => false,
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -46,15 +47,11 @@ impl WebSocketRegistry {
     }
 
     pub(crate) fn remove(&self, id: renderer::WebSocketId) -> bool {
-        self.sockets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id)
-            .is_some()
+        self.sockets.lock().remove(&id).is_some()
     }
 
     pub(crate) fn send(&self, id: renderer::WebSocketId, command: SocketCommand) -> bool {
-        let sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        let sockets = self.sockets.lock();
         sockets
             .get(&id)
             .is_some_and(|sender| sender.send(command).is_ok())
