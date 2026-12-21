@@ -87,6 +87,22 @@ const MAX_RUNTIME_STACK: usize = 512 * 1024;
 // https://tc39.es/ecma262/#sec-agents — on wasm32 each QuickJS frame also uses host engine stack that QuickJS cannot measure, so its own limit must trip first.
 #[cfg(target_family = "wasm")]
 const MAX_RUNTIME_STACK: usize = 192 * 1024;
+
+// https://tc39.es/ecma262/#sec-agents
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeKind {
+    Window,
+    Worker,
+}
+
+impl RuntimeKind {
+    const fn memory_limit(self) -> usize {
+        match self {
+            Self::Window => MAX_RUNTIME_MEMORY,
+            Self::Worker => MAX_WORKER_RUNTIME_MEMORY,
+        }
+    }
+}
 const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(20);
 // https://github.com/quickjs-ng/quickjs/blob/master/quickjs.c#L578 — UA-chosen 50 interrupt polls per millisecond; the ceiling only cuts a turn while the host clock has not advanced since the turn began, so a working clock stops a runaway script at its deadline however fast the interpreter polls, and a frozen clock still bounds the loop.
 const JS_INTERRUPT_POLLS_PER_MS: u64 = 50;
@@ -471,9 +487,9 @@ impl JsRuntimeHandle {
         }
     }
 
-    fn set_limits(&self, worker: bool, clock: &rt::Clock) {
+    fn set_limits(&self, kind: RuntimeKind, clock: &rt::Clock) {
         if let Some(shared) = self.shared() {
-            shared.set_limits(worker, clock);
+            shared.set_limits(kind, clock);
         }
     }
 
@@ -530,12 +546,8 @@ impl SharedJsRuntime {
     }
 
     // https://tc39.es/ecma262/#sec-agents
-    pub(crate) fn set_limits(&self, worker: bool, clock: &rt::Clock) {
-        let limits = if worker {
-            (MAX_WORKER_RUNTIME_MEMORY, MAX_RUNTIME_STACK)
-        } else {
-            (MAX_RUNTIME_MEMORY, MAX_RUNTIME_STACK)
-        };
+    pub(crate) fn set_limits(&self, kind: RuntimeKind, clock: &rt::Clock) {
+        let limits = (kind.memory_limit(), MAX_RUNTIME_STACK);
         if self.limits.get() == Some(limits) {
             return;
         }
@@ -784,7 +796,7 @@ impl JsRealm {
         world: Rc<RefCell<World>>,
         stop: Arc<Stop>,
     ) -> Result<Self, JsError> {
-        Self::with_install(shared, world, stop, None, false)
+        Self::with_install(shared, world, stop, None, RuntimeKind::Window)
     }
 
     pub(crate) fn new_worker(
@@ -793,7 +805,7 @@ impl JsRealm {
         stop: Arc<Stop>,
         terminate: Arc<AtomicBool>,
     ) -> Result<Self, JsError> {
-        Self::with_install(shared, world, stop, Some(terminate), true)
+        Self::with_install(shared, world, stop, Some(terminate), RuntimeKind::Worker)
     }
 
     fn with_install(
@@ -801,10 +813,10 @@ impl JsRealm {
         world: Rc<RefCell<World>>,
         stop: Arc<Stop>,
         terminate: Option<Arc<AtomicBool>>,
-        worker: bool,
+        kind: RuntimeKind,
     ) -> Result<Self, JsError> {
         let clock = world.borrow().runtime.clock.clone();
-        shared.set_limits(worker, &clock);
+        shared.set_limits(kind, &clock);
         let runtime = shared.get(&clock)?;
         let context = Context::full(&runtime)?;
         let turn_deadline = Rc::clone(&world.borrow().runtime.turn_deadline);
@@ -818,7 +830,7 @@ impl JsRealm {
             turn_deadline,
             animation_frames: Rc::new(RefCell::new(animation_frames::AnimationFrames::default())),
         };
-        if worker {
+        if kind == RuntimeKind::Worker {
             if let Err(error) = host.install_worker() {
                 return Err(host.install_failure(error));
             }
@@ -1234,7 +1246,7 @@ impl JsRealm {
                         crate::dom::tree::node_name(
                             &parsed.document.base,
                             node.node,
-                            parsed.content_type == "text/html",
+                            crate::dom::tree::NameCase::for_content_type(parsed.content_type),
                         )
                         .unwrap_or_default()
                     })

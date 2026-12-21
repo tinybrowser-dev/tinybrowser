@@ -1,12 +1,12 @@
 use super::super::{
     CollectionKind, NodeOrString, WebIdlString, adopt_across_documents, attr_owner, attr_state,
     character_data, character_data_offset, child_value, clone_document,
-    convert_union_nodes_into_node, copy_nonce_subtree, deref_weak, document_is_html_content,
-    dom_string, drain_mutation_journal, element_sibling_value, fixup_focus_after_removal,
-    live_collection, make_weak, node_is_shadow_root, replace_character_data,
-    schedule_mutation_delivery, select_error, selector_matching_elements, set_character_data,
-    set_pi_attributes, sibling_value, string_value, throw_dom, throw_dom_error,
-    valid_attribute_local_name, with_node_data, world, world_for_node, wrap_node,
+    convert_union_nodes_into_node, copy_nonce_subtree, deref_weak, document_name_case, dom_string,
+    drain_mutation_journal, element_sibling_value, fixup_focus_after_removal, live_collection,
+    make_weak, node_is_shadow_root, replace_character_data, schedule_mutation_delivery,
+    select_error, selector_matching_elements, set_character_data, set_pi_attributes, sibling_value,
+    string_value, throw_dom, throw_dom_error, valid_attribute_local_name, with_node_data, world,
+    world_for_node, wrap_node,
 };
 use crate::dom::adoption::{clone_within_document, materialize_import};
 
@@ -26,8 +26,8 @@ use crate::dom::insertion::{
     replace_all_journaled, replace_all_with_node, replace_parsed, unlink_journaled,
 };
 use crate::dom::tree::{
-    BlitzId, NodeId, ancestor_chain, child_ids, is_connected, is_element, is_html_element, root_of,
-    sibling, tree_order,
+    BlitzId, NodeId, Sibling, ancestor_chain, child_ids, is_connected, is_element, is_html_element,
+    root_of, sibling, tree_order,
 };
 
 use crate::documents::JournalEntry;
@@ -40,6 +40,7 @@ use super::document::{
 };
 use super::element::{argument_node_ids, sibling_not_in, tree_parent};
 use super::forms::fixup_controls_on_insert;
+use crate::dom::adoption::CloneDepth;
 
 include!(concat!(env!("OUT_DIR"), "/Node.rs"));
 include!(concat!(env!("OUT_DIR"), "/CharacterData.rs"));
@@ -771,7 +772,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
             };
             let base = &parsed.document.base;
             let child = if let Some(previous) = viable_previous {
-                sibling(base, previous, true)
+                sibling(base, previous, Sibling::Next)
             } else {
                 base.get_node(parent.node)
                     .and_then(|node| node.children.first().copied())
@@ -924,12 +925,12 @@ fn notify_node_iterator_pre_remove(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
 impl<'js> non_document_type_child_node_generated::NonDocumentTypeChildNode<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling
     fn get_previous_element_sibling(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        element_sibling_value(ctx, self.handle.get().0, false)
+        element_sibling_value(ctx, self.handle.get().0, Sibling::Previous)
     }
 
     // https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-nextelementsibling
     fn get_next_element_sibling(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        element_sibling_value(ctx, self.handle.get().0, true)
+        element_sibling_value(ctx, self.handle.get().0, Sibling::Next)
     }
 }
 
@@ -963,14 +964,14 @@ impl JsNode {
     // https://dom.spec.whatwg.org/#dom-node-nodename
     // https://dom.spec.whatwg.org/#concept-element-html-uppercased-qualified-name
     pub(super) fn node_name<'js>(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let uppercase = document_is_html_content(ctx, self.handle.get().0);
+        let case = document_name_case(ctx, self.handle.get().0);
         let world = world_for_node(ctx, self.handle.get().0)?;
         let borrowed = world.borrow();
         let Some(parsed) = borrowed.document(self.handle.get().0) else {
             return Err(Exception::throw_type(ctx, "stale node"));
         };
         let name =
-            crate::dom::tree::node_name(&parsed.document.base, self.handle.get().0.node, uppercase)
+            crate::dom::tree::node_name(&parsed.document.base, self.handle.get().0.node, case)
                 .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
         rquickjs::String::from_str(ctx.clone(), &name)
     }
@@ -1016,12 +1017,12 @@ impl JsNode {
 
     // https://dom.spec.whatwg.org/#dom-node-nextsibling
     pub(super) fn next_sibling<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        sibling_value(ctx, self.handle.get().0, true)
+        sibling_value(ctx, self.handle.get().0, Sibling::Next)
     }
 
     // https://dom.spec.whatwg.org/#dom-node-previoussibling
     pub(super) fn previous_sibling<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        sibling_value(ctx, self.handle.get().0, false)
+        sibling_value(ctx, self.handle.get().0, Sibling::Previous)
     }
 
     pub(super) fn parent_node<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
@@ -1594,6 +1595,7 @@ impl JsNode {
 
     // https://dom.spec.whatwg.org/#dom-node-clonenode
     pub(super) fn clone_node<'js>(&self, ctx: Ctx<'js>, deep: bool) -> Result<Value<'js>> {
+        let depth = CloneDepth::from_subtree(deep);
         let world_rc = world(&ctx)?;
         let is_document = {
             let world = world_rc.borrow();
@@ -1603,7 +1605,7 @@ impl JsNode {
             self.handle.get().0.node == parsed.document.base.root_node().id
         };
         if is_document {
-            return clone_document(&ctx, self.handle.get().0, deep);
+            return clone_document(&ctx, self.handle.get().0, depth);
         }
         if node_is_shadow_root(&ctx, self.handle.get().0)? {
             // https://dom.spec.whatwg.org/#dom-node-clonenode
@@ -1613,7 +1615,7 @@ impl JsNode {
                 "cannot clone a shadow root",
             ));
         }
-        let clone = if deep {
+        let clone = if depth == CloneDepth::Deep {
             let snapshot = world_rc
                 .borrow()
                 .store()
@@ -1622,7 +1624,7 @@ impl JsNode {
                     crate::dom::adoption::import_snapshot(
                         &parsed.document,
                         self.handle.get().0,
-                        deep,
+                        depth,
                     )
                 })
                 .ok_or_else(|| Exception::throw_type(&ctx, "stale node"))?;
@@ -1653,7 +1655,7 @@ impl JsNode {
             };
             let store = parsed.id;
             let clone =
-                clone_within_document(&mut parsed.document, store, self.handle.get().0, deep)
+                clone_within_document(&mut parsed.document, store, self.handle.get().0, depth)
                     .map_err(|err| throw_dom_error(&ctx, err))?;
             drop(parsed);
             drop(world);
@@ -2141,7 +2143,7 @@ pub(super) fn move_before_node(
         Some(NodeReference::Tree(child)) if child == node => {
             let world = world(ctx)?;
             let next = world.borrow().with_document(node, |parsed| {
-                sibling(&parsed.document.base, node.node, true).map(|next| NodeId {
+                sibling(&parsed.document.base, node.node, Sibling::Next).map(|next| NodeId {
                     document: node.document,
                     node: next,
                 })
@@ -2594,7 +2596,7 @@ pub(in crate::js::bindings) fn split_text_node<'js>(
                     document: id.document,
                     node,
                 });
-            let next = sibling(base, id.node, true).map(|node| NodeId {
+            let next = sibling(base, id.node, Sibling::Next).map(|node| NodeId {
                 document: id.document,
                 node,
             });
@@ -2710,26 +2712,26 @@ pub(super) fn whole_text(ctx: &Ctx<'_>, id: NodeId) -> Result<DomString> {
         .borrow()
         .with_document(id, |parsed| {
             let mut prefix = Vec::new();
-            let mut cursor = sibling(&parsed.document.base, id.node, false);
+            let mut cursor = sibling(&parsed.document.base, id.node, Sibling::Previous);
             while let Some(current) = cursor {
                 if !is_text_node(&parsed.document.base, current) {
                     break;
                 }
                 prefix.push(current);
-                cursor = sibling(&parsed.document.base, current, false);
+                cursor = sibling(&parsed.document.base, current, Sibling::Previous);
             }
             let mut combined = DomString::default();
             for node in prefix.into_iter().rev() {
                 append_text_data(&parsed.document, node, &mut combined);
             }
             append_text_data(&parsed.document, id.node, &mut combined);
-            let mut cursor = sibling(&parsed.document.base, id.node, true);
+            let mut cursor = sibling(&parsed.document.base, id.node, Sibling::Next);
             while let Some(current) = cursor {
                 if !is_text_node(&parsed.document.base, current) {
                     break;
                 }
                 append_text_data(&parsed.document, current, &mut combined);
-                cursor = sibling(&parsed.document.base, current, true);
+                cursor = sibling(&parsed.document.base, current, Sibling::Next);
             }
             combined
         })

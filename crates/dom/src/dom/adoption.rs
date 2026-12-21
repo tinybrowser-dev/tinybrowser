@@ -46,20 +46,39 @@ pub fn snapshot_children(
                     document,
                     node: child,
                 },
-                true,
+                CloneDepth::Deep,
             )
         })
         .collect()
 }
 
-pub fn import_snapshot(doc: &BlitzDocument, id: NodeId, deep: bool) -> Option<ImportSnapshot> {
+// https://dom.spec.whatwg.org/#concept-node-clone
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloneDepth {
+    Shallow,
+    Deep,
+}
+
+impl CloneDepth {
+    // https://dom.spec.whatwg.org/#dom-node-clonenode
+    #[must_use]
+    pub fn from_subtree(subtree: bool) -> Self {
+        if subtree { Self::Deep } else { Self::Shallow }
+    }
+}
+
+pub fn import_snapshot(
+    doc: &BlitzDocument,
+    id: NodeId,
+    depth: CloneDepth,
+) -> Option<ImportSnapshot> {
     let node = doc.base.get_node(id.node)?;
     match &node.data {
         NodeData::Element(element) => {
             let name = element.name.clone();
             let attributes = element.attrs.iter().cloned().collect();
             // https://html.spec.whatwg.org/multipage/scripting.html#the-template-element
-            let children = if deep {
+            let children = if depth == CloneDepth::Deep {
                 if crate::dom::tree::is_template_tag(&name) {
                     doc.base
                         .get_node(id.node)
@@ -104,7 +123,7 @@ pub fn import_snapshot(doc: &BlitzDocument, id: NodeId, deep: bool) -> Option<Im
         }),
         NodeData::CDataSection { .. } => Some(ImportSnapshot::CData(doc.character_data(id.node))),
         NodeData::AnonymousBlock(_) | NodeData::Fragment { .. } => {
-            let children = if deep {
+            let children = if depth == CloneDepth::Deep {
                 snapshot_children(doc, id.document, node.children.iter().copied())
             } else {
                 Vec::new()
@@ -311,9 +330,9 @@ pub fn clone_within_document(
     doc: &mut BlitzDocument,
     doc_id: u32,
     id: NodeId,
-    deep: bool,
+    depth: CloneDepth,
 ) -> std::result::Result<NodeId, TreeError> {
-    if deep {
+    if depth == CloneDepth::Deep {
         let cloned = doc.base.mutate().deep_clone_node(id.node);
         doc.copy_script_started(id.node, cloned);
         return Ok(NodeId {
@@ -321,7 +340,7 @@ pub fn clone_within_document(
             node: cloned,
         });
     }
-    let snapshot = import_snapshot(doc, id, false).ok_or(TreeError::Hierarchy)?;
+    let snapshot = import_snapshot(doc, id, CloneDepth::Shallow).ok_or(TreeError::Hierarchy)?;
     let fresh = materialize_import(doc, doc_id, &snapshot)?;
     // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:cloning-steps
     doc.copy_script_started(id.node, fresh.node);
@@ -338,7 +357,7 @@ pub fn adopt_across_store(
     }
     let snapshot = store
         .get(node.document)
-        .and_then(|parsed| import_snapshot(&parsed.document, node, true))
+        .and_then(|parsed| import_snapshot(&parsed.document, node, CloneDepth::Deep))
         .ok_or(TreeError::Hierarchy)?;
     store
         .get_mut(node.document)

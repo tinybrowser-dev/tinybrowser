@@ -3,6 +3,7 @@ use super::{throw_dom, throw_dom_error, world, world_for_node, wrap_new_document
 use crate::dom::adoption::{adopt_across_store, import_snapshot, materialize_import};
 use crate::dom::tree::NodeId;
 
+use crate::dom::adoption::CloneDepth;
 use rquickjs::{Ctx, Exception, Result, Value};
 
 // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -224,14 +225,18 @@ pub(crate) fn copy_nonce_subtree(
 }
 
 // https://dom.spec.whatwg.org/#concept-node-clone
-pub(crate) fn clone_document<'js>(ctx: &Ctx<'js>, id: NodeId, deep: bool) -> Result<Value<'js>> {
+pub(crate) fn clone_document<'js>(
+    ctx: &Ctx<'js>,
+    id: NodeId,
+    depth: CloneDepth,
+) -> Result<Value<'js>> {
     let world_rc = world(ctx)?;
     let (content_type, xml_document, quirks_mode, snapshots) = {
         let world = world_rc.borrow();
         let Some(parsed) = world.document(id) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
-        let snapshots = if deep {
+        let snapshots = if depth == CloneDepth::Deep {
             let root = parsed.document.base.root_node().id;
             parsed.document.base.get_node(root).map_or_default(|node| {
                 node.children
@@ -243,7 +248,7 @@ pub(crate) fn clone_document<'js>(ctx: &Ctx<'js>, id: NodeId, deep: bool) -> Res
                                 document: id.document,
                                 node: *kid,
                             },
-                            true,
+                            CloneDepth::Deep,
                         )
                     })
                     .collect::<Vec<_>>()

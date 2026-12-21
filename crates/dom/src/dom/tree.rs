@@ -311,13 +311,31 @@ pub fn qualified_name(name: &markup5ever::QualName) -> String {
 }
 
 // https://dom.spec.whatwg.org/#concept-element-html-uppercased-qualified-name
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameCase {
+    HtmlUppercase,
+    AsIs,
+}
+
+impl NameCase {
+    // https://dom.spec.whatwg.org/#html-document
+    #[must_use]
+    pub fn for_content_type(content_type: &str) -> Self {
+        if content_type == "text/html" {
+            Self::HtmlUppercase
+        } else {
+            Self::AsIs
+        }
+    }
+}
+
+// https://dom.spec.whatwg.org/#concept-element-html-uppercased-qualified-name
 #[must_use]
-pub fn element_node_name(name: &markup5ever::QualName, uppercase: bool) -> String {
+pub fn element_node_name(name: &markup5ever::QualName, case: NameCase) -> String {
     let qualified = qualified_name(name);
-    if uppercase && name.ns == html_namespace() {
-        qualified.to_ascii_uppercase()
-    } else {
-        qualified
+    match case {
+        NameCase::HtmlUppercase if name.ns == html_namespace() => qualified.to_ascii_uppercase(),
+        NameCase::HtmlUppercase | NameCase::AsIs => qualified,
     }
 }
 
@@ -339,10 +357,10 @@ pub fn node_type(data: Option<&NodeData>) -> Option<u16> {
 
 // https://dom.spec.whatwg.org/#dom-node-nodename
 // https://dom.spec.whatwg.org/#concept-element-html-uppercased-qualified-name
-pub fn node_name(base: &blitz_dom::BaseDocument, id: BlitzId, html: bool) -> Option<String> {
+pub fn node_name(base: &blitz_dom::BaseDocument, id: BlitzId, case: NameCase) -> Option<String> {
     let data = base.get_node(id).map(|node| &node.data);
     match data {
-        Some(NodeData::Element(element)) => Some(element_node_name(&element.name, html)),
+        Some(NodeData::Element(element)) => Some(element_node_name(&element.name, case)),
         Some(NodeData::Text(_)) => Some("#text".into()),
         Some(NodeData::CDataSection { .. }) => Some("#cdata-section".into()),
         Some(NodeData::ProcessingInstruction { target, .. }) => Some(target.clone()),
@@ -356,7 +374,15 @@ pub fn node_name(base: &blitz_dom::BaseDocument, id: BlitzId, html: bool) -> Opt
     }
 }
 
-pub fn sibling(base: &blitz_dom::BaseDocument, id: BlitzId, forward: bool) -> Option<BlitzId> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sibling {
+    Next,
+    Previous,
+}
+
+// https://dom.spec.whatwg.org/#concept-tree-next-sibling
+// https://dom.spec.whatwg.org/#concept-tree-previous-sibling
+pub fn sibling(base: &blitz_dom::BaseDocument, id: BlitzId, direction: Sibling) -> Option<BlitzId> {
     let node = base.get_node(id)?;
     let parent = node.parent?;
     let siblings = &base.get_node(parent)?.children;
@@ -365,12 +391,11 @@ pub fn sibling(base: &blitz_dom::BaseDocument, id: BlitzId, forward: bool) -> Op
     } else {
         siblings.iter().position(|sibling| *sibling == id)?
     };
-    if forward {
-        siblings.get(position + 1).copied()
-    } else {
-        position
+    match direction {
+        Sibling::Next => siblings.get(position + 1).copied(),
+        Sibling::Previous => position
             .checked_sub(1)
-            .and_then(|index| siblings.get(index).copied())
+            .and_then(|index| siblings.get(index).copied()),
     }
 }
 

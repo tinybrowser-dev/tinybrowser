@@ -169,7 +169,7 @@ pub struct FoldOutput {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DiffResult {
     pub regressions: Vec<Failure>,
     pub new_timeouts: Vec<Failure>,
@@ -1030,21 +1030,11 @@ pub fn diff_history(
     history: &[HistoryRun],
     current: &[Failure],
     measured: &[String],
-    comparable: bool,
 ) -> DiffResult {
     let after: BTreeMap<(&str, &str), &Failure> = current
         .iter()
         .map(|entry| ((entry.test.as_str(), entry.subtest.as_str()), entry))
         .collect();
-    if !comparable {
-        return DiffResult {
-            regressions: Vec::new(),
-            new_timeouts: Vec::new(),
-            newly_measured: Vec::new(),
-            fixes: Vec::new(),
-            flaky: Vec::new(),
-        };
-    }
     let timelines = expected_timelines(history);
     let clean_pass_tests = clean_pass_tests(history);
     let measured_tests: BTreeSet<&str> = measured
@@ -1171,7 +1161,7 @@ pub fn retry_selection(
     }
     let failures = record.failures.take().unwrap_or_default();
     let measured = record.measured.take().unwrap_or_default();
-    let diff = diff_history(&relevant, &failures, &measured, true);
+    let diff = diff_history(&relevant, &failures, &measured);
     let mut priority_files = BTreeSet::new();
     for entry in diff.regressions.iter().chain(diff.new_timeouts.iter()) {
         priority_files.insert(entry.test.clone());
@@ -1395,9 +1385,14 @@ pub fn publish(
     let measured = record.measured.clone().unwrap_or_default();
     let mut history = read_history(&history_path)?;
     let relevant = relevant_history(&mut history, &record);
-    let comparable = !relevant.is_empty();
+    let diff_parts = if relevant.is_empty() {
+        None
+    } else {
+        Some(diff_history(&relevant, &current_failures, &measured))
+    };
+    let comparable = diff_parts.is_some();
     let previous_sha = relevant.last().and_then(|run| run.sha.clone());
-    let diff_parts = diff_history(&relevant, &current_failures, &measured, comparable);
+    let diff_parts = diff_parts.unwrap_or_default();
     let mut flaky = record.flaky.clone().unwrap_or_default();
     flaky.extend(diff_parts.flaky);
     sort_dedup_failures(&mut flaky);
@@ -1637,7 +1632,7 @@ pub fn check_gate(data_dir: &Path, suite: &str) -> Result<GateReport, String> {
             None if history_runs > 1 => {
                 let prior = &history[..history_runs - 1];
                 let last = &history[history_runs - 1];
-                let diff = diff_history(prior, &last.failures, &last.measured, true);
+                let diff = diff_history(prior, &last.failures, &last.measured);
                 regression_offenders.extend(diff.regressions);
                 regression_offenders.extend(diff.new_timeouts);
                 flakes.extend(
@@ -2221,7 +2216,7 @@ mod tests {
                 failures: vec![file_timeout],
             },
         ];
-        let diff = diff_history(&history, &[sub_fail], &measured, true);
+        let diff = diff_history(&history, &[sub_fail], &measured);
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert!(diff.flaky.is_empty(), "{diff:?}");
     }
@@ -2292,7 +2287,6 @@ mod tests {
             &history,
             &[sub_failure("/a.html", "sub", "FAIL")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert!(diff.flaky.is_empty(), "{diff:?}");
@@ -2315,7 +2309,6 @@ mod tests {
             &history,
             &[sub_failure("/a.html", "sub", "FAIL")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert_eq!(diff.flaky.len(), 1);
@@ -2332,7 +2325,6 @@ mod tests {
             &history,
             &[failure("/a.html", "FAIL")],
             &["/a.html".to_owned()],
-            true,
         );
         assert_eq!(diff.regressions.len(), 1, "{diff:?}");
         assert!(diff.flaky.is_empty(), "{diff:?}");
@@ -2340,7 +2332,6 @@ mod tests {
             &history,
             &[failure("/a.html", "TIMEOUT")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert_eq!(diff.new_timeouts.len(), 1, "{diff:?}");
@@ -2348,7 +2339,6 @@ mod tests {
             &history,
             &[sub_failure("/a.html", "sub", "FAIL")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
@@ -2366,7 +2356,6 @@ mod tests {
             &history,
             &[failure("/a.html", "TIMEOUT")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(diff.new_timeouts.is_empty(), "{diff:?}");
         assert!(diff.regressions.is_empty(), "{diff:?}");
@@ -2386,7 +2375,6 @@ mod tests {
             &history,
             &[failure("/a.html", "TIMEOUT")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(diff.new_timeouts.is_empty(), "{diff:?}");
         assert!(diff.regressions.is_empty(), "{diff:?}");
@@ -2400,7 +2388,6 @@ mod tests {
             &[],
             &[failure("/new.html", "FAIL")],
             &["/new.html".to_owned()],
-            true,
         );
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert_eq!(diff.newly_measured.len(), 1, "{diff:?}");
@@ -2419,7 +2406,6 @@ mod tests {
             &history,
             &[failure("/a.html", "FLAKY")],
             &["/a.html".to_owned()],
-            true,
         );
         assert_eq!(diff.flaky.len(), 1, "{diff:?}");
         assert!(diff.regressions.is_empty(), "{diff:?}");
@@ -2427,7 +2413,6 @@ mod tests {
             &history,
             &[failure("/a.html", "INFRA")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert!(diff.flaky.is_empty(), "{diff:?}");
@@ -2443,9 +2428,9 @@ mod tests {
             vec![sub_failure("/a.html", "sub", "FAIL")],
         )];
         let measured = ["/a.html".to_owned()];
-        let diff = diff_history(&history, &[], &measured, true);
+        let diff = diff_history(&history, &[], &measured);
         assert_eq!(diff.fixes.len(), 1, "{diff:?}");
-        let diff = diff_history(&history, &[failure("/a.html", "TIMEOUT")], &measured, true);
+        let diff = diff_history(&history, &[failure("/a.html", "TIMEOUT")], &measured);
         assert!(diff.fixes.is_empty(), "{diff:?}");
     }
 
@@ -2457,7 +2442,7 @@ mod tests {
             &["/a.html"],
             vec![failure("/a.html", "FLAKY")],
         )];
-        let diff = diff_history(&history, &[], &["/a.html".to_owned()], true);
+        let diff = diff_history(&history, &[], &["/a.html".to_owned()]);
         assert!(diff.fixes.is_empty(), "{diff:?}");
     }
 
@@ -2572,7 +2557,6 @@ mod tests {
             &history,
             &[failure("/a.html", "ERROR")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(diff.regressions.is_empty(), "{diff:?}");
         assert!(diff.flaky.is_empty(), "{diff:?}");
@@ -2582,7 +2566,6 @@ mod tests {
             &history,
             &[failure("/a.html", "CRASH")],
             &["/a.html".to_owned()],
-            true,
         );
         assert_eq!(crash_diff.regressions.len(), 1, "{crash_diff:?}");
 
@@ -2604,7 +2587,6 @@ mod tests {
             &recovered_history,
             &[failure("/a.html", "ERROR")],
             &["/a.html".to_owned()],
-            true,
         );
         assert!(recovered.regressions.is_empty(), "{recovered:?}");
         assert!(recovered.flaky.is_empty(), "{recovered:?}");

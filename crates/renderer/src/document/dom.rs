@@ -666,8 +666,8 @@ impl Document {
         else {
             return DomReply::NodeState { state: None };
         };
-        let html = parsed.content_type == "text/html";
-        let tag_name = crate::dom::tree::node_name(base, node.node, html).unwrap_or_default();
+        let case = crate::dom::tree::NameCase::for_content_type(parsed.content_type);
+        let tag_name = crate::dom::tree::node_name(base, node.node, case).unwrap_or_default();
         let (namespace, has_shadow_root) = tree
             .data
             .downcast_element()
@@ -892,8 +892,8 @@ fn dom_node(
 ) -> Option<DomNode> {
     let data = &parsed.document.base.get_node(node.node)?.data;
     let node_type = crate::dom::tree::node_type(Some(data))?;
-    let html = parsed.content_type == "text/html";
-    let node_name = crate::dom::tree::node_name(&parsed.document.base, node.node, html)?;
+    let case = crate::dom::tree::NameCase::for_content_type(parsed.content_type);
+    let node_name = crate::dom::tree::node_name(&parsed.document.base, node.node, case)?;
     let mut local_name = None;
     let mut node_value = String::new();
     let mut attributes = Vec::new();
@@ -960,8 +960,8 @@ fn dom_node(
 fn describe_node(parsed: &Parsed, node: NodeId, id: u64) -> Option<DomNode> {
     let data = &parsed.document.base.get_node(node.node)?.data;
     let node_type = crate::dom::tree::node_type(Some(data))?;
-    let html = parsed.content_type == "text/html";
-    let node_name = crate::dom::tree::node_name(&parsed.document.base, node.node, html)?;
+    let case = crate::dom::tree::NameCase::for_content_type(parsed.content_type);
+    let node_name = crate::dom::tree::node_name(&parsed.document.base, node.node, case)?;
     let (local_name, attributes) = match data {
         NodeData::Element(element) => (
             Some(element.name.local.to_string()),

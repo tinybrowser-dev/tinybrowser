@@ -19,13 +19,14 @@ use super::{
     replace_character_data, required_node, schedule_mutation_delivery, set_character_data,
     throw_dom, throw_dom_error, world, world_for_node, wrap_node,
 };
+use crate::dom::adoption::CloneDepth;
 use crate::dom::adoption::{ImportSnapshot, clone_within_document, materialize_children};
 use crate::dom::insertion::{
     iframe_containers_in_subtrees, place_journaled, replace_all_journaled, unlink_journaled,
 };
 use crate::dom::range as ranges;
 use crate::dom::range::{BoundaryPoint, RangeState};
-use crate::dom::tree::{NodeId, child_ids, sibling};
+use crate::dom::tree::{NodeId, Sibling, child_ids, sibling};
 use crate::dom_string::DomString;
 use crate::js::world::World;
 
@@ -458,7 +459,7 @@ fn xml_contextual_fragment<'js>(
     let snapshots = children
         .into_iter()
         .map(|child| {
-            crate::dom::adoption::import_snapshot(&scratch, child, true)
+            crate::dom::adoption::import_snapshot(&scratch, child, CloneDepth::Deep)
                 .ok_or_else(|| throw_dom(ctx, "SyntaxError", "markup is not well-formed XML"))
         })
         .collect::<Result<Vec<ImportSnapshot>>>()?;
@@ -901,7 +902,7 @@ fn clone_into_fragment(
     ctx: &Ctx<'_>,
     fragment: NodeId,
     source: NodeId,
-    deep: bool,
+    depth: CloneDepth,
     data: Option<Vec<u16>>,
 ) -> Result<NodeId> {
     let clone = {
@@ -911,7 +912,7 @@ fn clone_into_fragment(
             return Err(Exception::throw_type(ctx, "stale range"));
         };
         let store = parsed.id;
-        clone_within_document(&mut parsed.document, store, source, deep)
+        clone_within_document(&mut parsed.document, store, source, depth)
             .map_err(|error| throw_dom_error(ctx, error))?
     };
     if let Some(data) = data {
@@ -1004,7 +1005,7 @@ fn transfer_endpoint_text(
     let data = character_data(ctx, node)?.units().into_owned();
     let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
     let (slice, _) = split_endpoint_data(data, offset, at_start);
-    clone_into_fragment(ctx, fragment, node, false, Some(slice))?;
+    clone_into_fragment(ctx, fragment, node, CloneDepth::Shallow, Some(slice))?;
     if transfer == ContentsTransfer::Moved {
         // https://dom.spec.whatwg.org/#concept-range-extract
         let (from, count) = if at_start {
@@ -1024,7 +1025,7 @@ fn transfer_partial_element(
     sub: &RangeState,
     transfer: ContentsTransfer,
 ) -> Result<()> {
-    let clone = clone_into_fragment(ctx, fragment, node, false, None)?;
+    let clone = clone_into_fragment(ctx, fragment, node, CloneDepth::Shallow, None)?;
     let scratch = create_fragment_in(ctx, fragment.document)?;
     produce_contents(ctx, scratch, sub, transfer)?;
     move_nodes_out(
@@ -1070,7 +1071,7 @@ fn transfer_middle(
         move_nodes_out(ctx, contained, Some(fragment))
     } else {
         for child in contained {
-            clone_into_fragment(ctx, fragment, *child, true, None)?;
+            clone_into_fragment(ctx, fragment, *child, CloneDepth::Deep, None)?;
         }
         Ok(())
     }
@@ -1100,7 +1101,13 @@ fn produce_contents(
         let data = character_data(ctx, snode)?.units().into_owned();
         let start = bound(soff, data.len());
         let end = bound(eoff, data.len()).max(start);
-        clone_into_fragment(ctx, fragment, snode, false, Some(data[start..end].to_vec()))?;
+        clone_into_fragment(
+            ctx,
+            fragment,
+            snode,
+            CloneDepth::Shallow,
+            Some(data[start..end].to_vec()),
+        )?;
         if transfer == ContentsTransfer::Moved {
             // https://dom.spec.whatwg.org/#concept-range-extract
             replace_character_data(
@@ -1701,7 +1708,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
         if Some(node) == reference {
             reference = read_document(&ctx, parent.document, |base| {
                 Ok(reference.and_then(|reference| {
-                    sibling(base, reference.node, true).map(|next| NodeId {
+                    sibling(base, reference.node, Sibling::Next).map(|next| NodeId {
                         document: parent.document,
                         node: next,
                     })

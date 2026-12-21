@@ -519,7 +519,7 @@ impl Agent {
             dial.partition_key,
             origin,
             wire.as_str(),
-            settings.credentials.includes(),
+            settings.credentials,
         );
         let now = self.clock.monotonic();
         let cached = self
@@ -1599,7 +1599,7 @@ fn cors_gate(
             dial.partition_key,
             &origin,
             response.final_url().as_str(),
-            dial.credentials_include(),
+            dial.cors.credentials,
         ));
     Err(NetError::RejectedRequest)
 }

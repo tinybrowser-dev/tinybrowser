@@ -58,7 +58,7 @@ use collections::{
 };
 pub(super) use document::{
     document_base_url_string, document_is_html, document_is_html_content, document_is_xml_document,
-    document_url_string, is_main_document,
+    document_name_case, document_url_string, is_main_document,
 };
 pub(super) use element_reference::{
     get_element_reference, get_element_reference_list, set_element_reference,
@@ -112,7 +112,7 @@ use blitz_dom::NodeData;
 use markup5ever::{LocalName, Namespace, Prefix, QualName};
 
 use crate::dom::TreeError;
-use crate::dom::tree::{NodeId, is_element, sibling};
+use crate::dom::tree::{NodeId, Sibling, is_element, sibling};
 
 use rquickjs::{
     Array, Class, Ctx, Exception, FromJs, Function, Object, Persistent, Result, Value,
@@ -2136,10 +2136,14 @@ pub(super) fn child_value<'js>(ctx: &Ctx<'js>, id: Option<NodeId>) -> Result<Val
     }
 }
 
-pub(super) fn sibling_value<'js>(ctx: &Ctx<'js>, id: NodeId, forward: bool) -> Result<Value<'js>> {
+pub(super) fn sibling_value<'js>(
+    ctx: &Ctx<'js>,
+    id: NodeId,
+    direction: Sibling,
+) -> Result<Value<'js>> {
     let world = world(ctx)?;
     let sibling = world.borrow().document(id).and_then(|parsed| {
-        sibling(&parsed.document.base, id.node, forward).map(|node| NodeId {
+        sibling(&parsed.document.base, id.node, direction).map(|node| NodeId {
             document: id.document,
             node,
         })
@@ -2151,7 +2155,7 @@ pub(super) fn sibling_value<'js>(ctx: &Ctx<'js>, id: NodeId, forward: bool) -> R
 pub(super) fn element_sibling_value<'js>(
     ctx: &Ctx<'js>,
     id: NodeId,
-    forward: bool,
+    direction: Sibling,
 ) -> Result<Value<'js>> {
     let world = world(ctx)?;
     let found = {
@@ -2160,12 +2164,12 @@ pub(super) fn element_sibling_value<'js>(
             return Ok(Value::new_null(ctx.clone()));
         };
         let base = &parsed.document.base;
-        let mut cursor = sibling(base, id.node, forward);
+        let mut cursor = sibling(base, id.node, direction);
         while let Some(next) = cursor {
             if is_element(&parsed.document.base, next) {
                 break;
             }
-            cursor = sibling(base, next, forward);
+            cursor = sibling(base, next, direction);
         }
         cursor.map(|node| NodeId {
             document: id.document,

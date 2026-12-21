@@ -6,7 +6,7 @@ use blitz_dom::NodeData;
 use crate::documents::JournalEntry;
 use crate::dom::TreeError;
 use crate::dom::tree::{
-    BlitzId, NodeId, attr, html_namespace, is_child_navigable_container, is_element,
+    BlitzId, NodeId, Sibling, attr, html_namespace, is_child_navigable_container, is_element,
     is_html_element, mathml_namespace, sibling, svg_namespace,
 };
 
@@ -325,7 +325,7 @@ pub fn insert_parsed(
         return;
     }
     if reference == Some(node) {
-        reference = sibling(&parsed.document.base, node.node, true).map(|next| NodeId {
+        reference = sibling(&parsed.document.base, node.node, Sibling::Next).map(|next| NodeId {
             document: node.document,
             node: next,
         });
@@ -802,10 +802,11 @@ pub fn move_parsed(parsed: &mut crate::Parsed, parent: NodeId, node: NodeId, tar
             next,
         });
     }
-    let added_previous = sibling(&parsed.document.base, node.node, false).map(|previous| NodeId {
-        document,
-        node: previous,
-    });
+    let added_previous =
+        sibling(&parsed.document.base, node.node, Sibling::Previous).map(|previous| NodeId {
+            document,
+            node: previous,
+        });
     parsed.document.record(JournalEntry::ChildList {
         target: parent,
         added: vec![node],
@@ -883,10 +884,11 @@ pub fn replace_parsed(
     if let Replacement::Node(node) = replacement
         && node == old
     {
-        let reference = sibling(&parsed.document.base, old.node, true).map(|next| NodeId {
-            document: old.document,
-            node: next,
-        });
+        let reference =
+            sibling(&parsed.document.base, old.node, Sibling::Next).map(|next| NodeId {
+                document: old.document,
+                node: next,
+            });
         unlink_journaled(parsed, node);
         place_journaled(parsed, parent, node, reference);
         return vec![node];
@@ -899,14 +901,15 @@ pub fn replace_parsed(
         old.node,
     )
     .0;
-    let mut reference = sibling(&parsed.document.base, old.node, true).map(|next| NodeId {
-        document: old.document,
-        node: next,
-    });
+    let mut reference =
+        sibling(&parsed.document.base, old.node, Sibling::Next).map(|next| NodeId {
+            document: old.document,
+            node: next,
+        });
     if let Replacement::Node(node) = replacement
         && reference == Some(node)
     {
-        reference = sibling(&parsed.document.base, node.node, true).map(|next| NodeId {
+        reference = sibling(&parsed.document.base, node.node, Sibling::Next).map(|next| NodeId {
             document: node.document,
             node: next,
         });

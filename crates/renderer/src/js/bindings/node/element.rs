@@ -2,7 +2,7 @@ use super::super::{
     AttrArgument, CollectionKind, JsNamedNodeMap, JsTokenList, LegacyNullString, NodeContext,
     NodeOrString, OptString, WebIdlString, active_world, after_attribute_change, attached_attr_id,
     attr_owner, attr_state, attr_wrapper, attribute_local_name, attribute_value, blur_node,
-    deref_weak, document_is_html_content, dom_string, element_click, fixup_focus_after_removal,
+    deref_weak, document_name_case, dom_string, element_click, fixup_focus_after_removal,
     focus_node, get_element_reference, get_element_reference_list, host, host_node_id,
     is_focusable, js_string_to_utf8, live_collection, make_weak, rect_object,
     remove_attribute_sync, schedule_mutation_delivery, set_attribute_node, set_attribute_sync,
@@ -27,8 +27,8 @@ use crate::dom::insertion::{
 };
 use crate::dom::serialization;
 use crate::dom::tree::{
-    BlitzId, NodeId, element_node_name, html_namespace, qualified_name, shadow_including_ancestors,
-    sibling,
+    BlitzId, NodeId, Sibling, element_node_name, html_namespace, qualified_name,
+    shadow_including_ancestors, sibling,
 };
 use crate::dom_string::DomString;
 
@@ -299,7 +299,7 @@ fn insertion_point(
             // https://dom.spec.whatwg.org/#concept-node-replace
             let reference = match position {
                 InsertPosition::Before => Some(target),
-                _ => sibling(base, target.node, true).map(|node| NodeId {
+                _ => sibling(base, target.node, Sibling::Next).map(|node| NodeId {
                     document: target.document,
                     node,
                 }),
@@ -2003,9 +2003,9 @@ impl JsNode {
 
     // https://dom.spec.whatwg.org/#dom-element-tagname
     pub(super) fn tag_name(&self, ctx: &Ctx<'_>) -> Result<String> {
-        let uppercase = document_is_html_content(ctx, self.handle.get().0);
+        let case = document_name_case(ctx, self.handle.get().0);
         with_node_data(ctx, self.handle.get().0, |data| match data {
-            Some(NodeData::Element(element)) => element_node_name(&element.name, uppercase),
+            Some(NodeData::Element(element)) => element_node_name(&element.name, case),
             _ => String::new(),
         })
     }
@@ -2796,10 +2796,11 @@ pub(super) fn insert_adjacent(
             let Some(parsed) = world.document(element) else {
                 return Err(Exception::throw_type(ctx, "no document"));
             };
-            let next = sibling(&parsed.document.base, element.node, true).map(|node| NodeId {
-                document: element.document,
-                node,
-            });
+            let next =
+                sibling(&parsed.document.base, element.node, Sibling::Next).map(|node| NodeId {
+                    document: element.document,
+                    node,
+                });
             (parent, next)
         }
         _ => {
@@ -3286,10 +3287,11 @@ impl JsNode {
         }
         unlink_journaled(&mut parsed, self.handle.get().0);
         if let Some(first) = added.first().copied() {
-            let previous = sibling(&parsed.document.base, first.node, false).map(|node| NodeId {
-                document: first.document,
-                node,
-            });
+            let previous =
+                sibling(&parsed.document.base, first.node, Sibling::Previous).map(|node| NodeId {
+                    document: first.document,
+                    node,
+                });
             if let Some(previous) = previous
                 && crate::dom::text::is_mergeable_text_node(&parsed.document.base, previous.node)
                 && crate::dom::text::is_mergeable_text_node(&parsed.document.base, first.node)
@@ -3316,10 +3318,11 @@ impl JsNode {
             }
         }
         if let Some(last) = added.last().copied() {
-            let next = sibling(&parsed.document.base, last.node, true).map(|node| NodeId {
-                document: last.document,
-                node,
-            });
+            let next =
+                sibling(&parsed.document.base, last.node, Sibling::Next).map(|node| NodeId {
+                    document: last.document,
+                    node,
+                });
             if let Some(next) = next
                 && crate::dom::text::is_mergeable_text_node(&parsed.document.base, next.node)
                 && crate::dom::text::is_mergeable_text_node(&parsed.document.base, last.node)
