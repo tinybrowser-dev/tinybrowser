@@ -133,6 +133,7 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
             url,
             replace,
             pending,
+            ..
         } => (
             main,
             Event::NavigationStarted(NavigationStart {
