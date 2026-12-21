@@ -11,7 +11,9 @@ use bidi_protocol::script::{
     ServiceWorkerRealmInfoType, SharedWorkerRealmInfo, SharedWorkerRealmInfoType, WindowRealmInfo,
     WindowRealmInfoType,
 };
-use browser::{FrameId, SerializedOrigin, TabHandle, TabId, UserContextId, WorkerStart};
+use browser::{
+    FrameId, SerializedOrigin, TabHandle, TabId, UserContextId, WorkerOwner, WorkerStart,
+};
 use tokio::sync::oneshot;
 
 use crate::bidi::BidiState;
@@ -267,16 +269,17 @@ impl RealmRegistry {
             };
         }
         // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set — a nested worker's document is the one that created its parent worker, which the engine reports as this event's document.
-        let (owner_realm, owner) = if let Some(raw) = started.owner.as_worker() {
-            (
+        let (owner_realm, owner) = match started.owner {
+            WorkerOwner::Worker(raw) => (
                 None,
                 self.workers
                     .get(&(tab, raw))
                     .map(|parent| parent.id.clone()),
-            )
-        } else {
-            let (id, created) = self.window(tab, started.owner);
-            (created.then_some((started.owner, id.clone())), Some(id))
+            ),
+            WorkerOwner::Document(doc) => {
+                let (id, created) = self.window(tab, doc);
+                (created.then_some((doc, id.clone())), Some(id))
+            }
         };
         let realm = WorkerRealm {
             id: self.fresh_id(),
@@ -857,7 +860,7 @@ mod tests {
         assert!(reg.watch(&top, 5).is_none());
     }
 
-    fn started(worker: u64, owner: FrameId, shared: bool) -> WorkerStart {
+    fn started(worker: u64, owner: WorkerOwner, shared: bool) -> WorkerStart {
         WorkerStart {
             worker,
             owner,
@@ -872,7 +875,11 @@ mod tests {
         let mut reg = RealmRegistry::default();
         let (window, _) = reg.window(tab, FrameId::MAIN);
         let outer = reg
-            .add_worker(tab, FrameId::MAIN, started(1, FrameId::MAIN, false))
+            .add_worker(
+                tab,
+                FrameId::MAIN,
+                started(1, WorkerOwner::Document(FrameId::MAIN), false),
+            )
             .info
             .expect("a dedicated worker realm");
         assert_eq!(realm_type(&outer), RealmType::DedicatedWorker);
@@ -882,12 +889,20 @@ mod tests {
         assert_eq!(dedicated.origin, "https://example.test/w1.js");
         assert_eq!(owner(&outer), Some(window.as_str()));
         let nested = reg
-            .add_worker(tab, FrameId::MAIN, started(2, FrameId::worker(1), false))
+            .add_worker(
+                tab,
+                FrameId::MAIN,
+                started(2, WorkerOwner::Worker(1), false),
+            )
             .info
             .expect("a nested dedicated worker realm");
         assert_eq!(owner(&nested), Some(realm_id(&outer)));
         let shared = reg
-            .add_worker(tab, FrameId::MAIN, started(3, FrameId::MAIN, true))
+            .add_worker(
+                tab,
+                FrameId::MAIN,
+                started(3, WorkerOwner::Document(FrameId::MAIN), true),
+            )
             .info
             .expect("a shared worker realm");
         assert_eq!(realm_type(&shared), RealmType::SharedWorker);
@@ -914,13 +929,13 @@ mod tests {
         let tab = TabId::new(11);
         let frame = FrameId::new(4);
         let mut reg = RealmRegistry::default();
-        let added = reg.add_worker(tab, frame, started(1, frame, false));
+        let added = reg.add_worker(tab, frame, started(1, WorkerOwner::Document(frame), false));
         let (owner_frame, window) = added.owner_realm.expect("the document's realm");
         assert_eq!(owner_frame, frame);
         assert_eq!(reg.window(tab, frame), (window.clone(), false));
         let info = added.info.expect("a dedicated worker realm");
         assert_eq!(owner(&info), Some(window.as_str()));
-        let orphan = reg.add_worker(tab, frame, started(2, FrameId::worker(99), false));
+        let orphan = reg.add_worker(tab, frame, started(2, WorkerOwner::Worker(99), false));
         assert!(
             orphan.info.is_none(),
             "a dedicated worker realm without an owner realm has no realm info"
@@ -937,14 +952,18 @@ mod tests {
         let (inner, _) = reg.window(tab, child);
         let realm_of = |info: RealmInfo| realm_id(&info).to_owned();
         let in_child = realm_of(
-            reg.add_worker(tab, child, started(1, child, false))
+            reg.add_worker(tab, child, started(1, WorkerOwner::Document(child), false))
                 .info
                 .expect("a dedicated worker realm"),
         );
         let in_top = realm_of(
-            reg.add_worker(tab, FrameId::MAIN, started(2, FrameId::MAIN, false))
-                .info
-                .expect("a dedicated worker realm"),
+            reg.add_worker(
+                tab,
+                FrameId::MAIN,
+                started(2, WorkerOwner::Document(FrameId::MAIN), false),
+            )
+            .info
+            .expect("a dedicated worker realm"),
         );
         assert_eq!(reg.remove_frame(tab, child), vec![in_child, inner]);
         assert_eq!(reg.remove_tab(tab), vec![in_top, top]);
@@ -960,7 +979,11 @@ mod tests {
         let (creator_window, _) = reg.window(tab, creator);
         let _ = reg.window(tab, user);
         let shared = reg
-            .add_worker(tab, creator, started(1, creator, true))
+            .add_worker(
+                tab,
+                creator,
+                started(1, WorkerOwner::Document(creator), true),
+            )
             .info
             .expect("a shared worker realm");
         let realm = realm_id(&shared).to_owned();
@@ -982,7 +1005,11 @@ mod tests {
         let mut reg = RealmRegistry::default();
         let _ = reg.window(tab, FrameId::MAIN);
         let worker = reg
-            .add_worker(tab, FrameId::MAIN, started(1, FrameId::MAIN, false))
+            .add_worker(
+                tab,
+                FrameId::MAIN,
+                started(1, WorkerOwner::Document(FrameId::MAIN), false),
+            )
             .info
             .expect("a dedicated worker realm");
         let realm = realm_id(&worker);

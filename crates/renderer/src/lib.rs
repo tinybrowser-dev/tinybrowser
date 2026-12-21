@@ -78,7 +78,7 @@ pub use protocol::{
     ServiceWorkerHost, ServiceWorkerOutcome, StackFrame, StorageChange, StorageError, StorageHost,
     StorageKey, StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone,
     TimerId, UnloadCheck, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest,
-    WebSocketPayload, WebSocketTarget, WindowId, WorkerStart,
+    WebSocketPayload, WebSocketTarget, WindowId, WorkerOwner, WorkerStart,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;
