@@ -154,6 +154,12 @@ fn a_form_post_see_other_hands_off_a_cross_site_redirect() {
         secret.starts_with("GET /secret"),
         "the 303 hands the cross-site hop off as a bodyless GET: {secret}"
     );
+    assert!(
+        secret
+            .to_ascii_lowercase()
+            .contains(&format!("referer: http://localhost:{}/\r\n", origin.port())),
+        "the handed-off GET must preserve the form page referrer: {secret}"
+    );
     let href = poll_until("the loopback document", || {
         let href = evaluate(&mut client, &session, "location.href");
         (href == json!(local_url)).then_some(href)

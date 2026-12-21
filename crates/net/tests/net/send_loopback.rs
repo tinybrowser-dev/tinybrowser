@@ -510,6 +510,74 @@ async fn cross_origin_redirect_drops_caller_forbidden_headers() {
     landing.assert_clean();
 }
 
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+#[tokio::test]
+async fn redirect_status_decides_the_method_and_body_of_the_next_hop() {
+    let cases = [
+        (301, Method::POST, "GET", false),
+        (302, Method::POST, "GET", false),
+        (303, Method::POST, "GET", false),
+        (303, Method::PUT, "GET", false),
+        (303, Method::DELETE, "GET", false),
+        (301, Method::PUT, "PUT", true),
+        (302, Method::DELETE, "DELETE", true),
+        (307, Method::POST, "POST", true),
+        (308, Method::POST, "POST", true),
+        (303, Method::HEAD, "HEAD", false),
+    ];
+    for (status, method, next_method, body_survives) in cases {
+        let landing = scripted([canned_ok(&[], b"landed")]);
+        let first = scripted([canned_redirect(status, landing.url("/landed").as_str())]);
+        let mut request = loopback_request(method.clone(), first.url("/start"));
+        if method != Method::HEAD {
+            request
+                .headers
+                .append("Content-Type", "text/plain")
+                .expect("content-type");
+            request.body = Some(b"field=1".to_vec());
+        }
+        let response = default_agent()
+            .send(request)
+            .await
+            .expect("redirect completes");
+        assert_eq!(response.status(), 200, "status={status} method={method}");
+        let landed = landing.requests();
+        assert_eq!(landed.len(), 1, "status={status} method={method}");
+        assert_eq!(
+            landed[0].method, next_method,
+            "status={status} method={method}"
+        );
+        if body_survives {
+            assert_eq!(
+                landed[0].body, b"field=1",
+                "status={status} method={method}"
+            );
+            assert_eq!(
+                landed[0].header("content-type"),
+                Some("text/plain"),
+                "status={status} method={method}"
+            );
+        } else {
+            assert!(
+                landed[0].body.is_empty(),
+                "status={status} method={method}: body must be dropped"
+            );
+            assert_eq!(
+                landed[0].header("content-type"),
+                None,
+                "status={status} method={method}: content-type must be dropped"
+            );
+            assert!(
+                matches!(landed[0].header("content-length"), None | Some("0")),
+                "status={status} method={method}: unexpected content-length {:?}",
+                landed[0].header("content-length")
+            );
+        }
+        first.assert_clean();
+        landing.assert_clean();
+    }
+}
+
 #[tokio::test]
 async fn connect_proxy_routes_https_and_reports_denials() {
     let proxy = TestServer::start(|connection| {
@@ -1318,6 +1386,99 @@ async fn socks5_proxy_rules_route_plain_http_through_the_proxy() {
     assert!(line.starts_with("GET /path "), "{line}");
 }
 
+// https://www.openssh.com/txt/socks4.protocol
+fn socks4_server() -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<(String, u16, String)>,
+) {
+    use std::io::Write as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("socks4 listener");
+    let addr = listener.local_addr().expect("socks4 addr");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("socks4 accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut head = [0u8; 8];
+        stream.read_exact(&mut head).expect("request head");
+        assert_eq!(head[0], 4, "SOCKS version");
+        assert_eq!(head[1], 1, "CONNECT command");
+        let port = u16::from_be_bytes([head[2], head[3]]);
+        let ip = [head[4], head[5], head[6], head[7]];
+        let read_cstr = |stream: &mut std::net::TcpStream| {
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).expect("cstr byte");
+                if byte[0] == 0 {
+                    break;
+                }
+                buf.push(byte[0]);
+            }
+            String::from_utf8(buf).expect("utf8 cstr")
+        };
+        let _userid = read_cstr(&mut stream);
+        let host = if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 {
+            read_cstr(&mut stream)
+        } else {
+            std::net::Ipv4Addr::from(ip).to_string()
+        };
+        stream
+            .write_all(&[0, 90, 0, 0, 0, 0, 0, 0])
+            .expect("socks4 reply");
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).expect("http request");
+            assert_ne!(n, 0, "closed before the request head");
+            request.extend_from_slice(&chunk[..n]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("response");
+        let line = String::from_utf8_lossy(&request)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        (host, port, line)
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn socks4_proxy_rules_route_plain_http_through_the_proxy() {
+    let (addr, server) = socks4_server();
+    let rules = net::ProxyRules {
+        socks: Some(
+            net::SocksProxy::new(&addr.to_string(), net::SocksVersion::V4).expect("socks4 proxy"),
+        ),
+        ..net::ProxyRules::default()
+    };
+    let response = Agent::new(
+        AgentOptions {
+            timeout_global: Some(OBSERVE_TIMEOUT),
+            ..AgentOptions::default()
+        },
+        &NativeOptions {
+            proxy: net::ProxyConfig::Rules(Box::new(rules)),
+            ..NativeOptions::default()
+        },
+    )
+    .send(loopback_request(
+        Method::GET,
+        url::Url::parse("http://127.0.0.1:80/v4path").expect("http"),
+    ))
+    .await
+    .expect("request through SOCKS4");
+    assert_eq!(response.status(), 200);
+    let (host, port, line) = server.join().expect("socks4 server");
+    assert_eq!(host, "127.0.0.1");
+    assert_eq!(port, 80, "plain http defaults to port 80");
+    assert!(line.starts_with("GET /v4path "), "{line}");
+}
+
 #[tokio::test]
 async fn no_proxy_hosts_bypass_the_proxy_rules() {
     let server = scripted([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()]);
@@ -1342,6 +1503,33 @@ async fn no_proxy_hosts_bypass_the_proxy_rules() {
     .send(loopback_request(Method::GET, server.url("/")))
     .await
     .expect("noProxy host goes direct");
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn no_proxy_star_bypasses_every_host() {
+    let server = scripted([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()]);
+    let closed = TcpListener::bind("127.0.0.1:0").expect("closed port");
+    let unused = closed.local_addr().expect("closed addr");
+    drop(closed);
+    let rules = net::ProxyRules {
+        http: Some(format!("http://{unused}").parse::<Proxy>().expect("proxy")),
+        bypass: vec!["*".into()],
+        ..net::ProxyRules::default()
+    };
+    let response = Agent::new(
+        AgentOptions {
+            timeout_global: Some(OBSERVE_TIMEOUT),
+            ..AgentOptions::default()
+        },
+        &NativeOptions {
+            proxy: net::ProxyConfig::Rules(Box::new(rules)),
+            ..NativeOptions::default()
+        },
+    )
+    .send(loopback_request(Method::GET, server.url("/")))
+    .await
+    .expect("wildcard noProxy host goes direct");
     assert_eq!(response.status(), 200);
 }
 
@@ -1373,4 +1561,21 @@ async fn cookie_header_override_replaces_the_store_cookies_on_the_first_hop() {
     assert_eq!(requests[1].header("cookie"), None);
     assert_eq!(requests[2].header("cookie"), Some("sent=2"));
     assert_eq!(requests[3].header("cookie"), Some("stored=1"));
+}
+
+// https://www.rfc-editor.org/rfc/rfc9110#section-5.5
+#[tokio::test]
+async fn cookie_header_override_with_a_line_break_is_rejected_before_the_wire() {
+    let server = scripted([canned_ok(&[], b"must not arrive")]);
+    let mut request = loopback_request(Method::GET, server.url("/"));
+    request.cookie_header = Some("a=1\r\nX-Injected: 1".to_owned());
+    assert!(
+        matches!(
+            default_agent().send(request).await,
+            Err(NetError::RejectedRequest)
+        ),
+        "a cookie override containing CRLF must fail before dialing"
+    );
+    assert_eq!(server.requests().len(), 0);
+    server.assert_clean();
 }

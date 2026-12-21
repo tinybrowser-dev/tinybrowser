@@ -5236,4 +5236,297 @@ mod tests {
             "a blob: claim names the creator's site, so another site is refused"
         );
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[derive(Clone)]
+    struct RecordedHandoff {
+        url: String,
+        referer: Option<String>,
+        fetch_user: Option<String>,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    struct HandoffTransport {
+        seen: Arc<Mutex<Vec<RecordedHandoff>>>,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl net::Transport for HandoffTransport {
+        fn exchange(
+            &self,
+            request: net::WireRequest,
+            _budget: net::HopBudget,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<net::WireResponse, net::NetError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let seen = Arc::clone(&self.seen);
+            Box::pin(async move {
+                let url = request.url.as_str().to_owned();
+                let referer = request
+                    .headers
+                    .get("referer")
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+                let fetch_user = request
+                    .headers
+                    .get("sec-fetch-user")
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(RecordedHandoff {
+                        url: url.clone(),
+                        referer,
+                        fetch_user,
+                    });
+                let mut headers = net::HeaderMap::new();
+                if url == "https://site.test/login" {
+                    headers
+                        .append("location", "https://other.test/landed")
+                        .expect("location");
+                    return Ok(net::WireResponse {
+                        status: 303,
+                        headers,
+                        body: net::buffered_body(bytes::Bytes::new()),
+                        http2: false,
+                        address_space: net::AddressSpace::Public,
+                    });
+                }
+                headers
+                    .append("content-type", "text/html")
+                    .expect("content-type");
+                Ok(net::WireResponse {
+                    status: 200,
+                    headers,
+                    body: net::buffered_body(bytes::Bytes::from_static(
+                        b"<!doctype html><p>landed</p>",
+                    )),
+                    http2: false,
+                    address_space: net::AddressSpace::Public,
+                })
+            })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<net::WireWebSocket, net::NetError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err(net::NetError::RejectedRequest) })
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn handoff_dial_request() -> Box<renderer::DialRequest> {
+        let login_url = Url::parse("https://site.test/login").expect("login url");
+        let form_url = Url::parse("https://site.test/form").expect("form url");
+        Box::new(renderer::DialRequest {
+            policy: renderer::RequestPolicy::FrameLoad,
+            url: login_url,
+            frame: Some(FrameId::MAIN),
+            initiator: renderer::SerializedOrigin::parse("https://site.test").expect("origin"),
+            delivery: renderer::BodyDelivery::Buffer,
+            user_prompts: true,
+            method: net::Method::POST,
+            body: b"field=1".to_vec(),
+            content_type: Some("text/plain".to_owned()),
+            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+            referrer: renderer::ReferrerRequest::Client { url: form_url },
+            timeout: net::RequestTimeout::PageDefault,
+            csp: None,
+            keepalive: false,
+            body_len: Some(7),
+            integrity: None,
+            cache: renderer::RequestCache::Default,
+            referrer_policy: net::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+            cookie_policy: net::SameSiteCookiePolicy::All,
+            partition_key: None,
+            destination: net::Destination::Document {
+                user_activated: true,
+            },
+            cookie_header: None,
+            origin_tainted: false,
+            initiator_type: None,
+            image_initiator: net::ImageInitiator::default(),
+            header_modifications: Vec::new(),
+            required_csp: None,
+            ancestor_restricts_mixed_content: None,
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn handoff_fixture() -> (
+        crate::Browser,
+        crate::actor::TabHandle,
+        crate::network::TabNetworkHandle,
+        Arc<Mutex<Vec<RecordedHandoff>>>,
+    ) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_transport = Arc::clone(&seen);
+        let browser = crate::Browser::new(crate::BrowserOptions {
+            config: crate::BrowserConfig {
+                profile: crate::Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: crate::RendererCallPolicy::default(),
+                ..crate::BrowserConfig::default()
+            },
+            persistence: crate::ProfilePersistence::Memory,
+            transport: crate::TransportConfig::Custom(Arc::new(move || {
+                Arc::new(HandoffTransport {
+                    seen: Arc::clone(&seen_for_transport),
+                }) as Arc<dyn net::Transport>
+            })),
+            carrier: Arc::new(crate::EmbeddedCarrier::new()),
+            permission_request: None,
+            extension_test: false,
+        })
+        .expect("browser opens");
+        let user_context = crate::UserContextId::default_context();
+        let tab = browser
+            .handle()
+            .create_tab(&user_context)
+            .await
+            .expect("tab");
+        let dial_transport: Arc<dyn net::Transport> = Arc::new(HandoffTransport {
+            seen: Arc::clone(&seen),
+        });
+        let extensions = Arc::new(
+            crate::extension::ExtensionRegistry::open(
+                Arc::new(crate::profile::store::MemoryProfileStorage),
+                net::Agent::with_transport(
+                    net::AgentOptions::default(),
+                    Arc::clone(&dial_transport),
+                ),
+            )
+            .expect("extension registry"),
+        );
+        let network = crate::network::NetworkContext::new(
+            net::AgentOptions::default(),
+            dial_transport,
+            Arc::new(crate::intercept::NetworkBroker::new()),
+            user_context,
+            Arc::new(crate::context::ContextEmulation::default()),
+            extensions,
+        )
+        .tab_handle();
+        (browser, tab, network, seen)
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stale_cross_site_redirect_is_not_handed_off() {
+        let (browser, tab, network, seen) = handoff_fixture().await;
+        let login_url = Url::parse("https://site.test/login").expect("login url");
+        let form_url = Url::parse("https://site.test/form").expect("form url");
+        let site = crate::site::Site::for_url(&login_url).expect("site");
+        let (releases_tx, _releases_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stale_request = handoff_dial_request();
+        let refused = Arc::new(Mutex::new(None));
+        let redirect = super::main_frame_redirect_gate(&site, &stale_request, &refused);
+        let (_kill_tx, kill_rx) = watch::channel(false);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let stale_task = super::DialTask {
+            network,
+            request: stale_request,
+            initiator: form_url.origin(),
+            initiator_space: net::AddressSpace::Public,
+            assignment: crate::wire::RendererAssignmentId::new(1),
+            redirect,
+            refused,
+            kill: kill_rx,
+            cancel: cancel_rx,
+            registry: Arc::new(crate::assignment::AssignmentRegistry::new(releases_tx)),
+            tabs: TabRegistry::new(),
+            browser: browser.handle().clone(),
+            site,
+            tab_id: Some(tab.id()),
+        };
+        assert!(matches!(
+            stale_task.run().await,
+            Err(renderer::DialFailure::Cancelled)
+        ));
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let _ = tab.viewport().await;
+        let stale_landed = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|entry| entry.url == "https://other.test/landed");
+        assert!(
+            !stale_landed,
+            "a released assignment's cross-site redirect must not navigate the tab"
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn refuse_cross_site_preserves_referrer_and_user_activation() {
+        let (browser, tab, network, seen) = handoff_fixture().await;
+        let login_url = Url::parse("https://site.test/login").expect("login url");
+        let form_url = Url::parse("https://site.test/form").expect("form url");
+        let landed_url = Url::parse("https://other.test/landed").expect("landed url");
+        let site = crate::site::Site::for_url(&login_url).expect("site");
+        let (releases_tx, _releases_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_kill_tx, kill_rx) = watch::channel(false);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let live_task = super::DialTask {
+            network,
+            request: handoff_dial_request(),
+            initiator: form_url.origin(),
+            initiator_space: net::AddressSpace::Public,
+            assignment: crate::wire::RendererAssignmentId::new(2),
+            redirect: None,
+            refused: Arc::new(Mutex::new(None)),
+            kill: kill_rx,
+            cancel: cancel_rx,
+            registry: Arc::new(crate::assignment::AssignmentRegistry::new(releases_tx)),
+            tabs: TabRegistry::new(),
+            browser: browser.handle().clone(),
+            site,
+            tab_id: Some(tab.id()),
+        };
+        assert!(matches!(
+            live_task.refuse_cross_site(
+                landed_url.clone(),
+                303,
+                &Err(renderer::DialFailure::Cancelled),
+            ),
+            Err(renderer::DialFailure::Cancelled)
+        ));
+        let handed_off = test_support::wait_until_async(
+            "cross-site redirect handoff request",
+            Duration::from_secs(5),
+            async || {
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .find(|entry| entry.url == landed_url.as_str())
+                    .cloned()
+            },
+        )
+        .await;
+        assert_eq!(
+            handed_off.referer.as_deref(),
+            Some("https://site.test/"),
+            "cross-site redirect handoff must preserve the initiator referrer"
+        );
+        assert_eq!(
+            handed_off.fetch_user.as_deref(),
+            Some("?1"),
+            "user-activated cross-site redirect handoff must preserve Sec-Fetch-User: ?1"
+        );
+    }
 }

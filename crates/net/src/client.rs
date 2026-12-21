@@ -2838,6 +2838,29 @@ mod cookie_response_tests {
     use super::{Agent, AgentOptions, Method, NativeOptions, Request, Url};
     use crate::cors::{CorsSettings, CredentialsMode, RedirectMode, RequestMode};
 
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    #[test]
+    fn redirect_to_bodyless_get_matches_fetch_table() {
+        let methods = [
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+        ];
+        for status in 300..=308u16 {
+            for method in &methods {
+                let expected = (matches!(status, 301 | 302) && method == &Method::POST)
+                    || (status == 303 && method != &Method::GET && method != &Method::HEAD);
+                assert_eq!(
+                    super::redirect_to_bodyless_get(status, method),
+                    expected,
+                    "status={status} method={method}"
+                );
+            }
+        }
+    }
+
     fn agent() -> Agent {
         Agent::new(AgentOptions::default(), &NativeOptions::default())
     }
