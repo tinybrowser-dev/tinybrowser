@@ -2484,7 +2484,7 @@ impl Tab {
 
     // https://fetch.spec.whatwg.org/#data-url-processor
     // https://w3c.github.io/FileAPI/#blob-url-resolve
-    fn take_data_navigation(&mut self) -> Option<(NavigableUrl, bool)> {
+    fn take_data_navigation(&mut self) -> Option<(NavigationId, NavigableUrl, bool)> {
         let local = self.nav.as_ref().is_some_and(|nav| {
             !nav.submitted
                 && (matches!(nav.url.scheme(), "data" | "blob")
@@ -2493,14 +2493,14 @@ impl Tab {
         if !local {
             return None;
         }
-        self.nav.take().map(|nav| (nav.url, nav.began))
+        self.nav.take().map(|nav| (nav.id, nav.url, nav.began))
     }
 
-    async fn run_data_navigation(&mut self, url: NavigableUrl, began: bool) {
+    async fn run_data_navigation(&mut self, nav_id: NavigationId, url: NavigableUrl, began: bool) {
+        self.committing_nav = Some(nav_id);
         if !began {
-            let navigation = NavigationId::mint();
             self.record_event(TabEvent::NavigationBegan {
-                navigation,
+                navigation: nav_id,
                 frame: FrameId::MAIN,
                 url: url.to_string(),
             })
@@ -2516,6 +2516,7 @@ impl Tab {
             TabEvent::NavigationFailed(NavigationFailure::Failed)
         })
         .await;
+        self.committing_nav = None;
     }
 
     fn decode_local_navigation(
@@ -4323,8 +4324,8 @@ async fn coordinator_loop(
     let mut waiters = Vec::new();
     let mut delivery_rx = Some(delivery_rx);
     loop {
-        if let Some((url, began)) = tab.take_data_navigation() {
-            tab.run_data_navigation(url, began).await;
+        if let Some((nav_id, url, began)) = tab.take_data_navigation() {
+            tab.run_data_navigation(nav_id, url, began).await;
             continue;
         }
         tab.launch_navigation().await;
