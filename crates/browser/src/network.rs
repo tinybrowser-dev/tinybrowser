@@ -2529,13 +2529,14 @@ impl NavResponse {
         let headers = net_head.headers().to_vec();
         let address_space = net_head.address_space();
         let (status, final_url, content_type, http_headers) = net_head.into_http_parts();
-        let head = renderer::ResponseHead::http(
+        let mut head = renderer::ResponseHead::http(
             status,
             final_url.clone(),
             content_type,
             &http_headers,
             address_space,
         );
+        head.referrer = response.referrer().cloned();
         Self {
             status,
             status_text,
@@ -2572,6 +2573,7 @@ impl NavResponse {
         if let Some(next) = headers {
             self.headers = next;
         }
+        let referrer = self.head.referrer.take();
         self.head = renderer::ResponseHead::http(
             self.status,
             self.final_url.clone(),
@@ -2579,6 +2581,7 @@ impl NavResponse {
             &self.headers,
             self.address_space,
         );
+        self.head.referrer = referrer;
     }
 }
 
