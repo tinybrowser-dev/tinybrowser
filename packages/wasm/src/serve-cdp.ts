@@ -13,13 +13,14 @@ import type * as Scope from "effect/Scope";
 import type { TinyBrowser } from "./driver.js";
 import type { CdpCoreAdapter } from "./protocol.js";
 import {
+  guardedRoute,
   isWebSocketUpgrade,
   jsonResponse,
   methodNotAllowed,
-  protocolRejection,
   serverAddress,
   textResponse,
 } from "./serve-request.js";
+import type { GuardedHandler } from "./serve-request.js";
 import { makeServeSink, offerServeFrame, pumpServeSocket } from "./serve-socket.js";
 import type { ServeSink } from "./serve-socket.js";
 import { stepLoop } from "./step-loop.js";
@@ -37,14 +38,6 @@ interface CdpRouteState {
   readonly wake: () => void;
 }
 
-type CdpHandler = (
-  request: HttpServerRequest.HttpServerRequest,
-) => Effect.Effect<
-  Response.HttpServerResponse,
-  never,
-  HttpServerRequest.HttpServerRequest | HttpRouter.RouteContext | Scope.Scope
->;
-
 function isPageTarget(raw: string): boolean {
   if (!PAGE_TARGET.test(raw)) return false;
   const digits = raw.startsWith("+") ? raw.slice(1) : raw;
@@ -52,18 +45,8 @@ function isPageTarget(raw: string): boolean {
   return BigInt(raw) <= 0xffff_ffff_ffff_ffffn;
 }
 
-function guarded(handler: CdpHandler): CdpHandler {
+function endpoint(state: CdpRouteState, value: () => unknown): GuardedHandler {
   return (request) => {
-    const rejection = protocolRejection(request);
-    if (rejection !== null) {
-      return Effect.succeed(textResponse(rejection.status, rejection.message));
-    }
-    return handler(request);
-  };
-}
-
-function endpoint(state: CdpRouteState, value: () => unknown): CdpHandler {
-  return guarded((request) => {
     if (isWebSocketUpgrade(request)) {
       return Effect.succeed(textResponse(400, "not a websocket request"));
     }
@@ -77,7 +60,7 @@ function endpoint(state: CdpRouteState, value: () => unknown): CdpHandler {
       return Effect.succeed(textResponse(500, "internal server error"));
     }
     return Effect.succeed(jsonResponse(200, body));
-  });
+  };
 }
 
 function serveSession(
@@ -100,12 +83,8 @@ function serveSession(
   });
 }
 
-function upgradeRoute(state: CdpRouteState): CdpHandler {
+function upgradeRoute(state: CdpRouteState): GuardedHandler {
   return (request) => {
-    const rejection = protocolRejection(request);
-    if (rejection !== null) {
-      return Effect.succeed(textResponse(rejection.status, rejection.message));
-    }
     if (!isWebSocketUpgrade(request)) {
       return Effect.succeed(textResponse(400, "not a websocket request"));
     }
@@ -158,8 +137,8 @@ function plainPage(
   return textResponse(400, "not a websocket request");
 }
 
-function pageRoute(state: CdpRouteState): CdpHandler {
-  return guarded((request) =>
+function pageRoute(state: CdpRouteState): GuardedHandler {
+  return (request) =>
     Effect.flatMap(HttpRouter.params, (params) => {
       const target = params["target"];
       if (target === undefined) {
@@ -172,39 +151,30 @@ function pageRoute(state: CdpRouteState): CdpHandler {
         return Effect.succeed(textResponse(400, "invalid page target"));
       }
       return openSession(state, request, target);
-    }),
-  );
+    });
 }
 
 function routes(state: CdpRouteState): ReadonlyArray<HttpRouter.Route> {
   return [
-    HttpRouter.route(
-      "*",
+    guardedRoute(
       "/json",
       endpoint(state, () => state.core.httpList(state.authority)),
     ),
-    HttpRouter.route(
-      "*",
+    guardedRoute(
       "/json/list",
       endpoint(state, () => state.core.httpList(state.authority)),
     ),
-    HttpRouter.route(
-      "*",
+    guardedRoute(
       "/json/version",
       endpoint(state, () => state.core.httpVersion(state.authority)),
     ),
-    HttpRouter.route(
-      "*",
+    guardedRoute(
       "/json/protocol",
       endpoint(state, () => state.core.httpProtocol()),
     ),
-    HttpRouter.route("*", "/devtools/browser", upgradeRoute(state)),
-    HttpRouter.route("*", "/devtools/page/:target", pageRoute(state)),
-    HttpRouter.route(
-      "*",
-      "/*",
-      guarded(() => Effect.succeed(textResponse(404, "not found"))),
-    ),
+    guardedRoute("/devtools/browser", upgradeRoute(state)),
+    guardedRoute("/devtools/page/:target", pageRoute(state)),
+    guardedRoute("/*", () => Effect.succeed(textResponse(404, "not found"))),
   ];
 }
 

@@ -1,0 +1,16 @@
+id: ts-http-route-through-loopback-guard
+language: Ts
+severity: error
+message: An HTTP route built outside guardedRoute skips the loopback Host, Origin, and Sec-Fetch-* guard, so a web page can drive the protocol server.
+note: Build every protocol route with guardedRoute from packages/wasm/src/serve-request.ts.
+files:
+  - packages/*/src/**/*.ts
+ignores:
+  - packages/wasm/src/serve-request.ts
+metadata:
+  ignore-reasons:
+    packages/wasm/src/serve-request.ts: "guardedRoute wraps HttpRouter.route with the loopback guard"
+rule:
+  any:
+    - pattern: HttpRouter.route($$$ARGS)
+    - pattern: HttpRouter.add($$$ARGS)

@@ -1,0 +1,9 @@
+id: rust-http-serve-through-server-crate
+valid:
+  - |
+    let result = server::serve(listener, shutdown, router.clone(), serve_request).await;
+invalid:
+  - |
+    let conn = auto.serve_connection_with_upgrades(TokioIo::new(stream), service);
+  - |
+    let conn = http1::Builder::new().serve_connection(io, service);

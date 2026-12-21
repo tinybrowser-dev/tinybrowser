@@ -6,7 +6,7 @@ use ::extensions::{
 };
 
 use crate::actor::TabId;
-use crate::browser::{BrowserHandle, TabRegistry};
+use crate::browser::{BrowserServices, TabRegistry};
 use crate::context::UserContextId;
 use crate::extension::{ExtensionApi, ExtensionApiReplyExt, ExtensionCaller};
 
@@ -15,7 +15,7 @@ use super::tabs::resolve_url;
 // https://developer.chrome.com/docs/extensions/reference/api/windows — the embedder owns one window per user context and has no on-screen frame, so window ids come from the tab registry rather than a second map.
 pub(crate) struct WindowsService<'a> {
     pub(crate) registry: &'a TabRegistry,
-    pub(crate) browser: &'a BrowserHandle,
+    pub(crate) browser: &'a BrowserServices,
     pub(crate) api: &'a Arc<ExtensionApi>,
 }
 

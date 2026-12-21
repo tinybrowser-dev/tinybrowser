@@ -1087,6 +1087,7 @@ mod tests {
 
                 handle
                     .register_font(FALLBACK_FONT.to_vec())
+                    .await
                     .expect("the browser registers a fallback font");
                 browser.close().await.expect("browser closes");
             },

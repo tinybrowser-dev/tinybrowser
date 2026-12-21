@@ -9,14 +9,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use url::Url;
 
 use crate::actor::{TabHandle, TabId};
-use crate::browser::{BrowserHandle, RegistryError, TabRegistry, TabSnapshot};
+use crate::browser::{BrowserServices, RegistryError, TabRegistry, TabSnapshot};
 use crate::context::UserContextId;
 use crate::extension::{ExtensionApi, ExtensionApiReplyExt, ExtensionCaller, extension_url};
 
 // https://developer.chrome.com/docs/extensions/reference/api/tabs — the tab service owns the browser operations; the extension layer owns the protocol types and the per-extension redaction.
 pub(crate) struct TabsService<'a> {
     pub(crate) registry: &'a TabRegistry,
-    pub(crate) browser: &'a BrowserHandle,
+    pub(crate) browser: &'a BrowserServices,
     pub(crate) api: &'a Arc<ExtensionApi>,
 }
 

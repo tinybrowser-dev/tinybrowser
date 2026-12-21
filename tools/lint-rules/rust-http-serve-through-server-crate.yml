@@ -1,0 +1,17 @@
+id: rust-http-serve-through-server-crate
+language: Rust
+severity: error
+message: An HTTP connection served outside server::serve skips the loopback Host, Origin, and Sec-Fetch-* guard, so a web page can drive the protocol server.
+note: Serve every protocol endpoint through server::serve in crates/server, which applies LoopbackGuard before the handler runs.
+files:
+  - crates/**/*.rs
+  - src/**/*.rs
+ignores:
+  - crates/server/src/lib.rs
+metadata:
+  ignore-reasons:
+    crates/server/src/lib.rs: "server::serve owns the hyper connection and applies LoopbackGuard to every request"
+rule:
+  any:
+    - pattern: $BUILDER.serve_connection($$$ARGS)
+    - pattern: $BUILDER.serve_connection_with_upgrades($$$ARGS)

@@ -209,25 +209,6 @@ async fn serve_request(
     shutdown: Shutdown,
     sockets: &SocketTasks,
 ) -> Response {
-    if !server::is_loopback_host(&request) {
-        return with_no_cache(server::text(
-            StatusCode::FORBIDDEN,
-            "non-loopback Host header rejected",
-        ));
-    }
-    if server::has_origin(&request) {
-        return with_no_cache(server::text(
-            StatusCode::FORBIDDEN,
-            "Origin header rejected",
-        ));
-    }
-    if server::has_browser_fetch_metadata(&request) {
-        return with_no_cache(server::text(
-            StatusCode::FORBIDDEN,
-            "Sec-Fetch-* header rejected",
-        ));
-    }
-
     // https://w3c.github.io/webdriver-bidi/#transport
     if server::ws::is_upgrade_request(&request) {
         let path = request.uri().path().to_owned();

@@ -4,8 +4,8 @@ pub(crate) use self::task::{RegistryError, TabChange, TabRegistry, TabSnapshot};
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use url::Url;
@@ -125,17 +125,22 @@ pub struct Browser {
 }
 
 #[derive(Clone)]
-pub struct BrowserHandle {
+pub(crate) struct BrowserServices {
     commands: mpsc::Sender<Command>,
     closed: watch::Receiver<bool>,
     context: Arc<BrowserContext>,
     tabs: TabRegistry,
-    renderers: Arc<OnceLock<Weak<RendererProcessManager>>>,
+    prompt_broker: Arc<PromptBroker>,
+}
+
+#[derive(Clone)]
+pub struct BrowserHandle {
+    services: BrowserServices,
+    renderers: Arc<RendererProcessManager>,
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     identity: Arc<net::ValidIdentity>,
     lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
-    prompt_broker: Arc<PromptBroker>,
     next_automation_session: Arc<AtomicU64>,
 }
 
@@ -243,29 +248,30 @@ impl Browser {
         let (commands, commands_rx) = mpsc::channel(BROWSER_COMMAND_CAPACITY);
         let (closed_tx, closed) = watch::channel(false);
         let lifecycle = LifecycleNotifier::new();
-        let renderers_slot = Arc::new(OnceLock::new());
-        let handle = BrowserHandle {
+        let services = BrowserServices {
             commands,
             closed,
             context: Arc::clone(&context),
             tabs: tabs.clone(),
-            renderers: Arc::clone(&renderers_slot),
-            identity: Arc::clone(&identity),
-            lifecycle: lifecycle.clone(),
-            network_broker: Arc::clone(&network_broker),
             prompt_broker: Arc::clone(&prompt_broker),
-            next_automation_session: Arc::new(AtomicU64::new(1)),
         };
         let renderers = Arc::new(RendererProcessManager::new(
             context.session_storage(),
-            handle.clone(),
+            services.clone(),
             tabs.clone(),
             (*identity).clone(),
             context.clock(),
             carrier,
             renderer_call_policy,
         ));
-        let _ = renderers_slot.set(Arc::downgrade(&renderers));
+        let handle = BrowserHandle {
+            services,
+            renderers: Arc::clone(&renderers),
+            identity: Arc::clone(&identity),
+            lifecycle: lifecycle.clone(),
+            network_broker: Arc::clone(&network_broker),
+            next_automation_session: Arc::new(AtomicU64::new(1)),
+        };
         context.extension_api().attach_tabs(&tabs);
         let task = BrowserTask::new(
             commands_rx,
@@ -297,289 +303,35 @@ impl Drop for Browser {
     }
 }
 
-impl BrowserHandle {
-    // https://wicg.github.io/ua-client-hints/#http-ua-hints
+impl BrowserServices {
     #[must_use]
-    pub fn identity(&self) -> &net::ValidIdentity {
-        &self.identity
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.closed.borrow() || self.commands.is_closed()
     }
 
-    #[must_use]
-    pub fn subscribe(&self) -> broadcast::Receiver<BrowserLifecycleEvent> {
-        self.lifecycle.subscribe()
-    }
-
-    #[must_use]
-    pub fn subscribe_extension_test_events(
-        &self,
-    ) -> broadcast::Receiver<crate::extension::ExtensionTestEvent> {
-        self.context.extension_api().subscribe_test_events()
-    }
-
-    #[must_use]
-    pub fn extension_test_enabled(&self) -> bool {
-        self.context.extension_api().test_enabled()
-    }
-
-    pub fn configure_extension_test(&self, config: crate::extension::ExtensionTestConfig) {
-        self.context.extension_api().configure_test(config);
-    }
-
-    #[must_use]
-    pub fn reply_extension_test_message(
-        &self,
-        id: u64,
-        response: Option<String>,
-        error: Option<String>,
-    ) -> bool {
-        self.context
-            .extension_api()
-            .reply_test_message(id, response, error)
-    }
-
-    #[must_use]
-    pub fn send_extension_test_message(
-        &self,
-        extension: ::extensions::ExtensionId,
-        data: String,
-        last_message: bool,
-    ) -> bool {
-        self.context
-            .extension_api()
-            .send_test_message(extension, data, last_message)
-    }
-
-    #[must_use]
-    pub fn network_broker(&self) -> &Arc<NetworkBroker> {
-        &self.network_broker
-    }
-
-    #[must_use]
-    pub fn prompt_broker(&self) -> &Arc<PromptBroker> {
-        &self.prompt_broker
-    }
-
-    pub fn register_font(&self, bytes: Vec<u8>) -> Result<(), BrowserError> {
-        self.ensure_open()?;
-        self.renderers
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or(BrowserError::Stopped)?
-            .register_font(bytes);
-        Ok(())
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
-    pub async fn install_extension(
-        &self,
-        source: crate::extension::ExtensionInstallSource,
-        granted: crate::extension::GrantedPermissions,
-        lifetime: crate::extension::InstallLifetime,
-    ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
-        let (id, previous_version) = self
-            .context
-            .extensions()
-            .install(source, granted, lifetime)
-            .await?;
-        self.context.extension_api().forget_extension(id);
-        self.context.register_extension_worker(id).await;
-        let reason = if previous_version.is_some() {
-            ::extensions::InstallReason::Update
+    fn ensure_open(&self) -> Result<(), BrowserError> {
+        if self.is_closed() {
+            Err(BrowserError::Stopped)
         } else {
-            ::extensions::InstallReason::Install
-        };
-        self.context
-            .extension_api()
-            .installed(id, reason, previous_version);
-        Ok(id)
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the command has no grant field, so the install grants the manifest's own declaration
-    pub async fn install_extension_declared(
-        &self,
-        source: crate::extension::ExtensionInstallSource,
-        lifetime: crate::extension::InstallLifetime,
-    ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
-        let (id, previous_version) = self
-            .context
-            .extensions()
-            .install_declared(source, lifetime)
-            .await?;
-        self.context.extension_api().forget_extension(id);
-        self.context.register_extension_worker(id).await;
-        let reason = if previous_version.is_some() {
-            ::extensions::InstallReason::Update
-        } else {
-            ::extensions::InstallReason::Install
-        };
-        self.context
-            .extension_api()
-            .installed(id, reason, previous_version);
-        Ok(id)
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
-    pub fn uninstall_extension(
-        &self,
-        id: ::extensions::ExtensionId,
-    ) -> Result<(), crate::extension::ExtensionUninstallError> {
-        let result = self.context.extensions().uninstall(id);
-        if result.is_ok() {
-            self.context.extension_api().forget_extension(id);
-            // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an offscreen document closes with its extension.
-            if let Some(tab) = self.tabs.remove_offscreen_tab(id) {
-                let handle = self.clone();
-                rt::spawn(async move {
-                    let _result = handle.close_tab(tab).await;
-                });
-            }
+            Ok(())
         }
-        result
+    }
+
+    async fn call<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<T, BrowserError> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(build(tx))
+            .await
+            .map_err(|_| BrowserError::Stopped)?;
+        rx.await.map_err(|_| BrowserError::Stopped)
     }
 
     #[must_use]
-    pub fn extensions(&self) -> Vec<crate::extension::InstalledExtension> {
-        self.context.extensions().installed()
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the inspector lists each running extension worker as its own target
-    #[must_use]
-    pub fn extension_service_workers(&self) -> Vec<ExtensionServiceWorker> {
-        let Some(partition) = self
-            .context
-            .partition_services(&UserContextId::default_context())
-        else {
-            return Vec::new();
-        };
-        partition
-            .service_workers
-            .running_extension_workers()
-            .into_iter()
-            .map(|target| ExtensionServiceWorker {
-                worker: target.worker,
-                extension: target.extension,
-                script_url: target.script_url,
-                scope: target.scope,
-            })
-            .collect()
-    }
-
-    // https://w3c.github.io/ServiceWorker/#start-register-algorithm — a browser-owned registration has no client document, so the caller waits for the job instead of a page promise.
-    pub async fn register_service_worker(
-        &self,
-        user_context: &UserContextId,
-        storage_key: &str,
-        input: service_workers::RegisterInput,
-    ) -> Result<service_workers::RegistrationSnapshot, BrowserError> {
-        self.ensure_open()?;
-        let key =
-            service_workers::StorageKey::parse(storage_key).ok_or(BrowserError::InvalidOrigin)?;
-        let partition = self
-            .context
-            .partition_services(user_context)
-            .ok_or(BrowserError::UnknownUserContext)?;
-        let broker = Arc::clone(&partition.service_workers);
-        broker
-            .register_clientless(&key, input)
-            .await
-            .map_err(BrowserError::ServiceWorker)
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an automation session evaluates in a running extension worker's global
-    pub async fn execute_extension_worker_script(
-        &self,
-        worker: u64,
-        source: renderer::ScriptSource,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<renderer::RemoteValue, renderer::TabError> {
-        let Some(partition) = self
-            .context
-            .partition_services(&UserContextId::default_context())
-        else {
-            return Err(renderer::TabError::UnknownFrame { frame: worker });
-        };
-        partition
-            .service_workers
-            .execute_extension_worker_script(worker, source, timeout)
-            .await
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — an awaited promise in an extension worker settles in that worker's own event loop
-    pub async fn wait_for_extension_worker_js(
-        &self,
-        worker: u64,
-        source: renderer::ScriptSource,
-    ) -> Result<bool, renderer::TabError> {
-        let Some(partition) = self
-            .context
-            .partition_services(&UserContextId::default_context())
-        else {
-            return Err(renderer::TabError::UnknownFrame { frame: worker });
-        };
-        partition
-            .service_workers
-            .wait_for_extension_worker_js(worker, source)
-            .await
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getDynamicRules
-    pub fn get_dynamic_rules(
-        &self,
-        id: ::extensions::ExtensionId,
-    ) -> Result<Vec<dnr::Rule>, crate::extension::DnrApiError> {
-        self.context.extensions().get_dynamic_rules(id)
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateDynamicRules
-    pub fn update_dynamic_rules(
-        &self,
-        id: ::extensions::ExtensionId,
-        remove: &[dnr::RuleId],
-        add: Vec<dnr::Rule>,
-    ) -> Result<(), crate::extension::DnrApiError> {
-        self.context
-            .extensions()
-            .update_dynamic_rules(id, remove, add)
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getSessionRules
-    pub fn get_session_rules(
-        &self,
-        id: ::extensions::ExtensionId,
-    ) -> Result<Vec<dnr::Rule>, crate::extension::DnrApiError> {
-        self.context.extensions().get_session_rules(id)
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateSessionRules
-    pub fn update_session_rules(
-        &self,
-        id: ::extensions::ExtensionId,
-        remove: &[dnr::RuleId],
-        add: Vec<dnr::Rule>,
-    ) -> Result<(), crate::extension::DnrApiError> {
-        self.context
-            .extensions()
-            .update_session_rules(id, remove, add)
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getEnabledRulesets
-    pub fn static_rulesets(
-        &self,
-        id: ::extensions::ExtensionId,
-    ) -> Result<Vec<crate::extension::RulesetSummary>, crate::extension::DnrApiError> {
-        self.context.extensions().static_rulesets(id)
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateEnabledRulesets
-    pub fn update_enabled_rulesets(
-        &self,
-        id: ::extensions::ExtensionId,
-        enable: &[String],
-        disable: &[String],
-    ) -> Result<(), crate::extension::DnrApiError> {
-        self.context
-            .extensions()
-            .update_enabled_rulesets(id, enable, disable)
+    pub(crate) fn prompt_broker(&self) -> &Arc<PromptBroker> {
+        &self.prompt_broker
     }
 
     #[must_use]
@@ -587,13 +339,79 @@ impl BrowserHandle {
         self.context.extension_api()
     }
 
+    pub(crate) fn tab(&self, id: TabId) -> Result<TabHandle, BrowserError> {
+        self.ensure_open()?;
+        self.tabs.tab(id).ok_or(BrowserError::UnknownTab)
+    }
+
+    pub(crate) async fn create_tab(
+        &self,
+        user_context: &UserContextId,
+    ) -> Result<TabHandle, BrowserError> {
+        self.create_tab_at(user_context, true, None).await
+    }
+
+    pub(crate) async fn create_tab_at(
+        &self,
+        user_context: &UserContextId,
+        active: bool,
+        index: Option<i64>,
+    ) -> Result<TabHandle, BrowserError> {
+        self.call(|reply| Command::CreateTab {
+            user_context: user_context.clone(),
+            active,
+            index,
+            reply,
+        })
+        .await?
+    }
+
+    pub(crate) async fn close_tab(&self, id: TabId) -> Result<(), BrowserError> {
+        self.call(|reply| Command::CloseTab { id, reply }).await??;
+        self.context.extension_api().actions().tab_closed(id);
+        Ok(())
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser creates and closes the hidden extension page, and no caller names its tab.
+    pub(crate) async fn create_offscreen_document(
+        &self,
+        extension: ::extensions::ExtensionId,
+        url: Url,
+    ) -> Result<TabId, BrowserError> {
+        self.call(|reply| Command::CreateOffscreen {
+            extension,
+            url,
+            reply,
+        })
+        .await?
+    }
+
+    pub(crate) async fn close_offscreen_document(
+        &self,
+        extension: ::extensions::ExtensionId,
+    ) -> Result<bool, BrowserError> {
+        self.call(|reply| Command::CloseOffscreen { extension, reply })
+            .await?
+    }
+
     #[must_use]
-    pub fn has_extension(&self, id: ::extensions::ExtensionId) -> bool {
-        self.context.extensions().contains(id)
+    pub(crate) fn has_offscreen_document(&self, extension: ::extensions::ExtensionId) -> bool {
+        self.tabs.offscreen_tab(extension).is_some()
+    }
+
+    pub(crate) async fn open_window(
+        &self,
+        options: OpenWindowOptions,
+    ) -> Result<OpenedTab, BrowserError> {
+        self.call(|reply| Command::OpenWindow {
+            options: Box::new(options),
+            reply,
+        })
+        .await?
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/action#event-onClicked
-    pub async fn trigger_extension_action(
+    pub(crate) async fn trigger_extension_action(
         &self,
         id: ::extensions::ExtensionId,
         tab: TabId,
@@ -627,7 +445,9 @@ impl BrowserHandle {
             return Ok(crate::extension::ExtensionActionResult::Clicked(click));
         };
         // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/extensions/extension_popup.cc — the popup is its own window, so the tab that opened it stays the active tab of the normal window.
-        let popup = self.create_tab_active(source.user_context(), false).await?;
+        let popup = self
+            .create_tab_at(source.user_context(), false, None)
+            .await?;
         self.context.extension_api().actions().tie(popup.id(), tab);
         // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — a popup set from the API is already an absolute extension URL; a manifest one is a relative path.
         let url = if popup_path.starts_with("chrome-extension://") {
@@ -649,8 +469,326 @@ impl BrowserHandle {
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query — the popup answers the tab its action was triggered from
     #[must_use]
-    pub fn extension_popup_tied_tab(&self, popup: TabId) -> Option<TabId> {
+    pub(crate) fn extension_popup_tied_tab(&self, popup: TabId) -> Option<TabId> {
         self.context.extension_api().actions().tied_tab(popup)
+    }
+}
+
+impl BrowserHandle {
+    // https://wicg.github.io/ua-client-hints/#http-ua-hints
+    #[must_use]
+    pub fn identity(&self) -> &net::ValidIdentity {
+        &self.identity
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<BrowserLifecycleEvent> {
+        self.lifecycle.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_extension_test_events(
+        &self,
+    ) -> broadcast::Receiver<crate::extension::ExtensionTestEvent> {
+        self.services
+            .context
+            .extension_api()
+            .subscribe_test_events()
+    }
+
+    #[must_use]
+    pub fn extension_test_enabled(&self) -> bool {
+        self.services.context.extension_api().test_enabled()
+    }
+
+    pub fn configure_extension_test(&self, config: crate::extension::ExtensionTestConfig) {
+        self.services.context.extension_api().configure_test(config);
+    }
+
+    #[must_use]
+    pub fn reply_extension_test_message(
+        &self,
+        id: u64,
+        response: Option<String>,
+        error: Option<String>,
+    ) -> bool {
+        self.services
+            .context
+            .extension_api()
+            .reply_test_message(id, response, error)
+    }
+
+    #[must_use]
+    pub fn send_extension_test_message(
+        &self,
+        extension: ::extensions::ExtensionId,
+        data: String,
+        last_message: bool,
+    ) -> bool {
+        self.services
+            .context
+            .extension_api()
+            .send_test_message(extension, data, last_message)
+    }
+
+    #[must_use]
+    pub fn network_broker(&self) -> &Arc<NetworkBroker> {
+        &self.network_broker
+    }
+
+    #[must_use]
+    pub fn prompt_broker(&self) -> &Arc<PromptBroker> {
+        &self.services.prompt_broker
+    }
+
+    pub async fn register_font(&self, bytes: Vec<u8>) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        self.renderers.register_font(bytes).await;
+        Ok(())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+    pub async fn install_extension(
+        &self,
+        source: crate::extension::ExtensionInstallSource,
+        granted: crate::extension::GrantedPermissions,
+        lifetime: crate::extension::InstallLifetime,
+    ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
+        let (id, previous_version) = self
+            .services
+            .context
+            .extensions()
+            .install(source, granted, lifetime)
+            .await?;
+        self.services.context.extension_api().forget_extension(id);
+        self.services.context.register_extension_worker(id).await;
+        let reason = if previous_version.is_some() {
+            ::extensions::InstallReason::Update
+        } else {
+            ::extensions::InstallReason::Install
+        };
+        self.services
+            .context
+            .extension_api()
+            .installed(id, reason, previous_version);
+        Ok(id)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the command has no grant field, so the install grants the manifest's own declaration
+    pub async fn install_extension_declared(
+        &self,
+        source: crate::extension::ExtensionInstallSource,
+        lifetime: crate::extension::InstallLifetime,
+    ) -> Result<::extensions::ExtensionId, crate::extension::ExtensionInstallError> {
+        let (id, previous_version) = self
+            .services
+            .context
+            .extensions()
+            .install_declared(source, lifetime)
+            .await?;
+        self.services.context.extension_api().forget_extension(id);
+        self.services.context.register_extension_worker(id).await;
+        let reason = if previous_version.is_some() {
+            ::extensions::InstallReason::Update
+        } else {
+            ::extensions::InstallReason::Install
+        };
+        self.services
+            .context
+            .extension_api()
+            .installed(id, reason, previous_version);
+        Ok(id)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+    pub fn uninstall_extension(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<(), crate::extension::ExtensionUninstallError> {
+        let result = self.services.context.extensions().uninstall(id);
+        if result.is_ok() {
+            self.services.context.extension_api().forget_extension(id);
+            // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an offscreen document closes with its extension.
+            if let Some(tab) = self.services.tabs.remove_offscreen_tab(id) {
+                let handle = self.clone();
+                rt::spawn(async move {
+                    let _result = handle.close_tab(tab).await;
+                });
+            }
+        }
+        result
+    }
+
+    #[must_use]
+    pub fn extensions(&self) -> Vec<crate::extension::InstalledExtension> {
+        self.services.context.extensions().installed()
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — the inspector lists each running extension worker as its own target
+    #[must_use]
+    pub fn extension_service_workers(&self) -> Vec<ExtensionServiceWorker> {
+        let Some(partition) = self
+            .services
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Vec::new();
+        };
+        partition
+            .service_workers
+            .running_extension_workers()
+            .into_iter()
+            .map(|target| ExtensionServiceWorker {
+                worker: target.worker,
+                extension: target.extension,
+                script_url: target.script_url,
+                scope: target.scope,
+            })
+            .collect()
+    }
+
+    // https://w3c.github.io/ServiceWorker/#start-register-algorithm — a browser-owned registration has no client document, so the caller waits for the job instead of a page promise.
+    pub async fn register_service_worker(
+        &self,
+        user_context: &UserContextId,
+        storage_key: &str,
+        input: service_workers::RegisterInput,
+    ) -> Result<service_workers::RegistrationSnapshot, BrowserError> {
+        self.ensure_open()?;
+        let key =
+            service_workers::StorageKey::parse(storage_key).ok_or(BrowserError::InvalidOrigin)?;
+        let partition = self
+            .services
+            .context
+            .partition_services(user_context)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        let broker = Arc::clone(&partition.service_workers);
+        broker
+            .register_clientless(&key, input)
+            .await
+            .map_err(BrowserError::ServiceWorker)
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an automation session evaluates in a running extension worker's global
+    pub async fn execute_extension_worker_script(
+        &self,
+        worker: u64,
+        source: renderer::ScriptSource,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<renderer::RemoteValue, renderer::TabError> {
+        let Some(partition) = self
+            .services
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Err(renderer::TabError::UnknownFrame { frame: worker });
+        };
+        partition
+            .service_workers
+            .execute_extension_worker_script(worker, source, timeout)
+            .await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — an awaited promise in an extension worker settles in that worker's own event loop
+    pub async fn wait_for_extension_worker_js(
+        &self,
+        worker: u64,
+        source: renderer::ScriptSource,
+    ) -> Result<bool, renderer::TabError> {
+        let Some(partition) = self
+            .services
+            .context
+            .partition_services(&UserContextId::default_context())
+        else {
+            return Err(renderer::TabError::UnknownFrame { frame: worker });
+        };
+        partition
+            .service_workers
+            .wait_for_extension_worker_js(worker, source)
+            .await
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getDynamicRules
+    pub fn get_dynamic_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<dnr::Rule>, crate::extension::DnrApiError> {
+        self.services.context.extensions().get_dynamic_rules(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateDynamicRules
+    pub fn update_dynamic_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+        remove: &[dnr::RuleId],
+        add: Vec<dnr::Rule>,
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.services
+            .context
+            .extensions()
+            .update_dynamic_rules(id, remove, add)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getSessionRules
+    pub fn get_session_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<dnr::Rule>, crate::extension::DnrApiError> {
+        self.services.context.extensions().get_session_rules(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateSessionRules
+    pub fn update_session_rules(
+        &self,
+        id: ::extensions::ExtensionId,
+        remove: &[dnr::RuleId],
+        add: Vec<dnr::Rule>,
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.services
+            .context
+            .extensions()
+            .update_session_rules(id, remove, add)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-getEnabledRulesets
+    pub fn static_rulesets(
+        &self,
+        id: ::extensions::ExtensionId,
+    ) -> Result<Vec<crate::extension::RulesetSummary>, crate::extension::DnrApiError> {
+        self.services.context.extensions().static_rulesets(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#method-updateEnabledRulesets
+    pub fn update_enabled_rulesets(
+        &self,
+        id: ::extensions::ExtensionId,
+        enable: &[String],
+        disable: &[String],
+    ) -> Result<(), crate::extension::DnrApiError> {
+        self.services
+            .context
+            .extensions()
+            .update_enabled_rulesets(id, enable, disable)
+    }
+
+    #[must_use]
+    pub fn has_extension(&self, id: ::extensions::ExtensionId) -> bool {
+        self.services.context.extensions().contains(id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action#event-onClicked
+    pub async fn trigger_extension_action(
+        &self,
+        id: ::extensions::ExtensionId,
+        tab: TabId,
+    ) -> Result<crate::extension::ExtensionActionResult, crate::extension::ExtensionTriggerError>
+    {
+        self.services.trigger_extension_action(id, tab).await
+    }
+
+    #[must_use]
+    pub fn extension_popup_tied_tab(&self, popup: TabId) -> Option<TabId> {
+        self.services.extension_popup_tied_tab(popup)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/commands#event-onCommand — an embedder reports a keyboard shortcut, and Chrome hands the listener the tab that was active when it fired.
@@ -662,9 +800,14 @@ impl BrowserHandle {
         tab: Option<TabId>,
     ) -> bool {
         let snapshot = tab
-            .or_else(|| self.tabs.active_tab(&UserContextId::default_context()))
-            .and_then(|tab| self.tabs.snapshot(tab));
-        self.context
+            .or_else(|| {
+                self.services
+                    .tabs
+                    .active_tab(&UserContextId::default_context())
+            })
+            .and_then(|tab| self.services.tabs.snapshot(tab));
+        self.services
+            .context
             .extension_api()
             .dispatch_extension_command(id, command, snapshot.as_ref())
     }
@@ -676,7 +819,7 @@ impl BrowserHandle {
         id: ::extensions::ExtensionId,
         tab: Option<TabId>,
     ) -> crate::extension::ExtensionActionView {
-        self.context.extension_api().action_view(id, tab)
+        self.services.context.extension_api().action_view(id, tab)
     }
 
     #[must_use]
@@ -686,23 +829,14 @@ impl BrowserHandle {
     }
 
     fn ensure_open(&self) -> Result<(), BrowserError> {
-        if self.is_closed() {
-            Err(BrowserError::Stopped)
-        } else {
-            Ok(())
-        }
+        self.services.ensure_open()
     }
 
     async fn call<T>(
         &self,
         build: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, BrowserError> {
-        let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(build(tx))
-            .await
-            .map_err(|_| BrowserError::Stopped)?;
-        rx.await.map_err(|_| BrowserError::Stopped)
+        self.services.call(build).await
     }
 
     pub async fn create_tab(
@@ -726,23 +860,19 @@ impl BrowserHandle {
         active: bool,
         index: Option<i64>,
     ) -> Result<TabHandle, BrowserError> {
-        self.call(|reply| Command::CreateTab {
-            user_context: user_context.clone(),
-            active,
-            index,
-            reply,
-        })
-        .await?
+        self.services
+            .create_tab_at(user_context, active, index)
+            .await
     }
 
     pub fn all_tabs(&self) -> Result<Vec<TabId>, BrowserError> {
         self.ensure_open()?;
-        Ok(self.tabs.ids())
+        Ok(self.services.tabs.ids())
     }
 
     pub fn tabs(&self, user_context: &UserContextId) -> Result<Vec<TabId>, BrowserError> {
         self.ensure_open()?;
-        Ok(self.tabs.ids_in(user_context))
+        Ok(self.services.tabs.ids_in(user_context))
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — expose running service worker schedule state in a user context so paused-clock hosts observe worker timers and dials.
@@ -750,7 +880,7 @@ impl BrowserHandle {
         &self,
         user_context: &UserContextId,
     ) -> renderer::ScheduleState {
-        let Some(partition) = self.context.partition_services(user_context) else {
+        let Some(partition) = self.services.context.partition_services(user_context) else {
             return renderer::ScheduleState::default();
         };
         partition.service_workers.schedule_state().await
@@ -759,21 +889,21 @@ impl BrowserHandle {
     // https://tc39.es/ecma262/#sec-math.random
     pub async fn reseed_random(&self, seed: u64) -> Result<(), ReseedRandomError> {
         self.ensure_open().map_err(ReseedRandomError::Browser)?;
-        let mut tabs = self.tabs.ids();
+        let mut tabs = self.services.tabs.ids();
         tabs.sort_unstable();
         let mut index = 0_u64;
         for id in tabs {
-            if let Some(tab) = self.tabs.tab(id) {
+            if let Some(tab) = self.services.tabs.tab(id) {
                 tab.reseed_random(renderer::derive_random_seed(seed, index))
                     .await
                     .map_err(|error| ReseedRandomError::Tab { tab: id, error })?;
             }
             index += 1;
         }
-        let mut user_contexts = self.context.user_contexts();
+        let mut user_contexts = self.services.context.user_contexts();
         user_contexts.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
         for user_context in user_contexts {
-            if let Some(partition) = self.context.partition_services(&user_context) {
+            if let Some(partition) = self.services.context.partition_services(&user_context) {
                 partition
                     .service_workers
                     .reseed_random(renderer::derive_random_seed(seed, index))
@@ -791,45 +921,37 @@ impl BrowserHandle {
     // https://w3c.github.io/webdriver-bidi/#original-opener
     #[must_use]
     pub fn original_opener(&self, id: TabId) -> Option<(TabId, renderer::FrameId)> {
-        self.tabs.original_opener(id)
+        self.services.tabs.original_opener(id)
     }
 
     pub fn tab(&self, id: TabId) -> Result<TabHandle, BrowserError> {
-        self.ensure_open()?;
-        self.tabs.tab(id).ok_or(BrowserError::UnknownTab)
+        self.services.tab(id)
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser creates and closes the hidden extension page, and no caller names its tab.
     pub async fn create_offscreen_document(
         &self,
         extension: ::extensions::ExtensionId,
         url: Url,
     ) -> Result<TabId, BrowserError> {
-        self.call(|reply| Command::CreateOffscreen {
-            extension,
-            url,
-            reply,
-        })
-        .await?
+        self.services
+            .create_offscreen_document(extension, url)
+            .await
     }
 
     pub async fn close_offscreen_document(
         &self,
         extension: ::extensions::ExtensionId,
     ) -> Result<bool, BrowserError> {
-        self.call(|reply| Command::CloseOffscreen { extension, reply })
-            .await?
+        self.services.close_offscreen_document(extension).await
     }
 
     #[must_use]
     pub fn has_offscreen_document(&self, extension: ::extensions::ExtensionId) -> bool {
-        self.tabs.offscreen_tab(extension).is_some()
+        self.services.has_offscreen_document(extension)
     }
 
     pub async fn close_tab(&self, id: TabId) -> Result<(), BrowserError> {
-        self.call(|reply| Command::CloseTab { id, reply }).await??;
-        self.context.extension_api().actions().tab_closed(id);
-        Ok(())
+        self.services.close_tab(id).await
     }
 
     pub async fn create_user_context(&self) -> Result<UserContextId, BrowserError> {
@@ -842,7 +964,11 @@ impl BrowserHandle {
         options: UserContextOptions,
     ) -> Result<UserContextId, BrowserError> {
         let options = resolve_user_context_options(options)?;
-        if !self.context.supports_user_context_options(&options) {
+        if !self
+            .services
+            .context
+            .supports_user_context_options(&options)
+        {
             return Err(BrowserError::UnsupportedUserContextOption);
         }
         self.call(|reply| Command::CreateUserContext {
@@ -857,7 +983,8 @@ impl BrowserHandle {
         user_context: &UserContextId,
     ) -> Result<net::ValidIdentity, BrowserError> {
         self.ensure_open()?;
-        self.context
+        self.services
+            .context
             .user_context_identity(user_context)
             .ok_or(BrowserError::UnknownUserContext)
     }
@@ -870,6 +997,7 @@ impl BrowserHandle {
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
         if self
+            .services
             .context
             .set_user_context_time_zone(user_context, time_zone)
         {
@@ -887,6 +1015,7 @@ impl BrowserHandle {
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
         if self
+            .services
             .context
             .set_user_context_identity_override(user_context, identity)
         {
@@ -902,7 +1031,7 @@ impl BrowserHandle {
         identity: renderer::Override<net::ValidIdentity>,
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
-        self.context.set_global_identity_override(identity);
+        self.services.context.set_global_identity_override(identity);
         Ok(())
     }
 
@@ -913,7 +1042,7 @@ impl BrowserHandle {
         update: crate::EmulationUpdate,
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
-        if self.context.store_emulation(target, update) {
+        if self.services.context.store_emulation(target, update) {
             Ok(())
         } else {
             Err(BrowserError::UnknownUserContext)
@@ -927,7 +1056,7 @@ impl BrowserHandle {
         locale: Option<net::LanguageTag>,
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
-        if self.context.store_locale(target, locale) {
+        if self.services.context.store_locale(target, locale) {
             Ok(())
         } else {
             Err(BrowserError::UnknownUserContext)
@@ -954,7 +1083,8 @@ impl BrowserHandle {
         only_tab: Option<crate::TabId>,
     ) -> Result<InitScriptId, BrowserError> {
         self.ensure_open()?;
-        self.context
+        self.services
+            .context
             .add_context_init_script(user_context, source, only_tab)
             .ok_or(BrowserError::UnknownUserContext)
     }
@@ -966,7 +1096,8 @@ impl BrowserHandle {
         name: &str,
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
-        self.context
+        self.services
+            .context
             .add_context_binding(user_context, name)
             .ok_or(BrowserError::UnknownUserContext)
     }
@@ -977,7 +1108,8 @@ impl BrowserHandle {
         id: InitScriptId,
     ) -> Result<bool, BrowserError> {
         self.ensure_open()?;
-        self.context
+        self.services
+            .context
             .remove_context_init_script(user_context, id)
             .ok_or(BrowserError::UnknownUserContext)
     }
@@ -992,28 +1124,23 @@ impl BrowserHandle {
 
     pub fn user_contexts(&self) -> Result<Vec<UserContextId>, BrowserError> {
         self.ensure_open()?;
-        Ok(self.context.user_contexts())
+        Ok(self.services.context.user_contexts())
     }
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        *self.closed.borrow() || self.commands.is_closed()
+        self.services.is_closed()
     }
 
     pub async fn ensure_renderer_ready(&self) -> io::Result<()> {
         if self.is_closed() {
             return Err(stopped());
         }
-        let Some(renderers) = self.renderers.get().and_then(Weak::upgrade) else {
-            return Err(stopped());
-        };
-        renderers.ensure_ready().await.map_err(io::Error::from)
+        self.renderers.ensure_ready().await.map_err(io::Error::from)
     }
 
     pub fn warm_spare_renderer(&self) {
-        if let Some(renderers) = self.renderers.get().and_then(Weak::upgrade) {
-            renderers.warm_spare();
-        }
+        self.renderers.warm_spare();
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/debugger — the embedder supplies the CDP transport, because this crate cannot name the protocol engine that depends on it.
@@ -1021,7 +1148,8 @@ impl BrowserHandle {
         &self,
         transport: Arc<dyn crate::extension::DebuggerTransport>,
     ) {
-        self.context
+        self.services
+            .context
             .extension_api()
             .attach_debugger_transport(transport);
     }
@@ -1030,10 +1158,7 @@ impl BrowserHandle {
         if self.is_closed() {
             return RendererState::Failed(SpawnError::Stopped);
         }
-        let Some(renderers) = self.renderers.get().and_then(Weak::upgrade) else {
-            return RendererState::Failed(SpawnError::Stopped);
-        };
-        renderers.health().await
+        self.renderers.health().await
     }
 
     pub fn cookie_records(
@@ -1042,7 +1167,7 @@ impl BrowserHandle {
         url: &Url,
     ) -> Result<Vec<net::Cookie>, BrowserError> {
         self.ensure_open()?;
-        Ok(self.context.cookie_records(user_context, url))
+        Ok(self.services.context.cookie_records(user_context, url))
     }
 
     pub fn all_cookie_records(
@@ -1050,7 +1175,7 @@ impl BrowserHandle {
         user_context: &UserContextId,
     ) -> Result<Vec<net::Cookie>, BrowserError> {
         self.ensure_open()?;
-        Ok(self.context.all_cookie_records(user_context))
+        Ok(self.services.context.all_cookie_records(user_context))
     }
 
     pub fn matching_cookie_records(
@@ -1059,12 +1184,15 @@ impl BrowserHandle {
         filter: &net::CookieFilter,
     ) -> Result<Vec<net::Cookie>, BrowserError> {
         self.ensure_open()?;
-        Ok(self.context.matching_cookie_records(user_context, filter))
+        Ok(self
+            .services
+            .context
+            .matching_cookie_records(user_context, filter))
     }
 
     pub fn clear_cookies(&self, user_context: &UserContextId) -> Result<(), BrowserError> {
         self.ensure_open()?;
-        self.context.clear_cookies(user_context);
+        self.services.context.clear_cookies(user_context);
         Ok(())
     }
 
@@ -1076,6 +1204,7 @@ impl BrowserHandle {
         self.ensure_open()?;
         let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
         let partition = self
+            .services
             .context
             .partition_services(user_context)
             .ok_or(BrowserError::UnknownUserContext)?;
@@ -1090,12 +1219,17 @@ impl BrowserHandle {
         self.ensure_open()?;
         let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
         let partition = self
+            .services
             .context
             .partition_services(user_context)
             .ok_or(BrowserError::UnknownUserContext)?;
         if let Some(change) = partition.local_storage.clear(&key) {
-            self.context
-                .broadcast_storage_change(user_context, &key, StorageKind::Local, &change);
+            self.services.context.broadcast_storage_change(
+                user_context,
+                &key,
+                StorageKind::Local,
+                &change,
+            );
         }
         Ok(())
     }
@@ -1107,21 +1241,25 @@ impl BrowserHandle {
     ) -> Result<Vec<(String, String)>, BrowserError> {
         self.ensure_open()?;
         let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
-        Ok(self.context.session_storage().sorted_entries(tab, &key))
+        Ok(self
+            .services
+            .context
+            .session_storage()
+            .sorted_entries(tab, &key))
     }
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#the-sessionstorage-attribute
     pub fn clear_session_storage(&self, tab: TabId, origin: &str) -> Result<(), BrowserError> {
         self.ensure_open()?;
         let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
-        self.context.session_storage().clear(tab, &key);
+        self.services.context.session_storage().clear(tab, &key);
         Ok(())
     }
 
     pub fn export_session_storage(&self, tab: TabId) -> Result<Vec<OriginStorage>, BrowserError> {
         self.ensure_open()?;
         Ok(group_origin_rows(
-            self.context.session_storage().export(tab),
+            self.services.context.session_storage().export(tab),
         ))
     }
 
@@ -1132,7 +1270,7 @@ impl BrowserHandle {
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
         let rows = origin_storage_rows(state).ok_or(BrowserError::InvalidOrigin)?;
-        self.context.session_storage().import(tab, rows);
+        self.services.context.session_storage().import(tab, rows);
         Ok(())
     }
 
@@ -1142,6 +1280,7 @@ impl BrowserHandle {
     ) -> Result<StorageState, BrowserError> {
         self.ensure_open()?;
         let partition = self
+            .services
             .context
             .partition_services(user_context)
             .ok_or(BrowserError::UnknownUserContext)?;
@@ -1159,6 +1298,7 @@ impl BrowserHandle {
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
         let partition = self
+            .services
             .context
             .partition_services(user_context)
             .ok_or(BrowserError::UnknownUserContext)?;
@@ -1180,11 +1320,16 @@ impl BrowserHandle {
                 continue;
             };
             let change = StorageChange::Clear;
-            self.context
-                .broadcast_storage_change(user_context, &key, StorageKind::Local, &change);
+            self.services.context.broadcast_storage_change(
+                user_context,
+                &key,
+                StorageKind::Local,
+                &change,
+            );
         }
         if user_context.is_default() {
-            self.context
+            self.services
+                .context
                 .persist()
                 .await
                 .map_err(|_| BrowserError::PersistFailed)?;
@@ -1194,7 +1339,7 @@ impl BrowserHandle {
 
     pub fn clear_cache(&self, user_context: &UserContextId) -> Result<(), BrowserError> {
         self.ensure_open()?;
-        self.context.clear_cache(user_context);
+        self.services.context.clear_cache(user_context);
         Ok(())
     }
 
@@ -1204,7 +1349,9 @@ impl BrowserHandle {
         disabled: bool,
     ) -> Result<(), BrowserError> {
         self.ensure_open()?;
-        self.context.set_cache_disabled(user_context, disabled);
+        self.services
+            .context
+            .set_cache_disabled(user_context, disabled);
         Ok(())
     }
 
@@ -1215,7 +1362,7 @@ impl BrowserHandle {
         url: &Url,
     ) -> Result<bool, BrowserError> {
         self.ensure_open()?;
-        Ok(self.context.add_cookie(user_context, cookie, url))
+        Ok(self.services.context.add_cookie(user_context, cookie, url))
     }
 
     pub fn set_direct_cookie(
@@ -1224,7 +1371,10 @@ impl BrowserHandle {
         cookie: &net::DirectCookie,
     ) -> Result<bool, BrowserError> {
         self.ensure_open()?;
-        Ok(self.context.set_direct_cookie(user_context, cookie))
+        Ok(self
+            .services
+            .context
+            .set_direct_cookie(user_context, cookie))
     }
 
     pub fn delete_cookies(
@@ -1233,7 +1383,7 @@ impl BrowserHandle {
         filter: &net::CookieFilter,
     ) -> Result<usize, BrowserError> {
         self.ensure_open()?;
-        Ok(self.context.delete_cookies(user_context, filter))
+        Ok(self.services.context.delete_cookies(user_context, filter))
     }
 
     pub fn delete_cookies_for_url(
@@ -1243,22 +1393,14 @@ impl BrowserHandle {
         name: Option<&str>,
     ) -> Result<usize, BrowserError> {
         self.ensure_open()?;
-        Ok(self.context.delete_cookies_for_url(user_context, url, name))
-    }
-
-    pub(crate) async fn open_window(
-        &self,
-        options: OpenWindowOptions,
-    ) -> Result<OpenedTab, BrowserError> {
-        self.call(|reply| Command::OpenWindow {
-            options: Box::new(options),
-            reply,
-        })
-        .await?
+        Ok(self
+            .services
+            .context
+            .delete_cookies_for_url(user_context, url, name))
     }
 
     pub async fn wait_closed(&self) {
-        let mut closed = self.closed.clone();
+        let mut closed = self.services.closed.clone();
         while !*closed.borrow_and_update() {
             if closed.changed().await.is_err() {
                 break;
@@ -1271,7 +1413,8 @@ impl BrowserHandle {
         let (reply, reply_rx) = oneshot::channel();
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — this bounds the command queue, so a run loop stuck in a page turn cannot hold the host that asked to close.
         let queued = async {
-            self.commands
+            self.services
+                .commands
                 .send(Command::Close { accepted, reply })
                 .await
                 .map_err(|_| stopped())?;
@@ -1293,7 +1436,7 @@ impl BrowserHandle {
     }
 
     fn request_close(&self) {
-        let _result = self.commands.try_send(Command::RequestClose);
+        let _result = self.services.commands.try_send(Command::RequestClose);
     }
 }
 
@@ -1433,7 +1576,7 @@ mod tests {
     use std::io;
     use std::pin::Pin;
     use std::sync::atomic::AtomicU64;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime};
 
     use net::{Cookie, SameSite};
@@ -1441,8 +1584,9 @@ mod tests {
     use webstorage::{StorageKey, StorageKind};
 
     use super::{
-        Browser, BrowserContext, BrowserError, BrowserHandle, BrowserOptions, Command,
-        LifecycleNotifier, TabRegistry, UserContextId, UserContextOptions,
+        Browser, BrowserContext, BrowserError, BrowserHandle, BrowserOptions, BrowserServices,
+        Command, LifecycleNotifier, RendererProcessManager, TabRegistry, UserContextId,
+        UserContextOptions,
     };
     use crate::actor::TabId;
     use crate::broadcast::ContextEvent;
@@ -1477,16 +1621,29 @@ mod tests {
         let (commands, commands_rx) = mpsc::channel(4);
         let (_closed_tx, closed) = watch::channel(false);
         let lifecycle = LifecycleNotifier::new();
-        let handle = BrowserHandle {
+        let tabs = TabRegistry::new();
+        let services = BrowserServices {
             commands,
             closed,
-            context,
-            tabs: TabRegistry::new(),
-            renderers: Arc::new(OnceLock::new()),
+            context: Arc::clone(&context),
+            tabs: tabs.clone(),
+            prompt_broker: Arc::new(PromptBroker::new()),
+        };
+        let renderers = Arc::new(RendererProcessManager::new(
+            context.session_storage(),
+            services.clone(),
+            tabs,
+            (*identity).clone(),
+            context.clock(),
+            Arc::new(NoRenderer),
+            RendererCallPolicy::default(),
+        ));
+        let handle = BrowserHandle {
+            services,
+            renderers,
             identity,
             lifecycle,
             network_broker: Arc::new(NetworkBroker::new()),
-            prompt_broker: Arc::new(PromptBroker::new()),
             next_automation_session: Arc::new(AtomicU64::new(1)),
         };
         (handle, commands_rx)
@@ -1531,6 +1688,7 @@ mod tests {
         let (handle, _commands) = test_handle();
         let context = UserContextId::default_context();
         let partition = handle
+            .services
             .context
             .partition_services(&context)
             .expect("default partition");
@@ -1563,10 +1721,10 @@ mod tests {
         let (handle, _commands) = test_handle();
         let first = TabId::new(1);
         let second = TabId::new(2);
-        handle.context.create_tab(first);
-        handle.context.create_tab(second);
+        handle.services.context.create_tab(first);
+        handle.services.context.create_tab(second);
         let key = StorageKey::parse("https://app.test").expect("origin");
-        let sessions = handle.context.session_storage();
+        let sessions = handle.services.context.session_storage();
         let _ = sessions.set(first, &key, "b", "2");
         let _ = sessions.set(first, &key, "a", "1");
         let _ = sessions.set(second, &key, "a", "9");
@@ -1685,6 +1843,7 @@ mod tests {
         let (handle, _commands) = test_handle();
         let context = UserContextId::default_context();
         let partition = handle
+            .services
             .context
             .partition_services(&context)
             .expect("default partition");
@@ -1703,8 +1862,12 @@ mod tests {
             .expect("clear local");
 
         let tab = TabId::new(7);
-        handle.context.create_tab(tab);
-        let _ = handle.context.session_storage().set(tab, &key, "a", "1");
+        handle.services.context.create_tab(tab);
+        let _ = handle
+            .services
+            .context
+            .session_storage()
+            .set(tab, &key, "a", "1");
         handle
             .clear_session_storage(tab, "https://app.test")
             .expect("clear session");
