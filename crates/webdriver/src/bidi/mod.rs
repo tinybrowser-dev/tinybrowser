@@ -1010,7 +1010,6 @@ fn lifecycle_task(
                     .await;
                     realm::on_tab_closed(&state, tab, &user_context).await;
                     lock(&state.client_windows).remove(tab);
-                    state.sessions.lock().await.input_states.clear(tab);
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
                     let fallback = blank_root();
                     let root = frames

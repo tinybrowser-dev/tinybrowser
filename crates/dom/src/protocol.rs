@@ -2395,6 +2395,95 @@ impl<T> BrowserServices for T where
 {
 }
 
+// https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionElementRef {
+    Classic(u64),
+    BidiShared { shared_id: String, context: String },
+}
+
+// https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionOrigin {
+    Viewport,
+    Pointer { id: String },
+    Element(ActionElementRef),
+}
+
+// https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionOriginError {
+    Stale,
+    NoSuchNode,
+    NoSuchElement,
+    MoveTargetOutOfBounds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedActionOrigin {
+    pub target: [f64; 2],
+    pub from: [f64; 2],
+}
+
+// https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PointerActionProps {
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub pressure: Option<f64>,
+    pub tangential_pressure: Option<f64>,
+    pub twist: Option<f64>,
+    pub altitude_angle: Option<f64>,
+    pub azimuth_angle: Option<f64>,
+    pub modifiers: Option<u32>,
+}
+
+// https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum InputEvent {
+    PointerMove {
+        id: String,
+        pointer_type: Option<String>,
+        x: f64,
+        y: f64,
+        props: PointerActionProps,
+    },
+    PointerDown {
+        id: String,
+        pointer_type: Option<String>,
+        button: u32,
+        props: PointerActionProps,
+    },
+    PointerUp {
+        id: String,
+        pointer_type: Option<String>,
+        button: u32,
+        props: PointerActionProps,
+    },
+    PointerCancel {
+        id: String,
+        pointer_type: Option<String>,
+    },
+    KeyDown {
+        id: String,
+        value: String,
+        modifiers: Option<u32>,
+    },
+    KeyUp {
+        id: String,
+        value: String,
+        modifiers: Option<u32>,
+    },
+    WheelScroll {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    ClearClickChain,
+    ReleaseAll,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

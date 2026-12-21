@@ -1033,14 +1033,43 @@
     metaDown = false;
     clearActive();
   };
-  // https://w3c.github.io/webdriver/#release-actions
-  host.__tbWebDriverReleaseActions = function(entries, saved) {
-    importState(saved);
-    for (const entry of entries) dispatchAction(entry.source, entry.item);
-    resetInputState();
-    return exportState();
+  const clearClickChain = () => {
+    for (const id of pointerIds) {
+      const state = pointerStates.get(id);
+      if (state) {
+        state.clicks = 0;
+        state.lastDown = null;
+      }
+    }
   };
-  Object.defineProperty(host, '__tbWebDriverReleaseActions', {
+  const releaseAll = () => {
+    for (const value of pressedKeys.toReversed()) {
+      keyItem({ type: 'keyUp', value }, false, null, pressedKeySources.get(value));
+    }
+    for (const id of pointerIds.slice()) {
+      const state = pointerStates.get(id);
+      if (!state) continue;
+      for (const button of state.pressed.toReversed()) {
+        pointerItem(state, { type: 'pointerUp', button });
+      }
+    }
+    resetInputState();
+  };
+  host.__tbWebDriverPointerPos = id => {
+    const state = pointerStates.get(id);
+    return state ? [state.x, state.y] : [0, 0];
+  };
+  Object.defineProperty(host, '__tbWebDriverPointerPos', {
+    writable: false, configurable: false, enumerable: false,
+  });
+  host.__tbWebDriverDispatchInput = entries => {
+    for (const entry of entries) {
+      if (entry.kind === 'clearClickChain') clearClickChain();
+      else if (entry.kind === 'releaseAll') releaseAll();
+      else dispatchAction(entry.source, entry.item);
+    }
+  };
+  Object.defineProperty(host, '__tbWebDriverDispatchInput', {
     writable: false, configurable: false, enumerable: false,
   });
 })();

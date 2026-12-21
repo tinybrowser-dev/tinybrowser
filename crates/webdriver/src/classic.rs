@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use browser::{
-    Cookie, CookieDomain, DirectCookie, FrameId, GotoOutcome, PromptBehavior, PromptEvent,
-    PromptKind, RemoteValue, RenderRequest, SameSite, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, ScriptFailure, TabError, TabEvent, TabHandle, TabId,
+    ActionElementRef, ActionOriginError, Cookie, CookieDomain, DirectCookie, FrameId, GotoOutcome,
+    PromptBehavior, PromptEvent, PromptKind, RemoteValue, RenderRequest, SameSite, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, ScriptFailure, TabError, TabEvent, TabHandle, TabId,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -2315,20 +2315,20 @@ async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) 
                     Ok(remote) => remote,
                     Err(reply) => return reply,
                 };
-                *origin = json!({ "__tbRemote": remote });
+                if let Ok(value) = serde_json::to_value(ActionElementRef::Classic(remote)) {
+                    *origin = value;
+                }
             }
         }
         resolved.push(source);
     }
-    let states = Arc::clone(&sessions.lock().await.input_states);
+    let queues = Arc::clone(&sessions.lock().await.action_queues);
     let target = actions::Target {
         tab: &snapshot.tab,
         frame: snapshot.frame,
-        context: None,
-        runtime: "",
         timeout: snapshot.script_timeout,
     };
-    match actions::perform(&target, &resolved, &states).await {
+    match actions::perform(&target, &resolved, &queues).await {
         Ok(()) => ok(Value::Null),
         Err(err) => action_error(err),
     }
@@ -2336,15 +2336,16 @@ async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) 
 
 fn action_error(err: ActionError) -> (u16, Value) {
     match err {
-        ActionError::NoSuchNode | ActionError::NoSuchElement | ActionError::Stale => {
-            error(404, "stale element reference", "origin element is stale")
-        }
-        ActionError::MoveTargetOutOfBounds => error(
+        ActionError::Origin(
+            ActionOriginError::NoSuchNode
+            | ActionOriginError::NoSuchElement
+            | ActionOriginError::Stale,
+        ) => error(404, "stale element reference", "origin element is stale"),
+        ActionError::Origin(ActionOriginError::MoveTargetOutOfBounds) => error(
             400,
             "move target out of bounds",
             "move target is outside viewport",
         ),
-        ActionError::MalformedReply => error(500, "unknown error", "actions were not performed"),
         ActionError::Script(err) => {
             let message = err.to_string();
             if message.contains("stale element reference") {
@@ -2364,15 +2365,13 @@ async fn release_actions(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         Ok(snapshot) => snapshot,
         Err(reply) => return reply,
     };
-    let states = Arc::clone(&sessions.lock().await.input_states);
+    let queues = Arc::clone(&sessions.lock().await.action_queues);
     let target = actions::Target {
         tab: &snapshot.tab,
         frame: snapshot.frame,
-        context: None,
-        runtime: "",
         timeout: snapshot.script_timeout,
     };
-    match actions::release(&target, &states).await {
+    match actions::release(&target, &queues).await {
         Ok(()) => ok(Value::Null),
         Err(ActionError::Script(err)) => script_error(&err),
         Err(err) => action_error(err),
@@ -3008,7 +3007,7 @@ async fn close_window(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value)
             return error(404, "no such window", &found.current);
         };
         let tab_id = window.tab.id();
-        guard.input_states.clear(tab_id);
+        guard.action_queues.clear(tab_id);
         let remaining = guard.ordered_handles(session).unwrap_or_default();
         let removed_session = if remaining.is_empty() {
             guard.open.remove(session)

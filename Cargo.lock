@@ -4703,7 +4703,6 @@ dependencies = [
  "http",
  "logging",
  "rt",
- "serde",
  "serde_json",
  "server",
  "thiserror",

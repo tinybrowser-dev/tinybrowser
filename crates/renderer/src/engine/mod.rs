@@ -1787,6 +1787,30 @@ impl Engine {
         self.frame_mut(frame)?.dom(request)
     }
 
+    // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+    pub fn resolve_action_origin(
+        &mut self,
+        frame: FrameId,
+        origin: &crate::ActionOrigin,
+        offset: [f64; 2],
+        pointer_id: Option<&str>,
+    ) -> Result<Result<crate::ResolvedActionOrigin, crate::ActionOriginError>, TabError> {
+        self.frame_mut(frame)?
+            .resolve_action_origin(origin, offset, pointer_id)
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+    pub fn dispatch_input(
+        &mut self,
+        frame: FrameId,
+        events: &[crate::InputEvent],
+        timeout: Option<Duration>,
+    ) -> Result<(), TabError> {
+        let result = self.frame_mut(frame)?.dispatch_input(events, timeout);
+        self.reconcile_frames();
+        result
+    }
+
     pub fn screenshot_frame(
         &mut self,
         frame: FrameId,

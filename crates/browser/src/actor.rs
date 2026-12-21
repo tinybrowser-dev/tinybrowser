@@ -420,11 +420,7 @@ enum Command {
         seed: u64,
         reply: ReplySender<()>,
     },
-    Dom {
-        frame: FrameId,
-        request: renderer::DomRequest,
-        reply: ReplySender<renderer::DomReply>,
-    },
+    Input(InputCommand),
     Screenshot {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
@@ -576,6 +572,11 @@ impl ScreencastCommand {
 }
 
 enum InspectionCommand {
+    Dom {
+        frame: FrameId,
+        request: renderer::DomRequest,
+        reply: ReplySender<renderer::DomReply>,
+    },
     DocumentUrl {
         frame: FrameId,
         reply: ReplySender<String>,
@@ -626,6 +627,7 @@ impl InspectionCommand {
     fn abandoned(&self) -> bool {
         replies_closed!(
             self,
+            Dom,
             DocumentUrl,
             DocumentTitle,
             DocumentOrigin,
@@ -995,10 +997,50 @@ impl TabHandle {
         frame: FrameId,
         request: renderer::DomRequest,
     ) -> Result<renderer::DomReply, TabError> {
-        self.ask(|reply| Command::Dom {
-            frame,
-            request,
-            reply,
+        self.ask(|reply| {
+            Command::Inspect(InspectionCommand::Dom {
+                frame,
+                request,
+                reply,
+            })
+        })
+        .await
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+    pub async fn resolve_action_origin(
+        &self,
+        frame: FrameId,
+        origin: renderer::ActionOrigin,
+        offset: [f64; 2],
+        pointer_id: Option<String>,
+    ) -> Result<Result<renderer::ResolvedActionOrigin, renderer::ActionOriginError>, TabError> {
+        self.ask(|reply| {
+            Command::Input(InputCommand::ResolveActionOrigin {
+                frame,
+                origin,
+                offset,
+                pointer_id,
+                reply,
+            })
+        })
+        .await
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+    pub async fn dispatch_input(
+        &self,
+        frame: FrameId,
+        events: Vec<renderer::InputEvent>,
+        timeout: Option<Duration>,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| {
+            Command::Input(InputCommand::DispatchInput {
+                frame,
+                events,
+                timeout,
+                reply,
+            })
         })
         .await
     }
@@ -4691,10 +4733,11 @@ impl Command {
                 Self::Inspect(inspect) => inspect.abandoned(),
                 Self::Emulate(emulate) => emulate.abandoned(),
                 Self::Screencast(screencast) => screencast.abandoned(),
+                Self::Input(input) => input.abandoned(),
             },
             LoadHtml, LoadHtmlAt, ImportHistory, Goto, Execute, AddInitScript, MountInitScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
-            SetPageState, SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom, Dom,
+            SetPageState, SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom,
             Screenshot, Render,
             DocumentGeneration, RunUntilLoadTimeout, RunUntilJsTrue, AdoptRenderer
         )
@@ -4775,11 +4818,7 @@ impl Command {
             Command::ContentSize { frame, reply } => serve_content_size(tab, frame, reply).await,
             Command::ScheduleState { reply } => serve_schedule_state(tab, reply).await,
             Command::ReseedRandom { seed, reply } => answer(reply, reseed_random(tab, seed).await),
-            Command::Dom {
-                frame,
-                request,
-                reply,
-            } => serve_dom(tab, frame, request, reply).await,
+            Command::Input(input) => input.serve(tab).await,
             Command::Screenshot {
                 frame,
                 request,
@@ -4837,6 +4876,11 @@ impl ScreencastCommand {
 impl InspectionCommand {
     async fn serve(self, tab: &mut Tab) {
         match self {
+            Self::Dom {
+                frame,
+                request,
+                reply,
+            } => serve_dom(tab, frame, request, reply).await,
             Self::DocumentUrl { frame, reply } => {
                 let result = if frame == FrameId::MAIN {
                     Ok(tab.document_url.to_string())
@@ -5206,6 +5250,69 @@ async fn serve_dom(
 ) {
     let result = tab.renderer_request(command::Dom { frame, request }).await;
     let _result = reply.send(result);
+}
+
+enum InputCommand {
+    ResolveActionOrigin {
+        frame: FrameId,
+        origin: renderer::ActionOrigin,
+        offset: [f64; 2],
+        pointer_id: Option<String>,
+        reply: ReplySender<Result<renderer::ResolvedActionOrigin, renderer::ActionOriginError>>,
+    },
+    DispatchInput {
+        frame: FrameId,
+        events: Vec<renderer::InputEvent>,
+        timeout: Option<Duration>,
+        reply: ReplySender<()>,
+    },
+}
+
+impl InputCommand {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::ResolveActionOrigin { reply, .. } => reply.is_closed(),
+            Self::DispatchInput { reply, .. } => reply.is_closed(),
+        }
+    }
+
+    async fn serve(self, tab: &mut Tab) {
+        match self {
+            Self::ResolveActionOrigin {
+                frame,
+                origin,
+                offset,
+                pointer_id,
+                reply,
+            } => {
+                let result = tab
+                    .renderer_request(command::ResolveActionOrigin {
+                        frame,
+                        origin,
+                        offset,
+                        pointer_id,
+                    })
+                    .await;
+                let _result = reply.send(result);
+            }
+            Self::DispatchInput {
+                frame,
+                events,
+                timeout,
+                reply,
+            } => {
+                let timeout_ms = timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                let result = tab
+                    .renderer_request(command::DispatchInput {
+                        frame,
+                        events,
+                        timeout_ms,
+                    })
+                    .await;
+                let _result = reply.send(result);
+            }
+        }
+    }
 }
 
 async fn serve_js_waiter(
