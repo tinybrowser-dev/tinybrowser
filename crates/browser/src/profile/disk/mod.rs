@@ -1,12 +1,12 @@
+mod sqlite;
+
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use net::{Cookie, CookieDomain, SameSite, Site};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::Profile;
 use super::store::ProfileStorage;
@@ -17,13 +17,10 @@ use crate::extension::{
 use crate::private_fs;
 use crate::storage::{CookieStore, StorageAreas};
 
-const COOKIES_VERSION: &str = "tinybrowser-cookies-v1";
-const LOCAL_STORAGE_VERSION: &str = "tinybrowser-localstorage-v1";
-const INDEXED_DB_VERSION: &str = "tinybrowser-indexeddb-v1";
 const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v2";
 const EXTENSION_STORAGE_VERSION: &str = "tinybrowser-extension-storage-v1";
 const EXTENSION_PREFS_VERSION: &str = "tinybrowser-extension-prefs-v1";
-static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static EXTENSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html — record locks never conflict within one process, so this registry refuses a second open of a profile.
 static OPEN_PROFILES: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -102,12 +99,52 @@ impl ProfileStorage for ProfileStore {
         ProfileStore::save_local_storage(self, storage)
     }
 
+    fn put_local_storage(&self, origin: &str, key: &str, value: &str) -> io::Result<()> {
+        self.db.put_local_storage(origin, key, value)
+    }
+
+    fn remove_local_storage(&self, origin: &str, key: &str) -> io::Result<()> {
+        self.db.remove_local_storage(origin, key)
+    }
+
+    fn clear_local_storage_origin(&self, origin: &str) -> io::Result<()> {
+        self.db.clear_local_storage_origin(origin)
+    }
+
+    fn clear_local_storage_all(&self) -> io::Result<()> {
+        self.db.clear_local_storage_all()
+    }
+
+    fn replace_local_storage(&self, rows: &[(String, String, String)]) -> io::Result<()> {
+        self.db.replace_local_storage(rows)
+    }
+
     fn load_indexed_db(&self, storage: &StorageAreas) -> io::Result<()> {
         ProfileStore::load_indexed_db(self, storage)
     }
 
     fn save_indexed_db(&self, storage: &StorageAreas) -> io::Result<()> {
         ProfileStore::save_indexed_db(self, storage)
+    }
+
+    fn put_indexed_db(&self, origin: &str, key: &str, value: &str) -> io::Result<()> {
+        self.db.put_indexed_db(origin, key, value)
+    }
+
+    fn remove_indexed_db(&self, origin: &str, key: &str) -> io::Result<()> {
+        self.db.remove_indexed_db(origin, key)
+    }
+
+    fn clear_indexed_db_origin(&self, origin: &str) -> io::Result<()> {
+        self.db.clear_indexed_db_origin(origin)
+    }
+
+    fn clear_indexed_db_all(&self) -> io::Result<()> {
+        self.db.clear_indexed_db_all()
+    }
+
+    fn replace_indexed_db(&self, rows: &[(String, String, String)]) -> io::Result<()> {
+        self.db.replace_indexed_db(rows)
     }
 
     fn load_extensions(&self, extensions: &ExtensionState) -> io::Result<()> {
@@ -140,7 +177,9 @@ impl ProfileStorage for ProfileStore {
 
 pub(crate) struct ProfileStore {
     lock: ProfileLock,
-    disk: Mutex<()>,
+    db: sqlite::SqliteProfileDb,
+    cookies_write: Mutex<()>,
+    extensions_lock: Mutex<()>,
 }
 
 impl ProfileStore {
@@ -150,9 +189,13 @@ impl ProfileStore {
             .join("profiles")
             .join(profile.name().as_str());
         private_fs::create_dir(&root)?;
+        let lock = ProfileLock::acquire(&root)?;
+        let db = sqlite::SqliteProfileDb::open(&lock.root)?;
         Ok(Self {
-            lock: ProfileLock::acquire(&root)?,
-            disk: Mutex::new(()),
+            lock,
+            db,
+            cookies_write: Mutex::new(()),
+            extensions_lock: Mutex::new(()),
         })
     }
 
@@ -166,111 +209,63 @@ impl ProfileStore {
     }
 
     pub(crate) fn load_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
-        let path = self.cookies_path();
-        let _disk = self.lock_disk();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let records = std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|text| parse_cookies(text).ok());
-        if let Some(records) = records {
-            cookies.import(records);
-            cookies.mark_clean();
-            return Ok(());
-        }
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        fs::rename(
-            &path,
-            path.with_file_name(format!("cookies.corrupt.{stamp}")),
-        )?;
+        let records = self.db.load_cookies()?;
+        cookies.import_loaded(records);
         Ok(())
     }
 
     pub(crate) fn save_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
-        let _disk = self.lock_disk();
+        let _write = self
+            .cookies_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some((records, revision)) = cookies.export_dirty() else {
             return Ok(());
         };
-        let encoded = encode_cookies(&records);
-        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(self.root(), "cookies", seq, &encoded)?;
+        self.db.replace_cookies(&records)?;
         cookies.mark_clean_at(revision);
         Ok(())
     }
 
-    fn lock_disk(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.disk
+    fn lock_extensions(&self) -> MutexGuard<'_, ()> {
+        self.extensions_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn load_local_storage(&self, storage: &StorageAreas) -> io::Result<()> {
-        self.load_areas("localstorage", LOCAL_STORAGE_VERSION, storage)
+        let rows = self.db.load_local_storage()?;
+        storage.import_loaded(rows);
+        Ok(())
     }
 
     pub(crate) fn load_indexed_db(&self, storage: &StorageAreas) -> io::Result<()> {
-        self.load_areas("indexeddb", INDEXED_DB_VERSION, storage)
-    }
-
-    fn load_areas(&self, file: &str, version: &str, storage: &StorageAreas) -> io::Result<()> {
-        let path = self.root().join(file);
-        let _disk = self.lock_disk();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let rows = std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|text| parse_areas(text, version).ok());
-        if let Some(rows) = rows {
-            storage.import(rows);
-            return Ok(());
-        }
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        fs::rename(
-            &path,
-            path.with_file_name(format!("{file}.corrupt.{stamp}")),
-        )?;
+        let rows = self.db.load_indexed_db()?;
+        storage.import_loaded(rows);
         Ok(())
     }
 
     pub(crate) fn save_local_storage(&self, storage: &StorageAreas) -> io::Result<()> {
-        self.save_areas("localstorage", LOCAL_STORAGE_VERSION, storage)
-    }
-
-    pub(crate) fn save_indexed_db(&self, storage: &StorageAreas) -> io::Result<()> {
-        self.save_areas("indexeddb", INDEXED_DB_VERSION, storage)
-    }
-
-    fn save_areas(&self, file: &str, version: &str, storage: &StorageAreas) -> io::Result<()> {
-        let _disk = self.lock_disk();
         if !storage.is_dirty() {
             return Ok(());
         }
-        let encoded = encode_areas(&storage.export(), version);
-        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(self.root(), file, seq, &encoded)?;
+        self.db.replace_local_storage(&storage.export())?;
         storage.mark_clean();
         Ok(())
     }
 
-    fn cookies_path(&self) -> PathBuf {
-        self.root().join("cookies")
+    pub(crate) fn save_indexed_db(&self, storage: &StorageAreas) -> io::Result<()> {
+        if !storage.is_dirty() {
+            return Ok(());
+        }
+        self.db.replace_indexed_db(&storage.export())?;
+        storage.mark_clean();
+        Ok(())
     }
 
     pub(crate) fn load_extensions(&self, state: &ExtensionState) -> io::Result<()> {
         let root = self.root().join("extensions");
-        let _disk = self.lock_disk();
+        let _extensions = self.lock_extensions();
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -317,7 +312,7 @@ impl ProfileStore {
             return Ok(());
         }
         let root = self.root().join("extensions");
-        let _disk = self.lock_disk();
+        let _extensions = self.lock_extensions();
         let persistent = state.persistent();
         let live: std::collections::HashSet<_> =
             persistent.iter().map(|extension| extension.id).collect();
@@ -335,7 +330,7 @@ impl ProfileStore {
                 }
             }
         }
-        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = EXTENSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let packages = state.packages_changed();
         for extension in &persistent {
             if packages {
@@ -353,29 +348,20 @@ impl ProfileStore {
         &self,
         storage: &mut crate::extension::StorageData,
     ) -> io::Result<()> {
-        let path = self.root().join("extension_storage");
-        let _disk = self.lock_disk();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(payload) = self.db.load_extension_storage()? else {
+            return Ok(());
         };
-        let stored: StoredExtensionStorage =
-            match serde_json::from_slice::<StoredExtensionStorage>(&bytes) {
-                Ok(stored) if stored.version == EXTENSION_STORAGE_VERSION => stored,
-                Ok(_) | Err(_) => {
-                    let stamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
-                    fs::rename(
-                        &path,
-                        path.with_file_name(format!("extension_storage.corrupt.{stamp}")),
-                    )?;
-                    return Ok(());
-                }
-            };
-        storage.persisted = stored.data.persisted;
+        match serde_json::from_str::<StoredExtensionStorage>(&payload) {
+            Ok(stored) if stored.version == EXTENSION_STORAGE_VERSION => {
+                storage.persisted = stored.data.persisted;
+            }
+            Ok(_) | Err(_) => {
+                logging::warn!(
+                    target: "browser::profile",
+                    "ignoring unreadable extension storage payload in profile database"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -383,14 +369,12 @@ impl ProfileStore {
         &self,
         storage: &crate::extension::StorageData,
     ) -> io::Result<()> {
-        let _disk = self.lock_disk();
         let stored = StoredExtensionStorage {
             version: EXTENSION_STORAGE_VERSION.to_owned(),
             data: storage.clone(),
         };
         let encoded = serde_json::to_string(&stored).map_err(io::Error::other)?;
-        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(self.root(), "extension_storage", seq, &encoded)
+        self.db.save_extension_storage(&encoded)
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/event_router.cc — kRegisteredServiceWorkerEvents outlives the worker, so a profile load knows which events may start it
@@ -398,29 +382,20 @@ impl ProfileStore {
         &self,
         prefs: &mut crate::extension::ExtensionPrefs,
     ) -> io::Result<()> {
-        let path = self.root().join("extension_prefs");
-        let _disk = self.lock_disk();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(payload) = self.db.load_extension_prefs()? else {
+            return Ok(());
         };
-        let stored: StoredExtensionPrefs =
-            match serde_json::from_slice::<StoredExtensionPrefs>(&bytes) {
-                Ok(stored) if stored.version == EXTENSION_PREFS_VERSION => stored,
-                Ok(_) | Err(_) => {
-                    let stamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
-                    fs::rename(
-                        &path,
-                        path.with_file_name(format!("extension_prefs.corrupt.{stamp}")),
-                    )?;
-                    return Ok(());
-                }
-            };
-        *prefs = stored.prefs;
+        match serde_json::from_str::<StoredExtensionPrefs>(&payload) {
+            Ok(stored) if stored.version == EXTENSION_PREFS_VERSION => {
+                *prefs = stored.prefs;
+            }
+            Ok(_) | Err(_) => {
+                logging::warn!(
+                    target: "browser::profile",
+                    "ignoring unreadable extension prefs payload in profile database"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -428,14 +403,12 @@ impl ProfileStore {
         &self,
         prefs: &crate::extension::ExtensionPrefs,
     ) -> io::Result<()> {
-        let _disk = self.lock_disk();
         let stored = StoredExtensionPrefs {
             version: EXTENSION_PREFS_VERSION.to_owned(),
             prefs: prefs.clone(),
         };
         let encoded = serde_json::to_string(&stored).map_err(io::Error::other)?;
-        let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(self.root(), "extension_prefs", seq, &encoded)
+        self.db.save_extension_prefs(&encoded)
     }
 }
 
@@ -558,9 +531,13 @@ fn encode_extension_meta(extension: &PersistentExtension) -> String {
     out
 }
 
-fn dnr_bytes(extension: &PersistentExtension) -> Vec<u8> {
-    serde_json::to_vec(&extension.dnr.persisted())
-        .expect("the declarative net request state serializes")
+fn write_dnr(
+    directory: &std::path::Path,
+    extension: &PersistentExtension,
+    seq: u64,
+) -> io::Result<()> {
+    let encoded = serde_json::to_string(&extension.dnr.persisted()).map_err(io::Error::other)?;
+    private_fs::write_atomically(directory, "dnr", seq, &encoded)
 }
 
 fn write_extension(
@@ -584,8 +561,7 @@ fn write_extension(
         }
         write_package_file(&target, bytes)?;
     }
-    let dnr = dnr_bytes(extension);
-    write_private(&temporary.join("dnr"), &dnr)?;
+    write_dnr(&temporary, extension, seq)?;
     write_private(
         &temporary.join("meta"),
         encode_extension_meta(extension).as_bytes(),
@@ -629,13 +605,7 @@ fn write_extension_state(
     }
     let meta = encode_extension_meta(extension);
     private_fs::write_atomically(&directory, "meta", seq, &meta)?;
-    let dnr = dnr_bytes(extension);
-    private_fs::write_atomically(
-        &directory,
-        "dnr",
-        seq,
-        std::str::from_utf8(&dnr).expect("the declarative net request state is UTF-8"),
-    )
+    write_dnr(&directory, extension, seq)
 }
 
 fn read_extension_files(root: &std::path::Path) -> io::Result<::extensions::FileMap> {
@@ -678,119 +648,6 @@ fn read_extension_files(root: &std::path::Path) -> io::Result<::extensions::File
     Ok(files)
 }
 
-fn encode_cookies(records: &[Cookie]) -> String {
-    let mut out = String::from(COOKIES_VERSION);
-    out.push('\n');
-    for record in records {
-        push_escaped(&mut out, &record.name);
-        out.push('\t');
-        push_escaped(&mut out, &record.value);
-        out.push('\t');
-        out.push_str(&optional_millis(record.expiry));
-        out.push('\t');
-        push_escaped(&mut out, record.domain.host());
-        out.push('\t');
-        push_escaped(&mut out, &record.path);
-        out.push('\t');
-        out.push_str(&unix_millis(record.created).to_string());
-        out.push('\t');
-        out.push_str(&unix_millis(record.last_access).to_string());
-        out.push('\t');
-        out.push(if record.domain.is_host_only() {
-            '1'
-        } else {
-            '0'
-        });
-        out.push('\t');
-        out.push(if record.secure { '1' } else { '0' });
-        out.push('\t');
-        out.push(if record.http_only { '1' } else { '0' });
-        out.push('\t');
-        out.push_str(same_site_token(record.same_site));
-        out.push('\t');
-        if let Some(key) = &record.partition_key {
-            push_escaped(&mut out, &key.to_string());
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn parse_cookies(text: &str) -> io::Result<Vec<Cookie>> {
-    let mut lines = text.lines();
-    let Some(version) = lines.next() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty cookie file",
-        ));
-    };
-    if version != COOKIES_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported cookie file",
-        ));
-    }
-    let mut records = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        records.push(parse_cookie_line(line)?);
-    }
-    Ok(records)
-}
-
-fn parse_cookie_line(line: &str) -> io::Result<Cookie> {
-    let mut parts = line.split('\t');
-    let name = unescape(next_field(&mut parts, "name")?);
-    let value = unescape(next_field(&mut parts, "value")?);
-    let expiry = parse_optional_millis(next_field(&mut parts, "expiry")?)?;
-    let domain = unescape(next_field(&mut parts, "domain")?);
-    let path = unescape(next_field(&mut parts, "path")?);
-    let created = millis_to_time(parse_i64(next_field(&mut parts, "created")?)?);
-    let last_access = millis_to_time(parse_i64(next_field(&mut parts, "last_access")?)?);
-    let host_only = parse_flag(next_field(&mut parts, "host_only")?)?;
-    let secure = parse_flag(next_field(&mut parts, "secure")?)?;
-    let http_only = parse_flag(next_field(&mut parts, "http_only")?)?;
-    let same_site = parse_same_site(next_field(&mut parts, "same_site")?)?;
-    let partition_key = parts
-        .next()
-        .map(unescape)
-        .filter(|key| !key.is_empty())
-        .map(|key| {
-            Site::parse(&key)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cookie partition key"))
-        })
-        .transpose()?;
-    let domain = if host_only {
-        CookieDomain::HostOnly(domain)
-    } else {
-        CookieDomain::Domain(domain)
-    };
-    Ok(Cookie {
-        name,
-        value,
-        expiry,
-        domain,
-        path,
-        created,
-        last_access,
-        secure,
-        http_only,
-        same_site,
-        partition_key,
-    })
-}
-
-fn next_field<'a>(parts: &mut std::str::Split<'a, char>, name: &str) -> io::Result<&'a str> {
-    parts.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("missing cookie field {name}"),
-        )
-    })
-}
-
 fn push_escaped(out: &mut String, value: &str) {
     for ch in value.chars() {
         match ch {
@@ -825,121 +682,10 @@ fn unescape(value: &str) -> String {
     out
 }
 
-fn unix_millis(time: SystemTime) -> i64 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
-        Err(error) => -i64::try_from(error.duration().as_millis()).unwrap_or(i64::MAX),
-    }
-}
-
-fn millis_to_time(millis: i64) -> SystemTime {
-    let duration = Duration::from_millis(millis.unsigned_abs());
-    if millis >= 0 {
-        UNIX_EPOCH + duration
-    } else {
-        UNIX_EPOCH.checked_sub(duration).unwrap_or(UNIX_EPOCH)
-    }
-}
-
-fn optional_millis(time: Option<SystemTime>) -> String {
-    time.map_or_default(|expiry| unix_millis(expiry).to_string())
-}
-
-fn parse_optional_millis(raw: &str) -> io::Result<Option<SystemTime>> {
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(millis_to_time(parse_i64(raw)?)))
-}
-
-fn parse_i64(raw: &str) -> io::Result<i64> {
-    raw.parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cookie timestamp"))
-}
-
-fn parse_flag(raw: &str) -> io::Result<bool> {
-    match raw {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "cookie flag")),
-    }
-}
-
-fn same_site_token(value: SameSite) -> &'static str {
-    match value {
-        SameSite::Strict => "Strict",
-        SameSite::Lax => "Lax",
-        SameSite::None => "None",
-        SameSite::Default => "Default",
-    }
-}
-
-fn parse_same_site(raw: &str) -> io::Result<SameSite> {
-    match raw {
-        "Strict" => Ok(SameSite::Strict),
-        "Lax" => Ok(SameSite::Lax),
-        "None" => Ok(SameSite::None),
-        "Default" => Ok(SameSite::Default),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cookie same-site",
-        )),
-    }
-}
-
-fn encode_areas(rows: &[(String, String, String)], version: &str) -> String {
-    let mut out = String::from(version);
-    out.push('\n');
-    for (origin, key, value) in rows {
-        push_escaped(&mut out, origin);
-        out.push('\t');
-        push_escaped(&mut out, key);
-        out.push('\t');
-        push_escaped(&mut out, value);
-        out.push('\n');
-    }
-    out
-}
-
-fn parse_areas(text: &str, version: &str) -> io::Result<Vec<(String, String, String)>> {
-    let mut lines = text.lines();
-    let Some(found) = lines.next() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty storage area file",
-        ));
-    };
-    if found != version {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported storage area file",
-        ));
-    }
-    let mut rows = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split('\t');
-        let mut field = |name: &str| {
-            parts.next().map(unescape).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("missing storage area field {name}"),
-                )
-            })
-        };
-        let origin = field("origin")?;
-        let key = field("key")?;
-        let value = field("value")?;
-        rows.push((origin, key, value));
-    }
-    Ok(rows)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Arc;
 
     use super::*;
     use crate::extension::test_support;
@@ -978,16 +724,14 @@ mod tests {
     #[test]
     fn saved_profile_files_and_directories_are_private() {
         let temp = TempDir::new("profile-private");
-        let root = temp.path().join("profile");
-        private_fs::write_atomically(&root, "cookies", 0, "body").expect("cookies");
-        assert_eq!(mode(&root), 0o700, "profile directory mode");
-        assert_eq!(mode(&root.join("cookies")), 0o600, "saved file mode");
-        let lock = private_fs::file_options()
-            .create(true)
-            .open(root.join("lock"))
-            .expect("lock");
-        drop(lock);
-        assert_eq!(mode(&root.join("lock")), 0o600, "lock file mode");
+        let store = store(&temp);
+        assert_eq!(mode(store.root()), 0o700, "profile directory mode");
+        assert_eq!(
+            mode(&store.root().join("profile.sqlite")),
+            0o600,
+            "sqlite database file mode"
+        );
+        assert_eq!(mode(&store.root().join("lock")), 0o600, "lock file mode");
     }
 
     fn extensions_root(temp: &TempDir) -> PathBuf {
@@ -1003,8 +747,6 @@ mod tests {
     }
 
     fn stored_extension(lifetime: InstallLifetime) -> StoredExtension {
-        use std::sync::Arc;
-
         use ::extensions::{MatchPattern, Permission};
 
         use crate::extension::GrantedPermissions;
@@ -1179,26 +921,171 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_corrupt_sqlite_database_stays_private() {
+        let temp = TempDir::new("profile-sqlite-corrupt-mode");
+        let root = temp
+            .path()
+            .join("tinybrowser")
+            .join("profiles")
+            .join("default");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(root.join("profile.sqlite"), b"not a sqlite file").expect("corrupt db");
+
+        let reopened = store(&temp);
+        assert_eq!(mode(&reopened.root().join("profile.sqlite")), 0o600);
+    }
+}
+
+#[cfg(test)]
+mod sqlite_tests {
+    use std::sync::Arc;
+
+    use webstorage::StorageKey;
+
+    use super::*;
+    use crate::profile::store::{indexed_db_persistence, local_storage_persistence};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tinybrowser-{prefix}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(temp: &TempDir) -> ProfileStore {
+        ProfileStore::open_in(temp.path(), &Profile::default_named()).expect("profile store")
+    }
+
+    #[test]
     fn clean_cookie_store_skips_disk_write_until_mutated() {
         let temp = TempDir::new("profile-cookies-dirty");
         let store = store(&temp);
         let cookies = CookieStore::new(rt::Clock::default());
-        let cookies_file = store.root().join("cookies");
 
         store.save_cookies(&cookies).expect("clean save");
-        assert!(!cookies_file.exists());
+        assert_eq!(store.db.query_count("cookies"), 0);
 
         let page = url::Url::parse("https://example.com/").expect("url");
         assert!(cookies.add_cookie("persist=1; Max-Age=60", &page));
         store.save_cookies(&cookies).expect("dirty save");
-        assert!(cookies_file.exists());
+        assert_eq!(store.db.query_count("cookies"), 1);
 
         let reloaded = CookieStore::new(rt::Clock::default());
         store.load_cookies(&reloaded).expect("load");
-        fs::remove_file(&cookies_file).expect("remove");
+        store.db.replace_cookies(&[]).expect("clear table");
         store
             .save_cookies(&reloaded)
             .expect("clean save after load");
-        assert!(!cookies_file.exists());
+        assert_eq!(store.db.query_count("cookies"), 0);
+
+        assert!(reloaded.add_cookie("second=2; Max-Age=60", &page));
+        store
+            .save_cookies(&reloaded)
+            .expect("dirty save after edit");
+        assert_eq!(store.db.query_count("cookies"), 2);
+    }
+
+    #[test]
+    fn incremental_writes_survive_reopen_without_shutdown_flush() {
+        let temp = TempDir::new("profile-durable");
+        let origin = StorageKey::parse("https://app.test").expect("origin");
+        let page = url::Url::parse("https://app.test/").expect("url");
+        {
+            let profile: Arc<dyn ProfileStorage> = Arc::new(store(&temp));
+            let cookies = CookieStore::with_persistence(rt::Clock::default(), Arc::clone(&profile));
+            let local_storage =
+                StorageAreas::with_persistence(local_storage_persistence(Arc::clone(&profile)));
+            let indexed_db = StorageAreas::with_persistence(indexed_db_persistence(profile));
+
+            assert!(cookies.add_cookie("sid=abc; Max-Age=300", &page));
+            assert!(local_storage.set(&origin, "theme", "dark").is_ok());
+            assert!(local_storage.set(&origin, "dropme", "x").is_ok());
+            assert!(local_storage.remove(&origin, "dropme").is_some());
+            assert!(indexed_db.set(&origin, "m\0notes", r#"{"v":1}"#).is_ok());
+            assert!(
+                indexed_db
+                    .set(&origin, "r\0notes\0items\0k1", r#"{"text":"hi"}"#)
+                    .is_ok()
+            );
+        }
+
+        let reopened = store(&temp);
+        assert_eq!(reopened.db.query_count("cookies"), 1);
+        assert_eq!(reopened.db.query_count("local_storage"), 1);
+        assert_eq!(reopened.db.query_count("indexed_db_databases"), 1);
+        assert_eq!(reopened.db.query_count("indexed_db_records"), 1);
+        assert_eq!(reopened.db.query_count("indexed_db_entries"), 0);
+
+        let cookies = CookieStore::new(rt::Clock::default());
+        reopened.load_cookies(&cookies).expect("load cookies");
+        assert_eq!(cookies.cookies_for(&page, None), "sid=abc");
+
+        let local_storage = StorageAreas::default();
+        reopened
+            .load_local_storage(&local_storage)
+            .expect("load localStorage");
+        assert_eq!(local_storage.get(&origin, "theme").as_deref(), Some("dark"));
+        assert_eq!(local_storage.get(&origin, "dropme"), None);
+
+        let indexed_db = StorageAreas::default();
+        reopened
+            .load_indexed_db(&indexed_db)
+            .expect("load indexedDB");
+        assert_eq!(
+            indexed_db.get(&origin, "m\0notes").as_deref(),
+            Some(r#"{"v":1}"#)
+        );
+        assert_eq!(
+            indexed_db.get(&origin, "r\0notes\0items\0k1").as_deref(),
+            Some(r#"{"text":"hi"}"#)
+        );
+    }
+
+    #[test]
+    fn a_corrupt_sqlite_database_is_quarantined_and_reopened() {
+        let temp = TempDir::new("profile-sqlite-corrupt");
+        let root = temp
+            .path()
+            .join("tinybrowser")
+            .join("profiles")
+            .join("default");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(root.join("profile.sqlite"), b"not a sqlite file").expect("corrupt db");
+
+        let reopened = store(&temp);
+        assert_eq!(reopened.db.query_count("cookies"), 0);
+
+        let quarantined: Vec<_> = fs::read_dir(&root)
+            .expect("entries")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with("profile.sqlite.corrupt."))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
     }
 }

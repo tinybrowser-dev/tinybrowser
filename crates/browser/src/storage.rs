@@ -16,6 +16,7 @@ use webstorage::{StorageKey, StorageKind};
 use crate::actor::TabId;
 use crate::broadcast::{ContextEvent, StorageBroadcast};
 use crate::context::PartitionServices;
+use crate::profile::store::ProfileStorage;
 
 pub(crate) use webstorage::StorageAreas;
 pub(crate) type SessionStorage = webstorage::SessionStorage<TabId>;
@@ -166,12 +167,34 @@ const DEFAULT_CONTEXT: &str = "default";
 pub(crate) struct CookieStore {
     jar: Arc<Mutex<CookieJar>>,
     clock: Clock,
+    persistence: Option<Arc<dyn ProfileStorage>>,
 }
 impl CookieStore {
     pub(crate) fn new(clock: Clock) -> Self {
         Self {
             jar: Arc::new(Mutex::new(CookieJar::default())),
             clock,
+            persistence: None,
+        }
+    }
+
+    pub(crate) fn with_persistence(clock: Clock, persistence: Arc<dyn ProfileStorage>) -> Self {
+        Self {
+            jar: Arc::new(Mutex::new(CookieJar::default())),
+            clock,
+            persistence: Some(persistence),
+        }
+    }
+
+    pub(crate) fn flush_if_dirty(&self) {
+        let Some(store) = &self.persistence else {
+            return;
+        };
+        if !self.lock().is_dirty() {
+            return;
+        }
+        if let Err(error) = store.save_cookies(self) {
+            logging::warn!(target: "browser::profile", "cookie write failed: {error}");
         }
     }
 
@@ -215,10 +238,13 @@ impl CookieStore {
 
     pub(crate) fn set_cookie(&self, value: &str, url: &Url, partition_key: Option<&str>) {
         let origin = url.origin();
-        let _stored = self.lock().store(
+        let stored = self.lock().store(
             value,
             &self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key),
         );
+        if stored {
+            self.flush_if_dirty();
+        }
     }
 
     pub(crate) fn cookie_store_records(
@@ -250,6 +276,7 @@ impl CookieStore {
             write,
             &self.fetch_op(url, &origin, RetrievalKind::NonHttp, partition_key),
         );
+        self.flush_if_dirty();
     }
 
     pub(crate) fn cookie_records(&self, url: &Url) -> Vec<Cookie> {
@@ -260,10 +287,14 @@ impl CookieStore {
 
     pub(crate) fn add_cookie(&self, cookie: &str, url: &Url) -> bool {
         let origin = url.origin();
-        self.lock().store(
+        let stored = self.lock().store(
             cookie,
             &self.fetch_op(url, &origin, RetrievalKind::Http, None),
-        )
+        );
+        if stored {
+            self.flush_if_dirty();
+        }
+        stored
     }
 
     pub(crate) fn all_records(&self) -> Vec<Cookie> {
@@ -278,12 +309,20 @@ impl CookieStore {
 
     pub(crate) fn set_direct(&self, cookie: DirectCookie) -> bool {
         let now = self.clock.now();
-        self.lock().set_direct(cookie, now)
+        let stored = self.lock().set_direct(cookie, now);
+        if stored {
+            self.flush_if_dirty();
+        }
+        stored
     }
 
     pub(crate) fn delete_matching(&self, filter: &CookieFilter) -> usize {
         let now = self.clock.now();
-        self.lock().delete_matching(filter, now)
+        let deleted = self.lock().delete_matching(filter, now);
+        if deleted > 0 {
+            self.flush_if_dirty();
+        }
+        deleted
     }
 
     pub(crate) fn delete_for_url(
@@ -293,21 +332,32 @@ impl CookieStore {
         partition_key: Option<&str>,
     ) -> usize {
         let origin = url.origin();
-        self.lock().delete_for_url(
+        let deleted = self.lock().delete_for_url(
             &self.fetch_op(url, &origin, RetrievalKind::Http, partition_key),
             name,
-        )
+        );
+        if deleted > 0 {
+            self.flush_if_dirty();
+        }
+        deleted
     }
 
     pub(crate) fn clear(&self) {
         self.lock().clear();
+        self.flush_if_dirty();
     }
 
     pub(crate) fn import(&self, records: Vec<Cookie>) {
         self.lock().restore(records, self.clock.now());
+        self.flush_if_dirty();
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn import_loaded(&self, records: Vec<Cookie>) {
+        let mut jar = self.lock();
+        jar.restore(records, self.clock.now());
+        jar.mark_clean();
+    }
+
     pub(crate) fn export_dirty(&self) -> Option<(Vec<Cookie>, u64)> {
         let jar = self.lock();
         if !jar.is_dirty() {
@@ -316,11 +366,6 @@ impl CookieStore {
         Some((jar.snapshot(), jar.revision()))
     }
 
-    pub(crate) fn mark_clean(&self) {
-        self.lock().mark_clean();
-    }
-
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn mark_clean_at(&self, revision: u64) {
         self.lock().mark_clean_at(revision);
     }

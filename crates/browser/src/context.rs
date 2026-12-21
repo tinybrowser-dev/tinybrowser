@@ -13,7 +13,7 @@ use crate::emulation::{DownloadBehavior, EmulationConfig, EmulationUpdate, Targe
 use crate::extension::{ExtensionApi, ExtensionRegistry};
 use crate::intercept::NetworkBroker;
 use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
-use crate::profile::store::ProfileStorage;
+use crate::profile::store::{ProfileStorage, indexed_db_persistence, local_storage_persistence};
 use crate::storage::{CookieStore, SessionStorage, StorageAreas};
 
 // https://w3c.github.io/webdriver-bidi/#type-browser-UserContext
@@ -362,7 +362,10 @@ impl BrowserContext {
         service_worker_idle_timeout: std::time::Duration,
         tabs: crate::browser::TabRegistry,
     ) -> io::Result<Self> {
-        let cookies = Arc::new(CookieStore::new(network_options.clock.clone()));
+        let cookies = Arc::new(CookieStore::with_persistence(
+            network_options.clock.clone(),
+            Arc::clone(&store),
+        ));
         store.load_cookies(&cookies)?;
         let cookie_stores = Arc::new(crate::storage::CookieStores::default());
         cookie_stores.register(
@@ -407,11 +410,16 @@ impl BrowserContext {
             UserContextId::default_context(),
             Arc::clone(&emulation),
             Arc::clone(&extensions),
+            Some(Arc::clone(&cookies)),
         );
         let identity = network.identity();
-        let local_storage = Arc::new(StorageAreas::default());
+        let local_storage = Arc::new(StorageAreas::with_persistence(local_storage_persistence(
+            Arc::clone(&store),
+        )));
         store.load_local_storage(&local_storage)?;
-        let indexed_db = Arc::new(StorageAreas::default());
+        let indexed_db = Arc::new(StorageAreas::with_persistence(indexed_db_persistence(
+            Arc::clone(&store),
+        )));
         store.load_indexed_db(&indexed_db)?;
         let service_workers = Arc::new(
             crate::service_worker::ServiceWorkerBroker::with_idle_timeout(
@@ -508,6 +516,7 @@ impl BrowserContext {
             id.clone(),
             Arc::clone(&emulation),
             Arc::clone(&self.extensions),
+            None,
         );
         self.cookie_stores
             .register(id.as_str(), Arc::clone(&cookies));

@@ -5441,6 +5441,7 @@ mod tests {
             user_context,
             Arc::new(crate::context::ContextEmulation::default()),
             extensions,
+            None,
         )
         .tab_handle();
         (browser, tab, network, seen)
