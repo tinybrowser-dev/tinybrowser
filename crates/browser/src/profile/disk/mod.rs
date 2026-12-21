@@ -687,11 +687,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Arc;
 
-    use webstorage::StorageKey;
-
     use super::*;
     use crate::extension::test_support;
-    use crate::profile::store::{indexed_db_persistence, local_storage_persistence};
 
     struct TempDir(PathBuf);
 
@@ -924,6 +921,62 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_corrupt_sqlite_database_stays_private() {
+        let temp = TempDir::new("profile-sqlite-corrupt-mode");
+        let root = temp
+            .path()
+            .join("tinybrowser")
+            .join("profiles")
+            .join("default");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(root.join("profile.sqlite"), b"not a sqlite file").expect("corrupt db");
+
+        let reopened = store(&temp);
+        assert_eq!(mode(&reopened.root().join("profile.sqlite")), 0o600);
+    }
+}
+
+#[cfg(test)]
+mod sqlite_tests {
+    use std::sync::Arc;
+
+    use webstorage::StorageKey;
+
+    use super::*;
+    use crate::profile::store::{indexed_db_persistence, local_storage_persistence};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tinybrowser-{prefix}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(temp: &TempDir) -> ProfileStore {
+        ProfileStore::open_in(temp.path(), &Profile::default_named()).expect("profile store")
+    }
+
+    #[test]
     fn clean_cookie_store_skips_disk_write_until_mutated() {
         let temp = TempDir::new("profile-cookies-dirty");
         let store = store(&temp);
@@ -1021,7 +1074,6 @@ mod tests {
 
         let reopened = store(&temp);
         assert_eq!(reopened.db.query_count("cookies"), 0);
-        assert_eq!(mode(&reopened.root().join("profile.sqlite")), 0o600);
 
         let quarantined: Vec<_> = fs::read_dir(&root)
             .expect("entries")
