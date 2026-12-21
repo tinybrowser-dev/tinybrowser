@@ -2289,3 +2289,71 @@ fn page_screencast_streams_frames_until_stop() {
         }
     }
 }
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent
+// https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-insertText
+#[test]
+fn input_events_press_at_their_coordinates_and_insert_text() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><style>body{margin:0}div{position:absolute;top:0;width:50px;height:50px}#b{left:100px}input{position:absolute;top:100px}</style>\
+<div id=a></div><div id=b></div><input id=field>\
+<script>window.__log=[];for(const type of ['mousedown','mouseup','keydown'])addEventListener(type,e=>__log.push(type+':'+(e.target.id||'')+':'+(e.key||e.detail)));</script>",
+            ),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-cdp-input", &url);
+    let mouse = |kind: &str, x: f64, click_count: i64| json!({"type": kind, "x": x, "y": 10.0, "button": "left", "clickCount": click_count});
+    for params in [
+        mouse("mouseMoved", 10.0, 0),
+        mouse("mousePressed", 120.0, 2),
+        mouse("mouseReleased", 120.0, 2),
+    ] {
+        client
+            .call("Input.dispatchMouseEvent", &params, Some(&session))
+            .expect("dispatchMouseEvent");
+    }
+    evaluate(
+        &mut client,
+        &session,
+        "document.getElementById('field').focus()",
+    );
+    client
+        .call(
+            "Input.dispatchKeyEvent",
+            &json!({"type": "keyDown", "key": "Shift"}),
+            Some(&session),
+        )
+        .expect("dispatchKeyEvent");
+    client
+        .call(
+            "Input.dispatchKeyEvent",
+            &json!({"type": "keyUp", "key": "Shift"}),
+            Some(&session),
+        )
+        .expect("dispatchKeyEvent");
+    client
+        .call("Input.insertText", &json!({"text": "hé"}), Some(&session))
+        .expect("insertText");
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "__log.join('|') + '#' + document.getElementById('field').value"
+        ),
+        json!("mousedown:b:2|mouseup:b:2|keydown:field:Shift#hé")
+    );
+    let error = client
+        .call(
+            "Input.dispatchMouseEvent",
+            &json!({"type": "mousePressed", "x": 1.0, "y": 1.0, "modifiers": -1}),
+            Some(&session),
+        )
+        .expect_err("a negative modifiers mask is rejected");
+    assert!(error.to_string().contains("modifiers"), "{error}");
+}

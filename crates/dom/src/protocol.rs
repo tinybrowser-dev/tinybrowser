@@ -2416,12 +2416,18 @@ pub enum InputEvent {
         id: String,
         pointer_type: Option<String>,
         button: u32,
+        // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent — x/y place the press and clickCount sets detail; WebDriver uses the pointer's position and click chain.
+        at: Option<[f64; 2]>,
+        click_count: Option<u32>,
         props: PointerActionProps,
     },
     PointerUp {
         id: String,
         pointer_type: Option<String>,
         button: u32,
+        // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent — x/y place the press and clickCount sets detail; WebDriver uses the pointer's position and click chain.
+        at: Option<[f64; 2]>,
+        click_count: Option<u32>,
         props: PointerActionProps,
     },
     PointerCancel {
@@ -2437,6 +2443,11 @@ pub enum InputEvent {
         id: String,
         value: String,
         modifiers: Option<u32>,
+    },
+    // https://w3c.github.io/uievents/#event-type-beforeinput
+    InsertText {
+        id: String,
+        value: String,
     },
     WheelScroll {
         x: f64,

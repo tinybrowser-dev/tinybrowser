@@ -958,68 +958,6 @@
       throw new TypeError('unknown action source type: ' + source.type);
     }
   };
-  // https://w3c.github.io/webdriver/#dfn-input-state
-  const exportState = () => {
-    const pointers = [];
-    for (const id of pointerIds) {
-      const state = pointerStates.get(id);
-      pointers.push({
-        id, pointerType: state.pointerType, x: state.x, y: state.y,
-        pressed: state.pressed.slice(), pointerId: state.pointerId, isPrimary: state.isPrimary,
-        clicks: state.clicks, lastDown: state.lastDown,
-      });
-    }
-    const keys = [];
-    for (const value of pressedKeys) {
-      keys.push({ value, source: pressedKeySources.get(value) });
-    }
-    return {
-      pointers, keys, next: nextPointerId,
-      shift: shiftDown, ctrl: ctrlDown, alt: altDown, meta: metaDown,
-    };
-  };
-  // https://w3c.github.io/webdriver/#dfn-input-state — element targets and prevented mouse events stay in the page, keyed by pointer id
-  const importState = saved => {
-    if (!saved || typeof saved !== 'object') return;
-    const targets = new __tbPrivateMap();
-    for (const id of pointerIds) targets.set(id, pointerStates.get(id).target);
-    pointerStates.clear();
-    pointerIds.length = 0;
-    primaryPointers.clear();
-    pressedKeySources.clear();
-    for (const pointer of saved.pointers || []) {
-      pointerIds.push(pointer.id);
-      if (pointer.isPrimary) primaryPointers.set(pointer.pointerType, pointer.pointerId);
-      let buttons = 0;
-      for (const button of pointer.pressed || []) buttons |= buttonBit(button);
-      pointerStates.set(pointer.id, {
-        x: pointer.x, y: pointer.y, buttons, pressed: (pointer.pressed || []).slice(),
-        target: targets.get(pointer.id) || null,
-        pointerType: pointer.pointerType, pointerId: pointer.pointerId,
-        isPrimary: pointer.isPrimary, clicks: pointer.clicks || 0,
-        lastDown: pointer.lastDown || null,
-      });
-    }
-    pressedKeys.length = 0;
-    for (const key of saved.keys || []) {
-      pressedKeys.push(key.value);
-      pressedKeySources.set(key.value, key.source);
-    }
-    if (saved.next > nextPointerId) nextPointerId = saved.next;
-    shiftDown = !!saved.shift;
-    ctrlDown = !!saved.ctrl;
-    altDown = !!saved.alt;
-    metaDown = !!saved.meta;
-  };
-  // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
-  host.__tbWebDriverActionTick = function(entries, saved) {
-    importState(saved);
-    for (const entry of entries) dispatchAction(entry.source, entry.item);
-    return exportState();
-  };
-  Object.defineProperty(host, '__tbWebDriverActionTick', {
-    writable: false, configurable: false, enumerable: false,
-  });
   const resetInputState = () => {
     pointerStates.clear();
     pointerIds.length = 0;

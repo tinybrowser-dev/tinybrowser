@@ -3311,12 +3311,35 @@ mod realm_tests {
                 },
             )
             .expect("render");
+        let mouse = || "mouse".to_owned();
         engine
-            .execute_remote_in(
+            .dispatch_input(
                 FrameId::MAIN,
-                crate::ScriptSource::BrowserStrict(
-                    r#"(function(){const source = {"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"}};return host.__tbWebDriverActionTick([{"source":source,"item":{"type":"pointerMove","origin":"viewport","x":20,"y":20}},{"source":source,"item":{"type":"pointerDown","button":0}},{"source":source,"item":{"type":"pointerUp","button":0}}], null);})()"#,
-                ),
+                &[
+                    crate::InputEvent::PointerMove {
+                        id: mouse(),
+                        pointer_type: Some(mouse()),
+                        x: 20.0,
+                        y: 20.0,
+                        props: crate::PointerActionProps::default(),
+                    },
+                    crate::InputEvent::PointerDown {
+                        id: mouse(),
+                        pointer_type: Some(mouse()),
+                        button: 0,
+                        at: None,
+                        click_count: None,
+                        props: crate::PointerActionProps::default(),
+                    },
+                    crate::InputEvent::PointerUp {
+                        id: mouse(),
+                        pointer_type: Some(mouse()),
+                        button: 0,
+                        at: None,
+                        click_count: None,
+                        props: crate::PointerActionProps::default(),
+                    },
+                ],
                 None,
             )
             .expect("input");
