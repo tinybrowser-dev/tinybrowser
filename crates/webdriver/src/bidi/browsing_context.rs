@@ -317,26 +317,22 @@ pub(crate) async fn navigate(
         WaitCondition::from_readiness(params.wait),
     );
 
-    let begun = if frame == FrameId::MAIN {
-        tab.goto(resolved.as_str()).await.map(|_outcome| ())
-    } else {
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-        tab.navigate_frame(frame, resolved.as_str()).await
-    };
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    let begun = tab.navigate_as(nav_id, frame, resolved.as_str()).await;
     if let Err(err) = begun {
         if matches!(err, TabError::NavigationCanceled) {
             // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
             let _ = rt::timeout(Duration::from_secs(5), ended).await;
         }
-        state.navigations.lock().await.forget_request(&nav_id);
+        state.navigations.lock().await.forget(nav_id);
         return Err(match err {
             TabError::InvalidUrl { spec } => BidiError::unknown_error(spec),
             other => BidiError::unknown_error(other.to_string()),
         });
     }
-    let url = await_navigation(state, &nav_id, ended).await?;
+    let url = await_navigation(state, nav_id, ended).await?;
     Ok(NavigateResult {
-        navigation: Nullable::Value(Navigation(nav_id)),
+        navigation: Nullable::Value(Navigation(nav_id.to_string())),
         url,
     })
 }
@@ -344,11 +340,11 @@ pub(crate) async fn navigate(
 // https://w3c.github.io/webdriver-bidi/#await-a-navigation
 async fn await_navigation(
     state: &Arc<BidiState>,
-    nav_id: &str,
+    nav_id: browser::NavigationId,
     ended: tokio::sync::oneshot::Receiver<NavigationEnd>,
 ) -> Result<String, BidiError> {
     let end = ended.await;
-    state.navigations.lock().await.finish_command(nav_id);
+    state.navigations.lock().await.forget(nav_id);
     navigation_end(
         end.map_err(|_| BidiError::unknown_error("the navigation ended without a status"))?,
     )
@@ -383,18 +379,14 @@ pub(crate) async fn reload(
         &url,
         WaitCondition::from_readiness(params.wait),
     );
-    let begun = if frame == FrameId::MAIN {
-        tab.reload().await
-    } else {
-        tab.reload_frame(frame).await
-    };
+    let begun = tab.reload_as(nav_id, frame).await;
     if let Err(err) = begun {
-        state.navigations.lock().await.forget_request(&nav_id);
+        state.navigations.lock().await.forget(nav_id);
         return Err(BidiError::unknown_error(err.to_string()));
     }
-    let url = await_navigation(state, &nav_id, ended).await?;
+    let url = await_navigation(state, nav_id, ended).await?;
     Ok(NavigateResult {
-        navigation: Nullable::Value(Navigation(nav_id)),
+        navigation: Nullable::Value(Navigation(nav_id.to_string())),
         url,
     })
 }

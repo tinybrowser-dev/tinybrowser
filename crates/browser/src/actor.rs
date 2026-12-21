@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::pending;
@@ -328,6 +329,8 @@ impl fmt::Display for TabId {
 }
 
 struct GotoRequest {
+    // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation
+    id: NavigationId,
     url: String,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
     navigation: renderer::NavigationPayload,
@@ -593,6 +596,7 @@ enum InspectionCommand {
         reply: ReplySender<bool>,
     },
     Reload {
+        navigation: NavigationId,
         frame: FrameId,
         reply: ReplySender<()>,
     },
@@ -617,6 +621,7 @@ enum InspectionCommand {
         reply: ReplySender<UnloadCheck>,
     },
     NavigateFrame {
+        navigation: NavigationId,
         frame: FrameId,
         url: String,
         reply: ReplySender<()>,
@@ -826,6 +831,7 @@ impl TabHandle {
             });
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
+                id: NavigationId::mint(),
                 url: url.to_owned(),
                 navigation: renderer::NavigationPayload::get(),
                 initiator,
@@ -845,6 +851,7 @@ impl TabHandle {
     ) -> Result<GotoOutcome, TabError> {
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
+                id: NavigationId::mint(),
                 url: url.to_owned(),
                 navigation,
                 initiator: Some(initiator),
@@ -874,6 +881,7 @@ impl TabHandle {
     ) -> Result<GotoOutcome, TabError> {
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
+                id: NavigationId::mint(),
                 url: url.to_owned(),
                 navigation: renderer::NavigationPayload::get(),
                 initiator: Some(initiator),
@@ -1271,8 +1279,23 @@ impl TabHandle {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#dom-location-reload
     pub async fn reload_frame(&self, frame: FrameId) -> Result<(), TabError> {
-        self.ask(|reply| Command::Inspect(InspectionCommand::Reload { frame, reply }))
-            .await
+        self.reload_as(NavigationId::mint(), frame).await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-reload — the reload's events carry `navigation`.
+    pub async fn reload_as(
+        &self,
+        navigation: NavigationId,
+        frame: FrameId,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| {
+            Command::Inspect(InspectionCommand::Reload {
+                navigation,
+                frame,
+                reply,
+            })
+        })
+        .await
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
@@ -1283,8 +1306,34 @@ impl TabHandle {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     pub async fn navigate_frame(&self, frame: FrameId, url: &str) -> Result<(), TabError> {
+        self.navigate_as(NavigationId::mint(), frame, url).await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate — the navigation's events carry `navigation`.
+    pub async fn navigate_as(
+        &self,
+        navigation: NavigationId,
+        frame: FrameId,
+        url: &str,
+    ) -> Result<(), TabError> {
+        if frame == FrameId::MAIN {
+            return self
+                .ask(|reply| Command::Goto {
+                    request: GotoRequest {
+                        id: navigation,
+                        url: url.to_owned(),
+                        navigation: renderer::NavigationPayload::get(),
+                        initiator: None,
+                        unload_checked: false,
+                    },
+                    reply,
+                })
+                .await
+                .map(|_outcome| ());
+        }
         self.ask(|reply| {
             Command::Inspect(InspectionCommand::NavigateFrame {
+                navigation,
                 frame,
                 url: url.to_owned(),
                 reply,
@@ -1806,6 +1855,8 @@ struct Tab {
     document: DocumentLoad,
     navigation: Navigation,
     committing_nav: Option<NavigationId>,
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
+    requested_navigations: HashMap<FrameId, NavigationId>,
     nav_epoch: u64,
     main_navigation_reports: MainNavigationReports,
     mount_generation: u64,
@@ -1884,6 +1935,7 @@ impl Tab {
             document: DocumentLoad::Loading,
             navigation: Navigation::Idle,
             committing_nav: None,
+            requested_navigations: HashMap::new(),
             nav_epoch: 0,
             main_navigation_reports: MainNavigationReports::default(),
             mount_generation: 0,
@@ -2039,7 +2091,12 @@ impl Tab {
             return self.mount_local(None, url, html, tab).await;
         }
         if self.document_url != *url.as_url() {
-            self.begin_navigation(url, None, renderer::NavigationPayload::get());
+            self.begin_navigation(
+                NavigationId::mint(),
+                url,
+                None,
+                renderer::NavigationPayload::get(),
+            );
             self.traversal = Some(current);
         }
         Ok(())
@@ -2135,6 +2192,7 @@ impl Tab {
 
     fn begin_navigation(
         &mut self,
+        id: NavigationId,
         url: NavigableUrl,
         initiator: Option<NavigationInitiator>,
         navigation: renderer::NavigationPayload,
@@ -2143,7 +2201,7 @@ impl Tab {
             && self
                 .main_navigation_reports
                 .page_navigation_began(url.as_str());
-        self.begin_reported_navigation(NavigationId::mint(), url, initiator, navigation, began);
+        self.begin_reported_navigation(id, url, initiator, navigation, began);
     }
 
     fn begin_reported_navigation(
@@ -2179,9 +2237,8 @@ impl Tab {
                 return Err(TabError::InvalidUrl { spec: request.url });
             }
             Err(ResolveUrlError::Unsupported(url)) => {
-                let navigation = NavigationId::mint();
                 self.record_event(TabEvent::NavigationBegan {
-                    navigation,
+                    navigation: request.id,
                     frame: FrameId::MAIN,
                     url: url.to_string(),
                 })
@@ -2192,16 +2249,22 @@ impl Tab {
             }
         };
         if self.navigates_to_fragment(&url) {
-            self.renderer_request(command::NavigateFragment {
-                url: url.to_string(),
-            })
-            .await?;
+            self.requested_navigations.insert(FrameId::MAIN, request.id);
+            if let Err(error) = self
+                .renderer_request(command::NavigateFragment {
+                    url: url.to_string(),
+                })
+                .await
+            {
+                self.requested_navigations.remove(&FrameId::MAIN);
+                return Err(error);
+            }
             self.tabs.set_main_url(self.id, url.to_string())?;
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
         }
         if self.binding.is_attached() && !self.binding.crashed() {
-            let nav_id = NavigationId::mint();
+            let nav_id = request.id;
             let reported = request.initiator.is_some()
                 && self
                     .main_navigation_reports
@@ -2230,7 +2293,7 @@ impl Tab {
             );
             return Ok(GotoOutcome::CrossDocument);
         }
-        self.begin_navigation(url, request.initiator, request.navigation);
+        self.begin_navigation(request.id, url, request.initiator, request.navigation);
         Ok(GotoOutcome::CrossDocument)
     }
 
@@ -2253,15 +2316,33 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    async fn navigate_frame(&mut self, frame: FrameId, url: &str) -> Result<(), TabError> {
+    async fn navigate_frame(
+        &mut self,
+        navigation: NavigationId,
+        frame: FrameId,
+        url: &str,
+    ) -> Result<(), TabError> {
         let resolved = self.resolve_url(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
         })?;
-        self.renderer_request(command::NavigateFrame {
-            frame,
-            url: resolved.to_string(),
-        })
-        .await
+        self.requested_navigations.insert(frame, navigation);
+        let result = self
+            .renderer_request(command::NavigateFrame {
+                frame,
+                url: resolved.to_string(),
+            })
+            .await;
+        if result.is_err() {
+            self.requested_navigations.remove(&frame);
+        }
+        result
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation — the next navigation the frame begins is the one a client requested.
+    fn take_requested_navigation(&mut self, frame: FrameId) -> NavigationId {
+        self.requested_navigations
+            .remove(&frame)
+            .unwrap_or_else(NavigationId::mint)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -3354,7 +3435,7 @@ impl Tab {
         else {
             return;
         };
-        let navigation = NavigationId::mint();
+        let navigation = self.take_requested_navigation(frame);
         self.record_event(TabEvent::NavigationBegan {
             navigation,
             frame,
@@ -3881,8 +3962,10 @@ impl Tab {
         let parent = root.parent.unwrap_or(FrameId::MAIN);
         let url = root.url;
         self.history.remove_frame(frame);
+        self.requested_navigations.remove(&frame);
         for info in &detached {
             self.history.remove_frame(info.id);
+            self.requested_navigations.remove(&info.id);
         }
         self.sync_histories().await;
         self.record_event(TabEvent::FrameDetached {
@@ -3950,7 +4033,11 @@ impl Tab {
             logging::debug!(target: "browser::tab", "child frame url skipped: {error}");
             return;
         }
-        let navigation = NavigationId::mint();
+        let navigation = if kind == SameDocumentKind::Fragment {
+            self.take_requested_navigation(frame)
+        } else {
+            NavigationId::mint()
+        };
         self.record_event(TabEvent::SameDocumentNavigation {
             navigation,
             frame,
@@ -4051,7 +4138,7 @@ impl Tab {
         }
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-go
         if step == HistoryStep::Delta(0) {
-            return self.reload_frame(caller).await;
+            return self.reload_frame(NavigationId::mint(), caller).await;
         }
         let Some(target_step) = self.history.target_step(step, caller) else {
             return match step {
@@ -4139,7 +4226,12 @@ impl Tab {
                 self.traverse_local(entry, url, html).await?;
             } else {
                 main_reloads = true;
-                self.begin_navigation(url, None, renderer::NavigationPayload::get());
+                self.begin_navigation(
+                    NavigationId::mint(),
+                    url,
+                    None,
+                    renderer::NavigationPayload::get(),
+                );
                 self.traversal = Some(entry);
             }
         }
@@ -4191,7 +4283,11 @@ impl Tab {
         self.mount_local(Some(history), url, html, tab).await
     }
 
-    async fn reload_frame(&mut self, frame: FrameId) -> Result<(), TabError> {
+    async fn reload_frame(
+        &mut self,
+        navigation: NavigationId,
+        frame: FrameId,
+    ) -> Result<(), TabError> {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
         if self.prompt_to_unload(frame).await == UnloadCheck::Canceled {
             return Err(TabError::NavigationCanceled);
@@ -4207,7 +4303,6 @@ impl Tab {
                     ..self.current_tab_state()
                 };
                 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-                let navigation = NavigationId::mint();
                 self.record_event(TabEvent::NavigationBegan {
                     navigation,
                     frame: FrameId::MAIN,
@@ -4216,7 +4311,7 @@ impl Tab {
                 .await;
                 return self.mount_local(None, url, html, tab).await;
             }
-            self.begin_navigation(url, None, renderer::NavigationPayload::get());
+            self.begin_navigation(navigation, url, None, renderer::NavigationPayload::get());
             self.traversal = Some(entry);
             return Ok(());
         }
@@ -4231,7 +4326,6 @@ impl Tab {
         };
         self.history.discard_pending(frame);
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-        let navigation = NavigationId::mint();
         self.record_event(TabEvent::NavigationBegan {
             navigation,
             frame,
@@ -4902,16 +4996,25 @@ impl InspectionCommand {
             Self::IsCrashed { reply } => {
                 let _result = reply.send(Ok(tab.binding.crashed()));
             }
-            Self::Reload { frame, reply } => {
-                let result = tab.reload_frame(frame).await;
+            Self::Reload {
+                navigation,
+                frame,
+                reply,
+            } => {
+                let result = tab.reload_frame(navigation, frame).await;
                 let _result = reply.send(result);
             }
             Self::PromptToUnload { frame, reply } => {
                 let check = tab.prompt_to_unload(frame).await;
                 let _result = reply.send(Ok(check));
             }
-            Self::NavigateFrame { frame, url, reply } => {
-                let result = tab.navigate_frame(frame, &url).await;
+            Self::NavigateFrame {
+                navigation,
+                frame,
+                url,
+                reply,
+            } => {
+                let result = tab.navigate_frame(navigation, frame, &url).await;
                 let _result = reply.send(result);
             }
             Self::StopLoading { reply } => {
