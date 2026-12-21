@@ -1,0 +1,57 @@
+name: mutants scope
+description: >-
+  Decides whether a mutation testing run covers the full suite or the last
+  24 hours of commits, and fails if a workflow schedule no longer matches the
+  known cron expressions.
+
+inputs:
+  schedule:
+    description: Value of github.event.schedule (empty for workflow_dispatch).
+    default: ""
+  dispatch_scope:
+    description: Value of inputs.scope for workflow_dispatch (diff or full).
+    default: ""
+
+outputs:
+  scope:
+    description: Resolved mutation scope (diff or full).
+    value: ${{ steps.resolve.outputs.scope }}
+  base:
+    description: Base commit SHA for diff runs, or empty for full runs.
+    value: ${{ steps.resolve.outputs.base }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve mutation scope
+      id: resolve
+      shell: bash
+      env:
+        EVENT_SCHEDULE: ${{ inputs.schedule }}
+        DISPATCH_SCOPE: ${{ inputs.dispatch_scope }}
+        WEEKLY_FULL_SCHEDULE: "0 20 * * 6"
+        NIGHTLY_DIFF_SCHEDULE: "0 20 * * 0-5"
+      run: |
+        set -euo pipefail
+        if [[ -n "$EVENT_SCHEDULE" && "$EVENT_SCHEDULE" != "$WEEKLY_FULL_SCHEDULE" && "$EVENT_SCHEDULE" != "$NIGHTLY_DIFF_SCHEDULE" ]]; then
+          echo "::error::unexpected schedule '$EVENT_SCHEDULE'; keep workflow cron schedules in sync with .github/actions/mutants-scope/action.yml"
+          exit 1
+        fi
+        case "$DISPATCH_SCOPE" in
+          ""|diff|full) ;;
+          *)
+            echo "::error::unexpected dispatch scope '$DISPATCH_SCOPE'; expected diff or full"
+            exit 1
+            ;;
+        esac
+        if [[ "$EVENT_SCHEDULE" == "$WEEKLY_FULL_SCHEDULE" || "$DISPATCH_SCOPE" == "full" ]]; then
+          scope="full"
+          base=""
+        else
+          scope="diff"
+          base="$(git rev-list -1 --before="24 hours ago" HEAD)"
+        fi
+        {
+          echo "scope=$scope"
+          echo "base=$base"
+        } >> "$GITHUB_OUTPUT"
