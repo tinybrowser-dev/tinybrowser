@@ -129,7 +129,8 @@ pub enum TabEvent {
         status_text: String,
         url: String,
         headers: Vec<(String, String)>,
-        body: Vec<u8>,
+        request_id: Option<crate::NetworkRequestId>,
+        body_len: usize,
     },
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     DocumentOpened,
@@ -3049,7 +3050,8 @@ impl Tab {
                 status_text,
                 url,
                 headers,
-                body,
+                request_id: request_meta.as_ref().map(|meta| meta.request_id),
+                body_len: body.len(),
             })
             .await;
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a streamed document already reported its commit when it opened in the renderer.
