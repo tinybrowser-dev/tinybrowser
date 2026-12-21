@@ -1840,7 +1840,7 @@ impl Engine {
         request: &crate::ScreenshotRequest,
     ) -> Result<Vec<u8>, TabError> {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-        let image = self.render_frame(frame, request)?;
+        let image = self.render_frame(frame, &request.render)?;
         crate::render::encode_screenshot(&image, request.format).map_err(|error| TabError::Render {
             message: error.to_string(),
         })
@@ -1849,7 +1849,7 @@ impl Engine {
     pub fn render_frame(
         &mut self,
         frame: FrameId,
-        request: &crate::ScreenshotRequest,
+        request: &crate::RenderRequest,
     ) -> Result<crate::RgbaImage, TabError> {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
         // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — a requested paint is a rendering opportunity, so it consumes one rendering update and then paints what that update produced.
@@ -1860,7 +1860,7 @@ impl Engine {
     pub(crate) fn paint_frame(
         &mut self,
         frame: FrameId,
-        request: &crate::ScreenshotRequest,
+        request: &crate::RenderRequest,
     ) -> Result<crate::RgbaImage, TabError> {
         let (css_width, css_height) =
             capture_sides(request.viewport_width, request.viewport_height)?;
@@ -4007,7 +4007,7 @@ fn sync_canvas_images(world: &crate::js::World, parsed: &mut crate::Parsed) {
 
 fn crop(
     image: crate::RgbaImage,
-    request: &crate::ScreenshotRequest,
+    request: &crate::RenderRequest,
     scale: f64,
 ) -> Result<crate::RgbaImage, TabError> {
     match request.clip {
@@ -6283,11 +6283,10 @@ mod messaging_tests {
         let _frame = engine
             .render_frame(
                 FrameId::MAIN,
-                &crate::ScreenshotRequest {
+                &crate::RenderRequest {
                     viewport_width: 300,
                     viewport_height: 200,
                     clip: None,
-                    format: crate::ScreenshotFormat::Png,
                     omit_background: false,
                 },
             )
@@ -6483,11 +6482,10 @@ mod messaging_tests {
         let frame = engine
             .render_frame(
                 FrameId::MAIN,
-                &crate::ScreenshotRequest {
+                &crate::RenderRequest {
                     viewport_width: 400,
                     viewport_height: 300,
                     clip: None,
-                    format: crate::ScreenshotFormat::Png,
                     omit_background: false,
                 },
             )
@@ -6562,11 +6560,10 @@ mod messaging_tests {
         let frame = engine
             .render_frame(
                 FrameId::MAIN,
-                &crate::ScreenshotRequest {
+                &crate::RenderRequest {
                     viewport_width: 64,
                     viewport_height: 64,
                     clip: None,
-                    format: crate::ScreenshotFormat::Png,
                     omit_background: false,
                 },
             )
@@ -6595,11 +6592,10 @@ mod messaging_tests {
         for _ in 0..5 {
             let _ready = engine.drain_ready();
         }
-        let request = crate::ScreenshotRequest {
+        let request = crate::RenderRequest {
             viewport_width: 64,
             viewport_height: 48,
             clip: None,
-            format: crate::ScreenshotFormat::Png,
             omit_background: false,
         };
         let first = engine
@@ -6627,11 +6623,10 @@ mod messaging_tests {
             pixel[0] < 60 && pixel[1] < 60 && pixel[2] > 180,
             "the repaint must reflect the DOM mutation, got {pixel:?}"
         );
-        let wider = crate::ScreenshotRequest {
+        let wider = crate::RenderRequest {
             viewport_width: 96,
             viewport_height: 72,
             clip: None,
-            format: crate::ScreenshotFormat::Png,
             omit_background: false,
         };
         let resized = engine
@@ -6668,11 +6663,10 @@ mod messaging_tests {
         for _ in 0..5 {
             let _ready = engine.drain_ready();
         }
-        let request = crate::ScreenshotRequest {
+        let request = crate::RenderRequest {
             viewport_width: 50,
             viewport_height: 40,
             clip: None,
-            format: crate::ScreenshotFormat::Png,
             omit_background: false,
         };
         let first = engine
@@ -6706,7 +6700,7 @@ mod messaging_tests {
             "the 2x render must paint the CSS box at device scale, got {probe:?}"
         );
 
-        let clipped = crate::ScreenshotRequest {
+        let clipped = crate::RenderRequest {
             clip: Some(crate::ScreenshotClip {
                 x: 10.0,
                 y: 5.0,
@@ -7429,7 +7423,7 @@ mod emulation_tests {
 #[cfg(test)]
 mod paint_tests {
     use super::{Engine, FrameId, Mount, ResponseHead};
-    use crate::ScreenshotRequest;
+    use crate::RenderRequest;
     use crate::test_services::NullServices;
     use std::sync::Arc;
     use url::Url;
@@ -7475,11 +7469,10 @@ mod paint_tests {
         engine
             .render_frame(
                 FrameId::MAIN,
-                &ScreenshotRequest {
+                &RenderRequest {
                     viewport_width: width,
                     viewport_height: height,
                     clip: None,
-                    format: crate::ScreenshotFormat::Png,
                     omit_background: false,
                 },
             )

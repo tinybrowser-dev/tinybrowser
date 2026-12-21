@@ -611,11 +611,13 @@ async fn capture(
         },
     };
     let request = renderer::ScreenshotRequest {
-        viewport_width: viewport.width,
-        viewport_height: viewport.height,
-        clip: None,
+        render: renderer::RenderRequest {
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
+            clip: None,
+            omit_background: false,
+        },
         format,
-        omit_background: false,
     };
     match handle.screenshot(renderer::FrameId::MAIN, request).await {
         Ok(bytes) => {

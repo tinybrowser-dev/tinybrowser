@@ -3254,11 +3254,10 @@ mod realm_tests {
         let _frame = engine
             .render_frame(
                 FrameId::MAIN,
-                &crate::ScreenshotRequest {
+                &crate::RenderRequest {
                     viewport_width: 300,
                     viewport_height: 200,
                     clip: None,
-                    format: crate::ScreenshotFormat::Png,
                     omit_background: false,
                 },
             )

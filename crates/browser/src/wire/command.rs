@@ -72,7 +72,7 @@ pub enum Screencast {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Render {
     pub frame: FrameId,
-    pub request: renderer::ScreenshotRequest,
+    pub request: renderer::RenderRequest,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -149,11 +149,10 @@ impl Engine {
             return Ok(());
         };
         let viewport = document.viewport;
-        let request = crate::ScreenshotRequest {
+        let request = crate::RenderRequest {
             viewport_width: viewport.width,
             viewport_height: viewport.height,
             clip: None,
-            format: options.format.into(),
             omit_background: false,
         };
         let image = self.paint_frame(FrameId::MAIN, &request)?;

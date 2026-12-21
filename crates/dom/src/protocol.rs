@@ -1178,14 +1178,19 @@ impl From<ScreencastFormat> for ScreenshotFormat {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScreenshotRequest {
+pub struct RenderRequest {
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub clip: Option<ScreenshotClip>,
     #[serde(default)]
-    pub format: ScreenshotFormat,
-    #[serde(default)]
     pub omit_background: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotRequest {
+    pub render: RenderRequest,
+    #[serde(default)]
+    pub format: ScreenshotFormat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

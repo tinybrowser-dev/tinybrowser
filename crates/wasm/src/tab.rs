@@ -475,11 +475,13 @@ impl GuestTab for TabBinding {
         runtime::drive_sync(self.handle.screenshot(
             FrameId::new(request.frame),
             renderer::ScreenshotRequest {
-                viewport_width: request.width,
-                viewport_height: request.height,
-                clip,
+                render: renderer::RenderRequest {
+                    viewport_width: request.width,
+                    viewport_height: request.height,
+                    clip,
+                    omit_background: request.omit_background,
+                },
                 format,
-                omit_background: request.omit_background,
             },
         ))?
         .map_err(|error| error.to_string())
