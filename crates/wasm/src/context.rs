@@ -76,20 +76,23 @@ impl ContextState {
                     opener,
                     ..
                 }) => {
-                    if user_context != self.id || registry.contains_tab(tab.get()) {
+                    if user_context != self.id || registry.contains_tab(u64::from(tab.get())) {
                         continue;
                     }
                     if let Ok(handle) = self.browser.tab(tab) {
                         registry.insert_tab(TabState::open(handle, self.browser.clone()));
-                        lock(&self.pending_opened).push((tab.get(), opener.map(TabId::get)));
+                        lock(&self.pending_opened).push((
+                            u64::from(tab.get()),
+                            opener.map(|opener| u64::from(opener.get())),
+                        ));
                     }
                 }
                 Ok(BrowserLifecycleEvent::TabClosed {
                     tab, user_context, ..
                 }) => {
                     if user_context == self.id {
-                        registry.remove_tab(tab.get());
-                        lock(&self.pending_closed).push(tab.get());
+                        registry.remove_tab(u64::from(tab.get()));
+                        lock(&self.pending_closed).push(u64::from(tab.get()));
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
@@ -314,7 +317,7 @@ impl GuestUserContext for UserContextBinding {
         let id = extension_id(&id)?;
         let source = self
             .browser
-            .tab(TabId::new(tab))
+            .tab(TabId::try_from(tab).map_err(|_| format!("unknown tab {tab}"))?)
             .map_err(|error| error.to_string())?;
         if *source.user_context() != self.id {
             return Err(format!("tab {tab} is not in this user context"));

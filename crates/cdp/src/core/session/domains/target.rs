@@ -189,7 +189,7 @@ impl Session {
         }
         let id = raw
             .0
-            .parse::<u64>()
+            .parse::<u32>()
             .map(TabId::new)
             .map_err(|_| DispatchError::InvalidParams("targetId".to_owned()))?;
         let context_id = self.context_of(id);

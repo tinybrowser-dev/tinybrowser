@@ -434,7 +434,7 @@ pub(crate) fn target_info(
 
 pub(crate) fn target_id(raw: &str) -> Result<TabId, DispatchError> {
     let id = raw
-        .parse::<u64>()
+        .parse::<u32>()
         .map_err(|_| DispatchError::InvalidParams("targetId".to_owned()))?;
     Ok(TabId::new(id))
 }

@@ -1,0 +1,12 @@
+id: rust-no-discarded-tab-registry-result
+language: Rust
+severity: error
+message: A tab registry write was discarded with `let _ =`, so a closed or unknown tab leaves the tab record stale with nothing logged.
+note: Propagate the RegistryError, map it into the layer's error, or match it and log it with the tab id.
+files:
+  - crates/browser/**/*.rs
+rule:
+  pattern: let _ = $RECEIVER.$METHOD($$$ARGS);
+constraints:
+  RECEIVER:
+    regex: (^|\.)(tabs|registry)$

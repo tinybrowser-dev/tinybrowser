@@ -9,8 +9,6 @@ use renderer::FrameId;
 
 use crate::actor::{NavigationFailure, SameDocumentKind, TabEvent, TabId};
 
-use super::wire_id;
-
 // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/web_navigation/frame_navigation_state.cc — the browser keeps one frame tree per tab and gives every committed document an id the event and the query APIs share.
 #[derive(Default)]
 pub(crate) struct NavigationState {
@@ -357,12 +355,12 @@ impl NavigationState {
             },
         );
         WebNavigationFrameDetails {
-            tab_id: tab_id(tab),
-            frame_id: frame_id(frame),
+            tab_id: tab.to_wire(),
+            frame_id: frame.to_wire(),
             parent_frame_id: if frame == FrameId::MAIN {
                 -1
             } else {
-                frame_id(parent)
+                parent.to_wire()
             },
             url,
             time_stamp: timestamp,
@@ -383,12 +381,12 @@ impl NavigationState {
 
 fn info(tab: TabId, frame: FrameId, document: &FrameDocument) -> WebNavigationFrameInfo {
     WebNavigationFrameInfo {
-        tab_id: tab_id(tab),
-        frame_id: frame_id(frame),
+        tab_id: tab.to_wire(),
+        frame_id: frame.to_wire(),
         parent_frame_id: if frame == FrameId::MAIN {
             -1
         } else {
-            frame_id(document.parent)
+            document.parent.to_wire()
         },
         url: document.url.clone(),
         process_id: super::renderer_process_id(),
@@ -406,14 +404,6 @@ fn frame_type(frame: FrameId) -> WebNavigationFrameType {
     } else {
         WebNavigationFrameType::SubFrame
     }
-}
-
-fn frame_id(frame: FrameId) -> i64 {
-    wire_id(frame.get())
-}
-
-fn tab_id(tab: TabId) -> i64 {
-    wire_id(tab.get())
 }
 
 fn transition_type(kind: SameDocumentKind) -> WebNavigationTransitionType {

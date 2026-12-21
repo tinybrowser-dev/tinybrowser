@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
 use crate::assignment::{Assignment, RendererWake};
-use crate::browser::{BrowserLifecycleEvent, LifecycleNotifier, TabRegistry};
+use crate::browser::{BrowserLifecycleEvent, LifecycleNotifier, RegistryError, TabRegistry};
 use crate::context::{PartitionServices, UserContextId};
 #[cfg(not(target_family = "wasm"))]
 use crate::download::DownloadFile;
@@ -52,8 +52,9 @@ pub(crate) fn log_url(url: &Url) -> String {
     logged.to_string()
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:components/sessions/core/session_id.h — Chromium's tab id is an int32; a u32 keeps every id exact as a JavaScript number and as an i64 on the extension wire.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TabId(u64);
+pub struct TabId(u32);
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,13 +243,48 @@ pub enum TabEvent {
 
 impl TabId {
     #[must_use]
-    pub fn new(raw: u64) -> Self {
+    pub const fn new(raw: u32) -> Self {
         Self(raw)
     }
 
     #[must_use]
-    pub fn get(self) -> u64 {
+    pub const fn get(self) -> u32 {
         self.0
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab — `id` is an integer.
+    #[must_use]
+    pub fn to_wire(self) -> i64 {
+        i64::from(self.0)
+    }
+
+    #[must_use]
+    pub fn window(self) -> renderer::WindowId {
+        renderer::WindowId::new(u64::from(self.0))
+    }
+}
+
+impl TryFrom<u64> for TabId {
+    type Error = std::num::TryFromIntError;
+
+    fn try_from(raw: u64) -> Result<Self, Self::Error> {
+        u32::try_from(raw).map(Self)
+    }
+}
+
+impl TryFrom<renderer::WindowId> for TabId {
+    type Error = std::num::TryFromIntError;
+
+    fn try_from(window: renderer::WindowId) -> Result<Self, Self::Error> {
+        u32::try_from(window.get()).map(Self)
+    }
+}
+
+impl TryFrom<i64> for TabId {
+    type Error = std::num::TryFromIntError;
+
+    fn try_from(raw: i64) -> Result<Self, Self::Error> {
+        u32::try_from(raw).map(Self)
     }
 }
 
@@ -1582,7 +1618,7 @@ impl Tab {
         let browsing_context_group = tabs.browsing_context_group(id);
         let pending_mount = PendingMount {
             mount: blank_mount(renderer::TabState {
-                id: Some(renderer::WindowId::new(id.get())),
+                id: Some(id.window()),
                 name: initial_name.clone(),
                 auxiliary_with_opener: tabs.opener(id).is_some(),
                 popup_sandbox: tab.popup_sandbox,
@@ -1692,7 +1728,7 @@ impl Tab {
                 self.record_event(TabEvent::Load).await;
             }
             self.history.set_current_title(String::new());
-            let _ = self.tabs.set_title(self.id, String::new());
+            self.tabs.set_title(self.id, String::new())?;
             return Ok(());
         }
         let previous_main = self.tabs.main_document(self.id);
@@ -1714,7 +1750,7 @@ impl Tab {
         }
         let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title.clone());
-        let _ = self.tabs.set_title(self.id, title);
+        self.tabs.set_title(self.id, title)?;
         Ok(())
     }
 
@@ -1845,7 +1881,7 @@ impl Tab {
         self.advance_document_url(url.into_url())?;
         let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title.clone());
-        let _ = self.tabs.set_title(self.id, title);
+        self.tabs.set_title(self.id, title)?;
         self.record_event(TabEvent::Navigated).await;
         Ok(())
     }
@@ -2593,7 +2629,9 @@ impl Tab {
         }
         let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title.clone());
-        let _ = self.tabs.set_title(self.id, title);
+        if let Err(error) = self.tabs.set_title(self.id, title) {
+            logging::debug!(target: "browser::tab", "title update skipped: {error}");
+        }
         true
     }
 
@@ -2634,7 +2672,7 @@ impl Tab {
 
     fn current_tab_state(&self) -> renderer::TabState {
         renderer::TabState {
-            id: Some(renderer::WindowId::new(self.id.get())),
+            id: Some(self.id.window()),
             name: self.tabs.name(self.id),
             auxiliary_with_opener: self.auxiliary_with_opener(),
             popup_sandbox: self.popup_sandbox,
@@ -3044,7 +3082,9 @@ impl Tab {
         }
         let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title.clone());
-        let _ = self.tabs.set_title(self.id, title);
+        if let Err(error) = self.tabs.set_title(self.id, title) {
+            logging::debug!(target: "browser::tab", "title update skipped: {error}");
+        }
         Some(body)
     }
 
@@ -3964,7 +4004,9 @@ impl Tab {
     }
 
     async fn record_event(&self, event: TabEvent) {
-        self.note_tab_change(&event);
+        if let Err(error) = self.note_tab_change(&event) {
+            logging::debug!(target: "browser::tab", "tab status update skipped: {error}");
+        }
         // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/render_frame_devtools_agent_host.cc — a navigation request and every commit revalidate the debugger client attached to the tab.
         let debugger_request = match &event {
             TabEvent::NavigationBegan { url, .. }
@@ -4005,25 +4047,21 @@ impl Tab {
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onUpdated — main-frame navigation and load drive the tab's status and URL.
-    fn note_tab_change(&self, event: &TabEvent) {
+    fn note_tab_change(&self, event: &TabEvent) -> Result<(), RegistryError> {
         match event {
             TabEvent::NavigationBegan {
                 frame: FrameId::MAIN,
                 url,
-            } => {
-                let _ = self.tabs.begin_navigation(self.id, url);
-            }
+            } => self.tabs.begin_navigation(self.id, url),
             TabEvent::SameDocumentNavigation {
                 frame: FrameId::MAIN,
                 url,
                 ..
-            } => {
-                let _ = self.tabs.set_main_url(self.id, url.clone());
-            }
+            } => self.tabs.set_main_url(self.id, url.clone()),
             TabEvent::Load | TabEvent::LoadStopped | TabEvent::NavigationFailed(_) => {
-                let _ = self.tabs.finish_navigation(self.id);
+                self.tabs.finish_navigation(self.id)
             }
-            _ => {}
+            _ => Ok(()),
         }
     }
 

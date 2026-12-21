@@ -115,7 +115,7 @@ fn upgrade_route(
     raw: Option<String>,
 ) -> Response {
     let tab = if let Some(raw) = raw {
-        let Ok(id) = raw.parse::<u64>() else {
+        let Ok(id) = raw.parse::<u32>() else {
             return status_response(StatusCode::BAD_REQUEST, "invalid page target");
         };
         let Ok(tab) = state.browser.tab(TabId::new(id)) else {

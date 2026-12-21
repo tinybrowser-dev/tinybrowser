@@ -132,7 +132,10 @@ impl WindowsService<'_> {
                     }
                 };
                 // https://developer.chrome.com/docs/extensions/reference/api/windows#method-create — the reply describes a loading window, so each navigation continues after it is sent.
-                let _ = registry.begin_navigation(handle.id(), &url);
+                if let Err(error) = registry.begin_navigation(handle.id(), &url) {
+                    logging::debug!(target: "browser::extension", "window tab closed before it loaded: {error}");
+                    continue;
+                }
                 rt::spawn(async move {
                     let _ = handle.goto(&url).await;
                 });
@@ -243,7 +246,6 @@ impl WindowsService<'_> {
         caller.tab.map_or_else(
             || self.registry.last_focused_context(),
             |tab| {
-                let tab = TabId::new(tab);
                 let tab = self.browser.extension_popup_tied_tab(tab).unwrap_or(tab);
                 self.registry.user_context(tab)
             },

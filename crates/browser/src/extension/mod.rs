@@ -84,10 +84,6 @@ impl ExtensionApiReplyExt for ::extensions::ExtensionApiReply {
     }
 }
 
-pub(crate) fn wire_id(raw: u64) -> i64 {
-    i64::try_from(raw).unwrap_or(i64::MAX)
-}
-
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details — a page's process is its renderer: the OS process natively, and the single Wasm process on the Wasm surface.
 pub(crate) fn renderer_process_id() -> i64 {
     #[cfg(target_family = "wasm")]

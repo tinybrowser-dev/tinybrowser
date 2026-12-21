@@ -1115,12 +1115,12 @@ pub(crate) fn parse_context_id(raw: &str) -> Option<(TabId, FrameId)> {
     if let Some((tab_part, frame_part)) = raw.split_once(':') {
         let tab = tab_part
             .strip_prefix(TAB_HANDLE_PREFIX)?
-            .parse::<u64>()
+            .parse::<u32>()
             .ok()?;
         let frame = frame_part.strip_prefix('f')?.parse::<u64>().ok()?;
         Some((TabId::new(tab), FrameId::new(frame)))
     } else {
-        let tab = raw.strip_prefix(TAB_HANDLE_PREFIX)?.parse::<u64>().ok()?;
+        let tab = raw.strip_prefix(TAB_HANDLE_PREFIX)?.parse::<u32>().ok()?;
         Some((TabId::new(tab), FrameId::MAIN))
     }
 }

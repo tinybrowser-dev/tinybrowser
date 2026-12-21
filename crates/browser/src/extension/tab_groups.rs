@@ -132,9 +132,9 @@ impl TabGroups {
     }
 
     fn assign_indexes(&mut self, ids: &[i64]) {
-        for (index, id) in ids.iter().enumerate() {
+        for (index, id) in (0_i64..).zip(ids) {
             if let Some(record) = self.groups.get_mut(id) {
-                record.index = i64::try_from(index).unwrap_or(i64::MAX);
+                record.index = index;
             }
         }
     }

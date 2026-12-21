@@ -36,7 +36,6 @@ use super::navigation::NavigationState;
 use super::prefs::{ExtensionPrefs, event_listener_name};
 use super::registry::ExtensionRegistry;
 use super::test::{ExtensionTestConfig, ExtensionTestEvent, TestState};
-use super::wire_id;
 use crate::actor::TabId;
 use crate::browser::{TabChange, TabRegistry, TabSnapshot};
 use crate::profile::store::ProfileStorage;
@@ -97,7 +96,7 @@ impl ExtensionContextKind {
 pub(crate) struct ExtensionCaller {
     pub(crate) extension: ExtensionId,
     pub(crate) assignment: RendererAssignmentId,
-    pub(crate) tab: Option<u64>,
+    pub(crate) tab: Option<TabId>,
     pub(crate) frame: Option<u64>,
     pub(crate) url: Option<String>,
     pub(crate) kind: ExtensionContextKind,
@@ -361,10 +360,10 @@ impl ExtensionApi {
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
         let event = WebNavigationApiEvent::CreatedNavigationTarget {
-            source_tab_id: wire_id(source_tab.get()),
+            source_tab_id: source_tab.to_wire(),
             source_process_id: super::renderer_process_id(),
-            source_frame_id: wire_id(source_frame.get()),
-            tab_id: wire_id(tab.get()),
+            source_frame_id: source_frame.to_wire(),
+            tab_id: tab.to_wire(),
             url: url.to_string(),
             time_stamp: timestamp,
         };
@@ -451,7 +450,7 @@ impl ExtensionApi {
                     window_id,
                     is_window_closing,
                 } => ExtensionApiEvent::Tabs(TabsApiEvent::Removed {
-                    tab_id: wire_id(tab_id.get()),
+                    tab_id: tab_id.to_wire(),
                     window_id: *window_id,
                     is_window_closing: *is_window_closing,
                 }),
@@ -518,10 +517,9 @@ impl ExtensionApi {
     }
 
     pub(crate) fn active_tab_allows(&self, extension: ExtensionId, tab_id: i64, url: &str) -> bool {
-        let Ok(raw) = u64::try_from(tab_id) else {
+        let Ok(tab) = TabId::try_from(tab_id) else {
             return false;
         };
-        let tab = TabId::new(raw);
         let Some(origin) = tab_origin(url) else {
             return false;
         };
@@ -567,7 +565,7 @@ impl ExtensionApi {
         {
             return true;
         }
-        self.active_tab_allows(extension, wire_id(snapshot.id.get()), url)
+        self.active_tab_allows(extension, snapshot.id.to_wire(), url)
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/common/permissions/permissions_data.cc — capture needs <all_urls> (or a matching host grant) or an activeTab grant on the tab.
@@ -585,7 +583,7 @@ impl ExtensionApi {
             return true;
         }
         granted.allows_api(Permission::ActiveTab)
-            && self.active_tab_allows(extension, wire_id(snapshot.id.get()), &snapshot.url)
+            && self.active_tab_allows(extension, snapshot.id.to_wire(), &snapshot.url)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api — an asynchronous API reply settles the exact context that awaited it.
@@ -889,10 +887,7 @@ impl ExtensionApi {
         if self.scripting_host_allowed(extension, url) {
             return true;
         }
-        let Ok(tab_id) = i64::try_from(tab.get()) else {
-            return false;
-        };
-        self.active_tab_allows(extension, tab_id, url.as_str())
+        self.active_tab_allows(extension, tab.to_wire(), url.as_str())
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/scripting — the browser answers a call from an extension context only when the manifest grants the API.
@@ -1592,10 +1587,9 @@ impl ExtensionApi {
         }
         let mut tabs = Vec::with_capacity(options.tab_ids.len());
         for tab_id in &options.tab_ids {
-            let Some(raw) = u64::try_from(*tab_id).ok() else {
+            let Ok(id) = TabId::try_from(*tab_id) else {
                 return Self::no_tab(*tab_id);
             };
-            let id = TabId::new(raw);
             let Some(snapshot) = self.tabs.snapshot(id) else {
                 return Self::no_tab(*tab_id);
             };
@@ -1651,10 +1645,9 @@ impl ExtensionApi {
     fn tabs_ungroup(&self, tab_ids: &[i64]) -> ExtensionApiReply {
         let mut groups = BTreeSet::new();
         for tab_id in tab_ids {
-            let Some(raw) = u64::try_from(*tab_id).ok() else {
+            let Ok(id) = TabId::try_from(*tab_id) else {
                 return Self::no_tab(*tab_id);
             };
-            let id = TabId::new(raw);
             let Some(snapshot) = self.tabs.snapshot(id) else {
                 return Self::no_tab(*tab_id);
             };
@@ -1691,10 +1684,9 @@ impl ExtensionApi {
         let mut ids = Vec::with_capacity(tab_ids.len());
         let mut window_id = properties.window_id;
         for tab_id in tab_ids {
-            let Some(raw) = u64::try_from(*tab_id).ok() else {
+            let Ok(id) = TabId::try_from(*tab_id) else {
                 return Self::no_tab(*tab_id);
             };
-            let id = TabId::new(raw);
             let Some(snapshot) = self.tabs.snapshot(id) else {
                 return Self::no_tab(*tab_id);
             };
@@ -1740,10 +1732,9 @@ impl ExtensionApi {
         if self.registry.package(caller.extension).is_none() {
             return ExtensionApiReply::error("Extension context invalidated.");
         }
-        let Ok(raw) = u64::try_from(tab_id) else {
+        let Ok(tab) = TabId::try_from(tab_id) else {
             return ExtensionApiReply::error(format!("No tab with id: {tab_id}."));
         };
-        let tab = TabId::new(raw);
         let frame = options.frame_id.map(renderer::FrameId::new);
         let request_id = self.next_id();
         let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::Message {
@@ -1784,10 +1775,9 @@ impl ExtensionApi {
         if self.registry.package(caller.extension).is_none() {
             return ExtensionApiReply::error("Extension context invalidated.");
         }
-        let Ok(raw) = u64::try_from(tab_id) else {
+        let Ok(tab) = TabId::try_from(tab_id) else {
             return ExtensionApiReply::error(format!("No tab with id: {tab_id}."));
         };
-        let tab = TabId::new(raw);
         let frame = frame_id.map(renderer::FrameId::new);
         let source = self.next_id();
         let target = self.next_id();
@@ -1843,8 +1833,7 @@ impl ExtensionApi {
         if package.manifest().action.is_none() {
             return ExtensionApiReply::error("This extension has no action specified.");
         }
-        let tab_of =
-            |tab_id: Option<i64>| tab_id.and_then(|id| u64::try_from(id).ok()).map(TabId::new);
+        let tab_of = |tab_id: Option<i64>| tab_id.and_then(|id| TabId::try_from(id).ok());
         match call {
             ActionApiCall::SetBadgeText { tab_id, text } => {
                 self.set_action_badge_text(extension, tab_of(tab_id), text)
@@ -2683,7 +2672,6 @@ impl ExtensionApi {
     fn sender(&self, caller: &ExtensionCaller) -> MessageSender {
         let tab = caller
             .tab
-            .map(TabId::new)
             .filter(|tab| self.actions.tied_tab(*tab).is_none())
             .and_then(|tab| self.tabs.snapshot(tab))
             .map(|snapshot| Self::sender_tab_view(&snapshot));
@@ -3387,9 +3375,8 @@ impl ExtensionApi {
 
     fn debugger_tab(&self, target: &Debuggee) -> Result<crate::actor::TabId, String> {
         if let Some(tab) = target.tab_id {
-            let tab = u64::try_from(tab)
+            let tab = crate::actor::TabId::try_from(tab)
                 .ok()
-                .map(crate::actor::TabId::new)
                 .ok_or_else(|| format!("No tab with given id {tab}."))?;
             if !self.tabs.ids().contains(&tab) {
                 return Err(format!("No tab with given id {}.", tab.get()));
@@ -3398,7 +3385,7 @@ impl ExtensionApi {
         }
         if let Some(target_id) = &target.target_id {
             let raw = target_id
-                .parse::<u64>()
+                .parse::<u32>()
                 .map_err(|_| format!("No target with given id {target_id}."))?;
             let tab = crate::actor::TabId::new(raw);
             if !self.tabs.ids().contains(&tab) {
@@ -3438,10 +3425,9 @@ impl ExtensionApi {
                         "Either documentId or both tabId and frameId must be specified.",
                     );
                 };
-                let Ok(tab) = u64::try_from(tab) else {
+                let Ok(tab) = crate::actor::TabId::try_from(tab) else {
                     return ExtensionApiReply::error(format!("No tab with given id {tab}."));
                 };
-                let tab = crate::actor::TabId::new(tab);
                 if !self.tabs.ids().contains(&tab) {
                     return ExtensionApiReply::error(format!("No tab with id: {}.", tab.get()));
                 }
@@ -3460,10 +3446,9 @@ impl ExtensionApi {
                 }
             }
             WebNavigationApiCall::GetAllFrames { tab_id } => {
-                let Ok(tab) = u64::try_from(tab_id) else {
+                let Ok(tab) = crate::actor::TabId::try_from(tab_id) else {
                     return ExtensionApiReply::error(format!("No tab with id: {tab_id}."));
                 };
-                let tab = crate::actor::TabId::new(tab);
                 if !self.tabs.ids().contains(&tab) {
                     return ExtensionApiReply::error(format!("No tab with id: {}.", tab.get()));
                 }
@@ -3497,7 +3482,7 @@ impl ExtensionApi {
             return Vec::new();
         };
         vec![WebNavigationFrameInfo {
-            tab_id: wire_id(tab.get()),
+            tab_id: tab.to_wire(),
             frame_id: 0,
             parent_frame_id: -1,
             url: frame.url,
@@ -3685,7 +3670,7 @@ impl ExtensionApi {
                         .tabs
                         .ids_in(&context)
                         .into_iter()
-                        .map(|tab| wire_id(tab.get()))
+                        .map(TabId::to_wire)
                         .collect(),
                     None => Vec::new(),
                 };
@@ -4325,7 +4310,7 @@ fn id_number(value: i64) -> f64 {
 
 fn tab_view_unscrubbed(snapshot: &TabSnapshot, url_visible: bool, pending_visible: bool) -> Tab {
     Tab {
-        id: wire_id(snapshot.id.get()),
+        id: snapshot.id.to_wire(),
         index: snapshot.index,
         window_id: snapshot.window_id,
         opener_tab_id: snapshot.opener_tab_id,
@@ -4592,7 +4577,7 @@ fn check_protocol_version(required: &str) -> Result<(), String> {
 
 fn debuggee_for_tab(tab: crate::actor::TabId) -> Debuggee {
     Debuggee {
-        tab_id: i64::try_from(tab.get()).ok(),
+        tab_id: Some(tab.to_wire()),
         extension_id: None,
         target_id: None,
     }
@@ -5033,6 +5018,7 @@ mod tests {
     use super::{
         ExtensionApi, ExtensionCaller, ExtensionContextKind, PermissionRequestHandler, StorageData,
     };
+    use crate::actor::TabId;
     use crate::extension::grant::GrantedPermissions;
     use crate::extension::registry::ExtensionRegistry;
     use crate::extension::source::ExtensionInstallSource;
@@ -5140,7 +5126,7 @@ mod tests {
         ExtensionCaller {
             extension,
             assignment: RendererAssignmentId::new(assignment),
-            tab: Some(assignment.saturating_add(10)),
+            tab: TabId::try_from(assignment.saturating_add(10)).ok(),
             frame: Some(0),
             url: Some(format!("{}/page.html", extension.host())),
             kind: ExtensionContextKind::Document,

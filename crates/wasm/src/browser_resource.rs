@@ -370,7 +370,11 @@ impl GuestBrowser for BrowserResource {
         {
             return Err(format!("no such extension: {id}"));
         }
-        let view = handle.extension_action_view(id, tab.map(TabId::new));
+        let view = handle.extension_action_view(
+            id,
+            tab.map(|raw| TabId::try_from(raw).map_err(|_| format!("unknown tab {raw}")))
+                .transpose()?,
+        );
         Ok(ExtensionAction {
             extension: view.extension.to_string(),
             tab,

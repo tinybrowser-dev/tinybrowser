@@ -11,7 +11,6 @@ use crate::actor::{
     NewTab, RemoteWindowMessage, RendererAdoption, TabHandle, TabId, TabRuntime, TabTask,
 };
 use crate::context::{BrowserContext, UserContextId};
-use crate::extension::wire_id;
 use crate::frames::FrameInfo;
 use crate::intercept::NetworkBroker;
 use crate::manager::{BrowsingContextGroupId, RendererProcessManager};
@@ -242,7 +241,7 @@ fn record_snapshot(
         id,
         index,
         window_id,
-        opener_tab_id: view.opener.map(|opener| wire_id(opener.get())),
+        opener_tab_id: view.opener.map(TabId::to_wire),
         active,
         highlighted: active,
         pinned: view.pinned,
@@ -468,9 +467,9 @@ impl TabRegistry {
                 .min(ordered.len())
         };
         ordered.splice(position..position, ids.iter().copied());
-        for (position, id) in ordered.iter().enumerate() {
+        for (position, id) in (0_i64..).zip(&ordered) {
             if let Some(record) = records.get_mut(id) {
-                record.index = i64::try_from(position).unwrap_or(i64::MAX);
+                record.index = position;
             }
         }
         drop(records);
@@ -489,35 +488,30 @@ impl TabRegistry {
     }
 
     pub(crate) fn set_active(&self, id: TabId) -> Result<(), RegistryError> {
-        let previous = self.mark_active(id)?;
-        if previous == Some(id) {
-            return Ok(());
-        }
-        if let Some(tab) = self.snapshot(id) {
-            self.publish(TabChange::Activated { tab });
-        }
+        let context = {
+            let mut records = self.lock();
+            live_record_mut(&mut records, id)?.user_context.clone()
+        };
+        self.activate(context, id);
         Ok(())
     }
 
+    fn activate(&self, context: UserContextId, id: TabId) {
+        if self.mark_active(context, id) != Some(id) {
+            self.announce_active(id);
+        }
+    }
+
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onCreated — a tab created active is reported active before its onActivated event follows.
-    pub(crate) fn mark_active(&self, id: TabId) -> Result<Option<TabId>, RegistryError> {
-        let context = {
-            let records = self.lock();
-            records
-                .get(&id)
-                .filter(|record| record.is_live())
-                .map(|record| record.user_context.clone())
-                .ok_or(RegistryError::UnknownTab(id))?
-        };
+    fn mark_active(&self, context: UserContextId, id: TabId) -> Option<TabId> {
         self.last_focused
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace(context.clone());
-        Ok(self
-            .active
+        self.active
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(context, id))
+            .insert(context, id)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window — the window of the most recently activated tab, or the default window once that one is gone.
@@ -597,7 +591,7 @@ impl TabRegistry {
                 .map(|(id, _)| *id)
         };
         if let Some(id) = next {
-            let _ = self.set_active(id);
+            self.activate(context.clone(), id);
         }
     }
 
@@ -718,13 +712,23 @@ impl TabRegistry {
         record_snapshot(id, view, index, window_id, active)
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onUpdated — a tab that is not live yet has no observers; onCreated carries its URL.
     fn publish_url_change(&self, id: TabId) {
-        let _ = self.mutate_tab(id, |record| {
-            Ok(Some(TabChangeInfo {
-                url: Some(record.frames.main_url()),
-                ..TabChangeInfo::default()
-            }))
-        });
+        let (index, context, view) = {
+            let records = self.lock();
+            let Some(record) = records.get(&id).filter(|record| record.is_live()) else {
+                return;
+            };
+            let view = record_view(record);
+            let context = record.user_context.clone();
+            (index_locked(&records, id), context, view)
+        };
+        let change = TabChangeInfo {
+            url: Some(view.url.clone()),
+            ..TabChangeInfo::default()
+        };
+        let tab = self.snapshot_with(id, index, &context, view);
+        self.publish(TabChange::Updated { tab, change });
     }
 
     pub(crate) fn offscreen_tab(&self, extension: ::extensions::ExtensionId) -> Option<TabId> {
@@ -1174,18 +1178,17 @@ impl TabRegistry {
             .map(|(id, record)| (*id, record.index))
             .collect();
         order.sort_by_key(|(_, index)| *index);
-        let position = match index {
-            Some(index) if index >= 0 => usize::try_from(index)
-                .unwrap_or(usize::MAX)
-                .min(order.len()),
-            _ => order.len(),
-        };
-        for (id, index) in order.iter().skip(position) {
-            if let Some(record) = records.get_mut(id) {
-                record.index = index.saturating_add(1);
+        let requested = index.filter(|index| *index >= 0);
+        let mut position = 0;
+        for (slot, (id, current)) in (0_i64..).zip(&order) {
+            if requested.is_some_and(|requested| slot >= requested) {
+                if let Some(record) = records.get_mut(id) {
+                    record.index = current.saturating_add(1);
+                }
+            } else {
+                position = slot + 1;
             }
         }
-        let position = i64::try_from(position).unwrap_or(i64::MAX);
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — a traversable created without an opener starts a new browsing context group; an auxiliary popup joins its opener's group in `join_browsing_context_group`.
         let group = BrowsingContextGroupId::new(
             self.next_group
@@ -1524,7 +1527,7 @@ pub(crate) struct BrowserTask {
     lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
     prompt_broker: Arc<PromptBroker>,
-    next_tab: Option<u64>,
+    next_tab: Option<u32>,
 }
 
 impl BrowserTask {
@@ -1688,7 +1691,7 @@ impl BrowserTask {
             .expect("the tab was registered before its task spawned");
         if !hidden {
             if active {
-                let _ = self.tabs.mark_active(id);
+                self.tabs.mark_active(user_context.clone(), id);
             }
             self.tabs.tab_created(id);
             if active {
@@ -1954,7 +1957,7 @@ mod tests {
         renderer::ContextName::parse(raw).expect("a test name is non-empty")
     }
 
-    fn new_task(id: u64) -> (TabRegistry, TabId) {
+    fn new_task(id: u32) -> (TabRegistry, TabId) {
         let tabs = TabRegistry::new();
         let tab = TabId::new(id);
         tabs.add_fixture(tab);
@@ -2694,7 +2697,7 @@ mod tests {
         for raw in [9, 3, 27, 1, 14] {
             tabs.add_fixture(TabId::new(raw));
         }
-        let ids: Vec<u64> = tabs.ids().into_iter().map(TabId::get).collect();
+        let ids: Vec<u32> = tabs.ids().into_iter().map(TabId::get).collect();
         assert_eq!(ids, vec![1, 3, 9, 14, 27]);
     }
 }
