@@ -2558,11 +2558,11 @@ mod tests {
         }
     }
 
-    fn key(tab: u64) -> (TabId, FrameId) {
+    fn key(tab: u32) -> (TabId, FrameId) {
         (TabId::new(tab), FrameId::MAIN)
     }
 
-    fn request(navs: &mut Navigations, tab: u64) -> String {
+    fn request(navs: &mut Navigations, tab: u32) -> String {
         navs.request(TabId::new(tab), FrameId::MAIN, A, WaitCondition::Complete)
             .0
     }

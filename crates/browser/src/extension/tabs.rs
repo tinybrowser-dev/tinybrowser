@@ -11,9 +11,7 @@ use url::Url;
 use crate::actor::{TabHandle, TabId};
 use crate::browser::{BrowserHandle, RegistryError, TabRegistry, TabSnapshot};
 use crate::context::UserContextId;
-use crate::extension::{
-    ExtensionApi, ExtensionApiReplyExt, ExtensionCaller, extension_url, wire_id,
-};
+use crate::extension::{ExtensionApi, ExtensionApiReplyExt, ExtensionCaller, extension_url};
 
 // https://developer.chrome.com/docs/extensions/reference/api/tabs — the tab service owns the browser operations; the extension layer owns the protocol types and the per-extension redaction.
 pub(crate) struct TabsService<'a> {
@@ -78,10 +76,9 @@ impl TabsService<'_> {
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-getCurrent — the calling tab answers, and a worker or popup view answers no tab.
     fn get_current(&self, caller: &ExtensionCaller) -> ExtensionApiReply {
-        let Some(raw) = caller.tab else {
+        let Some(tab) = caller.tab else {
             return ExtensionApiReply::Value(StructuredValue::Null);
         };
-        let tab = TabId::new(raw);
         if self.browser.extension_popup_tied_tab(tab).is_some() {
             return ExtensionApiReply::Value(StructuredValue::Null);
         }
@@ -109,7 +106,6 @@ impl TabsService<'_> {
         // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/tabs/tabs_api.cc — an action popup is not a tab, so it never matches and the tab it is tied to answers as active.
         let popup = caller
             .tab
-            .map(TabId::new)
             .filter(|tab| self.browser.extension_popup_tied_tab(*tab).is_some());
         let tied = popup.and_then(|tab| self.browser.extension_popup_tied_tab(tab));
         let mut tabs = Vec::new();
@@ -263,10 +259,12 @@ impl TabsService<'_> {
                     if let Some(opener) = opener {
                         record(registry.set_opener(tab, opener, renderer::FrameId::MAIN));
                     }
+                    if let Some(url) = &url {
+                        record(registry.begin_navigation(tab, url));
+                    }
                     match (failure, url) {
                         (Some(message), _) => ExtensionApiReply::error(message),
                         (None, Some(url)) => {
-                            let _ = registry.begin_navigation(tab, &url);
                             let handle = handle_for(&registry, tab);
                             rt::spawn(async move {
                                 if let Some(handle) = handle {
@@ -278,7 +276,7 @@ impl TabsService<'_> {
                         (None, None) => snapshot_reply(&api, &registry, extension, tab),
                     }
                 }
-                None => no_tab(wire_id(tab.get())),
+                None => no_tab(tab.to_wire()),
             };
             api.respond(extension, assignment, request_id, reply);
         });
@@ -328,7 +326,7 @@ impl TabsService<'_> {
             },
         };
         let Some(handle) = self.registry.tab(tab) else {
-            return no_tab(wire_id(tab.get()));
+            return no_tab(tab.to_wire());
         };
         let extension = caller.extension;
         let api = Arc::clone(self.api);
@@ -396,15 +394,14 @@ impl TabsService<'_> {
     }
 
     fn lookup(&self, tab_id: i64) -> Option<TabId> {
-        let raw = u64::try_from(tab_id).ok()?;
-        let tab = TabId::new(raw);
+        let tab = TabId::try_from(tab_id).ok()?;
         self.registry.snapshot(tab).map(|_| tab)
     }
 
     fn caller_context(&self, caller: &ExtensionCaller) -> UserContextId {
         caller.tab.map_or_else(
             || self.registry.last_focused_context(),
-            |tab| self.registry.user_context(TabId::new(tab)),
+            |tab| self.registry.user_context(tab),
         )
     }
 
@@ -552,19 +549,34 @@ fn create_reply(
     opener: Option<TabId>,
 ) -> ExtensionApiReply {
     let tab = handle.id();
-    if pinned {
-        let _ = registry.set_pinned(tab, true);
-    }
-    if let Some(opener) = opener {
-        let _ = registry.set_opener(tab, opener, renderer::FrameId::MAIN);
+    if let Err(error) = prepare_created(registry, tab, pinned, opener, url.as_deref()) {
+        return ExtensionApiReply::error(error.to_string());
     }
     if let Some(url) = url {
-        let _ = registry.begin_navigation(tab, &url);
         rt::spawn(async move {
             let _ = handle.goto(&url).await;
         });
     }
     snapshot_reply(api, registry, extension, tab)
+}
+
+fn prepare_created(
+    registry: &TabRegistry,
+    tab: TabId,
+    pinned: bool,
+    opener: Option<TabId>,
+    url: Option<&str>,
+) -> Result<(), RegistryError> {
+    if pinned {
+        registry.set_pinned(tab, true)?;
+    }
+    if let Some(opener) = opener {
+        registry.set_opener(tab, opener, renderer::FrameId::MAIN)?;
+    }
+    if let Some(url) = url {
+        registry.begin_navigation(tab, url)?;
+    }
+    Ok(())
 }
 
 fn snapshot_reply(
@@ -577,7 +589,7 @@ fn snapshot_reply(
         Some(snapshot) => {
             ExtensionApiReply::Value(api.tab_snapshot_view(extension, &snapshot).to_structured())
         }
-        None => no_tab(wire_id(tab.get())),
+        None => no_tab(tab.to_wire()),
     }
 }
 

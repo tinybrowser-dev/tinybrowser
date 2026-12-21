@@ -254,20 +254,23 @@ pub(crate) fn vendor_action_state(
             params.extension
         )));
     }
-    if let Some(tab) = params.tab
-        && !state
-            .browser
-            .all_tabs()
-            .is_ok_and(|tabs| tabs.into_iter().any(|known| known == TabId::new(tab.get())))
-    {
-        return Err(BidiError::no_such_frame(format!(
-            "no tab with id: {}",
-            tab.get()
-        )));
-    }
-    let view = state
-        .browser
-        .extension_action_view(id, params.tab.map(|tab| TabId::new(tab.get())));
+    let tab = match params.tab {
+        Some(raw) => Some(
+            TabId::try_from(raw.get())
+                .ok()
+                .filter(|tab| {
+                    state
+                        .browser
+                        .all_tabs()
+                        .is_ok_and(|tabs| tabs.contains(tab))
+                })
+                .ok_or_else(|| {
+                    BidiError::no_such_frame(format!("no tab with id: {}", raw.get()))
+                })?,
+        ),
+        None => None,
+    };
+    let view = state.browser.extension_action_view(id, tab);
     Ok(ActionStateResult {
         extension: view.extension.to_string(),
         tab: params.tab.map_or(Nullable::Null, Nullable::Value),

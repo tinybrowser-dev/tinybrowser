@@ -27,6 +27,12 @@ impl FrameId {
         self.0
     }
 
+    // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details — `frameId` is an integer; a document frame keeps its value and a worker's tag bit makes it negative, so the mapping stays one-to-one.
+    #[must_use]
+    pub const fn to_wire(self) -> i64 {
+        self.0.cast_signed()
+    }
+
     #[must_use]
     pub fn worker(id: u64) -> Self {
         Self((1u64 << 63) | id)

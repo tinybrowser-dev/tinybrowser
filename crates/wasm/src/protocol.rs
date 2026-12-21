@@ -122,7 +122,7 @@ impl CdpSession {
         let tab: Option<TabHandle> = match target_tab {
             Some(raw) => Some(
                 browser
-                    .tab(TabId::new(raw))
+                    .tab(TabId::try_from(raw).map_err(|_| format!("unknown tab {raw}"))?)
                     .map_err(|error| error.to_string())?,
             ),
             None => None,

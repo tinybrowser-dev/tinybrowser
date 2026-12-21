@@ -156,7 +156,7 @@ impl DebuggerTransport for CdpDebuggerTransport {
                 if target.target_type != "page" {
                     continue;
                 }
-                let Ok(raw) = target.id.parse::<u64>() else {
+                let Ok(raw) = target.id.parse::<u32>() else {
                     continue;
                 };
                 let tab = TabId::new(raw);

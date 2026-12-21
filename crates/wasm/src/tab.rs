@@ -46,7 +46,7 @@ impl TabState {
     }
 
     pub(crate) fn id(&self) -> u64 {
-        self.handle.id().get()
+        u64::from(self.handle.id().get())
     }
 
     pub(crate) fn user_context(&self) -> &UserContextId {
@@ -280,7 +280,7 @@ impl GuestTab for TabBinding {
     }
 
     fn owner(&self) -> u64 {
-        self.handle.id().get()
+        u64::from(self.handle.id().get())
     }
 
     fn url(&self) -> Result<String, String> {
@@ -708,7 +708,7 @@ impl GuestTab for TabBinding {
     }
 
     fn window_id(&self) -> Option<u64> {
-        Some(self.handle.id().get())
+        Some(u64::from(self.handle.id().get()))
     }
 
     fn window_opener(&self) -> Option<u64> {
@@ -716,7 +716,7 @@ impl GuestTab for TabBinding {
             .ok()
             .and_then(Result::ok)
             .flatten()
-            .map(browser::TabId::get)
+            .map(|opener| u64::from(opener.get()))
     }
 
     fn is_closed(&self) -> bool {

@@ -361,7 +361,7 @@ impl TabNetworkHandle {
     #[must_use]
     pub(crate) fn with_tab(mut self, tab: crate::TabId) -> Self {
         self.tab_id = Some(tab);
-        self.dialer = self.dialer.with_owner(tab.get());
+        self.dialer = self.dialer.with_owner(u64::from(tab.get()));
         self
     }
 
@@ -395,10 +395,8 @@ impl TabNetworkHandle {
         if let Some(top_frame) = top_frame {
             request = request.top_frame(top_frame.clone());
         }
-        if let Some(tab) = self.tab_id()
-            && let Ok(tab) = i64::try_from(tab.get())
-        {
-            request = request.tab_id(tab);
+        if let Some(tab) = self.tab_id() {
+            request = request.tab_id(tab.to_wire());
         }
         if let Some(frame) = frame {
             request = request.frame(dnr::FrameId::new(frame.get()));
@@ -1096,7 +1094,7 @@ impl TabNetworkHandle {
                 password: credentials.password,
             });
         request.overrides = self.current_overrides();
-        request.owner = self.tab_id().map(TabId::get);
+        request.owner = self.tab_id().map(|tab| u64::from(tab.get()));
         if let Some(headers) = prepared.headers {
             for (name, value) in headers {
                 let _ = request.headers.append(&name, value);

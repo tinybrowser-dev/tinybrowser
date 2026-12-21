@@ -1840,7 +1840,7 @@ async fn open_browser_window(
         .await
         .ok()
         .map(|opened| renderer::OpenedWindow {
-            id: renderer::WindowId::new(opened.handle.id().get()),
+            id: opened.handle.id().window(),
             local: opened.local,
         });
     if let (Some(opened), Some(tab)) = (&window, assignment.tab()) {
@@ -2073,7 +2073,7 @@ impl WindowRouter<'_> {
                 }
             }
         }
-        let tab = renderer::WindowId::new(target.get());
+        let tab = target.window();
         send_reply(&context.responder, id, ServiceReply::Window(Some(tab))).await
     }
 }
@@ -2149,16 +2149,14 @@ async fn route_window_call(
             route_frame_destroyed(context, assignment, id, frame).await?;
         }
         BrowsingContextCall::WindowClose { window } => {
-            let target = TabId::new(window.get());
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
             send_reply(&context.responder, id, ServiceReply::Unit).await?;
-            spawn_window_close(context.browser.clone(), context.tabs.clone(), tab, target);
+            if let Ok(target) = TabId::try_from(window) {
+                spawn_window_close(context.browser.clone(), context.tabs.clone(), tab, target);
+            }
         }
         BrowsingContextCall::Opener => {
-            let opener = context
-                .tabs
-                .opener(tab)
-                .map(|tab| renderer::WindowId::new(tab.get()));
+            let opener = context.tabs.opener(tab).map(TabId::window);
             send_reply(&context.responder, id, ServiceReply::Window(opener)).await?;
         }
         BrowsingContextCall::WindowMessage { window, message } => {
@@ -2186,8 +2184,9 @@ async fn route_window_message(
     if !assignment.allows_message_origin(&context.tabs, &message.origin) {
         return Err(RendererViolation);
     }
-    let target = TabId::new(window.get());
-    if message_related(context, assignment, target) {
+    if let Ok(target) = TabId::try_from(window)
+        && message_related(context, assignment, target)
+    {
         let _queued = context
             .tabs
             .deliver(target, crate::actor::RemoteWindowMessage { message });
@@ -2459,10 +2458,10 @@ impl StorageRouter<'_> {
         origin: &StorageKey,
         key: &str,
     ) -> ServiceReply {
-        let target = TabId::new(window.get());
-        let value = message_related(self.context, self.authority, target)
-            .then(|| self.context.sessions.get(target, origin, key))
-            .flatten();
+        let value = TabId::try_from(window)
+            .ok()
+            .filter(|target| message_related(self.context, self.authority, *target))
+            .and_then(|target| self.context.sessions.get(target, origin, key));
         ServiceReply::StorageValue(value)
     }
 
@@ -2970,7 +2969,7 @@ impl ServiceContext {
         Ok(ExtensionCaller {
             extension,
             assignment: assignment.id(),
-            tab: tab.map(TabId::get),
+            tab,
             frame: sender_frame,
             url,
             kind,
@@ -3174,9 +3173,8 @@ impl ServiceContext {
         access: AccessKind,
     ) -> Result<(TabId, Vec<crate::frames::FrameInfo>), String> {
         let tab_id = target.tab_id;
-        let tab = u64::try_from(tab_id)
+        let tab = TabId::try_from(tab_id)
             .ok()
-            .map(TabId::new)
             .ok_or_else(|| format!("No tab with id: {tab_id}"))?;
         if self.browser.tab(tab).is_err() {
             return Err(format!("No tab with id: {tab_id}"));
@@ -3202,7 +3200,7 @@ impl ServiceContext {
             for id in ids {
                 let frame = frames
                     .iter()
-                    .find(|frame| i64::try_from(frame.id.get()).ok() == Some(*id))
+                    .find(|frame| frame.id.to_wire() == *id)
                     .ok_or_else(|| format!("No frame with id {id} in tab with id {tab_id}"))?;
                 if !self.scripting_frame_allowed(extension, tab, &frame.url) {
                     return Err(access.message(&frame.url));
@@ -3523,9 +3521,7 @@ impl ServiceContext {
                     return ExtensionApiReply::error(format!("No window with id: {window_id}."));
                 }
             },
-            None => caller
-                .tab
-                .map_or_default(|tab| self.tabs.user_context(TabId::new(tab))),
+            None => caller.tab.map_or_default(|tab| self.tabs.user_context(tab)),
         };
         let Some(tab) = self.tabs.active_tab(&context) else {
             return ExtensionApiReply::error("Could not find an active browser window.");
@@ -3665,9 +3661,7 @@ impl ServiceContext {
                         }
                     }
                 }
-                Some(ServiceReply::Window(Some(renderer::WindowId::new(
-                    target.get(),
-                ))))
+                Some(ServiceReply::Window(Some(target.window())))
             }
             BrowsingContextCall::FrameCreated {
                 frame,
@@ -3679,14 +3673,13 @@ impl ServiceContext {
                 self.sync_frame_destroyed(assignment, frame)
             }
             BrowsingContextCall::WindowClose { window } => {
-                let target = TabId::new(window.get());
-                spawn_window_close(self.browser.clone(), self.tabs.clone(), caller, target);
+                if let Ok(target) = TabId::try_from(window) {
+                    spawn_window_close(self.browser.clone(), self.tabs.clone(), caller, target);
+                }
                 Some(ServiceReply::Unit)
             }
             BrowsingContextCall::Opener => Some(ServiceReply::Window(
-                self.tabs
-                    .opener(caller)
-                    .map(|tab| renderer::WindowId::new(tab.get())),
+                self.tabs.opener(caller).map(TabId::window),
             )),
             BrowsingContextCall::WindowMessage { window, message } => {
                 self.sync_window_message(assignment, window, message)
@@ -3716,8 +3709,9 @@ impl ServiceContext {
         if !assignment.allows_message_origin(&self.tabs, &message.origin) {
             return None;
         }
-        let target = TabId::new(window.get());
-        if message_related(self, assignment, target) {
+        if let Ok(target) = TabId::try_from(window)
+            && message_related(self, assignment, target)
+        {
             let _queued = self
                 .tabs
                 .deliver(target, crate::actor::RemoteWindowMessage { message });

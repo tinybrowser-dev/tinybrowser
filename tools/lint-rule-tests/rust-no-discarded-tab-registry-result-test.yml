@@ -1,0 +1,25 @@
+id: rust-no-discarded-tab-registry-result
+valid:
+  - |
+    fn note(&self) -> Result<(), RegistryError> {
+        self.tabs.finish_navigation(self.id)
+    }
+  - |
+    fn note(&self) {
+        if let Err(error) = self.tabs.set_title(self.id, title) {
+            logging::debug!(target: "browser::tab", "title update skipped: {error}");
+        }
+    }
+  - |
+    fn send(&self) {
+        let _ = self.sender.send(message);
+    }
+invalid:
+  - |
+    fn note(&self) {
+        let _ = self.tabs.set_title(self.id, title);
+    }
+  - |
+    fn create(registry: &TabRegistry) {
+        let _ = registry.begin_navigation(tab, &url);
+    }
