@@ -25,6 +25,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_MUTANTS_VERSION: "27.1.0"
   OPENSSL_NO_VENDOR: "1"
+  MUTANTS_PER_SHARD: "108"
+  MAX_SHARDS: "64"
 
 jobs:
   prepare:
@@ -58,33 +60,36 @@ jobs:
             ( cd "$RUNNER_TEMP/cargo-tools-build" && cargo install --root "$root" --version "$CARGO_MUTANTS_VERSION" --locked cargo-mutants )
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
+      - name: Resolve scope
+        id: scope
+        uses: ./.github/actions/mutants-scope
+        with:
+          schedule: ${{ github.event.schedule }}
+          dispatch_scope: ${{ inputs.scope }}
       - name: Plan the shards
         id: plan
         env:
-          EVENT_SCHEDULE: ${{ github.event.schedule }}
-          DISPATCH_SCOPE: ${{ inputs.scope }}
+          SCOPE: ${{ steps.scope.outputs.scope }}
+          DIFF_BASE: ${{ steps.scope.outputs.base }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_SCHEDULE" == "0 20 * * 6" || "$DISPATCH_SCOPE" == "full" ]]; then
-            scope="full"
+          if [[ "$SCOPE" == "full" ]]; then
             : > "$RUNNER_TEMP/in-diff.patch"
             total="$(cargo mutants --workspace --list | wc -l)"
           else
-            scope="diff"
-            base="$(git rev-list -1 --before="24 hours ago" HEAD)"
-            git diff "$base" HEAD > "$RUNNER_TEMP/in-diff.patch"
+            git diff "$DIFF_BASE" HEAD > "$RUNNER_TEMP/in-diff.patch"
             if [[ -s "$RUNNER_TEMP/in-diff.patch" ]]; then
               total="$(cargo mutants --workspace --in-diff "$RUNNER_TEMP/in-diff.patch" --list | wc -l)"
             else
               total=0
             fi
           fi
-          shard_count=$(( (total + 107) / 108 ))
-          if (( shard_count > 64 )); then shard_count=64; fi
+          shard_count=$(( (total + MUTANTS_PER_SHARD - 1) / MUTANTS_PER_SHARD ))
+          if (( shard_count > MAX_SHARDS )); then shard_count="$MAX_SHARDS"; fi
           shards="$(seq 0 $(( shard_count - 1 )) | jq -s -c .)"
-          echo "$scope run: $total mutants in $shard_count shards"
+          echo "$SCOPE run: $total mutants in $shard_count shards"
           {
-            echo "scope=$scope"
+            echo "scope=$SCOPE"
             echo "shard_count=$shard_count"
             echo "shards=$shards"
           } >> "$GITHUB_OUTPUT"

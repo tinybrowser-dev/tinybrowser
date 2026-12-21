@@ -32,28 +32,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Resolve scope
+        id: scope
+        uses: ./.github/actions/mutants-scope
+        with:
+          schedule: ${{ github.event.schedule }}
+          dispatch_scope: ${{ inputs.scope }}
       - name: Plan the run
         id: plan
         env:
-          EVENT_SCHEDULE: ${{ github.event.schedule }}
-          DISPATCH_SCOPE: ${{ inputs.scope }}
+          SCOPE: ${{ steps.scope.outputs.scope }}
+          DIFF_BASE: ${{ steps.scope.outputs.base }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_SCHEDULE" == "0 20 * * 6" || "$DISPATCH_SCOPE" == "full" ]]; then
-            scope="full"
-            base=""
-          else
-            scope="diff"
-            base="$(git rev-list -1 --before="24 hours ago" HEAD)"
-          fi
           entries=()
           for package in sdk wasm; do
             root="packages/$package/src"
             files=()
-            if [[ "$scope" == full ]]; then
+            if [[ "$SCOPE" == full ]]; then
               mapfile -t files < <(git ls-files "$root" | grep -E '\.ts$' | grep -v '/generated/' || true)
             else
-              mapfile -t files < <(git diff --name-only --diff-filter=AMR "$base" HEAD -- "$root" | grep -E '\.ts$' | grep -v '/generated/' || true)
+              mapfile -t files < <(git diff --name-only --diff-filter=AMR "$DIFF_BASE" HEAD -- "$root" | grep -E '\.ts$' | grep -v '/generated/' || true)
             fi
             mutate=()
             for file in "${files[@]}"; do
@@ -61,13 +60,13 @@ jobs:
               mutate+=("${file#"packages/$package/"}")
             done
             if (( ${#mutate[@]} == 0 )); then
-              if [[ "$scope" == full ]]; then
+              if [[ "$SCOPE" == full ]]; then
                 echo "::error::no TypeScript sources to mutate under $root"
                 exit 1
               fi
               continue
             fi
-            if [[ "$scope" == full ]]; then
+            if [[ "$SCOPE" == full ]]; then
               entries+=("$package"$'\t')
             else
               list="$(printf '%s,' "${mutate[@]}")"
@@ -75,9 +74,9 @@ jobs:
             fi
           done
           matrix="$(printf '%s\n' "${entries[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | { package: .[0], mutate: (.[1] // "") })')"
-          echo "$scope run: ${#entries[@]} package(s)"
+          echo "$SCOPE run: ${#entries[@]} package(s)"
           {
-            echo "scope=$scope"
+            echo "scope=$SCOPE"
             echo "matrix=$matrix"
             echo "package_count=${#entries[@]}"
           } >> "$GITHUB_OUTPUT"
@@ -96,7 +95,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version-file: package.json
       - name: Bun cache
         uses: actions/cache@v6
         with:
