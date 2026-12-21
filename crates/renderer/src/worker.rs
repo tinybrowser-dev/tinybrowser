@@ -324,7 +324,7 @@ pub(crate) enum WorkerRequest {
     // https://w3c.github.io/webappsec-csp/#report-violation
     CspViolation {
         parent: FrameId,
-        violations: Vec<crate::csp::Violation>,
+        violations: Vec<net::csp::Violation>,
     },
     Error(Box<WorkerError>),
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
@@ -468,7 +468,7 @@ pub(crate) enum WorkerCommand {
         worker: u64,
     },
     CspViolation {
-        violations: Vec<crate::csp::Violation>,
+        violations: Vec<net::csp::Violation>,
     },
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
     WebSocketEvent {
@@ -1254,7 +1254,7 @@ struct LoadedScript {
     script: WorkerScript,
     url: Url,
     embedder_policy: Option<crate::protocol::CrossOriginEmbedderPolicy>,
-    csp: crate::csp::List,
+    csp: net::csp::List,
 }
 
 enum InitialScript {
@@ -1572,7 +1572,7 @@ fn initialize_worker_world(
     world: &Rc<RefCell<World>>,
     created: &CreatedWorker,
     own_embedder_policy: Option<crate::protocol::CrossOriginEmbedderPolicy>,
-    response_csp: crate::csp::List,
+    response_csp: net::csp::List,
 ) {
     let world = world.borrow();
     let mut doc = world.doc_mut();
@@ -1584,7 +1584,7 @@ fn initialize_worker_world(
     doc.state.bypass_csp = created.csp == CspEnforcement::Bypassed;
     doc.policy.csp = match created.csp {
         CspEnforcement::Enforced => response_csp,
-        CspEnforcement::Bypassed => crate::csp::List::empty(),
+        CspEnforcement::Bypassed => net::csp::List::empty(),
     };
     doc.state.worker_owner_csp = Some(created.policy.csp.clone());
     if let Some(compatible) = own_embedder_policy {
@@ -2339,7 +2339,7 @@ impl Worker {
                 crate::RedirectGate::new(
                     doc.policy.csp.clone(),
                     &doc.origin,
-                    crate::csp::Destination::Connect,
+                    net::csp::Destination::Connect,
                 ),
                 doc.policy.csp.upgrades_insecure_requests(),
             )
@@ -2541,8 +2541,8 @@ fn finish_dialed_script(
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#initialize-a-policy-container-from-a-fetch-response
-fn response_csp(headers: &[(String, String)]) -> crate::csp::List {
-    crate::csp::List::from_headers(crate::csp::CspHeaders {
+fn response_csp(headers: &[(String, String)]) -> net::csp::List {
+    net::csp::List::from_headers(net::csp::CspHeaders {
         enforce: net::combined_header_in(headers, "content-security-policy").as_deref(),
         report_only: net::combined_header_in(headers, "content-security-policy-report-only")
             .as_deref(),

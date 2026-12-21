@@ -30,12 +30,12 @@ impl Document {
     pub(crate) fn fire_csp_violations(
         &mut self,
         target: crate::dom::tree::NodeId,
-        violations: &[crate::csp::Violation],
+        violations: &[net::csp::Violation],
     ) {
         if violations.is_empty() {
             return;
         }
-        let mut enriched: Vec<crate::csp::Violation> = violations.to_vec();
+        let mut enriched: Vec<net::csp::Violation> = violations.to_vec();
         {
             let world = self.world.borrow();
             let doc = world.doc();
@@ -59,7 +59,7 @@ impl Document {
     }
 
     // https://w3c.github.io/webappsec-csp/#report-violation
-    pub(super) fn queue_csp_events(&mut self, violations: Vec<crate::csp::Violation>) {
+    pub(super) fn queue_csp_events(&mut self, violations: Vec<net::csp::Violation>) {
         if self.world.borrow().doc().parser_active {
             self.csp.pending_events.push_back((
                 crate::task_queue::TaskSource::DomManipulation,
@@ -74,7 +74,7 @@ impl Document {
     }
 
     // https://w3c.github.io/webappsec-csp/#report-violation
-    pub(super) fn deliver_csp_violations(&mut self, violations: &[crate::csp::Violation]) {
+    pub(super) fn deliver_csp_violations(&mut self, violations: &[net::csp::Violation]) {
         let Some(document) = self.document_node() else {
             return;
         };
@@ -105,7 +105,7 @@ impl Document {
 
     // https://w3c.github.io/webappsec-csp/#should-navigation-response-to-navigation-request-of-type-in-target-be-blocked-by-content-security-policy
     // https://w3c.github.io/webappsec-csp/#report-violation
-    pub(crate) fn queue_csp_reports(&mut self, violations: &[crate::csp::Violation]) {
+    pub(crate) fn queue_csp_reports(&mut self, violations: &[net::csp::Violation]) {
         for violation in violations {
             // https://w3c.github.io/webappsec-csp/#directive-report-to
             if let Some(url) = self.reporting_url(&violation.report_to) {
@@ -132,7 +132,7 @@ impl Document {
                     .map_or_else(String::new, |source| {
                         format!(
                             ",\"source-file\":{},\"line-number\":{},\"column-number\":{}",
-                            Self::json_string(&crate::csp::strip_url_for_reports(source)),
+                            Self::json_string(&net::csp::strip_url_for_reports(source)),
                             violation.line_number,
                             violation.column_number,
                         )
@@ -201,14 +201,14 @@ impl Document {
 
     // https://w3c.github.io/webappsec-csp/#cspviolationreportbody
     // https://w3c.github.io/reporting/#send-reports
-    fn reporting_api_body(violation: &crate::csp::Violation, user_agent: &str) -> Vec<u8> {
+    fn reporting_api_body(violation: &net::csp::Violation, user_agent: &str) -> Vec<u8> {
         let sample = violation
             .sample
             .as_deref()
             .map_or_else(|| "null".to_owned(), Self::json_string);
         let source_file = violation.source_file.as_deref().map_or_else(
             || "null".to_owned(),
-            |source| Self::json_string(&crate::csp::strip_url_for_reports(source)),
+            |source| Self::json_string(&net::csp::strip_url_for_reports(source)),
         );
         let (line_number, column_number) = violation.source_file.as_deref().map_or_else(
             || ("null".to_owned(), "null".to_owned()),

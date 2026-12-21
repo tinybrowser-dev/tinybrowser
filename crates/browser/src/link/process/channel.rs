@@ -256,7 +256,9 @@ mod tests {
             id: crate::exchange::RequestId::new(9),
             body: crate::wire::RendererReply {
                 assignment: crate::wire::RendererAssignmentId::new(1),
-                reply: crate::wire::Reply::Value(Ok(renderer::RemoteValue::Number(f64::NAN))),
+                reply: crate::wire::ReplyPayload::reply::<crate::wire::command::ExecuteScript>(
+                    &Ok(renderer::RemoteValue::Number(f64::NAN)),
+                ),
             },
         };
         let back: crate::wire::FromRenderer = round_trip(&message);
@@ -267,8 +269,8 @@ mod tests {
         else {
             panic!("expected a reply frame");
         };
-        match reply {
-            crate::wire::Reply::Value(Ok(renderer::RemoteValue::Number(number))) => {
+        match reply.decode::<crate::wire::command::ExecuteScript>() {
+            Ok(Ok(renderer::RemoteValue::Number(number))) => {
                 assert!(number.is_nan());
             }
             other => panic!("expected NaN, got {other:?}"),
@@ -297,7 +299,9 @@ mod tests {
                 id: crate::exchange::RequestId::new(raw_id),
                 body: crate::wire::RendererReply {
                     assignment: crate::wire::RendererAssignmentId::new(1),
-                    reply: crate::wire::Reply::Value(Ok(value.clone())),
+                    reply: crate::wire::ReplyPayload::reply::<crate::wire::command::ExecuteScript>(
+                        &Ok(value.clone()),
+                    ),
                 },
             };
             let back: crate::wire::FromRenderer = round_trip(&message);
@@ -308,7 +312,7 @@ mod tests {
             else {
                 panic!("expected a reply frame");
             };
-            let crate::wire::Reply::Value(Ok(back)) = reply else {
+            let Ok(Ok(back)) = reply.decode::<crate::wire::command::ExecuteScript>() else {
                 panic!("expected a value reply");
             };
             assert_eq!(back, value, "round trip");
@@ -352,7 +356,7 @@ mod tests {
                 body: crate::wire::BrowserCall {
                     assignment: crate::wire::RendererAssignmentId::new(1),
                     call: crate::wire::ServiceCall::Network(crate::wire::NetworkCall::Dial(
-                        Box::new(request),
+                        crate::wire::service::network::Dial(Box::new(request)),
                     )),
                 },
             };
@@ -364,7 +368,9 @@ mod tests {
             else {
                 panic!("expected a call frame");
             };
-            let crate::wire::ServiceCall::Network(crate::wire::NetworkCall::Dial(request)) = call
+            let crate::wire::ServiceCall::Network(crate::wire::NetworkCall::Dial(
+                crate::wire::service::network::Dial(request),
+            )) = call
             else {
                 panic!("expected a dial");
             };
@@ -509,10 +515,12 @@ mod tests {
                 body: crate::wire::BrowserCall {
                     assignment: crate::wire::RendererAssignmentId::new(1),
                     call: crate::wire::ServiceCall::BrowsingContext(
-                        crate::wire::BrowsingContextCall::WindowMessage {
-                            window: WindowId::new(7),
-                            message: message.clone(),
-                        },
+                        crate::wire::BrowsingContextCall::WindowMessage(
+                            crate::wire::service::browsing::WindowMessage {
+                                window: WindowId::new(7),
+                                message: message.clone(),
+                            },
+                        ),
                     ),
                 },
             };
@@ -522,10 +530,12 @@ mod tests {
                     crate::wire::BrowserCall {
                         call:
                             crate::wire::ServiceCall::BrowsingContext(
-                                crate::wire::BrowsingContextCall::WindowMessage {
-                                    message: back,
-                                    ..
-                                },
+                                crate::wire::BrowsingContextCall::WindowMessage(
+                                    crate::wire::service::browsing::WindowMessage {
+                                        message: back,
+                                        ..
+                                    },
+                                ),
                             ),
                         ..
                     },
@@ -538,7 +548,7 @@ mod tests {
             match (&back.origin, &message.origin) {
                 (SerializedOrigin::Opaque, SerializedOrigin::Opaque) => {}
                 (SerializedOrigin::Tuple(back), SerializedOrigin::Tuple(sent)) => {
-                    assert_eq!(back, sent);
+                    assert_eq!(back.clone(), sent.clone());
                 }
                 _ => panic!("the sender origin changed on the wire"),
             }
@@ -551,7 +561,7 @@ mod tests {
                         "an opaque target stays opaque"
                     );
                     if matches!(sent, url::Origin::Tuple(..)) {
-                        assert_eq!(back, sent);
+                        assert_eq!(back.clone(), sent.clone());
                     }
                 }
                 _ => panic!("the target origin changed on the wire"),
@@ -595,19 +605,19 @@ mod tests {
             id: crate::exchange::RequestId::new(7),
             body: crate::wire::RendererCall::Command {
                 assignment: crate::wire::RendererAssignmentId::new(1),
-                command: crate::wire::Command::ExecuteScript {
+                command: crate::wire::Command::ExecuteScript(crate::wire::command::ExecuteScript {
                     frame: renderer::FrameId::MAIN,
                     source: renderer::ScriptSource::Page("1+1".into()),
                     timeout_ms: None,
-                },
+                }),
             },
         };
         let bytes = (0..=255).collect::<Vec<u8>>();
         let chunk: crate::wire::ToRenderer = crate::exchange::Frame::Reply {
             id: crate::exchange::RequestId::new(3),
-            body: crate::wire::ServiceReply::StreamChunk(Ok(Some(crate::wire::BodyChunk::new(
-                bytes.clone(),
-            )))),
+            body: crate::wire::ServicePayload::reply::<crate::wire::service::network::DialRead>(
+                &Ok(Some(crate::wire::BodyChunk::new(bytes.clone()))),
+            ),
         };
 
         let cases = [
@@ -631,12 +641,13 @@ mod tests {
                     );
                 }
                 Expected::StreamChunk { bytes } => {
-                    let crate::exchange::Frame::Reply {
-                        body: crate::wire::ServiceReply::StreamChunk(Ok(Some(chunk))),
-                        ..
-                    } = back
-                    else {
+                    let crate::exchange::Frame::Reply { body: payload, .. } = back else {
                         panic!("{name} must round-trip as a stream chunk");
+                    };
+                    let Ok(Ok(Ok(Some(chunk)))) =
+                        payload.decode::<crate::wire::service::network::DialRead>()
+                    else {
+                        panic!("{name} must decode as a stream chunk");
                     };
                     assert_eq!(chunk.into_bytes(), bytes, "{name} must keep its payload");
                 }
@@ -673,11 +684,11 @@ mod tests {
             id: crate::exchange::RequestId::new(1),
             body: crate::wire::RendererCall::Command {
                 assignment: crate::wire::RendererAssignmentId::new(1),
-                command: crate::wire::Command::ExecuteScript {
+                command: crate::wire::Command::ExecuteScript(crate::wire::command::ExecuteScript {
                     frame: renderer::FrameId::MAIN,
                     source: renderer::ScriptSource::Page("x".repeat(MAX_CONTROL_BYTES)),
                     timeout_ms: None,
-                },
+                }),
             },
         };
         let error = write_control(&mut Vec::new(), &message).expect_err("oversized control");
@@ -812,13 +823,15 @@ mod tests {
         ];
         for (url, target, opener, source) in cases {
             let call = crate::wire::ServiceCall::BrowsingContext(
-                crate::wire::BrowsingContextCall::WindowOpen {
-                    url: url.clone(),
-                    payload: renderer::NavigationPayload::get(),
-                    target: target.clone(),
-                    opener,
-                    source: source.clone(),
-                },
+                crate::wire::BrowsingContextCall::WindowOpen(
+                    crate::wire::service::browsing::WindowOpen {
+                        url: url.clone(),
+                        payload: renderer::NavigationPayload::get(),
+                        target: target.clone(),
+                        opener,
+                        source: source.clone(),
+                    },
+                ),
             );
             let message: crate::wire::FromRenderer = crate::exchange::Frame::Call {
                 id: crate::exchange::RequestId::new(1),
@@ -832,13 +845,15 @@ mod tests {
                 panic!("expected a call frame");
             };
             let crate::wire::ServiceCall::BrowsingContext(
-                crate::wire::BrowsingContextCall::WindowOpen {
-                    url: back_url,
-                    target: back_target,
-                    opener: back_opener,
-                    source: back_source,
-                    payload: back_payload,
-                },
+                crate::wire::BrowsingContextCall::WindowOpen(
+                    crate::wire::service::browsing::WindowOpen {
+                        url: back_url,
+                        target: back_target,
+                        opener: back_opener,
+                        source: back_source,
+                        payload: back_payload,
+                    },
+                ),
             ) = body.call
             else {
                 panic!("expected a window.open call");

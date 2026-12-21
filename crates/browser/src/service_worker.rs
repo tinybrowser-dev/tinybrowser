@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use crate::assignment::{Assignment, RendererWake};
 use crate::manager::RendererId;
 use crate::site::Site;
-use crate::wire::{RendererAssignmentId, ServiceWorkerReply};
+use crate::wire::RendererAssignmentId;
 
 // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — Chrome terminates an extension worker after 30 seconds without an event or extension API call
 pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1551,7 +1551,7 @@ impl ServiceWorkerBroker {
         client_url: &str,
         input: RegisterInput,
         client: ClientRef,
-    ) -> Result<ServiceWorkerReply, JobError> {
+    ) -> Result<renderer::ServiceWorkerOutcome, JobError> {
         let mut reply = None;
         self.enter(|state| {
             let Ok(referrer) = Url::parse(client_url) else {
@@ -1567,11 +1567,11 @@ impl ServiceWorkerBroker {
             };
             reply = Some(Ok(match outcome {
                 RegisterOutcome::Resolved(registration) => {
-                    ServiceWorkerReply::Resolved(registration)
+                    renderer::ServiceWorkerOutcome::Registration(registration)
                 }
                 RegisterOutcome::Queued(job) => {
                     state.jobs.insert(job.get(), client);
-                    ServiceWorkerReply::Queued { job: job.get() }
+                    renderer::ServiceWorkerOutcome::Job(job.get())
                 }
             }));
         });

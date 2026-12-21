@@ -13,19 +13,16 @@ use crate::dom::microsyntaxes::{
 };
 use crate::dom::parse::parse_double;
 use crate::dom::tree::{BlitzId, attr};
+use crate::number::{f64_to_integer, integer_to_f64};
 
 // https://html.spec.whatwg.org/multipage/input.html#the-step-attribute
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "f64 represents any day, month, or week count the microsyntax allows"
-)]
 #[must_use]
 pub fn value_in_units(kind: InputType, text: &str) -> Option<f64> {
     match kind {
         InputType::Number | InputType::Range => parse_double(text),
-        InputType::Date => date_value(text).map(|days| days as f64),
-        InputType::Month => month_value(text).map(|months| months as f64),
-        InputType::Week => week_value(text).map(|weeks| weeks as f64),
+        InputType::Date => date_value(text).and_then(integer_to_f64),
+        InputType::Month => month_value(text).and_then(integer_to_f64),
+        InputType::Week => week_value(text).and_then(integer_to_f64),
         InputType::Time => time_value(text),
         InputType::DatetimeLocal => local_datetime_value(text),
         InputType::Hidden
@@ -47,17 +44,17 @@ pub fn value_in_units(kind: InputType, text: &str) -> Option<f64> {
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "f64 represents any day, month, or week count the microsyntax allows"
-)]
 #[must_use]
 pub fn value_as_number(kind: InputType, text: &str) -> Option<f64> {
     match kind {
         InputType::Number | InputType::Range => parse_double(text),
-        InputType::Date => date_value(text).map(|days| days as f64 * 86_400_000.0),
-        InputType::Month => month_value(text).map(|months| months as f64),
-        InputType::Week => week_value(text).map(|weeks| (weeks * 7 - 3) as f64 * 86_400_000.0),
+        InputType::Date => date_value(text)
+            .and_then(integer_to_f64)
+            .map(|days| days * 86_400_000.0),
+        InputType::Month => month_value(text).and_then(integer_to_f64),
+        InputType::Week => week_value(text)
+            .and_then(|weeks| integer_to_f64(weeks * 7 - 3))
+            .map(|days| days * 86_400_000.0),
         InputType::Time => time_value(text).map(|seconds| seconds * 1000.0),
         InputType::DatetimeLocal => local_datetime_value(text).map(|seconds| seconds * 1000.0),
         InputType::Hidden
@@ -79,23 +76,21 @@ pub fn value_as_number(kind: InputType, text: &str) -> Option<f64> {
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a Date time value is an f64, so the day count must cross to f64"
-)]
 #[must_use]
 pub fn value_as_date(kind: InputType, text: &str) -> Option<f64> {
     match kind {
-        InputType::Date => date_value(text).map(|days| days as f64 * 86_400_000.0),
-        InputType::Month => month_value(text).map(|index| {
+        InputType::Date => date_value(text)
+            .and_then(integer_to_f64)
+            .map(|days| days * 86_400_000.0),
+        InputType::Month => month_value(text).and_then(|index| {
             let months = index + 1970 * 12;
             let year = months.div_euclid(12);
             let month = months.rem_euclid(12) + 1;
-            days_from_civil(year, month, 1) as f64 * 86_400_000.0
+            integer_to_f64(days_from_civil(year, month, 1)).map(|days| days * 86_400_000.0)
         }),
-        InputType::Week => {
-            week_value(text).map(|weeks| week_start_days(weeks) as f64 * 86_400_000.0)
-        }
+        InputType::Week => week_value(text)
+            .and_then(|weeks| integer_to_f64(week_start_days(weeks)))
+            .map(|days| days * 86_400_000.0),
         InputType::Time => time_value(text).map(|seconds| seconds * 1000.0),
         InputType::Hidden
         | InputType::Text
@@ -122,31 +117,12 @@ fn whole(value: f64) -> bool {
     (value - value.round()).abs() < 1e-9
 }
 
-// https://tc39.es/ecma262/#sec-numeric-types-number-tostring
-const EXACT_F64_INTEGER: f64 = 9_007_199_254_740_992.0;
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the value is truncated, finite, and inside the exact f64 integer range"
-)]
 fn truncate(value: f64) -> Option<i128> {
-    let value = value.trunc();
-    if !value.is_finite() || value.abs() > EXACT_F64_INTEGER {
-        return None;
-    }
-    Some(value as i128)
+    f64_to_integer(value.trunc())
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the value is floored, finite, and inside the exact f64 integer range"
-)]
 fn floor(value: f64) -> Option<i128> {
-    let value = value.floor();
-    if !value.is_finite() || value.abs() > EXACT_F64_INTEGER {
-        return None;
-    }
-    Some(value as i128)
+    f64_to_integer(value.floor())
 }
 
 fn seconds_to_millis(seconds: f64) -> Option<i128> {

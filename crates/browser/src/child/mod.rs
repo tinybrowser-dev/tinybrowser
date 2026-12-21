@@ -21,7 +21,7 @@ use crate::link::process::channel::{FrameKind, decode_control, read_frame, write
 use crate::renderer_session::{BrowserToRenderer, HostClient, RendererToBrowser, Session};
 use crate::wire::{
     BrowserCall, FromRenderer, HostNotice, NetworkCall, RendererAssignmentId, RendererNotice,
-    ServiceCall, ServiceReply, ToRenderer,
+    ServiceCall, ToRenderer, service::network,
 };
 
 pub fn serve(sandbox: RendererSandbox, fonts: renderer::FontConfig) -> io::Result<()> {
@@ -264,7 +264,11 @@ impl ProcessHostClient {
 }
 
 impl HostClient for ProcessHostClient {
-    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply> {
+    fn call(
+        &self,
+        assignment: RendererAssignmentId,
+        call: ServiceCall,
+    ) -> Option<crate::wire::ServicePayload> {
         self.client
             .call(BrowserCall { assignment, call }, Queue::Data)
             .ok()
@@ -279,12 +283,13 @@ impl HostClient for ProcessHostClient {
         let id = self.client.call_with(
             BrowserCall {
                 assignment,
-                call: ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
+                call: ServiceCall::Network(NetworkCall::Dial(network::Dial(Box::new(request)))),
             },
             Queue::Data,
-            move |reply| match reply {
-                Ok(ServiceReply::Dial(outcome)) => completion(*outcome),
-                Ok(_) | Err(_) => completion(Err(renderer::DialFailure::Connect)),
+            move |reply| match reply.map(|payload| payload.decode::<network::Dial>()) {
+                Ok(Ok(Ok(outcome))) => completion(outcome),
+                Ok(Ok(Err(_))) => completion(Err(renderer::DialFailure::Cancelled)),
+                Ok(Err(_)) | Err(_) => completion(Err(renderer::DialFailure::Connect)),
             },
         );
         let client = Arc::clone(&self.client);
@@ -293,7 +298,9 @@ impl HostClient for ProcessHostClient {
                 let _call = client.call_with(
                     BrowserCall {
                         assignment,
-                        call: ServiceCall::Network(NetworkCall::CancelDial { id }),
+                        call: ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial {
+                            id,
+                        })),
                     },
                     Queue::Data,
                     |_| {},

@@ -3,7 +3,7 @@ use markup5ever::interface::QuirksMode;
 use crate::documents::BlitzDocument;
 
 pub mod csp;
-pub use csp::{RedirectGate, integrity_verifies};
+pub use net::csp::{RedirectGate, integrity_verifies};
 pub mod css;
 pub mod documents;
 pub mod dom;
@@ -11,6 +11,7 @@ pub mod dom_string;
 pub mod emulation;
 pub mod html_parse;
 pub mod names;
+pub mod number;
 pub mod protocol;
 pub mod sniff;
 pub mod time_zone;

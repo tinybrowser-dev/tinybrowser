@@ -27,8 +27,8 @@ use crate::dom::insertion::{
     place_journaled, replace_parsed,
 };
 use crate::dom::tree::{
-    BlitzId, NodeId, html_namespace, is_connected, is_html_element, qualified_name, sibling,
-    svg_namespace,
+    BlitzId, NodeId, Sibling, html_namespace, is_connected, is_html_element, qualified_name,
+    sibling, svg_namespace,
 };
 
 use super::super::adopt_into_document;
@@ -43,6 +43,7 @@ use crate::js::bindings::enumerated::{Dir, reflect_enumerated_keywords};
 use super::JsNode;
 use super::core::{adopt_node, document_value};
 use super::element::{content_attr, is_element_data};
+use crate::dom::adoption::CloneDepth;
 
 include!(concat!(env!("OUT_DIR"), "/Document.rs"));
 include!(concat!(env!("OUT_DIR"), "/DocumentFragment.rs"));
@@ -1057,6 +1058,7 @@ impl JsNode {
         deep: bool,
     ) -> Result<Value<'js>> {
         let source_id = required_node(&ctx, &node)?;
+        let depth = CloneDepth::from_subtree(deep);
         let world_rc = world_for_node(&ctx, self.handle.get().0)?;
         let is_document = {
             let world = world_rc.borrow();
@@ -1085,7 +1087,7 @@ impl JsNode {
             .store()
             .get(source_id.document)
             .and_then(|parsed| {
-                crate::dom::adoption::import_snapshot(&parsed.document, source_id, deep)
+                crate::dom::adoption::import_snapshot(&parsed.document, source_id, depth)
             })
             .ok_or_else(|| Exception::throw_type(&ctx, "stale node"))?;
         let world = world_rc.borrow();
@@ -1977,7 +1979,7 @@ pub(super) fn place_adjacent_rest(
                     throw_dom(ctx, "NoModificationAllowedError", "element has no parent")
                 })?;
             let mut reference =
-                sibling(&parsed.document.base, target.node, true).map(|next| NodeId {
+                sibling(&parsed.document.base, target.node, Sibling::Next).map(|next| NodeId {
                     document: target.document,
                     node: next,
                 });
@@ -2079,7 +2081,7 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
                     document: 0,
                     node: child,
                 },
-                true,
+                CloneDepth::Deep,
             )
         })
         .collect()
@@ -2399,7 +2401,7 @@ fn prepare_classic_script_inner(
     if !violations.is_empty() {
         super::super::fire_csp_violations(ctx, id, &violations)?;
     }
-    if crate::csp::blocks(&violations) {
+    if net::csp::blocks(&violations) {
         return Ok(());
     }
     let previous = {
@@ -2458,7 +2460,7 @@ fn check_inline_script_csp(
     ctx: &Ctx<'_>,
     id: NodeId,
     source: &str,
-) -> Result<Vec<crate::csp::Violation>> {
+) -> Result<Vec<net::csp::Violation>> {
     let world = world(ctx)?;
     let world = world.borrow();
     let doc = world.doc();
@@ -2469,12 +2471,12 @@ fn check_inline_script_csp(
     );
     Ok(doc.policy.csp.check_inline(
         &doc.document_url,
-        &crate::csp::InlineScript {
+        &net::csp::InlineScript {
             source,
             nonce: &nonce,
             nonceable,
             parser_inserted: false,
-            kind: crate::csp::InlineKind::Script,
+            kind: net::csp::InlineKind::Script,
         },
     ))
 }

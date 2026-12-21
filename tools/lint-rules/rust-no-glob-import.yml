@@ -1,0 +1,20 @@
+id: rust-no-glob-import
+language: Rust
+severity: error
+message: A glob import pulls in every public item of a module, including ones added later, so an API or a namespace widens without anyone writing it down.
+note: Name the items. `use super::*;` in a test module is the one exception.
+files:
+  - src/**/*.rs
+  - crates/**/*.rs
+  - tests/**/*.rs
+  - tools/**/*.rs
+  - apps/**/*.rs
+  - packages/**/*.rs
+  - examples/**/*.rs
+rule:
+  kind: use_declaration
+  has:
+    kind: use_wildcard
+    stopBy: end
+  not:
+    pattern: use super::*;

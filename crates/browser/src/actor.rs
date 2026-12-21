@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::SHUTDOWN_TIMEOUT;
-use crate::wire::{
-    Command as RendererCommand, Reply, ScreencastCommand as RendererScreencastCommand,
-};
+use crate::wire::{RendererRequest, command};
 use ::extensions::ExtensionId;
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
@@ -2111,11 +2109,10 @@ impl Tab {
             }
         };
         if self.navigates_to_fragment(&url) {
-            self.renderer_request(RendererCommand::NavigateFragment {
+            self.renderer_request(command::NavigateFragment {
                 url: url.to_string(),
             })
-            .await
-            .and_then(reply_unit)?;
+            .await?;
             self.tabs.set_main_url(self.id, url.to_string())?;
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
@@ -2155,9 +2152,8 @@ impl Tab {
             return UnloadCheck::Continue;
         }
         match self
-            .renderer_request(RendererCommand::PromptToUnload { frame })
+            .renderer_request(command::PromptToUnload { frame })
             .await
-            .and_then(reply_unload_check)
         {
             Ok(check) => check,
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a renderer that cannot answer cannot cancel the navigation.
@@ -2170,12 +2166,11 @@ impl Tab {
         let resolved = self.resolve_url(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
         })?;
-        self.renderer_request(RendererCommand::NavigateFrame {
+        self.renderer_request(command::NavigateFrame {
             frame,
             url: resolved.to_string(),
         })
         .await
-        .and_then(reply_unit)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -2217,11 +2212,10 @@ impl Tab {
         // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
         if let Some(identity) = self.network.identity_override() {
             handle
-                .request(RendererCommand::SetIdentity {
+                .request(command::SetIdentity {
                     identity: Box::new(identity),
                 })
-                .await
-                .and_then(reply_unit)?;
+                .await?;
         }
         self.drop_renderer();
         self.binding.attach(handle);
@@ -2294,8 +2288,7 @@ impl Tab {
             .assignment()
             .ok_or(TabError::ActorStopped)?
             .mount(FrameId::MAIN, generation, mount)
-            .await
-            .and_then(reply_unit);
+            .await;
         if result.is_ok() {
             self.renderer_mounted();
         } else {
@@ -2434,7 +2427,7 @@ impl Tab {
                 }
             }
         }
-        let result = stream.finish().await.and_then(reply_unit);
+        let result = stream.finish().await;
         if result.is_ok() {
             self.renderer_mounted();
         } else {
@@ -2477,23 +2470,51 @@ impl Tab {
         if !self.binding.is_attached() {
             self.mount_virtual().await?;
         }
-        let reply = self
-            .renderer_request(RendererCommand::WindowMessage(message))
-            .await?;
-        reply_unit(reply)
+        self.renderer_request(command::WindowMessage { message })
+            .await
     }
 
-    async fn renderer_request(&mut self, command: RendererCommand) -> Result<Reply, TabError> {
+    async fn renderer_request<R: RendererRequest>(
+        &mut self,
+        request: R,
+    ) -> Result<R::Reply, TabError> {
+        let renderer = self.attached_renderer().await?;
+        let result = renderer.request(request).await;
+        self.renderer_outcome(result).await
+    }
+
+    async fn renderer_request_bytes(
+        &mut self,
+        request: command::Screenshot,
+    ) -> Result<Vec<u8>, TabError> {
+        let renderer = self.attached_renderer().await?;
+        let result = renderer.request_bytes(request).await;
+        self.renderer_outcome(result).await
+    }
+
+    async fn renderer_request_rgba(
+        &mut self,
+        request: command::Render,
+    ) -> Result<crate::wire::RgbaFrame, TabError> {
+        let renderer = self.attached_renderer().await?;
+        let result = renderer.request_rgba(request).await;
+        self.renderer_outcome(result).await
+    }
+
+    async fn attached_renderer(&mut self) -> Result<Arc<Assignment>, TabError> {
         if self.binding.crashed() {
             return Err(TabError::RendererCrashed);
         }
         if !self.binding.is_attached() {
             self.mount_virtual().await?;
         }
-        let Some(renderer) = self.binding.assignment().cloned() else {
-            return Err(TabError::ActorStopped);
-        };
-        let result = renderer.request(command).await;
+        self.binding
+            .assignment()
+            .cloned()
+            .ok_or(TabError::ActorStopped)
+    }
+
+    async fn renderer_outcome<T>(&mut self, result: Result<T, TabError>) -> Result<T, TabError> {
         match result {
             Err(TabError::ActorStopped | TabError::RendererUnavailable { .. }) => {
                 self.mark_crashed().await;
@@ -2502,6 +2523,10 @@ impl Tab {
             Err(TabError::RequestTimedOut { elapsed }) => {
                 self.mark_crashed().await;
                 Err(TabError::RequestTimedOut { elapsed })
+            }
+            Err(TabError::ProtocolMismatch { message }) => {
+                self.mark_crashed().await;
+                Err(TabError::ProtocolMismatch { message })
             }
             other => other,
         }
@@ -2515,74 +2540,18 @@ impl Tab {
         if !self.binding.is_attached() {
             return unmounted_document_origin(frame, &self.document_origin, self.popup_sandbox);
         }
-        let reply = self
-            .renderer_request(RendererCommand::DocumentState { frame })
-            .await?;
-        reply_document_state(reply).map(|state| state.origin)
+        self.renderer_request(command::DocumentState { frame })
+            .await
+            .map(|state| state.origin)
     }
 
     async fn renderer_document_state(&mut self) -> Option<renderer::DocumentLoadState> {
         self.binding.assignment()?;
-        let reply = self
-            .renderer_request(RendererCommand::DocumentState {
-                frame: FrameId::MAIN,
-            })
-            .await;
-        reply_document_state(reply.ok()?).ok()
-    }
-
-    async fn renderer_request_bytes(
-        &mut self,
-        command: RendererCommand,
-    ) -> Result<Vec<u8>, TabError> {
-        if self.binding.crashed() {
-            return Err(TabError::RendererCrashed);
-        }
-        if !self.binding.is_attached() {
-            self.mount_virtual().await?;
-        }
-        let Some(renderer) = self.binding.assignment().cloned() else {
-            return Err(TabError::ActorStopped);
-        };
-        let result = renderer.request_bytes(command).await;
-        match result {
-            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. }) => {
-                self.mark_crashed().await;
-                Err(TabError::RendererCrashed)
-            }
-            Err(TabError::RequestTimedOut { elapsed }) => {
-                self.mark_crashed().await;
-                Err(TabError::RequestTimedOut { elapsed })
-            }
-            other => other,
-        }
-    }
-
-    async fn renderer_request_rgba(
-        &mut self,
-        command: RendererCommand,
-    ) -> Result<crate::wire::RgbaFrame, TabError> {
-        if self.binding.crashed() {
-            return Err(TabError::RendererCrashed);
-        }
-        if !self.binding.is_attached() {
-            self.mount_virtual().await?;
-        }
-        let Some(renderer) = self.binding.assignment().cloned() else {
-            return Err(TabError::ActorStopped);
-        };
-        let result = renderer.request_rgba(command).await;
-        match result {
-            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. }) => {
-                self.mark_crashed().await;
-                Err(TabError::RendererCrashed)
-            }
-            Err(TabError::RequestTimedOut { elapsed }) => {
-                self.mark_crashed().await;
-                Err(TabError::RequestTimedOut { elapsed })
-            }
-            other => other,
-        }
+        self.renderer_request(command::DocumentState {
+            frame: FrameId::MAIN,
+        })
+        .await
+        .ok()
     }
 
     async fn mount_virtual(&mut self) -> Result<(), TabError> {
@@ -3619,7 +3588,7 @@ impl Tab {
             .is_some_and(|behavior| behavior != PromptBehavior::Ignore)
         {
             let _ = self
-                .renderer_request(RendererCommand::CancelFilePicker { frame, picker })
+                .renderer_request(command::CancelFilePicker { frame, picker })
                 .await;
         }
     }
@@ -3896,7 +3865,7 @@ impl Tab {
         let evicted = self.history.take_evicted();
         if !evicted.is_empty() {
             let _result = self
-                .renderer_request(RendererCommand::HistoryEvicted { entries: evicted })
+                .renderer_request(command::HistoryEvicted { entries: evicted })
                 .await;
         }
         let snapshots: Vec<(FrameId, renderer::HistorySnapshot)> = self
@@ -3911,7 +3880,7 @@ impl Tab {
             .collect();
         for (frame, history) in snapshots {
             let _result = self
-                .renderer_request(RendererCommand::SetHistory { frame, history })
+                .renderer_request(command::SetHistory { frame, history })
                 .await;
         }
     }
@@ -4025,14 +3994,12 @@ impl Tab {
                     return Ok(());
                 };
                 let result = self
-                    .renderer_request(RendererCommand::HistoryTraverse {
+                    .renderer_request(command::HistoryTraverse {
                         url: url.to_string(),
                         history,
                     })
                     .await;
-                if matches!(result, Ok(Reply::Unit(Ok(()))))
-                    && self.history.traverse_same_document(entry)
-                {
+                if result.is_ok() && self.history.traverse_same_document(entry) {
                     self.tabs.set_main_url(self.id, url.to_string())?;
                     self.document_url = url.as_url().clone();
                     self.record_event(TabEvent::SameDocumentNavigation {
@@ -4059,7 +4026,7 @@ impl Tab {
             };
             self.history.discard_pending(frame);
             let _result = self
-                .renderer_request(RendererCommand::HistoryTraverseFrame {
+                .renderer_request(command::HistoryTraverseFrame {
                     frame,
                     entry,
                     url: url.to_string(),
@@ -4142,7 +4109,7 @@ impl Tab {
         })
         .await;
         let _result = self
-            .renderer_request(RendererCommand::HistoryTraverseFrame {
+            .renderer_request(command::HistoryTraverseFrame {
                 frame,
                 entry,
                 url: url.to_string(),
@@ -4466,7 +4433,7 @@ async fn coordinator_loop(
                 });
                 for renderer_id in canceled.into_iter().flatten() {
                     let _result = tab
-                        .renderer_request(RendererCommand::CancelWait { id: renderer_id })
+                        .renderer_request(command::CancelWait { id: renderer_id })
                         .await;
                 }
             }
@@ -4819,7 +4786,7 @@ impl InspectionCommand {
                 tab.navigation.cancel();
                 if tab.binding.is_attached() {
                     let _result = tab
-                        .renderer_request(RendererCommand::StopLoading {
+                        .renderer_request(command::StopLoading {
                             frame: FrameId::MAIN,
                         })
                         .await;
@@ -4857,13 +4824,12 @@ async fn execute_script(
     source: renderer::ScriptSource,
     timeout: Option<Duration>,
 ) -> Result<RemoteValue, TabError> {
-    tab.renderer_request(RendererCommand::ExecuteScript {
+    tab.renderer_request(command::ExecuteScript {
         frame,
         source,
         timeout_ms: timeout.map(millis),
     })
     .await
-    .and_then(reply_value)
 }
 
 async fn insert_content_css(
@@ -4873,20 +4839,18 @@ async fn insert_content_css(
     css: String,
     origin: ::extensions::StyleOrigin,
 ) -> Result<(), TabError> {
-    tab.renderer_request(RendererCommand::InsertContentCss {
+    tab.renderer_request(command::InsertContentCss {
         frame,
         id,
         css,
         origin,
     })
     .await
-    .and_then(reply_unit)
 }
 
 async fn remove_content_css(tab: &mut Tab, frame: FrameId, id: u64) -> Result<(), TabError> {
-    tab.renderer_request(RendererCommand::RemoveContentCss { frame, id })
+    tab.renderer_request(command::RemoveContentCss { frame, id })
         .await
-        .and_then(reply_unit)
 }
 
 impl EvaluateCommand {
@@ -4896,9 +4860,8 @@ impl EvaluateCommand {
 }
 
 async fn evaluate(tab: &mut Tab, frame: FrameId, source: String) -> Result<String, TabError> {
-    tab.renderer_request(RendererCommand::Evaluate { frame, source })
+    tab.renderer_request(command::Evaluate { frame, source })
         .await
-        .and_then(reply_text)
 }
 
 async fn mount_init_script(
@@ -4909,13 +4872,12 @@ async fn mount_init_script(
     if !tab.binding.is_attached() {
         return Ok(());
     }
-    tab.renderer_request(RendererCommand::AddInitScript {
+    tab.renderer_request(command::AddInitScript {
         id,
         source: Box::new(source),
         timing: ScriptInstallTiming::OnlyNextDocument,
     })
     .await
-    .and_then(reply_unit)
 }
 
 async fn add_init_script(
@@ -4927,13 +4889,12 @@ async fn add_init_script(
     tab.next_init_script = tab.next_init_script.wrapping_add(1);
     tab.init_scripts.push((id, source.clone()));
     if tab.binding.is_attached() {
-        tab.renderer_request(RendererCommand::AddInitScript {
+        tab.renderer_request(command::AddInitScript {
             id,
             source: Box::new(source),
             timing,
         })
         .await
-        .and_then(reply_unit)
         .map(|()| id)
     } else {
         Ok(id)
@@ -4943,9 +4904,7 @@ async fn add_init_script(
 async fn remove_init_script(tab: &mut Tab, id: u64) -> Result<(), TabError> {
     tab.init_scripts.retain(|(script_id, _)| *script_id != id);
     if tab.binding.is_attached() {
-        tab.renderer_request(RendererCommand::RemoveInitScript { id })
-            .await
-            .and_then(reply_unit)
+        tab.renderer_request(command::RemoveInitScript { id }).await
     } else {
         Ok(())
     }
@@ -4967,9 +4926,8 @@ async fn add_binding(
         tab.mount_virtual().await?;
     }
     if tab.binding.is_attached() {
-        tab.renderer_request(RendererCommand::AddBinding { name, timing })
+        tab.renderer_request(command::AddBinding { name, timing })
             .await
-            .and_then(reply_unit)
     } else {
         Ok(())
     }
@@ -4981,9 +4939,8 @@ async fn set_viewport(
     viewport: renderer::Viewport,
 ) -> Result<(), TabError> {
     let result = tab
-        .renderer_request(RendererCommand::SetViewport { frame, viewport })
-        .await
-        .and_then(reply_unit);
+        .renderer_request(command::SetViewport { frame, viewport })
+        .await;
     if result.is_ok() {
         tab.viewport = viewport;
     }
@@ -4999,11 +4956,10 @@ async fn set_identity(tab: &mut Tab, identity: Option<net::ValidIdentity>) -> Re
 async fn sync_identity(tab: &mut Tab) -> Result<(), TabError> {
     let effective = tab.network.identity();
     if tab.binding.is_attached() {
-        tab.renderer_request(RendererCommand::SetIdentity {
+        tab.renderer_request(command::SetIdentity {
             identity: Box::new(effective),
         })
-        .await
-        .and_then(reply_unit)?;
+        .await?;
     }
     Ok(())
 }
@@ -5015,11 +4971,10 @@ async fn sync_emulation(tab: &mut Tab) -> Result<(), TabError> {
         mount.mount.tab.emulation.clone_from(&emulation);
     }
     if tab.binding.is_attached() {
-        tab.renderer_request(RendererCommand::SetEmulation {
+        tab.renderer_request(command::SetEmulation {
             emulation: Box::new(emulation),
         })
-        .await
-        .and_then(reply_unit)?;
+        .await?;
     }
     Ok(())
 }
@@ -5031,9 +4986,8 @@ async fn set_page_state(tab: &mut Tab, state: renderer::PageState) -> Result<(),
         mount.mount.tab.page = state;
     }
     if tab.binding.is_attached() {
-        tab.renderer_request(RendererCommand::SetPageState { state })
-            .await
-            .and_then(reply_unit)?;
+        tab.renderer_request(command::SetPageState { state })
+            .await?;
     }
     Ok(())
 }
@@ -5054,9 +5008,8 @@ async fn sync_time_zone(tab: &mut Tab) -> Result<(), TabError> {
     }
     if tab.binding.is_attached() {
         let time_zone = time_zone.map_or(Override::Clear, Override::Set);
-        tab.renderer_request(RendererCommand::SetTimeZone { time_zone })
-            .await
-            .and_then(reply_unit)?;
+        tab.renderer_request(command::SetTimeZone { time_zone })
+            .await?;
     }
     Ok(())
 }
@@ -5072,7 +5025,7 @@ async fn screenshot_frame(
     frame: FrameId,
     request: renderer::ScreenshotRequest,
 ) -> Result<Vec<u8>, TabError> {
-    tab.renderer_request_bytes(RendererCommand::Screenshot { frame, request })
+    tab.renderer_request_bytes(command::Screenshot { frame, request })
         .await
 }
 
@@ -5080,25 +5033,17 @@ async fn start_screencast(
     tab: &mut Tab,
     options: renderer::ScreencastOptions,
 ) -> Result<(), TabError> {
-    tab.renderer_request(RendererCommand::Screencast(
-        RendererScreencastCommand::Start { options },
-    ))
-    .await
-    .and_then(reply_unit)
+    tab.renderer_request(command::Screencast::Start { options })
+        .await
 }
 
 async fn stop_screencast(tab: &mut Tab) -> Result<(), TabError> {
-    tab.renderer_request(RendererCommand::Screencast(RendererScreencastCommand::Stop))
-        .await
-        .and_then(reply_unit)
+    tab.renderer_request(command::Screencast::Stop).await
 }
 
 async fn screencast_frame_ack(tab: &mut Tab, session_id: u64) -> Result<(), TabError> {
-    tab.renderer_request(RendererCommand::Screencast(
-        RendererScreencastCommand::FrameAck { session_id },
-    ))
-    .await
-    .and_then(reply_unit)
+    tab.renderer_request(command::Screencast::FrameAck { session_id })
+        .await
 }
 
 async fn render_frame(tab: &mut Tab, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {
@@ -5109,25 +5054,22 @@ async fn render_frame(tab: &mut Tab, frame: FrameId) -> Result<crate::wire::Rgba
         format: renderer::ScreenshotFormat::Png,
         omit_background: false,
     };
-    tab.renderer_request_rgba(RendererCommand::Render { frame, request })
+    tab.renderer_request_rgba(command::Render { frame, request })
         .await
 }
 
 async fn serve_content_size(tab: &mut Tab, frame: FrameId, reply: ReplySender<(f32, f32)>) {
     answer(
         reply,
-        tab.renderer_request(RendererCommand::ContentSize { frame })
-            .await
-            .and_then(reply_content_size),
+        tab.renderer_request(command::ContentSize { frame }).await,
     );
 }
 
 async fn serve_document_generation(tab: &mut Tab, frame: FrameId, reply: ReplySender<u64>) {
     answer(
         reply,
-        tab.renderer_request(RendererCommand::DocumentGeneration { frame })
-            .await
-            .and_then(reply_generation),
+        tab.renderer_request(command::DocumentGeneration { frame })
+            .await,
     );
 }
 
@@ -5136,9 +5078,7 @@ async fn reseed_random(tab: &mut Tab, seed: u64) -> Result<(), TabError> {
     if !tab.binding.is_attached() {
         return Ok(());
     }
-    tab.renderer_request(RendererCommand::ReseedRandom { seed })
-        .await
-        .and_then(reply_unit)
+    tab.renderer_request(command::ReseedRandom { seed }).await
 }
 
 async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {
@@ -5158,9 +5098,8 @@ async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::Schedu
         return;
     }
     let schedule = tab
-        .renderer_request(RendererCommand::ScheduleState)
+        .renderer_request(command::ScheduleState)
         .await
-        .and_then(reply_schedule_state)
         .map(|mut schedule| {
             schedule.active_workers |= pending;
             schedule
@@ -5174,10 +5113,7 @@ async fn serve_dom(
     request: renderer::DomRequest,
     reply: ReplySender<renderer::DomReply>,
 ) {
-    let result = tab
-        .renderer_request(RendererCommand::Dom { frame, request })
-        .await
-        .and_then(reply_dom);
+    let result = tab.renderer_request(command::Dom { frame, request }).await;
     let _result = reply.send(result);
 }
 
@@ -5192,19 +5128,19 @@ async fn serve_js_waiter(
 ) -> bool {
     let renderer_id = id.get();
     let registered = tab
-        .renderer_request(RendererCommand::WaitForJs {
+        .renderer_request(command::WaitForJs {
             id: renderer_id,
             frame,
             source,
         })
         .await;
     match registered {
-        Ok(_) => {
+        Ok(()) => {
             if retain_js_waiter(waiters, id, frame, renderer_id, timeout, reply) {
                 return true;
             }
             let _result = tab
-                .renderer_request(RendererCommand::CancelWait { id: renderer_id })
+                .renderer_request(command::CancelWait { id: renderer_id })
                 .await;
             false
         }
@@ -5284,9 +5220,7 @@ async fn fail_waiters(
         if tab.binding.is_attached()
             && let Some(id) = waiter.renderer_waiter()
         {
-            let _result = tab
-                .renderer_request(RendererCommand::CancelWait { id })
-                .await;
+            let _result = tab.renderer_request(command::CancelWait { id }).await;
         }
         let _result = waiter.reply.send(Err(error.clone()));
         let _ack = server.reply(waiter.id, (), Queue::Data).await;
@@ -5363,9 +5297,7 @@ async fn settle_waiter(server: &TabServer, waiters: &mut Vec<Waiter>, renderer_i
 
 async fn cancel_renderer_waiter(tab: &mut Tab, waiter: &Waiter) {
     if let Some(id) = waiter.renderer_waiter() {
-        let _result = tab
-            .renderer_request(RendererCommand::CancelWait { id })
-            .await;
+        let _result = tab.renderer_request(command::CancelWait { id }).await;
     }
 }
 
@@ -5385,57 +5317,6 @@ fn renderer_unavailable(message: &str) -> TabError {
 fn answer<T>(reply: ReplySender<T>, result: Result<T, TabError>) {
     let _result = reply.send(result);
 }
-
-macro_rules! reply_other {
-    ($reply:expr) => {
-        match $reply {
-            Reply::Unit(_)
-            | Reply::Value(_)
-            | Reply::Text(_)
-            | Reply::Screenshot { .. }
-            | Reply::Rgba { .. }
-            | Reply::Generation(_)
-            | Reply::ContentSize(_)
-            | Reply::DocumentState(_)
-            | Reply::ScheduleState(_)
-            | Reply::UnloadCheck(_)
-            | Reply::Dom(_) => Err(TabError::ActorStopped),
-        }
-    };
-}
-
-macro_rules! reply_fn {
-    ($name:ident, $variant:ident, $result:ty) => {
-        fn $name(reply: Reply) -> Result<$result, TabError> {
-            match reply {
-                Reply::$variant(result) => result,
-                other => reply_other!(other),
-            }
-        }
-    };
-    ($name:ident, $variant:ident, $result:ty, $map:expr) => {
-        fn $name(reply: Reply) -> Result<$result, TabError> {
-            match reply {
-                Reply::$variant(result) => result.map($map),
-                other => reply_other!(other),
-            }
-        }
-    };
-}
-
-reply_fn!(reply_unit, Unit, ());
-reply_fn!(reply_value, Value, RemoteValue);
-reply_fn!(reply_text, Text, String);
-reply_fn!(reply_generation, Generation, u64);
-reply_fn!(reply_content_size, ContentSize, (f32, f32));
-reply_fn!(reply_schedule_state, ScheduleState, renderer::ScheduleState);
-reply_fn!(
-    reply_document_state,
-    DocumentState,
-    renderer::DocumentLoadState
-);
-reply_fn!(reply_dom, Dom, renderer::DomReply, |reply| *reply);
-reply_fn!(reply_unload_check, UnloadCheck, UnloadCheck);
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, so a URL that differs only by its fragment names the document the browser already has.
 fn same_document(expected: &Url, reported: &str) -> bool {

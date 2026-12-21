@@ -1076,7 +1076,7 @@ enum ProxyReplay {
 pub(crate) struct IsolatedRealm {
     pub(crate) name: String,
     // https://w3c.github.io/webappsec-csp/#csp-list
-    pub(crate) csp: Option<crate::csp::List>,
+    pub(crate) csp: Option<net::csp::List>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — the extension whose content script owns this world.
     pub(crate) extension: Option<::extensions::ExtensionId>,
 }
@@ -1367,7 +1367,7 @@ pub(crate) struct DynamicImportRequest {
     pub(crate) credentials: net::cors::CredentialsMode,
     pub(crate) nonce: String,
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
-    pub(crate) destination: crate::csp::Destination,
+    pub(crate) destination: net::csp::Destination,
 }
 
 pub(crate) enum RealmRequest {
@@ -1421,10 +1421,10 @@ pub(crate) enum RealmRequest {
     // https://cookiestore.spec.whatwg.org/#process-cookie-changes
     CookieChanges,
     // https://w3c.github.io/webappsec-csp/#report-violation
-    CspViolation(Option<NodeId>, Vec<crate::csp::Violation>),
+    CspViolation(Option<NodeId>, Vec<net::csp::Violation>),
     // https://w3c.github.io/webappsec-csp/#should-block-request
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-    WorkerBlocked(crate::worker::WorkerId, Vec<crate::csp::Violation>),
+    WorkerBlocked(crate::worker::WorkerId, Vec<net::csp::Violation>),
     // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
     DeclarativeRefresh(String),
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
@@ -1523,10 +1523,10 @@ pub(crate) struct DocumentState {
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-html
     pub(crate) worker_referrer_policy: Option<net::ReferrerPolicy>,
     // https://html.spec.whatwg.org/multipage/browsers.html#initialize-a-policy-container-from-a-fetch-response
-    pub(crate) worker_module_csp: Option<crate::csp::List>,
+    pub(crate) worker_module_csp: Option<net::csp::List>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-    pub(crate) worker_owner_csp: Option<crate::csp::List>,
+    pub(crate) worker_owner_csp: Option<net::csp::List>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     pub(crate) bypass_csp: bool,
 
@@ -1964,7 +1964,7 @@ impl World {
 
     // https://w3c.github.io/webappsec-csp/#csp-list
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
-    pub(crate) fn effective_csp(&self) -> crate::csp::List {
+    pub(crate) fn effective_csp(&self) -> net::csp::List {
         match &self.isolated {
             Some(isolated) => isolated.csp.clone().unwrap_or_default(),
             None => self.doc.borrow().policy.csp.clone(),
@@ -3320,7 +3320,7 @@ impl World {
             self.queue_csp_violations(Some(id), violations.clone());
         }
         let mut doc = self.doc.borrow_mut();
-        if crate::csp::blocks(&violations) {
+        if net::csp::blocks(&violations) {
             doc.state.blocked_bases.insert(id);
             doc.state.base_results.insert(id, None);
             None
@@ -3600,7 +3600,7 @@ impl World {
     pub(crate) fn queue_csp_violations(
         &mut self,
         target: Option<NodeId>,
-        violations: Vec<crate::csp::Violation>,
+        violations: Vec<net::csp::Violation>,
     ) {
         self.outbox
             .borrow_mut()
@@ -3611,7 +3611,7 @@ impl World {
     pub(crate) fn queue_worker_blocked(
         &self,
         worker: crate::worker::WorkerId,
-        violations: Vec<crate::csp::Violation>,
+        violations: Vec<net::csp::Violation>,
     ) {
         self.outbox
             .borrow_mut()

@@ -87,6 +87,22 @@ const MAX_RUNTIME_STACK: usize = 512 * 1024;
 // https://tc39.es/ecma262/#sec-agents — on wasm32 each QuickJS frame also uses host engine stack that QuickJS cannot measure, so its own limit must trip first.
 #[cfg(target_family = "wasm")]
 const MAX_RUNTIME_STACK: usize = 192 * 1024;
+
+// https://tc39.es/ecma262/#sec-agents
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeKind {
+    Window,
+    Worker,
+}
+
+impl RuntimeKind {
+    const fn memory_limit(self) -> usize {
+        match self {
+            Self::Window => MAX_RUNTIME_MEMORY,
+            Self::Worker => MAX_WORKER_RUNTIME_MEMORY,
+        }
+    }
+}
 const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(20);
 // https://github.com/quickjs-ng/quickjs/blob/master/quickjs.c#L578 — UA-chosen 50 interrupt polls per millisecond; the ceiling only cuts a turn while the host clock has not advanced since the turn began, so a working clock stops a runaway script at its deadline however fast the interpreter polls, and a frozen clock still bounds the loop.
 const JS_INTERRUPT_POLLS_PER_MS: u64 = 50;
@@ -471,9 +487,9 @@ impl JsRuntimeHandle {
         }
     }
 
-    fn set_limits(&self, worker: bool, clock: &rt::Clock) {
+    fn set_limits(&self, kind: RuntimeKind, clock: &rt::Clock) {
         if let Some(shared) = self.shared() {
-            shared.set_limits(worker, clock);
+            shared.set_limits(kind, clock);
         }
     }
 
@@ -530,12 +546,8 @@ impl SharedJsRuntime {
     }
 
     // https://tc39.es/ecma262/#sec-agents
-    pub(crate) fn set_limits(&self, worker: bool, clock: &rt::Clock) {
-        let limits = if worker {
-            (MAX_WORKER_RUNTIME_MEMORY, MAX_RUNTIME_STACK)
-        } else {
-            (MAX_RUNTIME_MEMORY, MAX_RUNTIME_STACK)
-        };
+    pub(crate) fn set_limits(&self, kind: RuntimeKind, clock: &rt::Clock) {
+        let limits = (kind.memory_limit(), MAX_RUNTIME_STACK);
         if self.limits.get() == Some(limits) {
             return;
         }
@@ -589,7 +601,7 @@ impl SharedJsRuntime {
                     return true;
                 }
                 match csp_eval_violations(&ctx, &world, source) {
-                    Ok(violations) if !crate::csp::blocks(&violations) => true,
+                    Ok(violations) if !net::csp::blocks(&violations) => true,
                     Ok(violations) => {
                         throw_eval_error(&ctx, &eval_denied_message(&violations));
                         false
@@ -605,14 +617,14 @@ impl SharedJsRuntime {
 }
 
 // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
-fn module_destination(attributes: Option<&Value<'_>>) -> crate::csp::Destination {
+fn module_destination(attributes: Option<&Value<'_>>) -> net::csp::Destination {
     let module_type = attributes
         .and_then(Value::as_object)
         .and_then(|attributes| attributes.get::<_, Option<String>>("type").ok().flatten());
     match module_type.as_deref() {
-        Some("css") => crate::csp::Destination::StyleSheet,
-        Some("json" | "text") => crate::csp::Destination::Connect,
-        _ => crate::csp::Destination::Script,
+        Some("css") => net::csp::Destination::StyleSheet,
+        Some("json" | "text") => net::csp::Destination::Connect,
+        _ => net::csp::Destination::Script,
     }
 }
 
@@ -784,7 +796,7 @@ impl JsRealm {
         world: Rc<RefCell<World>>,
         stop: Arc<Stop>,
     ) -> Result<Self, JsError> {
-        Self::with_install(shared, world, stop, None, false)
+        Self::with_install(shared, world, stop, None, RuntimeKind::Window)
     }
 
     pub(crate) fn new_worker(
@@ -793,7 +805,7 @@ impl JsRealm {
         stop: Arc<Stop>,
         terminate: Arc<AtomicBool>,
     ) -> Result<Self, JsError> {
-        Self::with_install(shared, world, stop, Some(terminate), true)
+        Self::with_install(shared, world, stop, Some(terminate), RuntimeKind::Worker)
     }
 
     fn with_install(
@@ -801,10 +813,10 @@ impl JsRealm {
         world: Rc<RefCell<World>>,
         stop: Arc<Stop>,
         terminate: Option<Arc<AtomicBool>>,
-        worker: bool,
+        kind: RuntimeKind,
     ) -> Result<Self, JsError> {
         let clock = world.borrow().runtime.clock.clone();
-        shared.set_limits(worker, &clock);
+        shared.set_limits(kind, &clock);
         let runtime = shared.get(&clock)?;
         let context = Context::full(&runtime)?;
         let turn_deadline = Rc::clone(&world.borrow().runtime.turn_deadline);
@@ -818,7 +830,7 @@ impl JsRealm {
             turn_deadline,
             animation_frames: Rc::new(RefCell::new(animation_frames::AnimationFrames::default())),
         };
-        if worker {
+        if kind == RuntimeKind::Worker {
             if let Err(error) = host.install_worker() {
                 return Err(host.install_failure(error));
             }
@@ -1234,7 +1246,7 @@ impl JsRealm {
                         crate::dom::tree::node_name(
                             &parsed.document.base,
                             node.node,
-                            parsed.content_type == "text/html",
+                            crate::dom::tree::NameCase::for_content_type(parsed.content_type),
                         )
                         .unwrap_or_default()
                     })
@@ -1865,7 +1877,7 @@ impl JsRealm {
     pub(crate) fn fire_csp_violations(
         &self,
         target: crate::dom::tree::NodeId,
-        violations: &[crate::csp::Violation],
+        violations: &[net::csp::Violation],
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
@@ -2928,7 +2940,7 @@ impl JsRealm {
             Func::from(
                 move |ctx: Ctx<'_>, source: String| -> rquickjs::Result<bool> {
                     let violations = csp_eval_violations(&ctx, &eval_world, &source)?;
-                    Ok(!crate::csp::blocks(&violations))
+                    Ok(!net::csp::blocks(&violations))
                 },
             ),
         )?;
@@ -2998,15 +3010,15 @@ impl JsRealm {
         let csp = world.effective_csp();
         let violations = {
             let doc = world.doc();
-            csp.check_request(crate::csp::RequestCheck {
+            csp.check_request(net::csp::RequestCheck {
                 origin: &doc.origin,
                 document_url: &doc.document_url,
                 request_url: url,
-                destination: crate::csp::Destination::Connect,
+                destination: net::csp::Destination::Connect,
                 script: None,
             })
         };
-        let blocked = crate::csp::blocks(&violations);
+        let blocked = net::csp::blocks(&violations);
         if blocked {
             let target = world.with_main_document(|parsed| crate::dom::tree::NodeId {
                 document: parsed.id,
@@ -4602,7 +4614,7 @@ fn csp_eval_violations(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
     source: &str,
-) -> rquickjs::Result<Vec<crate::csp::Violation>> {
+) -> rquickjs::Result<Vec<net::csp::Violation>> {
     let caller = error_stack_top(ctx);
     let mut violations = {
         let world = world.borrow();
@@ -4610,12 +4622,12 @@ fn csp_eval_violations(
         let doc = world.doc();
         csp.check_inline(
             &doc.document_url,
-            &crate::csp::InlineScript {
+            &net::csp::InlineScript {
                 source,
                 nonce: "",
                 nonceable: false,
                 parser_inserted: false,
-                kind: crate::csp::InlineKind::Evaluation,
+                kind: net::csp::InlineKind::Evaluation,
             },
         )
     };
@@ -4640,7 +4652,7 @@ fn csp_eval_violations(
     Ok(violations)
 }
 
-fn eval_denied_message(violations: &[crate::csp::Violation]) -> String {
+fn eval_denied_message(violations: &[net::csp::Violation]) -> String {
     let directive = violations
         .iter()
         .find(|violation| violation.blocks())

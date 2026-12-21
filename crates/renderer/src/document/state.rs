@@ -68,13 +68,13 @@ pub(super) struct CspState {
     pub(super) pending_events: VecDeque<(TaskSource, Task)>,
     pub(super) reporting_endpoints: Vec<(String, String)>,
     pub(super) http_status: u16,
-    pub(super) embedder_reports: Vec<(FrameId, Vec<crate::csp::Violation>)>,
+    pub(super) embedder_reports: Vec<(FrameId, Vec<net::csp::Violation>)>,
 }
 
 impl CspState {
     pub(super) fn set_reporting_endpoints(&mut self, endpoints: Option<&str>) {
         self.reporting_endpoints =
-            endpoints.map_or_default(crate::csp::parse_reporting_endpoints_value);
+            endpoints.map_or_default(net::csp::parse_reporting_endpoints_value);
     }
 
     pub(super) fn clear_pending_events(&mut self) {

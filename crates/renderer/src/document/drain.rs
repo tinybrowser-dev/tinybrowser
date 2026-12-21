@@ -671,7 +671,7 @@ impl Document {
         if !violations.is_empty() {
             self.fire_csp_violations(element, &violations);
         }
-        if crate::csp::blocks(&violations) {
+        if net::csp::blocks(&violations) {
             self.reject_script(element, run);
             return;
         }
@@ -692,9 +692,7 @@ impl Document {
             .map(crate::protocol::referrer_policy)
             .or(self.world.borrow().doc().policy.referrer_policy)
             .unwrap_or_default();
-        dial.req.csp = Some(Box::new(
-            self.redirect_gate(crate::csp::Destination::Script),
-        ));
+        dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
         dial.integrity = self.script_integrity(element);
         // https://html.spec.whatwg.org/multipage/parsing.html#the-end
         self.queue_dial(dial);
@@ -712,7 +710,7 @@ impl Document {
                 if !violations.is_empty() {
                     self.fire_csp_violations(element, &violations);
                 }
-                if !crate::csp::blocks(&violations) {
+                if !net::csp::blocks(&violations) {
                     let base = self
                         .world
                         .borrow()
@@ -751,7 +749,7 @@ impl Document {
                 if !violations.is_empty() {
                     self.fire_csp_violations(element, &violations);
                 }
-                if crate::csp::blocks(&violations) {
+                if net::csp::blocks(&violations) {
                     self.tasks
                         .push(TaskSource::DomManipulation, Task::NodeError(element));
                     return;
@@ -792,7 +790,7 @@ impl Document {
                     if !violations.is_empty() {
                         self.fire_csp_violations(element, &violations);
                     }
-                    if crate::csp::blocks(&violations) {
+                    if net::csp::blocks(&violations) {
                         self.tasks
                             .push(TaskSource::DomManipulation, Task::NodeError(element));
                         return;
@@ -879,13 +877,13 @@ impl Document {
             self.fail_js_fetch(fetch.js_id, fetch.realm);
             return;
         };
-        let violations = self.subresource_violations(&url, crate::csp::Destination::Connect);
+        let violations = self.subresource_violations(&url, net::csp::Destination::Connect);
         if !violations.is_empty()
             && let Some(target) = self.document_node()
         {
             self.fire_csp_violations(target, &violations);
         }
-        if crate::csp::blocks(&violations) {
+        if net::csp::blocks(&violations) {
             self.fail_js_fetch(fetch.js_id, fetch.realm);
             return;
         }
@@ -928,9 +926,7 @@ impl Document {
         dial.req.integrity = fetch.options.integrity;
         dial.req.cache = fetch.options.cache;
         dial.req.delivery = fetch.options.delivery;
-        dial.req.csp = Some(Box::new(
-            self.redirect_gate(crate::csp::Destination::Connect),
-        ));
+        dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Connect)));
         self.queue_dial(dial);
     }
 

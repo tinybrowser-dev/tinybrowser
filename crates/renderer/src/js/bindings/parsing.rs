@@ -10,6 +10,7 @@ use crate::js::world::Handle;
 
 use markup5ever::{LocalName, QualName};
 
+use crate::dom::adoption::CloneDepth;
 use rquickjs::{Ctx, Exception, Result, Value, class::Trace};
 
 // https://dom.spec.whatwg.org/#interface-domimplementation
@@ -182,7 +183,7 @@ fn append_adopted_doctype(ctx: &Ctx<'_>, document: NodeId, doctype: NodeId) -> R
         let Some(parsed) = source.document(doctype) else {
             return Err(rquickjs::Exception::throw_type(ctx, "no document"));
         };
-        import_snapshot(&parsed.document, doctype, true)
+        import_snapshot(&parsed.document, doctype, CloneDepth::Deep)
             .ok_or_else(|| throw_dom(ctx, "HierarchyRequestError", "node cannot be adopted"))?
     };
     {

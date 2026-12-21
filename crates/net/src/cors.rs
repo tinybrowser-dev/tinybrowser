@@ -506,13 +506,19 @@ pub struct PreflightKey {
 
 impl PreflightKey {
     // https://fetch.spec.whatwg.org/#concept-cache
+    // https://fetch.spec.whatwg.org/#cors-preflight-cache-create-entry
     #[must_use]
-    pub fn new(partition: Option<&str>, origin: &str, url: &str, credentials: bool) -> Self {
+    pub fn new(
+        partition: Option<&str>,
+        origin: &str,
+        url: &str,
+        credentials: CredentialsMode,
+    ) -> Self {
         Self {
             partition: partition.map(str::to_owned),
             origin: origin.to_owned(),
             url: url.to_owned(),
-            credentials,
+            credentials: credentials.includes(),
         }
     }
 }
@@ -704,7 +710,7 @@ mod tests {
         cache: &mut PreflightCache,
         origin: &str,
         url: &str,
-        credentials: bool,
+        credentials: CredentialsMode,
         method: &Method,
         unsafe_names: &[String],
         now: Instant,
@@ -721,12 +727,19 @@ mod tests {
         cache: &mut PreflightCache,
         origin: &str,
         url: &str,
-        credentials: bool,
+        credentials: CredentialsMode,
         response: &HeaderMap,
         now: Instant,
     ) {
-        let grant = PreflightGrant::parse(200, response, origin, credentials, &Method::PUT, &[])
-            .expect("a successful preflight");
+        let grant = PreflightGrant::parse(
+            200,
+            response,
+            origin,
+            credentials.includes(),
+            &Method::PUT,
+            &[],
+        )
+        .expect("a successful preflight");
         cache.store(
             PreflightKey::new(None, origin, url, credentials),
             grant,
@@ -1054,7 +1067,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            false,
+            CredentialsMode::SameOrigin,
             &response,
             now,
         );
@@ -1062,7 +1075,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            false,
+            CredentialsMode::SameOrigin,
             &Method::PUT,
             &["x-custom".to_owned()],
             now + Duration::from_secs(30),
@@ -1072,7 +1085,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 "https://b.test/api",
-                false,
+                CredentialsMode::SameOrigin,
                 &Method::PUT,
                 &["authorization".to_owned()],
                 now + Duration::from_secs(30),
@@ -1084,7 +1097,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 "https://b.test/api",
-                false,
+                CredentialsMode::SameOrigin,
                 &Method::PUT,
                 &["x-custom".to_owned()],
                 now + Duration::from_secs(61),
@@ -1100,7 +1113,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            false,
+            CredentialsMode::SameOrigin,
             &zero,
             now,
         );
@@ -1109,7 +1122,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 "https://b.test/api",
-                false,
+                CredentialsMode::SameOrigin,
                 &Method::PUT,
                 &[],
                 now,
@@ -1133,7 +1146,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            true,
+            CredentialsMode::Include,
             &response,
             now,
         );
@@ -1141,7 +1154,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            true,
+            CredentialsMode::Include,
             &Method::PUT,
             &["x-custom".to_owned()],
             now + Duration::from_secs(10),
@@ -1151,7 +1164,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 "https://b.test/api",
-                true,
+                CredentialsMode::Include,
                 &Method::DELETE,
                 &[],
                 now + Duration::from_secs(10),
@@ -1163,7 +1176,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 "https://b.test/api",
-                true,
+                CredentialsMode::Include,
                 &Method::PUT,
                 &["x-other".to_owned()],
                 now + Duration::from_secs(10),
@@ -1185,7 +1198,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            false,
+            CredentialsMode::SameOrigin,
             &response,
             now,
         );
@@ -1193,7 +1206,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            false,
+            CredentialsMode::SameOrigin,
             &Method::PUT,
             &[],
             now + Duration::from_secs(1),
@@ -1202,7 +1215,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/other",
-            false,
+            CredentialsMode::SameOrigin,
             &Method::PUT,
             &[],
             now + Duration::from_secs(1),
@@ -1226,7 +1239,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 "https://b.test/api",
-                false,
+                CredentialsMode::SameOrigin,
                 &response,
                 now,
             );
@@ -1235,7 +1248,7 @@ mod tests {
                     &mut cache,
                     "https://a.test",
                     "https://b.test/api",
-                    false,
+                    CredentialsMode::SameOrigin,
                     &Method::PUT,
                     &[],
                     now + Duration::from_secs(4),
@@ -1247,7 +1260,7 @@ mod tests {
                     &mut cache,
                     "https://a.test",
                     "https://b.test/api",
-                    false,
+                    CredentialsMode::SameOrigin,
                     &Method::PUT,
                     &[],
                     now + Duration::from_secs(6),
@@ -1270,7 +1283,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            false,
+            CredentialsMode::SameOrigin,
             &response,
             now,
         );
@@ -1278,7 +1291,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            false,
+            CredentialsMode::SameOrigin,
             &Method::PUT,
             &[],
             now + Duration::from_secs(7199),
@@ -1287,7 +1300,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api",
-            false,
+            CredentialsMode::SameOrigin,
             &Method::PUT,
             &[],
             now + Duration::from_secs(7201),
@@ -1308,7 +1321,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 &format!("https://b.test/api/{idx}"),
-                false,
+                CredentialsMode::SameOrigin,
                 &response,
                 now,
             );
@@ -1334,7 +1347,7 @@ mod tests {
                 Some("https://top.test"),
                 "https://a.test",
                 "https://b.test/api",
-                false,
+                CredentialsMode::SameOrigin,
             ),
             grant,
             now,
@@ -1344,7 +1357,7 @@ mod tests {
                 Some("https://top.test"),
                 "https://a.test",
                 "https://b.test/api",
-                false
+                CredentialsMode::SameOrigin
             ),
             &Method::PUT,
             &[],
@@ -1356,7 +1369,7 @@ mod tests {
                     Some("https://other.test"),
                     "https://a.test",
                     "https://b.test/api",
-                    false
+                    CredentialsMode::SameOrigin
                 ),
                 &Method::PUT,
                 &[],
@@ -1384,13 +1397,13 @@ mod tests {
         ]);
         let url = "https://b.test/api";
         cache.store(
-            PreflightKey::new(None, "https://a.test", url, false),
+            PreflightKey::new(None, "https://a.test", url, CredentialsMode::SameOrigin),
             PreflightGrant::parse(200, &open, "https://a.test", false, &Method::PUT, &[])
                 .expect("preflight"),
             now,
         );
         cache.store(
-            PreflightKey::new(None, "https://a.test", url, true),
+            PreflightKey::new(None, "https://a.test", url, CredentialsMode::Include),
             PreflightGrant::parse(
                 200,
                 &credentialed,
@@ -1403,17 +1416,27 @@ mod tests {
             now,
         );
         cache.store(
-            PreflightKey::new(None, "https://a.test", "https://b.test/other", false),
+            PreflightKey::new(
+                None,
+                "https://a.test",
+                "https://b.test/other",
+                CredentialsMode::SameOrigin,
+            ),
             PreflightGrant::parse(200, &open, "https://a.test", false, &Method::PUT, &[])
                 .expect("preflight"),
             now,
         );
-        cache.clear(&PreflightKey::new(None, "https://a.test", url, false));
+        cache.clear(&PreflightKey::new(
+            None,
+            "https://a.test",
+            url,
+            CredentialsMode::SameOrigin,
+        ));
         assert!(!allows(
             &mut cache,
             "https://a.test",
             url,
-            false,
+            CredentialsMode::SameOrigin,
             &Method::PUT,
             &[],
             now,
@@ -1422,7 +1445,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             url,
-            true,
+            CredentialsMode::Include,
             &Method::PUT,
             &[],
             now,
@@ -1432,7 +1455,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 "https://b.test/other",
-                false,
+                CredentialsMode::SameOrigin,
                 &Method::PUT,
                 &[],
                 now,
@@ -1457,7 +1480,7 @@ mod tests {
                 &mut cache,
                 "https://a.test",
                 &format!("https://b.test/api/{idx}"),
-                false,
+                CredentialsMode::SameOrigin,
                 &response,
                 now,
             );
@@ -1471,7 +1494,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/extra",
-            false,
+            CredentialsMode::SameOrigin,
             &last,
             now,
         );
@@ -1479,7 +1502,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api/0",
-            false,
+            CredentialsMode::SameOrigin,
             &Method::PUT,
             &[],
             now,
@@ -1488,7 +1511,7 @@ mod tests {
             &mut cache,
             "https://a.test",
             "https://b.test/api/1",
-            false,
+            CredentialsMode::SameOrigin,
             &Method::PUT,
             &[],
             now,

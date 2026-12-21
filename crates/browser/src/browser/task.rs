@@ -1530,21 +1530,29 @@ pub(crate) struct BrowserTask {
     next_tab: Option<u32>,
 }
 
+pub(super) struct Subsystems {
+    pub(super) context: Arc<BrowserContext>,
+    pub(super) tabs: TabRegistry,
+    pub(super) renderers: Arc<RendererProcessManager>,
+    pub(super) lifecycle: LifecycleNotifier,
+    pub(super) network_broker: Arc<NetworkBroker>,
+    pub(super) prompt_broker: Arc<PromptBroker>,
+}
+
 impl BrowserTask {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "browser actor owns its subsystems"
-    )]
     pub(super) fn new(
         commands: mpsc::Receiver<Command>,
         closed: watch::Sender<bool>,
-        context: Arc<BrowserContext>,
-        tabs: TabRegistry,
-        renderers: Arc<RendererProcessManager>,
-        lifecycle: LifecycleNotifier,
-        network_broker: Arc<NetworkBroker>,
-        prompt_broker: Arc<PromptBroker>,
+        subsystems: Subsystems,
     ) -> Self {
+        let Subsystems {
+            context,
+            tabs,
+            renderers,
+            lifecycle,
+            network_broker,
+            prompt_broker,
+        } = subsystems;
         let task = Self {
             commands,
             closed,

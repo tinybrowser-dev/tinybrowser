@@ -1056,9 +1056,12 @@ fn cloned_option_contents(parsed: &mut Parsed, option: BlitzId) -> Vec<NodeId> {
             document,
             node: child,
         };
-        if let Ok(cloned) =
-            crate::dom::adoption::clone_within_document(&mut parsed.document, document, child, true)
-        {
+        if let Ok(cloned) = crate::dom::adoption::clone_within_document(
+            &mut parsed.document,
+            document,
+            child,
+            crate::dom::adoption::CloneDepth::Deep,
+        ) {
             clones.push(cloned);
         }
     }

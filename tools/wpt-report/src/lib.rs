@@ -486,7 +486,7 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let diff = diff_history(&history, &current, &measured, true);
+        let diff = diff_history(&history, &current, &measured);
         assert_eq!(diff.newly_measured.len(), 1);
         assert_eq!(diff.newly_measured[0].test, "/a.html");
         assert_eq!(diff.new_timeouts.len(), 1);
@@ -525,15 +525,15 @@ mod tests {
             failures: Vec::new(),
         };
         let current = vec![failure("/a.html", "FAIL")];
-        let diff = diff_history(&[failed.clone(), passed.clone()], &current, &measured, true);
+        let diff = diff_history(&[failed.clone(), passed.clone()], &current, &measured);
         assert_eq!(diff.regressions.len(), 0);
         assert_eq!(diff.flaky.len(), 1);
         assert_eq!(diff.flaky[0].test, "/a.html");
         assert_eq!(diff.fixes.len(), 0);
 
-        let diff = diff_history(std::slice::from_ref(&failed), &[], &measured, true);
+        let diff = diff_history(std::slice::from_ref(&failed), &[], &measured);
         assert_eq!(diff.fixes.len(), 1);
-        let diff = diff_history(&[failed, passed], &[], &measured, true);
+        let diff = diff_history(&[failed, passed], &[], &measured);
         assert_eq!(diff.fixes.len(), 0);
 
         let flaked = HistoryRun {
@@ -544,7 +544,7 @@ mod tests {
             measured: measured.clone(),
             failures: vec![failure("/a.html", "FLAKY")],
         };
-        let diff = diff_history(&[flaked], &current, &measured, true);
+        let diff = diff_history(&[flaked], &current, &measured);
         assert_eq!(diff.regressions.len(), 0);
         assert_eq!(diff.flaky.len(), 1);
     }

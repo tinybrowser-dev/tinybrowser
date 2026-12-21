@@ -537,14 +537,14 @@ fn inline_module_blocked(world: &Rc<RefCell<World>>, node: NodeId, source: &str)
         || (String::new(), false),
         |parsed| crate::csp::element_nonce(&parsed.document.base, node.node, slot),
     );
-    crate::csp::blocks(&doc.policy.csp.check_inline(
+    net::csp::blocks(&doc.policy.csp.check_inline(
         &doc.document_url,
-        &crate::csp::InlineScript {
+        &net::csp::InlineScript {
             source,
             nonce: &nonce,
             nonceable,
             parser_inserted: true,
-            kind: crate::csp::InlineKind::Script,
+            kind: net::csp::InlineKind::Script,
         },
     ))
 }
@@ -684,12 +684,12 @@ fn prepare_import_map(world: &Rc<RefCell<World>>, node: NodeId, source: &str) {
         );
         let mut violations = doc.policy.csp.check_inline(
             &doc.document_url,
-            &crate::csp::InlineScript {
+            &net::csp::InlineScript {
                 source,
                 nonce: &nonce,
                 nonceable,
                 parser_inserted: true,
-                kind: crate::csp::InlineKind::Script,
+                kind: net::csp::InlineKind::Script,
             },
         );
         for violation in &mut violations {
@@ -706,7 +706,7 @@ fn prepare_import_map(world: &Rc<RefCell<World>>, node: NodeId, source: &str) {
             .borrow_mut()
             .queue_csp_violations(Some(node), violations.clone());
     }
-    if !crate::csp::blocks(&violations)
+    if !net::csp::blocks(&violations)
         && let Ok(map) = crate::js::modules::ImportMap::parse(source, &base)
     {
         world.borrow().doc_mut().import_map.merge(map);

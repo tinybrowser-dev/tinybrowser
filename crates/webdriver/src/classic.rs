@@ -1013,6 +1013,7 @@ fn script_error(err: &TabError) -> (u16, Value) {
         TabError::ActorStopped
         | TabError::RendererCrashed
         | TabError::RendererUnavailable { .. }
+        | TabError::ProtocolMismatch { .. }
         | TabError::NavigationCanceled => error(500, "unknown error", &err.to_string()),
         TabError::Script(
             ScriptFailure::Engine { .. } | ScriptFailure::BadTimerId | ScriptFailure::HostMissing,

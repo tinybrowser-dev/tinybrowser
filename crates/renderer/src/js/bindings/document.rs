@@ -1,5 +1,5 @@
 use super::{world, world_for_node};
-use crate::dom::tree::NodeId;
+use crate::dom::tree::{NameCase, NodeId};
 
 use rquickjs::Ctx;
 
@@ -20,6 +20,17 @@ pub(crate) fn document_is_html_content(ctx: &Ctx<'_>, id: NodeId) -> bool {
     world
         .document(id)
         .is_some_and(|parsed| parsed.content_type == "text/html")
+}
+
+// https://dom.spec.whatwg.org/#concept-element-html-uppercased-qualified-name
+pub(crate) fn document_name_case(ctx: &Ctx<'_>, id: NodeId) -> NameCase {
+    let Ok(world_rc) = world(ctx) else {
+        return NameCase::AsIs;
+    };
+    let world = world_rc.borrow();
+    world.document(id).map_or(NameCase::AsIs, |parsed| {
+        NameCase::for_content_type(parsed.content_type)
+    })
 }
 
 pub(crate) fn is_main_document(ctx: &Ctx<'_>, id: NodeId) -> bool {

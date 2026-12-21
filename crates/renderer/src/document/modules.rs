@@ -432,12 +432,12 @@ impl Document {
         let violations = {
             let world = self.world.borrow();
             let doc = world.doc();
-            inputs.csp.check_request(crate::csp::RequestCheck {
+            inputs.csp.check_request(net::csp::RequestCheck {
                 origin: &inputs.initiator,
                 document_url: &doc.document_url,
                 request_url: &key.url,
                 destination: inputs.destination_for(key.module_type),
-                script: Some(crate::csp::ScriptRequest {
+                script: Some(net::csp::ScriptRequest {
                     nonce: &inputs.nonce,
                     parser_inserted: false,
                     integrity: "",
@@ -449,7 +449,7 @@ impl Document {
         {
             self.fire_csp_violations(target, &violations);
         }
-        !crate::csp::blocks(&violations)
+        !net::csp::blocks(&violations)
     }
 
     fn load_immediate_module(&mut self, id: ModuleJobId, key: &ModuleKey) -> Result<(), ()> {
@@ -557,7 +557,7 @@ impl Document {
         };
         // https://www.w3.org/TR/SRI/#verify-integrity
         let integrity_ok =
-            integrity.is_none_or(|metadata| crate::csp::integrity_verifies(metadata, &source));
+            integrity.is_none_or(|metadata| net::csp::integrity_verifies(metadata, &source));
         if blocked
             || !(200..300).contains(&outcome.status)
             || !Self::module_mime_allowed(key, outcome.content_type.as_deref())
