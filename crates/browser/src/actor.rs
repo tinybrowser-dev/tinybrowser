@@ -1417,6 +1417,24 @@ pub(crate) struct AdoptedRenderer {
     pub(crate) bindings: Vec<String>,
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a renderer that is gone has no document left to cancel the unload; any other failure is a real error.
+fn unload_check_from_renderer(
+    reply: Result<UnloadCheck, TabError>,
+) -> Result<UnloadCheck, TabError> {
+    match reply {
+        Ok(check) => Ok(check),
+        Err(
+            error @ (TabError::RendererCrashed
+            | TabError::RendererUnavailable { .. }
+            | TabError::ActorStopped),
+        ) => {
+            logging::debug!(target: "browser::tab", "beforeunload skipped, no renderer: {error}");
+            Ok(UnloadCheck::Continue)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) struct RemoteWindowMessage {
     pub(crate) message: renderer::PostedMessage,
 }
@@ -2277,12 +2295,17 @@ impl Tab {
                 })
                 .await;
             }
-            if !request.unload_checked
-                && self.prompt_to_unload(FrameId::MAIN).await == UnloadCheck::Canceled
-            {
-                self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
-                    .await;
-                return Err(TabError::NavigationCanceled);
+            if !request.unload_checked {
+                let check = match self.prompt_to_unload(FrameId::MAIN).await {
+                    Ok(UnloadCheck::Continue) => Ok(()),
+                    Ok(UnloadCheck::Canceled) => Err(TabError::NavigationCanceled),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = check {
+                    self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                        .await;
+                    return Err(error);
+                }
             }
             self.begin_reported_navigation(
                 nav_id,
@@ -2298,21 +2321,18 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    async fn prompt_to_unload(&mut self, frame: FrameId) -> UnloadCheck {
-        if !self.binding.is_attached()
-            || self.binding.crashed()
-            || self.prompts.active_prompt(self.id).is_some()
-        {
-            return UnloadCheck::Continue;
+    async fn prompt_to_unload(&mut self, frame: FrameId) -> Result<UnloadCheck, TabError> {
+        if !self.binding.is_attached() || self.binding.crashed() {
+            return Ok(UnloadCheck::Continue);
         }
-        match self
-            .renderer_request(command::PromptToUnload { frame })
-            .await
-        {
-            Ok(check) => check,
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a renderer that cannot answer cannot cancel the navigation.
-            Err(_) => UnloadCheck::Continue,
+        // https://html.spec.whatwg.org/multipage/webappapis.html#pause — the document is paused inside the open prompt and cannot run beforeunload until the prompt closes.
+        if self.prompts.active_prompt(self.id).is_some() {
+            return Ok(UnloadCheck::Continue);
         }
+        unload_check_from_renderer(
+            self.renderer_request(command::PromptToUnload { frame })
+                .await,
+        )
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -4169,7 +4189,7 @@ impl Tab {
             }
         }
         if Self::traversal_loads_documents(main_move, &child_moves)
-            && self.prompt_to_unload(FrameId::MAIN).await == UnloadCheck::Canceled
+            && self.prompt_to_unload(FrameId::MAIN).await? == UnloadCheck::Canceled
         {
             return Ok(());
         }
@@ -4290,7 +4310,7 @@ impl Tab {
         frame: FrameId,
     ) -> Result<(), TabError> {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-        if self.prompt_to_unload(frame).await == UnloadCheck::Canceled {
+        if self.prompt_to_unload(frame).await? == UnloadCheck::Canceled {
             return Err(TabError::NavigationCanceled);
         }
         if frame == FrameId::MAIN {
@@ -5006,8 +5026,7 @@ impl InspectionCommand {
                 let _result = reply.send(result);
             }
             Self::PromptToUnload { frame, reply } => {
-                let check = tab.prompt_to_unload(frame).await;
-                let _result = reply.send(Ok(check));
+                let _result = reply.send(tab.prompt_to_unload(frame).await);
             }
             Self::NavigateFrame {
                 navigation,
@@ -5710,15 +5729,43 @@ mod tests {
     use url::Url;
 
     use super::{
-        MainNavigationReports, TabError, TabEvent, TabId, TabTask, frame_document_origin,
-        frame_url_can_be_rewritten, main_navigation_claim, same_document, seed_child_navigable,
-        unmounted_document_origin,
+        MainNavigationReports, TabError, TabEvent, TabId, TabTask, UnloadCheck,
+        frame_document_origin, frame_url_can_be_rewritten, main_navigation_claim, same_document,
+        seed_child_navigable, unload_check_from_renderer, unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
     use crate::navigable::NavigableUrl;
     use crate::site::Site;
     use renderer::{EntryId, FrameId, FrameKind, SandboxFlags};
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    #[test]
+    fn only_a_missing_renderer_lets_the_unload_continue() {
+        for gone in [
+            TabError::RendererCrashed,
+            TabError::RendererUnavailable {
+                message: "gone".to_owned(),
+            },
+            TabError::ActorStopped,
+        ] {
+            assert_eq!(
+                unload_check_from_renderer(Err(gone)),
+                Ok(UnloadCheck::Continue)
+            );
+        }
+        let mismatch = TabError::ProtocolMismatch {
+            message: "reply".to_owned(),
+        };
+        assert_eq!(
+            unload_check_from_renderer(Err(mismatch.clone())),
+            Err(mismatch)
+        );
+        assert_eq!(
+            unload_check_from_renderer(Ok(UnloadCheck::Canceled)),
+            Ok(UnloadCheck::Canceled)
+        );
+    }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag

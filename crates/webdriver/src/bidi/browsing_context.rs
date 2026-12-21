@@ -168,10 +168,11 @@ pub(crate) async fn close(
     }
     // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
     if prompt_unload
-        && matches!(
-            tab.prompt_to_unload(FrameId::MAIN).await,
-            Ok(UnloadCheck::Canceled)
-        )
+        && tab
+            .prompt_to_unload(FrameId::MAIN)
+            .await
+            .map_err(|error| BidiError::unknown_error(error.to_string()))?
+            == UnloadCheck::Canceled
     {
         return Ok(EmptyResult::default());
     }

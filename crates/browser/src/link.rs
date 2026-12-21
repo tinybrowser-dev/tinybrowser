@@ -1564,11 +1564,13 @@ fn spawn_window_close(
             return;
         }
         // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
-        if matches!(
-            tab.prompt_to_unload(FrameId::MAIN).await,
-            Ok(UnloadCheck::Canceled)
-        ) {
-            return;
+        match tab.prompt_to_unload(FrameId::MAIN).await {
+            Ok(UnloadCheck::Continue) => {}
+            Ok(UnloadCheck::Canceled) => return,
+            Err(error) => {
+                logging::warn!(target: "browser::link", "window.close kept tab {target:?} open: beforeunload failed: {error}");
+                return;
+            }
         }
         let _result = browser.close_tab(target).await;
     });
