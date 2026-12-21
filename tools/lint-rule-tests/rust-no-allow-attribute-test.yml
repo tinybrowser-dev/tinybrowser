@@ -1,0 +1,19 @@
+id: rust-no-allow-attribute
+valid:
+  - |
+    #[expect(clippy::cast_possible_truncation, reason = "IEEE narrowing")]
+    fn narrow(value: f64) -> f32 { value as f32 }
+  - |
+    #[derive(Clone, Copy)]
+    struct Pixels(u32);
+invalid:
+  - |
+    #[allow(clippy::cast_precision_loss, reason = "display percentage")]
+    fn ratio() {}
+  - |
+    #![allow(dead_code)]
+  - |
+    fn record() {
+        #[allow(clippy::cast_sign_loss)]
+        let seconds = 1.0 as u64;
+    }

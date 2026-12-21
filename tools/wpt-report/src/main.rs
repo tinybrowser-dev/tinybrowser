@@ -242,13 +242,10 @@ fn write_summary_record(
     if record.totals.subtest_unreported > 0 && record.totals.subtests > 0 {
         let passing = record.totals.subtest_count("subtest_pass");
         let subtests = record.totals.subtests;
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "display percentage over subtest counts"
-        )]
-        let pct = 100.0 * (passing as f64) / (subtests as f64);
+        let permille = (passing * 1000 + subtests / 2) / subtests;
+        let (whole, tenth) = (permille / 10, permille % 10);
         eprintln!(
-            "corpus: {} subtests not reported by the run, score {passing}/{subtests} = {pct:.1}%",
+            "corpus: {} subtests not reported by the run, score {passing}/{subtests} = {whole}.{tenth}%",
             record.totals.subtest_unreported
         );
     }

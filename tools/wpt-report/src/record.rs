@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -1025,6 +1025,18 @@ fn collect_fixes(
     fixes
 }
 
+fn comparable_diff(
+    relevant: &[HistoryRun],
+    current: &[Failure],
+    measured: &[String],
+) -> Option<DiffResult> {
+    if relevant.is_empty() {
+        None
+    } else {
+        Some(diff_history(relevant, current, measured))
+    }
+}
+
 #[must_use]
 pub fn diff_history(
     history: &[HistoryRun],
@@ -1270,21 +1282,17 @@ pub fn format_utc_timestamp(seconds: u64) -> String {
 
 #[must_use]
 pub fn record_date(record: &RunRecord) -> String {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "positive unix seconds fit in u64"
-    )]
     let seconds = record
         .time_end
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| *value > 0.0)
+        .and_then(|value| Duration::try_from_secs_f64(value).ok())
         .map_or_else(
             || {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |duration| duration.as_secs())
             },
-            |value| value as u64,
+            |elapsed| elapsed.as_secs(),
         );
     format_utc_timestamp(seconds)
 }
@@ -1385,11 +1393,7 @@ pub fn publish(
     let measured = record.measured.clone().unwrap_or_default();
     let mut history = read_history(&history_path)?;
     let relevant = relevant_history(&mut history, &record);
-    let diff_parts = if relevant.is_empty() {
-        None
-    } else {
-        Some(diff_history(&relevant, &current_failures, &measured))
-    };
+    let diff_parts = comparable_diff(&relevant, &current_failures, &measured);
     let comparable = diff_parts.is_some();
     let previous_sha = relevant.last().and_then(|run| run.sha.clone());
     let diff_parts = diff_parts.unwrap_or_default();

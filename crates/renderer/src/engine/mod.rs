@@ -1194,14 +1194,9 @@ impl Engine {
             - layout.padding.top
             - layout.padding.bottom)
             / zoom;
-        #[expect(
-            clippy::cast_sign_loss,
-            clippy::cast_possible_truncation,
-            reason = "a laid-out iframe box is a small non-negative length"
-        )]
         Some((
-            width.max(0.0).round() as u32,
-            height.max(0.0).round() as u32,
+            ::dom::number::saturating_u32(f64::from(width)),
+            ::dom::number::saturating_u32(f64::from(height)),
         ))
     }
 
@@ -4017,11 +4012,7 @@ fn crop(
 ) -> Result<crate::RgbaImage, TabError> {
     match request.clip {
         Some(clip) => {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "a screenshot clip is capped to the image bounds, well below f32"
-            )]
-            let scaled = |value: f32| (f64::from(value) * scale) as f32;
+            let scaled = |value: f32| ::dom::number::f64_to_f32(f64::from(value) * scale);
             image
                 .crop(
                     scaled(clip.x),

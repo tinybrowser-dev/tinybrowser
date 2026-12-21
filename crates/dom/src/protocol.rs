@@ -903,12 +903,9 @@ impl Viewport {
     // https://source.chromium.org/chromium/chromium/src/+/main:ui/gfx/geometry/size_conversions.h
     #[must_use]
     pub fn physical_size(self) -> (u32, u32) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the product saturates to the u32 device-pixel cap"
-        )]
-        let scaled = |side: u32| (f64::from(side) * self.device_scale_factor.get()).round() as u32;
+        let scaled = |side: u32| {
+            crate::number::saturating_u32(f64::from(side) * self.device_scale_factor.get())
+        };
         (scaled(self.width), scaled(self.height))
     }
 }
@@ -1401,28 +1398,67 @@ pub struct DomRect {
     pub height: f64,
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Node
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeFlag {
+    Connected,
+    InShadowTree,
+    HasShadowRoot,
+    Visible,
+    Enabled,
+    Editable,
+    Focusable,
+    Focused,
+    Invalid,
+}
+
+impl NodeFlag {
+    const fn bit(self) -> u16 {
+        match self {
+            Self::Connected => 1 << 0,
+            Self::InShadowTree => 1 << 1,
+            Self::HasShadowRoot => 1 << 2,
+            Self::Visible => 1 << 3,
+            Self::Enabled => 1 << 4,
+            Self::Editable => 1 << 5,
+            Self::Focusable => 1 << 6,
+            Self::Focused => 1 << 7,
+            Self::Invalid => 1 << 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeFlags(u16);
+
+impl NodeFlags {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[must_use]
+    pub const fn contains(self, flag: NodeFlag) -> bool {
+        self.0 & flag.bit() != 0
+    }
+}
+
+impl FromIterator<NodeFlag> for NodeFlags {
+    fn from_iter<I: IntoIterator<Item = NodeFlag>>(flags: I) -> Self {
+        Self(flags.into_iter().fold(0, |bits, flag| bits | flag.bit()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is an independent CDP node predicate"
-)]
 pub struct DomNodeState {
     pub node_type: u8,
     pub tag_name: String,
     pub namespace: String,
-    pub connected: bool,
-    pub in_shadow_tree: bool,
-    pub has_shadow_root: bool,
-    pub visible: bool,
-    pub enabled: bool,
-    pub editable: bool,
-    pub focusable: bool,
-    pub focused: bool,
+    pub flags: NodeFlags,
     pub value: Option<String>,
     pub checked: Option<bool>,
     pub indeterminate: Option<bool>,
     pub selected: Option<bool>,
-    pub invalid: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

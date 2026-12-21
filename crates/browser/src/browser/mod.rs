@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use url::Url;
 
-use self::task::BrowserTask;
+use self::task::{BrowserTask, Subsystems};
 use crate::actor::{NavigationInitiator, TabHandle, TabId};
 use crate::automation::{AutomationSession, AutomationSessionId};
 use crate::carrier::RendererCarrier;
@@ -276,12 +276,14 @@ impl Browser {
         let task = BrowserTask::new(
             commands_rx,
             closed_tx,
-            context,
-            tabs,
-            renderers,
-            lifecycle,
-            network_broker,
-            prompt_broker,
+            Subsystems {
+                context,
+                tabs,
+                renderers,
+                lifecycle,
+                network_broker,
+                prompt_broker,
+            },
         );
         rt::spawn(task.run());
         Ok(Self { handle })

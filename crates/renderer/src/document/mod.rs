@@ -96,16 +96,9 @@ const MAX_PENDING_EVENTS: usize = 2048;
 
 pub(crate) fn blitz_viewport(viewport: Viewport) -> blitz_traits::shell::Viewport {
     let (physical_width, physical_height) = viewport.physical_size();
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the device scale factor fits in f32 at the precision the style engine uses"
-    )]
-    let scale = viewport.device_scale_factor.get() as f32;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "the CSS viewport sides are capped at 4096, exactly representable"
-    )]
-    let (width, height) = (viewport.width as f32, viewport.height as f32);
+    let scale = ::dom::number::f64_to_f32(viewport.device_scale_factor.get());
+    let side = |length: u32| ::dom::number::f64_to_f32(f64::from(length));
+    let (width, height) = (side(viewport.width), side(viewport.height));
     blitz_traits::shell::Viewport::new(
         physical_width,
         physical_height,
@@ -3642,11 +3635,8 @@ impl Document {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getLayoutMetrics
     pub(crate) fn content_size(&mut self) -> (f32, f32) {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "viewport sides are at most 4096, exactly representable"
-        )]
-        let mut content = (self.viewport.width as f32, self.viewport.height as f32);
+        let side = |length: u32| ::dom::number::f64_to_f32(f64::from(length));
+        let mut content = (side(self.viewport.width), side(self.viewport.height));
         self.settle_layout();
         let world = self.world.borrow();
         let Some(mut parsed) = world.main_document_mut() else {

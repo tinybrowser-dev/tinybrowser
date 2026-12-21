@@ -11,6 +11,7 @@ pub mod dom_string;
 pub mod emulation;
 pub mod html_parse;
 pub mod names;
+pub mod number;
 pub mod protocol;
 pub mod sniff;
 pub mod time_zone;

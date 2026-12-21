@@ -668,23 +668,11 @@ impl Document {
         };
         let case = crate::dom::tree::NameCase::for_content_type(parsed.content_type);
         let tag_name = crate::dom::tree::node_name(base, node.node, case).unwrap_or_default();
-        let (namespace, has_shadow_root) = tree
+        let namespace = tree
             .data
             .downcast_element()
-            .map_or((String::new(), false), |element| {
-                (element.name.ns.to_string(), element.shadow_root.is_some())
-            });
-        let in_shadow_tree = matches!(
-            base.get_node(crate::dom::tree::shadow_including_root(base, node.node))
-                .map(|root| &root.data),
-            Some(NodeData::ShadowRoot { .. })
-        );
-        let rendered = is_node_rendered(base, node.node, tree);
-        let enabled = !crate::dom::accessibility::node_disabled(base, node.node);
-        let editable = is_editable_control(base, node.node, tree, enabled)
-            || crate::dom::accessibility::is_editing_host(base, node.node);
-        let focusable = crate::js::world::is_focusable_in(base, node.node);
-        let connected = crate::dom::tree::is_connected(base, node.node);
+            .map_or_else(String::new, |element| element.name.ns.to_string());
+        let flags = node_flags(base, parsed.document.active_element(), node.node, tree);
         let (checked, indeterminate, selected) = match tree.data.downcast_element() {
             Some(element) if html_element_named(element, "option") => {
                 (None, None, effective_selected)
@@ -709,30 +697,17 @@ impl Document {
             }
             Some(_) | None => (None, None, None),
         };
-        let invalid =
-            crate::dom::tree::attr(base, node.node, "aria-invalid").is_some_and(|value| {
-                !value.trim().eq_ignore_ascii_case("false") && !value.trim().is_empty()
-            });
         let value = crate::dom::accessibility::live_value(&mut parsed, node.node);
-        let focused = parsed.document.active_element() == Some(node.node);
         DomReply::NodeState {
             state: Some(DomNodeState {
                 node_type,
                 tag_name,
                 namespace,
-                connected,
-                in_shadow_tree,
-                has_shadow_root,
-                visible: rendered,
-                enabled,
-                editable,
-                focusable,
-                focused,
+                flags,
                 value,
                 checked,
                 indeterminate,
                 selected,
-                invalid,
             }),
         }
     }
@@ -774,6 +749,51 @@ fn not_rendered(base: &blitz_dom::BaseDocument, node: crate::dom::tree::BlitzId)
         cursor = base.get_node(current).and_then(|tree| tree.parent);
     }
     false
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Node
+fn node_flags(
+    base: &blitz_dom::BaseDocument,
+    active: Option<crate::dom::tree::BlitzId>,
+    node: crate::dom::tree::BlitzId,
+    tree: &blitz_dom::Node,
+) -> crate::NodeFlags {
+    let has_shadow_root = tree
+        .data
+        .downcast_element()
+        .is_some_and(|element| element.shadow_root.is_some());
+    let in_shadow_tree = matches!(
+        base.get_node(crate::dom::tree::shadow_including_root(base, node))
+            .map(|root| &root.data),
+        Some(NodeData::ShadowRoot { .. })
+    );
+    let enabled = !crate::dom::accessibility::node_disabled(base, node);
+    let editable = is_editable_control(base, node, tree, enabled)
+        || crate::dom::accessibility::is_editing_host(base, node);
+    // https://w3c.github.io/aria/#aria-invalid
+    let invalid = crate::dom::tree::attr(base, node, "aria-invalid").is_some_and(|value| {
+        !value.trim().eq_ignore_ascii_case("false") && !value.trim().is_empty()
+    });
+    [
+        (
+            crate::NodeFlag::Connected,
+            crate::dom::tree::is_connected(base, node),
+        ),
+        (crate::NodeFlag::InShadowTree, in_shadow_tree),
+        (crate::NodeFlag::HasShadowRoot, has_shadow_root),
+        (crate::NodeFlag::Visible, is_node_rendered(base, node, tree)),
+        (crate::NodeFlag::Enabled, enabled),
+        (crate::NodeFlag::Editable, editable),
+        (
+            crate::NodeFlag::Focusable,
+            crate::js::world::is_focusable_in(base, node),
+        ),
+        (crate::NodeFlag::Focused, active == Some(node)),
+        (crate::NodeFlag::Invalid, invalid),
+    ]
+    .into_iter()
+    .filter_map(|(flag, holds)| holds.then_some(flag))
+    .collect()
 }
 
 fn is_node_rendered(

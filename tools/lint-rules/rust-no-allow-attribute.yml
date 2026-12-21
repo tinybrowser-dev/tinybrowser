@@ -1,0 +1,27 @@
+id: rust-no-allow-attribute
+language: Rust
+severity: error
+message: An `#[allow]` never warns when it goes stale, so a silenced lint outlives the code that needed it.
+note: Fix the cause, for example a checked conversion from dom::number instead of a cast. If a suppression is unavoidable, write `#[expect(lint, reason = "...")]`, which fails the build once it is no longer needed.
+files:
+  - src/**/*.rs
+  - crates/**/*.rs
+  - tests/**/*.rs
+  - tools/**/*.rs
+  - apps/**/*.rs
+  - packages/**/*.rs
+  - examples/**/*.rs
+rule:
+  any:
+    - kind: attribute_item
+      has:
+        kind: attribute
+        has:
+          kind: identifier
+          regex: ^allow$
+    - kind: inner_attribute_item
+      has:
+        kind: attribute
+        has:
+          kind: identifier
+          regex: ^allow$

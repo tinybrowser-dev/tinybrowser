@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use browser::{FrameId, TabError, TabHandle};
+use browser::{FrameId, NodeFlag, TabError, TabHandle};
 use renderer::{
     AxNode as EngineAxNode, AxPropertyValue, AxTreeOptions as EngineAxTreeOptions, DomRect,
     DomReply, DomRequest,
@@ -342,19 +342,19 @@ async fn node_state_inner(tab: &TabHandle, handle: NodeHandle) -> Result<NodeSta
         node_type: state.node_type,
         tag_name: state.tag_name,
         namespace: state.namespace,
-        connected: state.connected,
-        in_shadow_tree: state.in_shadow_tree,
-        has_shadow_root: state.has_shadow_root,
-        visible: state.visible,
-        enabled: state.enabled,
-        editable: state.editable,
-        focusable: state.focusable,
-        focused: state.focused,
+        connected: state.flags.contains(NodeFlag::Connected),
+        in_shadow_tree: state.flags.contains(NodeFlag::InShadowTree),
+        has_shadow_root: state.flags.contains(NodeFlag::HasShadowRoot),
+        visible: state.flags.contains(NodeFlag::Visible),
+        enabled: state.flags.contains(NodeFlag::Enabled),
+        editable: state.flags.contains(NodeFlag::Editable),
+        focusable: state.flags.contains(NodeFlag::Focusable),
+        focused: state.flags.contains(NodeFlag::Focused),
         value: state.value,
         checked: state.checked,
         indeterminate: state.indeterminate,
         selected: state.selected,
-        invalid: state.invalid,
+        invalid: state.flags.contains(NodeFlag::Invalid),
     })
 }
 
