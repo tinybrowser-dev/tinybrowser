@@ -31,34 +31,27 @@ pub(crate) enum SafeIntegerError {
     OutOfRange { negative: bool },
 }
 
+// https://w3c.github.io/webdriver/#dfn-integer — any JSON number with an integral value, so a client may write `2.0`.
 pub(crate) fn parse_safe_integer(value: &Value) -> Result<i64, SafeIntegerError> {
-    if let Some(number) = value.as_i64() {
-        return if is_safe_i64(number) {
-            Ok(number)
-        } else {
-            Err(SafeIntegerError::OutOfRange {
-                negative: number < 0,
-            })
-        };
+    let Some(number) = value.as_f64() else {
+        return Err(SafeIntegerError::NotInteger);
+    };
+    if !number.is_finite() || number.fract() != 0.0 {
+        return Err(SafeIntegerError::NotInteger);
     }
-    if let Some(number) = value.as_u64() {
-        return i64::try_from(number)
-            .ok()
-            .filter(|number| is_safe_i64(*number))
-            .ok_or(SafeIntegerError::OutOfRange { negative: false });
-    }
-    if let Some(float) = value.as_f64() {
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "MAX_SAFE_INT (2^53 - 1) is exactly representable in f64"
-        )]
-        if float.is_finite() && float >= 0.0 && float.fract() == 0.0 && float <= MAX_SAFE_INT as f64
-        {
-            return Ok(float as i64);
-        }
-    }
-    Err(SafeIntegerError::NotInteger)
+    dom::number::f64_to_integer(number)
+        .and_then(|integer| i64::try_from(integer).ok())
+        .filter(|integer| is_safe_i64(*integer))
+        .ok_or(SafeIntegerError::OutOfRange {
+            negative: number < 0.0,
+        })
+}
+
+// https://w3c.github.io/webdriver/#dfn-integer
+pub(crate) fn parse_integer_in<T: TryFrom<i64>>(value: &Value) -> Option<T> {
+    parse_safe_integer(value)
+        .ok()
+        .and_then(|integer| T::try_from(integer).ok())
 }
 
 #[must_use]
@@ -414,7 +407,7 @@ pub(crate) fn validate_proxy_object(value: &Value) -> Result<(), CapabilityError
                 }
             }
             if let Some(val) = obj.get("socksVersion")
-                && val.as_u64().is_none_or(|v| v > 255)
+                && parse_integer_in::<u8>(val).is_none()
             {
                 return Err(CapabilityError::InvalidArgument(
                     "socksVersion must be an integer between 0 and 255".into(),

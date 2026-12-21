@@ -1,0 +1,23 @@
+id: rust-webdriver-integer-through-parse-safe-integer
+valid:
+  - |
+    fn button(item: &Value) -> Option<u32> {
+        crate::session::parse_integer_in(item.get("button")?)
+    }
+  - |
+    fn x(item: &Value) -> Option<f64> {
+        item.get("x").and_then(Value::as_f64)
+    }
+invalid:
+  - |
+    fn button(item: &Value) -> Option<u64> {
+        item.get("button").and_then(Value::as_u64)
+    }
+  - |
+    fn index(id: &Value) -> bool {
+        id.as_u64().is_some()
+    }
+  - |
+    fn delta(value: &Value) -> Option<i64> {
+        value.as_i64()
+    }

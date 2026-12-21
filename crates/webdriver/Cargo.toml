@@ -25,6 +25,7 @@ native = [
 base64 = "0.23"
 bidi-protocol = { workspace = true }
 browser = { workspace = true }
+dom = { workspace = true }
 futures-util = { version = "0.3", optional = true }
 getrandom = "0.4"
 http = { version = "1", optional = true }

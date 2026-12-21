@@ -745,7 +745,7 @@ async fn switch_to_frame(sessions: &Mutex<Sessions>, session: &str, body: &str) 
         reset_current_frame(sessions, session).await;
         return ok(Value::Null);
     }
-    let target_frame = if let Some(index) = id_val.as_u64() {
+    let target_frame = if let Some(index) = crate::session::parse_integer_in::<u64>(id_val) {
         if index > 65_535 {
             return error(400, "invalid argument", "frame index out of range");
         }
@@ -2230,20 +2230,7 @@ fn pointer_common_properties(item: &Map<String, Value>) -> Result<(), String> {
 }
 
 fn action_safe_integer(value: &Value, non_negative: bool) -> bool {
-    if let Some(n) = value.as_i64() {
-        return crate::session::is_safe_i64(n) && (!non_negative || n >= 0);
-    }
-    if let Some(n) = value.as_u64() {
-        return n <= crate::session::MAX_SAFE_INT;
-    }
-    value.as_f64().is_some_and(|n| {
-        n.is_finite()
-            && n.fract() == 0.0
-            && (!non_negative || n >= 0.0)
-            && format!("{n:.0}")
-                .parse::<i64>()
-                .is_ok_and(crate::session::is_safe_i64)
-    })
+    crate::session::parse_safe_integer(value).is_ok_and(|n| !non_negative || n >= 0)
 }
 
 fn action_integer(value: &Value, min: f64, max: f64) -> bool {
@@ -2603,12 +2590,10 @@ fn direct_cookie(cookie: &Value, url: &url::Url) -> Result<DirectCookie, (u16, V
     };
     let expiry = match cookie.get("expiry") {
         Some(expiry) => {
-            let expiry = expiry
-                .as_u64()
-                .ok_or_else(|| invalid("cookie expiry must be a non-negative integer"))?;
-            if expiry > crate::session::MAX_SAFE_INT {
-                return Err(invalid("cookie expiry is out of range"));
-            }
+            // https://w3c.github.io/webdriver/#add-cookie
+            let expiry = crate::session::parse_integer_in::<u64>(expiry).ok_or_else(|| {
+                invalid("cookie expiry must be an integer from 0 to the maximum safe integer")
+            })?;
             Some(
                 UNIX_EPOCH
                     .checked_add(Duration::from_secs(expiry))

@@ -4698,6 +4698,7 @@ dependencies = [
  "base64",
  "bidi-protocol",
  "browser",
+ "dom",
  "futures-util",
  "getrandom",
  "http",
