@@ -75,7 +75,6 @@
       "types": "./dist/wasm/tinybrowser.core3.wasm.d.ts",
       "default": "./dist/wasm/tinybrowser.core3.wasm"
     },
-    "./component.wasm": "./dist/wasm/tinybrowser.component.wasm",
     "./package.json": "./package.json"
   },
   "scripts": {
@@ -87,7 +86,7 @@
     "typecheck": "tsc --noEmit",
     "check": "bun run typecheck && bun run test",
     "check:ci": "tsc -p tsconfig.ci.json && vitest run --config vitest.ci.config.ts",
-    "verify-pack": "node -e \"const { existsSync } = require('node:fs'); const required = ['LICENSE', 'NOTICE', 'CREDITS.md', 'dist/index.js', 'dist/index.d.ts', 'dist/promise/index.js', 'dist/promise/index.d.ts', 'dist/instantiate.d.ts', 'dist/wasm/tinybrowser.js', 'dist/wasm/tinybrowser.core.wasm', 'dist/wasm/tinybrowser.core2.wasm', 'dist/wasm/tinybrowser.core3.wasm', 'dist/wasm/tinybrowser.component.wasm']; const missing = required.filter((file) => !existsSync(file)); if (missing.length > 0) { console.error('verify-pack: missing ' + missing.join(', ')); console.error('verify-pack: run bun run build first'); process.exit(1); }\"",
+    "verify-pack": "node -e \"const { existsSync } = require('node:fs'); const required = ['LICENSE', 'NOTICE', 'CREDITS.md', 'dist/index.js', 'dist/index.d.ts', 'dist/promise/index.js', 'dist/promise/index.d.ts', 'dist/instantiate.d.ts', 'dist/wasm/tinybrowser.js', 'dist/wasm/tinybrowser.core.wasm', 'dist/wasm/tinybrowser.core2.wasm', 'dist/wasm/tinybrowser.core3.wasm']; const missing = required.filter((file) => !existsSync(file)); if (missing.length > 0) { console.error('verify-pack: missing ' + missing.join(', ')); console.error('verify-pack: run bun run build first'); process.exit(1); }\"",
     "prepack": "npm run verify-pack"
   },
   "devDependencies": {

@@ -114,7 +114,7 @@ The app pins the framework version the local host reports:
 
 ```sh
 executor apps framework
-# {"version":"0.0.1-beta.148"}
+# {"version":"0.0.1-beta.155"}
 ```
 
 `package.json` must use that exact `apps` version. The app also depends on

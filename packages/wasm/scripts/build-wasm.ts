@@ -229,7 +229,6 @@ if (!existsSync(componentPath)) {
   const workDir = mkdtempSync(join(tmpdir(), "tinybrowser-wasm-pkg-"));
   try {
     let transpileInput = componentPath;
-    let componentArtifact = componentPath;
     if (!skipOpt && wasmOpt !== undefined) {
       const optimized = join(workDir, "tinybrowser_opt.wasm");
       console.log(`build-wasm: optimizing component with wasm-opt ${optLevel}`);
@@ -251,7 +250,6 @@ if (!existsSync(componentPath)) {
         { stdio: "inherit" },
       );
       transpileInput = optimized;
-      componentArtifact = optimized;
     } else if (!skipOpt) {
       console.warn(
         "build-wasm: wasm-opt is unavailable; shipping the unoptimized component",
@@ -293,7 +291,6 @@ if (!existsSync(componentPath)) {
     }
 
     cpSync(transpiledDir, WASM_DIR, { recursive: true });
-    cpSync(componentArtifact, join(WASM_DIR, "tinybrowser.component.wasm"));
 
     const entryPath = join(WASM_DIR, "tinybrowser.js");
     const entrySource = readFileSync(entryPath, "utf8");
@@ -322,14 +319,11 @@ if (!existsSync(componentPath)) {
 
     const entrySize = statSync(join(WASM_DIR, "tinybrowser.js")).size;
     const coreSize = statSync(join(WASM_DIR, "tinybrowser.core.wasm")).size;
-    const componentSize = statSync(
-      join(WASM_DIR, "tinybrowser.component.wasm"),
-    ).size;
     const auxModules = coreModules.filter(
       (name) => name !== "tinybrowser.core.wasm",
     );
     console.log(
-      `build-wasm: wasm ready (entry ${sizeLabel(entrySize)}, core ${sizeLabel(coreSize)}, component ${sizeLabel(componentSize)}, aux ${auxModules.length})`,
+      `build-wasm: wasm ready (entry ${sizeLabel(entrySize)}, core ${sizeLabel(coreSize)}, aux ${auxModules.length})`,
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });

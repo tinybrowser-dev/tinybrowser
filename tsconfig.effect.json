@@ -3,8 +3,6 @@
     "plugins": [
       {
         "name": "@effect/language-service",
-        // apps@0.0.1-beta.148 (the executor dependency) pins effect 4.1.4
-        "allowedDuplicatedPackages": ["effect"],
         "diagnosticSeverity": {
           "globalTimers": "error",
           "globalTimersInEffect": "error",

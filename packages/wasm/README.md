@@ -663,7 +663,6 @@ message codec from `packages/wasm/src/web-socket-relay.ts`.
 | `@tinybrowser/wasm/instantiate` | generated `instantiate` function |
 | `@tinybrowser/wasm/core.wasm` | main core Wasm module |
 | `@tinybrowser/wasm/core2.wasm`, `core3.wasm` | small companion core modules |
-| `@tinybrowser/wasm/component.wasm` | original component |
 
 The core API is intentionally verbose. A convenience helper that would hide a
 fetch, a global, or a choice about the environment does not belong there.

@@ -400,8 +400,7 @@ jobs:
             dist/wasm/tinybrowser.js \
             dist/wasm/tinybrowser.core.wasm \
             dist/wasm/tinybrowser.core2.wasm \
-            dist/wasm/tinybrowser.core3.wasm \
-            dist/wasm/tinybrowser.component.wasm; do
+            dist/wasm/tinybrowser.core3.wasm; do
             if [[ ! -s "$file" ]]; then
               echo "::error::missing build output $file"
               exit 1
@@ -422,8 +421,7 @@ jobs:
           wasm_tarball=(npm-artifacts/tinybrowser-wasm-*.tgz)
           meta_tarball=(npm-artifacts/tinybrowser-0*.tgz)
           sdk_tarball=(npm-artifacts/tinybrowser-sdk-*.tgz)
-          node_modules/.bin/attw "${wasm_tarball[0]}" --profile esm-only \
-            --exclude-entrypoints ./component.wasm
+          node_modules/.bin/attw "${wasm_tarball[0]}" --profile esm-only
           node_modules/.bin/attw "${meta_tarball[0]}" --profile esm-only
           node_modules/.bin/attw "${sdk_tarball[0]}" --profile esm-only
           node_modules/.bin/publint "${wasm_tarball[0]}"
@@ -556,7 +554,6 @@ jobs:
             package/dist/wasm/tinybrowser.core.wasm \
             package/dist/wasm/tinybrowser.core2.wasm \
             package/dist/wasm/tinybrowser.core3.wasm \
-            package/dist/wasm/tinybrowser.component.wasm \
             package/LICENSE package/NOTICE package/CREDITS.md; do
             if ! grep -qx "$file" pack-contents.txt; then
               echo "::error::$tarball is missing $file"
@@ -828,6 +825,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - uses: oven-sh/setup-bun@v2
       - name: Skip without token
         if: env.EXECUTOR_ACCESS_TOKEN == ''
         run: echo "::notice::EXECUTOR_ACCESS_TOKEN is not set; skipping apps/executor deploy."
@@ -845,6 +843,15 @@ jobs:
           done
           echo "::error::@tinybrowser/wasm@$VERSION did not appear on npm in time"
           exit 1
+      - name: Stage prebundled apps/executor
+        if: env.EXECUTOR_ACCESS_TOKEN != ''
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/executor-build /tmp/executor-stage
+          mkdir -p /tmp/executor-build
+          cp -r apps/executor/. /tmp/executor-build/
+          ( cd /tmp/executor-build && bun install --no-save )
+          bun run /tmp/executor-build/scripts/stage-deploy.ts --out /tmp/executor-stage
       - name: Deploy and publish apps/executor
         if: env.EXECUTOR_ACCESS_TOKEN != ''
         run: |
@@ -864,7 +871,7 @@ jobs:
               --app "$EXECUTOR_APP_ID" \
               --expected "$expected" \
               --message "Release v$VERSION" \
-              --files ./apps/executor \
+              --files /tmp/executor-stage \
               | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).revision.commit"
           )"
           echo "committed apps/executor revision $commit (parent $expected)"
