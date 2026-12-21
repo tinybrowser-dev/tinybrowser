@@ -70,7 +70,7 @@ pub enum Command {
     Screencast(ScreencastCommand),
     Render {
         frame: FrameId,
-        request: renderer::ScreenshotRequest,
+        request: renderer::RenderRequest,
     },
     DocumentGeneration {
         frame: FrameId,

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use browser::{
     Cookie, CookieDomain, DirectCookie, FrameId, GotoOutcome, PromptBehavior, PromptEvent,
-    PromptKind, RemoteValue, SameSite, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
-    ScriptFailure, TabError, TabEvent, TabHandle, TabId,
+    PromptKind, RemoteValue, RenderRequest, SameSite, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, ScriptFailure, TabError, TabEvent, TabHandle, TabId,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -652,11 +652,13 @@ async fn take_screenshot(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         .await
         .unwrap_or(browser::DEFAULT_VIEWPORT);
     let request = ScreenshotRequest {
-        viewport_width: viewport.width,
-        viewport_height: viewport.height,
-        clip: None,
+        render: RenderRequest {
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
+            clip: None,
+            omit_background: false,
+        },
         format: ScreenshotFormat::Png,
-        omit_background: false,
     };
     match snapshot.tab.screenshot(FrameId::MAIN, request).await {
         Ok(png) => ok(json!(crate::session::encode_base64(&png))),
@@ -712,11 +714,13 @@ async fn take_element_screenshot(
         height: h as f32,
     };
     let request = ScreenshotRequest {
-        viewport_width: viewport.width,
-        viewport_height: viewport.height,
-        clip: Some(clip),
+        render: RenderRequest {
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
+            clip: Some(clip),
+            omit_background: false,
+        },
         format: ScreenshotFormat::Png,
-        omit_background: false,
     };
     match snapshot.tab.screenshot(snapshot.frame, request).await {
         Ok(png) => ok(json!(crate::session::encode_base64(&png))),

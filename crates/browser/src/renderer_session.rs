@@ -1711,7 +1711,7 @@ fn screenshot(
     }
 }
 
-fn render(engine: &mut Engine, frame: FrameId, request: &renderer::ScreenshotRequest) -> Handled {
+fn render(engine: &mut Engine, frame: FrameId, request: &renderer::RenderRequest) -> Handled {
     match engine.render_frame(frame, request) {
         Ok(image) => Handled::Render(image),
         Err(error) => Handled::Reply(Reply::Rgba { result: Err(error) }),

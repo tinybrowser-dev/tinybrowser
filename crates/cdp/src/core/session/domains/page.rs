@@ -4,8 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     ExecuteScriptOptions, FrameId, FrameInfo, GotoOutcome, PromptBehavior, PromptBehaviorMap,
-    ScreencastFormat, ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
-    ScriptInstallTiming, TabHandle, TabId,
+    RenderRequest, ScreencastFormat, ScreencastOptions, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, ScriptInstallTiming, TabHandle, TabId,
 };
 use cdp_protocol::dom::Rect;
 use cdp_protocol::network::LoaderId;
@@ -590,11 +590,13 @@ async fn capture_screenshot(
         .screenshot(
             FrameId::MAIN,
             ScreenshotRequest {
-                viewport_width,
-                viewport_height,
-                clip,
+                render: RenderRequest {
+                    viewport_width,
+                    viewport_height,
+                    clip,
+                    omit_background,
+                },
                 format,
-                omit_background,
             },
         )
         .await

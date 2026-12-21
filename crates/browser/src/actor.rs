@@ -4912,11 +4912,10 @@ async fn screencast_frame_ack(tab: &mut Tab, session_id: u64) -> Result<(), TabE
 }
 
 async fn render_frame(tab: &mut Tab, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {
-    let request = renderer::ScreenshotRequest {
+    let request = renderer::RenderRequest {
         viewport_width: tab.viewport.width,
         viewport_height: tab.viewport.height,
         clip: None,
-        format: renderer::ScreenshotFormat::Png,
         omit_background: false,
     };
     tab.renderer_request_rgba(RendererCommand::Render { frame, request })

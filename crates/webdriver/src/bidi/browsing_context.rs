@@ -16,8 +16,8 @@ use bidi_protocol::browsing_context::{
 use bidi_protocol::script::NodeRemoteValue;
 use bidi_protocol::{EmptyResult, ErrorCode, NonEmpty, Nullable};
 use browser::{
-    EmulationUpdate, FrameId, FrameInfo, RemoteValue, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, TabError, TabHandle, TabId, UnloadCheck, UserContextId,
+    EmulationUpdate, FrameId, FrameInfo, RemoteValue, RenderRequest, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, TabError, TabHandle, TabId, UnloadCheck, UserContextId,
 };
 use serde_json::{Value, json};
 
@@ -688,11 +688,13 @@ pub(crate) async fn capture_screenshot(
         .screenshot(
             frame,
             ScreenshotRequest {
-                viewport_width: vw,
-                viewport_height: vh,
-                clip,
+                render: RenderRequest {
+                    viewport_width: vw,
+                    viewport_height: vh,
+                    clip,
+                    omit_background: false,
+                },
                 format,
-                omit_background: false,
             },
         )
         .await
