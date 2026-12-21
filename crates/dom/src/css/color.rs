@@ -66,6 +66,27 @@ pub fn to_bytes([r, g, b, a]: [f32; 4]) -> [u8; 4] {
     [channel(r), channel(g), channel(b), channel(a)]
 }
 
+// https://drafts.csswg.org/css-color-4/#parse-a-css-color-value — parses to sRGB bytes and rejects `currentcolor`.
+#[must_use]
+pub fn parse_rgba(input: &str) -> Option<[u8; 4]> {
+    let url_data = crate::css::url_data();
+    let context = crate::css::parser_context(&url_data);
+    let mut parser = Parser::new(input);
+    let computed = SpecifiedColor::parse_and_compute(&context, &mut parser, None).ok()?;
+    if parser.expect_exhausted().is_err() || computed.is_currentcolor() {
+        return None;
+    }
+    let srgb = computed
+        .resolve_to_absolute(&AbsoluteColor::BLACK)
+        .to_color_space(ColorSpace::Srgb);
+    Some(to_bytes([
+        srgb.components.0,
+        srgb.components.1,
+        srgb.components.2,
+        srgb.alpha,
+    ]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_exact;
@@ -97,5 +118,19 @@ mod tests {
         let red = parse_exact("red", None, &BLACK).unwrap();
         let parsed = parse_exact("currentcolor", None, &red.absolute).unwrap();
         assert_eq!(parsed.bytes, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn parse_rgba_handles_css_color_4_and_rejects_invalid() {
+        use super::parse_rgba;
+        assert_eq!(parse_rgba("red"), Some([255, 0, 0, 255]));
+        assert_eq!(parse_rgba("transparent"), Some([0, 0, 0, 0]));
+        assert_eq!(parse_rgba("#0f8"), Some([0, 255, 136, 255]));
+        assert_eq!(parse_rgba("#00FF8880"), Some([0, 255, 136, 128]));
+        assert_eq!(parse_rgba("rgb(0 0 0 / 50%)"), Some([0, 0, 0, 128]));
+        assert_eq!(parse_rgba("hsl(120 100% 50%)"), Some([0, 255, 0, 255]));
+        assert_eq!(parse_rgba("rgb(1 2,3/4)"), None);
+        assert_eq!(parse_rgba("currentcolor"), None);
+        assert_eq!(parse_rgba("red blue"), None);
     }
 }

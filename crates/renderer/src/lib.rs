@@ -1,3 +1,4 @@
+pub use ::dom::css::color::parse_rgba as parse_css_color;
 pub use ::dom::dom;
 pub use ::dom::{
     DocumentLoadState, INVALID_BASE_URL, Parsed, ReadyState, RedirectGate, ScheduleState, csp, css,

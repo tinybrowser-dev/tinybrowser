@@ -4347,71 +4347,8 @@ fn tab_origin(url: &str) -> Option<String> {
 fn action_color(color: ActionColor) -> Option<[u8; 4]> {
     match color {
         ActionColor::Rgba(color) => Some(color),
-        ActionColor::Css(text) => parse_css_color(&text),
+        ActionColor::Css(text) => renderer::parse_css_color(&text),
     }
-}
-
-// https://developer.chrome.com/docs/extensions/reference/api/action#type-ColorArray — the API accepts a CSS color, and the browser answers with the parsed array.
-fn parse_css_color(text: &str) -> Option<[u8; 4]> {
-    let text = text.trim();
-    if let Some(hex) = text.strip_prefix('#') {
-        let digits: Vec<u8> = hex
-            .chars()
-            .map(|digit| {
-                digit
-                    .to_digit(16)
-                    .and_then(|value| u8::try_from(value).ok())
-            })
-            .collect::<Option<Vec<_>>>()?;
-        return match digits.as_slice() {
-            [r, g, b] => Some([r * 17, g * 17, b * 17, 255]),
-            [r, g, b, a] => Some([r * 17, g * 17, b * 17, a * 17]),
-            [r1, r2, g1, g2, b1, b2] => Some([r1 * 16 + r2, g1 * 16 + g2, b1 * 16 + b2, 255]),
-            [r1, r2, g1, g2, b1, b2, a1, a2] => {
-                Some([r1 * 16 + r2, g1 * 16 + g2, b1 * 16 + b2, a1 * 16 + a2])
-            }
-            _ => None,
-        };
-    }
-    let (name, arguments) = text.split_once('(')?;
-    let arguments = arguments.strip_suffix(')')?;
-    let channels: Vec<f64> = arguments
-        .split([',', '/', ' '])
-        .filter(|part| !part.trim().is_empty())
-        .map(|part| {
-            let part = part.trim();
-            if let Some(percent) = part.strip_suffix('%') {
-                percent.parse::<f64>().ok().map(|value| value * 2.55)
-            } else {
-                part.parse::<f64>().ok()
-            }
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let alpha_channel = |value: Option<&f64>| value.map_or(255, |alpha| channel(alpha * 255.0));
-    match (
-        name.trim().to_ascii_lowercase().as_str(),
-        channels.as_slice(),
-    ) {
-        ("rgb" | "rgba", [red, green, blue]) => {
-            Some([channel(*red), channel(*green), channel(*blue), 255])
-        }
-        ("rgb" | "rgba", [red, green, blue, alpha]) => Some([
-            channel(*red),
-            channel(*green),
-            channel(*blue),
-            alpha_channel(Some(alpha)),
-        ]),
-        _ => None,
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the channel is clamped to the 0..=255 the wire array carries"
-)]
-fn channel(value: f64) -> u8 {
-    value.round().clamp(0.0, 255.0) as u8
 }
 
 fn color_value(color: [u8; 4]) -> StructuredValue {
