@@ -21,13 +21,58 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tower_service::Service;
 use url::Url;
 
-use super::{HopBudget, Transport, WireBody, WireRequest, WireResponse};
+use super::resolve::{HostMap, ResolveFailure};
+use super::{HopBudget, Transport, TrustedCa, WireBody, WireRequest, WireResponse};
 use crate::AddressSpace;
-use crate::config::{Proxy, ProxyRules, SocksProxy, SocksVersion, Target, TrustedCa};
+use crate::config::{
+    Proxy, ProxyConfig, ProxyRules, ResolveRule, SocksProxy, SocksVersion, Target,
+};
 use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::fetch::{classify_ip, unwrap_embedded_ipv4};
 use crate::protocol::HeaderMap;
-use crate::resolve::{HostMap, ResolveFailure};
+
+#[derive(Clone, Default)]
+pub struct NativeOptions {
+    pub proxy: ProxyConfig,
+    // https://w3c.github.io/webdriver-bidi/#user-context-to-accept-insecure-certificates-override-map
+    pub accept_invalid_certs: bool,
+    pub resolve: Vec<ResolveRule>,
+    pub tls_cas: Vec<TrustedCa>,
+}
+
+impl fmt::Debug for NativeOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeOptions")
+            .field("proxy", &self.proxy)
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field("has_resolve", &!self.resolve.is_empty())
+            .field("extra_tls_cas", &self.tls_cas.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[must_use]
+pub fn native_transport(options: &NativeOptions) -> Arc<dyn Transport> {
+    let rules = match &options.proxy {
+        ProxyConfig::None => ProxyRules::default(),
+        ProxyConfig::All(proxy) => ProxyRules::all(proxy.clone()),
+        ProxyConfig::Rules(rules) => ProxyRules::clone(rules),
+    };
+    Arc::new(HttpEngine::new(
+        rules,
+        options.resolve.clone().into(),
+        &options.tls_cas,
+        options.accept_invalid_certs,
+    ))
+}
+
+impl crate::Agent {
+    #[must_use]
+    pub fn new(options: crate::AgentOptions, native: &NativeOptions) -> crate::Agent {
+        let transport = native_transport(native);
+        crate::Agent::with_transport(options, transport)
+    }
+}
 
 const MAX_DIAL_GATES: usize = 4096;
 
@@ -814,12 +859,12 @@ fn closed_before_response(error: &hyper_util::client::legacy::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::resolve::HostMap;
     use super::{
         AddressSpace, Context, GaiResolver, HostResolver, HttpConnector, Name, Poll, Service,
         classify_ip, is_cloud_metadata,
     };
     use crate::config::ResolveRule;
-    use crate::resolve::HostMap;
     #[test]
     fn no_proxy_entries_match_hosts_and_domains() {
         let rules = super::ProxyRules {

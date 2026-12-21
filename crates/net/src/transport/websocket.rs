@@ -19,7 +19,8 @@ use crate::config::{Proxy, SocksProxy, SocksVersion};
 use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::protocol::HeaderMap;
 use crate::websocket::{
-    WireWebSocket, WireWebSocketPayload, WireWebSocketReceived, WireWebSocketRequest,
+    WebSocketConnection, WebSocketFuture, WireWebSocket, WireWebSocketPayload,
+    WireWebSocketReceived, WireWebSocketRequest,
 };
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -92,6 +93,20 @@ impl NativeWebSocket {
         });
         let _result = self.stream.send(Message::Close(frame)).await;
         let _result = self.stream.close(None).await;
+    }
+}
+
+impl WebSocketConnection for NativeWebSocket {
+    fn send(&mut self, payload: WireWebSocketPayload) -> WebSocketFuture<'_, Result<(), NetError>> {
+        Box::pin(Self::send(self, payload))
+    }
+
+    fn next(&mut self) -> WebSocketFuture<'_, Option<Result<WireWebSocketReceived, NetError>>> {
+        Box::pin(Self::next(self))
+    }
+
+    fn close<'a>(&'a mut self, code: u16, reason: &'a str) -> WebSocketFuture<'a, ()> {
+        Box::pin(Self::close(self, code, reason))
     }
 }
 
@@ -226,14 +241,14 @@ impl HttpEngine {
         for (name, value) in response.headers() {
             headers.append_header(name.clone(), value.clone());
         }
-        Ok(WireWebSocket::native(
+        Ok(WireWebSocket::from_connection(
             protocol,
             extensions,
             headers,
-            NativeWebSocket {
+            Box::new(NativeWebSocket {
                 stream,
                 closed: false,
-            },
+            }),
         ))
     }
 

@@ -1,0 +1,63 @@
+id: rust-cfg-allowlist
+valid:
+  - |
+    #[cfg(test)]
+    fn helper() {}
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn works() {}
+    }
+  - |
+    #[derive(Clone, Debug)]
+    struct Plain;
+  - |
+    #[doc(cfg(feature = "x"))]
+    pub fn documented() {}
+  - |
+    #[allow(unexpected_cfgs)]
+    fn allowed() {}
+invalid:
+  - |
+    #[cfg(target_family = "wasm")]
+    fn wasm_only() {}
+  - |
+    #[cfg(not(target_family = "wasm"))]
+    fn native_only() {}
+  - |
+    #[cfg(unix)]
+    fn unix_only() {}
+  - |
+    #[cfg(feature = "x")]
+    mod gated;
+  - |
+    #[cfg(all(test, unix))]
+    fn unix_test() {}
+  - |
+    #[cfg(not(test))]
+    fn prod_only() {}
+  - |
+    #[core::cfg(unix)]
+    fn qualified_cfg() {}
+  - |
+    #![cfg(unix)]
+  - |
+    #![cfg(test)]
+  - |
+    #[cfg_attr(target_family = "wasm", path = "wasm.rs")]
+    mod impl_mod;
+  - |
+    #![cfg_attr(not(test), deny(clippy::panic))]
+  - |
+    fn branch() -> bool {
+        cfg!(target_family = "wasm")
+    }
+  - |
+    fn test_branch() -> bool {
+        cfg!(test)
+    }
+  - |
+    fn qualified_macro() -> bool {
+        core::cfg![unix]
+    }
