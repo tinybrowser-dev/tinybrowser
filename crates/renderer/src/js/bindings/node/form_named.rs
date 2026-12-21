@@ -194,6 +194,7 @@ fn named_value<'js>(ctx: &Ctx<'js>, form: NodeId, name: &str) -> Result<Option<V
             let caller = super::super::world(ctx)?;
             let cached = caller
                 .borrow()
+                .handles
                 .caches
                 .form_named_lists
                 .get(&(form, name.to_owned()))
@@ -207,7 +208,7 @@ fn named_value<'js>(ctx: &Ctx<'js>, form: NodeId, name: &str) -> Result<Option<V
                 crate::js::bridge::object(ctx)?.get("__tbFormRadioNodeList")?;
             let list: Value = function.call((wrap_node(ctx, form)?, name))?;
             let weak = super::super::make_weak(ctx, list.clone())?;
-            caller.borrow_mut().caches.form_named_lists.insert(
+            caller.borrow_mut().handles.caches.form_named_lists.insert(
                 (form, name.to_owned()),
                 rquickjs::Persistent::save(ctx, weak),
             );

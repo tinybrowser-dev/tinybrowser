@@ -2340,6 +2340,7 @@ impl JsRealm {
             if let Ok(ctor) = ctx.globals().get::<_, Object>(name) {
                 world
                     .borrow_mut()
+                    .handles
                     .event_ctors
                     .insert(name.to_owned(), Persistent::save(ctx, ctor));
             }
@@ -4216,10 +4217,11 @@ impl Drop for JsRealm {
         let world = self.world.clone();
         let mut world = world.borrow_mut();
         world.forget_owned_documents();
-        world.clear_listeners();
-        world.release_host_primitives();
+        world.forget_realm_registrations();
+        let handles = std::mem::take(&mut world.handles);
         let context = world.realm_context.take();
         drop(world);
+        drop(handles);
         drop(context);
     }
 }
@@ -4847,7 +4849,7 @@ fn eval_denied_message(violations: &[net::csp::Violation]) -> String {
 // https://tc39.es/ecma262/#sec-eval-x
 fn throw_eval_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     let constructor = bindings::try_world(ctx)
-        .and_then(|world| world.borrow().pristine_eval_error.clone())
+        .and_then(|world| world.borrow().handles.pristine_eval_error.clone())
         .and_then(|saved| saved.restore(ctx).ok());
     let Some(constructor) = constructor else {
         return Exception::throw_internal(ctx, message);

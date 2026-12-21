@@ -332,7 +332,7 @@ pub(crate) fn install_location<'js>(
     world: &Rc<RefCell<World>>,
 ) -> Result<()> {
     let location = build_location(ctx, world)?;
-    world.borrow_mut().location_object = Some(Persistent::save(ctx, location));
+    world.borrow_mut().handles.location_object = Some(Persistent::save(ctx, location));
     let getter_owner = Rc::downgrade(world);
     let setter_owner = Rc::downgrade(world);
     globals.prop(
@@ -342,7 +342,7 @@ pub(crate) fn install_location<'js>(
                 let Some(getter_owner) = getter_owner.upgrade() else {
                     return Err(Exception::throw_internal(&ctx, "location is gone"));
                 };
-                let saved = getter_owner.borrow().location_object.clone();
+                let saved = getter_owner.borrow().handles.location_object.clone();
                 let Some(saved) = saved else {
                     return Err(Exception::throw_internal(&ctx, "location is gone"));
                 };

@@ -294,9 +294,10 @@ pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
             Rc::clone(&world.runtime.registry),
             Rc::clone(&world.runtime.documents),
             world
+                .handles
                 .deliver_mutations_fn
                 .clone()
-                .zip(world.pristine_queue_microtask.clone()),
+                .zip(world.handles.pristine_queue_microtask.clone()),
         )
     };
     {

@@ -41,7 +41,7 @@ pub(crate) fn to_boolean<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<bool
             .is_ok_and(|text| text.is_empty()));
     }
     let world_rc = world(ctx)?;
-    if let Some(boolean) = world_rc.borrow().pristine_boolean.clone() {
+    if let Some(boolean) = world_rc.borrow().handles.pristine_boolean.clone() {
         let boolean: Function = boolean.restore(ctx)?;
         return boolean.call((value.clone(),));
     }

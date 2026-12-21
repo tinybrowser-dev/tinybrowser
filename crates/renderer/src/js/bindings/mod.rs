@@ -507,7 +507,7 @@ impl<'js> rquickjs::FromJs<'js> for WebIdlCodeUnits {
 
 impl<'js> rquickjs::FromJs<'js> for WebIdlUnsignedLong {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let pristine = world(ctx)?.borrow().pristine_number.clone();
+        let pristine = world(ctx)?.borrow().handles.pristine_number.clone();
         if let Some(pristine) = pristine {
             let to_number: Function = pristine.restore(ctx)?;
             let number: f64 = to_number.call((value.clone(),))?;
@@ -1386,19 +1386,19 @@ fn capture_host_primitives<'js>(
     let weak_ref_prototype: Object = weak_ref.get("prototype")?;
     let weak_ref_deref: Function = weak_ref_prototype.get("deref")?;
     let mut world = world.borrow_mut();
-    world.weak_references = Some(WeakReferences {
+    world.handles.weak_references = Some(WeakReferences {
         constructor: Persistent::save(ctx, weak_ref),
         deref: Persistent::save(ctx, weak_ref_deref),
     });
-    world.pristine_number = Some(Persistent::save(ctx, number));
-    world.pristine_boolean = Some(Persistent::save(ctx, boolean));
-    world.pristine_eval_error = Some(Persistent::save(ctx, eval_error));
-    world.pristine_reflect_set = Some(Persistent::save(ctx, reflect_set));
-    world.pristine_queue_microtask = globals
+    world.handles.pristine_number = Some(Persistent::save(ctx, number));
+    world.handles.pristine_boolean = Some(Persistent::save(ctx, boolean));
+    world.handles.pristine_eval_error = Some(Persistent::save(ctx, eval_error));
+    world.handles.pristine_reflect_set = Some(Persistent::save(ctx, reflect_set));
+    world.handles.pristine_queue_microtask = globals
         .get::<_, Function>("queueMicrotask")
         .ok()
         .map(|queue| Persistent::save(ctx, queue));
-    world.deliver_mutations_fn = Some(Persistent::save(ctx, deliver));
+    world.handles.deliver_mutations_fn = Some(Persistent::save(ctx, deliver));
     Ok(())
 }
 
@@ -1845,6 +1845,7 @@ pub(super) fn html_element_interface(local: &str) -> &'static str {
 pub(super) fn make_weak<'js>(ctx: &Ctx<'js>, target: Value<'js>) -> Result<Value<'js>> {
     let ctor = world(ctx)?
         .borrow()
+        .handles
         .weak_references
         .as_ref()
         .ok_or_else(|| Exception::throw_internal(ctx, "weak references are not initialized"))?
@@ -1864,6 +1865,7 @@ pub(super) fn deref_weak<'js>(
         .ok_or_else(|| Exception::throw_type(ctx, "weak wrapper"))?;
     let deref = world(ctx)?
         .borrow()
+        .handles
         .weak_references
         .as_ref()
         .ok_or_else(|| Exception::throw_internal(ctx, "weak references are not initialized"))?

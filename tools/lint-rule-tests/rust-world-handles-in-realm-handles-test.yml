@@ -1,0 +1,19 @@
+id: rust-world-handles-in-realm-handles
+valid:
+  - |
+    pub(crate) struct World {
+        pub(crate) handles: RealmHandles,
+    }
+  - |
+    pub(crate) struct RealmHandles {
+        pub(crate) bridge: Option<Persistent<Object<'static>>>,
+    }
+invalid:
+  - |
+    pub(crate) struct World {
+        pub(crate) bridge: Option<Persistent<Object<'static>>>,
+    }
+  - |
+    pub(crate) struct World {
+        brands: HashMap<String, Persistent<Object<'static>>>,
+    }
