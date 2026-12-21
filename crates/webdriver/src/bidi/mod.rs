@@ -1229,7 +1229,10 @@ async fn handle_message(state: &Arc<BidiState>, raw: &str) -> Value {
             &BidiError::invalid_argument("command must be a JSON object"),
         );
     };
-    let Some(id) = obj.get("id").and_then(Value::as_u64) else {
+    let Some(id) = obj
+        .get("id")
+        .and_then(crate::session::parse_integer_in::<u64>)
+    else {
         return error_response(
             None,
             &BidiError::invalid_argument("command id must be a non-negative integer"),

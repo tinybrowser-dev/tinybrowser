@@ -3790,3 +3790,136 @@ fn bidi_web_extension_reads_a_path_and_rejects_bad_base64() {
         assert_eq!(removed["type"], json!("success"), "{removed}");
     });
 }
+
+// https://w3c.github.io/uievents/#event-type-contextmenu
+// https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
+#[test]
+fn bidi_perform_actions_presses_the_secondary_and_auxiliary_buttons() {
+    let page = "data:text/html,<div id='t' style='position:fixed;left:40px;top:30px;width:20px;height:20px'></div><script>\
+        window.__log = [];\
+        for (const type of ['mousedown', 'mouseup', 'contextmenu']) {\
+          document.body.addEventListener(type, event => {\
+            event.preventDefault();\
+            window.__log.push(type + ':' + event.button);\
+          });\
+        }\
+        </script>";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, page).await;
+        let found = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "document.getElementById('t')",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        let shared_id = found["result"]["sharedId"]
+            .as_str()
+            .expect("sharedId")
+            .to_owned();
+        let mut steps = vec![json!({
+            "type": "pointerMove",
+            "origin": {"type": "element", "element": {"sharedId": shared_id}},
+            "x": 0,
+            "y": 0,
+        })];
+        for button in [2, 3, 4] {
+            steps.push(json!({"type": "pointerDown", "button": button}));
+            steps.push(json!({"type": "pointerUp", "button": button}));
+        }
+        bidi.ok(
+            "input.performActions",
+            json!({
+                "context": context,
+                "actions": [{
+                    "type": "pointer",
+                    "id": "mouse",
+                    "parameters": {"pointerType": "mouse"},
+                    "actions": steps,
+                }],
+            }),
+        )
+        .await;
+        let log = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "window.__log.join('|')",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        assert_eq!(
+            log["result"]["value"],
+            json!(
+                "mousedown:2|contextmenu:2|mouseup:2|mousedown:3|mouseup:3|mousedown:4|mouseup:4"
+            ),
+            "{log}"
+        );
+    });
+}
+
+// https://w3c.github.io/uievents/#event-type-contextmenu
+// https://w3c.github.io/webdriver/#perform-actions
+#[test]
+fn classic_perform_actions_presses_the_secondary_and_auxiliary_buttons() {
+    let html = "<!doctype html><div id='t' style='position:fixed;left:40px;top:30px;width:20px;height:20px'></div><script>\
+        window.__log = [];\
+        for (const type of ['mousedown', 'mouseup', 'contextmenu']) {\
+          document.body.addEventListener(type, event => {\
+            event.preventDefault();\
+            window.__log.push(type + ':' + event.button);\
+          });\
+        }\
+        </script>";
+    let server = TestServer::start(vec![("/page", ok("text/html", html.as_bytes()))], None);
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("http://{}/page", server.address()));
+    let found = request(
+        &addr,
+        "POST",
+        &format!("/session/{id}/element"),
+        Some(r##"{"using":"css selector","value":"#t"}"##),
+    );
+    let element = found["value"].clone();
+    let mut steps =
+        vec![json!({"type": "pointerMove", "duration": 0, "origin": element, "x": 0, "y": 0})];
+    for button in [2.0, 3.0, 4.0] {
+        steps.push(json!({"type": "pointerDown", "button": button}));
+        steps.push(json!({"type": "pointerUp", "button": button}));
+    }
+    let performed = request(
+        &addr,
+        "POST",
+        &format!("/session/{id}/actions"),
+        Some(
+            &json!({"actions": [{
+                "type": "pointer",
+                "id": "mouse",
+                "parameters": {"pointerType": "mouse"},
+                "actions": steps,
+            }]})
+            .to_string(),
+        ),
+    );
+    assert_eq!(performed["value"], Value::Null, "{performed}");
+    let res = request(
+        &addr,
+        "POST",
+        &format!("/session/{id}/execute/sync"),
+        Some(r#"{"script":"return window.__log.join('|')","args":[]}"#),
+    );
+    assert_eq!(
+        res["value"],
+        json!("mousedown:2|contextmenu:2|mouseup:2|mousedown:3|mouseup:3|mousedown:4|mouseup:4"),
+        "{res}"
+    );
+}

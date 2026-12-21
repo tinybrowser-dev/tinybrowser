@@ -118,14 +118,7 @@ fn tick_entries(sources: &[Value], tick: usize) -> (Vec<Value>, f64) {
 }
 
 fn pointer_props(item: &Value) -> PointerActionProps {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "modifier bitmask is a small non-negative integer"
-    )]
-    let modifiers = item
-        .get("modifiers")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32);
+    let modifiers = item_u32(item, "modifiers");
     PointerActionProps {
         width: item.get("width").and_then(Value::as_f64),
         height: item.get("height").and_then(Value::as_f64),
@@ -222,12 +215,9 @@ async fn sleep_until(started: Instant, millis: f64) {
     }
 }
 
+// https://w3c.github.io/webdriver/#dfn-integer — a JSON number with an integral value is an Integer, so `2.0` names button 2.
 fn item_u32(item: &Value, key: &str) -> Option<u32> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "button indices and modifier bitmasks are small non-negative integers"
-    )]
-    item.get(key).and_then(Value::as_u64).map(|v| v as u32)
+    crate::session::parse_integer_in(item.get(key)?)
 }
 
 async fn plan_positioned_action(
@@ -402,12 +392,7 @@ async fn step_moves(
         return Ok(());
     }
     let steps = (longest / MOVE_STEP_MS).ceil().clamp(1.0, MAX_MOVE_STEPS);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "steps is clamped to 1..=MAX_MOVE_STEPS, so the cast is exact"
-    )]
-    let steps = steps as u32;
+    let steps = dom::number::saturating_u32(steps);
     for index in 1..=steps {
         sleep_until(started, longest * f64::from(index) / f64::from(steps)).await;
         let elapsed = millis_since(started);
@@ -495,7 +480,18 @@ mod tests {
     use browser::{InputEvent, PointerActionProps};
     use serde_json::json;
 
-    use super::{PendingKind, PendingMove, move_step, tick_entries};
+    use super::{PendingKind, PendingMove, item_u32, move_step, tick_entries};
+
+    // https://w3c.github.io/webdriver/#dfn-integer
+    #[test]
+    fn an_integral_float_is_an_integer_field() {
+        let item = json!({"button": 2.0, "modifiers": 3, "half": 2.5, "negative": -1});
+        assert_eq!(item_u32(&item, "button"), Some(2));
+        assert_eq!(item_u32(&item, "modifiers"), Some(3));
+        assert_eq!(item_u32(&item, "half"), None);
+        assert_eq!(item_u32(&item, "negative"), None);
+        assert_eq!(item_u32(&item, "missing"), None);
+    }
 
     fn sources() -> Vec<serde_json::Value> {
         vec![

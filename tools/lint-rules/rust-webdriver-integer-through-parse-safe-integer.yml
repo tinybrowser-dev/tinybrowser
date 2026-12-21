@@ -1,0 +1,15 @@
+id: rust-webdriver-integer-through-parse-safe-integer
+language: Rust
+severity: error
+message: A WebDriver Integer is any JSON number with an integral value, and Python clients send `2.0`; `as_u64`/`as_i64` reject it and the value silently falls back.
+note: Read it with `session::parse_safe_integer` or `session::parse_integer_in::<T>`.
+files:
+  - crates/webdriver/**/*.rs
+rule:
+  any:
+    - pattern: $VALUE.as_u64()
+    - pattern: $VALUE.as_i64()
+    - pattern: Value::as_u64
+    - pattern: Value::as_i64
+    - pattern: serde_json::Value::as_u64
+    - pattern: serde_json::Value::as_i64
