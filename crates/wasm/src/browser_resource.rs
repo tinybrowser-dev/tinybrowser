@@ -392,7 +392,11 @@ impl GuestBrowser for BrowserResource {
         if count == 0 {
             return 0;
         }
-        let _ = self.live.handle.register_font(data);
+        let registered = runtime::drive_sync(self.live.handle.register_font(data))
+            .and_then(|result| result.map_err(|error| error.to_string()));
+        if let Err(error) = registered {
+            logging::debug!(target: "wasm::fonts", "font registration skipped: {error}");
+        }
         let added = u32::try_from(count).unwrap_or(u32::MAX);
         self.live.add_font_families(added);
         added

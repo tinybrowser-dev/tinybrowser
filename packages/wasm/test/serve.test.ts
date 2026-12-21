@@ -1,5 +1,6 @@
 import { describe, test, expect } from "vitest";
 
+import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 
 import * as Data from "effect/Data";
@@ -18,6 +19,8 @@ import {
   WebDriverServing,
 } from "../src/serve-webdriver";
 import { serveCdp, serveWebDriver } from "../src/promise/serve";
+import type { GuardRejection } from "../src/serve-request";
+import { loopbackRejection } from "../src/serve-request";
 import { waitUntil } from "./test-support";
 
 const QUIET = { disableLogger: true, disableListenLog: true } as const;
@@ -424,6 +427,33 @@ async function expectConnectionRefused(url: string): Promise<void> {
   );
 }
 
+interface GuardVector {
+  readonly host: string | null;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly expect: "allow" | GuardRejection;
+}
+
+const GUARD_VECTORS: ReadonlyArray<GuardVector> = (
+  JSON.parse(
+    readFileSync(
+      new URL("../../../crates/server/testdata/loopback-guard.json", import.meta.url),
+      "utf8",
+    ),
+  ) as { readonly cases: ReadonlyArray<GuardVector> }
+).cases;
+
+describe("loopbackRejection", () => {
+  test("matches the shared Rust guard vectors", () => {
+    expect(GUARD_VECTORS.length).toBeGreaterThan(0);
+    for (const vector of GUARD_VECTORS) {
+      const headers =
+        vector.host === null ? vector.headers : { ...vector.headers, host: vector.host };
+      const want = vector.expect === "allow" ? null : vector.expect;
+      expect(loopbackRejection("/", headers), JSON.stringify(vector)).toBe(want);
+    }
+  });
+});
+
 describe("layerCdpRoutes", () => {
   test("serves the version, list, alias, and protocol endpoints", async () => {
     const server = await start(layerCdpRoutes(createCdpCore()));
@@ -486,6 +516,7 @@ describe("layerCdpRoutes", () => {
       });
       expect(host.status).toBe(403);
       expect(host.body).toBe("non-loopback Host header rejected");
+      expect(host.headers.get("cache-control")).toBe("no-cache");
 
       const origin = await httpCall(server.url, "/json/version", {
         headers: { origin: "http://evil.example" },

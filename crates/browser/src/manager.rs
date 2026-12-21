@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use rt::JoinHandle;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -42,11 +42,23 @@ pub(crate) enum RendererGroup {
     ServiceWorker,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum SpawnError {
     BudgetExhausted,
     Stopped,
-    Launch(String),
+    Launch(Arc<io::Error>),
+}
+
+impl SpawnError {
+    fn from_spawn(error: io::Error) -> Self {
+        match error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<SpawnError>())
+        {
+            Some(spawn) => spawn.clone(),
+            None => Self::Launch(Arc::new(error)),
+        }
+    }
 }
 
 impl fmt::Display for SpawnError {
@@ -54,12 +66,19 @@ impl fmt::Display for SpawnError {
         match self {
             Self::BudgetExhausted => formatter.write_str("renderer process budget exhausted"),
             Self::Stopped => formatter.write_str("renderer manager stopped"),
-            Self::Launch(message) => formatter.write_str(message),
+            Self::Launch(error) => error.fmt(formatter),
         }
     }
 }
 
-impl std::error::Error for SpawnError {}
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BudgetExhausted | Self::Stopped => None,
+            Self::Launch(error) => Some(error.as_ref()),
+        }
+    }
+}
 
 impl From<SpawnError> for io::Error {
     fn from(error: SpawnError) -> Self {
@@ -77,7 +96,7 @@ fn is_budget_exhausted(error: &io::Error) -> bool {
         .is_some_and(|error| matches!(error, SpawnError::BudgetExhausted))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum RendererState {
     Live,
     Starting,
@@ -95,6 +114,11 @@ enum Spare {
 
 pub(crate) struct RendererProcessManager {
     inner: Arc<ManagerInner>,
+}
+
+enum Acquired {
+    Spawned(Arc<RendererHandle>),
+    Shared(Arc<RendererHandle>),
 }
 
 #[derive(Default)]
@@ -124,7 +148,7 @@ struct ManagerInner {
     identity: net::ValidIdentity,
     clock: rt::Clock,
     sessions: Arc<SessionStorage>,
-    browser: crate::browser::BrowserHandle,
+    browser: crate::browser::BrowserServices,
     tabs: TabRegistry,
     carrier: Arc<dyn RendererCarrier>,
     next: AtomicU64,
@@ -137,7 +161,6 @@ struct ManagerInner {
     spare_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     spare_gen: watch::Sender<u64>,
     fonts: RegisteredFonts,
-    live: Mutex<Vec<Weak<RendererHandle>>>,
     policy: RendererCallPolicy,
 }
 
@@ -162,7 +185,7 @@ impl RendererProcessManager {
 
     pub(crate) fn new(
         sessions: Arc<SessionStorage>,
-        browser: crate::browser::BrowserHandle,
+        browser: crate::browser::BrowserServices,
         tabs: TabRegistry,
         identity: net::ValidIdentity,
         clock: rt::Clock,
@@ -189,7 +212,6 @@ impl RendererProcessManager {
             spare_task: tokio::sync::Mutex::new(None),
             spare_gen,
             fonts: RegisteredFonts::default(),
-            live: Mutex::new(Vec::new()),
             policy,
         });
         rt::spawn(release_loop(Arc::downgrade(&inner), release_rx));
@@ -200,20 +222,15 @@ impl RendererProcessManager {
         fill_spare(&self.inner);
     }
 
-    pub(crate) fn register_font(&self, bytes: Vec<u8>) {
-        let mut live = self
-            .inner
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    pub(crate) async fn register_font(&self, bytes: Vec<u8>) {
+        let state = self.inner.state.lock().await;
         let bytes = self.inner.fonts.register(bytes);
         let notice = HostNotice::RegisterFont {
             bytes: bytes.to_vec(),
         };
-        live.retain(|candidate| match candidate.upgrade() {
-            Some(handle) => handle.notify_lossy(notice.clone()),
-            None => false,
-        });
+        for process in live_processes(&state) {
+            let _delivered = process.notify_lossy(notice.clone());
+        }
     }
 
     pub(crate) async fn ensure_ready(&self) -> Result<(), SpawnError> {
@@ -249,43 +266,7 @@ impl RendererProcessManager {
                 return Err(SpawnError::Stopped);
             }
         }
-        let result = spawn_slot(&self.inner, None).await;
-        let mut shutdown_after = None;
-        let outcome = {
-            let mut state = self.inner.state.lock().await;
-            if matches!(state.spare, Spare::ShuttingDown) {
-                if let Ok(Some(handle)) = result {
-                    shutdown_after = Some(handle);
-                }
-                Err(SpawnError::Stopped)
-            } else {
-                match result {
-                    Ok(Some(spare)) => {
-                        state.spare = Spare::Ready(spare);
-                        Ok(())
-                    }
-                    Ok(None) if has_live_renderer(&state) => {
-                        state.spare = Spare::Empty;
-                        Ok(())
-                    }
-                    Ok(None) => {
-                        state.spare = Spare::Failed(SpawnError::BudgetExhausted);
-                        Err(SpawnError::BudgetExhausted)
-                    }
-                    Err(error) => {
-                        let err = SpawnError::Launch(error.to_string());
-                        state.spare = Spare::Failed(err.clone());
-                        Err(err)
-                    }
-                }
-            }
-        };
-        notify_spare(&self.inner);
-        wake_slot_waiters(&self.inner.slot_released);
-        if let Some(handle) = shutdown_after {
-            handle.shutdown().await;
-        }
-        outcome
+        launch_spare(&self.inner).await
     }
 
     pub(crate) async fn health(&self) -> RendererState {
@@ -388,18 +369,18 @@ impl RendererProcessManager {
             site: site.clone(),
             group,
         };
-        let process = match self.take_spare().await? {
+        let acquired = match self.take_spare().await? {
             Some(spare) => {
-                spare.bind(&lock, &partition, &self.inner.registry)?;
-                spare
+                spare.bind_spare(&partition, &self.inner.registry);
+                Acquired::Shared(spare)
             }
             None => match self.acquire_process(lock.clone(), partition.clone()).await {
-                Ok(process) => process,
+                Ok(acquired) => acquired,
                 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a spare that finished spawning while this page waited for a slot is the budget the page was waiting for, so the page adopts it instead of failing.
                 Err(error) if is_budget_exhausted(&error) => match self.take_spare().await? {
                     Some(spare) => {
-                        spare.bind(&lock, &partition, &self.inner.registry)?;
-                        spare
+                        spare.bind_spare(&partition, &self.inner.registry);
+                        Acquired::Shared(spare)
                     }
                     None => return Err(error),
                 },
@@ -410,6 +391,13 @@ impl RendererProcessManager {
         if matches!(state.spare, Spare::Failed(_)) {
             state.spare = Spare::Empty;
         }
+        let process = match acquired {
+            Acquired::Spawned(process) => {
+                replay_fonts(&self.inner, &process);
+                process
+            }
+            Acquired::Shared(process) => process,
+        };
         let processes = state.locks.entry(lock).or_default();
         if !processes.iter().any(|candidate| {
             candidate
@@ -445,14 +433,14 @@ impl RendererProcessManager {
         &self,
         lock: RendererLock,
         partition: PartitionServices,
-    ) -> io::Result<Arc<RendererHandle>> {
+    ) -> io::Result<Acquired> {
         loop {
             let mut released = self.inner.slot_released.subscribe();
             match spawn_slot(&self.inner, Some((lock.clone(), partition.clone()))).await {
-                Ok(Some(process)) => return Ok(process),
+                Ok(Some(process)) => return Ok(Acquired::Spawned(process)),
                 Ok(None) => {
                     if let Some(process) = self.reusable_process(&lock).await {
-                        return Ok(process);
+                        return Ok(Acquired::Shared(process));
                     }
                     let settling = self.inner.spawning.load(Ordering::Acquire)
                         + self.inner.teardowns.load(Ordering::Acquire);
@@ -474,12 +462,13 @@ impl RendererProcessManager {
                     }
                 }
                 Err(error) => {
+                    let error = SpawnError::from_spawn(error);
                     let mut state = self.inner.state.lock().await;
                     if !matches!(state.spare, Spare::Spawning | Spare::ShuttingDown) {
-                        state.spare = Spare::Failed(SpawnError::Launch(error.to_string()));
+                        state.spare = Spare::Failed(error.clone());
                     }
                     drop(state);
-                    return Err(error);
+                    return Err(error.into());
                 }
             }
         }
@@ -505,28 +494,19 @@ async fn release_loop(
         let Some(inner) = inner.upgrade() else {
             return;
         };
-        let lock = process
-            .lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
         let (shutdown, refill) = {
             let mut state = inner.state.lock().await;
             let shutting_down = matches!(state.spare, Spare::ShuttingDown);
             let mut shutdown = false;
             if process.assignments.load(Ordering::Relaxed) == 0 {
-                if let Some(lock) = &lock
-                    && let Some(processes) = state.locks.get_mut(lock)
-                {
+                state.locks.retain(|_, processes| {
                     processes.retain(|candidate| {
                         candidate
                             .upgrade()
                             .is_some_and(|candidate| !Arc::ptr_eq(&candidate, &process))
                     });
-                    if processes.is_empty() {
-                        state.locks.remove(lock);
-                    }
-                }
+                    !processes.is_empty()
+                });
                 shutdown = true;
             }
             (shutdown, !shutting_down)
@@ -576,28 +556,8 @@ fn fill_spare(inner: &Arc<ManagerInner>) {
                 }
             }
         }
-        let result = spawn_slot(&inner_clone, None).await;
-        let mut shutdown_after = None;
-        {
-            let mut state = inner_clone.state.lock().await;
-            if matches!(state.spare, Spare::ShuttingDown) {
-                if let Ok(Some(handle)) = result {
-                    shutdown_after = Some(handle);
-                }
-            } else {
-                match result {
-                    Ok(Some(spare)) => state.spare = Spare::Ready(spare),
-                    Ok(None) => state.spare = Spare::Empty,
-                    Err(error) => {
-                        state.spare = Spare::Failed(SpawnError::Launch(error.to_string()));
-                    }
-                }
-            }
-        }
-        notify_spare(&inner_clone);
-        wake_slot_waiters(&inner_clone.slot_released);
-        if let Some(handle) = shutdown_after {
-            handle.shutdown().await;
+        if let Err(error) = launch_spare(&inner_clone).await {
+            logging::debug!(target: "browser::renderers", "spare renderer not ready: {error}");
         }
     });
     let track = Arc::clone(inner);
@@ -609,6 +569,72 @@ fn fill_spare(inner: &Arc<ManagerInner>) {
             let _ = previous.await;
         }
     });
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/spare_render_process_host_manager_impl.cc — the spare is one object that moves Empty -> Spawning -> Ready or Failed; this is the only place a spawn result becomes a spare state.
+async fn launch_spare(inner: &Arc<ManagerInner>) -> Result<(), SpawnError> {
+    let result = spawn_slot(inner, None).await;
+    let mut shutdown_after = None;
+    let outcome = {
+        let mut state = inner.state.lock().await;
+        if matches!(state.spare, Spare::ShuttingDown) {
+            if let Ok(Some(handle)) = result {
+                shutdown_after = Some(handle);
+            }
+            Err(SpawnError::Stopped)
+        } else {
+            match result {
+                Ok(Some(spare)) => {
+                    replay_fonts(inner, &spare);
+                    state.spare = Spare::Ready(spare);
+                    Ok(())
+                }
+                Ok(None) if has_live_renderer(&state) => {
+                    state.spare = Spare::Empty;
+                    Ok(())
+                }
+                Ok(None) => {
+                    state.spare = Spare::Failed(SpawnError::BudgetExhausted);
+                    Err(SpawnError::BudgetExhausted)
+                }
+                Err(error) => {
+                    let error = SpawnError::from_spawn(error);
+                    state.spare = Spare::Failed(error.clone());
+                    Err(error)
+                }
+            }
+        }
+    };
+    notify_spare(inner);
+    wake_slot_waiters(&inner.slot_released);
+    if let Some(handle) = shutdown_after {
+        handle.shutdown().await;
+    }
+    outcome
+}
+
+fn replay_fonts(inner: &ManagerInner, process: &RendererHandle) {
+    for bytes in inner.fonts.snapshot() {
+        let _delivered = process.notify_lossy(HostNotice::RegisterFont {
+            bytes: bytes.to_vec(),
+        });
+    }
+}
+
+fn live_processes(state: &ManagerState) -> Vec<Arc<RendererHandle>> {
+    let spare = match &state.spare {
+        Spare::Ready(spare) => Some(Arc::clone(spare)),
+        Spare::Empty | Spare::Spawning | Spare::Failed(_) | Spare::ShuttingDown => None,
+    };
+    spare
+        .into_iter()
+        .chain(
+            state
+                .locks
+                .values()
+                .flat_map(|processes| processes.iter().filter_map(Weak::upgrade)),
+        )
+        .collect()
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a slot whose process is still being acquired settles within the handshake timeout, and at once when its tab closes and cancels the acquisition, so a page may wait for it. A slot held by a live renderer settles only when that renderer's tab closes, which is not something a navigation may block on.
@@ -675,15 +701,6 @@ async fn spawn_slot(
         )
         .await?,
     );
-    let mut live = inner.live.lock().unwrap_or_else(PoisonError::into_inner);
-    for bytes in inner.fonts.snapshot() {
-        let _ = process.notify_lossy(HostNotice::RegisterFont {
-            bytes: bytes.to_vec(),
-        });
-    }
-    live.retain(|candidate| candidate.strong_count() > 0);
-    live.push(Arc::downgrade(&process));
-    drop(live);
     drop(in_flight);
     Ok(Some(process))
 }

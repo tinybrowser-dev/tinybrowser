@@ -120,7 +120,6 @@ pub(crate) struct RendererHandle {
     pub(crate) alive: Arc<AtomicBool>,
     kill: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    pub(crate) lock: Arc<Mutex<Option<RendererLock>>>,
     pub(crate) assignments: AtomicUsize,
     events: Mutex<Option<EventSubscription>>,
     policy: RendererCallPolicy,
@@ -271,41 +270,25 @@ impl RendererHandle {
         }
     }
 
-    pub(crate) fn bind(
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a spare has no lock until a page takes it; the manager's lock map is the only record of the lock it gets.
+    pub(crate) fn bind_spare(
         &self,
-        target: &RendererLock,
         partition: &PartitionServices,
         registry: &Arc<AssignmentRegistry>,
-    ) -> io::Result<()> {
-        let bound_fresh = {
-            let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            match &*lock {
-                Some(existing) if existing != target => {
-                    return Err(io::Error::other("renderer has a different site lock"));
-                }
-                Some(_) => false,
-                None => {
-                    *lock = Some(target.clone());
-                    true
-                }
-            }
-        };
-        if bound_fresh {
-            let subscription =
-                subscribe_renderer_events(partition, &self.client, &self.kill, self.id, registry);
-            *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscription);
-            let detach = attach_service_workers(
-                &partition.service_workers,
-                self.id,
-                &self.client,
-                &self.kill,
-            );
-            self.tasks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(detach);
-        }
-        Ok(())
+    ) {
+        let subscription =
+            subscribe_renderer_events(partition, &self.client, &self.kill, self.id, registry);
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscription);
+        let detach = attach_service_workers(
+            &partition.service_workers,
+            self.id,
+            &self.client,
+            &self.kill,
+        );
+        self.tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(detach);
     }
 
     pub(crate) async fn assign(&self, assignment: RendererAssignmentId) -> Result<(), TabError> {
@@ -559,7 +542,7 @@ struct ServiceContext {
     tabs: TabRegistry,
     sessions: Arc<SessionStorage>,
     kill: watch::Sender<bool>,
-    browser: crate::browser::BrowserHandle,
+    browser: crate::browser::BrowserServices,
     dials: Arc<Mutex<HashMap<RequestId, ActiveDial>>>,
     prompt: Option<Arc<crate::prompt::PromptHandler>>,
     extension_api: Arc<crate::extension::ExtensionApi>,
@@ -753,7 +736,7 @@ struct DialTask {
     cancel: watch::Receiver<bool>,
     registry: Arc<AssignmentRegistry>,
     tabs: TabRegistry,
-    browser: crate::browser::BrowserHandle,
+    browser: crate::browser::BrowserServices,
     site: Site,
     tab_id: Option<TabId>,
 }
@@ -1184,7 +1167,7 @@ fn css_id(extension: ::extensions::ExtensionId, origin: StyleOrigin, parts: &[&s
 }
 
 async fn apply_css(
-    browser: &crate::browser::BrowserHandle,
+    browser: &crate::browser::BrowserServices,
     tab: TabId,
     frames: &[crate::frames::FrameInfo],
     items: &[(u64, String)],
@@ -1550,7 +1533,7 @@ fn message_related(context: &ServiceContext, assignment: &Assignment, target: Ta
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
 fn spawn_window_close(
-    browser: crate::browser::BrowserHandle,
+    browser: crate::browser::BrowserServices,
     tabs: TabRegistry,
     caller: TabId,
     target: TabId,
@@ -3848,7 +3831,7 @@ pub(crate) struct RendererServices {
     pub(crate) identity: net::ValidIdentity,
     pub(crate) clock: rt::Clock,
     pub(crate) sessions: Arc<SessionStorage>,
-    pub(crate) browser: crate::browser::BrowserHandle,
+    pub(crate) browser: crate::browser::BrowserServices,
     pub(crate) registry: Arc<AssignmentRegistry>,
     pub(crate) tabs: TabRegistry,
     pub(crate) carrier: Arc<dyn RendererCarrier>,
@@ -3904,7 +3887,6 @@ pub(crate) async fn spawn_process(
         renderer: id,
         registry: Arc::clone(&registry),
     };
-    let lock = Arc::new(Mutex::new(lock));
     let service_context = ServiceContext {
         responder: server.responder(),
         renderer: id,
@@ -3947,7 +3929,6 @@ pub(crate) async fn spawn_process(
         alive,
         kill,
         tasks: Mutex::new(tasks),
-        lock,
         assignments: AtomicUsize::new(0),
         events: Mutex::new(events),
         policy,

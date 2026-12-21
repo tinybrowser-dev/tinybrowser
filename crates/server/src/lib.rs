@@ -1,3 +1,4 @@
+mod guard;
 pub mod ws;
 
 use std::convert::Infallible;
@@ -21,6 +22,8 @@ use hyper_util::server::conn::auto::Builder;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+
+use crate::guard::LoopbackGuard;
 
 pub type Request = HttpRequest<Incoming>;
 
@@ -136,10 +139,16 @@ async fn connection<S, H, F>(
     F: Future<Output = Response> + Send + 'static,
 {
     let _ = stream.set_nodelay(true);
-    let service = service_fn(move |request| {
+    let service = service_fn(move |request: Request| {
         let state = state.clone();
         let handler = handler.clone();
-        async move { Ok::<_, Infallible>(handler(request, state).await) }
+        async move {
+            let response = match LoopbackGuard::check(&request) {
+                Ok(()) => handler(request, state).await,
+                Err(rejection) => rejection.response(),
+            };
+            Ok::<_, Infallible>(response)
+        }
     });
     let mut auto = Builder::new(TokioExecutor::new());
     auto.http2().enable_connect_protocol();
@@ -153,89 +162,6 @@ async fn connection<S, H, F>(
     }
     conn.as_mut().graceful_shutdown();
     let _drained = conn.as_mut().await;
-}
-
-#[must_use]
-pub fn is_loopback_host(request: &Request) -> bool {
-    let authority = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| request.uri().authority().map(http::uri::Authority::as_str));
-    authority.is_some_and(is_loopback_authority)
-}
-
-fn is_loopback_authority(authority: &str) -> bool {
-    if authority.is_empty() {
-        return false;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, tail)) = rest.split_once(']') else {
-            return false;
-        };
-        if !valid_optional_port(tail) {
-            return false;
-        }
-        return host
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|addr| addr.is_loopback());
-    }
-    let (host, tail) = match authority.split_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if let Some(port) = tail
-        && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return false;
-    }
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|addr| addr.is_loopback())
-}
-
-fn valid_optional_port(tail: &str) -> bool {
-    if tail.is_empty() {
-        return true;
-    }
-    tail.strip_prefix(':')
-        .is_some_and(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-#[must_use]
-pub fn has_origin(request: &Request) -> bool {
-    request.headers().contains_key(header::ORIGIN)
-}
-
-// https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-site-header
-#[must_use]
-pub fn has_browser_fetch_metadata<B>(request: &hyper::Request<B>) -> bool {
-    let headers = request.headers();
-    if headers.contains_key("sec-fetch-user") {
-        return true;
-    }
-    if headers
-        .get("sec-fetch-site")
-        .is_some_and(|value| value.to_str().ok().map(str::trim) != Some("none"))
-    {
-        return true;
-    }
-    if headers.get("sec-fetch-mode").is_some_and(|value| {
-        !matches!(
-            value.to_str().ok().map(str::trim),
-            Some("cors" | "websocket")
-        )
-    }) {
-        return true;
-    }
-    if headers
-        .get("sec-fetch-dest")
-        .is_some_and(|value| value.to_str().ok().map(str::trim) != Some("empty"))
-    {
-        return true;
-    }
-    false
 }
 
 #[must_use]
@@ -324,39 +250,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::time::{Duration, timeout};
 
-    use super::{
-        BodyError, Shutdown, has_browser_fetch_metadata, is_loopback_authority, json,
-        method_not_allowed, read_body, serve, text,
-    };
-
-    #[test]
-    fn loopback_authority_accepts_only_loopback_hosts() {
-        for good in [
-            "127.0.0.1",
-            "127.0.0.1:9222",
-            "127.0.1.1:4444",
-            "[::1]",
-            "[::1]:9222",
-            "localhost",
-            "LOCALHOST:9222",
-        ] {
-            assert!(is_loopback_authority(good), "{good} should be accepted");
-        }
-        for bad in [
-            "",
-            "evil.com",
-            "evil.com:9222",
-            "localhost.evil.com:9222",
-            "127.0.0.1:abc",
-            "127.0.0.1:",
-            "[::1]:",
-            "[2001:db8::1]:9222",
-            "192.168.1.1:9222",
-            "0.0.0.0:9222",
-        ] {
-            assert!(!is_loopback_authority(bad), "{bad} should be rejected");
-        }
-    }
+    use super::{BodyError, Shutdown, json, method_not_allowed, read_body, serve, text};
 
     #[test]
     fn responses_carry_their_content_types() {
@@ -422,7 +316,7 @@ mod tests {
 
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
         stream
-            .write_all(b"GET /probe HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .write_all(b"GET /probe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             .await
             .expect("write");
         let mut response = Vec::new();
@@ -460,7 +354,7 @@ mod tests {
         for _ in 0..super::MAX_CONNECTIONS {
             let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
             stream
-                .write_all(b"GET /held HTTP/1.1\r\nHost: test\r\n\r\n")
+                .write_all(b"GET /held HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
                 .await
                 .expect("write request");
             held.push(stream);
@@ -474,7 +368,7 @@ mod tests {
 
         let mut extra = tokio::net::TcpStream::connect(addr).await.expect("connect");
         extra
-            .write_all(b"GET /extra HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .write_all(b"GET /extra HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             .await
             .expect("write");
         let mut response = Vec::new();
@@ -528,7 +422,7 @@ mod tests {
 
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
         stream
-            .write_all(b"GET /idle HTTP/1.1\r\nHost: test\r\n\r\n")
+            .write_all(b"GET /idle HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .await
             .expect("write");
         let mut response = [0_u8; 128];
@@ -547,56 +441,51 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn browser_fetch_metadata_allows_node_clients_and_blocks_browser_csrf() {
-        let req = |headers: &[(&str, &str)]| {
-            let mut builder = hyper::Request::builder().uri("/status");
-            for (name, value) in headers {
-                builder = builder.header(*name, *value);
+    #[tokio::test]
+    async fn serve_rejects_a_rebound_host_before_the_handler_runs() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let shutdown = Shutdown::new();
+        let (reached, mut handled) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                serve(
+                    &listener,
+                    shutdown,
+                    reached,
+                    |_request, reached| async move {
+                        let _ = reached.send(());
+                        text(StatusCode::OK, "ok")
+                    },
+                )
+                .await
             }
-            builder.body(Full::new(Bytes::new())).expect("request")
-        };
-        assert!(!has_browser_fetch_metadata(&req(&[])));
-        assert!(!has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-mode",
-            "cors"
-        )])));
-        assert!(!has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-mode",
-            "websocket"
-        )])));
-        assert!(!has_browser_fetch_metadata(&req(&[
-            ("sec-fetch-site", "none"),
-            ("sec-fetch-mode", "cors"),
-            ("sec-fetch-dest", "empty"),
-        ])));
-        assert!(has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-site",
-            "cross-site"
-        )])));
-        assert!(has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-site",
-            "same-origin"
-        )])));
-        assert!(has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-site",
-            "same-site"
-        )])));
-        assert!(has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-mode",
-            "no-cors"
-        )])));
-        assert!(has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-mode",
-            "navigate"
-        )])));
-        assert!(has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-dest",
-            "document"
-        )])));
-        assert!(has_browser_fetch_metadata(&req(&[(
-            "sec-fetch-user",
-            "?1"
-        )])));
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(
+                b"GET /json/version HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.expect("read");
+        let response = String::from_utf8(response).expect("utf8");
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        assert!(response.contains("cache-control: no-cache"), "{response}");
+        assert!(
+            response.ends_with("non-loopback Host header rejected"),
+            "{response}"
+        );
+        assert!(handled.try_recv().is_err(), "the handler must not run");
+
+        shutdown.request();
+        let result = timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("server drains")
+            .expect("server task");
+        assert!(result.is_ok());
     }
 }

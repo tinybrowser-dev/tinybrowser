@@ -865,7 +865,7 @@ pub(crate) async fn blank_window(
     Ok(tab)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum Readiness {
     Ready,
     NoRenderer,

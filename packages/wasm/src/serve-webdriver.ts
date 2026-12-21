@@ -17,14 +17,15 @@ import type * as Scope from "effect/Scope";
 import type { TinyBrowser } from "./driver.js";
 import type { WebDriverCoreAdapter } from "./protocol.js";
 import {
+  guardedRoute,
   isJsonContentType,
   isWebSocketUpgrade,
   jsonResponse,
-  protocolRejection,
   requestPath,
   serverAddress,
   textResponse,
 } from "./serve-request.js";
+import type { GuardedHandler } from "./serve-request.js";
 import { closeServeSink, makeServeSink, offerServeFrame, pumpServeSocket } from "./serve-socket.js";
 import type { ServeSink } from "./serve-socket.js";
 import { stepLoop } from "./step-loop.js";
@@ -63,14 +64,6 @@ interface WebDriverRouteState {
   readonly wake: () => void;
 }
 
-type WebDriverHandler = (
-  request: HttpServerRequest.HttpServerRequest,
-) => Effect.Effect<
-  Response.HttpServerResponse,
-  never,
-  HttpServerRequest.HttpServerRequest | HttpRouter.RouteContext | Scope.Scope
->;
-
 function isBodyMethod(method: string): boolean {
   return method === "POST" || method === "PUT" || method === "PATCH";
 }
@@ -91,18 +84,6 @@ function resolveMaxBodyBytes(options: WebDriverRoutesOptions): number {
     throw new RangeError("maxBodyBytes must be a positive integer");
   }
   return value;
-}
-
-function guarded(handler: WebDriverHandler): WebDriverHandler {
-  return (request) => {
-    const rejection = protocolRejection(request);
-    if (rejection !== null) {
-      return Effect.succeed(
-        textResponse(rejection.status, rejection.message, NO_CACHE),
-      );
-    }
-    return handler(request);
-  };
 }
 
 type BodyRead =
@@ -196,7 +177,7 @@ function serveBidi(
   });
 }
 
-function classicHandler(state: WebDriverRouteState): WebDriverHandler {
+function classicHandler(state: WebDriverRouteState): GuardedHandler {
   return (request) => {
     if (isWebSocketUpgrade(request)) {
       return Effect.succeed(
@@ -246,26 +227,22 @@ function classicHandler(state: WebDriverRouteState): WebDriverHandler {
   };
 }
 
-function classicRoute(state: WebDriverRouteState): WebDriverHandler {
-  return guarded(classicHandler(state));
-}
-
-function bidiRoute(state: WebDriverRouteState): WebDriverHandler {
-  return guarded((request) => {
+function bidiRoute(state: WebDriverRouteState): GuardedHandler {
+  return (request) => {
     if (!isWebSocketUpgrade(request)) {
       return classicHandler(state)(request);
     }
     return Effect.flatMap(HttpRouter.params, (params) =>
       serveBidi(state, request, params["sessionId"]),
     );
-  });
+  };
 }
 
 function routes(state: WebDriverRouteState): ReadonlyArray<HttpRouter.Route> {
   return [
-    HttpRouter.route("*", "/session", bidiRoute(state)),
-    HttpRouter.route("*", "/session/:sessionId", bidiRoute(state)),
-    HttpRouter.route("*", "/*", classicRoute(state)),
+    guardedRoute("/session", bidiRoute(state)),
+    guardedRoute("/session/:sessionId", bidiRoute(state)),
+    guardedRoute("/*", classicHandler(state)),
   ];
 }
 

@@ -1440,6 +1440,66 @@ struct ActiveNavigation {
     began: bool,
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentLoad {
+    Loading,
+    Loaded,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+enum Navigation {
+    Idle,
+    Active(Box<ActiveNavigation>),
+    Failed,
+}
+
+impl Navigation {
+    fn active(&self) -> Option<&ActiveNavigation> {
+        match self {
+            Self::Active(navigation) => Some(navigation.as_ref()),
+            Self::Idle | Self::Failed => None,
+        }
+    }
+
+    fn active_mut(&mut self) -> Option<&mut ActiveNavigation> {
+        match self {
+            Self::Active(navigation) => Some(navigation.as_mut()),
+            Self::Idle | Self::Failed => None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed)
+    }
+
+    fn take_active(&mut self) -> Option<ActiveNavigation> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Active(navigation) => Some(*navigation),
+            other @ (Self::Idle | Self::Failed) => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        if self.is_active() {
+            *self = Self::Idle;
+        }
+    }
+
+    fn clear_failure(&mut self) {
+        if self.failed() {
+            *self = Self::Idle;
+        }
+    }
+}
+
 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
 #[derive(Default)]
 struct MainNavigationReports {
@@ -1542,6 +1602,107 @@ struct PendingMount {
     space: MainSpace,
 }
 
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
+enum Binding {
+    Detached { pending: Option<Box<PendingMount>> },
+    Attached(AttachedRenderer),
+    Crashed { pending: Option<Box<PendingMount>> },
+}
+
+struct AttachedRenderer {
+    assignment: Arc<Assignment>,
+    events: mpsc::Receiver<RendererWake>,
+    after_crash: bool,
+}
+
+impl Binding {
+    fn assignment(&self) -> Option<&Arc<Assignment>> {
+        match self {
+            Self::Attached(attached) => Some(&attached.assignment),
+            Self::Detached { .. } | Self::Crashed { .. } => None,
+        }
+    }
+
+    fn is_attached(&self) -> bool {
+        matches!(self, Self::Attached(_))
+    }
+
+    fn site(&self) -> Option<&Site> {
+        self.assignment().map(|assignment| &assignment.site)
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed — the tab stays crashed until a document mounts in a new renderer.
+    fn crashed(&self) -> bool {
+        match self {
+            Self::Crashed { .. } => true,
+            Self::Attached(attached) => attached.after_crash,
+            Self::Detached { .. } => false,
+        }
+    }
+
+    fn events_mut(&mut self) -> Option<&mut mpsc::Receiver<RendererWake>> {
+        match self {
+            Self::Attached(attached) => Some(&mut attached.events),
+            Self::Detached { .. } | Self::Crashed { .. } => None,
+        }
+    }
+
+    fn pending(&self) -> Option<&PendingMount> {
+        match self {
+            Self::Detached { pending } | Self::Crashed { pending } => pending.as_deref(),
+            Self::Attached(_) => None,
+        }
+    }
+
+    fn pending_mut(&mut self) -> Option<&mut PendingMount> {
+        match self {
+            Self::Detached { pending } | Self::Crashed { pending } => pending.as_deref_mut(),
+            Self::Attached(_) => None,
+        }
+    }
+
+    fn take_pending(&mut self) -> Option<Box<PendingMount>> {
+        match self {
+            Self::Detached { pending } | Self::Crashed { pending } => pending.take(),
+            Self::Attached(_) => None,
+        }
+    }
+
+    fn attach(&mut self, assignment: Arc<Assignment>) {
+        let events = assignment.subscribe();
+        let after_crash = self.crashed();
+        *self = Self::Attached(AttachedRenderer {
+            assignment,
+            events,
+            after_crash,
+        });
+    }
+
+    fn detach(&mut self) {
+        if let Self::Attached(attached) = self {
+            *self = if attached.after_crash {
+                Self::Crashed { pending: None }
+            } else {
+                Self::Detached { pending: None }
+            };
+        }
+    }
+
+    fn crash(&mut self) -> bool {
+        let newly = !self.crashed();
+        let pending = self.take_pending();
+        *self = Self::Crashed { pending };
+        newly
+    }
+
+    fn mounted(&mut self) -> bool {
+        match self {
+            Self::Attached(attached) => std::mem::take(&mut attached.after_crash),
+            Self::Detached { .. } | Self::Crashed { .. } => false,
+        }
+    }
+}
+
 struct Tab {
     id: TabId,
     user_context: UserContextId,
@@ -1552,9 +1713,7 @@ struct Tab {
     partition: PartitionServices,
     renderers: Arc<RendererProcessManager>,
     network: TabNetworkHandle,
-    renderer: Option<Arc<Assignment>>,
-    crashed: bool,
-    pending_mount: Option<PendingMount>,
+    binding: Binding,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
     tabs: TabRegistry,
     lifecycle: LifecycleNotifier,
@@ -1568,8 +1727,6 @@ struct Tab {
     popup_sandbox: renderer::SandboxFlags,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     creator_secure_context: Option<bool>,
-    site: Option<Site>,
-    events_rx: Option<mpsc::Receiver<RendererWake>>,
     document_url: Url,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDeviceMetricsOverride — override is tab state and outlives the CDP session, unlike Chromium
     viewport: renderer::Viewport,
@@ -1580,9 +1737,8 @@ struct Tab {
     next_init_script: u64,
     history: SessionHistory,
     traversal: Option<crate::history::EntryId>,
-    document_loaded: bool,
-    navigation_failed: bool,
-    nav: Option<ActiveNavigation>,
+    document: DocumentLoad,
+    navigation: Navigation,
     nav_epoch: u64,
     main_navigation_reports: MainNavigationReports,
     mount_generation: u64,
@@ -1640,9 +1796,9 @@ impl Tab {
             partition,
             renderers,
             network,
-            renderer: None,
-            crashed: false,
-            pending_mount: Some(pending_mount),
+            binding: Binding::Detached {
+                pending: Some(Box::new(pending_mount)),
+            },
             tabs,
             lifecycle,
             prompts: events.prompts,
@@ -1650,8 +1806,6 @@ impl Tab {
             popup_sandbox: tab.popup_sandbox,
             page_state: renderer::PageState::default(),
             creator_secure_context: tab.creator_secure_context,
-            site: None,
-            events_rx: None,
             document_url: net::about_blank(),
             viewport: renderer::DEFAULT_VIEWPORT,
             init_scripts: Vec::new(),
@@ -1659,9 +1813,8 @@ impl Tab {
             next_init_script: 1,
             history: SessionHistory::new(NavigableUrl::about_blank(), initial_name),
             traversal: None,
-            document_loaded: false,
-            navigation_failed: false,
-            nav: None,
+            document: DocumentLoad::Loading,
+            navigation: Navigation::Idle,
             nav_epoch: 0,
             main_navigation_reports: MainNavigationReports::default(),
             mount_generation: 0,
@@ -1694,7 +1847,7 @@ impl Tab {
     async fn load_html(&mut self, html: &str) -> Result<(), TabError> {
         let url = self.document_url.clone();
         let site = Site::for_url(&url)
-            .or_else(|| self.site.clone())
+            .or_else(|| self.binding.site().cloned())
             .unwrap_or_else(|| Site::opaque(self.id));
         let mount = Mount {
             head: ResponseHead {
@@ -1712,16 +1865,16 @@ impl Tab {
             body: html.as_bytes().to_vec(),
         };
         // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — init scripts need the realm now, not on first touch.
-        if self.renderer.is_none()
-            && self.document_url.scheme() == "about"
+        if self.document_url.scheme() == "about"
             && mount.head.init_scripts.is_empty()
+            && let Binding::Detached { pending } | Binding::Crashed { pending } = &mut self.binding
         {
-            self.pending_mount = Some(PendingMount {
+            *pending = Some(Box::new(PendingMount {
                 mount,
                 url,
                 space: MainSpace::Set(net::AddressSpace::Local),
-            });
-            self.document_loaded = true;
+            }));
+            self.document = DocumentLoad::Loaded;
             // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the initial about:blank document of a top-level traversable has no container, so nothing fires DOMContentLoaded or load.
             if !self.history.main_document_is_initial_about_blank() {
                 self.record_event(TabEvent::DomContentLoaded).await;
@@ -1789,9 +1942,9 @@ impl Tab {
                     message: error.to_string(),
                 })?;
         self.cancel_dial();
-        self.nav = None;
+        self.navigation.cancel();
         self.traversal = None;
-        self.navigation_failed = false;
+        self.navigation.clear_failure();
         self.history = history;
         let name = self.tabs.name(self.id);
         self.history.sync_current_name(name.as_ref());
@@ -1823,7 +1976,7 @@ impl Tab {
         tab: renderer::TabState,
     ) -> (Site, Mount) {
         let site = Site::for_url(url)
-            .or_else(|| self.site.clone())
+            .or_else(|| self.binding.site().cloned())
             .unwrap_or_else(|| Site::opaque(self.id));
         let mount = Mount {
             head: ResponseHead {
@@ -1851,9 +2004,9 @@ impl Tab {
         tab: renderer::TabState,
     ) -> Result<(), TabError> {
         self.cancel_dial();
-        self.nav = None;
+        self.navigation.cancel();
         self.traversal = None;
-        self.navigation_failed = false;
+        self.navigation.clear_failure();
         let (site, mount) = match history.as_ref() {
             Some(history) => self.local_mount(history, url.as_url(), &html, tab),
             None => self.local_mount(&self.history, url.as_url(), &html, tab),
@@ -1887,7 +2040,7 @@ impl Tab {
     }
 
     async fn document_title(&mut self, frame: FrameId) -> String {
-        if self.renderer.is_none() {
+        if !self.binding.is_attached() {
             return String::new();
         }
         match execute_script(
@@ -1926,15 +2079,15 @@ impl Tab {
         self.traversal = None;
         self.nav_epoch = self.nav_epoch.saturating_add(1);
         let epoch = self.nav_epoch;
-        self.navigation_failed = false;
-        self.nav = Some(ActiveNavigation {
+        self.navigation.clear_failure();
+        self.navigation = Navigation::Active(Box::new(ActiveNavigation {
             url,
             navigation,
             initiator,
             epoch,
             submitted: false,
             began,
-        });
+        }));
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -1967,7 +2120,7 @@ impl Tab {
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
         }
-        if self.renderer.is_some() && !self.crashed {
+        if self.binding.is_attached() && !self.binding.crashed() {
             let reported = request.initiator.is_some()
                 && self
                     .main_navigation_reports
@@ -1995,7 +2148,9 @@ impl Tab {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     async fn prompt_to_unload(&mut self, frame: FrameId) -> UnloadCheck {
-        if self.renderer.is_none() || self.crashed || self.prompts.active_prompt(self.id).is_some()
+        if !self.binding.is_attached()
+            || self.binding.crashed()
+            || self.prompts.active_prompt(self.id).is_some()
         {
             return UnloadCheck::Continue;
         }
@@ -2025,7 +2180,7 @@ impl Tab {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     fn navigates_to_fragment(&self, url: &NavigableUrl) -> bool {
-        if url.fragment().is_none() || self.renderer.is_none() {
+        if url.fragment().is_none() || !self.binding.is_attached() {
             return false;
         }
         let mut current = self.document_url.clone();
@@ -2043,7 +2198,7 @@ impl Tab {
     }
 
     async fn ensure_renderer(&mut self, site: &Site) -> Result<(), TabError> {
-        if self.renderer.is_some() && self.site.as_ref() == Some(site) {
+        if self.binding.site() == Some(site) {
             return Ok(());
         }
         let handle = self
@@ -2069,9 +2224,7 @@ impl Tab {
                 .and_then(reply_unit)?;
         }
         self.drop_renderer();
-        self.events_rx = Some(handle.subscribe());
-        self.site = Some(site.clone());
-        self.renderer = Some(handle);
+        self.binding.attach(handle);
         Ok(())
     }
 
@@ -2081,21 +2234,16 @@ impl Tab {
         assignment: Arc<Assignment>,
         adoption: RendererAdoption,
     ) -> Option<AdoptedRenderer> {
-        if self.renderer.is_some() {
-            return None;
-        }
-        let pending = self.pending_mount.take()?;
-        self.site = Some(assignment.site.clone());
-        self.events_rx = Some(assignment.subscribe());
+        let pending = self.binding.take_pending()?;
         // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — the renderer that adopted this tab runs its initial document, so it owns that document.
         if let Err(error) = self.tabs.set_main_host(self.id, assignment.id()) {
             logging::debug!(target: "browser::tab", "adopted document host skipped: {error}");
         }
-        self.renderer = Some(assignment);
+        self.binding.attach(assignment);
         self.renderer_mounted();
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#creating-a-new-browsing-context
         if adoption == RendererAdoption::Navigating {
-            self.document_loaded = false;
+            self.document = DocumentLoad::Loading;
         }
         // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
         Some(AdoptedRenderer {
@@ -2108,8 +2256,8 @@ impl Tab {
     // https://wicg.github.io/private-network-access/#integration-with-html
     fn inherited_main_space(&self) -> net::AddressSpace {
         let committed = self.tabs.main_document(self.id).space();
-        self.pending_mount
-            .as_ref()
+        self.binding
+            .pending()
             .map_or(committed, |pending| pending.space.resolve(committed))
     }
 
@@ -2126,11 +2274,10 @@ impl Tab {
         self.ensure_renderer(site).await?;
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
         self.tabs.detach_frames(self.id)?;
-        self.pending_mount = None;
-        self.document_loaded = false;
+        self.document = DocumentLoad::Loading;
         self.mount_generation = self.mount_generation.saturating_add(1);
         let generation = self.mount_generation;
-        let host = self.renderer.as_ref().map(|renderer| renderer.id());
+        let host = self.binding.assignment().map(|renderer| renderer.id());
         self.tabs.commit_main_document(
             self.id,
             url,
@@ -2143,8 +2290,8 @@ impl Tab {
         let previous_dnr = self.network.dnr_take_tab_state();
         self.commit_dnr_document(dnr);
         let result = self
-            .renderer
-            .as_ref()
+            .binding
+            .assignment()
             .ok_or(TabError::ActorStopped)?
             .mount(FrameId::MAIN, generation, mount)
             .await
@@ -2210,11 +2357,10 @@ impl Tab {
                 self.ensure_renderer(site).await?;
                 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
                 self.tabs.detach_frames(self.id)?;
-                self.pending_mount = None;
-                self.document_loaded = false;
+                self.document = DocumentLoad::Loading;
                 self.mount_generation = self.mount_generation.saturating_add(1);
                 let generation = self.mount_generation;
-                let host = self.renderer.as_ref().map(|renderer| renderer.id());
+                let host = self.binding.assignment().map(|renderer| renderer.id());
                 self.tabs.commit_main_document(
                     self.id,
                     url,
@@ -2241,7 +2387,7 @@ impl Tab {
         mount: &Mount,
         body: &mut net::Body,
     ) -> Result<Vec<u8>, TabError> {
-        let renderer = self.renderer.as_ref().ok_or(TabError::ActorStopped)?;
+        let renderer = self.binding.assignment().ok_or(TabError::ActorStopped)?;
         let stream = match renderer
             .start_response(FrameId::MAIN, generation, mount)
             .await
@@ -2298,17 +2444,15 @@ impl Tab {
     }
 
     fn drop_renderer(&mut self) {
-        self.site = None;
-        self.events_rx = None;
         if let Err(error) = self.tabs.clear_frames(self.id) {
             logging::debug!(target: "browser::tab", "frame teardown skipped: {error}");
         }
         self.history.clear_children();
-        self.renderer = None;
+        self.binding.detach();
     }
 
     fn renderer_mounted(&mut self) {
-        if std::mem::take(&mut self.crashed) {
+        if self.binding.mounted() {
             self.lifecycle
                 .notify(BrowserLifecycleEvent::RendererReloadedAfterCrash { tab: self.id });
         }
@@ -2316,8 +2460,7 @@ impl Tab {
 
     async fn mark_crashed(&mut self) {
         self.drop_renderer();
-        if !self.crashed {
-            self.crashed = true;
+        if self.binding.crash() {
             self.lifecycle
                 .notify(BrowserLifecycleEvent::RendererCrashed { tab: self.id });
             self.record_event(TabEvent::Crashed).await;
@@ -2328,10 +2471,10 @@ impl Tab {
         &mut self,
         RemoteWindowMessage { message }: RemoteWindowMessage,
     ) -> Result<(), TabError> {
-        if self.crashed {
+        if self.binding.crashed() {
             return Err(TabError::RendererCrashed);
         }
-        if self.renderer.is_none() {
+        if !self.binding.is_attached() {
             self.mount_virtual().await?;
         }
         let reply = self
@@ -2341,13 +2484,13 @@ impl Tab {
     }
 
     async fn renderer_request(&mut self, command: RendererCommand) -> Result<Reply, TabError> {
-        if self.crashed {
+        if self.binding.crashed() {
             return Err(TabError::RendererCrashed);
         }
-        if self.renderer.is_none() {
+        if !self.binding.is_attached() {
             self.mount_virtual().await?;
         }
-        let Some(renderer) = self.renderer.clone() else {
+        let Some(renderer) = self.binding.assignment().cloned() else {
             return Err(TabError::ActorStopped);
         };
         let result = renderer.request(command).await;
@@ -2369,7 +2512,7 @@ impl Tab {
         &mut self,
         frame: FrameId,
     ) -> Result<renderer::SerializedOrigin, TabError> {
-        if self.renderer.is_none() {
+        if !self.binding.is_attached() {
             return unmounted_document_origin(frame, &self.document_origin, self.popup_sandbox);
         }
         let reply = self
@@ -2379,7 +2522,7 @@ impl Tab {
     }
 
     async fn renderer_document_state(&mut self) -> Option<renderer::DocumentLoadState> {
-        self.renderer.as_ref()?;
+        self.binding.assignment()?;
         let reply = self
             .renderer_request(RendererCommand::DocumentState {
                 frame: FrameId::MAIN,
@@ -2392,13 +2535,13 @@ impl Tab {
         &mut self,
         command: RendererCommand,
     ) -> Result<Vec<u8>, TabError> {
-        if self.crashed {
+        if self.binding.crashed() {
             return Err(TabError::RendererCrashed);
         }
-        if self.renderer.is_none() {
+        if !self.binding.is_attached() {
             self.mount_virtual().await?;
         }
-        let Some(renderer) = self.renderer.clone() else {
+        let Some(renderer) = self.binding.assignment().cloned() else {
             return Err(TabError::ActorStopped);
         };
         let result = renderer.request_bytes(command).await;
@@ -2419,13 +2562,13 @@ impl Tab {
         &mut self,
         command: RendererCommand,
     ) -> Result<crate::wire::RgbaFrame, TabError> {
-        if self.crashed {
+        if self.binding.crashed() {
             return Err(TabError::RendererCrashed);
         }
-        if self.renderer.is_none() {
+        if !self.binding.is_attached() {
             self.mount_virtual().await?;
         }
-        let Some(renderer) = self.renderer.clone() else {
+        let Some(renderer) = self.binding.assignment().cloned() else {
             return Err(TabError::ActorStopped);
         };
         let result = renderer.request_rgba(command).await;
@@ -2443,8 +2586,8 @@ impl Tab {
     }
 
     async fn mount_virtual(&mut self) -> Result<(), TabError> {
-        let pending = self.pending_mount.take();
-        let (mut mount, url, space) = match pending {
+        let pending = self.binding.take_pending();
+        let (mut mount, url, space) = match pending.map(|pending| *pending) {
             Some(pending) => (pending.mount, pending.url, pending.space),
             None => (
                 blank_mount(self.current_tab_state()),
@@ -2456,7 +2599,7 @@ impl Tab {
         mount.head.init_scripts = self.init_scripts_for_mount();
         mount.head.bindings = self.bindings_for_mount();
         let site = Site::for_url(&url)
-            .or_else(|| self.site.clone())
+            .or_else(|| self.binding.site().cloned())
             .unwrap_or_else(|| Site::opaque(self.id));
         self.mount(&site, &url, space, mount, None, MountCommit::Silent)
             .await
@@ -2465,7 +2608,7 @@ impl Tab {
     // https://fetch.spec.whatwg.org/#data-url-processor
     // https://w3c.github.io/FileAPI/#blob-url-resolve
     fn take_data_navigation(&mut self) -> Option<(NavigableUrl, bool)> {
-        let local = self.nav.as_ref().is_some_and(|nav| {
+        let local = self.navigation.active().is_some_and(|nav| {
             !nav.submitted
                 && (matches!(nav.url.scheme(), "data" | "blob")
                     || (nav.url.scheme() == "about" && nav.url.path() == "blank"))
@@ -2473,7 +2616,9 @@ impl Tab {
         if !local {
             return None;
         }
-        self.nav.take().map(|nav| (nav.url, nav.began))
+        self.navigation
+            .take_active()
+            .map(|nav| (nav.url, nav.began))
     }
 
     async fn run_data_navigation(&mut self, url: NavigableUrl, began: bool) {
@@ -2486,7 +2631,7 @@ impl Tab {
         }
         let mounted = self.commit_data_navigation(url).await;
         if mounted {
-            self.navigation_failed = false;
+            self.navigation.clear_failure();
         }
         self.record_event(if mounted {
             TabEvent::Navigated
@@ -2520,7 +2665,7 @@ impl Tab {
 
     async fn commit_data_navigation(&mut self, url: NavigableUrl) -> bool {
         let Some((content_type, body, blob_origin)) = self.decode_local_navigation(&url) else {
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return false;
         };
         let site = if self.popup_sandbox.origin_is_opaque() {
@@ -2552,7 +2697,7 @@ impl Tab {
             .reset_main_sandbox(self.id, renderer::SandboxFlags::empty())
         {
             logging::debug!(target: "browser::tab", "sandbox reset skipped: {error}");
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return false;
         }
         self.sync_outgoing_name();
@@ -2563,7 +2708,7 @@ impl Tab {
             if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
                 logging::debug!(target: "browser::tab", "sandbox restore skipped: {error}");
             }
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return false;
         }
         let names = match self.tabs.commit_name(self.id, state.name.as_ref()) {
@@ -2574,7 +2719,7 @@ impl Tab {
                     "name commit failed for tab {}: {error}",
                     self.id
                 );
-                self.navigation_failed = true;
+                self.navigation = Navigation::Failed;
                 return false;
             }
         };
@@ -2613,14 +2758,14 @@ impl Tab {
                 "local navigation mount failed for {}: {error}",
                 log_url(&document_url)
             );
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return false;
         }
         names.accept();
         self.history = history;
         if let Err(error) = self.advance_document_url(document_url.into_url()) {
             logging::debug!(target: "browser::tab", "document advance skipped: {error}");
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return false;
         }
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline
@@ -2739,7 +2884,7 @@ impl Tab {
         url: NavigableUrl,
         outgoing_name: Option<&renderer::ContextName>,
     ) {
-        if !site_allows_main_url(self.site.as_ref(), url.as_url()) {
+        if !site_allows_main_url(self.binding.site(), url.as_url()) {
             return;
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -2755,8 +2900,8 @@ impl Tab {
             logging::debug!(target: "browser::tab", "document advance skipped: {error}");
             return;
         }
-        self.document_loaded = false;
-        self.navigation_failed = false;
+        self.document = DocumentLoad::Loading;
+        self.navigation.clear_failure();
         let url = self.document_url.clone();
         self.record_commit(&url).await;
         self.sync_histories().await;
@@ -2776,7 +2921,7 @@ impl Tab {
     }
 
     async fn launch_navigation(&mut self) {
-        let Some(nav) = self.nav.as_ref() else {
+        let Some(nav) = self.navigation.active() else {
             return;
         };
         if nav.submitted {
@@ -2799,7 +2944,7 @@ impl Tab {
         );
         self.dial_cancel = Some(cancel);
         self.dial_guard = Some(guard);
-        if let Some(nav) = self.nav.as_mut() {
+        if let Some(nav) = self.navigation.active_mut() {
             nav.submitted = true;
             nav.began = true;
         }
@@ -2831,15 +2976,21 @@ impl Tab {
     }
 
     async fn handle_navigation(&mut self, epoch: u64, result: Result<NavOutcome, DialFailure>) {
-        let active = self.nav.as_ref().is_some_and(|nav| nav.epoch == epoch);
+        let active = self
+            .navigation
+            .active()
+            .is_some_and(|nav| nav.epoch == epoch);
         if !active {
             return;
         }
-        let url = self.nav.as_ref().map(|nav| nav.url.as_url().clone());
-        let initiator = self.nav.as_ref().and_then(|nav| nav.initiator.clone());
+        let url = self.navigation.active().map(|nav| nav.url.as_url().clone());
+        let initiator = self
+            .navigation
+            .active()
+            .and_then(|nav| nav.initiator.clone());
         self.dial_cancel = None;
         self.dial_guard = None;
-        self.nav = None;
+        self.navigation.cancel();
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry — a response with an attachment disposition is handed to the download path.
         let result = match result {
             Ok(outcome) if download::is_attachment(&outcome.headers) => {
@@ -2859,7 +3010,7 @@ impl Tab {
                             "net::ERR_ABORTED",
                         );
                     }
-                    self.navigation_failed = true;
+                    self.navigation = Navigation::Failed;
                     self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
                         .await;
                     return;
@@ -2869,7 +3020,7 @@ impl Tab {
             }
             other => other,
         };
-        self.document_loaded = false;
+        self.document = DocumentLoad::Loading;
         match result {
             Ok(mut outcome) => {
                 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
@@ -2902,7 +3053,7 @@ impl Tab {
                     .response_completed(req_meta, &resp_meta, 0);
             }
             self.traversal = None;
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
                 .await;
             return;
@@ -2977,7 +3128,7 @@ impl Tab {
         } else {
             NavigationFailure::Failed
         };
-        self.navigation_failed = true;
+        self.navigation = Navigation::Failed;
         self.record_event(TabEvent::NavigationFailed(reason)).await;
         if !matches!(failure, DialFailure::Cancelled) {
             self.commit_error_document(url, failure).await;
@@ -2992,7 +3143,7 @@ impl Tab {
         }
         let final_url = outcome.head.url.clone();
         let Some(navigable) = NavigableUrl::from_url(final_url.clone()).ok() else {
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return None;
         };
         // https://wicg.github.io/private-network-access/#integration-with-html
@@ -3003,7 +3154,7 @@ impl Tab {
         let previous_csp = self.tabs.main_csp(self.id);
         if let Err(error) = self.tabs.reset_main_sandbox(self.id, csp) {
             logging::debug!(target: "browser::tab", "sandbox reset skipped: {error}");
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return None;
         }
         self.sync_outgoing_name();
@@ -3019,7 +3170,7 @@ impl Tab {
                 "navigation rejected by history for {}",
                 log_url(&final_url)
             );
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return None;
         }
         let head = ResponseHead {
@@ -3037,7 +3188,7 @@ impl Tab {
                     "name commit failed for tab {}: {error}",
                     self.id
                 );
-                self.navigation_failed = true;
+                self.navigation = Navigation::Failed;
                 return None;
             }
         };
@@ -3069,7 +3220,7 @@ impl Tab {
                 );
                 self.committed_at_open = None;
                 self.prompts.release_prompt_events(self.id);
-                self.navigation_failed = true;
+                self.navigation = Navigation::Failed;
                 return None;
             }
         };
@@ -3077,7 +3228,7 @@ impl Tab {
         self.history = history;
         if let Err(error) = self.advance_document_url(final_url) {
             logging::debug!(target: "browser::tab", "document advance skipped: {error}");
-            self.navigation_failed = true;
+            self.navigation = Navigation::Failed;
             return None;
         }
         let title = self.document_title(FrameId::MAIN).await;
@@ -3251,7 +3402,7 @@ impl Tab {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     async fn handle_main_navigation_started(&mut self, frame: FrameId, url: &str) {
-        let Some(url) = main_navigation_claim(self.site.as_ref(), frame, url) else {
+        let Some(url) = main_navigation_claim(self.binding.site(), frame, url) else {
             return;
         };
         let url = url.to_string();
@@ -3585,8 +3736,8 @@ impl Tab {
         }
         self.main_navigation_reports.clear();
         self.cancel_dial();
-        if self.nav.take().is_some() {
-            self.navigation_failed = true;
+        if self.navigation.take_active().is_some() {
+            self.navigation = Navigation::Failed;
             self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
                 .await;
         }
@@ -3602,14 +3753,14 @@ impl Tab {
             return;
         }
         let expected = self
-            .nav
-            .as_ref()
+            .navigation
+            .active()
             .map_or_else(|| self.document_url.clone(), |nav| nav.url.as_url().clone());
         let Some(state) = self.renderer_document_state().await else {
             return;
         };
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, and the load handler that starts one runs after the renderer reported the document complete, so the reported URL may already carry a fragment the browser has not recorded.
-        let matches = if self.nav.is_some() {
+        let matches = if self.navigation.is_active() {
             state.url == expected.as_str()
         } else {
             same_document(&expected, &state.url)
@@ -3617,7 +3768,7 @@ impl Tab {
         if state.ready_state != renderer::ReadyState::Complete || !matches {
             return;
         }
-        self.document_loaded = true;
+        self.document = DocumentLoad::Loaded;
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the initial about:blank document of a top-level traversable has no container, so nothing fires load.
         if self.history.main_document_is_initial_about_blank() {
             return;
@@ -3739,7 +3890,7 @@ impl Tab {
     }
 
     async fn sync_histories(&mut self) {
-        if self.renderer.is_none() {
+        if !self.binding.is_attached() {
             return;
         }
         let evicted = self.history.take_evicted();
@@ -4066,7 +4217,8 @@ impl Tab {
     }
 
     fn waiting_for_load(&self) -> bool {
-        self.nav.is_some() || (!self.document_loaded && !self.navigation_failed)
+        self.navigation.is_active()
+            || (self.document == DocumentLoad::Loading && !self.navigation.failed())
     }
 
     fn stop_renderer(&mut self) {
@@ -4288,7 +4440,7 @@ async fn coordinator_loop(
         let deadline = next_waiter_deadline(&waiters);
         let wake = {
             let dial_rx = &mut tab.dial_rx;
-            let events_rx = &mut tab.events_rx;
+            let events_rx = tab.binding.events_mut();
             tokio::select! {
                 command = server.recv() => Wake::Command(command),
                 navigation = dial_rx.recv() => Wake::Navigation(Box::new(navigation)),
@@ -4342,7 +4494,7 @@ async fn coordinator_loop(
 }
 
 async fn next_renderer_event(
-    events: &mut Option<mpsc::Receiver<RendererWake>>,
+    events: Option<&mut mpsc::Receiver<RendererWake>>,
 ) -> Option<RendererWake> {
     match events {
         Some(receiver) => receiver.recv().await,
@@ -4418,9 +4570,9 @@ async fn handle_renderer_wake(
             tab.mark_crashed().await;
             if loading {
                 tab.cancel_dial();
-                tab.nav = None;
+                tab.navigation.cancel();
                 tab.traversal = None;
-                tab.navigation_failed = true;
+                tab.navigation = Navigation::Failed;
                 tab.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
                     .await;
             }
@@ -4432,7 +4584,7 @@ async fn handle_renderer_wake(
 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — drain already-queued renderer wakes before replying so TabEvents precede the command ack.
 async fn drain_renderer_events(tab: &mut Tab, server: &TabServer, waiters: &mut Vec<Waiter>) {
     for _ in 0..EVENT_SUBSCRIBER_CAPACITY {
-        let next = match tab.events_rx.as_mut() {
+        let next = match tab.binding.events_mut() {
             Some(receiver) => match receiver.try_recv() {
                 Ok(wake) => Some(Some(wake)),
                 Err(mpsc::error::TryRecvError::Empty) => None,
@@ -4648,7 +4800,7 @@ impl InspectionCommand {
                 let _result = reply.send(result);
             }
             Self::IsCrashed { reply } => {
-                let _result = reply.send(Ok(tab.crashed));
+                let _result = reply.send(Ok(tab.binding.crashed()));
             }
             Self::Reload { frame, reply } => {
                 let result = tab.reload_frame(frame).await;
@@ -4664,8 +4816,8 @@ impl InspectionCommand {
             }
             Self::StopLoading { reply } => {
                 tab.cancel_dial();
-                tab.nav = None;
-                if tab.renderer.is_some() {
+                tab.navigation.cancel();
+                if tab.binding.is_attached() {
                     let _result = tab
                         .renderer_request(RendererCommand::StopLoading {
                             frame: FrameId::MAIN,
@@ -4685,7 +4837,7 @@ impl InspectionCommand {
                 let _result = reply.send(result);
             }
             Self::LastNavigationFailed { reply } => {
-                let _result = reply.send(Ok(tab.navigation_failed));
+                let _result = reply.send(Ok(tab.navigation.failed()));
             }
         }
     }
@@ -4754,7 +4906,7 @@ async fn mount_init_script(
     id: u64,
     source: renderer::ScriptSource,
 ) -> Result<(), TabError> {
-    if tab.renderer.is_none() {
+    if !tab.binding.is_attached() {
         return Ok(());
     }
     tab.renderer_request(RendererCommand::AddInitScript {
@@ -4774,7 +4926,7 @@ async fn add_init_script(
     let id = tab.next_init_script;
     tab.next_init_script = tab.next_init_script.wrapping_add(1);
     tab.init_scripts.push((id, source.clone()));
-    if tab.renderer.is_some() {
+    if tab.binding.is_attached() {
         tab.renderer_request(RendererCommand::AddInitScript {
             id,
             source: Box::new(source),
@@ -4790,7 +4942,7 @@ async fn add_init_script(
 
 async fn remove_init_script(tab: &mut Tab, id: u64) -> Result<(), TabError> {
     tab.init_scripts.retain(|(script_id, _)| *script_id != id);
-    if tab.renderer.is_some() {
+    if tab.binding.is_attached() {
         tab.renderer_request(RendererCommand::RemoveInitScript { id })
             .await
             .and_then(reply_unit)
@@ -4808,13 +4960,13 @@ async fn add_binding(
     if !tab.bindings.contains(&name) {
         tab.bindings.push(name.clone());
     }
-    if timing == ScriptInstallTiming::AlsoCurrentDocument && tab.crashed {
+    if timing == ScriptInstallTiming::AlsoCurrentDocument && tab.binding.crashed() {
         return Err(TabError::RendererCrashed);
     }
-    if timing == ScriptInstallTiming::AlsoCurrentDocument && tab.renderer.is_none() {
+    if timing == ScriptInstallTiming::AlsoCurrentDocument && !tab.binding.is_attached() {
         tab.mount_virtual().await?;
     }
-    if tab.renderer.is_some() {
+    if tab.binding.is_attached() {
         tab.renderer_request(RendererCommand::AddBinding { name, timing })
             .await
             .and_then(reply_unit)
@@ -4846,7 +4998,7 @@ async fn set_identity(tab: &mut Tab, identity: Option<net::ValidIdentity>) -> Re
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
 async fn sync_identity(tab: &mut Tab) -> Result<(), TabError> {
     let effective = tab.network.identity();
-    if tab.renderer.is_some() {
+    if tab.binding.is_attached() {
         tab.renderer_request(RendererCommand::SetIdentity {
             identity: Box::new(effective),
         })
@@ -4859,10 +5011,10 @@ async fn sync_identity(tab: &mut Tab) -> Result<(), TabError> {
 // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
 async fn sync_emulation(tab: &mut Tab) -> Result<(), TabError> {
     let emulation = tab.emulation();
-    if let Some(mount) = tab.pending_mount.as_mut() {
+    if let Some(mount) = tab.binding.pending_mut() {
         mount.mount.tab.emulation.clone_from(&emulation);
     }
-    if tab.renderer.is_some() {
+    if tab.binding.is_attached() {
         tab.renderer_request(RendererCommand::SetEmulation {
             emulation: Box::new(emulation),
         })
@@ -4875,10 +5027,10 @@ async fn sync_emulation(tab: &mut Tab) -> Result<(), TabError> {
 // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
 async fn set_page_state(tab: &mut Tab, state: renderer::PageState) -> Result<(), TabError> {
     tab.page_state = state;
-    if let Some(mount) = tab.pending_mount.as_mut() {
+    if let Some(mount) = tab.binding.pending_mut() {
         mount.mount.tab.page = state;
     }
-    if tab.renderer.is_some() {
+    if tab.binding.is_attached() {
         tab.renderer_request(RendererCommand::SetPageState { state })
             .await
             .and_then(reply_unit)?;
@@ -4897,10 +5049,10 @@ async fn set_time_zone(
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
 async fn sync_time_zone(tab: &mut Tab) -> Result<(), TabError> {
     let time_zone = tab.time_zone();
-    if let Some(pending) = tab.pending_mount.as_mut() {
+    if let Some(pending) = tab.binding.pending_mut() {
         pending.mount.tab.time_zone.clone_from(&time_zone);
     }
-    if tab.renderer.is_some() {
+    if tab.binding.is_attached() {
         let time_zone = time_zone.map_or(Override::Clear, Override::Set);
         tab.renderer_request(RendererCommand::SetTimeZone { time_zone })
             .await
@@ -4981,7 +5133,7 @@ async fn serve_document_generation(tab: &mut Tab, frame: FrameId, reply: ReplySe
 
 // https://tc39.es/ecma262/#sec-math.random
 async fn reseed_random(tab: &mut Tab, seed: u64) -> Result<(), TabError> {
-    if tab.renderer.is_none() {
+    if !tab.binding.is_attached() {
         return Ok(());
     }
     tab.renderer_request(RendererCommand::ReseedRandom { seed })
@@ -4992,7 +5144,7 @@ async fn reseed_random(tab: &mut Tab, seed: u64) -> Result<(), TabError> {
 async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker starting in another renderer is work this tab's paused-clock host must not skip past, so it reports as worker activity.
     let pending = tab.partition.service_workers.has_pending_work();
-    if tab.renderer.is_none() {
+    if !tab.binding.is_attached() {
         answer(
             reply,
             Ok(renderer::ScheduleState {
@@ -5129,7 +5281,7 @@ async fn fail_waiters(
     error: &TabError,
 ) {
     for waiter in waiters.drain(..) {
-        if tab.renderer.is_some()
+        if tab.binding.is_attached()
             && let Some(id) = waiter.renderer_waiter()
         {
             let _result = tab

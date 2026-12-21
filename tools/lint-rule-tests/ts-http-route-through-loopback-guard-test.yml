@@ -1,0 +1,13 @@
+id: ts-http-route-through-loopback-guard
+valid:
+  - |
+    const route = guardedRoute("/session", bidiRoute(state));
+  - |
+    yield* router.addAll(routes(state));
+invalid:
+  - |
+    const route = HttpRouter.route("*", "/json", endpoint(state));
+  - |
+    const route = HttpRouter.route("GET", "/status", () => Effect.succeed(Response.empty()));
+  - |
+    const layer = HttpRouter.add("GET", "/status", handler);
