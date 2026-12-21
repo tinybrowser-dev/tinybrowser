@@ -480,10 +480,7 @@ pub(crate) async fn perform(
 }
 
 // https://w3c.github.io/webdriver/#release-actions
-pub(crate) async fn release(
-    target: &Target<'_>,
-    states: &InputStates,
-) -> Result<(), ActionError> {
+pub(crate) async fn release(target: &Target<'_>, states: &InputStates) -> Result<(), ActionError> {
     // https://w3c.github.io/webdriver/#dfn-wait-for-an-action-queue-token
     let tab = target.tab.id();
     let queue = states.queue(tab);
