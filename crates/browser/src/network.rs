@@ -2498,6 +2498,7 @@ struct NavResponse {
     head: renderer::ResponseHead,
     final_url: Url,
     address_space: net::AddressSpace,
+    referrer: Option<Url>,
 }
 
 impl NavResponse {
@@ -2507,14 +2508,16 @@ impl NavResponse {
         let status_text = net_head.status_text().to_owned();
         let headers = net_head.headers().to_vec();
         let address_space = net_head.address_space();
+        let referrer = response.referrer().cloned();
         let (status, final_url, content_type, http_headers) = net_head.into_http_parts();
-        let head = renderer::ResponseHead::http(
+        let mut head = renderer::ResponseHead::http(
             status,
             final_url.clone(),
             content_type,
             &http_headers,
             address_space,
         );
+        head.referrer.clone_from(&referrer);
         Self {
             status,
             status_text,
@@ -2522,6 +2525,7 @@ impl NavResponse {
             head,
             final_url,
             address_space,
+            referrer,
         }
     }
 
@@ -2551,13 +2555,15 @@ impl NavResponse {
         if let Some(next) = headers {
             self.headers = next;
         }
-        self.head = renderer::ResponseHead::http(
+        let mut head = renderer::ResponseHead::http(
             self.status,
             self.final_url.clone(),
             net::combined_header_in(&self.headers, "content-type"),
             &self.headers,
             self.address_space,
         );
+        head.referrer.clone_from(&self.referrer);
+        self.head = head;
     }
 }
 
