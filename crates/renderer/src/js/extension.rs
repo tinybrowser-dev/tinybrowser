@@ -39,11 +39,14 @@ pub(crate) fn install(
         host.set("__tbExtensionId", extension.to_string())?;
         host.set("__tbContentScript", true)?;
     }
-    let call_world = Rc::clone(world);
+    let call_world = Rc::downgrade(world);
     host.set(
         "__tbExtensionCall",
         Func::from(
             move |ctx: Ctx<'_>, namespace: String, method: String, args: String| {
+                let Some(call_world) = call_world.upgrade() else {
+                    return Err(Exception::throw_internal(&ctx, "realm destroyed"));
+                };
                 let args = parse_args(&ctx, &args)?;
                 let call = parse_call(&ctx, &namespace, &method, &args)?;
                 let frame = call_world.borrow().frame();

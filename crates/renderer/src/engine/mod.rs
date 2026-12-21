@@ -5940,6 +5940,20 @@ mod messaging_tests {
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
     #[test]
+    fn dropping_the_engine_without_release_frees_every_realm_world() {
+        let mut engine = engine();
+        mount_with_isolated_world(&mut engine, "https://example.test/drop");
+        let worlds = worlds(&engine);
+        assert_eq!(worlds.len(), 2, "the main and the isolated world");
+        drop(engine);
+        assert!(
+            worlds.iter().all(|world| world.strong_count() == 0),
+            "dropping a tab without explicit release must not leak its worlds"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+    #[test]
     fn releasing_the_engine_frees_a_world_whose_page_holds_callbacks() {
         let pages = [
             ("animation frame", "requestAnimationFrame(() => {});"),

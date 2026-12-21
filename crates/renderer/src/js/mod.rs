@@ -2306,7 +2306,7 @@ impl JsRealm {
         world: &Rc<RefCell<World>>,
     ) -> rquickjs::Result<()> {
         let loaded = Rc::new(Cell::new(false));
-        let extra_world = Rc::clone(world);
+        let extra_world = Rc::downgrade(world);
         let ensure_loaded = Rc::clone(&loaded);
         bridge::object(ctx)?.set(
             "__tbEnsureIsolatedExtras",
@@ -2314,6 +2314,9 @@ impl JsRealm {
                 if ensure_loaded.replace(true) {
                     return Ok(());
                 }
+                let Some(extra_world) = extra_world.upgrade() else {
+                    return Ok(());
+                };
                 let globals = ctx.globals();
                 for name in ISOLATED_DEFERRED_GLOBALS {
                     let _ = globals.remove(*name);
@@ -2485,11 +2488,14 @@ impl JsRealm {
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
-        let import_world = world.clone();
+        let import_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbImportScripts",
             Func::from(
                 move |ctx: Ctx<'_>, url: String| -> rquickjs::Result<Option<String>> {
+                    let Some(import_world) = import_world.upgrade() else {
+                        return Ok(None);
+                    };
                     resolve_imported_script(&ctx, &import_world, &url)
                 },
             ),
@@ -2666,55 +2672,63 @@ impl JsRealm {
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
-        let begin_world = Rc::clone(world);
+        let begin_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbBeginEvaluation",
             Func::from(move |id: String| {
-                begin_world
-                    .borrow()
-                    .win()
-                    .evaluation_replies
-                    .borrow_mut()
-                    .insert(id, world::EvaluationSlot::Pending);
+                if let Some(begin_world) = begin_world.upgrade() {
+                    begin_world
+                        .borrow()
+                        .win()
+                        .evaluation_replies
+                        .borrow_mut()
+                        .insert(id, world::EvaluationSlot::Pending);
+                }
             }),
         )?;
 
-        let complete_world = Rc::clone(world);
+        let complete_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbCompleteEvaluation",
             Func::from(move |id: String, text: String| {
-                if let Some(slot) = complete_world
-                    .borrow()
-                    .win()
-                    .evaluation_replies
-                    .borrow_mut()
-                    .get_mut(&id)
+                if let Some(complete_world) = complete_world.upgrade()
+                    && let Some(slot) = complete_world
+                        .borrow()
+                        .win()
+                        .evaluation_replies
+                        .borrow_mut()
+                        .get_mut(&id)
                 {
                     *slot = world::EvaluationSlot::Complete(text);
                 }
             }),
         )?;
 
-        let pending_world = Rc::clone(world);
+        let pending_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbEvaluationPending",
             Func::from(move |id: String| {
-                matches!(
-                    pending_world
-                        .borrow()
-                        .win()
-                        .evaluation_replies
-                        .borrow()
-                        .get(&id),
-                    Some(world::EvaluationSlot::Pending)
-                )
+                pending_world.upgrade().is_some_and(|pending_world| {
+                    matches!(
+                        pending_world
+                            .borrow()
+                            .win()
+                            .evaluation_replies
+                            .borrow()
+                            .get(&id),
+                        Some(world::EvaluationSlot::Pending)
+                    )
+                })
             }),
         )?;
 
-        let take_world = Rc::clone(world);
+        let take_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbTakeEvaluation",
             Func::from(move |id: String| -> String {
+                let Some(take_world) = take_world.upgrade() else {
+                    return r#"{"destroyed":true}"#.to_owned();
+                };
                 let world = take_world.borrow();
                 let win = world.win();
                 let mut replies = win.evaluation_replies.borrow_mut();
@@ -2729,16 +2743,18 @@ impl JsRealm {
             }),
         )?;
 
-        let cancel_world = Rc::clone(world);
+        let cancel_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbCancelEvaluation",
             Func::from(move |id: String| {
-                cancel_world
-                    .borrow()
-                    .win()
-                    .evaluation_replies
-                    .borrow_mut()
-                    .remove(&id);
+                if let Some(cancel_world) = cancel_world.upgrade() {
+                    cancel_world
+                        .borrow()
+                        .win()
+                        .evaluation_replies
+                        .borrow_mut()
+                        .remove(&id);
+                }
             }),
         )?;
 
@@ -2761,7 +2777,7 @@ impl JsRealm {
         install_stream_host_functions(ctx, world)?;
         Self::install_csp_host_functions(ctx, world)?;
         let fetch_outbox = Rc::clone(&outbox);
-        let fetch_world = Rc::clone(world);
+        let fetch_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__queueFetch",
             Func::from(
@@ -2772,6 +2788,9 @@ impl JsRealm {
                       content_type: Option<String>,
                       headers: Vec<Vec<String>>,
                       options: Object<'_>| {
+                    let Some(fetch_world) = fetch_world.upgrade() else {
+                        return Ok(());
+                    };
                     let headers = header_pairs(headers)?;
                     let method = net::Method::parse(&method)
                         .map_err(|_| rquickjs::Error::new_from_js("method", "HTTP method"))?;
@@ -2889,7 +2908,7 @@ impl JsRealm {
         target: WebSocketTarget,
     ) -> Result<(), JsError> {
         let open_outbox = Rc::clone(outbox);
-        let csp_world = Rc::clone(world);
+        let csp_world = Rc::downgrade(world);
         let initiator = {
             let world = world.borrow();
             let origin = world.doc.borrow().origin.clone();
@@ -2916,6 +2935,9 @@ impl JsRealm {
                     if csp_url.set_scheme(csp_scheme).is_err() {
                         return false;
                     }
+                    let Some(csp_world) = csp_world.upgrade() else {
+                        return false;
+                    };
                     if !Self::csp_connect_allows(&csp_world, &csp_url) {
                         open_outbox
                             .borrow_mut()
@@ -2942,18 +2964,21 @@ impl JsRealm {
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
-        let eval_world = world.clone();
-        let csp_world = world.clone();
+        let eval_world = Rc::downgrade(world);
+        let csp_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbCspAllowsEval",
             Func::from(
                 move |ctx: Ctx<'_>, source: String| -> rquickjs::Result<bool> {
+                    let Some(eval_world) = eval_world.upgrade() else {
+                        return Ok(false);
+                    };
                     let violations = csp_eval_violations(&ctx, &eval_world, &source)?;
                     Ok(!net::csp::blocks(&violations))
                 },
             ),
         )?;
-        let eval_world = world.clone();
+        let eval_world = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbTimerEval",
             Func::from(
@@ -2964,6 +2989,9 @@ impl JsRealm {
                       nonce: String,
                       referrer_policy: String|
                       -> rquickjs::Result<()> {
+                    let Some(eval_world) = eval_world.upgrade() else {
+                        return Ok(());
+                    };
                     let timer = crate::js::world::ScriptFetchOptions {
                         credentials: net::cors::CredentialsMode::from_idl(&credentials)
                             .unwrap_or_default(),
@@ -3007,7 +3035,9 @@ impl JsRealm {
         bridge::object(ctx)?.set(
             "__tbCspAllowsConnect",
             Func::from(move |url: String| {
-                Url::parse(&url).is_ok_and(|url| Self::csp_connect_allows(&csp_world, &url))
+                csp_world.upgrade().is_some_and(|csp_world| {
+                    Url::parse(&url).is_ok_and(|url| Self::csp_connect_allows(&csp_world, &url))
+                })
             }),
         )?;
         Ok(())
@@ -3046,10 +3076,13 @@ impl JsRealm {
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
-        let script_options = world.clone();
+        let script_options = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbCurrentScriptFetchOptions",
             Func::from(move || -> Vec<String> {
+                let Some(script_options) = script_options.upgrade() else {
+                    return Vec::new();
+                };
                 let world = script_options.borrow();
                 let doc = world.doc();
                 let script = doc.state.module_fetch_root.or(doc.state.current_script);
@@ -3082,12 +3115,15 @@ impl JsRealm {
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
-        let cookie_get = world.clone();
-        let cookie_set = world.clone();
+        let cookie_get = Rc::downgrade(world);
+        let cookie_set = Rc::downgrade(world);
 
         bridge::object(ctx)?.set(
             "__cookieGet",
             Func::from(move || {
+                let Some(cookie_get) = cookie_get.upgrade() else {
+                    return String::new();
+                };
                 let (services, url, partition_key) = {
                     let world = cookie_get.borrow();
                     (
@@ -3109,6 +3145,9 @@ impl JsRealm {
         bridge::object(ctx)?.set(
             "__cookieSet",
             Func::from(move |ctx: Ctx<'_>, value: String| -> rquickjs::Result<()> {
+                let Some(cookie_set) = cookie_set.upgrade() else {
+                    return Ok(());
+                };
                 let (services, url, partition_key) = {
                     let world = cookie_set.borrow();
                     (
@@ -3134,10 +3173,14 @@ impl JsRealm {
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
         // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
-        let creation_url = world.clone();
+        let creation_url = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbCookieStoreCreationUrl",
-            Func::from(move || cookie_store_url(&creation_url.borrow()).to_string()),
+            Func::from(move || {
+                creation_url
+                    .upgrade()
+                    .map_or_default(|world| cookie_store_url(&world.borrow()).to_string())
+            }),
         )?;
 
         // https://cookiestore.spec.whatwg.org/#set-a-cookie
@@ -3170,16 +3213,23 @@ impl JsRealm {
         );
 
         // https://html.spec.whatwg.org/multipage/webappapis.html#api-base-url
-        let api_base = world.clone();
+        let api_base = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbCookieStoreApiBaseUrl",
-            Func::from(move || api_base.borrow().main_base_url().to_string()),
+            Func::from(move || {
+                api_base
+                    .upgrade()
+                    .map_or_default(|world| world.borrow().main_base_url().to_string())
+            }),
         )?;
 
-        let store_get_all = world.clone();
+        let store_get_all = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbCookieStoreGetAll",
             Func::from(move || {
+                let Some(store_get_all) = store_get_all.upgrade() else {
+                    return "[]".to_owned();
+                };
                 let (services, url, partition_key) = {
                     let world = store_get_all.borrow();
                     (
@@ -3194,11 +3244,14 @@ impl JsRealm {
             }),
         )?;
 
-        let store_set = world.clone();
+        let store_set = Rc::downgrade(world);
         bridge::object(ctx)?.set(
             "__tbCookieStoreSet",
             Func::from(
                 move |ctx: Ctx<'_>, options: Object<'_>| -> rquickjs::Result<()> {
+                    let Some(store_set) = store_set.upgrade() else {
+                        return Ok(());
+                    };
                     let write = cookie_store_write(&options)?;
                     let (services, url, partition_key) = {
                         let world = store_set.borrow();
@@ -3223,27 +3276,31 @@ impl JsRealm {
         ctx: &Ctx<'js>,
         world: &Rc<RefCell<World>>,
     ) -> Result<(), JsError> {
-        let object_url_create = world.clone();
-        let object_url_revoke = world.clone();
-        let object_url_bytes = world.clone();
-        let object_url_type = world.clone();
-        let url_resolve = world.clone();
-        let realm_origin = world.clone();
+        let object_url_create = Rc::downgrade(world);
+        let object_url_revoke = Rc::downgrade(world);
+        let object_url_bytes = Rc::downgrade(world);
+        let object_url_type = Rc::downgrade(world);
+        let url_resolve = Rc::downgrade(world);
+        let realm_origin = Rc::downgrade(world);
 
         bridge::object(ctx)?.set(
             "__tbCreateObjectURL",
             Func::from(move |contents: TypedArray<'_, u8>, content_type: String| {
-                object_url_create.borrow_mut().create_object_url(
-                    crate::js::bindings::buffer_source_copy(&contents),
-                    content_type,
-                )
+                object_url_create.upgrade().map_or_default(|world| {
+                    world.borrow_mut().create_object_url(
+                        crate::js::bindings::buffer_source_copy(&contents),
+                        content_type,
+                    )
+                })
             }),
         )?;
 
         bridge::object(ctx)?.set(
             "__tbRevokeObjectURL",
             Func::from(move |url: String| {
-                object_url_revoke.borrow_mut().revoke_object_url(&url);
+                if let Some(object_url_revoke) = object_url_revoke.upgrade() {
+                    object_url_revoke.borrow_mut().revoke_object_url(&url);
+                }
             }),
         )?;
 
@@ -3251,6 +3308,9 @@ impl JsRealm {
             "__tbObjectUrlBytes",
             Func::from(
                 move |ctx: Ctx<'js>, url: String| -> rquickjs::Result<Value<'js>> {
+                    let Some(object_url_bytes) = object_url_bytes.upgrade() else {
+                        return Ok(Value::new_null(ctx));
+                    };
                     match object_url_bytes.borrow().object_url_bytes(&url) {
                         Some(bytes) => Ok(TypedArray::new(ctx, bytes)?.into_value()),
                         None => Ok(Value::new_null(ctx)),
@@ -3262,10 +3322,12 @@ impl JsRealm {
         bridge::object(ctx)?.set(
             "__tbObjectUrlType",
             Func::from(move |url: String| {
-                object_url_type
-                    .borrow()
-                    .object_url_type(&url)
-                    .map(|content_type| content_type.to_string())
+                object_url_type.upgrade().and_then(|world| {
+                    world
+                        .borrow()
+                        .object_url_type(&url)
+                        .map(|content_type| content_type.to_string())
+                })
             }),
         )?;
 
@@ -3282,7 +3344,9 @@ impl JsRealm {
                     Some(base) => url::Url::parse(&base)
                         .ok()
                         .and_then(|base| base.join(&input).ok()),
-                    None => url_resolve.borrow().resolve_relative(&input),
+                    None => url_resolve
+                        .upgrade()
+                        .and_then(|world| world.borrow().resolve_relative(&input)),
                 };
                 resolved.map(|url| url.to_string())
             }),
@@ -3291,7 +3355,11 @@ impl JsRealm {
         // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
         bridge::object(ctx)?.set(
             "__tbOrigin",
-            Func::from(move || realm_origin.borrow().origin_string()),
+            Func::from(move || {
+                realm_origin
+                    .upgrade()
+                    .map_or_default(|world| world.borrow().origin_string())
+            }),
         )?;
         Ok(())
     }
@@ -3324,7 +3392,7 @@ fn install_history_host_functions(
     bridge::object(ctx)?.set("__tbHistoryLength", snapshot.length.max(1))?;
     bridge::object(ctx)?.set("__tbHistoryState", snapshot.state)?;
     let update = |handling: crate::protocol::HistoryHandling| {
-        let update_world = world.clone();
+        let update_world = Rc::downgrade(world);
         move |ctx: Ctx<'_>, url: String, state: String| {
             if state.len() > crate::protocol::MAX_HISTORY_STATE_BYTES {
                 return Err(Exception::throw_range(
@@ -3340,6 +3408,9 @@ fn install_history_host_functions(
             }
             let next = Url::parse(&url)
                 .map_err(|_| bindings::throw_dom(&ctx, "SecurityError", "Invalid history URL"))?;
+            let Some(update_world) = update_world.upgrade() else {
+                return Ok::<usize, rquickjs::Error>(0);
+            };
             let world = update_world.borrow();
             if !world.history_url_allowed(&next) {
                 return Err(bindings::throw_dom(
@@ -3374,15 +3445,17 @@ fn install_history_host_functions(
         "__tbHistoryReplace",
         Func::from(update(crate::protocol::HistoryHandling::Replace)),
     )?;
-    let traverse_world = world.clone();
+    let traverse_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbHistoryTraverse",
         Func::from(move |delta: i32| {
-            traverse_world
-                .borrow()
-                .outbox
-                .borrow_mut()
-                .push_back(RealmRequest::HistoryTraverse { delta });
+            if let Some(traverse_world) = traverse_world.upgrade() {
+                traverse_world
+                    .borrow()
+                    .outbox
+                    .borrow_mut()
+                    .push_back(RealmRequest::HistoryTraverse { delta });
+            }
         }),
     )?;
     Ok(())
@@ -3589,30 +3662,34 @@ fn install_observation_host_functions(
 
 fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
-    let window_open = world.clone();
+    let window_open = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbOpen",
         Func::from(move |url: String, name: String, features: String| {
+            let window_open = window_open.upgrade()?;
             open_window(&window_open, &url, &name, &features)
         }),
     )?;
 
-    let window_close = world.clone();
+    let window_close = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbWindowClose",
         Func::from(move |window: u64| {
-            window_close
-                .borrow()
-                .runtime
-                .services
-                .window_close(crate::protocol::WindowId::new(window));
+            if let Some(window_close) = window_close.upgrade() {
+                window_close
+                    .borrow()
+                    .runtime
+                    .services
+                    .window_close(crate::protocol::WindowId::new(window));
+            }
         }),
     )?;
 
-    let opener = world.clone();
+    let opener = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbWindowOpener",
         Func::from(move || {
+            let opener = opener.upgrade()?;
             let world = opener.borrow();
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
             if world.frame() != FrameId::MAIN {
@@ -3627,14 +3704,16 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
     )?;
 
     // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-stop
-    let stop = world.clone();
+    let stop = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbStop",
         Func::from(move || {
-            stop.borrow()
-                .outbox
-                .borrow_mut()
-                .push_back(RealmRequest::StopLoading);
+            if let Some(stop) = stop.upgrade() {
+                stop.borrow()
+                    .outbox
+                    .borrow_mut()
+                    .push_back(RealmRequest::StopLoading);
+            }
         }),
     )?;
 
@@ -3653,8 +3732,17 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
         ],
     );
 
-    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
-    let prompt_world = world.clone();
+    install_user_prompt_host_function(ctx, world)?;
+    install_auxiliary_host_functions(ctx, world)?;
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+fn install_user_prompt_host_function(
+    ctx: &Ctx<'_>,
+    world: &Rc<RefCell<World>>,
+) -> Result<(), JsError> {
+    let prompt_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbUserPrompt",
         Func::from(
@@ -3665,6 +3753,12 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
                   -> rquickjs::Result<PromptJsAnswer> {
                 let kind = crate::protocol::PromptKind::parse_js(&kind)
                     .ok_or_else(|| Exception::throw_type(&ctx, "unknown prompt kind"))?;
+                let Some(prompt_world) = prompt_world.upgrade() else {
+                    return Ok(PromptJsAnswer {
+                        kind,
+                        outcome: crate::protocol::PromptOutcome::Dismissed,
+                    });
+                };
                 let (frame, blocked, services) = {
                     let world = prompt_world.borrow();
                     (
@@ -3685,8 +3779,6 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
             },
         ),
     )?;
-
-    install_auxiliary_host_functions(ctx, world)?;
     Ok(())
 }
 
@@ -3694,11 +3786,14 @@ fn install_window_messaging_functions(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
 ) -> Result<(), JsError> {
-    let post_message = world.clone();
+    let post_message = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbWindowPostMessage",
         Func::from(
             move |ctx: Ctx<'_>, window: u64, target_origin: String, payload: String| {
+                let Some(post_message) = post_message.upgrade() else {
+                    return Ok(());
+                };
                 let world = post_message.borrow();
                 let origin = world.doc().origin.clone();
                 let message = world.take_serialized_message(payload, Vec::new());
@@ -3731,10 +3826,11 @@ fn install_window_messaging_functions(
         ),
     )?;
 
-    let remote_session = world.clone();
+    let remote_session = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbRemoteSessionGet",
         Func::from(move |window: u64, key: String| {
+            let remote_session = remote_session.upgrade()?;
             let world = remote_session.borrow();
             world.storage_origin().and_then(|origin| {
                 world.runtime.services.remote_session_get(
@@ -3922,10 +4018,11 @@ fn install_auxiliary_host_functions(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
 ) -> Result<(), JsError> {
-    let opener = world.clone();
+    let opener = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbWindowOpenerFrame",
         Func::from(move || {
+            let opener = opener.upgrade()?;
             let world = opener.borrow();
             let frame = world.frame();
             let shared = world.runtime.shared.lock();
@@ -3937,10 +4034,13 @@ fn install_auxiliary_host_functions(
         }),
     )?;
 
-    let close = world.clone();
+    let close = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbCloseWindow",
         Func::from(move |ctx: Ctx<'_>| {
+            let Some(close) = close.upgrade() else {
+                return;
+            };
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
             if let Err(error) = crate::js::events::fire_document_unload(&ctx) {
                 crate::js::bindings::host::report_callback_error(&ctx, &error);
@@ -3963,35 +4063,43 @@ fn install_storage_host_functions(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
 ) -> Result<(), JsError> {
-    let origin = world.clone();
+    let origin = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbStorageOrigin",
-        Func::from(move || origin.borrow().storage_origin().map(|key| key.to_string())),
+        Func::from(move || {
+            origin
+                .upgrade()
+                .and_then(|world| world.borrow().storage_origin().map(|key| key.to_string()))
+        }),
     )?;
 
-    let get = world.clone();
+    let get = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbStorageGet",
         Func::from(
             move |ctx: Ctx<'_>, kind: String, key: String| -> rquickjs::Result<Option<String>> {
                 let kind = storage_area(&ctx, &kind)?;
-                Ok(get.borrow().storage_get(kind, &key))
+                Ok(get
+                    .upgrade()
+                    .and_then(|world| world.borrow().storage_get(kind, &key)))
             },
         ),
     )?;
 
-    let keys = world.clone();
+    let keys = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbStorageKeys",
         Func::from(
             move |ctx: Ctx<'_>, kind: String| -> rquickjs::Result<Vec<String>> {
                 let kind = storage_area(&ctx, &kind)?;
-                Ok(keys.borrow().storage_keys(kind))
+                Ok(keys
+                    .upgrade()
+                    .map_or_default(|world| world.borrow().storage_keys(kind)))
             },
         ),
     )?;
 
-    let set = world.clone();
+    let set = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbStorageSet",
         Func::from(
@@ -4001,29 +4109,35 @@ fn install_storage_host_functions(
                   value: String|
                   -> rquickjs::Result<bool> {
                 let kind = storage_area(&ctx, &kind)?;
-                Ok(set.borrow().storage_set(kind, &key, &value).is_ok())
+                Ok(set
+                    .upgrade()
+                    .is_some_and(|world| world.borrow().storage_set(kind, &key, &value).is_ok()))
             },
         ),
     )?;
 
-    let remove = world.clone();
+    let remove = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbStorageRemove",
         Func::from(
             move |ctx: Ctx<'_>, kind: String, key: String| -> rquickjs::Result<bool> {
                 let kind = storage_area(&ctx, &kind)?;
-                Ok(remove.borrow().storage_remove(kind, &key).is_some())
+                Ok(remove
+                    .upgrade()
+                    .is_some_and(|world| world.borrow().storage_remove(kind, &key).is_some()))
             },
         ),
     )?;
 
-    let clear = world.clone();
+    let clear = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbStorageClear",
         Func::from(
             move |ctx: Ctx<'_>, kind: String| -> rquickjs::Result<bool> {
                 let kind = storage_area(&ctx, &kind)?;
-                Ok(clear.borrow().storage_clear(kind).is_some())
+                Ok(clear
+                    .upgrade()
+                    .is_some_and(|world| world.borrow().storage_clear(kind).is_some()))
             },
         ),
     )?;
@@ -4293,10 +4407,13 @@ fn install_header_policy_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
 }
 
 fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {
-    let beacon_world = world.clone();
+    let beacon_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbBeaconBlockedByMixedContent",
         Func::from(move |url: String| -> bool {
+            let Some(beacon_world) = beacon_world.upgrade() else {
+                return false;
+            };
             let world = beacon_world.borrow();
             let doc = world.doc();
             let https_initiator = matches!(
@@ -4310,10 +4427,13 @@ fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
                 .is_ok_and(|parsed| !secure_context::is_potentially_trustworthy(&parsed))
         }),
     )?;
-    let read_world = world.clone();
+    let read_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbFetchRead",
         Func::from(move |stream: u64| -> rquickjs::Result<Option<Vec<u8>>> {
+            let Some(read_world) = read_world.upgrade() else {
+                return Ok(None);
+            };
             read_world
                 .borrow()
                 .runtime
@@ -4322,22 +4442,24 @@ fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
                 .map_err(|_| rquickjs::Error::new_from_js("dial", "network error"))
         }),
     )?;
-    let cancel_world = world.clone();
+    let cancel_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbFetchCancel",
         Func::from(move |stream: u64| {
-            cancel_world
-                .borrow()
-                .runtime
-                .services
-                .cancel_stream(crate::protocol::StreamId::from_page(stream));
+            if let Some(cancel_world) = cancel_world.upgrade() {
+                cancel_world
+                    .borrow()
+                    .runtime
+                    .services
+                    .cancel_stream(crate::protocol::StreamId::from_page(stream));
+            }
         }),
     )?;
     Ok(())
 }
 
 fn install_sync_fetch(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {
-    let sync_world = world.clone();
+    let sync_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbSyncFetch",
         Func::from(
@@ -4348,6 +4470,9 @@ fn install_sync_fetch(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), J
                   headers: Vec<Vec<String>>,
                   options: Object<'_>,
                   timeout_ms: f64| {
+                let Some(sync_world) = sync_world.upgrade() else {
+                    return Ok(None);
+                };
                 // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — a cooperative surface cannot block its only thread on the network.
                 if let Ok(parsed) = url::Url::parse(&url)
                     && matches!(parsed.scheme(), "http" | "https")
