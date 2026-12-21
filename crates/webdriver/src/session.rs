@@ -748,8 +748,6 @@ pub(crate) struct Sessions {
     pub(crate) open: HashMap<String, Session>,
     // https://w3c.github.io/webdriver/#dfn-input-state
     pub(crate) input_states: Arc<InputStates>,
-    // https://w3c.github.io/webdriver/#dfn-actions-queue — one queue for every browsing context: serializing all commands never races, and an HTTP session runs them one at a time anyway
-    pub(crate) actions_queue: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Sessions {
@@ -770,7 +768,6 @@ impl Sessions {
             creating: false,
             open: HashMap::new(),
             input_states: Arc::new(InputStates::default()),
-            actions_queue: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 

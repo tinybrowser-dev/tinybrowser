@@ -2,7 +2,7 @@
 // https://w3c.github.io/webdriver-bidi/#module-input
 
 use std::collections::HashMap;
-use std::sync::Mutex as SyncMutex;
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::{Duration, Instant};
 
 use browser::{FrameId, RemoteValue, TabError, TabHandle, TabId};
@@ -72,21 +72,34 @@ impl InputState {
     }
 }
 
+#[derive(Default)]
+struct TabInput {
+    state: InputState,
+    // https://w3c.github.io/webdriver/#dfn-actions-queue
+    queue: Arc<Mutex<()>>,
+}
+
 /// <https://w3c.github.io/webdriver/#dfn-input-state>
 #[derive(Default)]
-pub(crate) struct InputStates(SyncMutex<HashMap<TabId, InputState>>);
+pub(crate) struct InputStates(SyncMutex<HashMap<TabId, TabInput>>);
 
 impl InputStates {
+    fn queue(&self, tab: TabId) -> Arc<Mutex<()>> {
+        Arc::clone(&lock(&self.0).entry(tab).or_default().queue)
+    }
+
     fn load(&self, tab: TabId) -> InputState {
-        lock(&self.0).get(&tab).cloned().unwrap_or_default()
+        lock(&self.0)
+            .get(&tab)
+            .map_or_default(|entry| entry.state.clone())
     }
 
     fn store(&self, tab: TabId, state: InputState) {
-        lock(&self.0).insert(tab, state);
+        lock(&self.0).entry(tab).or_default().state = state;
     }
 
     fn update(&self, tab: TabId, update: impl FnOnce(&mut InputState)) {
-        update(lock(&self.0).entry(tab).or_default());
+        update(&mut lock(&self.0).entry(tab).or_default().state);
     }
 
     pub(crate) fn clear(&self, tab: TabId) {
@@ -225,7 +238,7 @@ async fn sleep_until(started: Instant, millis: f64) {
 }
 
 fn state_json(state: &InputState) -> String {
-    serde_json::to_string(state).unwrap_or_else(|_| "null".to_owned())
+    serde_json::to_string(state).expect("InputState is always JSON-serializable")
 }
 
 // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
@@ -447,11 +460,11 @@ pub(crate) async fn perform(
     target: &Target<'_>,
     sources: &[Value],
     states: &InputStates,
-    queue: &Mutex<()>,
 ) -> Result<(), ActionError> {
-    // https://w3c.github.io/webdriver/#dfn-wait-for-an-action-queue-token
-    let _token = queue.lock().await;
     let tab = target.tab.id();
+    // https://w3c.github.io/webdriver/#dfn-wait-for-an-action-queue-token
+    let queue = states.queue(tab);
+    let _token = queue.lock().await;
     states.update(tab, InputState::clear_click_chain);
     let ticks = sources
         .iter()
@@ -467,14 +480,11 @@ pub(crate) async fn perform(
 }
 
 // https://w3c.github.io/webdriver/#release-actions
-pub(crate) async fn release(
-    target: &Target<'_>,
-    states: &InputStates,
-    queue: &Mutex<()>,
-) -> Result<(), ActionError> {
-    // https://w3c.github.io/webdriver/#dfn-wait-for-an-action-queue-token
-    let _token = queue.lock().await;
+pub(crate) async fn release(target: &Target<'_>, states: &InputStates) -> Result<(), ActionError> {
     let tab = target.tab.id();
+    // https://w3c.github.io/webdriver/#dfn-wait-for-an-action-queue-token
+    let queue = states.queue(tab);
+    let _token = queue.lock().await;
     let saved = states.load(tab);
     let entries = Value::Array(cancel_entries(&saved));
     let script = format!(
