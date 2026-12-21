@@ -1914,11 +1914,12 @@ impl Tab {
             && self
                 .main_navigation_reports
                 .page_navigation_began(url.as_str());
-        self.begin_reported_navigation(url, initiator, navigation, began);
+        self.begin_reported_navigation(NavigationId::mint(), url, initiator, navigation, began);
     }
 
     fn begin_reported_navigation(
         &mut self,
+        id: NavigationId,
         url: NavigableUrl,
         initiator: Option<NavigationInitiator>,
         navigation: renderer::NavigationPayload,
@@ -1929,7 +1930,7 @@ impl Tab {
         let epoch = self.nav_epoch;
         self.navigation_failed = false;
         self.nav = Some(ActiveNavigation {
-            id: NavigationId::mint(),
+            id,
             url,
             navigation,
             initiator,
@@ -1972,14 +1973,14 @@ impl Tab {
             return Ok(GotoOutcome::Fragment);
         }
         if self.renderer.is_some() && !self.crashed {
+            let nav_id = NavigationId::mint();
             let reported = request.initiator.is_some()
                 && self
                     .main_navigation_reports
                     .page_navigation_began(url.as_str());
             if !reported {
-                let navigation = NavigationId::mint();
                 self.record_event(TabEvent::NavigationBegan {
-                    navigation,
+                    navigation: nav_id,
                     frame: FrameId::MAIN,
                     url: url.to_string(),
                 })
@@ -1992,7 +1993,13 @@ impl Tab {
                     .await;
                 return Err(TabError::NavigationCanceled);
             }
-            self.begin_reported_navigation(url, request.initiator, request.navigation, true);
+            self.begin_reported_navigation(
+                nav_id,
+                url,
+                request.initiator,
+                request.navigation,
+                true,
+            );
             return Ok(GotoOutcome::CrossDocument);
         }
         self.begin_navigation(url, request.initiator, request.navigation);
