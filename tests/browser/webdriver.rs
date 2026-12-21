@@ -2222,6 +2222,135 @@ fn bidi_perform_actions_clicks_an_element_origin_and_restarts_the_click_chain() 
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-input-performActions
+#[test]
+fn bidi_perform_actions_steps_a_timed_pointer_move_across_ticks() {
+    let page = "data:text/html,<script>\
+        window.__moves = [];\
+        document.addEventListener('mousemove', event => {\
+          window.__moves.push({ x: event.clientX, t: performance.now() });\
+        }, true);\
+        </script>";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, page).await;
+        let start = std::time::Instant::now();
+        bidi.ok(
+            "input.performActions",
+            json!({
+                "context": context,
+                "actions": [{
+                    "type": "pointer",
+                    "id": "mouse",
+                    "parameters": {"pointerType": "mouse"},
+                    "actions": [
+                        {"type": "pointerMove", "x": 10, "y": 20},
+                        {"type": "pointerDown", "button": 0},
+                        {"type": "pointerMove", "x": 110, "y": 20, "duration": 300},
+                        {"type": "pointerUp", "button": 0},
+                    ],
+                }],
+            }),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(300),
+            "timed pointerMove finished early in {elapsed:?}"
+        );
+        let result = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "JSON.stringify(window.__moves)",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        let raw = result["result"]["value"].as_str().expect("moves json");
+        let moves: Vec<serde_json::Value> = serde_json::from_str(raw).expect("moves array");
+        assert!(
+            moves.len() > 2,
+            "expected multiple mousemove steps across 300ms, got {moves:?}"
+        );
+        let xs: Vec<f64> = moves
+            .iter()
+            .map(|m| m["x"].as_f64().expect("x"))
+            .collect();
+        for pair in xs.windows(2) {
+            assert!(
+                pair[1] >= pair[0],
+                "mousemove x must be monotonic: {xs:?}"
+            );
+        }
+        assert_eq!(xs.last().copied(), Some(110.0), "last x must hit target: {xs:?}");
+        let ts: Vec<f64> = moves
+            .iter()
+            .map(|m| m["t"].as_f64().expect("t"))
+            .collect();
+        let span = ts.last().unwrap() - ts.first().unwrap();
+        assert!(
+            span >= 250.0,
+            "expected mousemove timestamps to span ~300ms, got {span}ms: {ts:?}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-input-releaseActions
+#[test]
+fn bidi_release_actions_emits_mouseup_for_a_held_pointer_button() {
+    let page = "data:text/html,<script>\
+        window.__log = [];\
+        for (const type of ['mousedown', 'mouseup']) {\
+          document.addEventListener(type, event => {\
+            window.__log.push(type + ':' + event.clientX + ',' + event.clientY + ':' + event.button);\
+          }, true);\
+        }\
+        </script>";
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, page).await;
+        bidi.ok(
+            "input.performActions",
+            json!({
+                "context": context,
+                "actions": [{
+                    "type": "pointer",
+                    "id": "mouse",
+                    "parameters": {"pointerType": "mouse"},
+                    "actions": [
+                        {"type": "pointerMove", "x": 30, "y": 40},
+                        {"type": "pointerDown", "button": 0},
+                    ],
+                }],
+            }),
+        )
+        .await;
+        bidi.ok("input.releaseActions", json!({ "context": context }))
+            .await;
+        let log = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "window.__log.join('|')",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        assert_eq!(
+            log["result"]["value"],
+            json!("mousedown:30,40:0|mouseup:30,40:0"),
+            "{log}"
+        );
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
 // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
 #[test]
