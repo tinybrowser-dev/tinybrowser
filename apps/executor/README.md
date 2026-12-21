@@ -118,7 +118,7 @@ executor apps framework
 ```
 
 `package.json` must use that exact `apps` version. The app also depends on
-`@tinybrowser/wasm@^0.0.25`. Install at the repository root:
+`@tinybrowser/wasm@^0.0.26`. Install at the repository root:
 
 ```sh
 bun install

@@ -157,7 +157,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bidi-protocol"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "serde",
  "serde_json",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "base64",
  "bytes",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "cdp"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "base64",
  "browser",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "cdp-protocol"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "serde_json",
 ]
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "cookies"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "dial"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "base64",
  "bytes",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "dnr"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "cookies",
  "extensions",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "dom"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "blitz-dom",
  "blitz-html",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "enumerated"
-version = "0.0.25"
+version = "0.0.26"
 
 [[package]]
 name = "enumflags2"
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "extensions"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "base64",
  "crc32fast",
@@ -2146,7 +2146,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logging"
-version = "0.0.25"
+version = "0.0.26"
 
 [[package]]
 name = "macro-string"
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "async-compression",
  "base64",
@@ -3182,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "renderer"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "anyrender",
  "anyrender_svg",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "rt"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "tokio",
 ]
@@ -3425,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "secure-context"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "url",
 ]
@@ -3549,7 +3549,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "base64",
  "bytes",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "service-workers"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "serde",
  "serde_json",
@@ -4056,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "tokio",
 ]
@@ -4129,7 +4129,7 @@ dependencies = [
 
 [[package]]
 name = "tinybrowser"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "base64",
  "browser",
@@ -4155,7 +4155,7 @@ dependencies = [
 
 [[package]]
 name = "tinybrowser-wasm"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "base64",
  "browser",
@@ -4636,7 +4636,7 @@ dependencies = [
 
 [[package]]
 name = "web-origin"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "url",
 ]
@@ -4655,7 +4655,7 @@ dependencies = [
 
 [[package]]
 name = "webdriver"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "base64",
  "bidi-protocol",
@@ -4677,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "webidl-bindgen"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -4693,7 +4693,7 @@ dependencies = [
 
 [[package]]
 name = "webstorage"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "getrandom",
  "net",
@@ -4957,7 +4957,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-fast"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "rquickjs",
  "wpt-report",
@@ -4965,7 +4965,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-harness"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "browser",
  "bytes",
@@ -4984,7 +4984,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-report"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "flate2",
  "serde",
