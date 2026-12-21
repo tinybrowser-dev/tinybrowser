@@ -51,10 +51,16 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     table.set_prototype(None)?;
     bridge.set("__tb_handles", table)?;
     crate::js::host_fn::register_host_fns!(bridge, ctx, [("evaluatePage", 1, wrap_evaluate_page)]);
-    let isolated_world = Rc::clone(world);
+    let isolated_world = Rc::downgrade(world);
     bridge.set(
         "__tb_mint",
-        Func::from(move || isolated_world.borrow().scoped_handle(mint_handle())),
+        Func::from(move || {
+            let handle = mint_handle();
+            match isolated_world.upgrade() {
+                Some(world) => world.borrow().scoped_handle(handle),
+                None => handle,
+            }
+        }),
     )?;
     let secure_context = world.borrow().is_secure_context();
     bridge.set("__tbSecureContext", secure_context)?;

@@ -333,19 +333,27 @@ pub(crate) fn install_location<'js>(
 ) -> Result<()> {
     let location = build_location(ctx, world)?;
     world.borrow_mut().location_object = Some(Persistent::save(ctx, location));
-    let getter_owner = Rc::clone(world);
-    let setter_owner = Rc::clone(world);
+    let getter_owner = Rc::downgrade(world);
+    let setter_owner = Rc::downgrade(world);
     globals.prop(
         "location",
         Accessor::new(
             move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                let Some(getter_owner) = getter_owner.upgrade() else {
+                    return Err(Exception::throw_internal(&ctx, "location is gone"));
+                };
                 let saved = getter_owner.borrow().location_object.clone();
                 let Some(saved) = saved else {
                     return Err(Exception::throw_internal(&ctx, "location is gone"));
                 };
                 Ok(saved.restore(&ctx)?.into_value())
             },
-            move |value: Value<'js>| set_component(&setter_owner, Component::Href, value),
+            move |value: Value<'js>| {
+                let Some(setter_owner) = setter_owner.upgrade() else {
+                    return Ok(());
+                };
+                set_component(&setter_owner, Component::Href, value)
+            },
         )
         .enumerable(),
     )?;
@@ -383,8 +391,11 @@ pub(crate) fn build_location<'js>(
     ];
     let location = Object::new(ctx.clone())?;
     for (name, component) in components {
-        let owner = Rc::clone(world);
+        let owner = Rc::downgrade(world);
         let getter = Accessor::new_get(move |ctx: Ctx<'js>| -> Result<String> {
+            let Some(owner) = owner.upgrade() else {
+                return Err(Exception::throw_internal(&ctx, "location is gone"));
+            };
             require_same_origin_location(&ctx, &owner)?;
             Ok(component.read(&owner.borrow()))
         });
@@ -392,11 +403,14 @@ pub(crate) fn build_location<'js>(
             location.prop(name, getter.enumerable())?;
             continue;
         }
-        let owner = Rc::clone(world);
+        let owner = Rc::downgrade(world);
         location.prop(
             name,
             getter
                 .set(move |value: Value<'js>| {
+                    let Some(owner) = owner.upgrade() else {
+                        return Ok(());
+                    };
                     if !matches!(component, Component::Href) {
                         require_same_origin_location(value.ctx(), &owner)?;
                     }
@@ -406,35 +420,47 @@ pub(crate) fn build_location<'js>(
         )?;
     }
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-assign
-    let assign_owner = Rc::clone(world);
+    let assign_owner = Rc::downgrade(world);
     location.set(
         "assign",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
+            let Some(assign_owner) = assign_owner.upgrade() else {
+                return Ok(());
+            };
             require_same_origin_location(&ctx, &assign_owner)?;
             navigate_scripted_location(&ctx, &assign_owner, value, false)
         }),
     )?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-replace
-    let replace_owner = Rc::clone(world);
+    let replace_owner = Rc::downgrade(world);
     location.set(
         "replace",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
+            let Some(replace_owner) = replace_owner.upgrade() else {
+                return Ok(());
+            };
             navigate_scripted_location(&ctx, &replace_owner, value, true)
         }),
     )?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload
-    let reload_owner = Rc::clone(world);
+    let reload_owner = Rc::downgrade(world);
     location.set(
         "reload",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>| -> Result<()> {
+            let Some(reload_owner) = reload_owner.upgrade() else {
+                return Ok(());
+            };
             require_same_origin_location(&ctx, &reload_owner)?;
             navigate_scripted_reload(&ctx, &reload_owner)
         }),
     )?;
-    let tostring_owner = Rc::clone(world);
+    let tostring_owner = Rc::downgrade(world);
     location.set(
         "toString",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>| -> Result<String> {
+            let Some(tostring_owner) = tostring_owner.upgrade() else {
+                return Err(Exception::throw_internal(&ctx, "location is gone"));
+            };
             require_same_origin_location(&ctx, &tostring_owner)?;
             Ok(Component::Href.read(&tostring_owner.borrow()))
         }),
