@@ -58,6 +58,173 @@ pub(crate) fn element_outer_html(world: &World, node: NodeId) -> Option<DomStrin
 }
 
 impl Document {
+    // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+    pub(crate) fn resolve_action_origin(
+        &mut self,
+        origin: &crate::ActionOrigin,
+        offset: [f64; 2],
+        pointer_id: Option<&str>,
+    ) -> Result<Result<crate::ResolvedActionOrigin, crate::ActionOriginError>, TabError> {
+        let vw = if self.viewport.width > 0 {
+            f64::from(self.viewport.width)
+        } else {
+            800.0
+        };
+        let vh = if self.viewport.height > 0 {
+            f64::from(self.viewport.height)
+        } else {
+            600.0
+        };
+        let from = match pointer_id {
+            Some(id) => {
+                self.ensure_js()?;
+                self.js
+                    .as_ref()
+                    .map(|js| js.pointer_pos(id))
+                    .transpose()
+                    .map_err(TabError::from)?
+                    .unwrap_or([0.0, 0.0])
+            }
+            None => [0.0, 0.0],
+        };
+        let [x, y] = match origin {
+            crate::ActionOrigin::Viewport => offset,
+            crate::ActionOrigin::Pointer { id } => {
+                let start = if pointer_id == Some(id.as_str()) {
+                    from
+                } else {
+                    self.ensure_js()?;
+                    self.js
+                        .as_ref()
+                        .map(|js| js.pointer_pos(id))
+                        .transpose()
+                        .map_err(TabError::from)?
+                        .unwrap_or([0.0, 0.0])
+                };
+                [start[0] + offset[0], start[1] + offset[1]]
+            }
+            crate::ActionOrigin::Element(element_ref) => {
+                let node = match self.resolve_action_element(element_ref) {
+                    Ok(node) => node,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let center = self.in_view_center(node, vw, vh);
+                [center[0] + offset[0], center[1] + offset[1]]
+            }
+        };
+        if x < 0.0 || y < 0.0 || x > vw || y > vh {
+            return Ok(Err(crate::ActionOriginError::MoveTargetOutOfBounds));
+        }
+        Ok(Ok(crate::ResolvedActionOrigin {
+            target: [x, y],
+            from,
+        }))
+    }
+
+    fn resolve_action_element(
+        &self,
+        element_ref: &crate::ActionElementRef,
+    ) -> Result<NodeId, crate::ActionOriginError> {
+        match element_ref {
+            crate::ActionElementRef::Classic(remote) => {
+                let world = self.world.borrow();
+                let Some(node) = world.node_for_remote(*remote) else {
+                    return Err(crate::ActionOriginError::Stale);
+                };
+                let Some(parsed) = world.document(node) else {
+                    return Err(crate::ActionOriginError::Stale);
+                };
+                let base = &parsed.document.base;
+                if !crate::dom::tree::is_connected(base, node.node) {
+                    return Err(crate::ActionOriginError::Stale);
+                }
+                let Some(raw) = base.get_node(node.node) else {
+                    return Err(crate::ActionOriginError::Stale);
+                };
+                match raw.data {
+                    NodeData::Element(_) => Ok(node),
+                    NodeData::ShadowRoot { .. } => Err(crate::ActionOriginError::NoSuchElement),
+                    _ => Err(crate::ActionOriginError::Stale),
+                }
+            }
+            crate::ActionElementRef::BidiShared { shared_id, context } => {
+                const SEP: &str = "_n_";
+                let Some(at) = shared_id.rfind(SEP) else {
+                    return Err(crate::ActionOriginError::NoSuchNode);
+                };
+                if &shared_id[..at] != context {
+                    return Err(crate::ActionOriginError::NoSuchNode);
+                }
+                let suffix = &shared_id[at + SEP.len()..];
+                if let Some(js) = self.js.as_ref()
+                    && js.has_bidi_attr_shared_id(shared_id)
+                {
+                    return Err(crate::ActionOriginError::NoSuchElement);
+                }
+                if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(crate::ActionOriginError::NoSuchNode);
+                }
+                let Ok(remote) = suffix.parse::<u64>() else {
+                    return Err(crate::ActionOriginError::NoSuchNode);
+                };
+                let world = self.world.borrow();
+                let Some(node) = world.node_for_remote(remote) else {
+                    return Err(crate::ActionOriginError::NoSuchNode);
+                };
+                let Some(parsed) = world.document(node) else {
+                    return Err(crate::ActionOriginError::NoSuchNode);
+                };
+                let Some(raw) = parsed.document.base.get_node(node.node) else {
+                    return Err(crate::ActionOriginError::NoSuchNode);
+                };
+                if matches!(raw.data, NodeData::Element(_)) {
+                    Ok(node)
+                } else {
+                    Err(crate::ActionOriginError::NoSuchElement)
+                }
+            }
+        }
+    }
+
+    fn in_view_center(&self, node: NodeId, vw: f64, vh: f64) -> [f64; 2] {
+        let world = self.world.borrow();
+        let rects = crate::js::element_client_rects(&world, node);
+        let chosen = rects
+            .iter()
+            .copied()
+            .find(|&(_, _, w, h)| w != 0.0 && h != 0.0)
+            .or_else(|| rects.first().copied())
+            .or_else(|| crate::js::bounding_rect(&rects))
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let (rx, ry, rw, rh) = chosen;
+        let left = rx.min(rx + rw).max(0.0);
+        let right = rx.max(rx + rw).min(vw);
+        let top = ry.min(ry + rh).max(0.0);
+        let bottom = ry.max(ry + rh).min(vh);
+        [
+            f64::midpoint(left, right).floor(),
+            f64::midpoint(top, bottom).floor(),
+        ]
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+    pub(crate) fn dispatch_input(
+        &mut self,
+        events: &[crate::InputEvent],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(), TabError> {
+        self.ensure_js()?;
+        let deadline = timeout.map(super::remote_script_deadline);
+        let result = self
+            .js
+            .as_ref()
+            .ok_or(TabError::Script(crate::ScriptFailure::HostMissing))?
+            .dispatch_input(events, deadline)
+            .map_err(TabError::from);
+        self.adopt_js_work();
+        result
+    }
+
     pub(crate) fn dom(&mut self, request: &DomRequest) -> Result<DomReply, TabError> {
         match request {
             DomRequest::GetDocument => self.dom_document(),

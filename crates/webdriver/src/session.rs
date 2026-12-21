@@ -13,7 +13,7 @@ use browser::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::actions::InputStates;
+use crate::actions::ActionQueues;
 use crate::core::{Endpoint, ExtensionSources, Uploads};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -748,7 +748,7 @@ pub(crate) struct Sessions {
     pub(crate) creating: bool,
     pub(crate) open: HashMap<String, Session>,
     // https://w3c.github.io/webdriver/#dfn-input-state
-    pub(crate) input_states: Arc<InputStates>,
+    pub(crate) action_queues: Arc<ActionQueues>,
 }
 
 impl Sessions {
@@ -768,7 +768,7 @@ impl Sessions {
             next_slot: 0,
             creating: false,
             open: HashMap::new(),
-            input_states: Arc::new(InputStates::default()),
+            action_queues: Arc::new(ActionQueues::default()),
         }
     }
 

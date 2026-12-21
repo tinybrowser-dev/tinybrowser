@@ -1555,6 +1555,8 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         Command::DocumentState(request) => answer(engine, request),
         Command::ScheduleState(request) => answer(engine, request),
         Command::Dom(request) => answer(engine, request),
+        Command::ResolveActionOrigin(request) => answer(engine, request),
+        Command::DispatchInput(request) => answer(engine, request),
         Command::WaitForJs(request) => answer(engine, request),
         Command::CancelWait(request) => answer(engine, request),
         Command::Screencast(request) => answer(engine, request),
@@ -1674,6 +1676,32 @@ impl Apply for command::ScheduleState {
 impl Apply for command::Dom {
     fn apply(self, engine: &mut Engine) -> Result<renderer::DomReply, TabError> {
         engine.dom(self.frame, &self.request)
+    }
+}
+
+// https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+impl Apply for command::ResolveActionOrigin {
+    fn apply(
+        self,
+        engine: &mut Engine,
+    ) -> Result<Result<renderer::ResolvedActionOrigin, renderer::ActionOriginError>, TabError> {
+        engine.resolve_action_origin(
+            self.frame,
+            &self.origin,
+            self.offset,
+            self.pointer_id.as_deref(),
+        )
+    }
+}
+
+// https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+impl Apply for command::DispatchInput {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.dispatch_input(
+            self.frame,
+            &self.events,
+            self.timeout_ms.map(Duration::from_millis),
+        )
     }
 }
 

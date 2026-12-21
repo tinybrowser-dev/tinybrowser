@@ -1581,6 +1581,55 @@ impl JsRealm {
         })
     }
 
+    // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+    pub(crate) fn pointer_pos(&self, id: &str) -> Result<[f64; 2], JsError> {
+        self.context.with(|ctx| {
+            let get_pos: Function = bridge::object(&ctx)?.get("__tbWebDriverPointerPos")?;
+            let pos: rquickjs::Array = get_pos.call((id,))?;
+            let x: f64 = pos.get(0)?;
+            let y: f64 = pos.get(1)?;
+            Ok([x, y])
+        })
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-a-node
+    pub(crate) fn has_bidi_attr_shared_id(&self, shared_id: &str) -> bool {
+        self.context
+            .with(|ctx| -> rquickjs::Result<bool> {
+                let host = bridge::object(&ctx)?;
+                let state: Value = host.get("__tbBidiState")?;
+                let Some(state) = state.as_object() else {
+                    return Ok(false);
+                };
+                let attr_by_id: Value = state.get("attrById")?;
+                let Some(attr_by_id) = attr_by_id.as_object() else {
+                    return Ok(false);
+                };
+                attr_by_id.contains_key(shared_id)
+            })
+            .unwrap_or(false)
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+    pub(crate) fn dispatch_input(
+        &self,
+        events: &[crate::InputEvent],
+        deadline: Option<Instant>,
+    ) -> Result<(), JsError> {
+        self.with_budget(deadline, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let dispatch: Function = bridge::object(&ctx)?.get("__tbWebDriverDispatchInput")?;
+                let entries = rquickjs::Array::new(ctx.clone())?;
+                for (index, event) in events.iter().enumerate() {
+                    let entry = build_input_entry(&ctx, event)?;
+                    entries.set(index, entry)?;
+                }
+                let _: Value = dispatch.call((entries,))?;
+                Ok(())
+            })
+        })
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
     pub(crate) fn restore_history(
         &self,
@@ -5202,3 +5251,165 @@ crate::js::host_fn::host_fn!(wrap_extract_mime_type = extract_mime_type(value: S
 crate::js::host_fn::host_fn!(wrap_is_forbidden_request_header = is_forbidden_request_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_no_cors_safelisted_header = is_no_cors_safelisted_header(name: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_cors_safelisted_method = is_cors_safelisted_method(method: String) -> bool);
+
+fn apply_pointer_props(
+    item: &rquickjs::Object<'_>,
+    props: &crate::PointerActionProps,
+) -> rquickjs::Result<()> {
+    if let Some(v) = props.width {
+        item.set("width", v)?;
+    }
+    if let Some(v) = props.height {
+        item.set("height", v)?;
+    }
+    if let Some(v) = props.pressure {
+        item.set("pressure", v)?;
+    }
+    if let Some(v) = props.tangential_pressure {
+        item.set("tangentialPressure", v)?;
+    }
+    if let Some(v) = props.twist {
+        item.set("twist", v)?;
+    }
+    if let Some(v) = props.altitude_angle {
+        item.set("altitudeAngle", v)?;
+    }
+    if let Some(v) = props.azimuth_angle {
+        item.set("azimuthAngle", v)?;
+    }
+    if let Some(v) = props.modifiers {
+        item.set("modifiers", v)?;
+    }
+    Ok(())
+}
+
+fn pointer_source<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    id: &str,
+    pointer_type: Option<&str>,
+) -> rquickjs::Result<rquickjs::Object<'js>> {
+    let source = rquickjs::Object::new(ctx.clone())?;
+    source.set("type", "pointer")?;
+    source.set("id", id)?;
+    if let Some(pointer_type) = pointer_type {
+        let params = rquickjs::Object::new(ctx.clone())?;
+        params.set("pointerType", pointer_type)?;
+        source.set("parameters", params)?;
+    }
+    Ok(source)
+}
+
+fn build_input_entry<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    event: &crate::InputEvent,
+) -> rquickjs::Result<rquickjs::Object<'js>> {
+    let entry = rquickjs::Object::new(ctx.clone())?;
+    match event {
+        crate::InputEvent::ClearClickChain => {
+            entry.set("kind", "clearClickChain")?;
+        }
+        crate::InputEvent::ReleaseAll => {
+            entry.set("kind", "releaseAll")?;
+        }
+        crate::InputEvent::PointerMove {
+            id,
+            pointer_type,
+            x,
+            y,
+            props,
+        } => {
+            entry.set("source", pointer_source(ctx, id, pointer_type.as_deref())?)?;
+            let item = rquickjs::Object::new(ctx.clone())?;
+            item.set("type", "pointerMove")?;
+            item.set("origin", "viewport")?;
+            item.set("x", *x)?;
+            item.set("y", *y)?;
+            apply_pointer_props(&item, props)?;
+            entry.set("item", item)?;
+        }
+        crate::InputEvent::PointerDown {
+            id,
+            pointer_type,
+            button,
+            props,
+        } => {
+            entry.set("source", pointer_source(ctx, id, pointer_type.as_deref())?)?;
+            let item = rquickjs::Object::new(ctx.clone())?;
+            item.set("type", "pointerDown")?;
+            item.set("button", *button)?;
+            apply_pointer_props(&item, props)?;
+            entry.set("item", item)?;
+        }
+        crate::InputEvent::PointerUp {
+            id,
+            pointer_type,
+            button,
+            props,
+        } => {
+            entry.set("source", pointer_source(ctx, id, pointer_type.as_deref())?)?;
+            let item = rquickjs::Object::new(ctx.clone())?;
+            item.set("type", "pointerUp")?;
+            item.set("button", *button)?;
+            apply_pointer_props(&item, props)?;
+            entry.set("item", item)?;
+        }
+        crate::InputEvent::PointerCancel { id, pointer_type } => {
+            entry.set("source", pointer_source(ctx, id, pointer_type.as_deref())?)?;
+            let item = rquickjs::Object::new(ctx.clone())?;
+            item.set("type", "pointerCancel")?;
+            entry.set("item", item)?;
+        }
+        crate::InputEvent::KeyDown {
+            id,
+            value,
+            modifiers,
+        } => set_key_entry(ctx, &entry, id, "keyDown", value, *modifiers)?,
+        crate::InputEvent::KeyUp {
+            id,
+            value,
+            modifiers,
+        } => set_key_entry(ctx, &entry, id, "keyUp", value, *modifiers)?,
+        crate::InputEvent::WheelScroll {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => {
+            let source = rquickjs::Object::new(ctx.clone())?;
+            source.set("type", "wheel")?;
+            source.set("id", "wheel")?;
+            entry.set("source", source)?;
+            let item = rquickjs::Object::new(ctx.clone())?;
+            item.set("type", "scroll")?;
+            item.set("origin", "viewport")?;
+            item.set("x", *x)?;
+            item.set("y", *y)?;
+            item.set("deltaX", *delta_x)?;
+            item.set("deltaY", *delta_y)?;
+            entry.set("item", item)?;
+        }
+    }
+    Ok(entry)
+}
+
+fn set_key_entry<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    entry: &rquickjs::Object<'js>,
+    id: &str,
+    kind: &str,
+    value: &str,
+    modifiers: Option<u32>,
+) -> rquickjs::Result<()> {
+    let source = rquickjs::Object::new(ctx.clone())?;
+    source.set("type", "key")?;
+    source.set("id", id)?;
+    entry.set("source", source)?;
+    let item = rquickjs::Object::new(ctx.clone())?;
+    item.set("type", kind)?;
+    item.set("value", value)?;
+    if let Some(m) = modifiers {
+        item.set("modifiers", m)?;
+    }
+    entry.set("item", item)?;
+    Ok(())
+}

@@ -10,7 +10,7 @@ use bidi_protocol::input::{
     SetFilesParameters, SourceActions, WheelSourceAction,
 };
 use bidi_protocol::{EmptyResult, ErrorCode};
-use browser::RemoteValue;
+use browser::{ActionElementRef, ActionOriginError, RemoteValue};
 use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -42,7 +42,10 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // https://w3c.github.io/webdriver/#processing-actions
-fn normalize_action_sources(actions: &[SourceActions]) -> Result<Vec<Value>, BidiError> {
+fn normalize_action_sources(
+    actions: &[SourceActions],
+    context: &str,
+) -> Result<Vec<Value>, BidiError> {
     for source in actions {
         match source {
             SourceActions::KeySourceActions(key) => {
@@ -76,7 +79,7 @@ fn normalize_action_sources(actions: &[SourceActions]) -> Result<Vec<Value>, Bid
         let mut value = bidi_protocol::ToValue::to_value(source);
         if let Some(items) = value.get_mut("actions").and_then(Value::as_array_mut) {
             for item in items {
-                rewrite_element_origin(item);
+                rewrite_element_origin(item, context);
             }
         }
         normalized.push(value);
@@ -84,7 +87,7 @@ fn normalize_action_sources(actions: &[SourceActions]) -> Result<Vec<Value>, Bid
     Ok(normalized)
 }
 
-fn rewrite_element_origin(item: &mut Value) {
+fn rewrite_element_origin(item: &mut Value, context: &str) {
     let Some(shared_id) = item
         .get("origin")
         .and_then(|origin| origin.get("element"))
@@ -93,8 +96,13 @@ fn rewrite_element_origin(item: &mut Value) {
     else {
         return;
     };
-    let shared_id = shared_id.to_owned();
-    item["origin"] = json!({ "__tbBidiSharedId": shared_id });
+    let element = ActionElementRef::BidiShared {
+        shared_id: shared_id.to_owned(),
+        context: context.to_owned(),
+    };
+    if let Ok(value) = serde_json::to_value(element) {
+        item["origin"] = value;
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-input-performActions
@@ -103,16 +111,15 @@ pub(crate) async fn perform_actions(
     params: PerformActionsParameters,
 ) -> BidiResult<EmptyResult> {
     let (tab, frame) = resolve_context(state, &params.context.0).await?;
-    let normalized = normalize_action_sources(&params.actions)?;
-    let states = Arc::clone(&state.sessions.lock().await.input_states);
+    let context = format_context_id(tab.id(), frame);
+    let normalized = normalize_action_sources(&params.actions, &context)?;
+    let queues = Arc::clone(&state.sessions.lock().await.action_queues);
     let target = actions::Target {
         tab: &tab,
         frame,
-        context: Some(format_context_id(tab.id(), frame)),
-        runtime: runtime_js(),
         timeout: Some(SCRIPT_TIMEOUT),
     };
-    match actions::perform(&target, &normalized, &states).await {
+    match actions::perform(&target, &normalized, &queues).await {
         Ok(()) => Ok(EmptyResult::default()),
         Err(err) => Err(action_error(state, &params.context.0, err).await),
     }
@@ -120,14 +127,15 @@ pub(crate) async fn perform_actions(
 
 async fn action_error(state: &Arc<BidiState>, ctx: &str, err: ActionError) -> BidiError {
     match err {
-        ActionError::NoSuchNode | ActionError::Stale => {
+        ActionError::Origin(ActionOriginError::NoSuchNode | ActionOriginError::Stale) => {
             BidiError::no_such_node("action origin element not found")
         }
-        ActionError::NoSuchElement => BidiError::no_such_element("action origin is not an element"),
-        ActionError::MoveTargetOutOfBounds => {
+        ActionError::Origin(ActionOriginError::NoSuchElement) => {
+            BidiError::no_such_element("action origin is not an element")
+        }
+        ActionError::Origin(ActionOriginError::MoveTargetOutOfBounds) => {
             BidiError::move_target_out_of_bounds("move target is outside viewport")
         }
-        ActionError::MalformedReply => BidiError::unknown_error("actions returned malformed state"),
         ActionError::Script(err) => match resolve_context(state, ctx).await {
             Ok(_) => BidiError::invalid_argument(err.to_string()),
             Err(err) => err,
@@ -141,15 +149,13 @@ pub(crate) async fn release_actions(
     params: &ReleaseActionsParameters,
 ) -> BidiResult<EmptyResult> {
     let (tab, frame) = resolve_context(state, &params.context.0).await?;
-    let states = Arc::clone(&state.sessions.lock().await.input_states);
+    let queues = Arc::clone(&state.sessions.lock().await.action_queues);
     let target = actions::Target {
         tab: &tab,
         frame,
-        context: None,
-        runtime: "",
         timeout: Some(RELEASE_TIMEOUT),
     };
-    match actions::release(&target, &states).await {
+    match actions::release(&target, &queues).await {
         Ok(()) => Ok(EmptyResult::default()),
         Err(err) => Err(action_error(state, &params.context.0, err).await),
     }

@@ -227,6 +227,23 @@ pub struct Dom {
     pub request: renderer::DomRequest,
 }
 
+// https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveActionOrigin {
+    pub frame: FrameId,
+    pub origin: renderer::ActionOrigin,
+    pub offset: [f64; 2],
+    pub pointer_id: Option<String>,
+}
+
+// https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DispatchInput {
+    pub frame: FrameId,
+    pub events: Vec<renderer::InputEvent>,
+    pub timeout_ms: Option<u64>,
+}
+
 // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CancelFilePicker {
@@ -269,6 +286,8 @@ pub enum Command {
     DocumentState(DocumentState),
     ScheduleState(ScheduleState),
     Dom(Dom),
+    ResolveActionOrigin(ResolveActionOrigin),
+    DispatchInput(DispatchInput),
     CancelFilePicker(CancelFilePicker),
 }
 
@@ -322,6 +341,8 @@ renderer_requests! {
     DocumentState => renderer::DocumentLoadState;
     ScheduleState => renderer::ScheduleState;
     Dom => renderer::DomReply;
+    ResolveActionOrigin => Result<renderer::ResolvedActionOrigin, renderer::ActionOriginError>;
+    DispatchInput => ();
     CancelFilePicker => ();
 }
 
