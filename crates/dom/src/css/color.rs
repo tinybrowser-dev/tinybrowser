@@ -66,7 +66,7 @@ pub fn to_bytes([r, g, b, a]: [f32; 4]) -> [u8; 4] {
     [channel(r), channel(g), channel(b), channel(a)]
 }
 
-/// Parses a CSS Color 4 value into `[r, g, b, a]` sRGB bytes, rejecting `currentcolor`.
+// https://drafts.csswg.org/css-color-4/#parse-a-css-color-value — parses to sRGB bytes and rejects `currentcolor`.
 #[must_use]
 pub fn parse_rgba(input: &str) -> Option<[u8; 4]> {
     let url_data = crate::css::url_data();
