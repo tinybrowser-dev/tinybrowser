@@ -1369,6 +1369,194 @@ fn bidi_a_navigation_aborted_after_commit_returns_the_aborted_url() {
     server.release();
 }
 
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+#[test]
+fn bidi_a_committed_navigation_clears_stale_navigation_reports() {
+    let site_a = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><p>start</p>")),
+            ("/other", ok("text/html", b"<!doctype html><p>other</p>")),
+            ("/slow", ok("text/html", b"<!doctype html><p>slow</p>")),
+        ],
+        Some("/slow"),
+    );
+    let site_b = TestServer::start(
+        vec![("/bridge", ok("text/html", b"<!doctype html><p>bridge</p>"))],
+        None,
+    );
+    let origin_a = format!("http://localhost:{}", site_a.address().port());
+    let origin_b = format!("http://127.0.0.1:{}", site_b.address().port());
+    let slow_url = format!("{origin_a}/slow");
+    let other_url = format!("{origin_a}/other");
+    let bridge_url = format!("{origin_b}/bridge");
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.navigate(&main, &format!("{origin_a}/")).await;
+        bidi.subscribe(&["browsingContext.navigationStarted"]).await;
+
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "location.href = '/slow'",
+                "target": {"context": main},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        site_a.wait("/slow");
+        let first_started = bidi
+            .events(
+                &["browsingContext.navigationStarted"],
+                Duration::from_millis(500),
+            )
+            .await;
+        assert!(
+            first_started
+                .iter()
+                .any(|(_, params)| params["url"] == json!(slow_url)),
+            "first navigation to /slow must emit navigationStarted: {first_started:?}"
+        );
+
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "location.href = '/other'",
+                "target": {"context": main},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        bidi.wait_for_value(&main, "location.href", &other_url)
+            .await;
+        bidi.navigate(&main, &bridge_url).await;
+        site_a.release();
+
+        let _ = bidi
+            .events(
+                &["browsingContext.navigationStarted"],
+                Duration::from_millis(100),
+            )
+            .await;
+
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": format!("location.href = {slow_url:?}"),
+                "target": {"context": main},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        site_a.wait_count("/slow", 2);
+        let second_started = bidi
+            .events(
+                &["browsingContext.navigationStarted"],
+                Duration::from_millis(500),
+            )
+            .await;
+        assert!(
+            second_started
+                .iter()
+                .any(|(_, params)| params["url"] == json!(slow_url)),
+            "second navigation to /slow must emit navigationStarted: {second_started:?}"
+        );
+    });
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+#[test]
+fn bidi_a_stopped_navigation_clears_stale_navigation_reports() {
+    let site_a = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><p>start</p>")),
+            ("/slow", ok("text/html", b"<!doctype html><p>slow</p>")),
+        ],
+        Some("/slow"),
+    );
+    let site_b = TestServer::start(
+        vec![("/bridge", ok("text/html", b"<!doctype html><p>bridge</p>"))],
+        None,
+    );
+    let origin_a = format!("http://localhost:{}", site_a.address().port());
+    let origin_b = format!("http://127.0.0.1:{}", site_b.address().port());
+    let slow_url = format!("{origin_a}/slow");
+    let bridge_url = format!("{origin_b}/bridge");
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let main = bidi.context().await;
+        bidi.navigate(&main, &format!("{origin_a}/")).await;
+        bidi.subscribe(&["browsingContext.navigationStarted"]).await;
+
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "location.href = '/slow'",
+                "target": {"context": main},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        site_a.wait("/slow");
+        let first_started = bidi
+            .events(
+                &["browsingContext.navigationStarted"],
+                Duration::from_millis(500),
+            )
+            .await;
+        assert!(
+            first_started
+                .iter()
+                .any(|(_, params)| params["url"] == json!(slow_url)),
+            "first navigation to /slow must emit navigationStarted: {first_started:?}"
+        );
+
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "window.stop()",
+                "target": {"context": main},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        bidi.navigate(&main, &bridge_url).await;
+        site_a.release();
+
+        let _ = bidi
+            .events(
+                &["browsingContext.navigationStarted"],
+                Duration::from_millis(100),
+            )
+            .await;
+
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": format!("location.href = {slow_url:?}"),
+                "target": {"context": main},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        site_a.wait_count("/slow", 2);
+        let second_started = bidi
+            .events(
+                &["browsingContext.navigationStarted"],
+                Duration::from_millis(500),
+            )
+            .await;
+        assert!(
+            second_started
+                .iter()
+                .any(|(_, params)| params["url"] == json!(slow_url)),
+            "second navigation to /slow after window.stop() must emit navigationStarted: {second_started:?}"
+        );
+    });
+}
+
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline
 #[test]
 fn bidi_a_network_error_fails_the_navigate_command_and_commits_an_error_page() {
@@ -2361,6 +2549,47 @@ fn bidi_a_repeated_node_keeps_one_internal_id_and_a_closed_shadow_root_serialize
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#set-internal-ids-if-needed
+#[test]
+fn bidi_repeated_values_get_one_internal_id_each() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, "data:text/html,<p>x</p>").await;
+
+        let evaluated = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "(() => { const o = {}; return [document.body, document.body, document.body, document.head, document.head, o, o]; })()",
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+        let items = evaluated["result"]["value"]
+            .as_array()
+            .expect("array result");
+        assert_eq!(items.len(), 7, "{evaluated}");
+        let id = |index: usize| {
+            items[index]["internalId"]
+                .as_str()
+                .expect("internalId string")
+        };
+        let body_id = id(0);
+        assert_eq!(id(1), body_id, "{evaluated}");
+        assert_eq!(id(2), body_id, "{evaluated}");
+        let head_id = id(3);
+        assert_eq!(id(4), head_id, "{evaluated}");
+        let obj_id = id(5);
+        assert_eq!(id(6), obj_id, "{evaluated}");
+        assert_ne!(body_id, head_id, "{evaluated}");
+        assert_ne!(body_id, obj_id, "{evaluated}");
+        assert_ne!(head_id, obj_id, "{evaluated}");
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
 #[test]
@@ -2407,13 +2636,14 @@ fn bidi_an_awaited_script_call_fails_when_its_document_is_replaced() {
             .send(
                 "script.evaluate",
                 json!({
-                    "expression": "new Promise(() => {})",
+                    "expression": "(window.armed = true, new Promise(() => {}))",
                     "target": {"context": context},
                     "awaitPromise": true,
                 }),
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        bidi.wait_for_value(&context, "String(window.armed)", "true")
+            .await;
         bidi.navigate(&context, "data:text/html,<p>second</p>")
             .await;
         let reply = tokio::time::timeout(Duration::from_secs(5), bidi.reply(pending))

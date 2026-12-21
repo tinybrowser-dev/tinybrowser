@@ -712,6 +712,72 @@ mod tests {
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
     }
 
+    // https://fetch.spec.whatwg.org/#concept-request — the dial deadline must be computed in the injected clock domain rather than Instant::now().
+    #[tokio::test]
+    async fn a_dial_deadline_is_built_from_the_injected_clock() {
+        struct AheadClock {
+            wall: std::time::SystemTime,
+            monotonic: std::time::Instant,
+        }
+
+        impl rt::ClockSource for AheadClock {
+            fn wall(&self) -> std::time::SystemTime {
+                self.wall
+            }
+
+            fn monotonic(&self) -> std::time::Instant {
+                self.monotonic
+            }
+
+            fn is_manual(&self) -> bool {
+                true
+            }
+        }
+
+        let clock = rt::Clock::new(AheadClock {
+            wall: std::time::SystemTime::now(),
+            monotonic: std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        });
+        let transport = Arc::new(RecordingTransport::new());
+        let options = AgentOptions {
+            clock: clock.clone(),
+            ..AgentOptions::default()
+        };
+        let cache = Arc::new(HttpCache::new(clock));
+        let agent = Agent::with_transport(options, Arc::clone(&transport) as Arc<dyn Transport>);
+        let dialer = Dialer::new(agent, cache);
+        let origin = Url::parse("https://page.test/").unwrap().origin();
+        let initiator = Initiator {
+            origin: &origin,
+            space: net::AddressSpace::Public,
+            redirect: None,
+        };
+        let fetch_req = test_request(
+            "https://page.test/clock",
+            RequestPolicy::Fetch(CorsRequest {
+                mode: CorsMode::Cors,
+                credentials: net::cors::CredentialsMode::Include,
+                redirect: net::cors::RedirectMode::Follow,
+            }),
+            ReferrerRequest::Client {
+                url: Url::parse("https://page.test/").unwrap(),
+            },
+        );
+        let response = dialer
+            .dial(
+                &fetch_req,
+                initiator,
+                1,
+                DialOptions::default(),
+                &Unlimited,
+                DialDelivery::Buffered,
+            )
+            .await
+            .expect("dial with ahead injected clock must not expire immediately");
+        assert_eq!(response.outcome.status, 200);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn dialer_authorizes_a_sheet_referrer_for_fonts() {
         let transport = Arc::new(RecordingTransport::new());

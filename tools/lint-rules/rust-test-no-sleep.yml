@@ -27,7 +27,6 @@ ignores:
   - tests/browser/daemon.rs
   - tests/browser/window.rs
   - tests/browser/history.rs
-  - tests/browser/webdriver.rs
   - tests/browser/private_network.rs
   - tests/browser/fonts.rs
   - tests/browser/images.rs
@@ -52,7 +51,6 @@ metadata:
     tests/browser/daemon.rs: "asserts that a blocked and a stopped daemon have not moved after real time passes"
     tests/browser/window.rs: "asserts that no popup or refresh request appears after real time passes"
     tests/browser/history.rs: "asserts that a failed child navigation leaves the joint history alone after real time passes"
-    tests/browser/webdriver.rs: "lets a pending evaluate register before the navigation ends it"
     tests/browser/private_network.rs: "asserts that a refused cross-site hop is never dialled after real time passes"
     tests/browser/fonts.rs: "asserts that font loading does not resolve while the fetch is in flight"
     tests/browser/images.rs: "asserts that no second load or error fires after the first one arrives"

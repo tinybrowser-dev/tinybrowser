@@ -2948,6 +2948,26 @@ mod tests {
         assert!(jar.store("__Host-a=1; Secure; Path=/", &op));
     }
 
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-the-__host-prefix
+    #[test]
+    fn host_prefix_rejects_a_non_root_path_attribute() {
+        let mut jar = CookieJar::default();
+        let root = url("https://example.com/");
+        let op = http(&root, at(NOW));
+        assert!(!jar.store("__Host-a=1; Secure; Path=/foo", &op));
+    }
+
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-cookie-name-prefixes
+    #[test]
+    fn a_nameless_cookie_cannot_carry_a_prefix_in_its_value() {
+        let mut jar = CookieJar::default();
+        let root = url("https://example.com/");
+        let op = http(&root, at(NOW));
+        assert!(!jar.store("=__Host-x; Secure; Path=/", &op));
+        assert!(!jar.store("=__Secure-x; Secure", &op));
+        assert!(jar.store("=x; Secure", &op));
+    }
+
     #[test]
     fn dirty_tracking_follows_persistent_cookie_mutations_and_revisions() {
         let mut jar = CookieJar::default();

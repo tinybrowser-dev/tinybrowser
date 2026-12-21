@@ -878,11 +878,62 @@ mod tests {
         };
         assert!(rules.bypasses("127.0.0.1"));
         assert!(rules.bypasses("example.com"));
+        assert!(rules.bypasses("example.com."));
         assert!(rules.bypasses("www.EXAMPLE.com"));
+        assert!(rules.bypasses("EXAMPLE.com."));
         assert!(rules.bypasses("a.b.test"));
         assert!(rules.bypasses("[::1]"));
         assert!(!rules.bypasses("notexample.com"));
         assert!(!rules.bypasses("127.0.0.2"));
+
+        let star = super::ProxyRules {
+            bypass: vec!["*".into()],
+            ..super::ProxyRules::default()
+        };
+        assert!(star.bypasses("anything.example"));
+    }
+
+    // https://w3c.github.io/webdriver/#proxy — a scheme-specific HTTP/HTTPS proxy takes precedence over the fallback SOCKS proxy, and ws:// uses the http proxy.
+    #[test]
+    fn proxy_routes_map_ws_to_http_and_prefer_scheme_proxy_over_socks() {
+        let http_proxy: super::Proxy = "http://127.0.0.1:8080".parse().expect("http proxy");
+        let socks_proxy =
+            super::SocksProxy::new("127.0.0.1:1080", super::SocksVersion::V5).expect("socks");
+        let engine = super::HttpEngine::new(
+            super::ProxyRules {
+                http: Some(http_proxy),
+                https: None,
+                socks: Some(socks_proxy),
+                bypass: Vec::new(),
+            },
+            HostMap::default(),
+            &[],
+            false,
+        );
+        let ws = super::Url::parse("ws://origin.test/socket").expect("ws");
+        assert!(
+            matches!(
+                engine.proxied.route(&ws),
+                Some(super::ProxiedClient::Tunnel(_))
+            ),
+            "ws:// must select the http proxy over socks"
+        );
+        let http = super::Url::parse("http://origin.test/page").expect("http");
+        assert!(
+            matches!(
+                engine.proxied.route(&http),
+                Some(super::ProxiedClient::Tunnel(_))
+            ),
+            "http:// must prefer the http proxy over socks"
+        );
+        let https = super::Url::parse("https://origin.test/page").expect("https");
+        assert!(
+            matches!(
+                engine.proxied.route(&https),
+                Some(super::ProxiedClient::Socks5(_))
+            ),
+            "https:// falls back to socks when no https proxy is set"
+        );
     }
 
     #[test]

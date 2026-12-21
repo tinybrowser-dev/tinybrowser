@@ -477,6 +477,11 @@ impl BrowserServices {
 }
 
 impl BrowserHandle {
+    #[cfg(test)]
+    pub(crate) fn services(&self) -> &BrowserServices {
+        &self.services
+    }
+
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     #[must_use]
     pub fn identity(&self) -> &net::ValidIdentity {
