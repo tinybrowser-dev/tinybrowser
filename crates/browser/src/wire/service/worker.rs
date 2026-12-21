@@ -160,4 +160,3 @@ pub struct Claim {
 pub struct FocusFrame {
     pub frame: FrameId,
 }
-

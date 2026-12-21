@@ -264,7 +264,11 @@ impl ProcessHostClient {
 }
 
 impl HostClient for ProcessHostClient {
-    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<crate::wire::ServicePayload> {
+    fn call(
+        &self,
+        assignment: RendererAssignmentId,
+        call: ServiceCall,
+    ) -> Option<crate::wire::ServicePayload> {
         self.client
             .call(BrowserCall { assignment, call }, Queue::Data)
             .ok()
@@ -294,7 +298,9 @@ impl HostClient for ProcessHostClient {
                 let _call = client.call_with(
                     BrowserCall {
                         assignment,
-                        call: ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial { id })),
+                        call: ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial {
+                            id,
+                        })),
                     },
                     Queue::Data,
                     |_| {},

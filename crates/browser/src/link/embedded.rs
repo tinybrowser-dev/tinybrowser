@@ -15,7 +15,8 @@ use crate::prompt::PromptHandler;
 use crate::renderer_session::{HostClient, Session, SyncServiceHost};
 use crate::wire::{
     BrowserCall, FromRenderer, NetworkCall, RendererAssignmentId, RendererNotice, ServiceCall,
-    ServicePayload, ToRenderer, service::{network, websocket},
+    ServicePayload, ToRenderer,
+    service::{network, websocket},
 };
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — UA-defined: each embedded renderer is one OS thread with its own event loop and stack, so the cap bounds the stack and event-loop state the embedded carrier reserves.
@@ -257,11 +258,13 @@ impl HostClient for EmbeddedClient {
         let id = self.inner.send_with(
             assignment,
             ServiceCall::Network(NetworkCall::Dial(network::Dial(Box::new(request)))),
-            Box::new(move |reply| match reply.map(|payload| payload.decode::<network::Dial>()) {
-                Ok(Ok(Ok(outcome))) => completion(outcome),
-                Ok(Ok(Err(_))) => completion(Err(DialFailure::Cancelled)),
-                Ok(Err(_)) | Err(_) => completion(Err(DialFailure::Connect)),
-            }),
+            Box::new(
+                move |reply| match reply.map(|payload| payload.decode::<network::Dial>()) {
+                    Ok(Ok(Ok(outcome))) => completion(outcome),
+                    Ok(Ok(Err(_))) => completion(Err(DialFailure::Cancelled)),
+                    Ok(Err(_)) | Err(_) => completion(Err(DialFailure::Connect)),
+                },
+            ),
         );
         let inner = Arc::clone(&self.inner);
         Box::new(move || {

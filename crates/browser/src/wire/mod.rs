@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use crate::exchange::Frame;
 pub use command::{Command, RendererRequest, ReplyPayload};
 pub use payload::ReplyMismatch;
-pub use service::{
-    AssignmentReleased, BrowsingContextCall, MessagingCall, NetworkCall, ServiceCall, ServicePayload,
-    ServiceRequest, ServiceWorkerCall, StorageCall, WebSocketCall,
-};
 use renderer::{FrameId, RendererEvent, StorageKey, StorageKind, WebSocketEvent};
+pub use service::{
+    AssignmentReleased, BrowsingContextCall, MessagingCall, NetworkCall, ServiceCall,
+    ServicePayload, ServiceRequest, ServiceWorkerCall, StorageCall, WebSocketCall,
+};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RendererAssignmentId(u64);

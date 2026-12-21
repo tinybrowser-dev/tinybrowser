@@ -33,4 +33,3 @@ pub struct Close {
 pub struct Cancel {
     pub id: renderer::WebSocketId,
 }
-

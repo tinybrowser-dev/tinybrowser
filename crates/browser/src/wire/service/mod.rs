@@ -5,9 +5,7 @@ pub mod storage;
 pub mod websocket;
 pub mod worker;
 
-use renderer::{
-    DialFailure, DialOutcome, FrameId, StorageChange, StorageError, WindowId,
-};
+use renderer::{DialFailure, DialOutcome, FrameId, StorageChange, StorageError, WindowId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 

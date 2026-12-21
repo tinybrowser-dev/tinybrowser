@@ -76,4 +76,3 @@ pub struct UserPrompt {
     pub message: String,
     pub default_value: Option<String>,
 }
-

@@ -958,21 +958,11 @@ async fn route_service_call(
                 .read_stream(assignment_id, stream)
                 .await
                 .map(|chunk| chunk.map(BodyChunk::new));
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<network::DialRead>(&result),
-            )
-            .await?;
+            send_typed_reply::<network::DialRead>(&context.responder, id, &result).await?;
         }
         ServiceCall::Network(NetworkCall::CancelStream(network::CancelStream { id: stream })) => {
             assignment.network.cancel_stream(assignment_id, stream);
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<network::CancelStream>(&()),
-            )
-            .await?;
+            send_typed_reply::<network::CancelStream>(&context.responder, id, &()).await?;
         }
         ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial { id: target })) => {
             if let Some(dial) = context
@@ -986,12 +976,7 @@ async fn route_service_call(
                 }
                 let _sent = dial.cancel.send(true);
             }
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<network::CancelDial>(&()),
-            )
-            .await?;
+            send_typed_reply::<network::CancelDial>(&context.responder, id, &()).await?;
         }
         ServiceCall::ServiceWorker(call) => {
             logging::trace!(target: "browser::service_worker", "async call {:?}", call);
@@ -1016,12 +1001,7 @@ async fn route_service_call(
                     payload,
                     source: (assignment_id, channel),
                 }));
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<messaging::BroadcastPost>(&()),
-            )
-            .await?;
+            send_typed_reply::<messaging::BroadcastPost>(&context.responder, id, &()).await?;
         }
         ServiceCall::Storage(call) => {
             return route_storage_call(context, assignment_id, &assignment, id, call).await;
@@ -1038,21 +1018,11 @@ async fn route_service_call(
             call,
         }) => {
             let reply = context.extension_call(&assignment, extension_context, frame, call);
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<Extension>(&reply),
-            )
-            .await?;
+            send_typed_reply::<Extension>(&context.responder, id, &reply).await?;
         }
         ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
             let injections = context.document_content_scripts(&assignment, frame, &url);
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<ContentScripts>(&injections),
-            )
-            .await?;
+            send_typed_reply::<ContentScripts>(&context.responder, id, &injections).await?;
         }
     }
     Ok(())
@@ -1568,7 +1538,11 @@ fn route_dial_call(
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
         if responder
-            .reply(id, ServicePayload::reply::<network::Dial>(&outcome), Queue::Data)
+            .reply(
+                id,
+                ServicePayload::reply::<network::Dial>(&outcome),
+                Queue::Data,
+            )
             .await
             .is_err()
         {
@@ -2172,12 +2146,7 @@ async fn route_window_call(
                     | crate::browser::RegistryError::TabClosed(_),
                 ) => {}
             }
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<browsing::WindowName>(&()),
-            )
-            .await?;
+            send_typed_reply::<browsing::WindowName>(&context.responder, id, &()).await?;
         }
         BrowsingContextCall::NavigateNamed(browsing::NavigateNamed {
             name,
@@ -2214,24 +2183,14 @@ async fn route_window_call(
         }
         BrowsingContextCall::WindowClose(browsing::WindowClose { window }) => {
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<browsing::WindowClose>(&()),
-            )
-            .await?;
+            send_typed_reply::<browsing::WindowClose>(&context.responder, id, &()).await?;
             if let Ok(target) = TabId::try_from(window) {
                 spawn_window_close(context.browser.clone(), context.tabs.clone(), tab, target);
             }
         }
         BrowsingContextCall::Opener(_) => {
             let opener = context.tabs.opener(tab).map(TabId::window);
-            send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<browsing::Opener>(&opener),
-            )
-            .await?;
+            send_typed_reply::<browsing::Opener>(&context.responder, id, &opener).await?;
         }
         BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
             route_window_message(context, assignment, id, window, message).await?;
@@ -2326,7 +2285,11 @@ fn spawn_user_prompt(
             .open_prompt(tab, &user_context, frame, kind, message, default_value)
             .await;
         if responder
-            .reply(id, ServicePayload::reply::<browsing::UserPrompt>(&outcome), Queue::Data)
+            .reply(
+                id,
+                ServicePayload::reply::<browsing::UserPrompt>(&outcome),
+                Queue::Data,
+            )
             .await
             .is_err()
         {
@@ -2837,13 +2800,11 @@ impl ServiceContext {
                 frame,
                 call,
             ))),
-            ServiceCall::ContentScripts(ContentScripts { frame, url }) => Some(
-                ServicePayload::reply::<ContentScripts>(&self.document_content_scripts(
-                    &authority,
-                    frame,
-                    &url,
-                )),
-            ),
+            ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
+                Some(ServicePayload::reply::<ContentScripts>(
+                    &self.document_content_scripts(&authority, frame, &url),
+                ))
+            }
             ServiceCall::Network(NetworkCall::CancelStream(network::CancelStream { id })) => {
                 authority.network.cancel_stream(assignment, id);
                 Some(ServicePayload::reply::<network::CancelStream>(&()))
@@ -3828,19 +3789,21 @@ impl ServiceContext {
         message: String,
         default_value: Option<String>,
     ) -> ServicePayload {
-        ServicePayload::reply::<browsing::UserPrompt>(&(match &self.prompt {
-            Some(handler) => handler(crate::prompt::PromptRequest {
-                frame,
-                kind,
-                message,
-                default_value,
+        ServicePayload::reply::<browsing::UserPrompt>(
+            &(match &self.prompt {
+                Some(handler) => handler(crate::prompt::PromptRequest {
+                    frame,
+                    kind,
+                    message,
+                    default_value,
+                }),
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+                None if kind == renderer::PromptKind::BeforeUnload => {
+                    renderer::PromptOutcome::Accepted { text: None }
+                }
+                None => renderer::PromptOutcome::Dismissed,
             }),
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-            None if kind == renderer::PromptKind::BeforeUnload => {
-                renderer::PromptOutcome::Accepted { text: None }
-            }
-            None => renderer::PromptOutcome::Dismissed,
-        }))
+        )
     }
 }
 
@@ -3884,6 +3847,14 @@ async fn send_released_reply(
     _call: &ServiceCall,
 ) -> Result<(), RendererViolation> {
     send_reply(responder, id, ServicePayload::released()).await
+}
+
+async fn send_typed_reply<C: crate::wire::ServiceRequest>(
+    responder: &BrowserServiceResponder,
+    id: RequestId,
+    value: &C::Reply,
+) -> Result<(), RendererViolation> {
+    send_reply(responder, id, ServicePayload::reply::<C>(value)).await
 }
 
 async fn send_reply(
@@ -4295,7 +4266,9 @@ fn route_service_worker_call(
             client_url,
         }) => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            Ok(ServicePayload::reply::<worker::Update>(&door.update(&scope)?))
+            Ok(ServicePayload::reply::<worker::Update>(
+                &door.update(&scope)?,
+            ))
         }
         ServiceWorkerCall::Unregister(worker::Unregister {
             frame,
@@ -4437,7 +4410,9 @@ fn route_service_worker_worker_call(
             worker,
         }) => {
             broker.extension_event_dispatched(worker, context.renderer);
-            Ok(ServicePayload::reply::<worker::ExtensionEventDispatched>(&()))
+            Ok(ServicePayload::reply::<worker::ExtensionEventDispatched>(
+                &(),
+            ))
         }
         ServiceWorkerCall::Register(_)
         | ServiceWorkerCall::GetRegistration(_)
@@ -4525,7 +4500,8 @@ impl ServiceWorkerDoor {
         scope: Option<&str>,
         worker_type: service_workers::WorkerType,
         update_via_cache: service_workers::UpdateViaCache,
-    ) -> Result<Result<renderer::ServiceWorkerOutcome, service_workers::JobError>, RendererViolation> {
+    ) -> Result<Result<renderer::ServiceWorkerOutcome, service_workers::JobError>, RendererViolation>
+    {
         let Some(storage_key) = self.storage else {
             return Ok(Err(service_workers::JobError::Security));
         };
@@ -4550,13 +4526,16 @@ impl ServiceWorkerDoor {
 
     // https://w3c.github.io/ServiceWorker/#get-registrations-algorithm
     fn registrations(&self) -> Vec<service_workers::RegistrationSnapshot> {
-        self.storage
-            .as_ref()
-            .map_or_else(Vec::new, |storage_key| self.broker.registrations(storage_key))
+        self.storage.as_ref().map_or_else(Vec::new, |storage_key| {
+            self.broker.registrations(storage_key)
+        })
     }
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm
-    fn update(&self, scope: &str) -> Result<Result<u64, service_workers::JobError>, RendererViolation> {
+    fn update(
+        &self,
+        scope: &str,
+    ) -> Result<Result<u64, service_workers::JobError>, RendererViolation> {
         let Some(storage_key) = self.storage.as_ref() else {
             return Ok(Err(service_workers::JobError::Security));
         };
@@ -4565,7 +4544,10 @@ impl ServiceWorkerDoor {
     }
 
     // https://w3c.github.io/ServiceWorker/#unregister-algorithm
-    fn unregister(&self, scope: &str) -> Result<Result<u64, service_workers::JobError>, RendererViolation> {
+    fn unregister(
+        &self,
+        scope: &str,
+    ) -> Result<Result<u64, service_workers::JobError>, RendererViolation> {
         let Some(storage_key) = self.storage.as_ref() else {
             return Ok(Err(service_workers::JobError::Security));
         };

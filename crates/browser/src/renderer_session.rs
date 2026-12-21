@@ -18,9 +18,10 @@ use crate::extension::ExtensionApiReplyExt;
 use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::service::{self, browsing, messaging, network, storage, websocket, worker};
 use crate::wire::{
-    AssignmentReleased, BodyChunk, BrowserCall, Command, FromRenderer, HostNotice, RendererAssignmentId,
-    RendererCall, RendererNotice, RendererReply, RendererRequest, ReplyMismatch, ReplyPayload,
-    ResponseStart, ServiceCall, ServicePayload, ServiceRequest, ToRenderer, command,
+    AssignmentReleased, BodyChunk, BrowserCall, Command, FromRenderer, HostNotice,
+    RendererAssignmentId, RendererCall, RendererNotice, RendererReply, RendererRequest,
+    ReplyMismatch, ReplyPayload, ResponseStart, ServiceCall, ServicePayload, ServiceRequest,
+    ToRenderer, command,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -236,7 +237,11 @@ impl NetworkHost for HostServices {
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-send
-    fn websocket_send(&self, id: renderer::WebSocketId, payload: renderer::WebSocketPayload) -> bool {
+    fn websocket_send(
+        &self,
+        id: renderer::WebSocketId,
+        payload: renderer::WebSocketPayload,
+    ) -> bool {
         self.delivered(websocket::Send { id, payload })
     }
 

@@ -8,4 +8,3 @@ pub struct BroadcastPost {
     pub payload: String,
     pub channel: u64,
 }
-

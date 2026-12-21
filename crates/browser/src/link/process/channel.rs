@@ -368,7 +368,9 @@ mod tests {
             else {
                 panic!("expected a call frame");
             };
-            let crate::wire::ServiceCall::Network(crate::wire::NetworkCall::Dial(crate::wire::service::network::Dial(request))) = call
+            let crate::wire::ServiceCall::Network(crate::wire::NetworkCall::Dial(
+                crate::wire::service::network::Dial(request),
+            )) = call
             else {
                 panic!("expected a dial");
             };
@@ -613,9 +615,9 @@ mod tests {
         let bytes = (0..=255).collect::<Vec<u8>>();
         let chunk: crate::wire::ToRenderer = crate::exchange::Frame::Reply {
             id: crate::exchange::RequestId::new(3),
-            body: crate::wire::ServicePayload::reply::<crate::wire::service::network::DialRead>(&Ok(Some(
-                crate::wire::BodyChunk::new(bytes.clone()),
-            ))),
+            body: crate::wire::ServicePayload::reply::<crate::wire::service::network::DialRead>(
+                &Ok(Some(crate::wire::BodyChunk::new(bytes.clone()))),
+            ),
         };
 
         let cases = [
@@ -639,14 +641,12 @@ mod tests {
                     );
                 }
                 Expected::StreamChunk { bytes } => {
-                    let crate::exchange::Frame::Reply {
-                        body: payload,
-                        ..
-                    } = back
-                    else {
+                    let crate::exchange::Frame::Reply { body: payload, .. } = back else {
                         panic!("{name} must round-trip as a stream chunk");
                     };
-                    let Ok(Ok(Ok(Some(chunk)))) = payload.decode::<crate::wire::service::network::DialRead>() else {
+                    let Ok(Ok(Ok(Some(chunk)))) =
+                        payload.decode::<crate::wire::service::network::DialRead>()
+                    else {
                         panic!("{name} must decode as a stream chunk");
                     };
                     assert_eq!(chunk.into_bytes(), bytes, "{name} must keep its payload");
