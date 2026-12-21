@@ -1,5 +1,5 @@
+use rt::SyncMutex;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ::extensions::{ActionIcon, ExtensionId};
 
@@ -95,26 +95,24 @@ impl ActionRecord {
 }
 
 pub(crate) struct ExtensionActionState {
-    records: Mutex<BTreeMap<ExtensionId, ActionRecord>>,
-    tied: Mutex<HashMap<TabId, TabId>>,
+    records: SyncMutex<BTreeMap<ExtensionId, ActionRecord>>,
+    tied: SyncMutex<HashMap<TabId, TabId>>,
 }
 
 impl Default for ExtensionActionState {
     fn default() -> Self {
         Self {
-            records: Mutex::new(BTreeMap::new()),
-            tied: Mutex::new(HashMap::new()),
+            records: SyncMutex::new(BTreeMap::new()),
+            tied: SyncMutex::new(HashMap::new()),
         }
     }
 }
 
 impl ExtensionActionState {
-    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-        mutex.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     pub(crate) fn view(&self, extension: ExtensionId, tab: Option<TabId>) -> ExtensionActionView {
-        let settings = Self::lock(&self.records)
+        let settings = self
+            .records
+            .lock()
             .get(&extension)
             .map_or_default(|record| record.merge(tab));
         ExtensionActionView {
@@ -136,7 +134,7 @@ impl ExtensionActionState {
         tab: Option<TabId>,
         change: impl FnOnce(&mut ActionSettings),
     ) {
-        let mut records = Self::lock(&self.records);
+        let mut records = self.records.lock();
         change(records.entry(extension).or_default().settings_mut(tab));
     }
 
@@ -194,16 +192,16 @@ impl ExtensionActionState {
 
     // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — the popup's active tab is the tab the action was triggered from
     pub(crate) fn tie(&self, popup: TabId, source: TabId) {
-        Self::lock(&self.tied).insert(popup, source);
+        self.tied.lock().insert(popup, source);
     }
 
     pub(crate) fn tied_tab(&self, popup: TabId) -> Option<TabId> {
-        Self::lock(&self.tied).get(&popup).copied()
+        self.tied.lock().get(&popup).copied()
     }
 
     pub(crate) fn tab_closed(&self, tab: TabId) {
-        Self::lock(&self.tied).remove(&tab);
-        for record in Self::lock(&self.records).values_mut() {
+        self.tied.lock().remove(&tab);
+        for record in self.records.lock().values_mut() {
             record.per_tab.remove(&tab);
         }
     }

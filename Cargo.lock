@@ -2171,6 +2171,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "logging"
 version = "0.0.26"
+dependencies = [
+ "rt",
+]
 
 [[package]]
 name = "macro-string"
@@ -3595,6 +3598,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rt",
  "serde_json",
  "sha1",
  "tokio",
@@ -4178,6 +4182,7 @@ dependencies = [
  "native-tls",
  "net",
  "png",
+ "rt",
  "rustix",
  "serde",
  "serde_json",
@@ -4735,6 +4740,7 @@ dependencies = [
  "getrandom",
  "indexmap",
  "net",
+ "rt",
  "serde",
  "url",
  "web-origin",

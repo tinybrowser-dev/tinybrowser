@@ -14,10 +14,11 @@ pub(crate) mod session;
 pub(crate) mod storage;
 pub(crate) mod web_extension;
 
+use rt::SyncMutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use browser::{
@@ -37,7 +38,6 @@ use crate::bidi::protocol::{
     user_context_id, user_prompt_handler_type, user_prompt_type,
 };
 use crate::core::Flow;
-use crate::lock;
 use crate::session::Sessions;
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -851,36 +851,36 @@ impl BidiState {
 
     pub(crate) fn attach_tab(self: &Arc<Self>, tab_id: TabId, attach: TabAttach) {
         {
-            let attached = lock(&self.attached_tabs);
+            let attached = self.attached_tabs.lock();
             if attached.contains_key(&tab_id) {
                 return;
             }
         }
         {
-            let mut attaching = lock(&self.attaching_tabs);
+            let mut attaching = self.attaching_tabs.lock();
             if !attaching.insert(tab_id) {
                 return;
             }
         }
         let Ok(tab) = self.browser.tab(tab_id) else {
-            lock(&self.attaching_tabs).remove(&tab_id);
+            self.attaching_tabs.lock().remove(&tab_id);
             return;
         };
         let Ok(rx) = tab.subscribe() else {
-            lock(&self.attaching_tabs).remove(&tab_id);
+            self.attaching_tabs.lock().remove(&tab_id);
             return;
         };
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
-        lock(&self.attached_tabs).insert(tab_id, cancel_tx);
-        lock(&self.attaching_tabs).remove(&tab_id);
+        self.attached_tabs.lock().insert(tab_id, cancel_tx);
+        self.attaching_tabs.lock().remove(&tab_id);
         let state = Arc::clone(self);
-        lock(&self.pending_tasks).push(Box::pin(async move {
+        self.pending_tasks.lock().push(Box::pin(async move {
             if attach == TabAttach::Existing {
                 realm::register_existing(&state, &tab).await;
             }
             let _ = tab.release_held_bindings().await;
             forward_tab_events(&state, tab_id, tab, rx, cancel_rx).await;
-            lock(&state.attached_tabs).remove(&tab_id);
+            state.attached_tabs.lock().remove(&tab_id);
         }));
     }
 
@@ -1009,7 +1009,7 @@ fn lifecycle_task(
                     )
                     .await;
                     realm::on_tab_closed(&state, tab, &user_context).await;
-                    lock(&state.client_windows).remove(tab);
+                    state.client_windows.lock().remove(tab);
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
                     let fallback = blank_root();
                     let root = frames
@@ -1032,7 +1032,7 @@ fn lifecycle_task(
                             &info,
                         )
                         .await;
-                    if let Some(cancel) = lock(&state.attached_tabs).remove(&tab) {
+                    if let Some(cancel) = state.attached_tabs.lock().remove(&tab) {
                         let _ = cancel.send(());
                     }
                     browser_mod::sync_page_focus(&state).await;
@@ -1138,7 +1138,7 @@ impl Connection {
                 extension_test_rx,
             )),
         ];
-        tasks.append(&mut *lock(&state.pending_tasks));
+        tasks.append(&mut *state.pending_tasks.lock());
         Self {
             state,
             tasks,
@@ -1163,7 +1163,7 @@ impl Connection {
     }
 
     pub fn poll(&mut self, context: &mut Context<'_>) -> Poll<()> {
-        self.tasks.append(&mut *lock(&self.state.pending_tasks));
+        self.tasks.append(&mut *self.state.pending_tasks.lock());
         let mut index = 0;
         while index < self.tasks.len() {
             if self.tasks[index].as_mut().poll(context).is_ready() {
@@ -1173,7 +1173,7 @@ impl Connection {
             }
         }
         {
-            let mut pending = lock(&self.state.pending_tasks);
+            let mut pending = self.state.pending_tasks.lock();
             if !pending.is_empty() {
                 context.waker().wake_by_ref();
                 self.tasks.append(&mut pending);
@@ -1209,7 +1209,7 @@ impl Connection {
 
     pub async fn close(mut self) {
         self.tasks.clear();
-        lock(&self.state.pending_tasks).clear();
+        self.state.pending_tasks.lock().clear();
         if self.standalone {
             let _ = session::end(&self.state).await;
         }
@@ -1971,7 +1971,7 @@ fn queue_file_dialog_opened(
 ) {
     let task_state = Arc::clone(state);
     let tab = tab.clone();
-    lock(&state.pending_tasks).push(Box::pin(async move {
+    state.pending_tasks.lock().push(Box::pin(async move {
         input::emit_file_dialog_opened(&task_state, &tab, dialog).await;
     }));
 }

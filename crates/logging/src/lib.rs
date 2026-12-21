@@ -143,9 +143,7 @@ pub fn install(
     sink: Box<dyn Sink>,
     clock: fn() -> SystemTime,
 ) -> Result<(), InstallError> {
-    let _guard = INSTALL_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = INSTALL_LOCK.lock();
     if LOGGER.get().is_some() {
         return Err(InstallError::AlreadyInstalled);
     }
@@ -209,7 +207,7 @@ impl Logger {
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
-static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static INSTALL_LOCK: rt::SyncMutex<()> = rt::SyncMutex::new(());
 static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
 
 #[must_use]
@@ -322,33 +320,25 @@ macro_rules! trace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex, PoisonError};
+    use rt::SyncMutex;
+    use std::sync::Arc;
 
     #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<String>>>);
+    struct Capture(Arc<SyncMutex<Vec<String>>>);
 
     impl Capture {
         fn lines(&self) -> Vec<String> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
+            self.0.lock().clone()
         }
     }
 
     impl Sink for Capture {
         fn emit(&self, _level: Level, line: String) {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(line);
+            self.0.lock().push(line);
         }
 
         fn emit_crash(&self, _level: Level, line: &str) {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(line.to_owned());
+            self.0.lock().push(line.to_owned());
         }
 
         fn flush(&self) -> FlushOutcome {

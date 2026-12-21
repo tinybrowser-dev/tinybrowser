@@ -1,5 +1,6 @@
+use rt::SyncMutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use browser::{Browser, BrowserHandle};
@@ -10,7 +11,6 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     PrepareSnapshotOptions, RestoreSnapshotOptions, RngRestorePolicy, SnapshotError,
     SnapshotManifest, SnapshotMode,
 };
-use crate::exchange::lock;
 use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
 use crate::registry::Registry;
@@ -79,7 +79,7 @@ impl Drop for SessionGuard {
 }
 
 pub(crate) struct LiveBrowser {
-    browser: Mutex<Option<Browser>>,
+    browser: SyncMutex<Option<Browser>>,
     pub(crate) handle: BrowserHandle,
     pub(crate) transport: Arc<HostTransport>,
     pub(crate) files: HostFiles,
@@ -92,7 +92,7 @@ impl LiveBrowser {
     pub(crate) fn new(browser: Browser, transport: Arc<HostTransport>) -> Arc<Self> {
         let handle = browser.handle().clone();
         Arc::new(Self {
-            browser: Mutex::new(Some(browser)),
+            browser: SyncMutex::new(Some(browser)),
             handle,
             transport,
             files: HostFiles::new(),
@@ -111,7 +111,7 @@ impl LiveBrowser {
     }
 
     pub(crate) fn take_browser(&self) -> Option<Browser> {
-        lock(&self.browser).take()
+        self.browser.lock().take()
     }
 
     fn in_flight_io(&self) -> InFlightIoCounts {
@@ -139,7 +139,7 @@ struct SnapshotRoot {
     live: Arc<LiveBrowser>,
 }
 
-static SNAPSHOT_ROOT: Mutex<Option<SnapshotRoot>> = Mutex::new(None);
+static SNAPSHOT_ROOT: SyncMutex<Option<SnapshotRoot>> = SyncMutex::new(None);
 
 const fn has_in_flight_io(counts: &InFlightIoCounts) -> bool {
     counts.fetches > 0
@@ -240,7 +240,7 @@ pub(crate) fn prepare(
         aborted_io,
     };
     runtime::freeze();
-    *lock(&SNAPSHOT_ROOT) = Some(SnapshotRoot {
+    *SNAPSHOT_ROOT.lock() = Some(SnapshotRoot {
         format_version: SNAPSHOT_FORMAT_VERSION,
         frozen_at: Instant::now(),
         live: Arc::clone(live),
@@ -252,7 +252,7 @@ pub(crate) fn unfreeze(live: &Arc<LiveBrowser>) -> Result<(), SnapshotError> {
     if !runtime::is_frozen() {
         return Err(SnapshotError::NotFrozen);
     }
-    let mut root = lock(&SNAPSHOT_ROOT);
+    let mut root = SNAPSHOT_ROOT.lock();
     match root.as_ref() {
         Some(snapshot) if Arc::ptr_eq(&snapshot.live, live) => {}
         Some(_) | None => return Err(SnapshotError::NoSnapshotRoot),
@@ -264,7 +264,7 @@ pub(crate) fn unfreeze(live: &Arc<LiveBrowser>) -> Result<(), SnapshotError> {
 }
 
 pub(crate) fn discard(live: &Arc<LiveBrowser>) {
-    let mut root = lock(&SNAPSHOT_ROOT);
+    let mut root = SNAPSHOT_ROOT.lock();
     if root
         .as_ref()
         .is_some_and(|snapshot| Arc::ptr_eq(&snapshot.live, live))
@@ -307,7 +307,7 @@ pub(crate) fn restore(options: &RestoreSnapshotOptions) -> Result<Arc<LiveBrowse
     };
     let seed = restore_seed(options.rng)?;
 
-    let mut root = lock(&SNAPSHOT_ROOT);
+    let mut root = SNAPSHOT_ROOT.lock();
     let Some(snapshot) = root.as_ref() else {
         return Err(SnapshotError::NoSnapshotRoot);
     };

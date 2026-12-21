@@ -1,55 +1,60 @@
+use rt::SyncMutex;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::bindings::exports::tinybrowser::browser::engine::SnapshotUserContext;
 use crate::context::ContextState;
-use crate::exchange::lock;
 use crate::tab::TabState;
 
 pub(crate) struct Registry {
-    contexts: Mutex<BTreeMap<String, Arc<ContextState>>>,
-    tabs: Mutex<BTreeMap<u64, Arc<TabState>>>,
+    contexts: SyncMutex<BTreeMap<String, Arc<ContextState>>>,
+    tabs: SyncMutex<BTreeMap<u64, Arc<TabState>>>,
 }
 
 impl Registry {
     pub(crate) fn new() -> Self {
         Self {
-            contexts: Mutex::new(BTreeMap::new()),
-            tabs: Mutex::new(BTreeMap::new()),
+            contexts: SyncMutex::new(BTreeMap::new()),
+            tabs: SyncMutex::new(BTreeMap::new()),
         }
     }
 
     pub(crate) fn insert_context(&self, context: Arc<ContextState>) {
-        lock(&self.contexts).insert(context.id().as_str().to_owned(), context);
+        self.contexts
+            .lock()
+            .insert(context.id().as_str().to_owned(), context);
     }
 
     pub(crate) fn context(&self, id: &str) -> Option<Arc<ContextState>> {
-        lock(&self.contexts).get(id).cloned()
+        self.contexts.lock().get(id).cloned()
     }
 
     pub(crate) fn context_ids(&self) -> Vec<String> {
-        lock(&self.contexts).keys().cloned().collect()
+        self.contexts.lock().keys().cloned().collect()
     }
 
     pub(crate) fn remove_context(&self, id: &str) {
-        lock(&self.contexts).remove(id);
-        lock(&self.tabs).retain(|_, tab| tab.user_context().as_str() != id);
+        self.contexts.lock().remove(id);
+        self.tabs
+            .lock()
+            .retain(|_, tab| tab.user_context().as_str() != id);
     }
 
     pub(crate) fn insert_tab(&self, tab: Arc<TabState>) {
-        lock(&self.tabs).insert(tab.id(), tab);
+        self.tabs.lock().insert(tab.id(), tab);
     }
 
     pub(crate) fn tab(&self, id: u64) -> Option<Arc<TabState>> {
-        lock(&self.tabs).get(&id).cloned()
+        self.tabs.lock().get(&id).cloned()
     }
 
     pub(crate) fn contains_tab(&self, id: u64) -> bool {
-        lock(&self.tabs).contains_key(&id)
+        self.tabs.lock().contains_key(&id)
     }
 
     pub(crate) fn tab_ids_in(&self, user_context: &str) -> Vec<u64> {
-        lock(&self.tabs)
+        self.tabs
+            .lock()
             .values()
             .filter(|tab| tab.user_context().as_str() == user_context)
             .map(|tab| tab.id())
@@ -57,22 +62,22 @@ impl Registry {
     }
 
     pub(crate) fn remove_tab(&self, id: u64) {
-        lock(&self.tabs).remove(&id);
+        self.tabs.lock().remove(&id);
     }
 
     pub(crate) fn sync_lifecycle(&self) {
-        let contexts: Vec<Arc<ContextState>> = lock(&self.contexts).values().cloned().collect();
+        let contexts: Vec<Arc<ContextState>> = self.contexts.lock().values().cloned().collect();
         for context in contexts {
             context.drain_lifecycle(self);
         }
     }
 
     pub(crate) fn context_count(&self) -> u32 {
-        u32::try_from(lock(&self.contexts).len()).unwrap_or(u32::MAX)
+        u32::try_from(self.contexts.lock().len()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn tab_count(&self) -> u32 {
-        u32::try_from(lock(&self.tabs).len()).unwrap_or(u32::MAX)
+        u32::try_from(self.tabs.lock().len()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn manifest(&self) -> Vec<SnapshotUserContext> {

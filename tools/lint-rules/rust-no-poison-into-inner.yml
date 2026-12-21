@@ -1,0 +1,23 @@
+id: rust-no-poison-into-inner
+language: Rust
+severity: error
+message: Use rt::SyncMutex or rt::SyncRwLock instead of unwrapping std::sync::PoisonError::into_inner.
+note: rt::SyncMutex::lock and rt::SyncRwLock::read/write already recover from poisoned locks without repeating unwrap_or_else(PoisonError::into_inner) or helper copies.
+files:
+  - src/**/*.rs
+  - crates/**/*.rs
+  - tests/**/*.rs
+  - tools/**/*.rs
+  - apps/**/*.rs
+  - packages/**/*.rs
+  - examples/**/*.rs
+ignores:
+  - crates/rt/src/sync.rs
+metadata:
+  ignore-reasons:
+    crates/rt/src/sync.rs: "defines the non-poisoning SyncMutex and SyncRwLock wrappers"
+rule:
+  any:
+    - kind: scoped_identifier
+      regex: (^|::)PoisonError::into_inner$
+    - pattern: $EXPR.unwrap_or_else(|$ERR| $ERR.into_inner())

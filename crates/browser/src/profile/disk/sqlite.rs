@@ -1,7 +1,8 @@
+use rt::SyncMutex;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::MutexGuard;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use net::{Cookie, CookieDomain, SameSite, Site};
@@ -94,7 +95,7 @@ fn parse_idb_key(key: &str) -> IndexedDbKey<'_> {
 }
 
 pub(super) struct SqliteProfileDb {
-    conn: Mutex<Connection>,
+    conn: SyncMutex<Connection>,
 }
 
 impl SqliteProfileDb {
@@ -109,12 +110,12 @@ impl SqliteProfileDb {
             Err(error) => return Err(sqlite_io_error(error)),
         };
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: SyncMutex::new(conn),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+        self.conn.lock()
     }
 
     pub(super) fn load_cookies(&self) -> io::Result<Vec<Cookie>> {

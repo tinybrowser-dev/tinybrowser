@@ -1,7 +1,8 @@
+use rt::SyncMutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use ::extensions::{
@@ -151,20 +152,20 @@ pub(crate) struct ExtensionApi {
     hub: Arc<ExtensionEventHub>,
     tabs: TabRegistry,
     cookies: Arc<CookieStores>,
-    debugger: Mutex<Option<Arc<dyn super::DebuggerTransport>>>,
-    navigation: Mutex<NavigationState>,
-    tab_groups: Mutex<TabGroups>,
-    worker_broker: Mutex<Option<std::sync::Weak<crate::service_worker::ServiceWorkerBroker>>>,
-    prefs: Mutex<ExtensionPrefs>,
+    debugger: SyncMutex<Option<Arc<dyn super::DebuggerTransport>>>,
+    navigation: SyncMutex<NavigationState>,
+    tab_groups: SyncMutex<TabGroups>,
+    worker_broker: SyncMutex<Option<std::sync::Weak<crate::service_worker::ServiceWorkerBroker>>>,
+    prefs: SyncMutex<ExtensionPrefs>,
     // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-registerContentScripts — a script registered without `persistAcrossSessions` lives only for this session, so the full list stays here and only the persistent part is written to prefs.
-    registrations: Mutex<BTreeMap<ExtensionId, Vec<RegisteredContentScript>>>,
-    storage: Mutex<StorageData>,
-    alarms: Mutex<BTreeMap<(ExtensionId, String), Alarm>>,
-    notifications: Mutex<BTreeMap<(ExtensionId, String), NotificationOptions>>,
-    uninstall_urls: Mutex<BTreeMap<ExtensionId, String>>,
-    pending_startup: Mutex<BTreeMap<ExtensionId, Vec<ExtensionApiEvent>>>,
-    messages: Mutex<BTreeMap<u64, PendingMessage>>,
-    ports: Mutex<PortState>,
+    registrations: SyncMutex<BTreeMap<ExtensionId, Vec<RegisteredContentScript>>>,
+    storage: SyncMutex<StorageData>,
+    alarms: SyncMutex<BTreeMap<(ExtensionId, String), Alarm>>,
+    notifications: SyncMutex<BTreeMap<(ExtensionId, String), NotificationOptions>>,
+    uninstall_urls: SyncMutex<BTreeMap<ExtensionId, String>>,
+    pending_startup: SyncMutex<BTreeMap<ExtensionId, Vec<ExtensionApiEvent>>>,
+    messages: SyncMutex<BTreeMap<u64, PendingMessage>>,
+    ports: SyncMutex<PortState>,
     next_id: AtomicU64,
     dirty: AtomicBool,
     alarm_wake: Arc<Notify>,
@@ -175,7 +176,7 @@ pub(crate) struct ExtensionApi {
     test_events: broadcast::Sender<ExtensionTestEvent>,
     actions: ExtensionActionState,
     // https://developer.chrome.com/docs/extensions/develop/concepts/activeTab — invoking the action grants one tab's origin until that tab navigates elsewhere.
-    active_tabs: Mutex<BTreeMap<(ExtensionId, TabId), String>>,
+    active_tabs: SyncMutex<BTreeMap<(ExtensionId, TabId), String>>,
 }
 
 impl Drop for ExtensionApi {
@@ -215,19 +216,19 @@ impl ExtensionApi {
             hub: Arc::new(ExtensionEventHub::default()),
             tabs,
             cookies,
-            debugger: Mutex::new(None),
-            navigation: Mutex::new(NavigationState::default()),
-            tab_groups: Mutex::new(TabGroups::default()),
-            worker_broker: Mutex::new(None),
-            prefs: Mutex::new(prefs),
-            registrations: Mutex::new(registrations),
-            storage: Mutex::new(storage),
-            alarms: Mutex::new(BTreeMap::new()),
-            notifications: Mutex::new(BTreeMap::new()),
-            uninstall_urls: Mutex::new(BTreeMap::new()),
-            pending_startup: Mutex::new(BTreeMap::new()),
-            messages: Mutex::new(BTreeMap::new()),
-            ports: Mutex::new(PortState::default()),
+            debugger: SyncMutex::new(None),
+            navigation: SyncMutex::new(NavigationState::default()),
+            tab_groups: SyncMutex::new(TabGroups::default()),
+            worker_broker: SyncMutex::new(None),
+            prefs: SyncMutex::new(prefs),
+            registrations: SyncMutex::new(registrations),
+            storage: SyncMutex::new(storage),
+            alarms: SyncMutex::new(BTreeMap::new()),
+            notifications: SyncMutex::new(BTreeMap::new()),
+            uninstall_urls: SyncMutex::new(BTreeMap::new()),
+            pending_startup: SyncMutex::new(BTreeMap::new()),
+            messages: SyncMutex::new(BTreeMap::new()),
+            ports: SyncMutex::new(PortState::default()),
             next_id: AtomicU64::new(1),
             dirty: AtomicBool::new(false),
             alarm_wake: Arc::new(Notify::new()),
@@ -236,7 +237,7 @@ impl ExtensionApi {
             test: TestState::default(),
             test_events,
             actions: ExtensionActionState::default(),
-            active_tabs: Mutex::new(BTreeMap::new()),
+            active_tabs: SyncMutex::new(BTreeMap::new()),
         });
         api.spawn_alarm_loop();
         Ok(api)
@@ -252,31 +253,21 @@ impl ExtensionApi {
         &self,
         broker: std::sync::Weak<crate::service_worker::ServiceWorkerBroker>,
     ) {
-        *self
-            .worker_broker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(broker);
+        *self.worker_broker.lock() = Some(broker);
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/debugger — the CDP transport lives outside this crate so the browser keeps owning the extension-facing checks.
     pub(crate) fn attach_debugger_transport(&self, transport: Arc<dyn super::DebuggerTransport>) {
-        *self.debugger.lock().unwrap_or_else(PoisonError::into_inner) = Some(transport);
+        *self.debugger.lock() = Some(transport);
     }
 
     pub(crate) fn detach_debugger_transport(&self) {
-        let transport = self
-            .debugger
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let transport = self.debugger.lock().take();
         drop(transport);
     }
 
     fn debugger_transport(&self) -> Option<Arc<dyn super::DebuggerTransport>> {
-        self.debugger
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.debugger.lock().clone()
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/render_frame_devtools_agent_host.cc — OnNavigationRequestWillBeSent checks the request URL, and ReadyToCommitNavigation, DidFinishNavigation and same-document commits re-run ShouldAllowSession; a client that may no longer attach is detached with target_closed.
@@ -316,7 +307,6 @@ impl ExtensionApi {
         let events = self
             .navigation
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .observe(tab, event, timestamp, main_url);
         for event in events {
             self.broadcast_web_navigation(event);
@@ -340,10 +330,7 @@ impl ExtensionApi {
     }
 
     pub(crate) fn forget_navigation(&self, tab: crate::actor::TabId) {
-        self.navigation
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .forget(tab);
+        self.navigation.lock().forget(tab);
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#event-onCreatedNavigationTarget — the opener and its frame are known when the browsing context is created, before the new document commits.
@@ -373,7 +360,6 @@ impl ExtensionApi {
     fn worker_broker(&self) -> Option<Arc<crate::service_worker::ServiceWorkerBroker>> {
         self.worker_broker
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
     }
@@ -467,10 +453,7 @@ impl ExtensionApi {
         match change {
             TabChange::Updated { tab, .. } => self.revoke_stale_active_tab(tab.id, &tab.url),
             TabChange::Removed { tab_id, .. } => {
-                self.active_tabs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .retain(|(_, tab), _| tab != tab_id);
+                self.active_tabs.lock().retain(|(_, tab), _| tab != tab_id);
             }
             TabChange::Created { .. } | TabChange::Activated { .. } => {}
         }
@@ -492,7 +475,6 @@ impl ExtensionApi {
         };
         self.active_tabs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .retain(|(_, granted_tab), granted_origin| {
                 *granted_tab != tab || *granted_origin == origin
             });
@@ -510,10 +492,7 @@ impl ExtensionApi {
         let Some(origin) = tab_origin(url) else {
             return;
         };
-        self.active_tabs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((extension, tab), origin);
+        self.active_tabs.lock().insert((extension, tab), origin);
     }
 
     pub(crate) fn active_tab_allows(&self, extension: ExtensionId, tab_id: i64, url: &str) -> bool {
@@ -525,7 +504,6 @@ impl ExtensionApi {
         };
         self.active_tabs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(&(extension, tab))
             .is_some_and(|granted| *granted == origin)
     }
@@ -681,7 +659,7 @@ impl ExtensionApi {
         event: WakeableEvent,
         added: bool,
     ) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefs = self.prefs.lock();
         if !prefs.set_listener(extension, event, added) {
             return;
         }
@@ -698,20 +676,14 @@ impl ExtensionApi {
         let Some(name) = event_listener_name(event) else {
             return false;
         };
-        self.prefs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .listens(extension, name)
+        self.prefs.lock().listens(extension, name)
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — DeactivateExtension forgets the worker's registration and listeners
     pub(crate) fn forget_extension(&self, extension: ExtensionId) {
-        self.registrations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&extension);
+        self.registrations.lock().remove(&extension);
         {
-            let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut prefs = self.prefs.lock();
             if prefs.clear(extension)
                 && let Err(error) = self.profile.save_extension_prefs(&prefs)
             {
@@ -738,7 +710,6 @@ impl ExtensionApi {
         let extensions: Vec<ExtensionId> = self
             .prefs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .service_worker_listeners
             .iter()
             .filter(|(_, listeners)| listeners.contains(&WakeableEvent::RuntimeStartup))
@@ -852,7 +823,6 @@ impl ExtensionApi {
     fn registered_content_scripts(&self, extension: ExtensionId) -> Vec<RegisteredContentScript> {
         self.registrations
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(&extension)
             .cloned()
             .unwrap_or_default()
@@ -861,7 +831,6 @@ impl ExtensionApi {
     fn registered_user_scripts(&self, extension: ExtensionId) -> Vec<RegisteredUserScript> {
         self.prefs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .registered_user_scripts
             .get(&extension)
             .cloned()
@@ -1198,17 +1167,14 @@ impl ExtensionApi {
             .cloned()
             .collect();
         {
-            let mut registrations = self
-                .registrations
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut registrations = self.registrations.lock();
             if scripts.is_empty() {
                 registrations.remove(&extension);
             } else {
                 registrations.insert(extension, scripts);
             }
         }
-        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefs = self.prefs.lock();
         if persisted.is_empty() {
             prefs.registered_content_scripts.remove(&extension);
         } else {
@@ -1335,7 +1301,7 @@ impl ExtensionApi {
     }
 
     fn store_user_scripts(&self, extension: ExtensionId, scripts: Vec<RegisteredUserScript>) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefs = self.prefs.lock();
         if scripts.is_empty() {
             prefs.registered_user_scripts.remove(&extension);
         } else {
@@ -1352,7 +1318,6 @@ impl ExtensionApi {
     fn user_script_worlds(&self, extension: ExtensionId) -> Vec<WorldProperties> {
         self.prefs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .user_script_worlds
             .get(&extension)
             .cloned()
@@ -1365,7 +1330,7 @@ impl ExtensionApi {
         properties: WorldProperties,
     ) -> Result<usize, String> {
         validate_world_id(properties.world_id.as_deref())?;
-        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefs = self.prefs.lock();
         let worlds = prefs.user_script_worlds.entry(extension).or_default();
         if let Some(slot) = worlds
             .iter_mut()
@@ -1392,7 +1357,7 @@ impl ExtensionApi {
     ) -> Result<(), String> {
         let world_id = world_id.filter(|world_id| !world_id.is_empty());
         validate_world_id(world_id)?;
-        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefs = self.prefs.lock();
         if let Some(worlds) = prefs.user_script_worlds.get_mut(&extension) {
             worlds.retain(|world| world.world_id.as_deref() != world_id);
         }
@@ -1622,11 +1587,7 @@ impl ExtensionApi {
                 .map(|(_, snapshot)| snapshot.index)
                 .min()
                 .unwrap_or(0);
-            let group = self
-                .tab_groups
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .create(window_id, index);
+            let group = self.tab_groups.lock().create(window_id, index);
             let group_id = group.id;
             created = Some(group);
             group_id
@@ -1662,12 +1623,7 @@ impl ExtensionApi {
             if !self.tabs.tabs_in_group(group_id).is_empty() {
                 continue;
             }
-            if let Some(group) = self
-                .tab_groups
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(group_id)
-            {
+            if let Some(group) = self.tab_groups.lock().remove(group_id) {
                 self.broadcast_tab_group(TabGroupsApiEvent::Removed { group });
             }
         }
@@ -1748,18 +1704,15 @@ impl ExtensionApi {
         if delivered == 0 {
             return ExtensionApiReply::error(RECEIVING_END_DOES_NOT_EXIST);
         }
-        self.messages
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                request_id,
-                PendingMessage {
-                    extension: caller.extension,
-                    source: caller.assignment,
-                    remaining: delivered,
-                    reply: PendingReply::Api,
-                },
-            );
+        self.messages.lock().insert(
+            request_id,
+            PendingMessage {
+                extension: caller.extension,
+                source: caller.assignment,
+                remaining: delivered,
+                reply: PendingReply::Api,
+            },
+        );
         ExtensionApiReply::Pending(request_id)
     }
 
@@ -1783,7 +1736,7 @@ impl ExtensionApi {
         let target = self.next_id();
         let connection = self.next_id();
         {
-            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut ports = self.ports.lock();
             ports.endpoints.insert(
                 source,
                 PortEndpoint {
@@ -1941,7 +1894,6 @@ impl ExtensionApi {
                     .unwrap_or_else(|| format!("notification-{}", self.next_id()));
                 self.notifications
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .insert((extension, notification_id.clone()), options);
                 ExtensionApiReply::Value(StructuredValue::String(notification_id))
             }
@@ -1952,7 +1904,6 @@ impl ExtensionApi {
                 let removed = self
                     .notifications
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .remove(&(extension, notification_id))
                     .is_some();
                 ExtensionApiReply::Value(StructuredValue::Bool(removed))
@@ -2418,10 +2369,7 @@ impl ExtensionApi {
     }
 
     fn set_uninstall_url(&self, extension: ExtensionId, url: Option<String>) -> ExtensionApiReply {
-        let mut urls = self
-            .uninstall_urls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut urls = self.uninstall_urls.lock();
         match url {
             None => {
                 urls.remove(&extension);
@@ -2458,18 +2406,15 @@ impl ExtensionApi {
         if delivered == 0 {
             return ExtensionApiReply::error(RECEIVING_END_DOES_NOT_EXIST);
         }
-        self.messages
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                request_id,
-                PendingMessage {
-                    extension: caller.extension,
-                    source: caller.assignment,
-                    remaining: delivered,
-                    reply: PendingReply::Runtime,
-                },
-            );
+        self.messages.lock().insert(
+            request_id,
+            PendingMessage {
+                extension: caller.extension,
+                source: caller.assignment,
+                remaining: delivered,
+                reply: PendingReply::Runtime,
+            },
+        );
         ExtensionApiReply::Pending(request_id)
     }
 
@@ -2481,7 +2426,7 @@ impl ExtensionApi {
         response: Option<StructuredValue>,
         handled: bool,
     ) -> ExtensionApiReply {
-        let mut messages = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut messages = self.messages.lock();
         let Some(pending) = messages.get_mut(&request_id) else {
             return ExtensionApiReply::Value(StructuredValue::Null);
         };
@@ -2552,7 +2497,7 @@ impl ExtensionApi {
         let target = self.next_id();
         let connection = self.next_id();
         {
-            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut ports = self.ports.lock();
             ports.endpoints.insert(
                 source,
                 PortEndpoint {
@@ -2594,7 +2539,7 @@ impl ExtensionApi {
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-connect — a connection with no runtime.onConnect listener at the other end fires onDisconnect at the opener with the receiving-end error.
     fn close_unconnected_source(&self, caller: &ExtensionCaller, source: u64) {
         {
-            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut ports = self.ports.lock();
             if let Some(endpoint) = ports.endpoints.remove(&source)
                 && let Some(connection) = ports.connections.remove(&endpoint.connection)
             {
@@ -2618,7 +2563,7 @@ impl ExtensionApi {
         message: StructuredValue,
     ) -> ExtensionApiReply {
         let (peer, extension) = {
-            let ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let ports = self.ports.lock();
             let Some(endpoint) = ports.endpoints.get(&endpoint) else {
                 return ExtensionApiReply::Value(StructuredValue::Null);
             };
@@ -2645,7 +2590,7 @@ impl ExtensionApi {
 
     fn disconnect_port(&self, endpoint: u64) {
         let (peer, extension) = {
-            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut ports = self.ports.lock();
             let Some(endpoint) = ports.endpoints.remove(&endpoint) else {
                 return;
             };
@@ -2698,11 +2643,7 @@ impl ExtensionApi {
                 return ExtensionApiReply::error("Context cannot set the storage access level");
             }
             let area = storage_area(&call);
-            let allowed = self
-                .prefs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .access_level(caller.extension, area)
+            let allowed = self.prefs.lock().access_level(caller.extension, area)
                 == StorageAccessLevel::TrustedAndUntrustedContexts;
             if !allowed {
                 return ExtensionApiReply::error(
@@ -2737,7 +2678,7 @@ impl ExtensionApi {
         }
         match call {
             StorageApiCall::Get { area, query } => {
-                let data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+                let data = self.storage.lock();
                 ExtensionApiReply::Value(StructuredValue::Object(storage_get(
                     &data,
                     caller.extension,
@@ -2753,12 +2694,12 @@ impl ExtensionApi {
             }
             StorageApiCall::Clear { area } => self.storage_clear(caller.extension, area),
             StorageApiCall::GetBytesInUse { area, keys } => {
-                let data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+                let data = self.storage.lock();
                 let bytes = storage_bytes(&data, caller.extension, area, keys.as_deref());
                 ExtensionApiReply::Value(StructuredValue::from(bytes))
             }
             StorageApiCall::GetKeys { area } => {
-                let data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+                let data = self.storage.lock();
                 ExtensionApiReply::Value(StructuredValue::Array(
                     storage_keys(&data, caller.extension, area)
                         .into_iter()
@@ -2779,7 +2720,7 @@ impl ExtensionApi {
         area: StorageAreaName,
         access_level: StorageAccessLevel,
     ) -> ExtensionApiReply {
-        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefs = self.prefs.lock();
         if prefs.set_access_level(extension, area, access_level)
             && let Err(error) = self.profile.save_extension_prefs(&prefs)
         {
@@ -2799,7 +2740,7 @@ impl ExtensionApi {
             .permissions
             .api
             .contains(&Permission::UnlimitedStorage);
-        let mut data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut data = self.storage.lock();
         let before = area_map(&data, extension, area).clone();
         let mut changes = BTreeMap::new();
         {
@@ -2834,7 +2775,7 @@ impl ExtensionApi {
         area: StorageAreaName,
         keys: Vec<String>,
     ) -> ExtensionApiReply {
-        let mut data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut data = self.storage.lock();
         let before = area_map(&data, extension, area).clone();
         let mut changes = BTreeMap::new();
         {
@@ -2861,7 +2802,7 @@ impl ExtensionApi {
     }
 
     fn storage_clear(&self, extension: ExtensionId, area: StorageAreaName) -> ExtensionApiReply {
-        let mut data = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut data = self.storage.lock();
         let before = area_map(&data, extension, area).clone();
         let mut changes = BTreeMap::new();
         {
@@ -2966,13 +2907,12 @@ impl ExtensionApi {
                 let alarm = self.build_alarm(name, &info);
                 self.alarms
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .insert((caller.extension, alarm.name.clone()), alarm);
                 self.alarm_wake.notify_one();
                 ExtensionApiReply::Value(StructuredValue::Null)
             }
             AlarmsApiCall::Get { name } => {
-                let alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+                let alarms = self.alarms.lock();
                 ExtensionApiReply::Value(
                     alarms
                         .get(&(caller.extension, name))
@@ -2980,7 +2920,7 @@ impl ExtensionApi {
                 )
             }
             AlarmsApiCall::GetAll => {
-                let alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+                let alarms = self.alarms.lock();
                 ExtensionApiReply::Value(StructuredValue::Array(
                     alarms
                         .iter()
@@ -2993,13 +2933,12 @@ impl ExtensionApi {
                 let removed = self
                     .alarms
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .remove(&(caller.extension, name))
                     .is_some();
                 ExtensionApiReply::Value(StructuredValue::Bool(removed))
             }
             AlarmsApiCall::ClearAll => {
-                let mut alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut alarms = self.alarms.lock();
                 let before = alarms.len();
                 alarms.retain(|(extension, _), _| *extension != caller.extension);
                 let removed = alarms.len() != before;
@@ -3026,7 +2965,7 @@ impl ExtensionApi {
     }
 
     fn next_alarm_deadline(&self) -> Option<std::time::Instant> {
-        let alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+        let alarms = self.alarms.lock();
         let earliest = alarms
             .values()
             .map(|alarm| alarm.scheduled_time)
@@ -3039,7 +2978,7 @@ impl ExtensionApi {
         let now = now_millis(&self.clock);
         let mut due = Vec::new();
         {
-            let mut alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut alarms = self.alarms.lock();
             let keys: Vec<(ExtensionId, String)> = alarms
                 .iter()
                 .filter(|(_, alarm)| alarm.scheduled_time <= now)
@@ -3072,7 +3011,6 @@ impl ExtensionApi {
                 retry.scheduled_time = now + 1_000.0;
                 self.alarms
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .insert((extension, retry.name.clone()), retry);
             }
         }
@@ -3414,7 +3352,6 @@ impl ExtensionApi {
                     return self
                         .navigation
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
                         .find_document(document_id)
                         .map_or(ExtensionApiReply::Value(StructuredValue::Null), |frame| {
                             ExtensionApiReply::Value(frame.to_structured())
@@ -3435,11 +3372,7 @@ impl ExtensionApi {
                     return ExtensionApiReply::error(format!("No frame with id {frame}."));
                 };
                 let frame = renderer::FrameId::new(frame);
-                let found = self
-                    .navigation
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .frame(tab, frame);
+                let found = self.navigation.lock().frame(tab, frame);
                 match found {
                     Some(frame) => ExtensionApiReply::Value(frame.to_structured()),
                     None => ExtensionApiReply::Value(StructuredValue::Null),
@@ -3464,11 +3397,7 @@ impl ExtensionApi {
     }
 
     fn navigation_frames(&self, tab: crate::actor::TabId) -> Vec<WebNavigationFrameInfo> {
-        let frames = self
-            .navigation
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .frames(tab);
+        let frames = self.navigation.lock().frames(tab);
         if !frames.is_empty() {
             return frames;
         }
@@ -3717,18 +3646,13 @@ impl ExtensionApi {
             TabGroupsApiCall::Query { query } => Ok(StructuredValue::Array(
                 self.tab_groups
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .query(&query)
                     .iter()
                     .map(TabGroup::to_structured)
                     .collect(),
             )),
             TabGroupsApiCall::Update { group_id, update } => {
-                let updated = self
-                    .tab_groups
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .update(group_id, &update);
+                let updated = self.tab_groups.lock().update(group_id, &update);
                 match updated {
                     Some(group) => {
                         self.broadcast_tab_group(TabGroupsApiEvent::Updated {
@@ -3748,7 +3672,6 @@ impl ExtensionApi {
                 let moved = self
                     .tab_groups
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .move_group(group_id, mov.window_id, mov.index);
                 match moved {
                     Some(group) => {
@@ -3767,7 +3690,6 @@ impl ExtensionApi {
     fn tab_groups_get(&self, group_id: i64) -> Result<TabGroup, String> {
         self.tab_groups
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(group_id)
             .ok_or_else(|| format!("No group with id: {group_id}."))
     }
@@ -3801,10 +3723,7 @@ impl ExtensionApi {
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup — the first context of an extension to start receives the startup event once.
     pub(crate) fn mark_startup(&self) {
-        let mut pending = self
-            .pending_startup
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pending = self.pending_startup.lock();
         for installed in self.registry.installed() {
             pending
                 .entry(installed.id)
@@ -3816,7 +3735,6 @@ impl ExtensionApi {
     pub(crate) fn take_startup_events(&self, extension: ExtensionId) -> Vec<ExtensionApiEvent> {
         self.pending_startup
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .remove(&extension)
             .unwrap_or_default()
     }
@@ -3855,7 +3773,7 @@ impl ExtensionApi {
             return;
         };
         let version = package.manifest().version.to_string();
-        let mut prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefs = self.prefs.lock();
         if prefs.record_activation(extension, &version)
             && let Err(error) = self.profile.save_extension_prefs(&prefs)
         {
@@ -3880,7 +3798,6 @@ impl ExtensionApi {
             let activation = self
                 .prefs
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .activation(installed.id)
                 .map(ToOwned::to_owned);
             let pending_install = match activation {
@@ -3919,11 +3836,11 @@ impl ExtensionApi {
 
     pub(crate) fn release_assignment(&self, assignment: RendererAssignmentId) {
         {
-            let mut messages = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut messages = self.messages.lock();
             messages.retain(|_, pending| pending.source != assignment);
         }
         let connections = {
-            let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut ports = self.ports.lock();
             let closing: Vec<u64> = ports
                 .endpoints
                 .iter()
@@ -4935,11 +4852,12 @@ fn check_quota(
 
 #[cfg(test)]
 mod tests {
+    use rt::SyncMutex;
     use std::collections::BTreeMap;
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant, SystemTime};
 
     use ::extensions::{
@@ -5071,29 +4989,27 @@ mod tests {
     }
 
     struct Seen {
-        events: Arc<Mutex<Vec<ExtensionApiEvent>>>,
+        events: Arc<SyncMutex<Vec<ExtensionApiEvent>>>,
         _subscription: crate::extension::ExtensionEventSubscription,
     }
 
     impl Seen {
         fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ExtensionApiEvent>> {
-            self.events.lock().unwrap_or_else(PoisonError::into_inner)
+            self.events.lock()
         }
     }
 
     const OBSERVER: u64 = 1_000_000;
 
     fn subscribe(api: &Arc<ExtensionApi>, extension: ExtensionId, assignment: u64) -> Seen {
-        let events = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(SyncMutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         let subscription = api.hub().subscribe(
             extension,
             RendererAssignmentId::new(assignment),
             super::super::ExtensionListenerKind::ExtensionContext,
             Box::new(move |event, _frame| {
-                sink.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(event.clone());
+                sink.lock().push(event.clone());
                 true
             }),
         );
@@ -5274,12 +5190,7 @@ mod tests {
                 RuntimeApiEvent::PortConnect { .. }
             ))
         ));
-        assert!(
-            !api.prefs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .listens(id, WakeableEvent::RuntimeConnect)
-        );
+        assert!(!api.prefs.lock().listens(id, WakeableEvent::RuntimeConnect));
     }
 
     #[tokio::test]
@@ -5813,13 +5724,7 @@ mod tests {
             })) if *endpoint == source
                 && message == "Could not establish connection. Receiving end does not exist."
         ));
-        assert!(
-            !api.ports
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .endpoints
-                .contains_key(&source)
-        );
+        assert!(!api.ports.lock().endpoints.contains_key(&source));
     }
 
     #[tokio::test]

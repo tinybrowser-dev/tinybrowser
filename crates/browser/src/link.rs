@@ -1,9 +1,10 @@
+use rt::SyncMutex;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::SHUTDOWN_TIMEOUT;
@@ -122,16 +123,16 @@ pub(crate) struct RendererHandle {
     client: RendererClient,
     pub(crate) alive: Arc<AtomicBool>,
     kill: watch::Sender<bool>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: SyncMutex<Vec<JoinHandle<()>>>,
     pub(crate) assignments: AtomicUsize,
-    events: Mutex<Option<EventSubscription>>,
+    events: SyncMutex<Option<EventSubscription>>,
     policy: RendererCallPolicy,
     pub(crate) slot: RendererSlot,
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a process leaves the renderer budget when its teardown finishes, not when its last tab lets go. A page may wait for that release, because the teardown is bounded and the process is already gone; a live renderer never gives its slot back, so waiting for one would hang.
 pub(crate) struct RendererSlot {
-    state: Mutex<SlotState>,
+    state: SyncMutex<SlotState>,
     teardowns: Arc<AtomicUsize>,
     released: Arc<watch::Sender<u64>>,
 }
@@ -148,7 +149,7 @@ impl RendererSlot {
         released: Arc<watch::Sender<u64>>,
     ) -> Self {
         Self {
-            state: Mutex::new(SlotState {
+            state: SyncMutex::new(SlotState {
                 permit: Some(permit),
                 teardown: false,
             }),
@@ -158,7 +159,7 @@ impl RendererSlot {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a closing tab's page is on its way out before its task finishes shutting down, which is the window a page needing the budget must wait for.
@@ -287,17 +288,14 @@ impl RendererHandle {
     ) {
         let subscription =
             subscribe_renderer_events(partition, &self.client, &self.kill, self.id, registry);
-        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(subscription);
+        *self.events.lock() = Some(subscription);
         let detach = attach_service_workers(
             &partition.service_workers,
             self.id,
             &self.client,
             &self.kill,
         );
-        self.tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(detach);
+        self.tasks.lock().push(detach);
     }
 
     pub(crate) async fn assign(&self, assignment: RendererAssignmentId) -> Result<(), TabError> {
@@ -484,7 +482,7 @@ impl RendererHandle {
     pub(crate) async fn shutdown(&self) {
         self.request_shutdown();
         self.interrupt();
-        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        let tasks = std::mem::take(&mut *self.tasks.lock());
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a page turn that ignores its deadline only ends with the thread, so teardown as a whole is capped; after that, waiting on the remaining tasks buys nothing.
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         for mut task in tasks {
@@ -532,8 +530,7 @@ fn settle_reply<T>(
 
 impl Drop for RendererHandle {
     fn drop(&mut self) {
-        for task in std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner))
-        {
+        for task in std::mem::take(&mut *self.tasks.lock()) {
             task.abort();
         }
     }
@@ -574,7 +571,7 @@ struct ServiceContext {
     sessions: Arc<SessionStorage>,
     kill: watch::Sender<bool>,
     browser: crate::browser::BrowserServices,
-    dials: Arc<Mutex<HashMap<RequestId, ActiveDial>>>,
+    dials: Arc<SyncMutex<HashMap<RequestId, ActiveDial>>>,
     prompt: Option<Arc<crate::prompt::PromptHandler>>,
     extension_api: Arc<crate::extension::ExtensionApi>,
 }
@@ -762,7 +759,7 @@ struct DialTask {
     initiator_space: net::AddressSpace,
     assignment: RendererAssignmentId,
     redirect: Option<net::RequestRedirectGate>,
-    refused: Arc<Mutex<Option<(Url, u16)>>>,
+    refused: Arc<SyncMutex<Option<(Url, u16)>>>,
     kill: watch::Receiver<bool>,
     cancel: watch::Receiver<bool>,
     registry: Arc<AssignmentRegistry>,
@@ -853,11 +850,7 @@ impl DialTask {
         if released {
             self.cancel_streamed(&outcome);
         }
-        let refused = self
-            .refused
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let refused = self.refused.lock().take();
         if let Some((next, hop_status)) = refused {
             if released || *self.cancel.borrow() || *self.kill.borrow() {
                 self.cancel_streamed(&outcome);
@@ -965,12 +958,7 @@ async fn route_service_call(
             send_typed_reply::<network::CancelStream>(&context.responder, id, &()).await?;
         }
         ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial { id: target })) => {
-            if let Some(dial) = context
-                .dials
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&target)
-            {
+            if let Some(dial) = context.dials.lock().get(&target) {
                 if dial.assignment != assignment_id {
                     return Err(RendererViolation);
                 }
@@ -1074,7 +1062,7 @@ fn main_frame_load_allowed(site: &Site, request: &renderer::DialRequest) -> bool
 fn main_frame_redirect_gate(
     site: &Site,
     request: &renderer::DialRequest,
-    blocked: &Arc<Mutex<Option<(Url, u16)>>>,
+    blocked: &Arc<SyncMutex<Option<(Url, u16)>>>,
 ) -> Option<net::RequestRedirectGate> {
     if request.policy != renderer::RequestPolicy::FrameLoad || request.frame != Some(FrameId::MAIN)
     {
@@ -1087,8 +1075,7 @@ fn main_frame_redirect_gate(
             if site.allows_url(next) {
                 return net::RedirectDecision::Follow;
             }
-            *blocked.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((next.clone(), hop_status));
+            *blocked.lock() = Some((next.clone(), hop_status));
             net::RedirectDecision::Block { url: next.clone() }
         },
     ))
@@ -1496,24 +1483,20 @@ fn route_dial_call(
     // https://wicg.github.io/private-network-access/#integration-with-fetch
     let initiator_space = assignment.address_space(&context.tabs, &initiator);
     request.partition_key = partition_key_for(&request, &assignment.site);
-    let blocked_navigation = Arc::new(Mutex::new(None));
+    let blocked_navigation = Arc::new(SyncMutex::new(None));
     let redirect = main_frame_redirect_gate(&assignment.site, &request, &blocked_navigation);
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
     let worker_kill = context.kill.clone();
     let kill = context.kill.subscribe();
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    context
-        .dials
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            id,
-            ActiveDial {
-                assignment: assignment_id,
-                cancel: cancel_tx,
-            },
-        );
+    context.dials.lock().insert(
+        id,
+        ActiveDial {
+            assignment: assignment_id,
+            cancel: cancel_tx,
+        },
+    );
     let dials = context.dials.clone();
     let task = DialTask {
         network: worker_network,
@@ -1533,10 +1516,7 @@ fn route_dial_call(
     };
     rt::spawn(async move {
         let outcome = task.run().await;
-        dials
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        dials.lock().remove(&id);
         if responder
             .reply(
                 id,
@@ -3980,7 +3960,7 @@ pub(crate) async fn spawn_process(
         sessions,
         kill: kill.clone(),
         browser,
-        dials: Arc::new(Mutex::new(HashMap::new())),
+        dials: Arc::new(SyncMutex::new(HashMap::new())),
         prompt,
         extension_api,
     };
@@ -4012,9 +3992,9 @@ pub(crate) async fn spawn_process(
         client,
         alive,
         kill,
-        tasks: Mutex::new(tasks),
+        tasks: SyncMutex::new(tasks),
         assignments: AtomicUsize::new(0),
-        events: Mutex::new(events),
+        events: SyncMutex::new(events),
         policy,
         slot,
     })
@@ -4645,7 +4625,8 @@ fn parse_service_worker_url(raw: &str) -> Result<Url, RendererViolation> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use rt::SyncMutex;
+    use std::sync::Arc;
 
     use renderer::{FrameId, SandboxFlags};
     use url::Url;
@@ -5042,7 +5023,7 @@ mod tests {
             crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
                 .expect("site");
         let request = main_frame_request("https://public.example/", "https://public.example/r");
-        let blocked = Arc::new(Mutex::new(None));
+        let blocked = Arc::new(SyncMutex::new(None));
         let gate = super::main_frame_redirect_gate(&site, &request, &blocked)
             .expect("a main-frame dial installs a redirect gate");
 
@@ -5063,7 +5044,7 @@ mod tests {
             "a cross-site redirect is refused before the dial"
         );
         assert_eq!(
-            blocked.lock().expect("blocked hop").as_ref(),
+            blocked.lock().as_ref(),
             Some(&(loopback, 302)),
             "the refused hop and its status are recorded for the browser handoff"
         );
@@ -5273,7 +5254,7 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     struct HandoffTransport {
-        seen: Arc<Mutex<Vec<RecordedHandoff>>>,
+        seen: Arc<SyncMutex<Vec<RecordedHandoff>>>,
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -5300,13 +5281,11 @@ mod tests {
                     .headers
                     .get("sec-fetch-user")
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-                seen.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(RecordedHandoff {
-                        url: url.clone(),
-                        referer,
-                        fetch_user,
-                    });
+                seen.lock().push(RecordedHandoff {
+                    url: url.clone(),
+                    referer,
+                    fetch_user,
+                });
                 let mut headers = net::HeaderMap::new();
                 if url == "https://site.test/login" {
                     headers
@@ -5393,9 +5372,9 @@ mod tests {
         crate::Browser,
         crate::actor::TabHandle,
         crate::network::TabNetworkHandle,
-        Arc<Mutex<Vec<RecordedHandoff>>>,
+        Arc<SyncMutex<Vec<RecordedHandoff>>>,
     ) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let seen_for_transport = Arc::clone(&seen);
         let browser = crate::Browser::new(crate::BrowserOptions {
             config: crate::BrowserConfig {
@@ -5457,7 +5436,7 @@ mod tests {
         let site = crate::site::Site::for_url(&login_url).expect("site");
         let (releases_tx, _releases_rx) = tokio::sync::mpsc::unbounded_channel();
         let stale_request = handoff_dial_request();
-        let refused = Arc::new(Mutex::new(None));
+        let refused = Arc::new(SyncMutex::new(None));
         let redirect = super::main_frame_redirect_gate(&site, &stale_request, &refused);
         let (_kill_tx, kill_rx) = watch::channel(false);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -5487,7 +5466,6 @@ mod tests {
         let _ = tab.viewport().await;
         let stale_landed = seen
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|entry| entry.url == "https://other.test/landed");
         assert!(
@@ -5518,7 +5496,7 @@ mod tests {
             initiator_space: net::AddressSpace::Public,
             assignment: crate::wire::RendererAssignmentId::new(2),
             redirect: None,
-            refused: Arc::new(Mutex::new(None)),
+            refused: Arc::new(SyncMutex::new(None)),
             kill: kill_rx,
             cancel: cancel_rx,
             registry: Arc::new(crate::assignment::AssignmentRegistry::new(releases_tx)),
@@ -5540,7 +5518,6 @@ mod tests {
             Duration::from_secs(5),
             async || {
                 seen.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
                     .find(|entry| entry.url == landed_url.as_str())
                     .cloned()

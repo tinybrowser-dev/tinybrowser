@@ -1,8 +1,9 @@
+use rt::{SyncMutex, SyncRwLock};
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -131,9 +132,9 @@ type ContextInitScript = (InitScriptId, renderer::ScriptSource);
 #[derive(Default)]
 pub(crate) struct ContextInitScripts {
     // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — insertion order is the order a tab runs them in.
-    scripts: Mutex<Vec<ContextInitScript>>,
+    scripts: SyncMutex<Vec<ContextInitScript>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
-    bindings: Mutex<Vec<String>>,
+    bindings: SyncMutex<Vec<String>>,
     next: AtomicU64,
 }
 
@@ -152,18 +153,14 @@ impl ContextInitScripts {
     }
 
     pub(crate) fn add_binding(&self, name: &str) {
-        let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut bindings = self.bindings.lock();
         if !bindings.iter().any(|binding| binding == name) {
             bindings.push(name.to_owned());
         }
     }
 
     pub(crate) fn compose_bindings(&self, tab_bindings: &[String]) -> Vec<String> {
-        let mut mounted = self
-            .bindings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let mut mounted = self.bindings.lock().clone();
         for name in tab_bindings {
             if !mounted.contains(name) {
                 mounted.push(name.clone());
@@ -188,7 +185,7 @@ impl ContextInitScripts {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ContextInitScript>> {
-        self.scripts.lock().unwrap_or_else(PoisonError::into_inner)
+        self.scripts.lock()
     }
 }
 
@@ -199,9 +196,9 @@ pub(crate) struct ContextEmulation {
     // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
     default_time_zone: Option<renderer::TimeZone>,
     // https://w3c.github.io/webdriver-bidi/#timezone-overrides-map
-    time_zone: RwLock<Option<renderer::TimeZone>>,
+    time_zone: SyncRwLock<Option<renderer::TimeZone>>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
-    config: Arc<RwLock<EmulationConfig>>,
+    config: Arc<SyncRwLock<EmulationConfig>>,
 }
 
 impl Default for ContextEmulation {
@@ -209,7 +206,7 @@ impl Default for ContextEmulation {
         Self::new(
             UserContextId::default_context(),
             None,
-            Arc::new(RwLock::new(EmulationConfig::default())),
+            Arc::new(SyncRwLock::new(EmulationConfig::default())),
         )
     }
 }
@@ -218,12 +215,12 @@ impl ContextEmulation {
     fn new(
         user_context: UserContextId,
         default_time_zone: Option<renderer::TimeZone>,
-        config: Arc<RwLock<EmulationConfig>>,
+        config: Arc<SyncRwLock<EmulationConfig>>,
     ) -> Self {
         Self {
             user_context,
             default_time_zone,
-            time_zone: RwLock::new(None),
+            time_zone: SyncRwLock::new(None),
             config,
         }
     }
@@ -231,28 +228,19 @@ impl ContextEmulation {
     // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
     #[must_use]
     pub(crate) fn resolve(&self, tab: Option<TabId>) -> renderer::Emulation {
-        self.config
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .resolve(tab, &self.user_context)
+        self.config.read().resolve(tab, &self.user_context)
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
     #[must_use]
     pub(crate) fn locale(&self, tab: Option<TabId>) -> Option<net::LanguageTag> {
-        self.config
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .locale(tab, &self.user_context)
+        self.config.read().locale(tab, &self.user_context)
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
     #[must_use]
     pub(crate) fn offline(&self, tab: Option<TabId>) -> bool {
-        self.config
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .offline(tab, &self.user_context)
+        self.config.read().offline(tab, &self.user_context)
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
@@ -260,31 +248,23 @@ impl ContextEmulation {
     pub(crate) fn time_zone(&self) -> Option<renderer::TimeZone> {
         self.time_zone
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .or_else(|| self.default_time_zone.clone())
     }
 
     fn set_time_zone(&self, time_zone: Option<renderer::TimeZone>) {
-        *self
-            .time_zone
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = time_zone;
+        *self.time_zone.write() = time_zone;
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
     #[must_use]
     pub(crate) fn identity(&self) -> Option<net::ValidIdentity> {
-        self.config
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .identity(&self.user_context)
+        self.config.read().identity(&self.user_context)
     }
 
     fn set_identity(&self, identity: Option<net::ValidIdentity>) {
         self.config
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
             .store_identity(Target::UserContext(self.user_context.clone()), identity);
     }
 }
@@ -326,11 +306,11 @@ pub(crate) struct BrowserContext {
     extension_api: Arc<ExtensionApi>,
     default_partition: Arc<StoragePartition>,
     cookie_stores: Arc<crate::storage::CookieStores>,
-    ephemeral: RwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
+    ephemeral: SyncRwLock<HashMap<UserContextId, Arc<StoragePartition>>>,
     next_user_context: AtomicU64,
     sessions: Arc<SessionStorage>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-configuration
-    emulation: Arc<RwLock<EmulationConfig>>,
+    emulation: Arc<SyncRwLock<EmulationConfig>>,
     downloads: Arc<DownloadManager>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — every user context of this browser shares the configured idle limit
     service_worker_idle_timeout: std::time::Duration,
@@ -385,7 +365,7 @@ impl BrowserContext {
             tabs,
             Arc::clone(&cookie_stores),
         )?;
-        let config = Arc::new(RwLock::new(EmulationConfig::default()));
+        let config = Arc::new(SyncRwLock::new(EmulationConfig::default()));
         let downloads = Arc::new(DownloadManager::default());
         let emulation = Arc::new(ContextEmulation::new(
             UserContextId::default_context(),
@@ -440,7 +420,7 @@ impl BrowserContext {
                     service_workers,
                 },
             }),
-            ephemeral: RwLock::new(HashMap::new()),
+            ephemeral: SyncRwLock::new(HashMap::new()),
             cookie_stores,
             next_user_context: AtomicU64::new(1),
             sessions: Arc::new(SessionStorage::default()),
@@ -454,11 +434,7 @@ impl BrowserContext {
         if context.is_default() {
             Some(Arc::clone(&self.default_partition))
         } else {
-            self.ephemeral
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(context)
-                .cloned()
+            self.ephemeral.read().get(context).cloned()
         }
     }
 
@@ -511,32 +487,29 @@ impl BrowserContext {
         );
         self.cookie_stores
             .register(id.as_str(), Arc::clone(&cookies));
-        self.ephemeral
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                id.clone(),
-                Arc::new(StoragePartition {
-                    network,
-                    identity,
-                    services: PartitionServices {
-                        cookies,
-                        local_storage: Arc::new(StorageAreas::default()),
-                        indexed_db: Arc::new(StorageAreas::default()),
-                        object_urls: Arc::new(webstorage::ObjectUrlStore::default()),
-                        events: Arc::new(RendererEventHub::default()),
-                        init_scripts: Arc::new(ContextInitScripts::default()),
-                        emulation,
-                        downloads: Arc::clone(&self.downloads),
-                        extensions: Arc::clone(&self.extension_api),
-                        service_workers: Arc::new(
-                            crate::service_worker::ServiceWorkerBroker::with_idle_timeout(
-                                self.service_worker_idle_timeout,
-                            ),
+        self.ephemeral.write().insert(
+            id.clone(),
+            Arc::new(StoragePartition {
+                network,
+                identity,
+                services: PartitionServices {
+                    cookies,
+                    local_storage: Arc::new(StorageAreas::default()),
+                    indexed_db: Arc::new(StorageAreas::default()),
+                    object_urls: Arc::new(webstorage::ObjectUrlStore::default()),
+                    events: Arc::new(RendererEventHub::default()),
+                    init_scripts: Arc::new(ContextInitScripts::default()),
+                    emulation,
+                    downloads: Arc::clone(&self.downloads),
+                    extensions: Arc::clone(&self.extension_api),
+                    service_workers: Arc::new(
+                        crate::service_worker::ServiceWorkerBroker::with_idle_timeout(
+                            self.service_worker_idle_timeout,
                         ),
-                    },
-                }),
-            );
+                    ),
+                },
+            }),
+        );
         id
     }
 
@@ -544,21 +517,14 @@ impl BrowserContext {
         if id.is_default() {
             return false;
         }
-        let removed = self
-            .ephemeral
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
+        let removed = self.ephemeral.write().remove(id);
         let Some(partition) = removed else {
             return false;
         };
         // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/storage_partition_impl.cc — destroying a temporary profile destroys its storage partition, and that stops the partition's service workers before its services go away.
         partition.services.service_workers.shutdown();
         self.cookie_stores.unregister(id.as_str());
-        self.emulation
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .forget_user_context(id);
+        self.emulation.write().forget_user_context(id);
         self.downloads.forget_user_context(id);
         true
     }
@@ -567,13 +533,8 @@ impl BrowserContext {
     pub(crate) fn shutdown_service_workers(&self) {
         self.downloads.cancel_all();
         self.default_partition.services.service_workers.shutdown();
-        let ephemeral: Vec<Arc<StoragePartition>> = self
-            .ephemeral
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
+        let ephemeral: Vec<Arc<StoragePartition>> =
+            self.ephemeral.read().values().cloned().collect();
         for partition in ephemeral {
             partition.services.service_workers.shutdown();
         }
@@ -581,20 +542,12 @@ impl BrowserContext {
 
     #[must_use]
     pub(crate) fn has_user_context(&self, id: &UserContextId) -> bool {
-        id.is_default()
-            || self
-                .ephemeral
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(id)
+        id.is_default() || self.ephemeral.read().contains_key(id)
     }
 
     #[must_use]
     pub(crate) fn user_contexts(&self) -> Vec<UserContextId> {
-        let ephemeral = self
-            .ephemeral
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let ephemeral = self.ephemeral.read();
         let mut list = Vec::with_capacity(1 + ephemeral.len());
         list.push(UserContextId::default_context());
         let mut extra: Vec<UserContextId> = ephemeral.keys().cloned().collect();
@@ -660,7 +613,6 @@ impl BrowserContext {
         };
         self.emulation
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
             .store_identity(Target::Global, identity);
     }
 
@@ -672,10 +624,7 @@ impl BrowserContext {
         {
             return false;
         }
-        self.emulation
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .store(target, update);
+        self.emulation.write().store(target, update);
         true
     }
 
@@ -687,10 +636,7 @@ impl BrowserContext {
         {
             return false;
         }
-        self.emulation
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .store_locale(target, locale);
+        self.emulation.write().store_locale(target, locale);
         true
     }
 
@@ -874,18 +820,10 @@ impl BrowserContext {
 
     pub(crate) fn close_tab(&self, tab: TabId) {
         self.sessions.remove_namespace(tab);
-        self.emulation
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .forget_tab(tab);
+        self.emulation.write().forget_tab(tab);
         self.downloads.forget_tab(tab);
         self.default_partition.network.dnr_forget_tab(tab);
-        for partition in self
-            .ephemeral
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-        {
+        for partition in self.ephemeral.read().values() {
             partition.network.dnr_forget_tab(tab);
         }
     }

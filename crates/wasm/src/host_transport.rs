@@ -1,10 +1,11 @@
 // https://fetch.spec.whatwg.org/#concept-http-network-fetch
 
+use rt::SyncMutex;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -18,7 +19,7 @@ use crate::bindings::tinybrowser::browser::types::{
     FetchError, FetchRequest, FetchResponse, Header, WebsocketMessage, WebsocketOpen,
     WebsocketRequest,
 };
-use crate::exchange::{Exchange, Slot, lock};
+use crate::exchange::{Exchange, Slot};
 
 pub(crate) type Answer = Result<FetchResponse, FetchError>;
 
@@ -29,8 +30,8 @@ struct OpenState {
 }
 
 pub(crate) struct HostTransport {
-    exchanges: Mutex<HashMap<u64, Arc<Exchange<Answer>>>>,
-    sockets: Mutex<HashMap<u64, OpenState>>,
+    exchanges: SyncMutex<HashMap<u64, Arc<Exchange<Answer>>>>,
+    sockets: SyncMutex<HashMap<u64, OpenState>>,
     max_body_bytes: u64,
     next_id: AtomicU64,
 }
@@ -43,15 +44,15 @@ struct AbortedConnections {
 impl HostTransport {
     pub(crate) fn new(max_body_bytes: u64) -> Self {
         Self {
-            exchanges: Mutex::new(HashMap::new()),
-            sockets: Mutex::new(HashMap::new()),
+            exchanges: SyncMutex::new(HashMap::new()),
+            sockets: SyncMutex::new(HashMap::new()),
             max_body_bytes,
             next_id: AtomicU64::new(1),
         }
     }
 
     pub(crate) fn complete(&self, id: u64, answer: Answer) -> bool {
-        let Some(exchange) = lock(&self.exchanges).remove(&id) else {
+        let Some(exchange) = self.exchanges.lock().remove(&id) else {
             return false;
         };
         exchange.complete(answer);
@@ -59,19 +60,19 @@ impl HostTransport {
     }
 
     pub(crate) fn abandon(&self, id: u64) -> bool {
-        lock(&self.exchanges).remove(&id).is_some()
+        self.exchanges.lock().remove(&id).is_some()
     }
 
     pub(crate) fn has_outstanding(&self) -> bool {
-        !lock(&self.exchanges).is_empty()
+        !self.exchanges.lock().is_empty()
     }
 
     pub(crate) fn pending_fetch_count(&self) -> u32 {
-        u32::try_from(lock(&self.exchanges).len()).unwrap_or(u32::MAX)
+        u32::try_from(self.exchanges.lock().len()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn open_websocket_count(&self) -> u32 {
-        u32::try_from(lock(&self.sockets).len()).unwrap_or(u32::MAX)
+        u32::try_from(self.sockets.lock().len()).unwrap_or(u32::MAX)
     }
 
     // https://fetch.spec.whatwg.org/#concept-fetch-terminate
@@ -88,13 +89,13 @@ impl HostTransport {
     }
 
     fn fail_all_locally(&self) -> AbortedConnections {
-        let exchanges: Vec<(u64, Arc<Exchange<Answer>>)> = lock(&self.exchanges).drain().collect();
+        let exchanges: Vec<(u64, Arc<Exchange<Answer>>)> = self.exchanges.lock().drain().collect();
         let mut fetches = Vec::with_capacity(exchanges.len());
         for (id, exchange) in exchanges {
             exchange.complete(Err(FetchError::Cancelled));
             fetches.push(id);
         }
-        let websockets: Vec<u64> = lock(&self.sockets).keys().copied().collect();
+        let websockets: Vec<u64> = self.sockets.lock().keys().copied().collect();
         for &id in &websockets {
             let _delivered = self.closed_websocket(id, false, 1006, String::new());
         }
@@ -111,7 +112,7 @@ impl HostTransport {
         outcome: Result<WebsocketOpen, FetchError>,
     ) -> bool {
         let waker = {
-            let mut sockets = lock(&self.sockets);
+            let mut sockets = self.sockets.lock();
             let Some(state) = sockets.get_mut(&id) else {
                 return false;
             };
@@ -125,7 +126,7 @@ impl HostTransport {
 
     // https://websockets.spec.whatwg.org/#receiving-a-message
     pub(crate) fn receive_websocket(&self, id: u64, message: WebsocketMessage) -> bool {
-        let sockets = lock(&self.sockets);
+        let sockets = self.sockets.lock();
         let Some(state) = sockets.get(&id) else {
             return false;
         };
@@ -141,7 +142,7 @@ impl HostTransport {
 
     // https://websockets.spec.whatwg.org/#close-handshake
     pub(crate) fn closed_websocket(&self, id: u64, clean: bool, code: u16, reason: String) -> bool {
-        let Some(mut state) = lock(&self.sockets).remove(&id) else {
+        let Some(mut state) = self.sockets.lock().remove(&id) else {
             return false;
         };
         let sent = state
@@ -186,7 +187,7 @@ impl HostTransport {
                 max_body_bytes: self.max_body_bytes,
             };
             let exchange = Arc::new(Exchange::new());
-            lock(&self.exchanges).insert(id, Arc::clone(&exchange));
+            self.exchanges.lock().insert(id, Arc::clone(&exchange));
             if !host::start_fetch(&host_request) {
                 let _removed = self.abandon(id);
                 return Err(refused("the host refused the exchange"));
@@ -268,7 +269,7 @@ impl Transport for HostTransport {
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (inbound, receiver) = tokio::sync::mpsc::unbounded_channel();
-            lock(&self.sockets).insert(
+            self.sockets.lock().insert(
                 id,
                 OpenState {
                     open: Slot::new(),
@@ -284,7 +285,7 @@ impl Transport for HostTransport {
                 cookie: request.cookie_header,
             };
             if !host::start_websocket(&host_request) {
-                let _removed = lock(&self.sockets).remove(&id);
+                let _removed = self.sockets.lock().remove(&id);
                 return Err(refused("the host refused the websocket"));
             }
             let opened = OpenSlot {
@@ -346,7 +347,7 @@ impl Future for OpenSlot<'_> {
     type Output = Result<WebsocketOpen, FetchError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut sockets = lock(&self.transport.sockets);
+        let mut sockets = self.transport.sockets.lock();
         let Some(state) = sockets.get_mut(&self.id) else {
             return Poll::Ready(Err(FetchError::Cancelled));
         };
@@ -363,7 +364,7 @@ impl Future for OpenSlot<'_> {
 
 impl Drop for OpenSlot<'_> {
     fn drop(&mut self) {
-        if !self.done && lock(&self.transport.sockets).remove(&self.id).is_some() {
+        if !self.done && self.transport.sockets.lock().remove(&self.id).is_some() {
             host::close_websocket(self.id, 1001, "");
         }
     }
@@ -433,7 +434,7 @@ mod tests {
     fn complete_wakes_registered_waker_and_abandon_prevents_delivery() {
         let transport = HostTransport::new(1024);
         let exchange = Arc::new(Exchange::new());
-        lock(&transport.exchanges).insert(7, Arc::clone(&exchange));
+        transport.exchanges.lock().insert(7, Arc::clone(&exchange));
 
         let flag = Arc::new(FlagWaker::new());
         let waker = Waker::from(Arc::clone(&flag));
@@ -455,7 +456,10 @@ mod tests {
         ));
 
         let abandoned = Arc::new(Exchange::new());
-        lock(&transport.exchanges).insert(42, Arc::clone(&abandoned));
+        transport
+            .exchanges
+            .lock()
+            .insert(42, Arc::clone(&abandoned));
         assert!(transport.abandon(42));
         assert!(!transport.complete(42, Err(FetchError::Connect)));
         assert!(!abandoned.is_completed());
@@ -466,8 +470,8 @@ mod tests {
         let transport = HostTransport::new(1024);
         let first = Arc::new(Exchange::new());
         let second = Arc::new(Exchange::new());
-        lock(&transport.exchanges).insert(3, Arc::clone(&first));
-        lock(&transport.exchanges).insert(9, Arc::clone(&second));
+        transport.exchanges.lock().insert(3, Arc::clone(&first));
+        transport.exchanges.lock().insert(9, Arc::clone(&second));
 
         let mut aborted = transport.fail_all_locally();
         aborted.fetches.sort_unstable();

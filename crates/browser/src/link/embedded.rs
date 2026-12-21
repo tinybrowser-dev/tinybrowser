@@ -1,9 +1,10 @@
+use rt::SyncMutex;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use renderer::{DialCancellation, DialCompletion, DialFailure, DialRequest, Stop};
@@ -75,10 +76,6 @@ impl EmbeddedCarrier {
         self.prompt_handler = Some(handler);
         self
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl RendererCarrier for EmbeddedCarrier {
@@ -178,7 +175,7 @@ type Pending = Box<dyn FnOnce(Result<ServicePayload, exchange::Error>) + Send + 
 struct ClientInner {
     from_renderer: exchange::Sender<FromRenderer>,
     services: Arc<dyn SyncServiceHost>,
-    pending: Mutex<HashMap<RequestId, Pending>>,
+    pending: SyncMutex<HashMap<RequestId, Pending>>,
     next: AtomicU64,
     #[cfg(not(target_family = "wasm"))]
     session_thread: std::thread::ThreadId,
@@ -186,13 +183,15 @@ struct ClientInner {
 
 impl ClientInner {
     fn deliver(&self, id: RequestId, body: ServicePayload) {
-        if let Some(callback) = lock(&self.pending).remove(&id) {
+        if let Some(callback) = self.pending.lock().remove(&id) {
             callback(Ok(body));
         }
     }
 
     fn close(&self) {
-        let waiting: Vec<Pending> = lock(&self.pending)
+        let waiting: Vec<Pending> = self
+            .pending
+            .lock()
             .drain()
             .map(|(_, callback)| callback)
             .collect();
@@ -208,7 +207,7 @@ impl ClientInner {
         callback: Pending,
     ) -> Option<RequestId> {
         let id = RequestId::new(self.next.fetch_add(1, Ordering::Relaxed));
-        lock(&self.pending).insert(id, callback);
+        self.pending.lock().insert(id, callback);
         if self
             .from_renderer
             .try_send(
@@ -220,7 +219,7 @@ impl ClientInner {
             )
             .is_err()
         {
-            if let Some(callback) = lock(&self.pending).remove(&id) {
+            if let Some(callback) = self.pending.lock().remove(&id) {
                 callback(Err(exchange::Error::Closed));
             }
             return None;
@@ -379,7 +378,7 @@ impl Drive {
             inner: Arc::new(ClientInner {
                 from_renderer: from_renderer.clone(),
                 services,
-                pending: Mutex::new(HashMap::new()),
+                pending: SyncMutex::new(HashMap::new()),
                 next: AtomicU64::new(1),
                 #[cfg(not(target_family = "wasm"))]
                 session_thread: std::thread::current().id(),
@@ -1113,7 +1112,7 @@ mod tests {
         run_embedded(
             Duration::from_secs(30),
             async {
-                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let seen = Arc::new(rt::SyncMutex::new(Vec::new()));
                 let handler: Arc<PromptHandler> = {
                     let seen = Arc::clone(&seen);
                     Arc::new(move |request: PromptRequest| {
@@ -1128,7 +1127,7 @@ mod tests {
                                 renderer::PromptOutcome::Dismissed
                             }
                         };
-                        seen.lock().expect("prompt log").push(request);
+                        seen.lock().push(request);
                         answer
                     })
                 };
@@ -1156,7 +1155,7 @@ mod tests {
                 );
 
                 {
-                    let seen = seen.lock().expect("prompt log");
+                    let seen = seen.lock();
                     assert_eq!(seen.len(), 2, "each dialog reached the handler once");
                     assert_eq!(seen[0].kind, renderer::PromptKind::Prompt);
                     assert_eq!(seen[0].message, "name?");

@@ -1,8 +1,9 @@
 // https://w3c.github.io/webdriver/#dfn-dispatch-actions
 // https://w3c.github.io/webdriver-bidi/#module-input
 
+use rt::SyncMutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser::{
@@ -11,8 +12,6 @@ use browser::{
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-
-use crate::lock;
 
 // https://w3c.github.io/webdriver/#dfn-perform-a-pointer-move
 const MOVE_STEP_MS: f64 = 16.0;
@@ -24,11 +23,11 @@ pub(crate) struct ActionQueues(SyncMutex<HashMap<TabId, Arc<Mutex<()>>>>);
 
 impl ActionQueues {
     fn queue(&self, tab: TabId) -> Arc<Mutex<()>> {
-        Arc::clone(lock(&self.0).entry(tab).or_default())
+        Arc::clone(self.0.lock().entry(tab).or_default())
     }
 
     pub(crate) fn clear(&self, tab: TabId) {
-        lock(&self.0).remove(&tab);
+        self.0.lock().remove(&tab);
     }
 }
 

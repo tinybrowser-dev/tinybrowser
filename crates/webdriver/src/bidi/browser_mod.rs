@@ -20,7 +20,6 @@ use browser::{Proxy, ProxyRules, SocksProxy, SocksVersion};
 
 use crate::bidi::BidiState;
 use crate::bidi::protocol::{BidiError, BidiResult, user_context_id};
-use crate::lock;
 use crate::session::{SCREEN_SIZE, format_context_id, is_valid_proxy_host, parse_context_id};
 
 // https://w3c.github.io/webdriver-bidi/#module-browser
@@ -574,7 +573,7 @@ pub(crate) async fn get_client_windows(
         .all_tabs()
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let (active, records) = {
-        let mut windows = lock(&state.client_windows);
+        let mut windows = state.client_windows.lock();
         windows.retain_live(&ids);
         let active = windows.active(&ids);
         let records: Vec<ClientWindow> = ids.iter().map(|id| windows.get(*id)).collect();
@@ -650,7 +649,7 @@ pub(crate) async fn set_client_window_state(
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let (window, target_size) = {
-        let windows = lock(&state.client_windows);
+        let windows = state.client_windows.lock();
         windows
             .get(tab_id)
             .transition(target, rect, (current.width, current.height))
@@ -665,7 +664,7 @@ pub(crate) async fn set_client_window_state(
             .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     }
     let active = {
-        let mut windows = lock(&state.client_windows);
+        let mut windows = state.client_windows.lock();
         windows.set(tab_id, window);
         windows.active(&ids) == Some(tab_id)
     };
@@ -719,7 +718,7 @@ pub(crate) async fn sync_page_focus(state: &Arc<BidiState>) {
     let Ok(live) = state.browser.all_tabs() else {
         return;
     };
-    let changes = lock(&state.client_windows).page_focus_changes(&live);
+    let changes = state.client_windows.lock().page_focus_changes(&live);
     if changes.is_empty() {
         return;
     }

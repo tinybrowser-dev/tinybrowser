@@ -1,11 +1,12 @@
 // https://w3c.github.io/ServiceWorker/
 
+use rt::SyncMutex;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use ::extensions::{ExtensionApiEvent, ExtensionId};
@@ -912,7 +913,7 @@ impl State {
 }
 
 pub(crate) struct ServiceWorkerBroker {
-    state: Mutex<State>,
+    state: SyncMutex<State>,
     hosts: std::sync::OnceLock<Arc<dyn RendererHosts>>,
     spawner: Option<rt::Spawner>,
     idle_timeout: Duration,
@@ -934,7 +935,7 @@ impl ServiceWorkerBroker {
     #[must_use]
     pub(crate) fn with_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
-            state: Mutex::new(State::default()),
+            state: SyncMutex::new(State::default()),
             hosts: std::sync::OnceLock::new(),
             spawner: rt::Spawner::capture(),
             idle_timeout,
@@ -943,7 +944,7 @@ impl ServiceWorkerBroker {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm

@@ -1,10 +1,11 @@
+use rt::SyncMutex;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -322,7 +323,7 @@ impl ProxyRoutes {
 pub(crate) struct HttpEngine {
     clients: PnaClients,
     proxied: ProxyRoutes,
-    dial_gates: Arc<Mutex<BoundedHostMap<Arc<DialGate>>>>,
+    dial_gates: Arc<SyncMutex<BoundedHostMap<Arc<DialGate>>>>,
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake — ws switches through the http proxy rules and wss through https, the same mapping the fetch path uses.
     pub(crate) proxy: ProxyRules,
     pub(crate) host_map: HostMap,
@@ -356,7 +357,7 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const ESTABLISHED_FRESH: Duration = Duration::from_secs(60);
 
 struct DialGate {
-    state: Mutex<DialGateState>,
+    state: SyncMutex<DialGateState>,
 }
 
 struct DialGateState {
@@ -372,7 +373,7 @@ struct DialGateGuard<'a> {
 impl DialGate {
     fn new() -> Self {
         Self {
-            state: Mutex::new(DialGateState {
+            state: SyncMutex::new(DialGateState {
                 idle: true,
                 established: None,
                 waiters: Vec::new(),
@@ -387,7 +388,7 @@ impl DialGate {
     }
 
     fn poll_enter(&self, cx: &mut Context<'_>) -> Poll<Option<DialGateGuard<'_>>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         if Self::established_recently(&state) {
             return Poll::Ready(None);
         }
@@ -410,15 +411,12 @@ impl DialGate {
     }
 
     fn mark_established(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .established = Some(Instant::now());
+        self.state.lock().established = Some(Instant::now());
     }
 
     fn release(&self) {
         let waiters = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state.idle = true;
             std::mem::take(&mut state.waiters)
         };
@@ -593,7 +591,7 @@ impl HttpEngine {
         Self {
             clients,
             proxied,
-            dial_gates: Arc::new(Mutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
+            dial_gates: Arc::new(SyncMutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
             proxy: websocket_proxy,
             host_map,
             websocket_tls,
@@ -601,10 +599,7 @@ impl HttpEngine {
     }
 
     fn dial_gate(&self, key: &str) -> Arc<DialGate> {
-        let mut gates = self
-            .dial_gates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut gates = self.dial_gates.lock();
         if let Some(gate) = gates.get(key) {
             return Arc::clone(gate);
         }
@@ -1028,20 +1023,20 @@ mod tests {
 
     #[derive(Clone)]
     struct ScriptedResolver {
-        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        asked: std::sync::Arc<rt::SyncMutex<Vec<String>>>,
         addresses: std::sync::Arc<Vec<std::net::SocketAddr>>,
     }
 
     impl ScriptedResolver {
         fn new(addresses: Vec<std::net::SocketAddr>) -> Self {
             Self {
-                asked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                asked: std::sync::Arc::new(rt::SyncMutex::new(Vec::new())),
                 addresses: std::sync::Arc::new(addresses),
             }
         }
 
         fn asked(&self) -> Vec<String> {
-            self.asked.lock().expect("resolver log").clone()
+            self.asked.lock().clone()
         }
     }
 
@@ -1055,10 +1050,7 @@ mod tests {
         }
 
         fn call(&mut self, name: Name) -> Self::Future {
-            self.asked
-                .lock()
-                .expect("resolver log")
-                .push(name.as_str().to_owned());
+            self.asked.lock().push(name.as_str().to_owned());
             let addresses = (*self.addresses).clone();
             std::future::ready(Ok(addresses.into_iter()))
         }

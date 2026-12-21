@@ -7,11 +7,12 @@ pub use blob::{
     BlobOrigin, BlobRecord, MAX_OBJECT_URL_BYTES, ObjectUrlError, ObjectUrlStore, object_url_key,
 };
 
+use rt::SyncMutex;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -366,7 +367,7 @@ impl StorageMap {
 
 #[derive(Default)]
 pub struct StorageAreas {
-    areas: Mutex<StorageMap>,
+    areas: SyncMutex<StorageMap>,
     dirty: AtomicBool,
     persistence: Option<Arc<dyn StoragePersistence>>,
 }
@@ -375,7 +376,7 @@ impl StorageAreas {
     #[must_use]
     pub fn with_persistence(persistence: Arc<dyn StoragePersistence>) -> Self {
         Self {
-            areas: Mutex::new(StorageMap::default()),
+            areas: SyncMutex::new(StorageMap::default()),
             dirty: AtomicBool::new(false),
             persistence: Some(persistence),
         }
@@ -384,26 +385,17 @@ impl StorageAreas {
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-getitem
     #[must_use]
     pub fn get(&self, origin: &StorageKey, key: &str) -> Option<String> {
-        self.areas
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(origin, key)
+        self.areas.lock().get(origin, key)
     }
 
     #[must_use]
     pub fn keys(&self, origin: &StorageKey) -> Vec<String> {
-        self.areas
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys(origin)
+        self.areas.lock().keys(origin)
     }
 
     #[must_use]
     pub fn sorted_entries(&self, origin: &StorageKey) -> Vec<(String, String)> {
-        self.areas
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sorted_entries(origin)
+        self.areas.lock().sorted_entries(origin)
     }
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-setitem
@@ -413,7 +405,7 @@ impl StorageAreas {
         key: &str,
         value: &str,
     ) -> Result<Option<StorageChange>, StorageError> {
-        let mut areas = self.areas.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut areas = self.areas.lock();
         let change = areas.set(origin, key, value, TOTAL_STORAGE_QUOTA_BYTES)?;
         let Some(change) = change else {
             return Ok(None);
@@ -429,7 +421,7 @@ impl StorageAreas {
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-removeitem
     pub fn remove(&self, origin: &StorageKey, key: &str) -> Option<StorageChange> {
-        let mut areas = self.areas.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut areas = self.areas.lock();
         let change = areas.remove(origin, key)?;
         drop(areas);
         if let Some(persistence) = &self.persistence {
@@ -442,7 +434,7 @@ impl StorageAreas {
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#dom-storage-clear
     pub fn clear(&self, origin: &StorageKey) -> Option<StorageChange> {
-        let mut areas = self.areas.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut areas = self.areas.lock();
         let change = areas.clear(origin)?;
         drop(areas);
         if let Some(persistence) = &self.persistence {
@@ -454,10 +446,7 @@ impl StorageAreas {
     }
 
     pub fn clear_all(&self) {
-        self.areas
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear_all();
+        self.areas.lock().clear_all();
         if let Some(persistence) = &self.persistence {
             persistence.clear_all();
         } else {
@@ -476,14 +465,11 @@ impl StorageAreas {
 
     #[must_use]
     pub fn export(&self) -> Vec<(String, String, String)> {
-        self.areas
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .export()
+        self.areas.lock().export()
     }
 
     pub fn import(&self, rows: impl IntoIterator<Item = (String, String, String)>) -> ImportReport {
-        let mut areas = self.areas.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut areas = self.areas.lock();
         let report = areas.import(rows, TOTAL_STORAGE_QUOTA_BYTES);
         let snapshot = self.persistence.as_ref().map(|_| areas.export());
         drop(areas);
@@ -499,43 +485,32 @@ impl StorageAreas {
         &self,
         rows: impl IntoIterator<Item = (String, String, String)>,
     ) -> ImportReport {
-        let report = self
-            .areas
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .import(rows, TOTAL_STORAGE_QUOTA_BYTES);
+        let report = self.areas.lock().import(rows, TOTAL_STORAGE_QUOTA_BYTES);
         self.dirty.store(false, Ordering::SeqCst);
         report
     }
 }
 
 pub struct SessionStorage<K> {
-    namespaces: Mutex<HashMap<K, StorageMap>>,
+    namespaces: SyncMutex<HashMap<K, StorageMap>>,
 }
 
 impl<K> Default for SessionStorage<K> {
     fn default() -> Self {
         Self {
-            namespaces: Mutex::new(HashMap::new()),
+            namespaces: SyncMutex::new(HashMap::new()),
         }
     }
 }
 
 impl<K: Copy + Eq + Hash> SessionStorage<K> {
     pub fn create(&self, namespace: K) {
-        self.namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(namespace)
-            .or_default();
+        self.namespaces.lock().entry(namespace).or_default();
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#copy-session-storage
     pub fn copy(&self, source: K, target: K) -> bool {
-        let mut namespaces = self
-            .namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut namespaces = self.namespaces.lock();
         let Some(namespace) = namespaces.get(&source).cloned() else {
             return false;
         };
@@ -544,24 +519,17 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
     }
 
     pub fn remove_namespace(&self, namespace: K) {
-        self.namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&namespace);
+        self.namespaces.lock().remove(&namespace);
     }
 
     pub fn clear_all(&self) {
-        self.namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.namespaces.lock().clear();
     }
 
     #[must_use]
     pub fn get(&self, namespace: K, origin: &StorageKey, key: &str) -> Option<String> {
         self.namespaces
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(&namespace)
             .and_then(|areas| areas.get(origin, key))
     }
@@ -570,7 +538,6 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
     pub fn keys(&self, namespace: K, origin: &StorageKey) -> Vec<String> {
         self.namespaces
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(&namespace)
             .map_or_default(|areas| areas.keys(origin))
     }
@@ -579,7 +546,6 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
     pub fn sorted_entries(&self, namespace: K, origin: &StorageKey) -> Vec<(String, String)> {
         self.namespaces
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(&namespace)
             .map_or_default(|areas| areas.sorted_entries(origin))
     }
@@ -591,10 +557,7 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
         key: &str,
         value: &str,
     ) -> Result<Option<StorageChange>, StorageError> {
-        let mut namespaces = self
-            .namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut namespaces = self.namespaces.lock();
         let Some(areas) = namespaces.get_mut(&namespace) else {
             return Ok(None);
         };
@@ -604,24 +567,18 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
     pub fn remove(&self, namespace: K, origin: &StorageKey, key: &str) -> Option<StorageChange> {
         self.namespaces
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get_mut(&namespace)?
             .remove(origin, key)
     }
 
     pub fn clear(&self, namespace: K, origin: &StorageKey) -> Option<StorageChange> {
-        self.namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&namespace)?
-            .clear(origin)
+        self.namespaces.lock().get_mut(&namespace)?.clear(origin)
     }
 
     #[must_use]
     pub fn export(&self, namespace: K) -> Vec<(String, String, String)> {
         self.namespaces
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(&namespace)
             .map_or_default(StorageMap::export)
     }
@@ -631,10 +588,7 @@ impl<K: Copy + Eq + Hash> SessionStorage<K> {
         namespace: K,
         rows: impl IntoIterator<Item = (String, String, String)>,
     ) -> ImportReport {
-        let mut namespaces = self
-            .namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut namespaces = self.namespaces.lock();
         let areas = namespaces.entry(namespace).or_default();
         areas.import(rows, SESSION_STORAGE_QUOTA_BYTES)
     }
@@ -1005,47 +959,33 @@ mod tests {
 
     #[test]
     fn storage_areas_forward_mutations_to_persistence_without_dirtying_on_load() {
-        use std::sync::{Arc, Mutex, PoisonError};
+        use rt::SyncMutex;
+        use std::sync::Arc;
 
         use super::StoragePersistence;
 
         #[derive(Default)]
-        struct RecordingPersistence(Mutex<Vec<String>>);
+        struct RecordingPersistence(SyncMutex<Vec<String>>);
 
         impl StoragePersistence for RecordingPersistence {
             fn put(&self, origin: &str, key: &str, value: &str) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(format!("put:{origin}:{key}={value}"));
+                self.0.lock().push(format!("put:{origin}:{key}={value}"));
             }
 
             fn remove(&self, origin: &str, key: &str) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(format!("remove:{origin}:{key}"));
+                self.0.lock().push(format!("remove:{origin}:{key}"));
             }
 
             fn clear_origin(&self, origin: &str) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(format!("clear:{origin}"));
+                self.0.lock().push(format!("clear:{origin}"));
             }
 
             fn clear_all(&self) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push("clear_all".to_owned());
+                self.0.lock().push("clear_all".to_owned());
             }
 
             fn replace_all(&self, rows: &[(String, String, String)]) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(format!("replace:{}", rows.len()));
+                self.0.lock().push(format!("replace:{}", rows.len()));
             }
         }
 
@@ -1060,10 +1000,7 @@ mod tests {
             "1".to_owned(),
         )]);
         assert!(!storage.is_dirty());
-        assert_eq!(
-            *log.0.lock().unwrap_or_else(PoisonError::into_inner),
-            Vec::<String>::new()
-        );
+        assert_eq!(*log.0.lock(), Vec::<String>::new());
 
         assert!(storage.set(&origin, "a", "1").is_ok());
         assert_eq!(storage.set(&origin, "a", "1"), Ok(None));
@@ -1077,7 +1014,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            *log.0.lock().unwrap_or_else(PoisonError::into_inner),
+            *log.0.lock(),
             vec![
                 "put:https://app.test:a=1",
                 "remove:https://app.test:a",

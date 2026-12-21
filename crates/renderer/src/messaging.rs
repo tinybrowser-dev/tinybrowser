@@ -1,21 +1,22 @@
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 
+use rt::SyncMutex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 
 use crate::dom::tree::NodeId;
 use crate::protocol::{FrameId, SandboxFlags, TargetName};
 
 #[derive(Clone)]
-pub(crate) struct SharedHandle(Arc<Mutex<Shared>>);
+pub(crate) struct SharedHandle(Arc<SyncMutex<Shared>>);
 
 impl SharedHandle {
     pub(crate) fn new(shared: Shared) -> Self {
-        Self(Arc::new(Mutex::new(shared)))
+        Self(Arc::new(SyncMutex::new(shared)))
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     // https://fetch.spec.whatwg.org/#keepalive-flag

@@ -1,5 +1,6 @@
+use rt::SyncMutex;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use browser::{
@@ -17,7 +18,6 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     ScreenshotFormat, ScreenshotRequest, StorageEntry, TabState as WitTabState, UploadFile,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
-use crate::exchange::lock;
 use crate::input;
 use crate::registry::Registry;
 use crate::runtime;
@@ -26,9 +26,9 @@ pub(crate) struct TabState {
     browser: BrowserHandle,
     handle: TabHandle,
     automation: AutomationSession,
-    events: Mutex<Option<tokio::sync::mpsc::Receiver<TabEvent>>>,
-    pending_events: Mutex<Vec<FrameEvent>>,
-    last_response: Mutex<Option<NavigationResponse>>,
+    events: SyncMutex<Option<tokio::sync::mpsc::Receiver<TabEvent>>>,
+    pending_events: SyncMutex<Vec<FrameEvent>>,
+    last_response: SyncMutex<Option<NavigationResponse>>,
 }
 
 impl TabState {
@@ -39,9 +39,9 @@ impl TabState {
             browser,
             handle: tab,
             automation,
-            events: Mutex::new(events),
-            pending_events: Mutex::new(Vec::new()),
-            last_response: Mutex::new(None),
+            events: SyncMutex::new(events),
+            pending_events: SyncMutex::new(Vec::new()),
+            last_response: SyncMutex::new(None),
         })
     }
 
@@ -62,7 +62,7 @@ impl TabState {
     }
 
     fn drain_events(&self) {
-        let mut receiver = lock(&self.events);
+        let mut receiver = self.events.lock();
         let Some(receiver) = receiver.as_mut() else {
             return;
         };
@@ -74,7 +74,7 @@ impl TabState {
                 ..
             } = &event
             {
-                *lock(&self.last_response) = Some(NavigationResponse {
+                *self.last_response.lock() = Some(NavigationResponse {
                     url: url.clone(),
                     status: *status,
                     headers: headers
@@ -96,7 +96,7 @@ impl TabState {
                 None
             };
             if let Some(entry) = map_event(event, url) {
-                lock(&self.pending_events).push(entry);
+                self.pending_events.lock().push(entry);
             }
         }
     }
@@ -292,7 +292,7 @@ impl GuestTab for TabBinding {
 
     fn last_response(&self) -> Option<NavigationResponse> {
         self.pump_events();
-        lock(&self.last_response).clone()
+        self.last_response.lock().clone()
     }
 
     fn add_preload_script(&self, script: String) -> u64 {
@@ -581,7 +581,7 @@ impl GuestTab for TabBinding {
             return Ok(Vec::new());
         }
         self.pump_events();
-        Ok(std::mem::take(&mut *lock(&self.pending_events)))
+        Ok(std::mem::take(&mut *self.pending_events.lock()))
     }
 
     fn title(&self) -> Result<String, String> {

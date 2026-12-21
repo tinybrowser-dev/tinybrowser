@@ -1,9 +1,9 @@
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 // https://www.rfc-editor.org/rfc/rfc9111
 
+use rt::SyncMutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
 use net::cors::RequestMode;
@@ -170,7 +170,7 @@ pub enum CacheDecision {
 
 pub struct HttpCache {
     clock: Clock,
-    entries: Mutex<Entries>,
+    entries: SyncMutex<Entries>,
     next_seq: AtomicU64,
     disabled: AtomicBool,
 }
@@ -180,7 +180,7 @@ impl HttpCache {
     pub fn new(clock: Clock) -> Self {
         Self {
             clock,
-            entries: Mutex::new(HashMap::new()),
+            entries: SyncMutex::new(HashMap::new()),
             next_seq: AtomicU64::new(0),
             disabled: AtomicBool::new(false),
         }
@@ -348,7 +348,7 @@ impl HttpCache {
             sent.to_vec(),
             self.next_seq.fetch_add(1, Ordering::Relaxed),
         );
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         insert_cached(
             &mut entries,
             cache_key(request, initiator, partition),
@@ -399,22 +399,18 @@ impl HttpCache {
             headers,
             self.next_seq.fetch_add(1, Ordering::Relaxed),
         );
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         insert_cached(&mut entries, cache_key(&get, initiator, partition), entry);
     }
 
     pub fn clear(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.entries.lock().clear();
     }
 
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.4
     pub fn invalidate(&self, url: &Url, partition: u64) {
         self.entries
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .retain(|key, _| key.url != *url || key.partition != partition);
     }
 
@@ -484,7 +480,7 @@ impl HttpCache {
             return None;
         }
         let key = cache_key(request, initiator, partition);
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entries = self.entries.lock();
         let usable_entry = |entry: &CachedResponse| {
             vary_matches(entry, sent) && cache_usable(request, initiator, entry)
         };

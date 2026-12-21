@@ -1,8 +1,9 @@
 // https://html.spec.whatwg.org/multipage/webstorage.html#the-localstorage-attribute
 // https://w3c.github.io/IndexedDB/#database
 
+use rt::SyncMutex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 
 use net::{
     Cookie, CookieFilter, CookieJar, CookieOp, DirectCookie, InitiatorKind, MethodSafety,
@@ -112,22 +113,16 @@ pub(crate) fn broadcast_storage_change(
 // https://developer.chrome.com/docs/extensions/reference/api/cookies#method-getAllCookieStores — Chrome numbers the default profile store "0"; our other user contexts are already named.
 #[derive(Default)]
 pub(crate) struct CookieStores {
-    stores: Mutex<BTreeMap<String, Arc<CookieStore>>>,
+    stores: SyncMutex<BTreeMap<String, Arc<CookieStore>>>,
 }
 
 impl CookieStores {
     pub(crate) fn register(&self, user_context: &str, store: Arc<CookieStore>) {
-        self.stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(user_context.to_owned(), store);
+        self.stores.lock().insert(user_context.to_owned(), store);
     }
 
     pub(crate) fn unregister(&self, user_context: &str) {
-        self.stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(user_context);
+        self.stores.lock().remove(user_context);
     }
 
     pub(crate) fn store(&self, store_id: &str) -> Option<Arc<CookieStore>> {
@@ -136,17 +131,12 @@ impl CookieStores {
         } else {
             store_id
         };
-        self.stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(context)
-            .cloned()
+        self.stores.lock().get(context).cloned()
     }
 
     pub(crate) fn entries(&self) -> Vec<(String, String, Arc<CookieStore>)> {
         self.stores
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|(context, store)| {
                 let store_id = if context == DEFAULT_CONTEXT {
@@ -165,14 +155,14 @@ const DEFAULT_CONTEXT: &str = "default";
 
 // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html
 pub(crate) struct CookieStore {
-    jar: Arc<Mutex<CookieJar>>,
+    jar: Arc<SyncMutex<CookieJar>>,
     clock: Clock,
     persistence: Option<Arc<dyn ProfileStorage>>,
 }
 impl CookieStore {
     pub(crate) fn new(clock: Clock) -> Self {
         Self {
-            jar: Arc::new(Mutex::new(CookieJar::default())),
+            jar: Arc::new(SyncMutex::new(CookieJar::default())),
             clock,
             persistence: None,
         }
@@ -180,7 +170,7 @@ impl CookieStore {
 
     pub(crate) fn with_persistence(clock: Clock, persistence: Arc<dyn ProfileStorage>) -> Self {
         Self {
-            jar: Arc::new(Mutex::new(CookieJar::default())),
+            jar: Arc::new(SyncMutex::new(CookieJar::default())),
             clock,
             persistence: Some(persistence),
         }
@@ -198,12 +188,12 @@ impl CookieStore {
         }
     }
 
-    pub(crate) fn jar(&self) -> Arc<Mutex<CookieJar>> {
+    pub(crate) fn jar(&self) -> Arc<SyncMutex<CookieJar>> {
         Arc::clone(&self.jar)
     }
 
     fn lock(&self) -> MutexGuard<'_, CookieJar> {
-        self.jar.lock().unwrap_or_else(PoisonError::into_inner)
+        self.jar.lock()
     }
 
     fn fetch_op<'a>(

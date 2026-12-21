@@ -1,9 +1,9 @@
+use rt::SyncMutex;
 use std::collections::HashSet;
-use std::sync::Mutex;
 
 use crate::Parsed;
 
-static MIME_ESSENCES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+static MIME_ESSENCES: SyncMutex<Option<HashSet<&'static str>>> = SyncMutex::new(None);
 
 pub const PARSERERROR_NS: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
 
@@ -157,9 +157,7 @@ pub fn document_content_type(header: &str) -> &'static str {
 
 fn intern_mime_essence(essence: String) -> &'static str {
     const MAX_INTERNED_ESSENCES: usize = 1024;
-    let mut guard = MIME_ESSENCES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = MIME_ESSENCES.lock();
     let interned = guard.get_or_insert_with(HashSet::new);
     if let Some(existing) = interned.get(essence.as_str()) {
         return existing;

@@ -1,11 +1,12 @@
+use rt::SyncMutex;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -396,7 +397,7 @@ enum Pending<R> {
     },
 }
 
-type PendingMap<R> = Arc<Mutex<HashMap<RequestId, Pending<R>>>>;
+type PendingMap<R> = Arc<SyncMutex<HashMap<RequestId, Pending<R>>>>;
 struct SubscriberBacklog<N> {
     queue: VecDeque<N>,
     draining: bool,
@@ -404,10 +405,10 @@ struct SubscriberBacklog<N> {
 
 struct Subscriber<N> {
     sender: mpsc::Sender<N>,
-    backlog: Arc<Mutex<SubscriberBacklog<N>>>,
+    backlog: Arc<SyncMutex<SubscriberBacklog<N>>>,
 }
 
-type Subscribers<N> = Arc<Mutex<Vec<Subscriber<N>>>>;
+type Subscribers<N> = Arc<SyncMutex<Vec<Subscriber<N>>>>;
 
 pub(crate) struct Client<Out: Direction, In: Direction> {
     tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
@@ -504,17 +505,14 @@ impl<Out: Direction, In: Direction> Client<Out, In> {
             return Err(Error::Closed);
         }
         let (tx, rx) = mpsc::channel(capacity);
-        let mut subscribers = self
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut subscribers = self.subscribers.lock();
         subscribers.retain(|subscriber| !subscriber.sender.is_closed());
         if subscribers.len() == limit {
             return Err(Error::SubscriberLimit);
         }
         subscribers.push(Subscriber {
             sender: tx,
-            backlog: Arc::new(Mutex::new(SubscriberBacklog {
+            backlog: Arc::new(SyncMutex::new(SubscriberBacklog {
                 queue: VecDeque::new(),
                 draining: false,
             })),
@@ -543,10 +541,7 @@ impl<Out: Direction, In: Direction> Client<Out, In> {
         let permit = self.tx.reserve(queue).await?;
         let id = self.next_id();
         let (reply, receiver) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, pending(reply));
+        self.pending.lock().insert(id, pending(reply));
         permit.send(Frame::Call { id, body });
         Ok((id, receiver))
     }
@@ -587,10 +582,7 @@ impl<Out: Direction, In: Direction> Drop for CancelOnDrop<Out, In> {
         if !self.armed {
             return;
         }
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
+        self.pending.lock().remove(&self.id);
         let _result = self
             .tx
             .try_send(Frame::Cancel { id: self.id }, Queue::Control);
@@ -640,10 +632,7 @@ impl<Out: Direction, In: Direction> Upload<Out, In> {
     }
 
     fn remove_pending(&self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
+        self.pending.lock().remove(&self.id);
     }
 }
 
@@ -765,7 +754,6 @@ impl<In: Direction> SubscriberProbe<In> {
     pub(crate) fn has_subscribers(&self) -> bool {
         self.subscribers
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .any(|subscriber| !subscriber.sender.is_closed())
     }
@@ -833,8 +821,8 @@ pub(crate) fn endpoint<Out: Direction, In: Direction>(
     tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
     capacity: usize,
 ) -> Endpoint<Out, In> {
-    let pending = Arc::new(Mutex::new(HashMap::new()));
-    let subscribers = Arc::new(Mutex::new(Vec::new()));
+    let pending = Arc::new(SyncMutex::new(HashMap::new()));
+    let subscribers = Arc::new(SyncMutex::new(Vec::new()));
     let (server_tx, server_rx) = pair(capacity, capacity);
     let client = Client {
         tx: tx.clone(),
@@ -894,7 +882,7 @@ enum BlockingPending<R> {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct BlockingClient<Out: Direction, In: Direction> {
     tx: BlockingSender<Frame<Out::Call, Out::Reply, Out::Notice>>,
-    pending: Mutex<HashMap<RequestId, BlockingPending<In::Reply>>>,
+    pending: SyncMutex<HashMap<RequestId, BlockingPending<In::Reply>>>,
     next: AtomicU64,
 }
 
@@ -903,7 +891,7 @@ impl<Out: Direction, In: Direction> BlockingClient<Out, In> {
     pub(crate) fn new(tx: BlockingSender<Frame<Out::Call, Out::Reply, Out::Notice>>) -> Self {
         Self {
             tx,
-            pending: Mutex::new(HashMap::new()),
+            pending: SyncMutex::new(HashMap::new()),
             next: AtomicU64::new(1),
         }
     }
@@ -925,11 +913,7 @@ impl<Out: Direction, In: Direction> BlockingClient<Out, In> {
     }
 
     pub(crate) fn deliver(&self, id: RequestId, body: In::Reply) {
-        let waiting = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        let waiting = self.pending.lock().remove(&id);
         match waiting {
             Some(BlockingPending::Wait(reply)) => {
                 let _result = reply.send(Ok(body));
@@ -941,13 +925,7 @@ impl<Out: Direction, In: Direction> BlockingClient<Out, In> {
 
     pub(crate) fn close(&self) {
         self.tx.disconnect();
-        for waiting in self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain()
-            .map(|(_, waiting)| waiting)
-        {
+        for waiting in self.pending.lock().drain().map(|(_, waiting)| waiting) {
             match waiting {
                 BlockingPending::Wait(reply) => {
                     let _result = reply.send(Err(Error::Closed));
@@ -964,16 +942,9 @@ impl<Out: Direction, In: Direction> BlockingClient<Out, In> {
         pending: BlockingPending<In::Reply>,
     ) -> Result<RequestId, Error> {
         let id = RequestId::new(self.next.fetch_add(1, Ordering::Relaxed));
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, pending);
+        self.pending.lock().insert(id, pending);
         if self.tx.send(Frame::Call { id, body }, queue).is_err() {
-            let waiting = self
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&id);
+            let waiting = self.pending.lock().remove(&id);
             if let Some(BlockingPending::Callback(callback)) = waiting {
                 callback(Err(Error::Closed));
             }
@@ -983,11 +954,8 @@ impl<Out: Direction, In: Direction> BlockingClient<Out, In> {
     }
 }
 
-fn route_reply<R>(pending: &Mutex<HashMap<RequestId, Pending<R>>>, id: RequestId, body: R) {
-    let waiting = pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&id);
+fn route_reply<R>(pending: &SyncMutex<HashMap<RequestId, Pending<R>>>, id: RequestId, body: R) {
+    let waiting = pending.lock().remove(&id);
     match waiting {
         Some(Pending::Unary(reply)) => {
             let _result = reply.send(Ok(body));
@@ -1000,11 +968,11 @@ fn route_reply<R>(pending: &Mutex<HashMap<RequestId, Pending<R>>>, id: RequestId
 }
 
 fn route_chunk<R>(
-    pending: &Mutex<HashMap<RequestId, Pending<R>>>,
+    pending: &SyncMutex<HashMap<RequestId, Pending<R>>>,
     id: RequestId,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut pending = pending.lock();
     match pending.get_mut(&id) {
         Some(Pending::Download {
             bytes: buffer,
@@ -1022,16 +990,16 @@ fn route_chunk<R>(
     }
 }
 
-fn route_notice<N: Clone + Send + 'static>(subscribers: &Mutex<Vec<Subscriber<N>>>, notice: &N) {
-    let mut subscribers = subscribers.lock().unwrap_or_else(PoisonError::into_inner);
+fn route_notice<N: Clone + Send + 'static>(
+    subscribers: &SyncMutex<Vec<Subscriber<N>>>,
+    notice: &N,
+) {
+    let mut subscribers = subscribers.lock();
     subscribers.retain(|subscriber| {
         if subscriber.sender.is_closed() {
             return false;
         }
-        let mut backlog = subscriber
-            .backlog
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut backlog = subscriber.backlog.lock();
         if backlog.draining || !backlog.queue.is_empty() {
             backlog.queue.push_back(notice.clone());
             if !backlog.draining {
@@ -1055,12 +1023,12 @@ fn route_notice<N: Clone + Send + 'static>(subscribers: &Mutex<Vec<Subscriber<N>
 
 fn spawn_subscriber_drain<N: Send + 'static>(
     sender: mpsc::Sender<N>,
-    backlog: Arc<Mutex<SubscriberBacklog<N>>>,
+    backlog: Arc<SyncMutex<SubscriberBacklog<N>>>,
 ) {
     rt::spawn(async move {
         loop {
             let next = {
-                let mut state = backlog.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = backlog.lock();
                 if let Some(item) = state.queue.pop_front() {
                     item
                 } else {
@@ -1069,7 +1037,7 @@ fn spawn_subscriber_drain<N: Send + 'static>(
                 }
             };
             if sender.send(next).await.is_err() {
-                let mut state = backlog.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = backlog.lock();
                 state.queue.clear();
                 state.draining = false;
                 return;
@@ -1078,13 +1046,8 @@ fn spawn_subscriber_drain<N: Send + 'static>(
     });
 }
 
-fn fail_pending<R>(pending: &Mutex<HashMap<RequestId, Pending<R>>>) {
-    for waiting in pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .drain()
-        .map(|(_, waiting)| waiting)
-    {
+fn fail_pending<R>(pending: &SyncMutex<HashMap<RequestId, Pending<R>>>) {
+    for waiting in pending.lock().drain().map(|(_, waiting)| waiting) {
         match waiting {
             Pending::Unary(reply) => {
                 let _result = reply.send(Err(Error::Closed));

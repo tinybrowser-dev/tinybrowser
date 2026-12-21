@@ -2,8 +2,8 @@
 // https://w3c.github.io/webdriver/#user-prompts
 // https://w3c.github.io/webdriver-bidi/#module-browsingContext
 
+use rt::SyncMutex;
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
 
 use renderer::{FrameId, PromptKind, PromptOutcome};
 use tokio::sync::{broadcast, oneshot};
@@ -245,7 +245,7 @@ impl PromptState {
 }
 
 pub struct PromptBroker {
-    state: Mutex<PromptState>,
+    state: SyncMutex<PromptState>,
     events: broadcast::Sender<PromptEvent>,
 }
 
@@ -260,7 +260,7 @@ impl PromptBroker {
     pub fn new() -> Self {
         let (events, _) = broadcast::channel(PROMPT_EVENT_CAPACITY);
         Self {
-            state: Mutex::new(PromptState::default()),
+            state: SyncMutex::new(PromptState::default()),
             events,
         }
     }
@@ -276,7 +276,7 @@ impl PromptBroker {
         behavior: Option<PromptBehaviorMap>,
         hold_for_classic: bool,
     ) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         match behavior {
             Some(map) => {
                 state
@@ -295,7 +295,7 @@ impl PromptBroker {
         tab: TabId,
         behavior: Option<PromptBehaviorMap>,
     ) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         match behavior {
             Some(map) => {
                 state.tab_behaviors.insert((owner, tab), map);
@@ -312,7 +312,7 @@ impl PromptBroker {
         user_context: &UserContextId,
         behavior: Option<PromptBehaviorMap>,
     ) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         match behavior {
             Some(map) => {
                 state
@@ -335,14 +335,13 @@ impl PromptBroker {
     ) -> Option<PromptBehavior> {
         self.state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .resolve_for(tab, user_context, PromptType::File)
             .map(|(behavior, _)| behavior)
     }
 
     pub fn clear_owner_tab(&self, owner: AutomationSessionId, tab: TabId) {
         let pending = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state.tab_behaviors.remove(&(owner, tab));
             if state.tab_has_policy(tab) {
                 None
@@ -357,7 +356,7 @@ impl PromptBroker {
 
     pub fn clear_owner(&self, owner: AutomationSessionId) {
         let orphaned: Vec<PendingPrompt> = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state.session_defaults.remove(&owner);
             state
                 .tab_behaviors
@@ -382,19 +381,13 @@ impl PromptBroker {
     pub fn active_prompt(&self, tab: TabId) -> Option<ActivePromptInfo> {
         self.state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .active
             .get(&tab)
             .map(|pending| pending.info.clone())
     }
 
     pub fn handle_prompt(&self, tab: TabId, accept: bool, user_text: Option<String>) -> bool {
-        let pending = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active
-            .remove(&tab);
+        let pending = self.state.lock().active.remove(&tab);
         let Some(pending) = pending else {
             return false;
         };
@@ -417,7 +410,7 @@ impl PromptBroker {
 
     pub fn dismiss_tab(&self, tab: TabId) {
         let pending = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state
                 .tab_behaviors
                 .retain(|(_, behavior_tab), _| *behavior_tab != tab);
@@ -432,17 +425,13 @@ impl PromptBroker {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     pub fn gate_prompt_events(&self, tab: TabId) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .gated
-            .insert(tab);
+        self.state.lock().gated.insert(tab);
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     pub fn release_prompt_events(&self, tab: TabId) {
         let deferred = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             state.gated.remove(&tab);
             state.deferred.remove(&tab).unwrap_or_default()
         };
@@ -454,7 +443,7 @@ impl PromptBroker {
     fn emit_event(&self, event: PromptEvent) {
         let tab = event.tab();
         {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             if state.gated.contains(&tab) {
                 state.deferred.entry(tab).or_default().push(event);
                 return;
@@ -491,7 +480,7 @@ impl PromptBroker {
             default_value: default_value.clone(),
         };
         let (behavior, hold) = {
-            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = self.state.lock();
             match state.resolve_for(tab, user_context, kind.into()) {
                 // https://w3c.github.io/webdriver/#dfn-user-prompt-handler — classic sessions always accept beforeunload prompts.
                 Some((_, true)) if kind == PromptKind::BeforeUnload => {
@@ -508,7 +497,7 @@ impl PromptBroker {
         if hold || behavior == PromptBehavior::Ignore {
             let (tx, rx) = oneshot::channel();
             {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = self.state.lock();
                 if let Some(previous) = state.active.insert(
                     tab,
                     PendingPrompt {
@@ -617,7 +606,7 @@ mod tests {
             broker.file_dialog_behavior(tab, &UserContextId::default_context()),
             Some(PromptBehavior::Accept)
         );
-        let state = broker.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = broker.state.lock();
         assert_eq!(
             state.resolve_for(tab, &custom, PromptType::Alert),
             Some((PromptBehavior::Accept, false)),

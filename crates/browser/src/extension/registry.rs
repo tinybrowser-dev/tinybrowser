@@ -1,8 +1,9 @@
+use rt::SyncMutex;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use ::extensions::{
     ExtensionId, ExtensionPackage, ExtensionSource, ExtensionVersion, InstallError, Manifest,
@@ -210,7 +211,7 @@ pub(crate) struct ExtensionRegistry {
     web_store: net::Agent,
     dnr_revision: AtomicU64,
     next_install_order: AtomicU64,
-    engine: Mutex<Option<(u64, Arc<dnr::Engine>)>>,
+    engine: SyncMutex<Option<(u64, Arc<dnr::Engine>)>>,
 }
 
 impl ExtensionRegistry {
@@ -226,7 +227,7 @@ impl ExtensionRegistry {
             web_store: agent,
             dnr_revision: AtomicU64::new(0),
             next_install_order: AtomicU64::new(1),
-            engine: Mutex::new(None),
+            engine: SyncMutex::new(None),
         };
         registry.requirements(source).await
     }
@@ -241,7 +242,7 @@ impl ExtensionRegistry {
             web_store,
             dnr_revision: AtomicU64::new(0),
             next_install_order: AtomicU64::new(1),
-            engine: Mutex::new(None),
+            engine: SyncMutex::new(None),
         };
         registry.profile.load_extensions(&registry.state)?;
         let next = registry
@@ -606,7 +607,7 @@ impl ExtensionRegistry {
     pub(crate) fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, DnrApiError> {
         let revision = self.dnr_revision.load(Ordering::Acquire);
         {
-            let cached = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+            let cached = self.engine.lock();
             if let Some((cached_revision, engine)) = cached.as_ref()
                 && *cached_revision == revision
             {
@@ -620,7 +621,7 @@ impl ExtensionRegistry {
             }
         }
         let engine = Arc::new(dnr::Engine::new(extensions)?);
-        let mut cached = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cached = self.engine.lock();
         *cached = Some((revision, Arc::clone(&engine)));
         Ok(engine)
     }
@@ -773,9 +774,10 @@ fn resource_path(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use rt::SyncMutex;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::Arc;
 
     use ::extensions::{ExtensionId, MatchPattern, Permission};
     use bytes::Bytes;
@@ -816,8 +818,8 @@ mod tests {
     }
 
     struct Scripted {
-        seen: Arc<Mutex<Vec<Url>>>,
-        responses: Mutex<Vec<ScriptedResponse>>,
+        seen: Arc<SyncMutex<Vec<Url>>>,
+        responses: SyncMutex<Vec<ScriptedResponse>>,
     }
 
     impl net::Transport for Scripted {
@@ -827,15 +829,8 @@ mod tests {
             _budget: net::HopBudget,
         ) -> Pin<Box<dyn Future<Output = Result<net::WireResponse, net::NetError>> + Send + '_>>
         {
-            self.seen
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(request.url);
-            let (status, headers) = self
-                .responses
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(0);
+            self.seen.lock().push(request.url);
+            let (status, headers) = self.responses.lock().remove(0);
             let mut map = net::HeaderMap::new();
             for (name, value) in headers {
                 map.append(name, value).expect("a static header value");
@@ -1170,10 +1165,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_web_store_install_uses_the_transport_and_follows_the_redirect() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
         let transport = Arc::new(Scripted {
             seen: Arc::clone(&seen),
-            responses: Mutex::new(vec![
+            responses: SyncMutex::new(vec![
                 (
                     302,
                     vec![("location", "https://redirected.example/extension.crx")],
@@ -1194,7 +1189,7 @@ mod tests {
             matches!(error, ExtensionInstallError::DownloadStatus(500)),
             "{error}"
         );
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = seen.lock();
         assert_eq!(seen.len(), 2, "the redirect is one more hop");
         assert!(
             seen[0]

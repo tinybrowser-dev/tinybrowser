@@ -1,6 +1,7 @@
+use rt::SyncMutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use url::Url;
 
@@ -88,7 +89,7 @@ impl rt::ClockSource for TickingClock {
 #[derive(Default)]
 pub(crate) struct HeldScripts {
     bodies: HashMap<String, Vec<u8>>,
-    pending: Mutex<Vec<(DialRequest, crate::protocol::DialCompletion)>>,
+    pending: SyncMutex<Vec<(DialRequest, crate::protocol::DialCompletion)>>,
 }
 
 impl HeldScripts {
@@ -98,22 +99,20 @@ impl HeldScripts {
                 .iter()
                 .map(|(url, body)| ((*url).to_owned(), body.as_bytes().to_vec()))
                 .collect(),
-            pending: Mutex::new(Vec::new()),
+            pending: SyncMutex::new(Vec::new()),
         }
     }
 
     pub(crate) fn request_urls(&self) -> Vec<String> {
         self.pending
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|(request, _)| request.url.to_string())
             .collect()
     }
 
     pub(crate) fn release(&self) {
-        let pending =
-            std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
+        let pending = std::mem::take(&mut *self.pending.lock());
         for (request, completion) in pending {
             let body = self
                 .bodies
@@ -142,17 +141,17 @@ impl HeldScripts {
 
 #[derive(Default)]
 pub(crate) struct NullServices {
-    storage: Mutex<HashMap<(StorageKind, crate::protocol::StorageKey, String), String>>,
+    storage: SyncMutex<HashMap<(StorageKind, crate::protocol::StorageKey, String), String>>,
     object_urls: webstorage::ObjectUrlStore<()>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
-    local_window: Mutex<Option<crate::protocol::LocalWindowInit>>,
+    local_window: SyncMutex<Option<crate::protocol::LocalWindowInit>>,
     hanging_dial: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     held_scripts: Option<Arc<HeldScripts>>,
     clock: rt::Clock,
-    service_worker_events: Mutex<Vec<ServiceWorkerHostEvent>>,
+    service_worker_events: SyncMutex<Vec<ServiceWorkerHostEvent>>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    before_unload_outcome: Mutex<Option<crate::protocol::PromptOutcome>>,
-    before_unload_prompts: Mutex<Vec<FrameId>>,
+    before_unload_outcome: SyncMutex<Option<crate::protocol::PromptOutcome>>,
+    before_unload_prompts: SyncMutex<Vec<FrameId>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,26 +197,20 @@ impl NullServices {
     }
 
     pub(crate) fn service_worker_events(&self) -> Vec<ServiceWorkerHostEvent> {
-        self.service_worker_events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.service_worker_events.lock().clone()
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     pub(crate) fn answering_before_unload(outcome: crate::protocol::PromptOutcome) -> Self {
         Self {
-            before_unload_outcome: Mutex::new(Some(outcome)),
+            before_unload_outcome: SyncMutex::new(Some(outcome)),
             ..Self::default()
         }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     pub(crate) fn before_unload_prompts(&self) -> Vec<FrameId> {
-        self.before_unload_prompts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.before_unload_prompts.lock().clone()
     }
 
     pub(crate) fn opening_local_window(
@@ -226,10 +219,7 @@ impl NullServices {
         navigates: bool,
     ) -> Self {
         let services = Self::default();
-        *services
-            .local_window
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(crate::protocol::LocalWindowInit {
+        *services.local_window.lock() = Some(crate::protocol::LocalWindowInit {
             assignment,
             tab,
             navigates,
@@ -246,10 +236,7 @@ impl NetworkHost for NullServices {
 
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
         if let Some(held) = &self.held_scripts {
-            held.pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((request, completion));
+            held.pending.lock().push((request, completion));
             return Box::new(|| {});
         }
         if let Some((started, cancelled)) = &self.hanging_dial {
@@ -305,13 +292,12 @@ impl StorageHost for NullServices {
     ) -> Option<String> {
         self.storage
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(&(kind, origin.clone(), key.to_owned()))
             .cloned()
     }
 
     fn storage_keys(&self, kind: StorageKind, origin: &crate::protocol::StorageKey) -> Vec<String> {
-        let storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let storage = self.storage.lock();
         let mut keys: Vec<String> = storage
             .keys()
             .filter(|(key_kind, key_origin, _)| *key_kind == kind && key_origin == origin)
@@ -330,7 +316,7 @@ impl StorageHost for NullServices {
         value: &str,
         _source: FrameId,
     ) -> Result<Option<StorageChange>, StorageError> {
-        let mut storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut storage = self.storage.lock();
         let old_value = storage.insert((kind, origin.clone(), key.to_owned()), value.to_owned());
         if old_value.as_deref() == Some(value) {
             return Ok(None);
@@ -350,7 +336,7 @@ impl StorageHost for NullServices {
         key: &str,
         _source: FrameId,
     ) -> Option<StorageChange> {
-        let mut storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut storage = self.storage.lock();
         let old_value = storage.remove(&(kind, origin.clone(), key.to_owned()))?;
         Some(StorageChange::Remove {
             key: key.to_owned(),
@@ -365,7 +351,7 @@ impl StorageHost for NullServices {
         _url: &str,
         _source: FrameId,
     ) -> Option<StorageChange> {
-        let mut storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut storage = self.storage.lock();
         let keys: Vec<(StorageKind, crate::protocol::StorageKey, String)> = storage
             .keys()
             .filter(|(key_kind, key_origin, _)| *key_kind == kind && key_origin == origin)
@@ -463,16 +449,8 @@ impl BrowsingContextHost for NullServices {
     ) -> crate::protocol::PromptOutcome {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
         if kind == crate::protocol::PromptKind::BeforeUnload {
-            self.before_unload_prompts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(frame);
-            if let Some(outcome) = self
-                .before_unload_outcome
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-            {
+            self.before_unload_prompts.lock().push(frame);
+            if let Some(outcome) = self.before_unload_outcome.lock().clone() {
                 return outcome;
             }
         }
@@ -487,11 +465,7 @@ impl BrowsingContextHost for NullServices {
         _source: &crate::protocol::NavigationSource,
         _payload: &crate::protocol::NavigationPayload,
     ) -> Option<crate::protocol::OpenedWindow> {
-        let local = self
-            .local_window
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+        let local = self.local_window.lock().clone()?;
         Some(crate::protocol::OpenedWindow {
             id: local.tab.id?,
             local: Some(local),
@@ -664,28 +638,24 @@ impl ServiceWorkerHost for NullServices {
     fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
         self.service_worker_events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .push(ServiceWorkerHostEvent::ScriptLoaded { worker, loaded });
     }
 
     fn service_worker_install_finished(&self, worker: u64, success: bool) {
         self.service_worker_events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .push(ServiceWorkerHostEvent::InstallFinished { worker, success });
     }
 
     fn service_worker_activate_finished(&self, worker: u64) {
         self.service_worker_events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .push(ServiceWorkerHostEvent::ActivateFinished { worker });
     }
 
     fn service_worker_worker_stopped(&self, worker: u64) {
         self.service_worker_events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .push(ServiceWorkerHostEvent::Stopped { worker });
     }
 

@@ -1,8 +1,9 @@
 // https://w3c.github.io/FileAPI/#blob-url-store
 
+use rt::SyncMutex;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,13 +56,13 @@ impl<Owner> Default for BlobTable<Owner> {
 
 #[derive(Debug)]
 pub struct ObjectUrlStore<Owner> {
-    table: Mutex<BlobTable<Owner>>,
+    table: SyncMutex<BlobTable<Owner>>,
 }
 
 impl<Owner> Default for ObjectUrlStore<Owner> {
     fn default() -> Self {
         Self {
-            table: Mutex::new(BlobTable::default()),
+            table: SyncMutex::new(BlobTable::default()),
         }
     }
 }
@@ -90,7 +91,7 @@ fn object_url_id() -> Option<String> {
 
 impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
     fn lock(&self) -> MutexGuard<'_, BlobTable<Owner>> {
-        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+        self.table.lock()
     }
 
     // https://w3c.github.io/FileAPI/#dfn-createObjectURL
