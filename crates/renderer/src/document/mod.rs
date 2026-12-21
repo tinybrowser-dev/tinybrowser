@@ -3272,7 +3272,9 @@ impl Document {
         self.events.retain(|(_, event)| {
             !matches!(
                 event,
-                RendererEvent::Browser(BrowserEvent::Load | BrowserEvent::DomContentLoaded)
+                RendererEvent::Browser(
+                    BrowserEvent::Load { .. } | BrowserEvent::DomContentLoaded { .. }
+                )
             )
         });
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened
@@ -3331,7 +3333,9 @@ impl Document {
         self.events.retain(|(_, event)| {
             !matches!(
                 event,
-                RendererEvent::Browser(BrowserEvent::Load | BrowserEvent::DomContentLoaded)
+                RendererEvent::Browser(
+                    BrowserEvent::Load { .. } | BrowserEvent::DomContentLoaded { .. }
+                )
             )
         });
         // https://html.spec.whatwg.org/multipage/web-messaging.html#disentangle
@@ -5348,7 +5352,9 @@ impl Document {
         if self.world.borrow().main_ready_state() != ReadyState::Interactive {
             return;
         }
-        self.record_event(RendererEvent::Browser(BrowserEvent::DomContentLoaded));
+        self.record_event(RendererEvent::Browser(BrowserEvent::DomContentLoaded {
+            url: self.url.to_string(),
+        }));
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_idle runs after DOMContentLoaded.
         self.run_content_scripts(::extensions::RunAt::DocumentIdle);
         // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
@@ -5996,7 +6002,9 @@ impl Document {
         self.complete_ready_state();
         self.load_fired = true;
         self.arm_refresh();
-        self.record_event(RendererEvent::Browser(BrowserEvent::Load));
+        self.record_event(RendererEvent::Browser(BrowserEvent::Load {
+            url: self.url.to_string(),
+        }));
         self.fire_js(crate::js::JsRealm::fire_load);
         // https://w3c.github.io/navigation-timing/#marking-navigation-timing
         self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
@@ -6681,7 +6689,9 @@ mod tests {
             .take_browser_events()
             .expect("a console flood must not drop retained events");
         assert!(
-            events.iter().any(|(_, event)| *event == BrowserEvent::Load),
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, BrowserEvent::Load { .. })),
             "the load event must survive a console flood that fills the retained event queue: {events:?}"
         );
     }
@@ -6791,7 +6801,12 @@ mod tests {
     #[test]
     fn a_diagnostic_event_is_evicted_instead_of_tripping_overflow() {
         let mut events = std::collections::VecDeque::from([
-            (0, RendererEvent::Browser(BrowserEvent::Load)),
+            (
+                0,
+                RendererEvent::Browser(BrowserEvent::Load {
+                    url: "https://a.test/".to_owned(),
+                }),
+            ),
             (
                 1,
                 RendererEvent::Browser(BrowserEvent::ExceptionThrown {
@@ -6805,7 +6820,10 @@ mod tests {
         ]);
         assert!(super::evict_oldest_diagnostic(&mut events));
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].1, RendererEvent::Browser(BrowserEvent::Load));
+        assert!(matches!(
+            events[0].1,
+            RendererEvent::Browser(BrowserEvent::Load { .. })
+        ));
     }
 
     #[test]

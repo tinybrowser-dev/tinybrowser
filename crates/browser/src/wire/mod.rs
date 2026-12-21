@@ -294,7 +294,12 @@ mod tests {
             vec![
                 console(0, 4),
                 console(1, 4096),
-                (FrameId::MAIN, RendererEvent::Browser(BrowserEvent::Load)),
+                (
+                    FrameId::MAIN,
+                    RendererEvent::Browser(BrowserEvent::Load {
+                        url: "https://a.test/".to_owned(),
+                    }),
+                ),
             ],
             limit,
         );
@@ -304,10 +309,10 @@ mod tests {
             "only the oversized console message is dropped"
         );
         assert!(
-            batches
-                .iter()
-                .flatten()
-                .any(|(_, event)| matches!(event, RendererEvent::Browser(BrowserEvent::Load)))
+            batches.iter().flatten().any(|(_, event)| matches!(
+                event,
+                RendererEvent::Browser(BrowserEvent::Load { .. })
+            ))
         );
     }
 }

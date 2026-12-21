@@ -3479,8 +3479,10 @@ impl Tab {
                 self.handle_renderer_navigated(frame, url, outgoing_name.as_ref())
                     .await;
             }
-            BrowserEvent::Load => self.handle_renderer_load(frame).await,
-            BrowserEvent::DomContentLoaded => self.handle_dom_content_loaded(frame).await,
+            BrowserEvent::Load { url } => self.handle_renderer_load(frame, url).await,
+            BrowserEvent::DomContentLoaded { url } => {
+                self.handle_dom_content_loaded(frame, url).await;
+            }
             BrowserEvent::NavigationStarted {
                 url,
                 replace,
@@ -3843,7 +3845,7 @@ impl Tab {
         self.record_event(TabEvent::DocumentOpened).await;
     }
 
-    async fn handle_dom_content_loaded(&mut self, frame: FrameId) {
+    async fn handle_dom_content_loaded(&mut self, frame: FrameId, url: &str) {
         if frame == FrameId::MAIN {
             // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context — the initial about:blank document is never parsed, so it fires no DOMContentLoaded.
             if self.history.main_document_is_initial_about_blank() {
@@ -3851,12 +3853,11 @@ impl Tab {
             }
             self.record_event(TabEvent::DomContentLoaded).await;
         } else {
-            let url = self
-                .tabs
-                .frame_url(self.id, frame)
-                .unwrap_or_else(|| "about:blank".to_owned());
-            self.record_event(TabEvent::FrameDomContentLoaded { frame, url })
-                .await;
+            self.record_event(TabEvent::FrameDomContentLoaded {
+                frame,
+                url: url.to_owned(),
+            })
+            .await;
         }
     }
 
@@ -3915,13 +3916,13 @@ impl Tab {
         }
     }
 
-    async fn handle_renderer_load(&mut self, frame: FrameId) {
+    async fn handle_renderer_load(&mut self, frame: FrameId, url: &str) {
         if frame != FrameId::MAIN {
-            let url = self
-                .tabs
-                .frame_url(self.id, frame)
-                .unwrap_or_else(|| "about:blank".to_owned());
-            self.record_event(TabEvent::FrameLoad { frame, url }).await;
+            self.record_event(TabEvent::FrameLoad {
+                frame,
+                url: url.to_owned(),
+            })
+            .await;
             return;
         }
         let expected = self

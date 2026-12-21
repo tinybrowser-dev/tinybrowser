@@ -454,9 +454,14 @@ pub enum DownloadRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BrowserEvent {
-    Load,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
-    DomContentLoaded,
+    Load {
+        url: String,
+    },
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    DomContentLoaded {
+        url: String,
+    },
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
     Navigated {
         url: String,
