@@ -1,0 +1,30 @@
+id: rust-driver-eval-driver-callsites
+valid:
+  - |
+    fn evaluation_source<'a>(source: &'a str) -> browser::ScriptSource<&'a str> {
+        browser::ScriptSource::DriverEval(browser::DriverScript::new(source))
+    }
+  - |
+    async fn execute(wrapped: &str) {
+        let _ = browser::ScriptSource::DriverEval(browser::DriverScript::new(wrapped));
+    }
+  - |
+    fn wait_for_script(done_expr: &str) -> browser::ScriptSource<&str> {
+        browser::ScriptSource::BrowserStrict(done_expr)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper() {
+            let _ = browser::DriverScript::new("1");
+        }
+    }
+invalid:
+  - |
+    fn wait_for_script(done_expr: &str) -> browser::ScriptSource<&str> {
+        browser::ScriptSource::DriverEval(browser::DriverScript::new(done_expr))
+    }
+  - |
+    fn eval_helper(script: &str) -> browser::ScriptSource<&str> {
+        browser::ScriptSource::DriverEval(DriverScript::new(script))
+    }

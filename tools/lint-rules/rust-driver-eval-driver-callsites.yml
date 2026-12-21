@@ -1,0 +1,36 @@
+id: rust-driver-eval-driver-callsites
+language: Rust
+severity: error
+message: Inside driver crates, DriverScript::new may only be constructed in the explicit user script evaluation functions, not in internal helpers.
+note: Use ScriptSource::BrowserStrict for internal helpers; only compile_script, script_source, evaluation_source, preload_script_source, and execute may construct DriverScript::new.
+files:
+  - crates/cdp/src/core/session/domains/runtime.rs
+  - crates/webdriver/src/bidi/script.rs
+  - crates/webdriver/src/classic.rs
+rule:
+  all:
+    - kind: scoped_identifier
+      regex: (^|::)DriverScript::new$
+    - not:
+        inside:
+          kind: function_item
+          stopBy:
+            kind: function_item
+          has:
+            field: name
+            kind: identifier
+            regex: ^(compile_script|script_source|evaluation_source|preload_script_source|execute)$
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: ^#\[cfg\(test\)\]$
+    - not:
+        inside:
+          kind: function_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: ^#\[(.*::)?test(\(.*\))?\]$

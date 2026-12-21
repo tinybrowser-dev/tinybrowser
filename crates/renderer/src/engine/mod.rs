@@ -1579,7 +1579,7 @@ impl Engine {
             .ok_or(TabError::UnknownFrame { frame: frame.get() })?;
         if !matches!(
             source,
-            crate::ScriptSource::Browser(_) | crate::ScriptSource::BrowserStrict(_)
+            crate::ScriptSource::DriverEval(_) | crate::ScriptSource::BrowserStrict(_)
         ) {
             return Err(TabError::UnknownFrame { frame: frame.get() });
         }
@@ -1993,7 +1993,7 @@ impl Engine {
         if let Some(raw) = frame.as_worker() {
             if !matches!(
                 source,
-                crate::ScriptSource::Browser(_) | crate::ScriptSource::BrowserStrict(_)
+                crate::ScriptSource::DriverEval(_) | crate::ScriptSource::BrowserStrict(_)
             ) {
                 return Err(TabError::UnknownFrame { frame: frame.get() });
             }
@@ -5173,7 +5173,7 @@ mod messaging_tests {
         engine.start_worker_execute(
             id,
             FrameId::worker(worker),
-            crate::ScriptSource::Browser(source),
+            crate::ScriptSource::DriverEval(crate::DriverScript::new(source)),
             None,
         )?;
         let (_, result) = wait_until(
@@ -5371,7 +5371,9 @@ mod messaging_tests {
                 .add_js_waiter(
                     1,
                     FrameId::worker(worker),
-                    crate::ScriptSource::Browser("self.ready".to_owned())
+                    crate::ScriptSource::DriverEval(crate::DriverScript::new(
+                        "self.ready".to_owned(),
+                    ))
                 )
                 .is_ok(),
             "the waiter reaches the worker"
@@ -5430,7 +5432,7 @@ mod messaging_tests {
             .add_js_waiter(
                 7,
                 FrameId::worker(worker),
-                crate::ScriptSource::Browser("self.ready".to_owned()),
+                crate::ScriptSource::DriverEval(crate::DriverScript::new("self.ready".to_owned())),
             )
             .expect("a live worker waiter");
         engine
@@ -5831,9 +5833,9 @@ mod messaging_tests {
             ),
             (
                 2,
-                crate::ScriptSource::Browser(
+                crate::ScriptSource::DriverEval(crate::DriverScript::new(
                     "(() => { window.fromBrowser = 'browser'; })()".to_owned(),
-                ),
+                )),
             ),
             (
                 3,
@@ -6220,7 +6222,7 @@ mod messaging_tests {
         let started = engine
             .execute_remote_in(
                 FrameId::MAIN,
-                crate::ScriptSource::Browser(
+                crate::ScriptSource::DriverEval(crate::DriverScript::new(
                     r"(function () {
                       window.__driver = [];
                       setTimeout(() => window.__driver.push(eval('2 + 1')), 0);
@@ -6241,7 +6243,7 @@ mod messaging_tests {
                       })();
                       return true;
                     })()",
-                ),
+                )),
                 None,
             )
             .expect("driver script");
@@ -7131,7 +7133,12 @@ mod messaging_tests {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         engine
-            .start_service_worker_execute(id, worker, crate::ScriptSource::Browser(source), None)
+            .start_service_worker_execute(
+                id,
+                worker,
+                crate::ScriptSource::DriverEval(crate::DriverScript::new(source)),
+                None,
+            )
             .expect("start service worker script");
         let (_, result) = wait_until(
             "the service worker script result",

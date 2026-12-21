@@ -148,10 +148,51 @@ impl WindowId {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate — only explicit driver evaluations bypass page CSP; internal helpers use `ScriptSource::BrowserStrict`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DriverScript<T = String>(T);
+
+impl<T> DriverScript<T> {
+    #[must_use]
+    pub const fn new(source: T) -> Self {
+        Self(source)
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl DriverScript {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn as_ref(&self) -> DriverScript<&str> {
+        DriverScript(&self.0)
+    }
+}
+
+impl<'a> DriverScript<&'a str> {
+    #[must_use]
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+
+    #[must_use]
+    pub fn into_owned(self) -> DriverScript {
+        DriverScript(self.0.to_owned())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptSource<T = String> {
     Page(T),
-    Browser(T),
+    DriverEval(DriverScript<T>),
     BrowserStrict(T),
     Isolated {
         world: T,
@@ -176,7 +217,7 @@ impl ScriptSource {
     pub fn as_ref(&self) -> ScriptSource<&str> {
         match self {
             Self::Page(source) => ScriptSource::Page(source),
-            Self::Browser(source) => ScriptSource::Browser(source),
+            Self::DriverEval(source) => ScriptSource::DriverEval(source.as_ref()),
             Self::BrowserStrict(source) => ScriptSource::BrowserStrict(source),
             Self::Isolated { world, source } => ScriptSource::Isolated { world, source },
             Self::ExtensionIsolated {
@@ -206,7 +247,7 @@ impl ScriptSource<&str> {
     pub fn into_owned(self) -> ScriptSource {
         match self {
             Self::Page(source) => ScriptSource::Page(source.to_owned()),
-            Self::Browser(source) => ScriptSource::Browser(source.to_owned()),
+            Self::DriverEval(source) => ScriptSource::DriverEval(source.into_owned()),
             Self::BrowserStrict(source) => ScriptSource::BrowserStrict(source.to_owned()),
             Self::Isolated { world, source } => ScriptSource::Isolated {
                 world: world.to_owned(),

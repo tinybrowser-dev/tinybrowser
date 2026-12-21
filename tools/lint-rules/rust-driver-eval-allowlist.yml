@@ -1,0 +1,36 @@
+id: rust-driver-eval-allowlist
+language: Rust
+severity: error
+message: DriverScript::new hands page-CSP bypass to everything the script runs; only driver evaluation call sites may construct it.
+note: Use ScriptSource::BrowserStrict for internal helpers. Legitimate driver evaluation sites are guarded per function in rust-driver-eval-driver-callsites.yml.
+files:
+  - src/**/*.rs
+  - crates/**/*.rs
+  - tools/**/*.rs
+ignores:
+  - crates/cdp/src/core/session/domains/runtime.rs
+  - crates/webdriver/src/bidi/script.rs
+  - crates/webdriver/src/classic.rs
+metadata:
+  ignore-reasons:
+    crates/cdp/src/core/session/domains/runtime.rs: "guarded per function by rust-driver-eval-driver-callsites.yml"
+    crates/webdriver/src/bidi/script.rs: "guarded per function by rust-driver-eval-driver-callsites.yml"
+    crates/webdriver/src/classic.rs: "guarded per function by rust-driver-eval-driver-callsites.yml"
+rule:
+  all:
+    - kind: scoped_identifier
+      regex: (^|::)DriverScript::new$
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: ^#\[cfg\(test\)\]$
+    - not:
+        inside:
+          kind: function_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: ^#\[(.*::)?test(\(.*\))?\]$

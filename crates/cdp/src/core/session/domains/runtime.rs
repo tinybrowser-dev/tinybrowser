@@ -164,7 +164,7 @@ impl Session {
         let error = match tab
             .execute_script(ExecuteScriptOptions {
                 frame: FrameId::MAIN,
-                source: browser::ScriptSource::Browser(&check),
+                source: browser::ScriptSource::DriverEval(browser::DriverScript::new(&check)),
                 timeout: None,
             })
             .await
@@ -397,7 +397,7 @@ impl RuntimeTarget<'_> {
                 source: script,
             },
             None if !self.allow_unsafe_eval => browser::ScriptSource::BrowserStrict(script),
-            None => browser::ScriptSource::Browser(script),
+            None => browser::ScriptSource::DriverEval(browser::DriverScript::new(script)),
         }
     }
 }
