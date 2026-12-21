@@ -2276,21 +2276,16 @@ fn bidi_perform_actions_steps_a_timed_pointer_move_across_ticks() {
             moves.len() > 2,
             "expected multiple mousemove steps across 300ms, got {moves:?}"
         );
-        let xs: Vec<f64> = moves
-            .iter()
-            .map(|m| m["x"].as_f64().expect("x"))
-            .collect();
+        let xs: Vec<f64> = moves.iter().map(|m| m["x"].as_f64().expect("x")).collect();
         for pair in xs.windows(2) {
-            assert!(
-                pair[1] >= pair[0],
-                "mousemove x must be monotonic: {xs:?}"
-            );
+            assert!(pair[1] >= pair[0], "mousemove x must be monotonic: {xs:?}");
         }
-        assert_eq!(xs.last().copied(), Some(110.0), "last x must hit target: {xs:?}");
-        let ts: Vec<f64> = moves
-            .iter()
-            .map(|m| m["t"].as_f64().expect("t"))
-            .collect();
+        assert_eq!(
+            xs.last().copied(),
+            Some(110.0),
+            "last x must hit target: {xs:?}"
+        );
+        let ts: Vec<f64> = moves.iter().map(|m| m["t"].as_f64().expect("t")).collect();
         let span = ts.last().unwrap() - ts.first().unwrap();
         assert!(
             span >= 250.0,
