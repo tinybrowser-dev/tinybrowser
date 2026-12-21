@@ -1070,6 +1070,25 @@ impl BrowserHandle {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
+    // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior
+    pub fn set_download_behavior(
+        &self,
+        target: crate::Target,
+        behavior: Option<crate::DownloadBehavior>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        if self
+            .services
+            .context
+            .set_download_behavior(target, behavior)
+        {
+            Ok(())
+        } else {
+            Err(BrowserError::UnknownUserContext)
+        }
+    }
+
     pub fn add_context_init_script(
         &self,
         user_context: &UserContextId,

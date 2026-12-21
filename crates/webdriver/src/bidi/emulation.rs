@@ -192,6 +192,8 @@ pub(crate) enum Configuration {
     Emulation(EmulationUpdate),
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setLocaleOverride
     Locale(Option<LanguageTag>),
+    // https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
+    DownloadBehavior(Option<browser::DownloadBehavior>),
 }
 
 impl Configuration {
@@ -200,6 +202,9 @@ impl Configuration {
         match self {
             Self::Emulation(update) => browser.store_emulation(target, update.clone()),
             Self::Locale(locale) => browser.store_locale(target, locale.clone()),
+            Self::DownloadBehavior(behavior) => {
+                browser.set_download_behavior(target, behavior.clone())
+            }
         }
     }
 
@@ -208,6 +213,7 @@ impl Configuration {
         match self {
             Self::Emulation(_) => tab.sync_emulation().await,
             Self::Locale(_) => tab.sync_identity().await,
+            Self::DownloadBehavior(_) => Ok(()),
         }
     }
 }
@@ -264,6 +270,7 @@ async fn record_global_configuration(state: &Arc<BidiState>, configuration: &Con
     };
     match configuration {
         Configuration::Locale(_) => session.global_overrides.locale = true,
+        Configuration::DownloadBehavior(_) => session.global_overrides.download_behavior = true,
         Configuration::Emulation(update) => {
             session
                 .global_emulation

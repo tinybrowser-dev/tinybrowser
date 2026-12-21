@@ -709,9 +709,7 @@ pub(crate) async fn set_download_behavior(
     crate::bidi::emulation::store_configuration(
         state,
         targets,
-        crate::bidi::emulation::Configuration::Emulation(
-            browser::EmulationUpdate::DownloadBehavior(behavior),
-        ),
+        crate::bidi::emulation::Configuration::DownloadBehavior(behavior),
     )
     .await
 }
