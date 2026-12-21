@@ -14,7 +14,17 @@ use crate::error::{NetError, TimeoutKind};
 use crate::protocol::{HeaderMap, Method};
 
 #[cfg(feature = "native")]
+mod ca_native;
+#[cfg(feature = "native")]
+pub use ca_native::{InvalidCa, TrustedCa};
+#[cfg(not(feature = "native"))]
+mod ca_stub;
+#[cfg(not(feature = "native"))]
+pub use ca_stub::{InvalidCa, TrustedCa};
+#[cfg(feature = "native")]
 pub(crate) mod native;
+#[cfg(feature = "native")]
+mod resolve;
 #[cfg(feature = "native")]
 pub(crate) mod websocket;
 
@@ -146,8 +156,8 @@ impl HopBudget {
         }
     }
 
-    #[cfg(feature = "native")]
-    pub(crate) fn is_expired(&self) -> bool {
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
         self.remaining() == Some(Duration::ZERO)
     }
 

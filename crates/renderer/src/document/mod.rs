@@ -4980,12 +4980,11 @@ impl Document {
         let Some(passes) = self.settle_layout() else {
             return;
         };
+        let _ = passes;
         #[cfg(test)]
         {
             self.blitz_resolve_passes += u64::from(passes);
         }
-        #[cfg(not(test))]
-        let _ = passes;
         // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve only queues the events it creates; `update_animations_and_send_events` is the one dispatcher.
         self.note_linked_stylesheets();
         self.drain_image_settlements();

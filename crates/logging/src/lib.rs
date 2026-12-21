@@ -383,17 +383,6 @@ mod tests {
         assert_eq!(logger.level(), Some(Level::Debug));
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn unopenable_file_reports_its_path() {
-        let path = PathBuf::from("/proc/tinybrowser-cannot-exist/log");
-        let sink = NativeSink::new(Some(path.clone()));
-        assert!(matches!(
-            sink,
-            Err(InstallError::Open { path: failed, .. }) if failed == path
-        ));
-    }
-
     #[test]
     fn records_stamp_with_the_injected_clock() {
         let capture = Capture::default();
@@ -405,13 +394,6 @@ mod tests {
             capture.lines(),
             vec!["1970-01-01T00:00:00.000Z INFO test stamped\n".to_owned()]
         );
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn a_fileless_logger_flushes_as_no_sink() {
-        let sink = NativeSink::new(None).expect("sink");
-        assert_eq!(sink.flush(), FlushOutcome::NoSink);
     }
 
     #[test]

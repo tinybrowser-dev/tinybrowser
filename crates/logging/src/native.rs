@@ -41,3 +41,27 @@ fn write_console(line: &str) {
     let mut out = stderr.lock();
     let _ = out.write_all(line.as_bytes());
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::NativeSink;
+    use crate::{FlushOutcome, InstallError, Sink};
+
+    #[test]
+    fn unopenable_file_reports_its_path() {
+        let path = PathBuf::from("/proc/tinybrowser-cannot-exist/log");
+        let sink = NativeSink::new(Some(path.clone()));
+        assert!(matches!(
+            sink,
+            Err(InstallError::Open { path: failed, .. }) if failed == path
+        ));
+    }
+
+    #[test]
+    fn a_fileless_logger_flushes_as_no_sink() {
+        let sink = NativeSink::new(None).expect("sink");
+        assert_eq!(sink.flush(), FlushOutcome::NoSink);
+    }
+}

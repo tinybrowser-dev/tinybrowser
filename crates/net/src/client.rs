@@ -6,13 +6,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::Destination;
-#[cfg(feature = "native")]
-use crate::config::{ProxyConfig, ProxyRules, ResolveRule, TrustedCa};
 use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::protocol::{HeaderMap, Method, basic_authorization};
 use crate::referrer::{Referrer, ReferrerPolicy, determine_referrer};
-#[cfg(feature = "native")]
-use crate::transport::native::HttpEngine;
 use crate::transport::{CallBudget, HopBudget, Transport, WireBody, WireRequest, WireResponse};
 use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 use bytes::Bytes;
@@ -59,28 +55,6 @@ impl Default for AgentOptions {
             clock: Clock::default(),
             cookie_jar: None,
         }
-    }
-}
-
-#[cfg(feature = "native")]
-#[derive(Clone, Default)]
-pub struct NativeOptions {
-    pub proxy: ProxyConfig,
-    // https://w3c.github.io/webdriver-bidi/#user-context-to-accept-insecure-certificates-override-map
-    pub accept_invalid_certs: bool,
-    pub resolve: Vec<ResolveRule>,
-    pub tls_cas: Vec<TrustedCa>,
-}
-
-#[cfg(feature = "native")]
-impl std::fmt::Debug for NativeOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NativeOptions")
-            .field("proxy", &self.proxy)
-            .field("accept_invalid_certs", &self.accept_invalid_certs)
-            .field("has_resolve", &!self.resolve.is_empty())
-            .field("extra_tls_cas", &self.tls_cas.len())
-            .finish_non_exhaustive()
     }
 }
 
@@ -137,30 +111,7 @@ impl std::fmt::Debug for Agent {
     }
 }
 
-#[cfg(feature = "native")]
-#[must_use]
-pub fn native_transport(options: &NativeOptions) -> Arc<dyn Transport> {
-    let rules = match &options.proxy {
-        ProxyConfig::None => ProxyRules::default(),
-        ProxyConfig::All(proxy) => ProxyRules::all(proxy.clone()),
-        ProxyConfig::Rules(rules) => ProxyRules::clone(rules),
-    };
-    Arc::new(HttpEngine::new(
-        rules,
-        options.resolve.clone().into(),
-        &options.tls_cas,
-        options.accept_invalid_certs,
-    ))
-}
-
 impl Agent {
-    #[cfg(feature = "native")]
-    #[must_use]
-    pub fn new(options: AgentOptions, native: &NativeOptions) -> Agent {
-        let transport = native_transport(native);
-        Agent::with_transport(options, transport)
-    }
-
     // https://fetch.spec.whatwg.org/#concept-http-network-fetch
     #[must_use]
     pub fn with_transport(options: AgentOptions, transport: Arc<dyn Transport>) -> Agent {
@@ -2224,9 +2175,9 @@ mod transport_port_tests {
     use crate::cors::{CorsSettings, CredentialsMode, RedirectMode, RequestMode, ResponseType};
     use crate::transport::{HopBudget, Transport, WireRequest, WireResponse};
 
-    struct FakeTransport {
-        allow_origin: Option<&'static str>,
-        seen: Arc<Mutex<Vec<(String, String)>>>,
+    pub(super) struct FakeTransport {
+        pub(super) allow_origin: Option<&'static str>,
+        pub(super) seen: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     impl Transport for FakeTransport {
@@ -2835,11 +2786,19 @@ mod transport_port_tests {
 
 #[cfg(test)]
 mod cookie_response_tests {
-    use super::{Agent, AgentOptions, Method, NativeOptions, Request, Url};
+    use std::sync::{Arc, Mutex};
+
+    use super::{Agent, AgentOptions, Method, Request, Url};
     use crate::cors::{CorsSettings, CredentialsMode, RedirectMode, RequestMode};
 
     fn agent() -> Agent {
-        Agent::new(AgentOptions::default(), &NativeOptions::default())
+        Agent::with_transport(
+            AgentOptions::default(),
+            Arc::new(super::transport_port_tests::FakeTransport {
+                allow_origin: None,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }),
+        )
     }
 
     fn url(raw: &str) -> Url {

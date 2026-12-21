@@ -160,14 +160,14 @@ impl ProxyRules {
         }
     }
 
-    #[cfg(feature = "native")]
-    pub(crate) fn is_empty(&self) -> bool {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.http.is_none() && self.https.is_none() && self.socks.is_none()
     }
 
     // https://w3c.github.io/webdriver/#dfn-noproxy
-    #[cfg(feature = "native")]
-    pub(crate) fn bypasses(&self, host: &str) -> bool {
+    #[must_use]
+    pub fn bypasses(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let host = host
             .strip_prefix('[')
@@ -188,48 +188,6 @@ impl ProxyRules {
                 None => host == suffix,
             }
         })
-    }
-}
-
-#[cfg(feature = "native")]
-#[derive(Clone)]
-pub struct TrustedCa(native_tls::Certificate);
-
-#[cfg(feature = "native")]
-#[derive(Debug, thiserror::Error)]
-#[error("invalid certificate authority: {0}")]
-pub struct InvalidCa(#[source] native_tls::Error);
-
-#[cfg(feature = "native")]
-impl TrustedCa {
-    pub fn from_pem(pem: &[u8]) -> Result<Self, InvalidCa> {
-        native_tls::Certificate::from_pem(pem)
-            .map(Self)
-            .map_err(InvalidCa)
-    }
-
-    pub(crate) fn native(&self) -> native_tls::Certificate {
-        self.0.clone()
-    }
-}
-
-#[cfg(not(feature = "native"))]
-#[derive(Clone, Debug)]
-pub struct TrustedCa;
-
-#[cfg(not(feature = "native"))]
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("invalid certificate authority")]
-pub struct InvalidCa;
-
-#[cfg(not(feature = "native"))]
-impl TrustedCa {
-    pub fn from_pem(pem: &[u8]) -> Result<Self, InvalidCa> {
-        let text = std::str::from_utf8(pem).map_err(|_| InvalidCa)?;
-        if !text.contains("-----BEGIN CERTIFICATE-----") {
-            return Err(InvalidCa);
-        }
-        Ok(Self)
     }
 }
 
@@ -270,13 +228,6 @@ impl FromStr for ResolveRule {
 pub(crate) enum Target {
     Addr(std::net::Ipv4Addr),
     Fail,
-}
-
-#[cfg(feature = "native")]
-impl fmt::Debug for TrustedCa {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("TrustedCa")
-    }
 }
 
 #[cfg(test)]

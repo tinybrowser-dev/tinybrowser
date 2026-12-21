@@ -185,8 +185,7 @@ impl HeaderMap {
             .map(|(_, value)| value.as_bytes())
     }
 
-    #[cfg(feature = "native")]
-    pub(crate) fn typed_iter(&self) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
+    pub fn typed_iter(&self) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
         self.entries.iter().map(|(name, value)| (name, value))
     }
 

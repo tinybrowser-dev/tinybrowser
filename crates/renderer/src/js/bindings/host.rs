@@ -298,6 +298,7 @@ thread_local! {
 }
 
 fn register_table(table: &'static Interface) {
+    let _ = table;
     #[cfg(test)]
     REGISTERED_TABLES.with(|tables| {
         let mut tables = tables.borrow_mut();
@@ -305,8 +306,6 @@ fn register_table(table: &'static Interface) {
             tables.push(table);
         }
     });
-    #[cfg(not(test))]
-    let _ = table;
 }
 
 #[cfg(test)]

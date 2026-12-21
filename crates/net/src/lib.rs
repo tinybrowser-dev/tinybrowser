@@ -12,8 +12,6 @@ pub mod mime;
 pub mod orb;
 mod protocol;
 pub mod referrer;
-#[cfg(feature = "native")]
-mod resolve;
 mod transport;
 pub mod websocket;
 mod wildcard;
@@ -24,11 +22,9 @@ pub use client::{
     RedirectGate as RequestRedirectGate, Request, RequestOverrides, Response,
     redirect_to_bodyless_get,
 };
-#[cfg(feature = "native")]
-pub use client::{NativeOptions, native_transport};
 pub use config::{
-    InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ProxyConfig, ProxyRules, ResolveRule,
-    SocksProxy, SocksVersion, TrustedCa,
+    InvalidProxy, InvalidResolveRule, Proxy, ProxyConfig, ProxyRules, ResolveRule, SocksProxy,
+    SocksVersion,
 };
 pub use cookies::{
     Cookie, CookieDomain, CookieFilter, CookieJar, CookieKey, CookieOp, CookieState, DirectCookie,
@@ -56,8 +52,12 @@ pub use protocol::{
     isomorphic_encode, split_header_value,
 };
 pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer};
+#[cfg(feature = "native")]
+pub use transport::native::{NativeOptions, native_transport};
 
-pub use transport::{HopBudget, Transport, WireBody, WireRequest, WireResponse, buffered_body};
+pub use transport::{
+    HopBudget, InvalidCa, Transport, TrustedCa, WireBody, WireRequest, WireResponse, buffered_body,
+};
 pub use websocket::{
     WebSocketRequest, WireWebSocket, WireWebSocketPayload, WireWebSocketReceived,
     WireWebSocketRequest,

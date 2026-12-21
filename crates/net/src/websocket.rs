@@ -1,5 +1,8 @@
 // https://websockets.spec.whatwg.org/#concept-websocket-connection
 
+use std::future::Future;
+use std::pin::Pin;
+
 use url::Url;
 
 use crate::AddressSpace;
@@ -64,7 +67,7 @@ pub struct WireWebSocket {
     pub protocol: Option<String>,
     pub extensions: String,
     pub response_headers: HeaderMap,
-    connection: Connection,
+    connection: Box<dyn WebSocketConnection>,
 }
 
 // https://websockets.spec.whatwg.org/#data-frames
@@ -84,25 +87,28 @@ pub enum WireWebSocketReceived {
     },
 }
 
-enum Connection {
-    #[cfg(feature = "native")]
-    Native(Box<crate::transport::websocket::NativeWebSocket>),
-    Host(host::HostWebSocket),
+pub(crate) type WebSocketFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) trait WebSocketConnection: Send {
+    fn send(&mut self, payload: WireWebSocketPayload) -> WebSocketFuture<'_, Result<(), NetError>>;
+
+    fn next(&mut self) -> WebSocketFuture<'_, Option<Result<WireWebSocketReceived, NetError>>>;
+
+    fn close<'a>(&'a mut self, code: u16, reason: &'a str) -> WebSocketFuture<'a, ()>;
 }
 
 impl WireWebSocket {
-    #[cfg(feature = "native")]
-    pub(crate) fn native(
+    pub(crate) fn from_connection(
         protocol: Option<String>,
         extensions: String,
         response_headers: HeaderMap,
-        socket: crate::transport::websocket::NativeWebSocket,
+        connection: Box<dyn WebSocketConnection>,
     ) -> Self {
         Self {
             protocol,
             extensions,
             response_headers,
-            connection: Connection::Native(Box::new(socket)),
+            connection,
         }
     }
 
@@ -113,39 +119,37 @@ impl WireWebSocket {
         response_headers: HeaderMap,
         socket: host::HostWebSocket,
     ) -> Self {
-        Self {
-            protocol,
-            extensions,
-            response_headers,
-            connection: Connection::Host(socket),
-        }
+        Self::from_connection(protocol, extensions, response_headers, Box::new(socket))
     }
 
     // https://websockets.spec.whatwg.org/#sending-and-receiving-data
     pub async fn send(&mut self, payload: WireWebSocketPayload) -> Result<(), NetError> {
-        match &mut self.connection {
-            #[cfg(feature = "native")]
-            Connection::Native(socket) => socket.send(payload).await,
-            Connection::Host(socket) => socket.send(payload),
-        }
+        self.connection.send(payload).await
     }
 
     // https://websockets.spec.whatwg.org/#sending-and-receiving-data
     pub async fn next(&mut self) -> Option<Result<WireWebSocketReceived, NetError>> {
-        match &mut self.connection {
-            #[cfg(feature = "native")]
-            Connection::Native(socket) => socket.next().await,
-            Connection::Host(socket) => socket.next().await,
-        }
+        self.connection.next().await
     }
 
     // https://websockets.spec.whatwg.org/#close-handshake
     pub async fn close(&mut self, code: u16, reason: &str) {
-        match &mut self.connection {
-            #[cfg(feature = "native")]
-            Connection::Native(socket) => socket.close(code, reason).await,
-            Connection::Host(socket) => socket.close(code, reason),
-        }
+        self.connection.close(code, reason).await;
+    }
+}
+
+impl WebSocketConnection for host::HostWebSocket {
+    fn send(&mut self, payload: WireWebSocketPayload) -> WebSocketFuture<'_, Result<(), NetError>> {
+        Box::pin(std::future::ready(Self::send(self, payload)))
+    }
+
+    fn next(&mut self) -> WebSocketFuture<'_, Option<Result<WireWebSocketReceived, NetError>>> {
+        Box::pin(Self::next(self))
+    }
+
+    fn close<'a>(&'a mut self, code: u16, reason: &'a str) -> WebSocketFuture<'a, ()> {
+        Self::close(self, code, reason);
+        Box::pin(std::future::ready(()))
     }
 }
 
