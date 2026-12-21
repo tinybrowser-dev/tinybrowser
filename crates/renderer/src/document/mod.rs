@@ -179,7 +179,7 @@ enum Task {
     NodeLoad(crate::dom::tree::NodeId),
     NodeError(crate::dom::tree::NodeId),
     // https://w3c.github.io/webappsec-csp/#report-violation
-    CspViolation(Vec<crate::csp::Violation>),
+    CspViolation(Vec<net::csp::Violation>),
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
     SelectionChanged(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
@@ -243,7 +243,7 @@ pub(crate) enum DialContext {
     },
     BlitzResource {
         id: u64,
-        destination: Option<crate::csp::Destination>,
+        destination: Option<net::csp::Destination>,
     },
     // https://w3c.github.io/webappsec-csp/#report-violation
     CspReport,
@@ -324,21 +324,21 @@ fn subresource_request(
     crossorigin: Option<CrossOrigin>,
 ) -> (
     crate::protocol::RequestPolicy,
-    Option<crate::csp::Destination>,
+    Option<net::csp::Destination>,
 ) {
     use blitz_traits::net::RequestKind;
     match kind {
         RequestKind::Stylesheet => (
             crate::protocol::RequestPolicy::Stylesheet { crossorigin },
-            Some(crate::csp::Destination::StyleSheet),
+            Some(net::csp::Destination::StyleSheet),
         ),
         RequestKind::Image => (
             crate::protocol::RequestPolicy::Image { crossorigin },
-            Some(crate::csp::Destination::Img),
+            Some(net::csp::Destination::Img),
         ),
         RequestKind::Font => (
             crate::protocol::RequestPolicy::Font,
-            Some(crate::csp::Destination::Font),
+            Some(net::csp::Destination::Font),
         ),
         RequestKind::Other => (
             crate::protocol::RequestPolicy::Fetch(net::CorsRequest {
@@ -574,7 +574,7 @@ struct BlitzRequest {
     key: blitz_dom::ImageKey,
     referrer_policy: Option<blitz_traits::net::ReferrerPolicy>,
     node: Option<crate::dom::tree::NodeId>,
-    destination: Option<crate::csp::Destination>,
+    destination: Option<net::csp::Destination>,
 }
 
 pub(crate) use net::about_blank;
@@ -1738,7 +1738,7 @@ impl Document {
     // https://w3c.github.io/webappsec-csp/#should-block-navigation-request
     // https://w3c.github.io/webappsec-csp/#report-violation
     #[must_use]
-    pub(crate) fn javascript_url_violations(&self, source: &str) -> Vec<crate::csp::Violation> {
+    pub(crate) fn javascript_url_violations(&self, source: &str) -> Vec<net::csp::Violation> {
         let world = self.world.borrow();
         Self::navigation_script_violations(&world.doc().policy.csp, &self.url, source)
     }
@@ -2036,7 +2036,7 @@ impl Document {
     }
 
     // https://w3c.github.io/webappsec-csp/#report-violation
-    pub(crate) fn push_csp_violations(&mut self, violations: Vec<crate::csp::Violation>) {
+    pub(crate) fn push_csp_violations(&mut self, violations: Vec<net::csp::Violation>) {
         self.tasks.push(
             crate::task_queue::TaskSource::DomManipulation,
             Task::CspViolation(violations),
@@ -3871,7 +3871,7 @@ impl Document {
         &self,
         source: &str,
         id: crate::dom::tree::NodeId,
-    ) -> Vec<crate::csp::Violation> {
+    ) -> Vec<net::csp::Violation> {
         let world = self.world.borrow();
         let doc = world.doc();
         let slot = doc.state.nonce_slots.get(&id).map(String::as_str);
@@ -3882,12 +3882,12 @@ impl Document {
         );
         let mut violations = doc.policy.csp.check_inline(
             &self.url,
-            &crate::csp::InlineScript {
+            &net::csp::InlineScript {
                 source,
                 nonce: &nonce,
                 nonceable,
                 parser_inserted,
-                kind: crate::csp::InlineKind::Script,
+                kind: net::csp::InlineKind::Script,
             },
         );
         for violation in &mut violations {
@@ -3898,18 +3898,18 @@ impl Document {
     }
 
     fn navigation_script_violations(
-        policy: &crate::csp::List,
+        policy: &net::csp::List,
         document_url: &Url,
         source: &str,
-    ) -> Vec<crate::csp::Violation> {
+    ) -> Vec<net::csp::Violation> {
         policy.check_inline(
             document_url,
-            &crate::csp::InlineScript {
+            &net::csp::InlineScript {
                 source,
                 nonce: "",
                 nonceable: false,
                 parser_inserted: false,
-                kind: crate::csp::InlineKind::Navigation,
+                kind: net::csp::InlineKind::Navigation,
             },
         )
     }
@@ -3918,7 +3918,7 @@ impl Document {
         &self,
         url: &Url,
         id: crate::dom::tree::NodeId,
-    ) -> Vec<crate::csp::Violation> {
+    ) -> Vec<net::csp::Violation> {
         let world = self.world.borrow();
         let doc = world.doc();
         let slot = doc.state.nonce_slots.get(&id).map(String::as_str);
@@ -3933,12 +3933,12 @@ impl Document {
                 (nonce, integrity)
             },
         );
-        doc.policy.csp.check_request(crate::csp::RequestCheck {
+        doc.policy.csp.check_request(net::csp::RequestCheck {
             origin: &doc.origin,
             document_url: &doc.document_url,
             request_url: url,
-            destination: crate::csp::Destination::Script,
-            script: Some(crate::csp::ScriptRequest {
+            destination: net::csp::Destination::Script,
+            script: Some(net::csp::ScriptRequest {
                 nonce: &nonce,
                 parser_inserted,
                 integrity: &integrity,
@@ -3966,7 +3966,7 @@ impl Document {
         if !violations.is_empty() {
             self.fire_csp_violations(id, &violations);
         }
-        if crate::csp::blocks(&violations) {
+        if net::csp::blocks(&violations) {
             return false;
         }
         if self.park_inline_script_on_stylesheet(id, source, line) {
@@ -4145,7 +4145,7 @@ impl Document {
                     if !violations.is_empty() {
                         self.fire_csp_violations(id, &violations);
                     }
-                    if crate::csp::blocks(&violations) {
+                    if net::csp::blocks(&violations) {
                         continue;
                     }
                     if let Ok(map) = crate::js::modules::ImportMap::parse(&source, &parse_base) {
@@ -4199,7 +4199,7 @@ impl Document {
         if !violations.is_empty() {
             self.fire_csp_violations(id, &violations);
         }
-        if crate::csp::blocks(&violations) {
+        if net::csp::blocks(&violations) {
             if deferred {
                 self.reject_parser_deferred_script(id);
             }
@@ -4227,9 +4227,7 @@ impl Document {
             .map(crate::protocol::referrer_policy)
             .or(self.world.borrow().doc().policy.referrer_policy)
             .unwrap_or_default();
-        dial.req.csp = Some(Box::new(
-            self.redirect_gate(crate::csp::Destination::Script),
-        ));
+        dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
         dial.integrity = self.script_integrity(id);
         self.queue_dial(dial);
         blocking
@@ -4348,16 +4346,16 @@ impl Document {
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
-    fn subresource_initiator(destination: Option<crate::csp::Destination>) -> &'static str {
+    fn subresource_initiator(destination: Option<net::csp::Destination>) -> &'static str {
         match destination {
-            Some(crate::csp::Destination::Img) => "img",
-            Some(crate::csp::Destination::StyleSheet) => "link",
-            Some(crate::csp::Destination::Font) => "css",
+            Some(net::csp::Destination::Img) => "img",
+            Some(net::csp::Destination::StyleSheet) => "link",
+            Some(net::csp::Destination::Font) => "css",
             Some(
-                crate::csp::Destination::Connect
-                | crate::csp::Destination::Script
-                | crate::csp::Destination::Frame
-                | crate::csp::Destination::Worker,
+                net::csp::Destination::Connect
+                | net::csp::Destination::Script
+                | net::csp::Destination::Frame
+                | net::csp::Destination::Worker,
             )
             | None => "other",
         }
@@ -4411,7 +4409,7 @@ impl Document {
             && self.response_url_blocked(
                 &outcome.final_url,
                 request_url,
-                crate::csp::Destination::Connect,
+                net::csp::Destination::Connect,
                 None,
             );
         if blocked {
@@ -4522,7 +4520,7 @@ impl Document {
             && self.response_url_blocked(
                 &outcome.final_url,
                 request_url,
-                crate::csp::Destination::Script,
+                net::csp::Destination::Script,
                 Some(element),
             );
         // https://www.w3.org/TR/SRI/#verify-integrity
@@ -4532,7 +4530,7 @@ impl Document {
             | crate::protocol::ResponseBody::Streamed(_) => None,
         };
         let integrity_ok = integrity.is_none_or(|metadata| {
-            body.is_some_and(|body| crate::csp::integrity_verifies(metadata, body))
+            body.is_some_and(|body| net::csp::integrity_verifies(metadata, body))
         });
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
         let mime_ok = crate::js::classic_script_mime(outcome.content_type.as_deref());
@@ -4664,14 +4662,14 @@ impl Document {
             && !self.csp_bypassed()
         {
             let blanket = Self::allow_csp_from_allows(&outcome.headers, request_origin);
-            let decision = crate::csp::required_csp_decision(
+            let decision = net::csp::required_csp_decision(
                 required,
                 &head.source.policy().csp,
                 &url.origin(),
                 blanket,
             );
             match decision {
-                crate::csp::RequiredCspDecision::Blocked => {
+                net::csp::RequiredCspDecision::Blocked => {
                     self.load_about_blank(
                         Some(&about_blank()),
                         &about_blank(),
@@ -4682,8 +4680,8 @@ impl Document {
                     );
                     return;
                 }
-                crate::csp::RequiredCspDecision::AllowedWithRequired => {
-                    let required_list = crate::csp::List::from_serialized_policy(required);
+                net::csp::RequiredCspDecision::AllowedWithRequired => {
+                    let required_list = net::csp::List::from_serialized_policy(required);
                     if let crate::protocol::ResponseSource::Http(http_head) = &mut head.source {
                         http_head.policy.csp.append(required_list);
                         let flags = http_head.policy.csp.sandbox_flags();
@@ -4691,7 +4689,7 @@ impl Document {
                         http_head.policy.sandbox = sandbox;
                     }
                 }
-                crate::csp::RequiredCspDecision::Allowed => {}
+                net::csp::RequiredCspDecision::Allowed => {}
             }
             if let crate::protocol::ResponseSource::Http(http_head) = &mut head.source {
                 http_head.policy.required_csp = Some(required.to_owned());
@@ -4841,7 +4839,7 @@ impl Document {
         // https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument
         let origin_clean = cors_clean || !outcome.crossed_origin;
         // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
-        if destination == Some(crate::csp::Destination::StyleSheet)
+        if destination == Some(net::csp::Destination::StyleSheet)
             && !blocked
             && (200..300).contains(&outcome.status)
         {
@@ -4873,7 +4871,7 @@ impl Document {
         }
         self.blitz_response_pending = true;
         let shared = blitz_traits::net::Bytes::from(body.unwrap_or_default().to_vec());
-        if !destination.is_some_and(crate::csp::Destination::is_image) {
+        if !destination.is_some_and(net::csp::Destination::is_image) {
             self.subresource_bytes.insert(
                 (request.key.url.clone(), request.key.crossorigin),
                 shared.clone(),
@@ -4885,7 +4883,7 @@ impl Document {
             blitz_traits::net::ResponseInfo { origin_clean },
         );
         // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
-        if destination == Some(crate::csp::Destination::StyleSheet) {
+        if destination == Some(net::csp::Destination::StyleSheet) {
             self.untrack_pending_stylesheet(request.key.url.as_str(), request.node);
             self.tasks.push(
                 crate::task_queue::TaskSource::Networking,
@@ -5692,7 +5690,7 @@ impl Document {
                 if !violations.is_empty() {
                     self.fire_csp_violations(element, &violations);
                 }
-                if crate::csp::blocks(&violations) {
+                if net::csp::blocks(&violations) {
                     self.deferred_modules.push(DeferredModule::Blocked(element));
                     return;
                 }
@@ -5733,7 +5731,7 @@ impl Document {
                     if !violations.is_empty() {
                         self.fire_csp_violations(element, &violations);
                     }
-                    if crate::csp::blocks(&violations) {
+                    if net::csp::blocks(&violations) {
                         self.deferred_modules.push(DeferredModule::Blocked(element));
                         return;
                     }
@@ -6000,7 +5998,7 @@ impl Document {
                     incoming.url.to_string(),
                     blitz_traits::net::Bytes::from(bytes),
                 );
-                if destination == Some(crate::csp::Destination::StyleSheet) {
+                if destination == Some(net::csp::Destination::StyleSheet) {
                     self.untrack_pending_stylesheet(incoming.url.as_str(), element);
                     self.tasks.push(
                         crate::task_queue::TaskSource::Networking,
@@ -6014,14 +6012,14 @@ impl Document {
                 crossorigin: incoming.crossorigin,
             };
             let image_initiator = self.image_initiator(element);
-            if !destination.is_some_and(crate::csp::Destination::is_image)
+            if !destination.is_some_and(net::csp::Destination::is_image)
                 && let Some(cached) = self
                     .subresource_bytes
                     .get(&(incoming.url.clone(), incoming.crossorigin))
             {
                 self.blitz_response_pending = true;
                 handler.bytes(incoming.url.to_string(), cached);
-                if destination == Some(crate::csp::Destination::StyleSheet) {
+                if destination == Some(net::csp::Destination::StyleSheet) {
                     self.untrack_pending_stylesheet(incoming.url.as_str(), element);
                     self.tasks.push(
                         crate::task_queue::TaskSource::Networking,
@@ -6038,7 +6036,7 @@ impl Document {
                 destination,
             };
             // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-            if destination == Some(crate::csp::Destination::StyleSheet) {
+            if destination == Some(net::csp::Destination::StyleSheet) {
                 self.track_pending_stylesheet(
                     incoming.url.as_str(),
                     element,
@@ -6054,7 +6052,7 @@ impl Document {
                 {
                     self.fire_csp_violations(target, &violations);
                 }
-                if crate::csp::blocks(&violations) {
+                if net::csp::blocks(&violations) {
                     self.fail_blitz_request(request);
                     continue;
                 }
@@ -6134,7 +6132,7 @@ impl Document {
 
     fn fail_blitz_request(&mut self, request: BlitzRequest) {
         // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-        if request.destination == Some(crate::csp::Destination::StyleSheet) {
+        if request.destination == Some(net::csp::Destination::StyleSheet) {
             self.untrack_pending_stylesheet(request.key.url.as_str(), request.node);
         }
         let BlitzRequest {
@@ -6146,13 +6144,13 @@ impl Document {
         self.blitz_response_pending = true;
         handler.bytes(String::new(), blitz_traits::net::Bytes::new());
         // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
-        if destination == Some(crate::csp::Destination::StyleSheet) {
+        if destination == Some(net::csp::Destination::StyleSheet) {
             self.tasks.push(
                 crate::task_queue::TaskSource::Networking,
                 Task::StylesheetSettled,
             );
         }
-        if !destination.is_some_and(crate::csp::Destination::is_image)
+        if !destination.is_some_and(net::csp::Destination::is_image)
             && let Some(node) = node
         {
             self.tasks.push(
@@ -6162,10 +6160,7 @@ impl Document {
         }
     }
 
-    pub(crate) fn redirect_gate(
-        &self,
-        destination: crate::csp::Destination,
-    ) -> crate::RedirectGate {
+    pub(crate) fn redirect_gate(&self, destination: net::csp::Destination) -> crate::RedirectGate {
         let world = self.world.borrow();
         let doc = world.doc();
         crate::RedirectGate::new(doc.policy.csp.clone(), &doc.origin, destination)
@@ -6179,7 +6174,7 @@ impl Document {
         request_url: &Url,
     ) -> bool {
         let violations = gate.redirected_violations(&self.url, final_url, request_url);
-        let blocked = crate::csp::blocks(&violations);
+        let blocked = net::csp::blocks(&violations);
         if !violations.is_empty() {
             self.csp.embedder_reports.push((embedder, violations));
         }
@@ -6200,14 +6195,14 @@ impl Document {
         &mut self,
         embedder: Option<FrameId>,
         child_url: &Url,
-        policy: &crate::csp::List,
+        policy: &net::csp::List,
         ancestors: &[Url],
     ) -> bool {
         if embedder.is_none() {
             return false;
         }
         let violations = policy.check_frame_ancestors(child_url, ancestors);
-        let blocked = crate::csp::blocks(&violations);
+        let blocked = net::csp::blocks(&violations);
         if !violations.is_empty() {
             self.queue_csp_reports(&violations);
         }
@@ -6224,9 +6219,7 @@ impl Document {
         blocked
     }
 
-    pub(crate) fn take_embedder_csp_reports(
-        &mut self,
-    ) -> Vec<(FrameId, Vec<crate::csp::Violation>)> {
+    pub(crate) fn take_embedder_csp_reports(&mut self) -> Vec<(FrameId, Vec<net::csp::Violation>)> {
         std::mem::take(&mut self.csp.embedder_reports)
     }
 
@@ -6235,7 +6228,7 @@ impl Document {
         &mut self,
         pre_upgrade_url: &Url,
         request_url: &Url,
-        destination: crate::csp::Destination,
+        destination: net::csp::Destination,
     ) {
         let violations: Vec<_> = {
             let world = self.world.borrow();
@@ -6250,7 +6243,7 @@ impl Document {
                     destination,
                 )
                 .into_iter()
-                .filter(|v| v.disposition == crate::csp::Disposition::Report)
+                .filter(|v| v.disposition == net::csp::Disposition::Report)
                 .collect()
         };
         if !violations.is_empty()
@@ -6265,7 +6258,7 @@ impl Document {
         &mut self,
         final_url: &Url,
         request_url: &Url,
-        destination: crate::csp::Destination,
+        destination: net::csp::Destination,
         target: Option<crate::dom::tree::NodeId>,
     ) -> bool {
         let violations = {
@@ -6284,17 +6277,17 @@ impl Document {
         {
             self.fire_csp_violations(target, &violations);
         }
-        crate::csp::blocks(&violations)
+        net::csp::blocks(&violations)
     }
 
     pub(in crate::document) fn subresource_violations(
         &self,
         url: &Url,
-        destination: crate::csp::Destination,
-    ) -> Vec<crate::csp::Violation> {
+        destination: net::csp::Destination,
+    ) -> Vec<net::csp::Violation> {
         let world = self.world.borrow();
         let doc = world.doc();
-        doc.policy.csp.check_request(crate::csp::RequestCheck {
+        doc.policy.csp.check_request(net::csp::RequestCheck {
             origin: &doc.origin,
             document_url: &doc.document_url,
             request_url: url,

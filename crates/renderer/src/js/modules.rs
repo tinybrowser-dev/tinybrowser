@@ -541,8 +541,8 @@ fn module_request_blocked(
     ctx: &Ctx<'_>,
     name: &str,
     origin: &url::Origin,
-    csp: &crate::csp::List,
-    destination: crate::csp::Destination,
+    csp: &net::csp::List,
+    destination: net::csp::Destination,
     nonce: &str,
 ) -> Result<()> {
     let Ok(url) = url::Url::parse(name) else {
@@ -551,12 +551,12 @@ fn module_request_blocked(
     let violations = {
         let world = world_rc.borrow();
         let doc = world.doc();
-        csp.check_request(crate::csp::RequestCheck {
+        csp.check_request(net::csp::RequestCheck {
             origin,
             document_url: &doc.document_url,
             request_url: &url,
             destination,
-            script: Some(crate::csp::ScriptRequest {
+            script: Some(net::csp::ScriptRequest {
                 nonce,
                 parser_inserted: false,
                 integrity: "",
@@ -566,7 +566,7 @@ fn module_request_blocked(
     if violations.is_empty() {
         return Ok(());
     }
-    let blocked = crate::csp::blocks(&violations);
+    let blocked = net::csp::blocks(&violations);
     let target = super::bindings::main_document(ctx).ok();
     world_rc
         .borrow_mut()
@@ -954,9 +954,9 @@ pub(crate) struct ModuleFetchInputs {
     pub(crate) referrer: Url,
     pub(crate) referrer_policy: net::ReferrerPolicy,
     pub(crate) request_policy: crate::protocol::RequestPolicy,
-    pub(crate) csp: crate::csp::List,
+    pub(crate) csp: net::csp::List,
     pub(crate) nonce: String,
-    pub(crate) destination: crate::csp::Destination,
+    pub(crate) destination: net::csp::Destination,
     pub(crate) partition_key: Option<String>,
     pub(crate) credentials: net::cors::CredentialsMode,
     cookie_policy: net::SameSiteCookiePolicy,
@@ -966,9 +966,9 @@ pub(crate) struct ModuleFetchInputs {
 
 impl ModuleFetchInputs {
     // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
-    pub(crate) fn destination_for(&self, module_type: ModuleType) -> crate::csp::Destination {
+    pub(crate) fn destination_for(&self, module_type: ModuleType) -> net::csp::Destination {
         match module_type {
-            ModuleType::Json => crate::csp::Destination::Connect,
+            ModuleType::Json => net::csp::Destination::Connect,
             ModuleType::JavaScript => self.destination,
         }
     }
@@ -1088,7 +1088,7 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
                     .worker_module_csp
                     .clone()
                     .unwrap_or_else(|| doc.policy.csp.clone()),
-                crate::csp::Destination::Script,
+                net::csp::Destination::Script,
             )
         } else {
             (
@@ -1107,9 +1107,9 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
                 },
                 // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
                 if worker && !worker_root {
-                    crate::csp::Destination::Worker
+                    net::csp::Destination::Worker
                 } else {
-                    crate::csp::Destination::Script
+                    net::csp::Destination::Script
                 },
             )
         };
@@ -1158,7 +1158,7 @@ fn record_worker_script_response(
     let mut csp = doc.policy.csp.clone();
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     if !(doc.state.bypass_csp || bypassed) {
-        csp.append(crate::csp::List::from_headers(crate::csp::CspHeaders {
+        csp.append(net::csp::List::from_headers(net::csp::CspHeaders {
             enforce: net::combined_header_in(headers, "content-security-policy").as_deref(),
             report_only: net::combined_header_in(headers, "content-security-policy-report-only")
                 .as_deref(),
@@ -1249,7 +1249,7 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, key: &ModuleKey) -> Result<Module<'j
             )
         };
         if !violations.is_empty() {
-            let blocked = crate::csp::blocks(&violations);
+            let blocked = net::csp::blocks(&violations);
             let target = super::bindings::main_document(ctx).ok();
             world_rc
                 .borrow_mut()

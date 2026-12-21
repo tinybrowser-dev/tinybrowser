@@ -819,7 +819,7 @@ impl CrossOriginEmbedderPolicy {
 // https://html.spec.whatwg.org/multipage/browsers.html#policy-containers
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PolicyContainer {
-    pub csp: crate::csp::List,
+    pub csp: net::csp::List,
     // https://w3c.github.io/webappsec-cspee/#csp-attribute
     pub required_csp: Option<String>,
     // https://w3c.github.io/webappsec-csp/#sandbox
@@ -838,7 +838,7 @@ pub struct PolicyContainer {
 impl PolicyContainer {
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     pub fn bypass_csp(&mut self) {
-        self.csp = crate::csp::List::empty();
+        self.csp = net::csp::List::empty();
         self.sandbox = SandboxFlags::empty();
     }
 }
@@ -964,7 +964,7 @@ impl ResponseSource {
     #[must_use]
     pub fn policy(&self) -> &PolicyContainer {
         static EMPTY: PolicyContainer = PolicyContainer {
-            csp: crate::csp::List::empty(),
+            csp: net::csp::List::empty(),
             required_csp: None,
             sandbox: SandboxFlags::empty(),
             referrer_policy: None,
@@ -1062,7 +1062,7 @@ impl ResponseHead {
             source: ResponseSource::Http(HttpHead {
                 status,
                 policy: {
-                    let csp = crate::csp::List::from_headers(crate::csp::CspHeaders {
+                    let csp = net::csp::List::from_headers(net::csp::CspHeaders {
                         enforce: net::combined_header_in(headers, "content-security-policy")
                             .as_deref(),
                         report_only: net::combined_header_in(
@@ -2543,10 +2543,10 @@ mod tests {
             Some(net::ReferrerPolicy::Origin)
         );
         let document = url("https://example.test/");
-        let gate = crate::csp::RedirectGate::new(
+        let gate = net::csp::RedirectGate::new(
             head.source.policy().csp.clone(),
             &document.origin(),
-            crate::csp::Destination::Script,
+            net::csp::Destination::Script,
         );
         assert!(
             !gate.allows(&document, &url("https://example.test/app.js"), 0),

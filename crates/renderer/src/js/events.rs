@@ -755,7 +755,7 @@ pub(crate) fn construct_security_policy_violation_event<'js>(
 pub(crate) fn fire_security_policy_violation(
     ctx: &Ctx<'_>,
     target: EventTargetKey,
-    violation: &crate::csp::Violation,
+    violation: &net::csp::Violation,
 ) -> Result<()> {
     let event = realm_event(
         ctx,
@@ -781,7 +781,7 @@ pub(crate) fn fire_security_policy_violation(
         violation
             .source_file
             .as_deref()
-            .map_or_else(String::new, crate::csp::strip_url_for_reports),
+            .map_or_else(String::new, net::csp::strip_url_for_reports),
     )?;
     event.prop("sample", violation.sample.clone().unwrap_or_default())?;
     event.prop(
@@ -2165,17 +2165,17 @@ pub(crate) fn handler_attribute_violations(
     world: &crate::js::world::World,
     id: crate::dom::tree::NodeId,
     source: &str,
-) -> Vec<crate::csp::Violation> {
+) -> Vec<net::csp::Violation> {
     let document_url = url::Url::parse(&world.document_url_of(id))
         .unwrap_or_else(|_| world.doc().document_url.clone());
     let mut violations = world.doc().policy.csp.check_inline(
         &document_url,
-        &crate::csp::InlineScript {
+        &net::csp::InlineScript {
             source,
             nonce: "",
             nonceable: false,
             parser_inserted: false,
-            kind: crate::csp::InlineKind::ScriptAttribute,
+            kind: net::csp::InlineKind::ScriptAttribute,
         },
     );
     for violation in &mut violations {
@@ -2220,7 +2220,7 @@ pub(crate) fn handler_attribute_allowed(
                 .queue_csp_violations(Some(id), violations.clone());
         }
     }
-    !crate::csp::blocks(&violations)
+    !net::csp::blocks(&violations)
 }
 
 // https://drafts.csswg.org/css-animations-1/#extensions-to-the-globaleventhandlers-mixin

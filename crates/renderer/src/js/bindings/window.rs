@@ -691,7 +691,7 @@ pub(crate) fn fire_animation_event(
 pub(crate) fn fire_csp_violations(
     ctx: &Ctx<'_>,
     target: NodeId,
-    violations: &[crate::csp::Violation],
+    violations: &[net::csp::Violation],
 ) -> Result<()> {
     for violation in violations {
         events::fire_security_policy_violation(ctx, EventTargetKey::Node(target), violation)?;

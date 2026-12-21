@@ -589,7 +589,7 @@ impl SharedJsRuntime {
                     return true;
                 }
                 match csp_eval_violations(&ctx, &world, source) {
-                    Ok(violations) if !crate::csp::blocks(&violations) => true,
+                    Ok(violations) if !net::csp::blocks(&violations) => true,
                     Ok(violations) => {
                         throw_eval_error(&ctx, &eval_denied_message(&violations));
                         false
@@ -605,14 +605,14 @@ impl SharedJsRuntime {
 }
 
 // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
-fn module_destination(attributes: Option<&Value<'_>>) -> crate::csp::Destination {
+fn module_destination(attributes: Option<&Value<'_>>) -> net::csp::Destination {
     let module_type = attributes
         .and_then(Value::as_object)
         .and_then(|attributes| attributes.get::<_, Option<String>>("type").ok().flatten());
     match module_type.as_deref() {
-        Some("css") => crate::csp::Destination::StyleSheet,
-        Some("json" | "text") => crate::csp::Destination::Connect,
-        _ => crate::csp::Destination::Script,
+        Some("css") => net::csp::Destination::StyleSheet,
+        Some("json" | "text") => net::csp::Destination::Connect,
+        _ => net::csp::Destination::Script,
     }
 }
 
@@ -1865,7 +1865,7 @@ impl JsRealm {
     pub(crate) fn fire_csp_violations(
         &self,
         target: crate::dom::tree::NodeId,
-        violations: &[crate::csp::Violation],
+        violations: &[net::csp::Violation],
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
@@ -2928,7 +2928,7 @@ impl JsRealm {
             Func::from(
                 move |ctx: Ctx<'_>, source: String| -> rquickjs::Result<bool> {
                     let violations = csp_eval_violations(&ctx, &eval_world, &source)?;
-                    Ok(!crate::csp::blocks(&violations))
+                    Ok(!net::csp::blocks(&violations))
                 },
             ),
         )?;
@@ -2998,15 +2998,15 @@ impl JsRealm {
         let csp = world.effective_csp();
         let violations = {
             let doc = world.doc();
-            csp.check_request(crate::csp::RequestCheck {
+            csp.check_request(net::csp::RequestCheck {
                 origin: &doc.origin,
                 document_url: &doc.document_url,
                 request_url: url,
-                destination: crate::csp::Destination::Connect,
+                destination: net::csp::Destination::Connect,
                 script: None,
             })
         };
-        let blocked = crate::csp::blocks(&violations);
+        let blocked = net::csp::blocks(&violations);
         if blocked {
             let target = world.with_main_document(|parsed| crate::dom::tree::NodeId {
                 document: parsed.id,
@@ -4602,7 +4602,7 @@ fn csp_eval_violations(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
     source: &str,
-) -> rquickjs::Result<Vec<crate::csp::Violation>> {
+) -> rquickjs::Result<Vec<net::csp::Violation>> {
     let caller = error_stack_top(ctx);
     let mut violations = {
         let world = world.borrow();
@@ -4610,12 +4610,12 @@ fn csp_eval_violations(
         let doc = world.doc();
         csp.check_inline(
             &doc.document_url,
-            &crate::csp::InlineScript {
+            &net::csp::InlineScript {
                 source,
                 nonce: "",
                 nonceable: false,
                 parser_inserted: false,
-                kind: crate::csp::InlineKind::Evaluation,
+                kind: net::csp::InlineKind::Evaluation,
             },
         )
     };
@@ -4640,7 +4640,7 @@ fn csp_eval_violations(
     Ok(violations)
 }
 
-fn eval_denied_message(violations: &[crate::csp::Violation]) -> String {
+fn eval_denied_message(violations: &[net::csp::Violation]) -> String {
     let directive = violations
         .iter()
         .find(|violation| violation.blocks())

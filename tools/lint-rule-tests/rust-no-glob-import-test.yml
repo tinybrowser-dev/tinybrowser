@@ -1,0 +1,19 @@
+id: rust-no-glob-import
+valid:
+  - |
+    use super::*;
+  - |
+    use net::csp::{Destination, List, Violation};
+  - |
+    pub(super) use attributes::{JsAttr, JsNamedNodeMap};
+invalid:
+  - |
+    pub use net::csp::*;
+  - |
+    pub(super) use attributes::*;
+  - |
+    use std::collections::*;
+  - |
+    use foo::{bar::*, baz};
+  - |
+    pub use super::*;

@@ -2399,7 +2399,7 @@ fn prepare_classic_script_inner(
     if !violations.is_empty() {
         super::super::fire_csp_violations(ctx, id, &violations)?;
     }
-    if crate::csp::blocks(&violations) {
+    if net::csp::blocks(&violations) {
         return Ok(());
     }
     let previous = {
@@ -2458,7 +2458,7 @@ fn check_inline_script_csp(
     ctx: &Ctx<'_>,
     id: NodeId,
     source: &str,
-) -> Result<Vec<crate::csp::Violation>> {
+) -> Result<Vec<net::csp::Violation>> {
     let world = world(ctx)?;
     let world = world.borrow();
     let doc = world.doc();
@@ -2469,12 +2469,12 @@ fn check_inline_script_csp(
     );
     Ok(doc.policy.csp.check_inline(
         &doc.document_url,
-        &crate::csp::InlineScript {
+        &net::csp::InlineScript {
             source,
             nonce: &nonce,
             nonceable,
             parser_inserted: false,
-            kind: crate::csp::InlineKind::Script,
+            kind: net::csp::InlineKind::Script,
         },
     ))
 }

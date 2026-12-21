@@ -857,7 +857,7 @@ impl Engine {
     }
 
     // https://w3c.github.io/webappsec-csp/#report-violation
-    fn push_csp_violations(&mut self, owner: FrameId, violations: Vec<crate::csp::Violation>) {
+    fn push_csp_violations(&mut self, owner: FrameId, violations: Vec<net::csp::Violation>) {
         if let Some(document) = self.frames.get_mut(&owner) {
             document.push_csp_violations(violations);
             return;
@@ -3001,7 +3001,7 @@ impl Engine {
         };
         match candidate {
             Some(value)
-                if crate::csp::List::valid_required_csp_value(
+                if net::csp::List::valid_required_csp_value(
                     &value,
                     inherited.as_deref(),
                     &origin,
@@ -3023,7 +3023,7 @@ impl Engine {
             return policy;
         };
         policy.required_csp = Some(required.clone());
-        let required_list = crate::csp::List::from_serialized_policy(&required);
+        let required_list = net::csp::List::from_serialized_policy(&required);
         if !required_list.subsumes(&policy.csp, origin) {
             policy.csp.append(required_list);
             policy.sandbox = policy.sandbox.union(policy.csp.sandbox_flags());
@@ -3146,11 +3146,11 @@ impl Engine {
             let world = document.world();
             let world = world.borrow();
             let doc = world.doc();
-            doc.policy.csp.check_request(crate::csp::RequestCheck {
+            doc.policy.csp.check_request(net::csp::RequestCheck {
                 origin: &doc.origin,
                 document_url: &doc.document_url,
                 request_url: url,
-                destination: crate::csp::Destination::Frame,
+                destination: net::csp::Destination::Frame,
                 script: None,
             })
         };
@@ -3164,7 +3164,7 @@ impl Engine {
                 document.fire_csp_violations(target, &violations);
             }
         }
-        crate::csp::blocks(&violations)
+        net::csp::blocks(&violations)
     }
 
     fn flush_embedder_csp(&mut self) {
@@ -3277,7 +3277,7 @@ impl Engine {
         url: &Url,
         initiator: FrameId,
         navigation: &FrameNavigation,
-        embedder_gate: Option<(FrameId, crate::csp::RedirectGate)>,
+        embedder_gate: Option<(FrameId, net::csp::RedirectGate)>,
         required_csp: Option<String>,
     ) -> bool {
         if !self.frames.contains_key(&child) {
@@ -3369,7 +3369,7 @@ impl Engine {
         Some(
             self.frames
                 .get(&embedder?)?
-                .redirect_gate(crate::csp::Destination::Frame),
+                .redirect_gate(net::csp::Destination::Frame),
         )
     }
 
@@ -3442,7 +3442,7 @@ impl Engine {
             .frames
             .get(&initiator)
             .map_or_default(|document| document.javascript_url_violations(&source));
-        let blocked = crate::csp::blocks(&violations);
+        let blocked = net::csp::blocks(&violations);
         if !violations.is_empty()
             && let Some(document) = self.frames.get_mut(&initiator)
             && let Some(target) = container.or_else(|| document.document_node())

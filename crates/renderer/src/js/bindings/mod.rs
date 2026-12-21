@@ -39,25 +39,68 @@ mod webidl;
 mod window;
 mod xpath;
 
-pub(super) use attributes::*;
-pub(super) use clone::*;
-pub(super) use collections::*;
-pub(super) use document::*;
-pub(super) use element_reference::*;
-pub(super) use exceptions::*;
-pub(super) use focus::*;
-pub(super) use messaging::*;
-pub(super) use mutation::*;
-pub(super) use node::*;
-pub(super) use parsing::*;
+use attributes::{AttrArgument, attribute_local_name};
+pub(super) use attributes::{
+    JsAttr, JsNamedNodeMap, JsTokenList, after_attribute_change, attached_attr_id, attr_owner,
+    attr_state, attr_wrapper, import_attr, new_detached_attr, remove_attribute_sync,
+    set_attribute_node, set_attribute_sync, touch_attr,
+};
+pub(super) use clone::{
+    adopt_across_documents, adopt_into_document, clone_document, copy_nonce_subtree,
+};
+pub(super) use collections::{
+    CollectionKind, CollectionQuery, JsHtmlCollection, JsNodeList, JsOptionsCollection,
+    collect_document_named, collection_ids, document_has_named_property, document_supported_names,
+    install_collection_brand,
+};
+use collections::{
+    array_index, atom_name, named_key_visible, reject_indexed_write, static_node_list,
+};
+pub(super) use document::{
+    document_base_url_string, document_is_html, document_is_html_content, document_is_xml_document,
+    document_url_string, is_main_document,
+};
+pub(super) use element_reference::{
+    get_element_reference, get_element_reference_list, set_element_reference,
+    set_element_reference_list,
+};
+pub(super) use exceptions::JsDomException;
+pub(super) use focus::{
+    blur_node, element_click, fixup_focus_after_removal, focus_node, install_webdriver_bridge,
+    is_focusable,
+};
+pub(super) use messaging::{
+    BODY_WINDOW_HANDLERS, DOCUMENT_HANDLER_NAMES, HANDLER_ATTRIBUTES, WINDOW_HANDLER_NAMES,
+    get_node_handler, get_window_handler, get_window_reflecting_handler, install_messaging,
+    is_window_reflecting_handler, set_node_handler, set_window_handler,
+    set_window_reflecting_handler,
+};
+pub(super) use mutation::{
+    JsMutationObserver, JsMutationRecord, deliver_mutations, drain_mutation_journal,
+    schedule_mutation_delivery,
+};
+pub(super) use node::JsNode;
+use node::{compare_node_position, create_node};
+pub(super) use parsing::{JsDomParser, JsImplementation, JsXmlSerializer};
 pub(crate) use performance::{
     ResourceTiming, queue_navigation_timing_entry, queue_resource_timing,
 };
-pub(super) use range::*;
+pub(super) use range::{JsRange, JsStaticRange};
 pub(crate) use webidl::selector_matching_elements;
-pub(super) use webidl::*;
-pub(super) use window::*;
-pub(super) use xpath::*;
+pub(super) use webidl::{
+    LegacyNullString, NodeOrString, OptString, Optional, WebIdlCodeUnits, WebIdlString,
+    WebIdlUnsignedLong, buffer_source_copy, convert_union_nodes_into_node, js_string_to_utf8,
+    option_truthy, select_error, to_boolean, webidl_to_string, webidl_to_units,
+    webidl_unsigned_long,
+};
+pub(super) use window::{
+    fire_animation_event, fire_csp_violations, fire_dialog_close, fire_dom_content_loaded,
+    fire_file_picker_cancel, fire_node_error, fire_node_load, fire_ready_state_change,
+    fire_scroll_event, fire_selection_changed, fire_toggle_task, fire_window_load,
+    font_face_recheck, font_face_settled, install_location, window_add_event_listener,
+    window_dispatch_event, window_dispatch_trusted_event, window_remove_event_listener,
+};
+pub(super) use xpath::{JsXPathEvaluator, JsXPathExpression, JsXPathResult};
 
 use std::cell::RefCell;
 
@@ -501,13 +544,13 @@ fn worker_script_blocked(creator: &World, worker: crate::worker::WorkerId, url: 
     let doc = creator.doc();
     let violations = creator
         .effective_csp()
-        .check_request(crate::csp::RequestCheck {
+        .check_request(net::csp::RequestCheck {
             origin: &doc.origin,
             document_url: &doc.document_url,
             request_url: url,
-            destination: crate::csp::Destination::Worker,
+            destination: net::csp::Destination::Worker,
             // https://w3c.github.io/webappsec-csp/#script-src-strict-dynamic
-            script: Some(crate::csp::ScriptRequest {
+            script: Some(net::csp::ScriptRequest {
                 nonce: "",
                 parser_inserted: false,
                 integrity: "",
@@ -517,7 +560,7 @@ fn worker_script_blocked(creator: &World, worker: crate::worker::WorkerId, url: 
     if violations.is_empty() {
         return false;
     }
-    let blocked = crate::csp::blocks(&violations);
+    let blocked = net::csp::blocks(&violations);
     creator.queue_worker_blocked(worker, violations);
     blocked
 }
@@ -3246,11 +3289,10 @@ mod realm_tests {
         let isolated_realm =
             JsRealm::new(&shared.handle(), Rc::clone(&isolated), stop).expect("isolated");
 
-        main.borrow().doc_mut().policy.csp =
-            crate::csp::List::from_headers(crate::csp::CspHeaders {
-                enforce: Some("script-src 'self'"),
-                report_only: None,
-            });
+        main.borrow().doc_mut().policy.csp = net::csp::List::from_headers(net::csp::CspHeaders {
+            enforce: Some("script-src 'self'"),
+            report_only: None,
+        });
         main.borrow().doc_mut().document_url =
             Url::parse("https://a.test/updated#hash").expect("url");
         assert_eq!(

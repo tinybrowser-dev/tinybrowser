@@ -3,7 +3,7 @@ use markup5ever::interface::QuirksMode;
 use crate::documents::BlitzDocument;
 
 pub mod csp;
-pub use csp::{RedirectGate, integrity_verifies};
+pub use net::csp::{RedirectGate, integrity_verifies};
 pub mod css;
 pub mod documents;
 pub mod dom;

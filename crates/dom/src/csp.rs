@@ -1,8 +1,6 @@
 // https://w3c.github.io/webappsec-csp/#parse-serialized-policy
 // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
 
-pub use net::csp::*;
-
 #[must_use]
 pub fn meta_policy(
     base: &blitz_dom::BaseDocument,

@@ -216,7 +216,7 @@ fn delays_load(context: &DialContext) -> bool {
         DialContext::JsFetch { .. }
         | DialContext::CspReport
         | DialContext::BlitzResource {
-            destination: Some(crate::csp::Destination::Img),
+            destination: Some(net::csp::Destination::Img),
             ..
         } => false,
         DialContext::ModuleScript { delays_load, .. } => *delays_load,
