@@ -703,7 +703,7 @@ impl Navigations {
 }
 
 fn new_navigation_id() -> String {
-    crate::session::random_id().unwrap_or_else(|_| "nav-1".to_owned())
+    browser::NavigationId::mint().to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1687,19 +1687,21 @@ async fn forward_nav_tab_event(
     ts: u64,
 ) {
     let (frame, url, nav_stage) = match event {
-        TabEvent::NavigationBegan { frame, url } => (frame, url, NavStage::Started),
+        TabEvent::NavigationBegan { frame, url, .. } => (frame, url, NavStage::Started),
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — sent from the event's own URL, because the tab is busy running the new document's scripts until the mount ends.
-        TabEvent::DocumentCommitted { url } => (FrameId::MAIN, url, NavStage::Committed),
+        TabEvent::DocumentCommitted { url, .. } => (FrameId::MAIN, url, NavStage::Committed),
         TabEvent::SameDocumentNavigation {
             frame,
             url,
             kind: SameDocumentKind::Fragment,
+            ..
         } => (frame, url, NavStage::SameDocument),
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application — HTML does not send historyUpdated for a same-document traversal, but WPT history_updated.py::test_history_back_forward, Chrome, and Firefox do.
         TabEvent::SameDocumentNavigation {
             frame,
             url,
             kind: SameDocumentKind::HistoryUpdate | SameDocumentKind::Traversal,
+            ..
         } => return emit_history_updated(state, tab_id, frame, &url, ts).await,
         TabEvent::DomContentLoaded => (
             FrameId::MAIN,

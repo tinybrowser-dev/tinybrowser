@@ -69,6 +69,7 @@ mod tests {
 
     fn fragment(frame: FrameId) -> TabEvent {
         TabEvent::SameDocumentNavigation {
+            navigation: browser::NavigationId::mint(),
             frame,
             url: "https://example.test/page#fragment".to_owned(),
             kind: SameDocumentKind::Fragment,

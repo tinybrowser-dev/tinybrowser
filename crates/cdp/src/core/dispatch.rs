@@ -329,23 +329,36 @@ pub(crate) fn requested_frame(
     Ok(FrameId::new(renderer_frame))
 }
 
-pub(crate) async fn wait_for_navigation(
+pub(crate) async fn wait_for_navigation_with_id(
     mut events: mpsc::Receiver<TabEvent>,
     duration: Duration,
-) -> Result<(), &'static str> {
+) -> (Option<browser::NavigationId>, Option<&'static str>) {
     let deadline = Instant::now() + duration;
+    let mut nav_id = None;
     let navigation = async {
         loop {
             match events.recv().await {
-                Some(TabEvent::Navigated) => return Ok(()),
-                // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate — a main-frame navigation that becomes a download aborts the navigation, as in Chromium, and must not hold the command for its timeout.
+                Some(
+                    TabEvent::NavigationBegan {
+                        navigation,
+                        frame: FrameId::MAIN,
+                        ..
+                    }
+                    | TabEvent::NavigationRequested { navigation, .. }
+                    | TabEvent::DocumentCommitted { navigation, .. },
+                ) => {
+                    if nav_id.is_none() {
+                        nav_id = Some(navigation);
+                    }
+                }
+                Some(TabEvent::Navigated) => return None,
                 Some(TabEvent::DownloadWillBegin(started))
                     if started.frame == FrameId::MAIN && started.navigation =>
                 {
-                    return Err("net::ERR_ABORTED");
+                    return Some("net::ERR_ABORTED");
                 }
                 Some(TabEvent::NavigationFailed(reason)) => {
-                    return Err(match reason {
+                    return Some(match reason {
                         browser::NavigationFailure::Aborted => "net::ERR_ABORTED",
                         browser::NavigationFailure::ConnectionRefused => {
                             "net::ERR_CONNECTION_REFUSED"
@@ -357,15 +370,16 @@ pub(crate) async fn wait_for_navigation(
                     });
                 }
                 Some(_) => {}
-                None => return Err("net::ERR_ABORTED"),
+                None => return Some("net::ERR_ABORTED"),
             }
         }
     };
-    tokio::select! {
+    let err = tokio::select! {
         biased;
         result = navigation => result,
-        () = rt::sleep_until(deadline) => Err("net::ERR_TIMED_OUT"),
-    }
+        () = rt::sleep_until(deadline) => Some("net::ERR_TIMED_OUT"),
+    };
+    (nav_id, err)
 }
 
 pub(crate) async fn open_url(tab: &TabHandle, url: &str) -> Result<GotoOutcome, DispatchError> {

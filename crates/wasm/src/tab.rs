@@ -114,7 +114,7 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
     let main = FrameId::MAIN;
     let (frame, event) = match event {
         TabEvent::Navigated => (main, Event::Navigated(url.unwrap_or_default())),
-        TabEvent::NavigationBegan { frame, url } => (frame, Event::NavigationBegan(url)),
+        TabEvent::NavigationBegan { frame, url, .. } => (frame, Event::NavigationBegan(url)),
         TabEvent::SameDocumentNavigation { .. }
         | TabEvent::DocumentCommitted { .. }
         | TabEvent::NavigationRequested { .. }
@@ -133,6 +133,7 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
             url,
             replace,
             pending,
+            ..
         } => (
             main,
             Event::NavigationStarted(NavigationStart {

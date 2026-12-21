@@ -15,7 +15,7 @@ use cdp_protocol::runtime::{ExecutionContextCreatedEvent, ExecutionContextDescri
 use crate::core::dispatch::{
     DispatchError, DispatchResult, MAX_SCREENSHOT_DIM, Request, Target, cdp_frame_id, frame_object,
     insecure_ancestor, json_string, open_url_with_referrer, protocol_integer, reply,
-    requested_frame, secure_context_type, wait_for_navigation,
+    requested_frame, secure_context_type,
 };
 use crate::core::session::{ScreencastState, Session, context_aux_data, context_unique_id};
 
@@ -190,19 +190,21 @@ impl Session {
                 is_download: None,
             });
         }
-        let loader_id = self.next_loader_id();
-        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
-        self.loader_ids.insert(tab.id(), loader_id.clone());
         let request = request.to_owned();
+        let tab_id = tab.id();
+        let fallback_loader = self
+            .current_loaders
+            .get(&tab_id)
+            .map_or_default(ToString::to_string);
         self.defer(async move {
-            let error_text = wait_for_navigation(events, Duration::from_secs(30))
-                .await
-                .err()
-                .map(str::to_owned);
+            let (loader_id, error_text) =
+                crate::core::dispatch::wait_for_navigation_with_id(events, Duration::from_secs(30))
+                    .await;
+            let loader_id = loader_id.map_or(fallback_loader, |id| id.to_string());
             request.reply::<cdp::NavigateParams>(cdp::NavigateResult {
                 frame_id,
                 loader_id: Some(LoaderId(loader_id)),
-                error_text,
+                error_text: error_text.map(str::to_owned),
                 is_download: None,
             })
         });
