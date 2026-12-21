@@ -32,7 +32,7 @@ ignores:
   - crates/browser/src/link/process/channel.rs
   - crates/browser/src/network.rs
   - crates/browser/src/private_fs.rs
-  - crates/browser/src/profile/disk.rs
+  - crates/browser/src/profile/disk/mod.rs
   - crates/browser/src/profile/mod.rs
   - crates/browser/src/profile/save.rs
   - crates/browser/src/renderer_session.rs
@@ -80,7 +80,7 @@ metadata:
     crates/browser/src/link/process/channel.rs: "platform boundary: native process IPC channel and Unix fd passing"
     crates/browser/src/network.rs: "to ratchet: host capability inside core logic; see #761"
     crates/browser/src/private_fs.rs: "platform boundary: Unix 0o700/0o600 private filesystem permissions"
-    crates/browser/src/profile/disk.rs: "to ratchet: host capability inside core logic; see #761"
+    crates/browser/src/profile/disk/mod.rs: "to ratchet: host capability inside core logic; see #761"
     crates/browser/src/profile/mod.rs: "to ratchet: host capability inside core logic; see #761"
     crates/browser/src/profile/save.rs: "to ratchet: host capability inside core logic; see #761"
     crates/browser/src/renderer_session.rs: "to ratchet: host capability inside core logic; see #761"
