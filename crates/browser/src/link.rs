@@ -5467,6 +5467,8 @@ mod tests {
             !stale_landed,
             "a released assignment's cross-site redirect must not navigate the tab"
         );
+        drop(tab);
+        browser.close().await.expect("browser closes");
     }
 
     // https://fetch.spec.whatwg.org/#http-redirect-fetch
@@ -5528,5 +5530,8 @@ mod tests {
             Some("?1"),
             "user-activated cross-site redirect handoff must preserve Sec-Fetch-User: ?1"
         );
+        drop(live_task);
+        drop(tab);
+        browser.close().await.expect("browser closes");
     }
 }
