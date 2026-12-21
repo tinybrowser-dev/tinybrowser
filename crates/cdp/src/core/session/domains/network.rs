@@ -181,8 +181,21 @@ impl Session {
                 _ => return Err(not_found()),
             }
         } else {
-            match self.response_bodies.get(&params.request_id.0) {
-                Some((owner, bytes)) if *owner == tab.id() => BASE64_STANDARD.encode(bytes),
+            let Some(&(owner, net_request_id)) = self.response_body_ids.get(&params.request_id.0)
+            else {
+                return Err(not_found());
+            };
+            if owner != tab.id() {
+                return Err(not_found());
+            }
+            match self
+                .browser
+                .network_broker()
+                .response_body_with_tab(net_request_id)
+            {
+                Some((Some(body_owner), bytes)) if body_owner == tab.id() => {
+                    BASE64_STANDARD.encode(&bytes)
+                }
                 _ => return Err(not_found()),
             }
         };

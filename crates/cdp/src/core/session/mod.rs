@@ -93,7 +93,7 @@ pub struct Session {
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
     screencast: HashMap<TabId, ScreencastState>,
     next_screencast: u64,
-    response_bodies: HashMap<String, (TabId, Vec<u8>)>,
+    response_body_ids: HashMap<String, (TabId, browser::NetworkRequestId)>,
     response_body_order: VecDeque<String>,
     next_loader: u64,
     next_context: i64,
@@ -403,7 +403,7 @@ impl Session {
             omit_background: HashMap::new(),
             screencast: HashMap::new(),
             next_screencast: 0,
-            response_bodies: HashMap::new(),
+            response_body_ids: HashMap::new(),
             response_body_order: VecDeque::new(),
             next_loader: 1,
             next_context: 1000,
@@ -1157,14 +1157,16 @@ impl Session {
                 status_text,
                 url,
                 headers,
-                body,
+                request_id,
+                body_len,
             } => {
                 let response = NavigationResponse {
                     status,
                     status_text,
                     url,
                     headers,
-                    body,
+                    request_id,
+                    body_len,
                 };
                 self.push_navigation_responded(&mut messages, tab_id, response, timestamp, sess);
             }
@@ -1583,21 +1585,23 @@ impl Session {
         else {
             return;
         };
-        let encoded_len = response.body.len();
+        let encoded_len = response.body_len;
         let mime_type = browser::mime_from_headers(&response.headers);
         let charset = response_charset(&response.headers);
         let security_state = response_security_state(&response.url);
-        if encoded_len <= 4 * 1024 * 1024 {
+        if let Some(net_request_id) = response.request_id
+            && encoded_len <= 4 * 1024 * 1024
+        {
             while self.response_body_order.len() >= 32 {
                 if let Some(oldest) = self.response_body_order.pop_front() {
-                    self.response_bodies.remove(&oldest);
+                    self.response_body_ids.remove(&oldest);
                 }
             }
-            if !self.response_bodies.contains_key(&request_id) {
+            if !self.response_body_ids.contains_key(&request_id) {
                 self.response_body_order.push_back(request_id.clone());
             }
-            self.response_bodies
-                .insert(request_id.clone(), (tab, response.body));
+            self.response_body_ids
+                .insert(request_id.clone(), (tab, net_request_id));
         }
         let encoded_data_length = byte_count(encoded_len);
         push_event(
@@ -2122,9 +2126,9 @@ impl Session {
         self.compiled_scripts.retain(|_, (owner, _)| *owner != id);
         self.compiled_script_order
             .retain(|key| self.compiled_scripts.contains_key(key));
-        self.response_bodies.retain(|_, (owner, _)| *owner != id);
+        self.response_body_ids.retain(|_, (owner, _)| *owner != id);
         self.response_body_order
-            .retain(|key| self.response_bodies.contains_key(key));
+            .retain(|key| self.response_body_ids.contains_key(key));
         self.omit_background.remove(&id);
         self.screencast.remove(&id);
         if self.tab.as_ref().is_some_and(|tab| tab.id() == id) {
@@ -2996,7 +3000,8 @@ struct NavigationResponse {
     status_text: String,
     url: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    request_id: Option<browser::NetworkRequestId>,
+    body_len: usize,
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Target/#event-targetCrashed
