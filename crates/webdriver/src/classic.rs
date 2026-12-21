@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::actions::{self, ActionError, InputStates};
+use crate::actions::{self, ActionError};
 use crate::navigation::{self, ReadinessError};
 use crate::session::{
     CapabilityError, PageLoadStrategy, SCREEN_SIZE, Sessions, Window, WindowSnapshot,
@@ -2315,7 +2315,7 @@ async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) 
         }
         resolved.push(source);
     }
-    let (states, queue) = input_runtime(sessions).await;
+    let states = Arc::clone(&sessions.lock().await.input_states);
     let target = actions::Target {
         tab: &snapshot.tab,
         frame: snapshot.frame,
@@ -2323,21 +2323,13 @@ async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) 
         runtime: "",
         timeout: snapshot.script_timeout,
     };
-    match actions::perform(&target, &resolved, &states, &queue).await {
+    match actions::perform(&target, &resolved, &states).await {
         Ok(()) => ok(Value::Null),
         Err(err) => action_error(err),
     }
 }
 
 // https://w3c.github.io/webdriver/#dfn-input-state
-async fn input_runtime(sessions: &Mutex<Sessions>) -> (Arc<InputStates>, Arc<Mutex<()>>) {
-    let sessions = sessions.lock().await;
-    (
-        Arc::clone(&sessions.input_states),
-        Arc::clone(&sessions.actions_queue),
-    )
-}
-
 fn action_error(err: ActionError) -> (u16, Value) {
     match err {
         ActionError::NoSuchNode | ActionError::NoSuchElement | ActionError::Stale => {
@@ -2368,7 +2360,7 @@ async fn release_actions(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         Ok(snapshot) => snapshot,
         Err(reply) => return reply,
     };
-    let (states, queue) = input_runtime(sessions).await;
+    let states = Arc::clone(&sessions.lock().await.input_states);
     let target = actions::Target {
         tab: &snapshot.tab,
         frame: snapshot.frame,
@@ -2376,7 +2368,7 @@ async fn release_actions(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         runtime: "",
         timeout: snapshot.script_timeout,
     };
-    match actions::release(&target, &states, &queue).await {
+    match actions::release(&target, &states).await {
         Ok(()) => ok(Value::Null),
         Err(ActionError::Script(err)) => script_error(&err),
         Err(err) => action_error(err),
@@ -3018,6 +3010,7 @@ async fn close_window(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value)
         } else {
             None
         };
+        guard.input_states.clear(tab_id);
         (guard.browser.clone(), tab_id, remaining, removed_session)
     };
     if let Some(removed) = removed_session {
