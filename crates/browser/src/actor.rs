@@ -1557,7 +1557,8 @@ struct Tab {
     events: TabNotifier,
     subscribers: exchange::SubscriberProbe<TabToBrowser>,
     // https://w3c.github.io/webdriver-bidi/#event-script-message — held until the tab has a subscriber.
-    held_bindings: Vec<TabEvent>,
+    held_bindings: std::collections::VecDeque<TabEvent>,
+    dropped_held_bindings: usize,
 }
 
 const MAX_HELD_BINDINGS: usize = 64;
@@ -1635,20 +1636,28 @@ impl Tab {
             dial_guard: None,
             events: events.notifier,
             subscribers: events.subscribers,
-            held_bindings: Vec::new(),
+            held_bindings: std::collections::VecDeque::new(),
+            dropped_held_bindings: 0,
         }
     }
 
     async fn release_held_bindings(&mut self) {
-        for event in std::mem::take(&mut self.held_bindings) {
+        if self.dropped_held_bindings > 0 {
+            logging::warn!(
+                target: "browser::tabs",
+                "dropped {} held binding event(s) before subscriber attached (cap {})",
+                self.dropped_held_bindings,
+                MAX_HELD_BINDINGS
+            );
+            self.dropped_held_bindings = 0;
+        }
+        while let Some(event) = self.held_bindings.pop_front() {
             self.record_event(event).await;
         }
     }
 
     fn init_scripts_for_mount(&self) -> Vec<(u64, renderer::ScriptSource)> {
-        self.partition
-            .init_scripts
-            .compose(self.id, &self.init_scripts)
+        self.partition.init_scripts.compose(&self.init_scripts)
     }
 
     fn bindings_for_mount(&self) -> Vec<String> {
@@ -3106,6 +3115,23 @@ impl Tab {
         }
     }
 
+    async fn record_or_hold_binding(&mut self, frame: FrameId, name: &str, payload: &str) {
+        let event = TabEvent::Binding {
+            frame,
+            name: name.to_string(),
+            payload: payload.to_string(),
+        };
+        if self.subscribers.has_subscribers() {
+            self.record_event(event).await;
+        } else {
+            if self.held_bindings.len() >= MAX_HELD_BINDINGS {
+                let _ = self.held_bindings.pop_front();
+                self.dropped_held_bindings = self.dropped_held_bindings.saturating_add(1);
+            }
+            self.held_bindings.push_back(event);
+        }
+    }
+
     async fn handle_browser_event(&mut self, frame: FrameId, event: &BrowserEvent) {
         match event {
             BrowserEvent::Navigated { url, outgoing_name } => {
@@ -3152,16 +3178,7 @@ impl Tab {
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
             BrowserEvent::Binding { name, payload } => {
-                let event = TabEvent::Binding {
-                    frame,
-                    name: name.clone(),
-                    payload: payload.clone(),
-                };
-                if self.subscribers.has_subscribers() {
-                    self.record_event(event).await;
-                } else if self.held_bindings.len() < MAX_HELD_BINDINGS {
-                    self.held_bindings.push(event);
-                }
+                self.record_or_hold_binding(frame, name, payload).await;
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
             BrowserEvent::Console {
@@ -4734,7 +4751,10 @@ async fn add_init_script(
     timing: ScriptInstallTiming,
 ) -> Result<u64, TabError> {
     let id = tab.next_init_script;
-    tab.next_init_script = tab.next_init_script.wrapping_add(1);
+    tab.next_init_script = tab
+        .next_init_script
+        .checked_add(1)
+        .expect("init script id counter overflow");
     tab.init_scripts.push((id, source.clone()));
     if tab.renderer.is_some() {
         tab.renderer_request(RendererCommand::AddInitScript {

@@ -686,6 +686,7 @@ pub(crate) async fn add_preload_script(
         contexts,
         user_contexts,
         context_script_ids: Vec::new(),
+        tab_script_ids: Vec::new(),
     };
     if let Some(tabs) = entry.contexts.clone() {
         for tab_id in tabs {
@@ -726,10 +727,24 @@ async fn install_context_preload_script(
     let _ = state
         .browser
         .add_context_binding(user_context, BIDI_CHANNEL_BINDING);
-    let Ok(id) =
-        state
-            .browser
-            .add_context_init_script_source(user_context, entry.source.clone(), only)
+    if let Some(tab_id) = only {
+        let Ok(tab) = state.browser.tab(tab_id) else {
+            return;
+        };
+        let _ = tab
+            .add_binding(BIDI_CHANNEL_BINDING, ScriptInstallTiming::OnlyNextDocument)
+            .await;
+        if let Ok(id) = tab
+            .add_init_script_source(entry.source.clone(), ScriptInstallTiming::OnlyNextDocument)
+            .await
+        {
+            entry.tab_script_ids.push((tab_id, id));
+        }
+        return;
+    }
+    let Ok(id) = state
+        .browser
+        .add_context_init_script_source(user_context, entry.source.clone())
     else {
         return;
     };
@@ -738,7 +753,7 @@ async fn install_context_preload_script(
         let Ok(tab) = state.browser.tab(tab_id) else {
             continue;
         };
-        if tab.user_context() != user_context || only.is_some_and(|only| only != tab_id) {
+        if tab.user_context() != user_context {
             continue;
         }
         let _ = tab
@@ -803,6 +818,11 @@ pub(crate) async fn remove_preload_script(
             "unknown preload script: {script_id}"
         )));
     };
+    for (tab_id, id) in entry.tab_script_ids {
+        if let Ok(tab) = state.browser.tab(tab_id) {
+            let _ = tab.remove_init_script(id).await;
+        }
+    }
     for (user_context, id) in entry.context_script_ids {
         let _ = state.browser.remove_context_init_script(&user_context, id);
         for tab_id in state.browser.all_tabs().unwrap_or_default() {
@@ -903,6 +923,7 @@ mod tests {
             contexts: None,
             user_contexts: None,
             context_script_ids: Vec::new(),
+            tab_script_ids: Vec::new(),
         }
     }
 
