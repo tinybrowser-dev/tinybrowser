@@ -5320,9 +5320,9 @@ mod tests {
     use url::Url;
 
     use super::{
-        MainNavigationReports, TabError, TabEvent, TabId, TabTask,
-        frame_document_origin, frame_url_can_be_rewritten,
-        main_navigation_claim, same_document, seed_child_navigable, unmounted_document_origin,
+        MainNavigationReports, TabError, TabEvent, TabId, TabTask, frame_document_origin,
+        frame_url_can_be_rewritten, main_navigation_claim, same_document, seed_child_navigable,
+        unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
