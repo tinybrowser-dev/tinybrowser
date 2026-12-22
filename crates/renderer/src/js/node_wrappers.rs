@@ -86,7 +86,7 @@ impl NodeWrappers {
         self.entries.borrow().len()
     }
 
-    // https://dom.spec.whatwg.org/#garbage-collection — each wrapper of a detached tree owns the cache's reference to the next one, so a reference to any of them keeps all of them, and without one the collector frees the whole ring.
+    // https://dom.spec.whatwg.org/#garbage-collection — each wrapper of a tree outside a browsing context owns the cache's reference to the next one, so a reference to any of them keeps all of them, and without one the collector frees the whole ring.
     fn trace(&self, node: NodeId, serial: u64, tracer: Tracer<'_, '_>) {
         let (Ok(documents), Ok(entries)) =
             (self.documents.try_borrow(), self.entries.try_borrow_mut())
@@ -99,7 +99,10 @@ impl NodeWrappers {
         {
             return;
         }
-        if let Some(next) = next_wrapped_in_detached_tree(&documents, &entries, node)
+        let trees = HostingTrees {
+            documents: &documents,
+        };
+        if let Some(next) = trees.next_wrapped(&entries, node)
             && let Some(entry) = entries.get(&next)
         {
             entry.wrapper.trace(tracer);
@@ -142,96 +145,152 @@ impl WrapperSlot {
     }
 }
 
-fn next_wrapped_in_detached_tree(
-    documents: &DocumentStore,
-    entries: &HashMap<NodeId, Entry>,
-    node: NodeId,
-) -> Option<NodeId> {
-    let Some(parsed) = documents
-        .get(node.document)
-        .filter(|parsed| parsed.document.base.get_node(node.node).is_some())
-    else {
-        return Some(node);
-    };
-    // https://html.spec.whatwg.org/multipage/scripting.html#template-contents — a template in another document reaches these nodes.
-    if parsed.document.template_host().is_some() {
-        return None;
-    }
-    let base = &parsed.document.base;
-    let root = hosting_root(base, node.node);
-    if matches!(base.get_node(root)?.data, NodeData::Document(_)) {
-        return None;
-    }
-    let mut current = node.node;
-    loop {
-        current = next_in_tree(base, root, current);
-        let candidate = NodeId {
-            document: node.document,
-            node: current,
-        };
-        if entries.contains_key(&candidate) {
-            return Some(candidate);
-        }
-        if current == node.node {
-            return None;
-        }
-    }
-}
-
-type BlitzId = blitz_traits::node_id::NodeId;
-
 // https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
-fn hosting_root(base: &blitz_dom::BaseDocument, node: BlitzId) -> BlitzId {
-    let mut root = shadow_including_root(base, node);
-    while let Some(host) = fragment_host(base, root) {
-        root = shadow_including_root(base, host);
-    }
-    root
+struct HostingTrees<'a> {
+    documents: &'a DocumentStore,
 }
 
-// https://html.spec.whatwg.org/multipage/scripting.html#template-contents
-fn fragment_host(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<BlitzId> {
-    match base.get_node(node)?.data {
-        NodeData::Fragment { host } => {
-            host.filter(|&host| template_contents(base, host) == Some(node))
+impl HostingTrees<'_> {
+    fn base(&self, id: NodeId) -> Option<&blitz_dom::BaseDocument> {
+        let parsed = self.documents.get(id.document)?;
+        Some(&parsed.document.base)
+    }
+
+    fn node(&self, id: NodeId) -> Option<&blitz_dom::Node> {
+        self.base(id)?.get_node(id.node)
+    }
+
+    fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id)?
+            .children
+            .first()
+            .map(|&child| same_document(id, child))
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
+    fn linked_contents(&self, template: NodeId) -> Option<NodeId> {
+        let parsed = self.documents.get(template.document)?;
+        parsed.document.template_owner(template.node).map_or_else(
+            || {
+                template_contents(&parsed.document.base, template.node)
+                    .map(|contents| same_document(template, contents))
+            },
+            |(document, node)| Some(NodeId { document, node }),
+        )
+    }
+
+    // https://dom.spec.whatwg.org/#concept-documentfragment-host
+    fn linked_host(&self, fragment: NodeId) -> Option<NodeId> {
+        let NodeData::Fragment { host } = self.node(fragment)?.data else {
+            return None;
+        };
+        if let Some(host) = host {
+            return Some(same_document(fragment, host));
         }
-        _ => None,
+        let parsed = self.documents.get(fragment.document)?;
+        let (document, node) = parsed.document.template_host()?;
+        Some(NodeId { document, node })
     }
-}
 
-// https://dom.spec.whatwg.org/#concept-shadow-including-tree-order — shadow root, then template contents, then children; the last node leads back to the root.
-fn next_in_tree(base: &blitz_dom::BaseDocument, root: BlitzId, node: BlitzId) -> BlitzId {
-    let first_child = |id: BlitzId| {
-        base.get_node(id)
-            .and_then(|node| node.children.first().copied())
-    };
-    if let Some(next) = shadow_root(base, node)
-        .or_else(|| template_contents(base, node))
-        .or_else(|| first_child(node))
-    {
-        return next;
+    fn contents(&self, template: NodeId) -> Option<NodeId> {
+        self.linked_contents(template)
+            .filter(|&contents| self.linked_host(contents) == Some(template))
     }
-    let mut current = node;
-    while current != root {
-        let Some(tree) = base.get_node(current) else {
-            break;
-        };
-        let (host, inside) = if let NodeData::ShadowRoot { host, .. } = tree.data {
-            (
-                host,
-                template_contents(base, host).or_else(|| first_child(host)),
-            )
-        } else if let Some(host) = fragment_host(base, current) {
-            (host, first_child(host))
-        } else if let Some(parent) = tree.parent {
-            (parent, tree.forward(1).map(|sibling| sibling.id))
-        } else {
-            break;
-        };
-        if let Some(next) = inside {
+
+    fn host(&self, fragment: NodeId) -> Option<NodeId> {
+        self.linked_host(fragment)
+            .filter(|&host| self.linked_contents(host) == Some(fragment))
+    }
+
+    fn root(&self, node: NodeId) -> NodeId {
+        let mut root = node;
+        while let Some(base) = self.base(root) {
+            root = same_document(root, shadow_including_root(base, root.node));
+            let Some(host) = self.host(root) else {
+                break;
+            };
+            root = host;
+        }
+        root
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    fn has_browsing_context(&self, root: NodeId) -> bool {
+        matches!(
+            self.node(root),
+            Some(blitz_dom::Node {
+                data: NodeData::Document(_),
+                ..
+            })
+        ) && self
+            .documents
+            .get(root.document)
+            .is_some_and(|parsed| !parsed.document.is_without_browsing_context())
+    }
+
+    // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order — shadow root, then template contents, then children; the last node leads back to the root.
+    fn next(&self, root: NodeId, node: NodeId) -> NodeId {
+        if let Some(next) = self
+            .base(node)
+            .and_then(|base| shadow_root(base, node.node))
+            .map(|shadow| same_document(node, shadow))
+            .or_else(|| self.contents(node))
+            .or_else(|| self.first_child(node))
+        {
             return next;
         }
-        current = host;
+        let mut current = node;
+        while current != root {
+            let Some(tree) = self.node(current) else {
+                break;
+            };
+            let (parent, inside) = if let NodeData::ShadowRoot { host, .. } = tree.data {
+                let host = same_document(current, host);
+                (host, self.contents(host).or_else(|| self.first_child(host)))
+            } else if let Some(host) = self.host(current) {
+                (host, self.first_child(host))
+            } else if let Some(parent) = tree.parent {
+                (
+                    same_document(current, parent),
+                    tree.forward(1)
+                        .map(|sibling| same_document(current, sibling.id)),
+                )
+            } else {
+                break;
+            };
+            if let Some(next) = inside {
+                return next;
+            }
+            current = parent;
+        }
+        root
     }
-    root
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn next_wrapped(&self, entries: &HashMap<NodeId, Entry>, node: NodeId) -> Option<NodeId> {
+        if self.node(node).is_none() {
+            return Some(node);
+        }
+        let root = self.root(node);
+        if self.has_browsing_context(root) {
+            return None;
+        }
+        let mut current = node;
+        loop {
+            current = self.next(root, current);
+            if entries.contains_key(&current) {
+                return Some(current);
+            }
+            if current == node {
+                return None;
+            }
+        }
+    }
+}
+
+fn same_document(id: NodeId, node: blitz_traits::node_id::NodeId) -> NodeId {
+    NodeId {
+        document: id.document,
+        node,
+    }
 }

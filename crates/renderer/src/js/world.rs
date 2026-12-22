@@ -2366,7 +2366,8 @@ impl World {
         }
     }
 
-    pub(crate) fn add_document(&mut self, parsed: Parsed) -> NodeId {
+    pub(crate) fn add_document(&mut self, mut parsed: Parsed) -> NodeId {
+        parsed.document.mark_without_browsing_context();
         let node = parsed.document.base.root_node().id;
         let document = self.runtime.documents.borrow_mut().insert(parsed);
         self.doc.borrow_mut().owned.insert(document);

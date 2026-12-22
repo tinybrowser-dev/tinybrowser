@@ -43,6 +43,8 @@ pub struct SideTables {
     element_references: HashMap<ReferenceKey, ElementReference>,
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
     template_host: Option<(u32, blitz_traits::node_id::NodeId)>,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    without_browsing_context: bool,
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     active_element: Option<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
@@ -500,6 +502,17 @@ impl BlitzDocument {
 
     pub fn template_host(&self) -> Option<(u32, blitz_traits::node_id::NodeId)> {
         self.side.template_host
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    pub fn mark_without_browsing_context(&mut self) {
+        self.side.without_browsing_context = true;
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    #[must_use]
+    pub fn is_without_browsing_context(&self) -> bool {
+        self.side.without_browsing_context
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
