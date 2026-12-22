@@ -448,6 +448,13 @@ const __tbSerialize = (value, transfer, sourcePort) => {
       seen.set(input, index);
       return index;
     }
+    // https://w3c.github.io/webcrypto/#cryptokey-interface-clone
+    const cryptoKey = host.__tbSerializeCryptoKey?.(input);
+    if (cryptoKey !== undefined) {
+      const index = slot(cryptoKey);
+      seen.set(input, index);
+      return index;
+    }
     // https://w3c.github.io/FileAPI/#filelist-section
     if (__tbFileListData.get(input) !== undefined) {
       const files = __tbFileListData.get(input).files;
@@ -746,6 +753,14 @@ const __tbDecode = (payload, ports, local) => {
         });
         break;
       case 'filelist': {
+        break;
+      }
+      // https://w3c.github.io/webcrypto/#cryptokey-interface-clone
+      case 'cryptokey': {
+        const key = host.__tbDeserializeCryptoKey(
+          descriptor[1], descriptor[2], descriptor[3], descriptor[4], descriptor[5]);
+        if (key === undefined) throw __tbCloneFailure();
+        values[index] = key;
         break;
       }
       case 'imagedata': {

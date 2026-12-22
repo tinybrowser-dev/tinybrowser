@@ -41,8 +41,19 @@ sha2 = "0.11"
 compression-codecs = { version = "0.4", features = ["brotli", "deflate", "gzip", "zlib"] }
 # Web Crypto SHA-1 digests (`crypto.subtle.digest('SHA-1', data)`).
 sha1 = "0.11"
-# Web Crypto HMAC-SHA-256 keys (`crypto.subtle.sign('HMAC', ...)`).
+# Web Crypto HMAC keys (`crypto.subtle.sign('HMAC', ...)`).
 hmac = "0.13"
+# Web Crypto key derivation (`crypto.subtle.deriveBits`).
+hkdf = "0.13"
+pbkdf2 = { version = "0.13", features = ["hmac"] }
+# Web Crypto AES modes. The RustCrypto mode crates own the padding, counter,
+# authentication and key wrap logic; `js/crypto.rs` only picks the key size.
+# `hazmat` is the 32-bit and 64-bit authentication tags Web Crypto allows.
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "hazmat"] }
+aes-kw = "0.3"
+cbc = { version = "0.2", features = ["alloc"] }
+ctr = "0.10"
 # Web Crypto ECDSA P-256 verification and ECDH P-256 key agreement.
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "pkcs8"] }
 # Web Crypto entropy must come from the operating system, never the JS PRNG.
