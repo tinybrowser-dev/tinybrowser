@@ -32,6 +32,7 @@ pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_s
 pub(crate) use node::{
     construct_parsed_element, finish_parsed_element, has_custom_element, notify_parsed_connected,
 };
+pub(crate) use window::fire_node_load;
 mod parsing;
 mod range;
 mod selection;
@@ -96,10 +97,10 @@ pub(super) use webidl::{
 };
 pub(super) use window::{
     fire_animation_event, fire_csp_violations, fire_dialog_close, fire_dom_content_loaded,
-    fire_file_picker_cancel, fire_node_error, fire_node_load, fire_ready_state_change,
-    fire_scroll_event, fire_selection_changed, fire_toggle_task, fire_window_load,
-    font_face_recheck, font_face_settled, install_location, window_add_event_listener,
-    window_dispatch_event, window_dispatch_trusted_event, window_remove_event_listener,
+    fire_file_picker_cancel, fire_node_error, fire_ready_state_change, fire_scroll_event,
+    fire_selection_changed, fire_toggle_task, fire_window_load, font_face_recheck,
+    font_face_settled, install_location, window_add_event_listener, window_dispatch_event,
+    window_dispatch_trusted_event, window_remove_event_listener,
 };
 pub(super) use xpath::{JsXPathEvaluator, JsXPathExpression, JsXPathResult};
 

@@ -1087,6 +1087,13 @@ impl RealmCaches {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentSource {
+    Loaded,
+    ScriptOpened,
+}
+
 // https://html.spec.whatwg.org/multipage/dom.html#document
 pub(crate) struct DocumentData {
     pub(crate) document: Option<u32>,
@@ -1132,6 +1139,7 @@ pub(crate) struct DocumentData {
     pub(crate) blob_scope: u64,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
     pub(crate) insertion_load_fired: HashSet<NodeId>,
+    pub(crate) source: DocumentSource,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps — set by `document.close()` so the renderer publishes the finished frame.
     pub(crate) stream_closed: bool,
 }
@@ -1847,6 +1855,7 @@ impl World {
             state: DocumentState::default(),
             blob_scope: runtime.next_blob_scope(),
             insertion_load_fired: HashSet::new(),
+            source: DocumentSource::Loaded,
             stream_closed: false,
         }));
         let win = Rc::new(RefCell::new(WindowData {
@@ -2686,13 +2695,7 @@ impl World {
                 .map(|index| doc.pending_frames.remove(index))
         };
         let Some((frame, container)) = pending else {
-            return world_rc
-                .borrow()
-                .runtime
-                .registry
-                .borrow()
-                .frame_document(container)
-                .is_some();
+            return false;
         };
         let host = world_rc.borrow().win.borrow().frame_host.clone();
         let Some(host) = host else {
@@ -2706,6 +2709,19 @@ impl World {
         };
         (host.child)(world_rc, frame, container);
         true
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
+    pub(crate) fn record_insertion_load(&self, container: NodeId) -> bool {
+        let blank = self.document(container).is_some_and(|parsed| {
+            let base = &parsed.document.base;
+            crate::dom::tree::attr(base, container.node, "srcdoc").is_none()
+                && crate::dom::tree::attr(base, container.node, "src").is_none_or(str::is_empty)
+        });
+        if blank {
+            self.doc.borrow_mut().insertion_load_fired.insert(container);
+        }
+        blank
     }
 
     pub(crate) fn set_frame_host(&mut self, host: FrameHost) {

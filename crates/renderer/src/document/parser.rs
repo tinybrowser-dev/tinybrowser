@@ -302,6 +302,7 @@ pub(crate) fn open(
             doc.base_url = None;
             doc.parser_active = true;
             doc.stream_closed = false;
+            doc.source = crate::js::world::DocumentSource::ScriptOpened;
             doc.deferred_scripts.clear();
             doc.import_map.clear();
         }
@@ -903,7 +904,17 @@ fn process_inserted(
         .iter()
         .filter(|node| matches!(node.kind, InsertedKind::Iframe))
     {
-        crate::js::world::World::materialize_iframe(world, node.id);
+        let created = crate::js::world::World::materialize_iframe(world, node.id);
+        let context = world.borrow().realm_context.clone();
+        let Some(context) = context.filter(|_| created) else {
+            continue;
+        };
+        let blank = world.borrow().record_insertion_load(node.id);
+        if blank {
+            context.with(|ctx| {
+                let _ = crate::js::fire_node_load(&ctx, node.id);
+            });
+        }
     }
     // https://html.spec.whatwg.org/multipage/semantics.html#the-base-element
     // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
