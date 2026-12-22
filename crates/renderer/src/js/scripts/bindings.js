@@ -276,3 +276,8 @@ const __tbWindowData = host.slots('tinybrowser.window.data');
 const __tbIsWindow = value =>
   value === globalThis ||
   (value !== null && typeof value === 'object' && __tbWindowData.get(value) !== undefined);
+// https://webidl.spec.whatwg.org/#dfn-create-operation-function
+const __tbCheckWindowReceiver = (value, operation) => {
+  if (value === undefined || value === null || __tbIsWindow(value)) return;
+  throw new TypeError(`Failed to execute '${operation}' on 'Window': Illegal invocation`);
+};

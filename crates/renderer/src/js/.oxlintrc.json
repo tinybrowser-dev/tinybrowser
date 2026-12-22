@@ -63,6 +63,7 @@
     "__tbIDLTypedArrayTag": "readonly",
     "__tbIDLUSVString": "readonly",
     "__tbInstallGlobal": "readonly",
+    "__tbCheckWindowReceiver": "readonly",
     "__tbInstallInterface": "readonly",
     "__tbIsArray": "readonly",
     "__tbIsArrayBuffer": "readonly",

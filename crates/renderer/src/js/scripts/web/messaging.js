@@ -1804,9 +1804,7 @@ Object.defineProperty(globalThis, 'name', {
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
   // https://webidl.spec.whatwg.org/#es-operations
   globalThis.close = function close() {
-    if (this !== undefined && this !== null && this !== globalThis) {
-      throw new TypeError("Failed to execute 'close' on 'Window': Illegal invocation");
-    }
+    __tbCheckWindowReceiver(this, 'close');
     host.__tbCloseWindow();
   };
 
