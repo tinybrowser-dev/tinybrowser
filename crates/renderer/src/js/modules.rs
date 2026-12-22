@@ -1152,7 +1152,9 @@ fn record_worker_script_response(
     );
     let world = world_rc.borrow();
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-    let bypassed = world.shared().lock().tree.bypass_csp(world.frame());
+    let bypassed = world
+        .frame()
+        .is_some_and(|frame| world.shared().lock().tree.bypass_csp(frame));
     let mut doc = world.doc_mut();
     doc.state.worker_referrer_policy = policy;
     let mut csp = doc.policy.csp.clone();

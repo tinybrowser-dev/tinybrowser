@@ -7,9 +7,10 @@ pub use crate::emulation::{MediaFeature, MediaFeatureValue, MediaKeyword, MediaM
 pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
-    BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest, FrameId,
-    MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestInitiator, RequestPolicy,
-    ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
+    BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest,
+    ExecutionTarget, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache,
+    RequestInitiator, RequestPolicy, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
+    StreamId, WorkerId, cross_origin_credentials,
 };
 pub use webstorage::{
     BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,
@@ -29,7 +30,7 @@ pub struct WebSocketId(pub u64);
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WebSocketTarget {
     Document { frame: FrameId, realm: u64 },
-    Worker { worker: u64 },
+    Worker { worker: WorkerId },
 }
 
 // https://websockets.spec.whatwg.org/#data-frames
@@ -289,6 +290,8 @@ impl ScriptSource<&str> {
 pub enum TabError {
     InvalidUrl { spec: String },
     UnknownFrame { frame: u64 },
+    // https://html.spec.whatwg.org/multipage/workers.html#the-worker's-lifetime
+    UnknownWorker { worker: u64 },
     UnknownHistoryEntry { entry: u64 },
     HistoryImport { message: String },
     Script(ScriptFailure),
@@ -311,6 +314,7 @@ impl fmt::Display for TabError {
         match self {
             Self::InvalidUrl { spec } => write!(f, "invalid url: {spec}"),
             Self::UnknownFrame { frame } => write!(f, "unknown frame: {frame}"),
+            Self::UnknownWorker { worker } => write!(f, "unknown worker: {worker}"),
             Self::UnknownHistoryEntry { entry } => write!(f, "unknown history entry: {entry}"),
             Self::HistoryImport { message } => write!(f, "history import: {message}"),
             Self::Script(failure) => write!(f, "script: {failure}"),
@@ -557,13 +561,13 @@ pub enum BrowserEvent {
     WorkerStarted(WorkerStart),
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
     WorkerOwnerAdded {
-        worker: u64,
-        owner: FrameId,
+        worker: WorkerId,
+        owner: WorkerOwner,
     },
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
     WorkerStopped {
-        worker: u64,
+        worker: WorkerId,
     },
 }
 
@@ -571,14 +575,14 @@ pub enum BrowserEvent {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum WorkerOwner {
     Document(FrameId),
-    Worker(u64),
+    Worker(WorkerId),
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
 // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerStart {
-    pub worker: u64,
+    pub worker: WorkerId,
     pub owner: WorkerOwner,
     pub url: String,
     pub shared: bool,
@@ -1700,7 +1704,7 @@ pub trait StorageHost: Send + Sync + 'static {
         url: &str,
         key: &str,
         value: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<Option<StorageChange>, StorageError>;
 
     fn storage_remove(
@@ -1709,7 +1713,7 @@ pub trait StorageHost: Send + Sync + 'static {
         origin: &StorageKey,
         url: &str,
         key: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Option<StorageChange>;
 
     fn storage_clear(
@@ -1717,7 +1721,7 @@ pub trait StorageHost: Send + Sync + 'static {
         kind: StorageKind,
         origin: &StorageKey,
         url: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Option<StorageChange>;
 
     fn remote_session_get(
@@ -2125,7 +2129,7 @@ pub trait ExtensionHost: Send + Sync + 'static {
     fn extension_call(
         &self,
         context: extensions::ExtensionContext,
-        frame: FrameId,
+        caller: ExecutionTarget,
         call: extensions::ExtensionApiCall,
     ) -> extensions::ExtensionApiReply;
 
@@ -2143,7 +2147,7 @@ impl ExtensionHost for NoExtensionHost {
     fn extension_call(
         &self,
         _context: extensions::ExtensionContext,
-        _frame: FrameId,
+        _caller: ExecutionTarget,
         _call: extensions::ExtensionApiCall,
     ) -> extensions::ExtensionApiReply {
         extensions::ExtensionApiReply::Error {
@@ -2173,7 +2177,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
     fn register_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         script_url: &str,
         scope: Option<&str>,
         worker_type: WorkerType,
@@ -2184,21 +2188,21 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
     fn service_worker_registration(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Option<RegistrationSnapshot>;
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
     fn service_worker_registrations(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Vec<RegistrationSnapshot>;
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-update
     fn update_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         client_url: &str,
     ) -> Result<u64, JobError>;
@@ -2206,7 +2210,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-unregister
     fn unregister_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         client_url: &str,
     ) -> Result<u64, JobError>;
@@ -2214,7 +2218,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
     fn post_service_worker_message(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         data: &str,
         client_url: &str,
@@ -2268,7 +2272,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a dedicated or shared worker created by a client is itself a client.
     fn service_worker_worker_client(
         &self,
-        _frame: FrameId,
+        _client: ExecutionTarget,
         _client_url: &str,
         _client_type: &str,
     ) -> Option<RegisteredClient> {
@@ -2281,7 +2285,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a transferred port is named by a browser token so its messages can relay across renderers.
     fn service_worker_port_register(
         &self,
-        _frame: FrameId,
+        _client: ExecutionTarget,
         _client_url: &str,
         _endpoint: Option<u64>,
     ) -> Option<String> {

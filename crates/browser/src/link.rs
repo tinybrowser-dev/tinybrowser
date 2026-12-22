@@ -40,7 +40,10 @@ use ::extensions::{
     ScriptingApiCall, StructuredValue, StyleOrigin, UserScriptInjection, UserScriptsApiCall, World,
     user_script_world_name,
 };
-use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
+use renderer::{
+    ExecutionTarget, FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind,
+    TabError,
+};
 use rt::JoinHandle;
 use rt::timeout;
 use tokio::sync::{oneshot, watch};
@@ -888,10 +891,10 @@ async fn route_service_call(
         }
         ServiceCall::Extension(Extension {
             context: extension_context,
-            frame,
+            caller,
             call,
         }) => {
-            let reply = context.extension_call(&assignment, extension_context, frame, call);
+            let reply = context.extension_call(&assignment, extension_context, caller, call);
             send_typed_reply::<Extension>(&context.responder, id, &reply).await?;
         }
         ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
@@ -2142,7 +2145,7 @@ impl StorageRouter<'_> {
         url: &str,
         key: &str,
         value: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
@@ -2173,7 +2176,7 @@ impl StorageRouter<'_> {
         origin: &StorageKey,
         url: &str,
         key: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
@@ -2193,7 +2196,7 @@ impl StorageRouter<'_> {
         kind: StorageKind,
         origin: &StorageKey,
         url: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
@@ -2210,7 +2213,7 @@ impl StorageRouter<'_> {
 
     fn publish(
         &self,
-        source: FrameId,
+        source: ExecutionTarget,
         kind: StorageKind,
         origin: &StorageKey,
         url: &str,
@@ -2309,12 +2312,12 @@ impl ServiceContext {
             ServiceCall::WebSocket(_) => None,
             ServiceCall::Extension(Extension {
                 context: extension_context,
-                frame,
+                caller,
                 call,
             }) => Some(ServicePayload::reply::<Extension>(&self.extension_call(
                 &authority,
                 extension_context,
-                frame,
+                caller,
                 call,
             ))),
             ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
@@ -2403,10 +2406,10 @@ impl ServiceContext {
         &self,
         assignment: &Arc<Assignment>,
         context: ExtensionContext,
-        frame: FrameId,
+        target: ExecutionTarget,
         call: ExtensionApiCall,
     ) -> ExtensionApiReply {
-        let caller = match self.extension_caller(assignment, context, frame) {
+        let caller = match self.extension_caller(assignment, context, target) {
             Ok(caller) => caller,
             Err(reply) => return reply,
         };
@@ -2485,7 +2488,7 @@ impl ServiceContext {
         &self,
         assignment: &Arc<Assignment>,
         context: ExtensionContext,
-        frame: FrameId,
+        target: ExecutionTarget,
     ) -> Result<ExtensionCaller, ExtensionApiReply> {
         let tab = assignment.tab();
         let (extension, kind, url, sender_frame) = match context {
@@ -2506,11 +2509,13 @@ impl ServiceContext {
                         None,
                     )
                 } else {
-                    let Some(tab) = tab else {
+                    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — only the page's own top-level document speaks as the page.
+                    let (Some(tab), ExecutionTarget::MAIN) = (tab, target) else {
                         return Err(ExtensionApiReply::error("Extension context invalidated."));
                     };
                     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
-                    let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
+                    let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), FrameId::MAIN)
+                    else {
                         return Err(ExtensionApiReply::error("Extension context invalidated."));
                     };
                     // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a document sender names the tab, not a subframe.
@@ -2519,7 +2524,7 @@ impl ServiceContext {
             }
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web-page renderer may only speak for an extension this frame actually hosts.
             ExtensionContext::ContentScript { extension } => {
-                let Some(tab) = tab else {
+                let (Some(tab), ExecutionTarget::Frame(frame)) = (tab, target) else {
                     return Err(ExtensionApiReply::error("Extension context invalidated."));
                 };
                 let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
@@ -2541,9 +2546,6 @@ impl ServiceContext {
                 )
             }
         };
-        if kind == ExtensionContextKind::Document && frame != FrameId::MAIN {
-            return Err(ExtensionApiReply::error("Extension context invalidated."));
-        }
         Ok(ExtensionCaller {
             extension,
             assignment: assignment.id(),
@@ -2881,7 +2883,7 @@ impl ServiceContext {
                 let entry = match browser.tab(tab) {
                     Ok(handle) => match handle
                         .execute_script(crate::actor::ExecuteScriptOptions {
-                            frame: frame.id,
+                            target: ExecutionTarget::Frame(frame.id),
                             source: source.as_ref(),
                             timeout: None,
                         })
@@ -3327,7 +3329,7 @@ fn check_duplicate_files(files: &[String]) -> Result<(), String> {
 fn broadcast_local_storage_event(
     partition: &PartitionServices,
     assignment: RendererAssignmentId,
-    source: FrameId,
+    source: ExecutionTarget,
     origin: &StorageKey,
     url: &str,
     change: &StorageChange,
@@ -3341,7 +3343,7 @@ fn broadcast_local_storage_event(
             old_value: change.old_value().map(str::to_owned),
             new_value: change.new_value().map(str::to_owned),
             url: url.to_owned(),
-            source: Some((assignment, source)),
+            source: source.frame().map(|frame| (assignment, frame)),
         }));
 }
 
@@ -3580,13 +3582,13 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
     fn worker_event(
         &self,
         assignment: RendererAssignmentId,
-        frame: Option<renderer::FrameId>,
+        client: Option<ExecutionTarget>,
         event: service_workers::ServiceWorkerEvent,
     ) -> bool {
         notify_reliable_client(
             &self.client,
             HostNotice::ServiceWorker(ServiceWorkerNotice {
-                target: ServiceWorkerTarget::Worker { assignment, frame },
+                target: ServiceWorkerTarget::Worker { assignment, client },
                 event,
             }),
         )
@@ -3646,13 +3648,13 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
     fn wait_for_js(
         &self,
         assignment: RendererAssignmentId,
-        frame: renderer::FrameId,
+        worker: u64,
         id: u64,
         source: renderer::ScriptSource,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TabError>> + Send>> {
         let client = self.client.clone();
         let kill = self.kill.clone();
-        let request = command::WaitForJs { id, frame, source };
+        let request = command::WaitForServiceWorkerJs { id, worker, source };
         Box::pin(async move { worker_request(&client, &kill, assignment, request).await })
     }
 
@@ -3740,69 +3742,69 @@ fn route_service_worker_call(
     let broker = Arc::clone(&assignment.partition.service_workers);
     match call {
         ServiceWorkerCall::Register(worker::Register {
-            frame,
+            client,
             script_url,
             scope,
             worker_type,
             update_via_cache,
             client_url,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             let outcome =
                 door.register(&script_url, scope.as_deref(), worker_type, update_via_cache)?;
             Ok(ServicePayload::reply::<worker::Register>(&outcome))
         }
-        ServiceWorkerCall::GetRegistration(worker::GetRegistration { frame, client_url }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+        ServiceWorkerCall::GetRegistration(worker::GetRegistration { client, client_url }) => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::GetRegistration>(
                 &door.registration(),
             ))
         }
-        ServiceWorkerCall::GetRegistrations(worker::GetRegistrations { frame, client_url }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+        ServiceWorkerCall::GetRegistrations(worker::GetRegistrations { client, client_url }) => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::GetRegistrations>(
                 &door.registrations(),
             ))
         }
         ServiceWorkerCall::Update(worker::Update {
-            frame,
+            client,
             scope,
             client_url,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::Update>(
                 &door.update(&scope)?,
             ))
         }
         ServiceWorkerCall::Unregister(worker::Unregister {
-            frame,
+            client,
             scope,
             client_url,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::Unregister>(
                 &door.unregister(&scope)?,
             ))
         }
         ServiceWorkerCall::PostMessage(worker::PostMessage {
-            frame,
+            client,
             scope,
             data,
             client_url,
             ports,
             worker_id,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::PostMessage>(
                 &door.post_message(&scope, data, ports, worker_id)?,
             ))
         }
         ServiceWorkerCall::PortRegister(worker::PortRegister {
-            frame,
+            client,
             client_url,
             endpoint,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::PortRegister>(&Some(
                 door.register_port(endpoint),
             )))
@@ -3841,9 +3843,13 @@ fn route_service_worker_worker_call(
             focused,
             visibility_state,
         }) => {
-            let Some(door) =
-                ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
-            else {
+            let Some(door) = ServiceWorkerDoor::open_client(
+                context,
+                assignment,
+                broker,
+                ExecutionTarget::Frame(frame),
+                &client_url,
+            ) else {
                 return Ok(ServicePayload::reply::<worker::ClientCreated>(&None));
             };
             Ok(ServicePayload::reply::<worker::ClientCreated>(&Some(
@@ -3863,12 +3869,12 @@ fn route_service_worker_worker_call(
             ),
         )),
         ServiceWorkerCall::WorkerClientCreated(worker::WorkerClientCreated {
-            frame,
+            client,
             client_url,
             client_type,
         }) => {
             let Some(door) =
-                ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
+                ServiceWorkerDoor::open_client(context, assignment, broker, client, &client_url)
             else {
                 return Ok(ServicePayload::reply::<worker::WorkerClientCreated>(&None));
             };
@@ -3944,14 +3950,14 @@ impl ServiceWorkerDoor {
         context: &ServiceContext,
         assignment: &Assignment,
         broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Result<Self, RendererViolation> {
         let Some(tab) = assignment.tab() else {
             return Err(RendererViolation);
         };
-        if frame != FrameId::MAIN
-            && frame.as_worker().is_none()
+        if let ExecutionTarget::Frame(frame) = client
+            && frame != FrameId::MAIN
             && context.tabs.frame_parent(tab, frame).is_none()
         {
             return Err(RendererViolation);
@@ -3964,7 +3970,7 @@ impl ServiceWorkerDoor {
             client: crate::service_worker::ClientRef {
                 renderer: context.renderer,
                 assignment: assignment.id(),
-                frame,
+                target: client,
                 space,
             },
             storage: service_worker_storage(&context.tabs, assignment, client_url)?,
@@ -3977,7 +3983,7 @@ impl ServiceWorkerDoor {
         context: &ServiceContext,
         assignment: &Assignment,
         broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Option<Self> {
         assignment.tab()?;
@@ -3989,7 +3995,7 @@ impl ServiceWorkerDoor {
             client: crate::service_worker::ClientRef {
                 renderer: context.renderer,
                 assignment: assignment.id(),
-                frame,
+                target: client,
                 space,
             },
             storage,

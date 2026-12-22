@@ -64,8 +64,8 @@ pub use protocol::{
     ConsoleLevel, ContextName, CorsMode, CorsRequest, DeviceScaleFactor, DialCancellation,
     DialCompletion, DialFailure, DialKind, DialOutcome, DialRequest, DomBoxModel, DomNode,
     DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest, DomStyleSheet, DriverScript,
-    Emulation, EntryId, ExtensionHost, FiniteF64, ForcedColorsTheme, FrameId, FrameKind,
-    GeolocationCoordinates, GeolocationEmulation, HistoryHandling, HistorySnapshot,
+    Emulation, EntryId, ExecutionTarget, ExtensionHost, FiniteF64, ForcedColorsTheme, FrameId,
+    FrameKind, GeolocationCoordinates, GeolocationEmulation, HistoryHandling, HistorySnapshot,
     HistoryUpdateKind, HttpHead, HyperlinkDownload, InitScript, InitScriptId, InputEvent,
     LocalWindowInit, LocalWindowScripts, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES,
     MAX_RESPONSE_BODY_BYTES, MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch,
@@ -80,7 +80,7 @@ pub use protocol::{
     ServiceWorkerHost, ServiceWorkerOutcome, StackFrame, StorageChange, StorageError, StorageHost,
     StorageKey, StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone,
     TimerId, UnloadCheck, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest,
-    WebSocketPayload, WebSocketTarget, WindowId, WorkerOwner, WorkerStart,
+    WebSocketPayload, WebSocketTarget, WindowId, WorkerId, WorkerOwner, WorkerStart,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

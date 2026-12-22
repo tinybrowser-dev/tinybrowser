@@ -875,7 +875,7 @@ async fn execute(
     let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
     let exec_result = {
         let exec_fut = snapshot.tab.execute_script(browser::ExecuteScriptOptions {
-            frame: snapshot.frame,
+            target: browser::ExecutionTarget::Frame(snapshot.frame),
             source: browser::ScriptSource::DriverEval(browser::DriverScript::new(&wrapped)),
             timeout: snapshot.script_timeout,
         });
@@ -965,7 +965,7 @@ async fn wait_for_async(
     let settled = snapshot
         .tab
         .run_until_js_true(browser::RunUntilJsTrueOptions {
-            frame: snapshot.frame,
+            target: browser::ExecutionTarget::Frame(snapshot.frame),
             source: browser::ScriptSource::BrowserStrict(&done_expr),
             timeout: Some(script_timeout),
         })
@@ -1031,6 +1031,7 @@ fn script_error(err: &TabError) -> (u16, Value) {
         )
         | TabError::InvalidUrl { .. }
         | TabError::UnknownFrame { .. }
+        | TabError::UnknownWorker { .. }
         | TabError::UnknownHistoryEntry { .. }
         | TabError::HistoryImport { .. }
         | TabError::ResourceLimit { .. }
@@ -1435,7 +1436,7 @@ async fn exec_in_frame(snapshot: &WindowSnapshot, script: &str) -> Result<Remote
     snapshot
         .tab
         .execute_script(browser::ExecuteScriptOptions {
-            frame: snapshot.frame,
+            target: browser::ExecutionTarget::Frame(snapshot.frame),
             source: browser::ScriptSource::BrowserStrict(script),
             timeout: snapshot.script_timeout,
         })

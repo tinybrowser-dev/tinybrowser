@@ -49,12 +49,12 @@ pub(crate) fn install(
                 };
                 let args = parse_args(&ctx, &args)?;
                 let call = parse_call(&ctx, &namespace, &method, &args)?;
-                let frame = call_world.borrow().frame();
+                let caller = call_world.borrow().target();
                 let reply = call_world
                     .borrow()
                     .runtime
                     .services
-                    .extension_call(context, frame, call);
+                    .extension_call(context, caller, call);
                 Ok::<_, rquickjs::Error>(reply_json(&reply).to_string())
             },
         ),

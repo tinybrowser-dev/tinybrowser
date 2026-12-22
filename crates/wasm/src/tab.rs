@@ -7,7 +7,7 @@ use browser::{
     AutomationSession, BrowserHandle, ExecuteScriptOptions, FrameInfo, ImportedHistoryEntry,
     InitScriptId, NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle, UserContextId,
 };
-use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
+use renderer::{ExecutionTarget, FrameId, HistoryHandling, RemoteValue, ScriptSource};
 
 use crate::ax;
 use crate::bindings::exports::tinybrowser::browser::engine::{
@@ -340,7 +340,7 @@ impl GuestTab for TabBinding {
             return Err("evaluate timeoutMs must be a positive integer".to_owned());
         }
         let value = runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
-            frame,
+            target: ExecutionTarget::Frame(frame),
             source: ScriptSource::Page(&expression),
             timeout: Some(Duration::from_millis(timeout_ms)),
         }))?;
@@ -433,7 +433,7 @@ impl GuestTab for TabBinding {
         self.ensure_open()?;
         let script = input::upload_script(&selector, &files, append)?;
         let value = runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: ExecutionTarget::MAIN,
             source: ScriptSource::BrowserStrict(&script),
             timeout: None,
         }))?

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use renderer::{
     BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
-    ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext, ExtensionHost,
-    FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost,
+    ExecutionTarget, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext,
+    ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost,
     ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost, StorageKind,
     TURN_SCRIPT_BUDGET, TabError,
 };
@@ -342,7 +342,7 @@ impl StorageHost for HostServices {
         url: &str,
         key: &str,
         value: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<Option<StorageChange>, StorageError> {
         or_unavailable(
             self.request(storage::Set {
@@ -363,7 +363,7 @@ impl StorageHost for HostServices {
         origin: &renderer::StorageKey,
         url: &str,
         key: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Option<StorageChange> {
         or_unavailable(
             self.request(storage::Remove {
@@ -382,7 +382,7 @@ impl StorageHost for HostServices {
         kind: StorageKind,
         origin: &renderer::StorageKey,
         url: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Option<StorageChange> {
         or_unavailable(
             self.request(storage::Clear {
@@ -569,13 +569,13 @@ impl ExtensionHost for HostServices {
     fn extension_call(
         &self,
         context: ExtensionContext,
-        frame: FrameId,
+        caller: ExecutionTarget,
         call: ExtensionApiCall,
     ) -> ExtensionApiReply {
         or_unavailable(
             self.request(service::Extension {
                 context,
-                frame,
+                caller,
                 call,
             }),
             || ExtensionApiReply::error("extension APIs are unavailable"),
@@ -644,13 +644,13 @@ impl ServiceWorkerHost for HostServices {
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
     fn service_worker_worker_client(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
         client_type: &str,
     ) -> Option<service_workers::RegisteredClient> {
         or_unavailable(
             self.request(worker::WorkerClientCreated {
-                frame,
+                client,
                 client_url: client_url.to_owned(),
                 client_type: client_type.to_owned(),
             }),
@@ -665,7 +665,7 @@ impl ServiceWorkerHost for HostServices {
 
     fn register_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         script_url: &str,
         scope: Option<&str>,
         worker_type: WorkerType,
@@ -674,7 +674,7 @@ impl ServiceWorkerHost for HostServices {
     ) -> Result<ServiceWorkerOutcome, JobError> {
         or_unavailable(
             self.request(worker::Register {
-                frame,
+                client,
                 script_url: script_url.to_owned(),
                 scope: scope.map(str::to_owned),
                 worker_type,
@@ -687,12 +687,12 @@ impl ServiceWorkerHost for HostServices {
 
     fn service_worker_registration(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Option<RegistrationSnapshot> {
         or_unavailable(
             self.request(worker::GetRegistration {
-                frame,
+                client,
                 client_url: client_url.to_owned(),
             }),
             || None,
@@ -701,12 +701,12 @@ impl ServiceWorkerHost for HostServices {
 
     fn service_worker_registrations(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Vec<RegistrationSnapshot> {
         or_unavailable(
             self.request(worker::GetRegistrations {
-                frame,
+                client,
                 client_url: client_url.to_owned(),
             }),
             Vec::new,
@@ -715,13 +715,13 @@ impl ServiceWorkerHost for HostServices {
 
     fn update_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         client_url: &str,
     ) -> Result<u64, JobError> {
         or_unavailable(
             self.request(worker::Update {
-                frame,
+                client,
                 scope: scope.to_owned(),
                 client_url: client_url.to_owned(),
             }),
@@ -731,13 +731,13 @@ impl ServiceWorkerHost for HostServices {
 
     fn unregister_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         client_url: &str,
     ) -> Result<u64, JobError> {
         or_unavailable(
             self.request(worker::Unregister {
-                frame,
+                client,
                 scope: scope.to_owned(),
                 client_url: client_url.to_owned(),
             }),
@@ -747,7 +747,7 @@ impl ServiceWorkerHost for HostServices {
 
     fn post_service_worker_message(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         data: &str,
         client_url: &str,
@@ -756,7 +756,7 @@ impl ServiceWorkerHost for HostServices {
     ) -> bool {
         or_unavailable(
             self.request(worker::PostMessage {
-                frame,
+                client,
                 scope: scope.to_owned(),
                 data: data.to_owned(),
                 client_url: client_url.to_owned(),
@@ -770,13 +770,13 @@ impl ServiceWorkerHost for HostServices {
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
     fn service_worker_port_register(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
         endpoint: Option<u64>,
     ) -> Option<String> {
         or_unavailable(
             self.request(worker::PortRegister {
-                frame,
+                client,
                 client_url: client_url.to_owned(),
                 endpoint,
             }),
@@ -1030,9 +1030,9 @@ impl Session {
     // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm — a worker event names its assignment; a registration event reaches every engine.
     fn receive_service_worker_notice(&mut self, notice: crate::wire::ServiceWorkerNotice) {
         match notice.target {
-            crate::wire::ServiceWorkerTarget::Worker { assignment, frame } => {
+            crate::wire::ServiceWorkerTarget::Worker { assignment, client } => {
                 if let Some(engine) = self.engines.get_mut(&assignment) {
-                    engine.receive_service_worker(notice.event, frame);
+                    engine.receive_service_worker(notice.event, client);
                 }
             }
             crate::wire::ServiceWorkerTarget::Registration => {
@@ -1528,6 +1528,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         Command::ResolveActionOrigin(request) => answer(engine, request),
         Command::DispatchInput(request) => answer(engine, request),
         Command::WaitForJs(request) => answer(engine, request),
+        Command::WaitForServiceWorkerJs(request) => answer(engine, request),
         Command::CancelWait(request) => answer(engine, request),
         Command::Screencast(request) => answer(engine, request),
         Command::DocumentGeneration(request) => answer(engine, request),
@@ -1677,7 +1678,13 @@ impl Apply for command::DispatchInput {
 
 impl Apply for command::WaitForJs {
     fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
-        engine.add_js_waiter(self.id, self.frame, self.source)
+        engine.add_js_waiter(self.id, self.target, self.source)
+    }
+}
+
+impl Apply for command::WaitForServiceWorkerJs {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.add_service_worker_js_waiter(self.id, self.worker, self.source)
     }
 }
 
@@ -1787,13 +1794,17 @@ impl Apply for command::CancelFilePicker {
 fn execute_script(engine: &mut Engine, id: u64, request: &command::ExecuteScript) -> Handled {
     let timeout = request.timeout_ms.map(Duration::from_millis);
     let source = request.source.as_ref();
-    if request.frame.as_worker().is_some() {
-        return match engine.start_worker_execute(id, request.frame, source, timeout) {
-            Ok(()) => Handled::Deferred,
-            Err(error) => reply::<command::ExecuteScript>(&Err(error)),
-        };
+    match request.target {
+        ExecutionTarget::Worker(worker) => {
+            match engine.start_worker_execute(id, worker, source, timeout) {
+                Ok(()) => Handled::Deferred,
+                Err(error) => reply::<command::ExecuteScript>(&Err(error)),
+            }
+        }
+        ExecutionTarget::Frame(frame) => {
+            reply::<command::ExecuteScript>(&engine.execute_remote_in(frame, source, timeout))
+        }
     }
-    reply::<command::ExecuteScript>(&engine.execute_remote_in(request.frame, source, timeout))
 }
 
 fn screenshot(engine: &mut Engine, request: &command::Screenshot) -> Handled {
@@ -2050,7 +2061,7 @@ mod tests {
                 body: RendererCall::Command {
                     assignment,
                     command: Command::ExecuteScript(command::ExecuteScript {
-                        frame: FrameId::MAIN,
+                        target: ExecutionTarget::MAIN,
                         source: ScriptSource::Page(source.to_owned()),
                         timeout_ms: None,
                     }),
@@ -2158,7 +2169,7 @@ mod tests {
                 body: RendererCall::Command {
                     assignment,
                     command: Command::ExecuteScript(command::ExecuteScript {
-                        frame: FrameId::worker(worker),
+                        target: ExecutionTarget::Worker(worker),
                         source: ScriptSource::BrowserStrict("'w' + (self.counter + 1)".to_owned()),
                         timeout_ms: Some(5_000),
                     }),

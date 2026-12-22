@@ -75,8 +75,8 @@ use url::Url;
 use ::extensions::ExtensionContext;
 
 use crate::protocol::{
-    ConsoleLevel, DialRequest, FrameId, ReferrerRequest, RequestPolicy, TargetName, WebSocketId,
-    WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
+    ConsoleLevel, DialRequest, ExecutionTarget, FrameId, ReferrerRequest, RequestPolicy,
+    TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
 };
 
 pub(crate) use world::{CreatorInfo, NavigationReferrer, PolicyContainer, RealmRequest, World};
@@ -2882,16 +2882,12 @@ impl JsRealm {
         let outbox = Rc::clone(&world.borrow().outbox);
         let target = {
             let world = world.borrow();
-            match world.kind {
-                world::GlobalKind::Document => WebSocketTarget::Document {
-                    frame: world.frame(),
+            match world.target() {
+                ExecutionTarget::Frame(frame) => WebSocketTarget::Document {
+                    frame,
                     realm: world.realm_id().0,
                 },
-                world::GlobalKind::DedicatedWorker { id, .. }
-                | world::GlobalKind::SharedWorker { id, .. }
-                | world::GlobalKind::ServiceWorker { id, .. } => {
-                    WebSocketTarget::Worker { worker: id.get() }
-                }
+                ExecutionTarget::Worker(worker) => WebSocketTarget::Worker { worker },
             }
         };
         bridge::object(ctx)?.set(
@@ -3738,7 +3734,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
             let opener = opener.upgrade()?;
             let world = opener.borrow();
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
-            if world.frame() != FrameId::MAIN {
+            if world.frame() != Some(FrameId::MAIN) {
                 return None;
             }
             world
@@ -3816,10 +3812,11 @@ fn install_user_prompt_host_function(
                         world.runtime.services.clone(),
                     )
                 };
-                let outcome = if blocked {
-                    crate::protocol::PromptOutcome::Dismissed
-                } else {
-                    services.user_prompt(frame, kind, &message, default_value.as_deref())
+                let outcome = match frame {
+                    Some(frame) if !blocked => {
+                        services.user_prompt(frame, kind, &message, default_value.as_deref())
+                    }
+                    _ => crate::protocol::PromptOutcome::Dismissed,
                 };
                 Ok(PromptJsAnswer { kind, outcome })
             },
@@ -4070,7 +4067,7 @@ fn install_auxiliary_host_functions(
         Func::from(move || {
             let opener = opener.upgrade()?;
             let world = opener.borrow();
-            let frame = world.frame();
+            let frame = world.frame()?;
             let shared = world.runtime.shared.lock();
             shared
                 .tree
@@ -4092,14 +4089,17 @@ fn install_auxiliary_host_functions(
                 crate::js::bindings::host::report_callback_error(&ctx, &error);
             }
             let world = close.borrow();
+            let Some(frame) = world.frame() else {
+                return;
+            };
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-            if world.frame() == FrameId::MAIN
+            if frame == FrameId::MAIN
                 && let Some(window) = world.win().own_window
             {
                 world.runtime.services.window_close(window);
                 return;
             }
-            world.close_auxiliary(world.frame());
+            world.close_auxiliary(frame);
         }),
     )?;
     Ok(())

@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use browser::{
-    ExecuteScriptOptions, FrameId, RemoteValue, RunUntilJsTrueOptions, ScriptInstallTiming,
-    TabError, TabEvent, TabHandle,
+    ExecuteScriptOptions, ExecutionTarget, FrameId, RemoteValue, RunUntilJsTrueOptions,
+    ScriptInstallTiming, TabError, TabEvent, TabHandle,
 };
 use cdp_protocol::Method;
 use cdp_protocol::runtime as cdp;
@@ -163,7 +163,7 @@ impl Session {
         );
         let error = match tab
             .execute_script(ExecuteScriptOptions {
-                frame: FrameId::MAIN,
+                target: ExecutionTarget::MAIN,
                 source: browser::ScriptSource::DriverEval(browser::DriverScript::new(&check)),
                 timeout: None,
             })
@@ -382,7 +382,7 @@ impl RuntimeTarget<'_> {
     async fn execute(&self, script: &str) -> Result<RemoteValue, Thrown> {
         self.tab
             .execute_script(ExecuteScriptOptions {
-                frame: self.frame,
+                target: ExecutionTarget::Frame(self.frame),
                 source: self.script_source(script),
                 timeout: None,
             })
@@ -568,7 +568,7 @@ async fn try_read_runtime_slot(
     let read = RUNTIME_READ.replace("__ID__", id);
     let value = tab
         .execute_script(ExecuteScriptOptions {
-            frame,
+            target: ExecutionTarget::Frame(frame),
             source: browser::ScriptSource::BrowserStrict(&read),
             timeout: None,
         })
@@ -602,7 +602,7 @@ async fn wait_and_read_runtime_slot(
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn
     let mut events = tab.subscribe().ok();
     let run = tab.run_until_js_true(RunUntilJsTrueOptions {
-        frame,
+        target: ExecutionTarget::Frame(frame),
         source: browser::ScriptSource::BrowserStrict(&ready),
         timeout: Some(timeout),
     });
@@ -647,7 +647,7 @@ async fn cancel_evaluation(tab: &TabHandle, frame: FrameId, id: &str) {
     let cancel = format!("(() => {{ host.__tbCancelEvaluation({id}); }})()");
     if let Err(error) = tab
         .execute_script(ExecuteScriptOptions {
-            frame,
+            target: ExecutionTarget::Frame(frame),
             source: browser::ScriptSource::BrowserStrict(&cancel),
             timeout: None,
         })
@@ -670,7 +670,7 @@ async fn execute_in(
         None => browser::ScriptSource::BrowserStrict(script),
     };
     tab.execute_script(ExecuteScriptOptions {
-        frame: FrameId::MAIN,
+        target: ExecutionTarget::MAIN,
         source,
         timeout: None,
     })

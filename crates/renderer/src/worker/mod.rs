@@ -23,7 +23,7 @@ use crate::js::{
     RealmRequest, ScriptValue, SharedJsRuntime, WorkerScriptError,
 };
 use crate::protocol::{
-    DialCancellation, DialOutcome, DialRequest, FrameId, PolicyContainer, ReferrerRequest,
+    DialCancellation, DialOutcome, DialRequest, ExecutionTarget, PolicyContainer, ReferrerRequest,
     RequestPolicy, SandboxFlags, ScriptFailure, TabError, TimerId,
 };
 use crate::time_zone::TimeZoneCell;
@@ -47,18 +47,7 @@ fn decode_deadline(raw: u64, epoch: Instant) -> Option<Instant> {
         .flatten()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct WorkerId(u64);
-
-impl WorkerId {
-    pub(crate) const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    pub(crate) const fn get(self) -> u64 {
-        self.0
-    }
-}
+pub(crate) use crate::protocol::WorkerId;
 
 // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
 #[derive(Clone, Copy)]
@@ -85,7 +74,7 @@ pub(crate) struct ServiceWorkerContext {
 #[derive(Clone)]
 pub(crate) struct CreatedWorker {
     pub(crate) id: WorkerId,
-    pub(crate) parent: FrameId,
+    pub(crate) parent: ExecutionTarget,
     pub(crate) url: Url,
     pub(crate) name: String,
     pub(crate) module: bool,
@@ -164,7 +153,7 @@ impl CreatedWorker {
         };
         Self {
             id,
-            parent: FrameId::MAIN,
+            parent: ExecutionTarget::MAIN,
             url: url.clone(),
             name: String::new(),
             module,
@@ -209,7 +198,7 @@ impl CreatedWorker {
         };
         Self {
             id,
-            parent: world.frame(),
+            parent: world.target(),
             url,
             name,
             module: options.module,
@@ -226,7 +215,11 @@ impl CreatedWorker {
             referrer_url: doc.document_url.clone(),
             local_script,
             creator,
-            csp: if doc.state.bypass_csp || world.shared().lock().tree.bypass_csp(world.frame()) {
+            csp: if doc.state.bypass_csp
+                || world
+                    .frame()
+                    .is_some_and(|frame| world.shared().lock().tree.bypass_csp(frame))
+            {
                 CspEnforcement::Bypassed
             } else {
                 CspEnforcement::Enforced
@@ -288,14 +281,14 @@ pub(crate) enum WorkerRequest {
         channel: u64,
     },
     PostToParent {
-        parent: FrameId,
+        parent: ExecutionTarget,
         worker: WorkerId,
         message: crate::messaging::SerializedMessage,
     },
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     LoadFailed {
         worker: WorkerId,
-        parent: FrameId,
+        parent: ExecutionTarget,
     },
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     SharedLoadFailed {
@@ -303,14 +296,14 @@ pub(crate) enum WorkerRequest {
     },
     // https://w3c.github.io/webappsec-csp/#report-violation
     CspViolation {
-        parent: FrameId,
+        parent: ExecutionTarget,
         violations: Vec<net::csp::Violation>,
     },
     Error(Box<WorkerError>),
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     Started {
         worker: WorkerId,
-        owner: FrameId,
+        owner: ExecutionTarget,
         url: Url,
         shared: bool,
     },
@@ -368,7 +361,7 @@ fn report_service_worker_script_loaded(
 
 pub(crate) struct WorkerError {
     pub(crate) worker: WorkerId,
-    pub(crate) parent: FrameId,
+    pub(crate) parent: ExecutionTarget,
     pub(crate) message: String,
     pub(crate) filename: String,
     pub(crate) lineno: u32,
@@ -376,7 +369,7 @@ pub(crate) struct WorkerError {
 }
 
 impl WorkerError {
-    fn from_js(worker: WorkerId, parent: FrameId, filename: &Url, error: &JsError) -> Self {
+    fn from_js(worker: WorkerId, parent: ExecutionTarget, filename: &Url, error: &JsError) -> Self {
         Self {
             worker,
             parent,
@@ -1225,7 +1218,7 @@ struct Worker {
     id: WorkerId,
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a service worker reports each extension event when its event loop dispatches it, keyed by the browser's worker id
     service_worker_id: Option<u64>,
-    parent: FrameId,
+    parent: ExecutionTarget,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-workers-and-the-sharedworkerglobalscope-interface
     shared: bool,
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
@@ -1317,7 +1310,6 @@ impl Worker {
         let world = if let Some(service_worker) = &created.service_worker {
             World::new_service_worker(
                 worker_url.clone(),
-                FrameId::worker(id.get()),
                 runtime,
                 id,
                 service_worker.clone(),
@@ -1326,7 +1318,6 @@ impl Worker {
         } else if created.shared {
             World::new_shared_worker(
                 worker_url.clone(),
-                FrameId::worker(id.get()),
                 runtime,
                 id,
                 created.name.clone(),
@@ -1335,7 +1326,6 @@ impl Worker {
         } else {
             World::new_worker(
                 worker_url.clone(),
-                FrameId::worker(id.get()),
                 created.parent,
                 runtime,
                 id,
@@ -1792,9 +1782,9 @@ impl Worker {
         endpoint: u64,
         message: crate::messaging::SerializedMessage,
     ) {
-        let frame = self.world.borrow().frame();
+        let target = self.world.borrow().target();
         let shared = self.world.borrow().shared();
-        let Some(message) = shared.take_port_message_unless_owned(endpoint, frame, message) else {
+        let Some(message) = shared.take_port_message_unless_owned(endpoint, target, message) else {
             return;
         };
         let delivered = with_message_buffers(&self.world, &message, || {
@@ -1817,9 +1807,9 @@ impl Worker {
     }
 
     fn deliver_port_close(&mut self, endpoint: u64) {
-        let frame = self.world.borrow().frame();
+        let target = self.world.borrow().target();
         let shared = self.world.borrow().shared();
-        if !shared.take_port_close_unless_owned(endpoint, frame) {
+        if !shared.take_port_close_unless_owned(endpoint, target) {
             return;
         }
         if let Err(error) = self.js.deliver_port_close(endpoint) {
@@ -2258,7 +2248,7 @@ mod tests {
         encode_deadline,
     };
     use crate::js::{SharedJsRuntime, SharedRuntime, Stop};
-    use crate::protocol::{BrowserServices, FrameId, PolicyContainer, SandboxFlags};
+    use crate::protocol::{BrowserServices, ExecutionTarget, PolicyContainer, SandboxFlags};
     use crate::test_services::NullServices;
     use test_support::wait_until;
 
@@ -2316,7 +2306,7 @@ mod tests {
         let origin = url.origin();
         let id = dir.spawn_worker(CreatedWorker {
             id: WorkerId::new(1),
-            parent: FrameId::MAIN,
+            parent: ExecutionTarget::MAIN,
             url: url.clone(),
             name: String::new(),
             module: false,

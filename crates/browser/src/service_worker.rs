@@ -10,7 +10,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use ::extensions::{ExtensionApiEvent, ExtensionId};
-use renderer::{RemoteValue, ScriptSource, TabError};
+use renderer::{ExecutionTarget, RemoteValue, ScriptSource, TabError};
 use service_workers::{
     ClientId, ClientInfo, JobError, JobId, RegisterError, RegisterInput, RegisterOutcome,
     RegisteredClient, RegistrationSnapshot, Registry, ServiceWorkerClient, ServiceWorkerEvent,
@@ -100,7 +100,7 @@ pub(crate) trait ServiceWorkerPort: Send + Sync {
     fn worker_event(
         &self,
         assignment: RendererAssignmentId,
-        frame: Option<renderer::FrameId>,
+        client: Option<ExecutionTarget>,
         event: ServiceWorkerEvent,
     ) -> bool;
 
@@ -128,7 +128,7 @@ pub(crate) trait ServiceWorkerPort: Send + Sync {
     fn wait_for_js(
         &self,
         assignment: RendererAssignmentId,
-        frame: renderer::FrameId,
+        worker: u64,
         id: u64,
         source: ScriptSource,
     ) -> Pin<Box<dyn Future<Output = Result<(), TabError>> + Send>>;
@@ -151,7 +151,7 @@ pub(crate) trait ServiceWorkerPort: Send + Sync {
 pub(crate) struct ClientRef {
     pub(crate) renderer: RendererId,
     pub(crate) assignment: RendererAssignmentId,
-    pub(crate) frame: renderer::FrameId,
+    pub(crate) target: ExecutionTarget,
     // https://wicg.github.io/private-network-access/#integration-with-service-workers — a worker script fetched for a same-origin client inherits that client's address space.
     pub(crate) space: net::AddressSpace,
 }
@@ -242,7 +242,7 @@ struct State {
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — tasks sent to the renderer but not yet reported as dispatched keep the worker alive, because the idle timer must not race its own delivery
     inflight_extension: HashMap<u64, usize>,
     clients: HashMap<ClientId, ClientEntry>,
-    client_refs: HashMap<(u64, u64, u64), ClientId>,
+    client_refs: HashMap<(u64, u64, ExecutionTarget), ClientId>,
     port_tokens: HashMap<String, PortRoute>,
     next_port: u64,
     idle: HashMap<u64, Arc<AtomicU64>>,
@@ -263,14 +263,14 @@ impl State {
         &mut self,
         renderer: RendererId,
         assignment: RendererAssignmentId,
-        frame: Option<renderer::FrameId>,
+        client: Option<ExecutionTarget>,
         event: ServiceWorkerEvent,
     ) {
         let Some(port) = self.ports.get(&renderer).cloned() else {
             logging::trace!(target: "browser::service_worker", "no port for {renderer:?}");
             return;
         };
-        if !port.worker_event(assignment, frame, event) {
+        if !port.worker_event(assignment, client, event) {
             // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — a renderer that cannot receive its workers' events owns no worker.
             self.ports.remove(&renderer);
         }
@@ -402,11 +402,11 @@ impl State {
         }
     }
 
-    fn client_key(reference: &ClientRef) -> (u64, u64, u64) {
+    fn client_key(reference: &ClientRef) -> (u64, u64, ExecutionTarget) {
         (
             reference.renderer.0,
             reference.assignment.get(),
-            reference.frame.get(),
+            reference.target,
         )
     }
 
@@ -437,7 +437,7 @@ impl State {
                 .insert(Self::client_key(&reference), id.clone());
         }
         let frame_type = if frame_type.is_empty() {
-            if reference.frame == renderer::FrameId::MAIN {
+            if reference.target == ExecutionTarget::MAIN {
                 "top-level"
             } else {
                 "nested"
@@ -778,7 +778,7 @@ impl State {
             self.deliver_to(
                 reference.renderer,
                 reference.assignment,
-                Some(reference.frame),
+                Some(reference.target),
                 ServiceWorkerEvent::ControllerChanged {
                     client,
                     worker: Some(snapshot.clone()),
@@ -818,7 +818,7 @@ impl State {
             self.deliver_to(
                 reference.renderer,
                 reference.assignment,
-                Some(reference.frame),
+                Some(reference.target),
                 ServiceWorkerEvent::ControllerChanged {
                     client,
                     worker: None,
@@ -846,7 +846,7 @@ impl State {
         self.deliver_to(
             client.renderer,
             client.assignment,
-            Some(client.frame),
+            Some(client.target),
             event,
         );
     }
@@ -1340,7 +1340,7 @@ impl ServiceWorkerBroker {
         let found = {
             let state = self.lock();
             let Some(host) = state.hosts.get(&worker) else {
-                return Err(TabError::UnknownFrame { frame: worker });
+                return Err(TabError::UnknownWorker { worker });
             };
             let renderer = host.assignment.renderer();
             let assignment = host.assignment.id();
@@ -1365,16 +1365,15 @@ impl ServiceWorkerBroker {
         worker: u64,
         source: ScriptSource,
     ) -> Result<bool, TabError> {
-        let (port, assignment, frame, mut wakes, mut stopped, id) = {
+        let (port, assignment, mut wakes, mut stopped, id) = {
             let mut state = self.lock();
-            let (renderer, assignment, frame, wakes) = {
+            let (renderer, assignment, wakes) = {
                 let Some(host) = state.hosts.get(&worker) else {
-                    return Err(TabError::UnknownFrame { frame: worker });
+                    return Err(TabError::UnknownWorker { worker });
                 };
                 (
                     host.assignment.renderer(),
                     host.assignment.id(),
-                    renderer::FrameId::worker(worker),
                     host.assignment.subscribe(),
                 )
             };
@@ -1384,9 +1383,9 @@ impl ServiceWorkerBroker {
             let id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
             let (stop, stopped) = oneshot::channel();
             state.js_waiters.entry(worker).or_default().push((id, stop));
-            (port, assignment, frame, wakes, stopped, id)
+            (port, assignment, wakes, stopped, id)
         };
-        if let Err(error) = port.wait_for_js(assignment, frame, id, source).await {
+        if let Err(error) = port.wait_for_js(assignment, worker, id, source).await {
             self.forget_js_waiter(worker, id);
             return Err(error);
         }
@@ -1672,8 +1671,8 @@ impl ServiceWorkerBroker {
                 && entry.reference.assignment == assignment
             {
                 entry.focused = Some(
-                    entry.reference.frame == frame
-                        || entry.reference.frame == renderer::FrameId::MAIN,
+                    entry.reference.target == ExecutionTarget::Frame(frame)
+                        || entry.reference.target == ExecutionTarget::MAIN,
                 );
             }
         }
@@ -1787,7 +1786,7 @@ impl ServiceWorkerBroker {
                 state.deliver_to(
                     reference.renderer,
                     reference.assignment,
-                    Some(reference.frame),
+                    Some(reference.target),
                     ServiceWorkerEvent::ControllerChanged {
                         client,
                         worker: Some(snapshot.clone()),
@@ -1884,7 +1883,7 @@ impl ServiceWorkerBroker {
                 state.deliver_to(
                     reference.renderer,
                     reference.assignment,
-                    Some(reference.frame),
+                    Some(reference.target),
                     ServiceWorkerEvent::PortMessage {
                         token: token.to_owned(),
                         data,
@@ -1902,7 +1901,7 @@ impl ServiceWorkerBroker {
                     state.deliver_to(
                         client.renderer,
                         client.assignment,
-                        Some(client.frame),
+                        Some(client.target),
                         ServiceWorkerEvent::PortMessage {
                             token: token.to_owned(),
                             data,
@@ -2156,7 +2155,7 @@ impl ServiceWorkerBroker {
         state.deliver_to(
             reference.renderer,
             reference.assignment,
-            Some(reference.frame),
+            Some(reference.target),
             ServiceWorkerEvent::ClientMessage {
                 client,
                 data,
@@ -2267,6 +2266,7 @@ mod tests {
     use super::{ClientRef, ClientShape, State, StorageKey};
     use crate::manager::RendererId;
     use crate::wire::RendererAssignmentId;
+    use renderer::ExecutionTarget;
     use url::Url;
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 — the renderer reports the script loaded after the top-level script runs, so an in-flight browser-owned job still names its worker's storage key
@@ -2284,7 +2284,7 @@ mod tests {
         ClientRef {
             renderer: RendererId(1),
             assignment: RendererAssignmentId::new(1),
-            frame,
+            target: ExecutionTarget::Frame(frame),
             space: net::AddressSpace::Public,
         }
     }

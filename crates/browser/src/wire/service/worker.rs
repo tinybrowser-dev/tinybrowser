@@ -1,10 +1,10 @@
-use renderer::FrameId;
+use renderer::{ExecutionTarget, FrameId};
 use serde::{Deserialize, Serialize};
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Register {
-    pub frame: FrameId,
+    pub client: ExecutionTarget,
     pub script_url: String,
     pub scope: Option<String>,
     pub worker_type: service_workers::WorkerType,
@@ -15,21 +15,21 @@ pub struct Register {
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetRegistration {
-    pub frame: FrameId,
+    pub client: ExecutionTarget,
     pub client_url: String,
 }
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetRegistrations {
-    pub frame: FrameId,
+    pub client: ExecutionTarget,
     pub client_url: String,
 }
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-update
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Update {
-    pub frame: FrameId,
+    pub client: ExecutionTarget,
     pub scope: String,
     pub client_url: String,
 }
@@ -37,7 +37,7 @@ pub struct Update {
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-unregister
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Unregister {
-    pub frame: FrameId,
+    pub client: ExecutionTarget,
     pub scope: String,
     pub client_url: String,
 }
@@ -45,7 +45,7 @@ pub struct Unregister {
 // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PostMessage {
-    pub frame: FrameId,
+    pub client: ExecutionTarget,
     pub scope: String,
     pub data: String,
     pub client_url: String,
@@ -56,7 +56,7 @@ pub struct PostMessage {
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PortRegister {
-    pub frame: FrameId,
+    pub client: ExecutionTarget,
     pub client_url: String,
     pub endpoint: Option<u64>,
 }
@@ -144,7 +144,7 @@ pub struct Clients {
 // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerClientCreated {
-    pub frame: FrameId,
+    pub client: ExecutionTarget,
     pub client_url: String,
     pub client_type: String,
 }

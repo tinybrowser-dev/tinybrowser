@@ -440,7 +440,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use renderer::{FrameId, RemoteValue, ScriptSource, TabError};
+    use renderer::{ExecutionTarget, FrameId, RemoteValue, ScriptSource, TabError};
     use tokio::sync::watch;
     use tokio::task::LocalSet;
 
@@ -563,7 +563,7 @@ mod tests {
 
     fn page(source: &str) -> ExecuteScriptOptions<'_> {
         ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: ExecutionTarget::MAIN,
             source: ScriptSource::Page(source),
             timeout: None,
         }
@@ -630,7 +630,7 @@ mod tests {
 
                     let received = second
                         .run_until_js_true(RunUntilJsTrueOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("window.received === 'hello'"),
                             timeout: Some(Duration::from_secs(10)),
                         })
@@ -691,7 +691,7 @@ mod tests {
 
                 let answered = tab
                     .run_until_js_true(RunUntilJsTrueOptions {
-                        frame: FrameId::MAIN,
+                        target: ExecutionTarget::MAIN,
                         source: ScriptSource::Page("window.workerMessage !== null"),
                         timeout: Some(Duration::from_secs(10)),
                     })
@@ -826,7 +826,7 @@ mod tests {
 
                 let answered = tab
                     .run_until_js_true(RunUntilJsTrueOptions {
-                        frame: FrameId::MAIN,
+                        target: ExecutionTarget::MAIN,
                         source: ScriptSource::Page(
                             "window.moduleResult !== null && window.classicResult !== null && window.sharedResult !== null",
                         ),
@@ -1343,7 +1343,7 @@ mod tests {
                 assert!(
                     first
                         .run_until_js_true(RunUntilJsTrueOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("window.ready === true"),
                             timeout: Some(Duration::from_secs(30)),
                         })
@@ -1360,7 +1360,7 @@ mod tests {
                 assert!(
                     first
                         .run_until_js_true(RunUntilJsTrueOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("window.reply === 'reply:before'"),
                             timeout: Some(Duration::from_secs(10)),
                         })
@@ -1381,7 +1381,7 @@ mod tests {
                 assert!(
                     second
                         .run_until_js_true(RunUntilJsTrueOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("window.reply === 'reply:ping'"),
                             timeout: Some(Duration::from_secs(30)),
                         })
@@ -1430,7 +1430,7 @@ mod tests {
                     .expect("registration starts");
                     assert!(
                         tab.run_until_js_true(RunUntilJsTrueOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("window.ready === true"),
                             timeout: Some(Duration::from_secs(30)),
                         })
@@ -1466,7 +1466,7 @@ mod tests {
                     tab.goto("https://example.test/a").await.expect("a page");
                     let loaded = tab
                         .run_until_js_true(RunUntilJsTrueOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
                             timeout: Some(Duration::from_secs(10)),
                         })
@@ -1480,7 +1480,7 @@ mod tests {
                     let busy = busy.clone();
                     async move {
                         busy.execute_script(ExecuteScriptOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("while (true) {}"),
                             timeout: Some(Duration::from_millis(300)),
                         })
@@ -1497,7 +1497,7 @@ mod tests {
                 let outcome = waiting.goto("https://example.test/b").await;
                 let loaded = waiting
                     .run_until_js_true(RunUntilJsTrueOptions {
-                        frame: FrameId::MAIN,
+                        target: ExecutionTarget::MAIN,
                         source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
                         timeout: Some(Duration::from_secs(5)),
                     })
@@ -1545,7 +1545,7 @@ mod tests {
                     tab.goto("https://example.test/a").await.expect("a page");
                     let loaded = tab
                         .run_until_js_true(RunUntilJsTrueOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
                             timeout: Some(Duration::from_secs(10)),
                         })
@@ -1560,7 +1560,7 @@ mod tests {
                     let _ = waiting.goto("https://example.test/b").await;
                     waiting
                         .run_until_js_true(RunUntilJsTrueOptions {
-                            frame: FrameId::MAIN,
+                            target: ExecutionTarget::MAIN,
                             source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
                             timeout: Some(Duration::from_secs(2)),
                         })
@@ -1676,7 +1676,7 @@ mod tests {
                 let popup = handle.tab(popup_id).expect("the popup handle");
                 let loaded = popup
                     .run_until_js_true(RunUntilJsTrueOptions {
-                        frame: FrameId::MAIN,
+                        target: ExecutionTarget::MAIN,
                         source: ScriptSource::Page("document.title === 'a'"),
                         timeout: Some(Duration::from_secs(10)),
                     })
@@ -1694,7 +1694,7 @@ mod tests {
                 let _begun = third.goto("https://example.test/a").await;
                 let blocked = third
                     .run_until_js_true(RunUntilJsTrueOptions {
-                        frame: FrameId::MAIN,
+                        target: ExecutionTarget::MAIN,
                         source: ScriptSource::Page(
                             "document.URL === 'https://example.test/a'",
                         ),
@@ -1715,7 +1715,7 @@ mod tests {
                 );
                 let loaded = third
                     .run_until_js_true(RunUntilJsTrueOptions {
-                        frame: FrameId::MAIN,
+                        target: ExecutionTarget::MAIN,
                         source: ScriptSource::Page("document.title === 'a'"),
                         timeout: Some(Duration::from_secs(10)),
                     })
@@ -1762,7 +1762,7 @@ mod tests {
                 );
                 let loaded = popup
                     .run_until_js_true(RunUntilJsTrueOptions {
-                        frame: FrameId::MAIN,
+                        target: ExecutionTarget::MAIN,
                         source: ScriptSource::Page("window.__iframe_opener_null === true"),
                         timeout: Some(Duration::from_secs(10)),
                     })

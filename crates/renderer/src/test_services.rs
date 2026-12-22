@@ -7,8 +7,8 @@ use url::Url;
 
 use crate::protocol::{
     BrowsingContextHost, ClientId, DialCancellation, DialCompletion, DialFailure, DialRequest,
-    FrameId, MessagingHost, NetworkHost, ServiceWorkerHost, ServiceWorkerOutcome, StorageChange,
-    StorageError, StorageHost, StorageKind,
+    ExecutionTarget, FrameId, MessagingHost, NetworkHost, ServiceWorkerHost, ServiceWorkerOutcome,
+    StorageChange, StorageError, StorageHost, StorageKind,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 
@@ -314,7 +314,7 @@ impl StorageHost for NullServices {
         _url: &str,
         key: &str,
         value: &str,
-        _source: FrameId,
+        _source: ExecutionTarget,
     ) -> Result<Option<StorageChange>, StorageError> {
         let mut storage = self.storage.lock();
         let old_value = storage.insert((kind, origin.clone(), key.to_owned()), value.to_owned());
@@ -334,7 +334,7 @@ impl StorageHost for NullServices {
         origin: &crate::protocol::StorageKey,
         _url: &str,
         key: &str,
-        _source: FrameId,
+        _source: ExecutionTarget,
     ) -> Option<StorageChange> {
         let mut storage = self.storage.lock();
         let old_value = storage.remove(&(kind, origin.clone(), key.to_owned()))?;
@@ -349,7 +349,7 @@ impl StorageHost for NullServices {
         kind: StorageKind,
         origin: &crate::protocol::StorageKey,
         _url: &str,
-        _source: FrameId,
+        _source: ExecutionTarget,
     ) -> Option<StorageChange> {
         let mut storage = self.storage.lock();
         let keys: Vec<(StorageKind, crate::protocol::StorageKey, String)> = storage
@@ -539,7 +539,7 @@ impl crate::protocol::ExtensionHost for NullServices {
     fn extension_call(
         &self,
         _context: crate::ExtensionContext,
-        _frame: FrameId,
+        _caller: crate::protocol::ExecutionTarget,
         _call: crate::ExtensionApiCall,
     ) -> crate::ExtensionApiReply {
         crate::ExtensionApiReply::Error {
@@ -559,7 +559,7 @@ impl crate::protocol::ExtensionHost for NullServices {
 impl ServiceWorkerHost for NullServices {
     fn register_service_worker(
         &self,
-        _frame: FrameId,
+        _client: crate::protocol::ExecutionTarget,
         _script_url: &str,
         _scope: Option<&str>,
         _worker_type: WorkerType,
@@ -571,7 +571,7 @@ impl ServiceWorkerHost for NullServices {
 
     fn service_worker_registration(
         &self,
-        _frame: FrameId,
+        _client: crate::protocol::ExecutionTarget,
         _client_url: &str,
     ) -> Option<RegistrationSnapshot> {
         None
@@ -579,7 +579,7 @@ impl ServiceWorkerHost for NullServices {
 
     fn service_worker_registrations(
         &self,
-        _frame: FrameId,
+        _client: crate::protocol::ExecutionTarget,
         _client_url: &str,
     ) -> Vec<RegistrationSnapshot> {
         Vec::new()
@@ -587,7 +587,7 @@ impl ServiceWorkerHost for NullServices {
 
     fn update_service_worker(
         &self,
-        _frame: FrameId,
+        _client: crate::protocol::ExecutionTarget,
         _scope: &str,
         _client_url: &str,
     ) -> Result<u64, JobError> {
@@ -596,7 +596,7 @@ impl ServiceWorkerHost for NullServices {
 
     fn unregister_service_worker(
         &self,
-        _frame: FrameId,
+        _client: crate::protocol::ExecutionTarget,
         _scope: &str,
         _client_url: &str,
     ) -> Result<u64, JobError> {
@@ -605,7 +605,7 @@ impl ServiceWorkerHost for NullServices {
 
     fn post_service_worker_message(
         &self,
-        _frame: FrameId,
+        _client: crate::protocol::ExecutionTarget,
         _scope: &str,
         _data: &str,
         _client_url: &str,

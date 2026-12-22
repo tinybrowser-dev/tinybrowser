@@ -691,7 +691,7 @@ async fn render_image(tab: &TabHandle, run: &Run) -> Result<renderer::RgbaImage,
 async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
     matches!(
         run.within(tab.execute_script(browser::ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: browser::ExecutionTarget::MAIN,
             source: browser::ScriptSource::BrowserStrict("String(host.__tbPendingFrameCallbacks())"),
             timeout: None,
         }))

@@ -638,7 +638,7 @@ async fn run_mutation(
     );
     let reply = tab
         .execute_script(browser::ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: browser::ExecutionTarget::MAIN,
             source: browser::ScriptSource::BrowserStrict(&script),
             timeout: None,
         })

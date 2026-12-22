@@ -11,7 +11,9 @@ use bidi_protocol::script::{
     SerializationOptionsIncludeShadowTree, Target,
 };
 use bidi_protocol::{EmptyResult, Nullable};
-use browser::{FrameId, RemoteValue, ScriptInstallTiming, TabHandle, TabId, UserContextId};
+use browser::{
+    ExecutionTarget, FrameId, RemoteValue, ScriptInstallTiming, TabHandle, TabId, UserContextId,
+};
 use serde_json::{Value, json};
 
 use crate::bidi::browsing_context::{resolve_context, resolve_user_contexts};
@@ -42,51 +44,87 @@ pub(crate) async fn dispatch(
     }
 }
 
-struct ResolvedTarget {
-    tab: Option<TabHandle>,
-    frame: FrameId,
-    context: String,
-    sandbox: Option<String>,
-    realm: String,
+enum RealmHost {
+    Tab {
+        tab: TabHandle,
+        target: ExecutionTarget,
+    },
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a service worker realm has no tab, so evaluation goes to the worker broker
-    service_worker: Option<u64>,
+    ServiceWorker {
+        worker: u64,
+    },
 }
 
-impl ResolvedTarget {
-    fn context(&self) -> &str {
-        &self.context
-    }
-
-    fn realm(&self) -> &str {
-        &self.realm
-    }
-
+impl RealmHost {
     async fn execute(
         &self,
         state: &Arc<BidiState>,
         source: browser::ScriptSource<&str>,
         timeout: Duration,
     ) -> Result<RemoteValue, BidiError> {
-        if let Some(worker) = self.service_worker {
-            state
-                .browser
-                .execute_extension_worker_script(worker, source.into_owned(), Some(timeout))
+        match self {
+            Self::Tab { tab, target } => {
+                tab.execute_script(browser::ExecuteScriptOptions {
+                    target: *target,
+                    source,
+                    timeout: Some(timeout),
+                })
                 .await
-                .map_err(|err| BidiError::unknown_error(err.to_string()))
-        } else {
-            let tab = self
-                .tab
-                .as_ref()
-                .ok_or_else(|| BidiError::no_such_frame("realm has no context".to_owned()))?;
-            tab.execute_script(browser::ExecuteScriptOptions {
-                frame: self.frame,
-                source,
-                timeout: Some(timeout),
-            })
-            .await
-            .map_err(|err| BidiError::unknown_error(err.to_string()))
+            }
+            Self::ServiceWorker { worker } => {
+                state
+                    .browser
+                    .execute_extension_worker_script(*worker, source.into_owned(), Some(timeout))
+                    .await
+            }
+        }
+        .map_err(|err| BidiError::unknown_error(err.to_string()))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#await-a-promise
+    async fn settled(
+        &self,
+        state: &Arc<BidiState>,
+        source: browser::ScriptSource<&str>,
+    ) -> Result<bool, BidiError> {
+        match self {
+            Self::Tab { tab, target } => {
+                tab.run_until_js_true(browser::RunUntilJsTrueOptions {
+                    target: *target,
+                    source,
+                    timeout: None,
+                })
+                .await
+            }
+            Self::ServiceWorker { worker } => {
+                state
+                    .browser
+                    .wait_for_extension_worker_js(*worker, source.into_owned())
+                    .await
+            }
+        }
+        .map_err(|err| BidiError::unknown_error(err.to_string()))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the Bidi channel binding is a document channel; a service worker uses the bridge host directly.
+    async fn bind_channel(&self) {
+        if let Self::Tab { tab, .. } = self {
+            let _ = tab
+                .add_binding(
+                    BIDI_CHANNEL_BINDING,
+                    ScriptInstallTiming::AlsoCurrentDocument,
+                )
+                .await;
         }
     }
+}
+
+struct ResolvedTarget {
+    host: RealmHost,
+    // https://w3c.github.io/webdriver-bidi/#type-script-WindowProxyProperties — only a window realm has a browsing context, and a worker has no window or node to name one
+    context: Option<String>,
+    sandbox: Option<String>,
+    realm: String,
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-a-realm-from-a-target
@@ -101,35 +139,43 @@ async fn resolve_target(
             let Some(found) = found else {
                 return Err(BidiError::no_such_frame(format!("unknown realm: {realm}")));
             };
-            match found {
+            let open_tab = |tab| {
+                state
+                    .browser
+                    .tab(tab)
+                    .map_err(|_| BidiError::no_such_frame(format!("unknown realm: {realm}")))
+            };
+            let (host, context, sandbox) = match found {
                 realm::RealmTarget::Document {
                     tab,
                     frame,
                     sandbox,
-                } => {
-                    let tab = state
-                        .browser
-                        .tab(tab)
-                        .map_err(|_| BidiError::no_such_frame(format!("unknown realm: {realm}")))?;
-                    let context = format_context_id(tab.id(), frame);
-                    Ok(ResolvedTarget {
-                        tab: Some(tab),
-                        frame,
-                        context,
-                        sandbox,
-                        realm: realm.to_owned(),
-                        service_worker: None,
-                    })
+                } => (
+                    RealmHost::Tab {
+                        tab: open_tab(tab)?,
+                        target: ExecutionTarget::Frame(frame),
+                    },
+                    Some(format_context_id(tab, frame)),
+                    sandbox,
+                ),
+                realm::RealmTarget::Worker { tab, worker } => (
+                    RealmHost::Tab {
+                        tab: open_tab(tab)?,
+                        target: ExecutionTarget::Worker(worker),
+                    },
+                    None,
+                    None,
+                ),
+                realm::RealmTarget::ServiceWorker { worker } => {
+                    (RealmHost::ServiceWorker { worker }, None, None)
                 }
-                realm::RealmTarget::ServiceWorker { worker } => Ok(ResolvedTarget {
-                    tab: None,
-                    frame: FrameId::worker(worker),
-                    context: String::new(),
-                    sandbox: None,
-                    realm: realm.to_owned(),
-                    service_worker: Some(worker),
-                }),
-            }
+            };
+            Ok(ResolvedTarget {
+                host,
+                context,
+                sandbox,
+                realm: realm.to_owned(),
+            })
         }
         Target::ContextTarget(target) => {
             let context = target.context.0.as_str();
@@ -147,12 +193,13 @@ async fn resolve_target(
                 realm::emit_created(state, &tab, frame, &realm, sandbox).await;
             }
             Ok(ResolvedTarget {
-                tab: Some(tab),
-                frame,
-                context: context.to_owned(),
+                host: RealmHost::Tab {
+                    tab,
+                    target: ExecutionTarget::Frame(frame),
+                },
+                context: Some(context.to_owned()),
                 sandbox: sandbox.map(str::to_owned),
                 realm,
-                service_worker: None,
             })
         }
     }
@@ -212,15 +259,7 @@ pub(crate) async fn evaluate(
     } = serialization_options(params.serialization_options.as_ref());
     let user_activation = params.user_activation.unwrap_or(false);
     let resolved = resolve_target(state, &params.target).await?;
-    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the Bidi channel binding is a document channel; a worker uses the bridge host directly.
-    if let Some(tab) = &resolved.tab {
-        let _ = tab
-            .add_binding(
-                BIDI_CHANNEL_BINDING,
-                ScriptInstallTiming::AlsoCurrentDocument,
-            )
-            .await;
-    }
+    resolved.host.bind_channel().await;
 
     let slot_id = {
         let mut guard = state.sessions.lock().await;
@@ -274,8 +313,8 @@ pub(crate) async fn evaluate(
          }}\n\
          return slot.done ? slot.result : null;\n\
          }})()",
-        json!(resolved.context()),
-        json!(resolved.realm()),
+        json!(resolved.context),
+        json!(resolved.realm),
         json!(ownership),
         max_object_depth,
         max_dom_depth,
@@ -304,15 +343,7 @@ pub(crate) async fn call_function(
         None => Value::Null,
     };
     let resolved = resolve_target(state, &params.target).await?;
-    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — the Bidi channel binding is a document channel; a worker uses the bridge host directly.
-    if let Some(tab) = &resolved.tab {
-        let _ = tab
-            .add_binding(
-                BIDI_CHANNEL_BINDING,
-                ScriptInstallTiming::AlsoCurrentDocument,
-            )
-            .await;
-    }
+    resolved.host.bind_channel().await;
 
     let slot_id = {
         let mut guard = state.sessions.lock().await;
@@ -379,8 +410,8 @@ pub(crate) async fn call_function(
          }}\n\
          return slot.done ? slot.result : null;\n\
          }})()",
-        json!(resolved.context()),
-        json!(resolved.realm()),
+        json!(resolved.context),
+        json!(resolved.realm),
         json!(ownership),
         max_object_depth,
         max_dom_depth,
@@ -417,26 +448,22 @@ fn internal_source<'a>(
 
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
 // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
-async fn collect_worker_promise(
+async fn collect_promise(
     state: &Arc<BidiState>,
     target: &ResolvedTarget,
-    realm: &str,
     slot_id: u64,
 ) -> Result<String, BidiError> {
-    let Some(worker) = target.service_worker else {
-        return Err(BidiError::unknown_error("missing service worker"));
-    };
-    let done_expr = format!(
-        "Boolean(host.__tbBidiSlots && host.__tbBidiSlots[{slot_id}] && host.__tbBidiSlots[{slot_id}].done)"
-    );
-    let done_source = internal_source(None, &done_expr).into_owned();
+    let realm = &target.realm;
+    let sandbox = target.sandbox.as_deref();
     let realm_lost = state.realms.lock().await.watch(realm, slot_id);
     let settled = match realm_lost {
         None => Ok(false),
         Some(realm_lost) => {
+            let done_expr = format!(
+                "Boolean(host.__tbBidiSlots && host.__tbBidiSlots[{slot_id}] && host.__tbBidiSlots[{slot_id}].done)"
+            );
             let settled = tokio::select! {
-                settled = state.browser.wait_for_extension_worker_js(worker, done_source) =>
-                    settled.map_err(|err| BidiError::unknown_error(err.to_string())),
+                settled = target.host.settled(state, internal_source(sandbox, &done_expr)) => settled,
                 _ = realm_lost => Ok(false),
             };
             state.realms.lock().await.unwatch(realm, slot_id);
@@ -449,14 +476,17 @@ async fn collect_worker_promise(
         )));
     }
     let read_expr = format!("host.__tbBidiSlots[{slot_id}].result");
-    let read_source = internal_source(None, &read_expr);
     match target
-        .execute(state, read_source, Duration::from_secs(10))
-        .await
+        .host
+        .execute(
+            state,
+            internal_source(sandbox, &read_expr),
+            Duration::from_secs(10),
+        )
+        .await?
     {
-        Ok(RemoteValue::String(s)) => Ok(s),
-        Ok(_) => Err(BidiError::unknown_error("missing script result")),
-        Err(err) => Err(err),
+        RemoteValue::String(result) => Ok(result),
+        _ => Err(BidiError::unknown_error("missing script result")),
     }
 }
 
@@ -466,65 +496,23 @@ async fn execute_and_collect(
     script: &str,
     slot_id: u64,
 ) -> BidiResult<EvaluationResult> {
-    let sandbox = target.sandbox.clone();
-    let realm = &target.realm;
-    let source = evaluation_source(sandbox.as_deref(), script);
+    let sandbox = target.sandbox.as_deref();
     let initial = target
-        .execute(state, source, Duration::from_secs(30))
+        .host
+        .execute(
+            state,
+            evaluation_source(sandbox, script),
+            Duration::from_secs(30),
+        )
         .await?;
-
-    let raw_result = if let RemoteValue::String(s) = initial {
-        Ok(s)
-    } else if target.service_worker.is_some() {
-        collect_worker_promise(state, target, realm, slot_id).await
-    } else {
-        let Some(tab) = &target.tab else {
-            return Err(BidiError::unknown_error(format!(
-                "realm {realm} has no context"
-            )));
-        };
-        let realm_lost = state.realms.lock().await.watch(realm, slot_id);
-        let settled = match realm_lost {
-            None => Ok(false),
-            Some(realm_lost) => {
-                let done_expr = format!(
-                    "Boolean(host.__tbBidiSlots && host.__tbBidiSlots[{slot_id}] && host.__tbBidiSlots[{slot_id}].done)"
-                );
-                let done_source = internal_source(sandbox.as_deref(), &done_expr);
-                let settled = tokio::select! {
-                    settled = tab.run_until_js_true(browser::RunUntilJsTrueOptions {
-                        frame: target.frame,
-                        source: done_source,
-                        timeout: None,
-                    }) => settled.map_err(|err| BidiError::unknown_error(err.to_string())),
-                    _ = realm_lost => Ok(false),
-                };
-                state.realms.lock().await.unwatch(realm, slot_id);
-                settled
-            }
-        };
-        match settled {
-            Ok(true) => {
-                let read_expr = format!("host.__tbBidiSlots[{slot_id}].result");
-                let read_source = internal_source(sandbox.as_deref(), &read_expr);
-                match target
-                    .execute(state, read_source, Duration::from_secs(10))
-                    .await
-                {
-                    Ok(RemoteValue::String(s)) => Ok(s),
-                    Ok(_) => Err(BidiError::unknown_error("missing script result")),
-                    Err(err) => Err(err),
-                }
-            }
-            Ok(false) => Err(BidiError::unknown_error(format!(
-                "realm {realm} was destroyed before the awaited promise settled"
-            ))),
-            Err(err) => Err(err),
-        }
+    let raw_result = match initial {
+        RemoteValue::String(result) => Ok(result),
+        _ => collect_promise(state, target, slot_id).await,
     };
     let cleanup = format!("host.__tbBidiSlots && delete host.__tbBidiSlots[{slot_id}]");
-    let cleanup_source = internal_source(sandbox.as_deref(), &cleanup);
+    let cleanup_source = internal_source(sandbox, &cleanup);
     let _ = target
+        .host
         .execute(state, cleanup_source, Duration::from_secs(5))
         .await;
     let raw = raw_result?;
@@ -848,6 +836,7 @@ pub(crate) async fn disown(
     );
     let source = internal_source(resolved.sandbox.as_deref(), script.as_str());
     let _ = resolved
+        .host
         .execute(state, source, Duration::from_secs(10))
         .await;
     Ok(EmptyResult::default())

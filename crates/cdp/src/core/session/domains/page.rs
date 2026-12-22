@@ -3,9 +3,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
-    ExecuteScriptOptions, FrameId, FrameInfo, GotoOutcome, PromptBehavior, PromptBehaviorMap,
-    RenderRequest, ScreencastFormat, ScreencastOptions, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, ScriptInstallTiming, TabHandle, TabId,
+    ExecuteScriptOptions, ExecutionTarget, FrameId, FrameInfo, GotoOutcome, PromptBehavior,
+    PromptBehaviorMap, RenderRequest, ScreencastFormat, ScreencastOptions, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, ScriptInstallTiming, TabHandle, TabId,
 };
 use cdp_protocol::dom::Rect;
 use cdp_protocol::network::LoaderId;
@@ -380,7 +380,7 @@ async fn set_document_content(
         json_string(&params.html)
     );
     tab.execute_script(ExecuteScriptOptions {
-        frame,
+        target: ExecutionTarget::Frame(frame),
         source: browser::ScriptSource::BrowserStrict(&script),
         timeout: None,
     })

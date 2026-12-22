@@ -12,7 +12,7 @@ use bidi_protocol::script::{
     WindowRealmInfoType,
 };
 use browser::{
-    FrameId, SerializedOrigin, TabHandle, TabId, UserContextId, WorkerOwner, WorkerStart,
+    FrameId, SerializedOrigin, TabHandle, TabId, UserContextId, WorkerId, WorkerOwner, WorkerStart,
 };
 use tokio::sync::oneshot;
 
@@ -36,6 +36,11 @@ pub(crate) enum RealmTarget {
         tab: TabId,
         frame: FrameId,
         sandbox: Option<String>,
+    },
+    // https://w3c.github.io/webdriver-bidi/#type-script-RealmInfo — a dedicated or shared worker realm has owners, not a browsing context
+    Worker {
+        tab: TabId,
+        worker: WorkerId,
     },
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an extension worker has no browsing context, so its realm names only the worker
     ServiceWorker {
@@ -105,7 +110,7 @@ pub(crate) struct WorkerAdded {
 pub(crate) struct RealmRegistry {
     next: u64,
     documents: HashMap<(TabId, FrameId), DocumentRealms>,
-    workers: HashMap<(TabId, u64), WorkerRealm>,
+    workers: HashMap<(TabId, WorkerId), WorkerRealm>,
     service_workers: HashMap<u64, ServiceWorkerRealm>,
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
@@ -180,11 +185,7 @@ impl RealmRegistry {
             .workers
             .iter()
             .find(|(_, w)| w.id == realm)
-            .map(|(&(tab, worker), _)| RealmTarget::Document {
-                tab,
-                frame: FrameId::worker(worker),
-                sandbox: None,
-            });
+            .map(|(&(tab, worker), _)| RealmTarget::Worker { tab, worker });
         if worker.is_some() {
             return worker;
         }
@@ -270,10 +271,10 @@ impl RealmRegistry {
         }
         // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set — a nested worker's document is the one that created its parent worker, which the engine reports as this event's document.
         let (owner_realm, owner) = match started.owner {
-            WorkerOwner::Worker(raw) => (
+            WorkerOwner::Worker(parent) => (
                 None,
                 self.workers
-                    .get(&(tab, raw))
+                    .get(&(tab, parent))
                     .map(|parent| parent.id.clone()),
             ),
             WorkerOwner::Document(doc) => {
@@ -293,20 +294,20 @@ impl RealmRegistry {
         WorkerAdded { owner_realm, info }
     }
 
-    fn add_shared_owner(&mut self, tab: TabId, worker: u64, owner: FrameId) {
+    fn add_shared_owner(&mut self, tab: TabId, worker: WorkerId, owner: FrameId) {
         if let Some(realm) = self.workers.get_mut(&(tab, worker)) {
             realm.documents.insert(owner);
         }
     }
 
-    fn remove_worker(&mut self, tab: TabId, worker: u64) -> Option<String> {
+    fn remove_worker(&mut self, tab: TabId, worker: WorkerId) -> Option<String> {
         self.workers
             .remove(&(tab, worker))
             .map(|realm| self.forget_worker(realm))
     }
 
     fn remove_dedicated_workers(&mut self, tab: TabId, frame: FrameId) -> Vec<String> {
-        let mut gone: Vec<(u64, String)> = Vec::new();
+        let mut gone: Vec<(WorkerId, String)> = Vec::new();
         self.workers.retain(|&(worker_tab, worker), realm| {
             if worker_tab == tab
                 && realm.kind == WorkerKind::Dedicated
@@ -334,7 +335,7 @@ impl RealmRegistry {
     }
 
     fn worker_infos(&self, tab: TabId, only_frame: Option<FrameId>) -> Vec<RealmInfo> {
-        let mut found: Vec<(&u64, &WorkerRealm)> = self
+        let mut found: Vec<(&WorkerId, &WorkerRealm)> = self
             .workers
             .iter()
             .filter(|((t, _), realm)| {
@@ -392,7 +393,7 @@ impl RealmRegistry {
             .copied()
             .collect();
         keys.sort_by_key(|(_, frame)| *frame == FrameId::MAIN);
-        let mut workers: Vec<(u64, String)> = self
+        let mut workers: Vec<(WorkerId, String)> = self
             .workers
             .iter()
             .filter(|((t, _), _)| *t == tab)
@@ -655,18 +656,18 @@ pub(crate) async fn on_worker_started(
 pub(crate) async fn on_worker_owner_added(
     state: &Arc<BidiState>,
     tab: &TabHandle,
-    worker: u64,
-    owner: FrameId,
+    worker: WorkerId,
+    document: FrameId,
 ) {
     state
         .realms
         .lock()
         .await
-        .add_shared_owner(tab.id(), worker, owner);
+        .add_shared_owner(tab.id(), worker, document);
 }
 
 // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
-pub(crate) async fn on_worker_stopped(state: &Arc<BidiState>, tab: &TabHandle, worker: u64) {
+pub(crate) async fn on_worker_stopped(state: &Arc<BidiState>, tab: &TabHandle, worker: WorkerId) {
     let removed = state.realms.lock().await.remove_worker(tab.id(), worker);
     if let Some(realm) = removed {
         emit_destroyed(state, tab.id(), tab.user_context(), vec![realm]).await;
@@ -862,7 +863,7 @@ mod tests {
 
     fn started(worker: u64, owner: WorkerOwner, shared: bool) -> WorkerStart {
         WorkerStart {
-            worker,
+            worker: WorkerId::new(worker),
             owner,
             url: format!("https://example.test/w{worker}.js"),
             shared,
@@ -892,7 +893,7 @@ mod tests {
             .add_worker(
                 tab,
                 FrameId::MAIN,
-                started(2, WorkerOwner::Worker(1), false),
+                started(2, WorkerOwner::Worker(WorkerId::new(1)), false),
             )
             .info
             .expect("a nested dedicated worker realm");
@@ -910,16 +911,22 @@ mod tests {
         let realm = realm_id(&outer);
         assert_eq!(
             reg.resolve(realm),
-            Some(RealmTarget::Document {
+            Some(RealmTarget::Worker {
                 tab,
-                frame: FrameId::worker(1),
-                sandbox: None,
+                worker: WorkerId::new(1),
             })
         );
         assert!(reg.worker_infos(tab, Some(FrameId::new(5))).is_empty());
         assert_eq!(reg.worker_infos(tab, Some(FrameId::MAIN)).len(), 3);
-        assert_eq!(reg.remove_worker(tab, 1).as_deref(), Some(realm));
-        assert_eq!(reg.remove_worker(tab, 1), None, "a worker stops once");
+        assert_eq!(
+            reg.remove_worker(tab, WorkerId::new(1)).as_deref(),
+            Some(realm)
+        );
+        assert_eq!(
+            reg.remove_worker(tab, WorkerId::new(1)),
+            None,
+            "a worker stops once"
+        );
         assert!(reg.resolve(realm).is_none());
     }
 
@@ -935,7 +942,11 @@ mod tests {
         assert_eq!(reg.window(tab, frame), (window.clone(), false));
         let info = added.info.expect("a dedicated worker realm");
         assert_eq!(owner(&info), Some(window.as_str()));
-        let orphan = reg.add_worker(tab, frame, started(2, WorkerOwner::Worker(99), false));
+        let orphan = reg.add_worker(
+            tab,
+            frame,
+            started(2, WorkerOwner::Worker(WorkerId::new(99)), false),
+        );
         assert!(
             orphan.info.is_none(),
             "a dedicated worker realm without an owner realm has no realm info"
@@ -987,7 +998,7 @@ mod tests {
             .info
             .expect("a shared worker realm");
         let realm = realm_id(&shared).to_owned();
-        reg.add_shared_owner(tab, 1, user);
+        reg.add_shared_owner(tab, WorkerId::new(1), user);
         assert_eq!(reg.worker_infos(tab, Some(creator)).len(), 1);
         assert_eq!(reg.worker_infos(tab, Some(user)).len(), 1);
 
@@ -1014,7 +1025,10 @@ mod tests {
             .expect("a dedicated worker realm");
         let realm = realm_id(&worker);
         let mut awaited = reg.watch(realm, 1).expect("live worker realm");
-        assert_eq!(reg.remove_worker(tab, 1).as_deref(), Some(realm));
+        assert_eq!(
+            reg.remove_worker(tab, WorkerId::new(1)).as_deref(),
+            Some(realm)
+        );
         assert!(matches!(
             awaited.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)

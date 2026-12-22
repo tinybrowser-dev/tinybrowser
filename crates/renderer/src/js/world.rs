@@ -21,8 +21,8 @@ use crate::js::FrameRuntime;
 use crate::js::canvas::{Canvas2D, CanvasId, Gradient, Pattern, SourceImage};
 use crate::messaging::{MAX_FRAMES, SharedHandle};
 use crate::protocol::{
-    FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey, StorageKind,
-    TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
+    ExecutionTarget, FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey,
+    StorageKind, TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
 };
 
 pub(crate) use crate::protocol::PolicyContainer;
@@ -888,7 +888,7 @@ impl RecordData {
 }
 
 pub(crate) struct ObserverState {
-    pub owner: FrameId,
+    pub owner: ExecutionTarget,
     pub callback: Persistent<Function<'static>>,
     // https://dom.spec.whatwg.org/#notify-mutation-observers
     pub object: Option<Persistent<Object<'static>>>,
@@ -1040,7 +1040,7 @@ pub(crate) enum GlobalKind {
     Document,
     DedicatedWorker {
         id: crate::worker::WorkerId,
-        parent: FrameId,
+        parent: ExecutionTarget,
         name: String,
         // https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-importscripts
         module: bool,
@@ -1182,7 +1182,7 @@ pub(crate) enum EvaluationSlot {
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
 pub(crate) struct WindowData {
-    pub(crate) frame: FrameId,
+    pub(crate) target: ExecutionTarget,
     pub(crate) own_window: Option<crate::protocol::WindowId>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
     pub(crate) init_scripts: SharedInitScripts,
@@ -1810,6 +1810,22 @@ impl World {
         init_scripts: SharedInitScripts,
         bindings: Rc<RefCell<Vec<String>>>,
     ) -> Self {
+        Self::with_target(
+            document_url,
+            ExecutionTarget::Frame(frame),
+            runtime,
+            init_scripts,
+            bindings,
+        )
+    }
+
+    fn with_target(
+        document_url: Url,
+        target: ExecutionTarget,
+        runtime: &FrameRuntime,
+        init_scripts: SharedInitScripts,
+        bindings: Rc<RefCell<Vec<String>>>,
+    ) -> Self {
         let secure_context = secure_context::is_secure_environment(
             &document_url,
             secure_context::CreatorContext::None,
@@ -1851,7 +1867,7 @@ impl World {
             stream_closed: false,
         }));
         let win = Rc::new(RefCell::new(WindowData {
-            frame,
+            target,
             own_window: None,
             init_scripts,
             bindings,
@@ -1962,16 +1978,15 @@ impl World {
     // https://html.spec.whatwg.org/multipage/workers.html#dedicated-workers-and-the-dedicatedworkerglobalscope-interface
     pub(crate) fn new_worker(
         document_url: Url,
-        frame: FrameId,
-        parent: FrameId,
+        parent: ExecutionTarget,
         runtime: &FrameRuntime,
         id: crate::worker::WorkerId,
         name: String,
         module: bool,
     ) -> Self {
-        let mut world = Self::new(
+        let mut world = Self::with_target(
             document_url,
-            frame,
+            ExecutionTarget::Worker(id),
             runtime,
             Rc::new(RefCell::new(Vec::new())),
             Rc::new(RefCell::new(Vec::new())),
@@ -1988,15 +2003,14 @@ impl World {
     // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
     pub(crate) fn new_service_worker(
         document_url: Url,
-        frame: FrameId,
         runtime: &FrameRuntime,
         id: crate::worker::WorkerId,
         service_worker: crate::worker::ServiceWorkerContext,
         module: bool,
     ) -> Self {
-        let mut world = Self::new(
+        let mut world = Self::with_target(
             document_url,
-            frame,
+            ExecutionTarget::Worker(id),
             runtime,
             Rc::new(RefCell::new(Vec::new())),
             Rc::new(RefCell::new(Vec::new())),
@@ -2013,15 +2027,14 @@ impl World {
     // https://html.spec.whatwg.org/multipage/workers.html#shared-workers-and-the-sharedworkerglobalscope-interface
     pub(crate) fn new_shared_worker(
         document_url: Url,
-        frame: FrameId,
         runtime: &FrameRuntime,
         id: crate::worker::WorkerId,
         name: String,
         module: bool,
     ) -> Self {
-        let mut world = Self::new(
+        let mut world = Self::with_target(
             document_url,
-            frame,
+            ExecutionTarget::Worker(id),
             runtime,
             Rc::new(RefCell::new(Vec::new())),
             Rc::new(RefCell::new(Vec::new())),
@@ -2073,7 +2086,7 @@ impl World {
         }
     }
 
-    pub(crate) fn worker_parent(&self) -> Option<FrameId> {
+    pub(crate) fn worker_parent(&self) -> Option<ExecutionTarget> {
         match &self.kind {
             GlobalKind::Document
             | GlobalKind::SharedWorker { .. }
@@ -2083,12 +2096,12 @@ impl World {
     }
 
     pub(crate) fn clear_observers(&mut self) {
-        let frame = self.frame();
+        let owner = self.target();
         self.runtime
             .registry
             .borrow_mut()
             .observers
-            .forget_frame(frame, &mut self.runtime.documents.borrow_mut());
+            .forget_owner(owner, &mut self.runtime.documents.borrow_mut());
     }
 
     pub(crate) fn replace_document(&mut self, parsed: Parsed) -> u32 {
@@ -2100,8 +2113,7 @@ impl World {
             doc.owned.insert(id);
             doc.state.reset();
         }
-        let container = self.runtime.shared.lock().tree.container(self.frame());
-        if let Some(container) = container
+        if let Some(container) = self.container()
             && let Some(root) = self.main_document_root()
         {
             self.runtime
@@ -2401,18 +2413,26 @@ impl World {
         self.doc.borrow().document
     }
 
-    pub(crate) fn frame(&self) -> FrameId {
-        self.win.borrow().frame
+    // https://html.spec.whatwg.org/multipage/webappapis.html#environment-settings-object
+    pub(crate) fn target(&self) -> ExecutionTarget {
+        self.win.borrow().target
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-bc
+    pub(crate) fn frame(&self) -> Option<FrameId> {
+        self.target().frame()
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
     pub(crate) fn container(&self) -> Option<NodeId> {
-        self.runtime.shared.lock().tree.container(self.frame())
+        let frame = self.frame()?;
+        self.runtime.shared.lock().tree.container(frame)
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
     pub(crate) fn has_browsing_context(&self) -> bool {
-        self.runtime.shared.lock().tree.is_alive(self.frame())
+        self.frame()
+            .is_some_and(|frame| self.runtime.shared.lock().tree.is_alive(frame))
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-origin
@@ -2480,7 +2500,9 @@ impl World {
     }
 
     pub(crate) fn is_attached(&self) -> bool {
-        let frame = self.frame();
+        let Some(frame) = self.frame() else {
+            return false;
+        };
         if frame == FrameId::MAIN {
             return true;
         }
@@ -2601,6 +2623,9 @@ impl World {
         {
             return false;
         }
+        let Some(parent) = self.frame() else {
+            return false;
+        };
         let eligible = self
             .with_document(container, |parsed| {
                 let base = &parsed.document.base;
@@ -2622,9 +2647,7 @@ impl World {
         let frame = {
             let mut shared = self.runtime.shared.lock();
             let frame = shared.allocate_frame();
-            shared
-                .tree
-                .add_container(self.frame(), frame, container, before);
+            shared.tree.add_container(parent, frame, container, before);
             if !name.is_empty() {
                 shared.tree.set_name(frame, name);
             }
@@ -2707,7 +2730,9 @@ impl World {
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
     pub(crate) fn install_sandbox(&mut self, created: SandboxFlags) {
-        let popup = self.runtime.shared.lock().tree.popup_sandbox(self.frame());
+        let popup = self.frame().map_or_else(SandboxFlags::default, |frame| {
+            self.runtime.shared.lock().tree.popup_sandbox(frame)
+        });
         self.doc.borrow_mut().sandbox = created.union(popup);
     }
 
@@ -2747,16 +2772,17 @@ impl World {
     }
 
     // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-    pub(crate) fn navigation_source(&self) -> crate::protocol::NavigationSource {
+    pub(crate) fn navigation_source(&self) -> Option<crate::protocol::NavigationSource> {
+        let frame = self.frame()?;
         let doc = self.doc.borrow();
-        crate::protocol::NavigationSource {
+        Some(crate::protocol::NavigationSource {
             origin: crate::protocol::SerializedOrigin::from(&doc.origin),
             referrer: doc.referrer_url.clone(),
             referrer_policy: doc.policy.referrer_policy.unwrap_or_default(),
-            frame: self.frame(),
+            frame,
             secure_context: doc.policy.secure_context,
             user_activated: self.user_activation_active(),
-        }
+        })
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
@@ -2778,8 +2804,8 @@ impl World {
                 .shared
                 .lock()
                 .tree
-                .choose_navigable(target, world.frame());
-            let mut source = world.navigation_source();
+                .choose_navigable(target, world.frame()?);
+            let mut source = world.navigation_source()?;
             if let Some(policy) = referrer_policy {
                 source.referrer_policy = policy;
             }
@@ -2860,7 +2886,7 @@ impl World {
         payload: &crate::protocol::NavigationPayload,
         referrer_policy: Option<net::ReferrerPolicy>,
     ) -> Option<FrameId> {
-        let current = world_rc.borrow().frame();
+        let current = world_rc.borrow().frame()?;
         if !world_rc.borrow().allows_auxiliary_navigation()
             || !world_rc
                 .borrow()
@@ -3201,7 +3227,7 @@ impl World {
             &document_url,
             key,
             value,
-            self.frame(),
+            self.target(),
         )?;
         if let Some(change) = &change {
             self.queue_storage_event(kind, &origin, change);
@@ -3215,7 +3241,7 @@ impl World {
         let change =
             self.runtime
                 .services
-                .storage_remove(kind, &origin, &document_url, key, self.frame());
+                .storage_remove(kind, &origin, &document_url, key, self.target());
         if let Some(change) = &change {
             self.queue_storage_event(kind, &origin, change);
         }
@@ -3228,7 +3254,7 @@ impl World {
         let change =
             self.runtime
                 .services
-                .storage_clear(kind, &origin, &document_url, self.frame());
+                .storage_clear(kind, &origin, &document_url, self.target());
         if let Some(change) = &change {
             self.queue_storage_event(kind, &origin, change);
         }
@@ -3244,7 +3270,7 @@ impl World {
             .pending_storage
             .borrow_mut()
             .push(PendingStorageEvent {
-                source: Some(self.frame()),
+                source: self.frame(),
                 origin: origin.clone(),
                 kind,
                 key: change.key().map(str::to_owned),
@@ -3420,16 +3446,17 @@ impl World {
             NavigationTarget::Target(_) => None,
         };
         let destination = target.or_else(|| match &navigation.target {
-            NavigationTarget::Target(name) => self
-                .runtime
-                .shared
-                .lock()
-                .tree
-                .choose_navigable(name, self.frame()),
+            NavigationTarget::Target(name) => self.frame().and_then(|current| {
+                self.runtime
+                    .shared
+                    .lock()
+                    .tree
+                    .choose_navigable(name, current)
+            }),
             NavigationTarget::Frame(_) | NavigationTarget::Container(_) => None,
         });
         if let Some(frame) = destination {
-            let unloading = if frame == self.frame() {
+            let unloading = if Some(frame) == self.frame() {
                 self.is_unloading()
             } else {
                 self.frame_world(frame)
@@ -3440,7 +3467,7 @@ impl World {
             }
         }
         if let Some(frame) = target
-            && frame != self.frame()
+            && Some(frame) != self.frame()
             && let Some(world) = self.frame_world(frame)
         {
             world.borrow_mut().await_proxy_sets_replay();
@@ -3485,10 +3512,10 @@ impl World {
 
     // https://cookiestore.spec.whatwg.org/#process-cookie-changes
     pub(crate) fn notify_cookie_changes(&self) {
-        let frame = self.frame();
+        let target = self.target();
         let worlds = self.runtime.registry.borrow().live_worlds();
         for world in worlds {
-            if world.borrow().frame() == frame {
+            if world.borrow().target() == target {
                 continue;
             }
             world.borrow().queue_cookie_changes();
@@ -3696,7 +3723,10 @@ impl World {
             return;
         }
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-        if self.doc.borrow().state.bypass_csp || self.shared().lock().tree.bypass_csp(self.frame())
+        if self.doc.borrow().state.bypass_csp
+            || self
+                .frame()
+                .is_some_and(|frame| self.shared().lock().tree.bypass_csp(frame))
         {
             return;
         }
@@ -4090,12 +4120,12 @@ impl World {
         }
         self.win.borrow_mut().events.clear_realm();
         self.clear_observers();
-        let frame = self.frame();
+        let owner = self.target();
         self.runtime
             .registry
             .borrow_mut()
             .reactions
-            .forget_frame(frame);
+            .forget_owner(owner);
         self.clear_outbox();
         let mut doc = self.doc.borrow_mut();
         // https://w3c.github.io/FileAPI/#file
