@@ -31,7 +31,6 @@ mod observers;
 mod reactions;
 
 pub(crate) use bindings::ResourceTiming;
-pub(crate) use bindings::fire_node_load;
 pub(crate) use bindings::install_parsed_handlers;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};

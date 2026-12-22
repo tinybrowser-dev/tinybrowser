@@ -2300,11 +2300,6 @@ pub(super) fn register_inserted_iframes(ctx: &Ctx<'_>, inserted: &[NodeId]) -> R
         match step {
             InsertionStep::Iframe(id) => {
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
-                let world = world(ctx)?;
-                let created = World::materialize_iframe(&world, id);
-                if created && world.borrow().record_insertion_load(id) {
-                    super::super::window::fire_node_load(ctx, id)?;
-                }
             }
             // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
             InsertionStep::Base(id) => {

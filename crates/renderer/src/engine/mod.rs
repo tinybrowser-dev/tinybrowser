@@ -3868,9 +3868,8 @@ impl Engine {
                     document.ensure_js_ok();
                 }
                 self.publish_frame_document(container, child);
-                let child_opened = self.frames.get(&child).is_some_and(Document::script_opened);
                 if let Some(document) = self.frames.get_mut(&parent) {
-                    fired |= document.finish_frame_load(container, child_opened);
+                    fired |= document.finish_frame_load(container);
                 }
             }
         }

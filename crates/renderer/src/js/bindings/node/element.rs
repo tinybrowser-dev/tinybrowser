@@ -141,11 +141,11 @@ pub(super) fn replace_with_markup(
     world.destroy_child_navigables(&iframes);
     drop(world);
     fixup_controls_on_insert(ctx, container.document, &added)?;
+    register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
         super::super::install_parsed_handlers(ctx, *root)?;
     }
-    register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-sethtmlunsafe
     if run_scripts {
         run_inserted_scripts(ctx, &added)?;
@@ -506,11 +506,11 @@ fn insert_html_unsafe(
     world.destroy_child_navigables(&iframes);
     drop(world);
     fixup_controls_on_insert(ctx, point.container.document, &added)?;
+    register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
         super::super::install_parsed_handlers(ctx, *root)?;
     }
-    register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtmlunsafe
     if run_scripts {
         run_inserted_scripts(ctx, &added)?;
@@ -2719,11 +2719,11 @@ impl JsNode {
         drop(parsed);
         drop(world);
         fixup_controls_on_insert(&ctx, element.document, &moved)?;
+        register_inserted_iframes(&ctx, &moved)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &moved {
             super::super::install_parsed_handlers(&ctx, *root)?;
         }
-        register_inserted_iframes(&ctx, &moved)?;
         upgrade_parsed_trees(&ctx, &moved)?;
         schedule_mutation_delivery(&ctx)
     }
@@ -2796,11 +2796,11 @@ impl JsNode {
         drop(parsed);
         drop(world);
         fixup_controls_on_insert(ctx, parent.document, &added)?;
+        register_inserted_iframes(ctx, &added)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &added {
             super::super::install_parsed_handlers(ctx, *root)?;
         }
-        register_inserted_iframes(ctx, &added)?;
         upgrade_parsed_trees(ctx, &added)?;
         schedule_mutation_delivery(ctx)
     }

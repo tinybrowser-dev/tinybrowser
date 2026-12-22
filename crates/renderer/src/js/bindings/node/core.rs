@@ -2483,11 +2483,6 @@ pub(super) fn run_html_insertion_steps(
         match step {
             InsertionStep::Iframe(id) => {
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
-                let world = world(ctx)?;
-                let created = World::materialize_iframe(&world, id);
-                if created && world.borrow().record_insertion_load(id) {
-                    super::super::window::fire_node_load(ctx, id)?;
-                }
             }
             InsertionStep::Script(id) => prepare_classic_script(ctx, id)?,
             InsertionStep::Meta(id) => {

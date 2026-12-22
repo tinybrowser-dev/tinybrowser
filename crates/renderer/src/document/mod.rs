@@ -1804,11 +1804,6 @@ impl Document {
     }
 
     #[must_use]
-    pub(crate) fn script_opened(&self) -> bool {
-        self.world.borrow().doc().source == crate::js::world::DocumentSource::ScriptOpened
-    }
-
-    #[must_use]
     pub(crate) fn is_initial_blank(&self) -> bool {
         self.initial_blank
     }
@@ -6034,8 +6029,7 @@ impl Document {
         if self.world.borrow().main_ready_state() == ReadyState::Loading {
             return false;
         }
-        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
-        if self.load_delay.is_pending() || self.has_new_frames() {
+        if self.load_delay.is_pending() {
             return false;
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA task-queue choice: timers already due run before the queued load event.
@@ -6452,11 +6446,7 @@ impl Document {
         self.pending_frame_loads.len()
     }
 
-    pub(crate) fn finish_frame_load(
-        &mut self,
-        container: crate::dom::tree::NodeId,
-        child_opened: bool,
-    ) -> bool {
+    pub(crate) fn finish_frame_load(&mut self, container: crate::dom::tree::NodeId) -> bool {
         if self.pending_frame_loads.remove(&container).is_none() {
             return false;
         }
@@ -6467,8 +6457,7 @@ impl Document {
             .doc_mut()
             .insertion_load_fired
             .remove(&container);
-        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-        if !already_fired || child_opened {
+        if !already_fired {
             self.fire_node_load(container);
         }
         true
