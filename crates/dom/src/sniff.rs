@@ -2,10 +2,14 @@
 // https://www.w3.org/TR/xml/#sec-guessing
 
 // https://html.spec.whatwg.org/multipage/parsing.html#encoding-sniffing-algorithm
+const PRESCAN_BYTES: usize = 1024;
+
+// https://html.spec.whatwg.org/multipage/parsing.html#encoding-sniffing-algorithm
 // https://encoding.spec.whatwg.org/#concept-encoding-get
 pub fn sniff_encoding(
     bytes: &[u8],
     content_type: Option<&str>,
+    fallback: &'static encoding_rs::Encoding,
     eof: bool,
 ) -> Option<(&'static encoding_rs::Encoding, usize)> {
     if let Some(bom) = encoding_rs::Encoding::for_bom(bytes) {
@@ -22,21 +26,13 @@ pub fn sniff_encoding(
     if content_type.is_some_and(|header| crate::xml::navigated_content_type(header).is_some()) {
         return xml_encoding(bytes, eof);
     }
-    if let Some(encoding) = prescan_charset(bytes) {
-        return Some((html_meta_encoding(encoding), 0));
+    let window = &bytes[..bytes.len().min(PRESCAN_BYTES)];
+    if let Some(encoding) = crate::prescan::prescan(window) {
+        return Some((encoding, 0));
     }
-    (eof || bytes.len() >= 1024).then_some((encoding_rs::WINDOWS_1252, 0))
-}
-
-// https://html.spec.whatwg.org/multipage/parsing.html#concept-encoding-get
-fn html_meta_encoding(encoding: &'static encoding_rs::Encoding) -> &'static encoding_rs::Encoding {
-    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
-        encoding_rs::UTF_8
-    } else if encoding == encoding_rs::X_USER_DEFINED {
-        encoding_rs::WINDOWS_1252
-    } else {
-        encoding
-    }
+    (eof || bytes.len() >= PRESCAN_BYTES)
+        .then(|| crate::prescan::xml_encoding(window).unwrap_or(fallback))
+        .map(|encoding| (encoding, 0))
 }
 
 // https://www.w3.org/TR/xml/#sec-guessing
@@ -135,31 +131,6 @@ fn charset_from_content_type(content_type: &str) -> Option<&'static encoding_rs:
             .trim_matches(|character: char| character.is_ascii_whitespace())
             .as_bytes(),
     )
-}
-
-fn prescan_charset(body: &[u8]) -> Option<&'static encoding_rs::Encoding> {
-    let prefix = &body[..body.len().min(1024)];
-    let ascii = String::from_utf8_lossy(prefix).to_ascii_lowercase();
-    let mut cursor = 0;
-    while let Some(relative_start) = ascii[cursor..].find("<meta") {
-        let start = cursor + relative_start;
-        let Some(offset) = ascii[start..].find('>') else {
-            break;
-        };
-        let end = start + offset;
-        let tag = &ascii[start..end];
-        if let Some(relative_charset) = tag.find("charset=") {
-            let label = tag[relative_charset + "charset=".len()..]
-                .trim_start_matches([' ', '\t', '\r', '\n', '\'', '"'])
-                .split([' ', '\t', '\r', '\n', '\'', '"', ';', '>'])
-                .next()?;
-            if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
-                return Some(encoding);
-            }
-        }
-        cursor = end.saturating_add(1);
-    }
-    None
 }
 
 // https://mimesniff.spec.whatwg.org/#read-the-resource-header

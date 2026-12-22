@@ -2809,6 +2809,27 @@ impl Document {
         });
     }
 
+    // https://html.spec.whatwg.org/multipage/parsing.html#encoding-sniffing-algorithm — a same-origin container document lends its encoding unless it is UTF-16; the implementation-defined default is windows-1252.
+    fn default_encoding(&self) -> &'static encoding_rs::Encoding {
+        let world = self.world.borrow();
+        let parent = self.shared.lock().tree.parent(self.frame);
+        parent
+            .and_then(|parent| world.frame_world(parent))
+            .and_then(|container| {
+                let container = container.borrow();
+                let same_origin = container.doc().origin == world.doc().origin;
+                container
+                    .main_document()
+                    .map(|parsed| parsed.character_set)
+                    .filter(|encoding| {
+                        same_origin
+                            && *encoding != encoding_rs::UTF_16BE
+                            && *encoding != encoding_rs::UTF_16LE
+                    })
+            })
+            .unwrap_or(encoding_rs::WINDOWS_1252)
+    }
+
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     fn csp_bypassed(&self) -> bool {
         self.shared.lock().tree.bypass_csp(self.frame)
@@ -2864,6 +2885,7 @@ impl Document {
             head.content_type
                 .as_deref()
                 .and_then(crate::sniff::extract_mime_type),
+            self.default_encoding(),
         ));
         self.parser_eof = false;
         if self.streams_html() {
