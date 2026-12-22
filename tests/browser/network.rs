@@ -24,6 +24,16 @@ fn fetch_outcome(client: &mut cdp::Client, session: &str, url: &str, init: &Valu
     )
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate
+fn assert_new_tab_navigation_fails(client: &mut cdp::Client, url: &str) {
+    let target = create_target(client, "about:blank");
+    let session = attach(client, &target);
+    let navigated = client
+        .call("Page.navigate", &json!({"url": url}), Some(&session))
+        .expect("Page.navigate");
+    assert!(navigated["errorText"].is_string(), "{url}: {navigated}");
+}
+
 fn relay(mut from: TcpStream, mut to: TcpStream) {
     let _ = std::io::copy(&mut from, &mut to);
     let _ = to.shutdown(Shutdown::Write);
@@ -306,23 +316,22 @@ fn no_document_reaches_a_cloud_metadata_address() {
         ],
     );
     let session = load_page(&mut client, &format!("http://{local}/"), LOAD);
-    for url in [
+    let targets = [
         "http://169.254.169.254/latest/meta-data/",
         "http://2852039166/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
         "http://metadata.test/latest/meta-data/",
         "http://unresolved.test/",
-    ] {
+    ];
+    for url in targets {
         assert_eq!(
             fetch_outcome(&mut client, &session, url, &json!({"mode": "no-cors"})),
             json!("failed"),
             "{url}"
         );
-        let navigated = client
-            .call("Page.navigate", &json!({"url": url}), Some(&session))
-            .expect("navigate");
-        assert!(navigated["errorText"].is_string(), "{url}: {navigated}");
-        navigate(&mut client, &session, &format!("http://{local}/"), LOAD);
+    }
+    for url in targets {
+        assert_new_tab_navigation_fails(&mut client, url);
     }
 }
 
@@ -345,17 +354,16 @@ fn a_server_cannot_redirect_a_page_to_a_local_scheme() {
     let origin = server.address();
     let (_fixture, mut client, session) =
         open_page("tinybrowser-redirect-scheme", &format!("http://{origin}/"));
-    for path in ["/file", "/data", "/script", "/extension"] {
-        let url = format!("http://{origin}{path}");
+    let targets =
+        ["/file", "/data", "/script", "/extension"].map(|path| format!("http://{origin}{path}"));
+    for url in &targets {
         assert_eq!(
-            fetch_outcome(&mut client, &session, &url, &json!({})),
+            fetch_outcome(&mut client, &session, url, &json!({})),
             json!("failed"),
-            "{path}"
+            "{url}"
         );
-        let navigated = client
-            .call("Page.navigate", &json!({"url": url}), Some(&session))
-            .expect("navigate");
-        assert!(navigated["errorText"].is_string(), "{path}: {navigated}");
-        navigate(&mut client, &session, &format!("http://{origin}/"), LOAD);
+    }
+    for url in &targets {
+        assert_new_tab_navigation_fails(&mut client, url);
     }
 }
