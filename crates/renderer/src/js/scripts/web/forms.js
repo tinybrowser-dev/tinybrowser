@@ -874,6 +874,7 @@
         cancelable: true,
       });
       if (!host.__tbFireSubmitEvent(form, event)) return;
+      host.__tbCancelPlannedNavigation(form);
       runSubmission(form, submitter);
     } finally {
       formsFiringSubmission.delete(form);

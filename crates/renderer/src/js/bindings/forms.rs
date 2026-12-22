@@ -30,6 +30,11 @@ pub(super) fn install(_ctx: &Ctx<'_>, globals: &Object<'_>) -> Result<()> {
         [
             ("__tbFormEntries", 1, wrap_form_entries),
             ("__tbFormNavigate", 6, wrap_form_navigate),
+            (
+                "__tbCancelPlannedNavigation",
+                1,
+                wrap_cancel_planned_navigation
+            ),
             ("__tbFormPlan", 1, wrap_form_plan),
             ("__tbSetInputFiles", 2, wrap_set_input_files),
             ("__tbInputFileList", 1, wrap_input_file_list),
@@ -573,6 +578,14 @@ pub(super) fn set_input_files<'js>(
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation — `form.submit()` keeps the earlier navigation, matching Chromium and WPT
+fn cancel_planned_navigation<'js>(ctx: Ctx<'js>, form: Value<'js>) -> Result<()> {
+    if let Some(form) = host_node_id(&ctx, &form) {
+        world(&ctx)?.borrow_mut().cancel_planned_navigation(form);
+    }
+    Ok(())
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
 // https://html.spec.whatwg.org/multipage/links.html#cannot-navigate
 pub(super) fn form_navigate<'js>(
@@ -656,12 +669,14 @@ pub(super) fn form_navigate<'js>(
             opener,
             payload: &payload,
             referrer_policy,
+            form: Some(node),
         },
     );
     Ok(())
 }
 
 crate::js::host_fn::host_fn!(wrap_form_entries = form_entries(ctx, form: Value<'js>, submitter: Opt<Value<'js>>) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_cancel_planned_navigation = cancel_planned_navigation(ctx, form: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_form_navigate = form_navigate(ctx, url: String, target: String, method: String, body: TypedArray<'js, u8>, content_type: Option<String>, form: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_form_plan = form_plan(ctx, form: Value<'js>, submitter: Opt<Value<'js>>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_set_input_files = set_input_files(ctx, element: Value<'js>, files: Value<'js>) -> try ());

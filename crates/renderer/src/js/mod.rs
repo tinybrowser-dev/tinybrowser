@@ -3770,6 +3770,7 @@ fn open_window(
             opener: plan.opener,
             payload: &payload,
             referrer_policy: None,
+            form: None,
         },
     )?;
     Some(WindowOpenAnswer {

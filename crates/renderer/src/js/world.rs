@@ -751,6 +751,8 @@ pub(crate) struct FrameNavigation {
     pub(crate) source: Option<FrameId>,
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
     pub(crate) user_activated: bool,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
+    pub(crate) planned_by: Option<NodeId>,
 }
 
 impl FrameNavigation {
@@ -766,6 +768,7 @@ impl FrameNavigation {
             sandbox: SandboxFlags::default(),
             source: None,
             user_activated: false,
+            planned_by: None,
         }
     }
 
@@ -1728,6 +1731,8 @@ pub(crate) struct NavigationIntent<'a> {
     pub(crate) opener: crate::protocol::OpenerPolicy,
     pub(crate) payload: &'a crate::protocol::NavigationPayload,
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
+    pub(crate) form: Option<NodeId>,
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
@@ -2774,6 +2779,7 @@ impl World {
             opener,
             payload,
             referrer_policy,
+            form,
         } = intent;
         let (selected, source) = {
             let world = world_rc.borrow();
@@ -2790,7 +2796,7 @@ impl World {
             (selected, source)
         };
         if let Some(frame) = selected {
-            World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy);
+            World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy, form);
             return Some(OpenedNavigable::Frame(frame));
         }
         let services = world_rc.borrow().runtime.services.clone();
@@ -2837,6 +2843,7 @@ impl World {
         opener: crate::protocol::OpenerPolicy,
         payload: &crate::protocol::NavigationPayload,
         referrer_policy: Option<net::ReferrerPolicy>,
+        form: Option<NodeId>,
     ) {
         let Some(url) = url else {
             return;
@@ -2848,6 +2855,7 @@ impl World {
         navigation.method.clone_from(&payload.method);
         navigation.body.clone_from(&payload.body);
         navigation.content_type.clone_from(&payload.content_type);
+        navigation.planned_by = form;
         if opener == crate::protocol::OpenerPolicy::NoReferrer {
             navigation = navigation.without_referrer();
         }
@@ -2897,7 +2905,7 @@ impl World {
             return None;
         };
         (host.auxiliary)(world_rc, frame, opener);
-        World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy);
+        World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy, None);
         Some(frame)
     }
 
@@ -3460,6 +3468,15 @@ impl World {
             .state
             .frame_navigations
             .push(navigation);
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
+    pub(crate) fn cancel_planned_navigation(&mut self, form: NodeId) {
+        self.doc
+            .borrow_mut()
+            .state
+            .frame_navigations
+            .retain(|navigation| navigation.planned_by != Some(form));
     }
 
     pub(crate) fn take_frame_navigations(&mut self) -> Vec<FrameNavigation> {
