@@ -23,6 +23,7 @@ mod named;
 pub(super) mod offset;
 pub(super) mod scrolling;
 mod select_props;
+mod tables;
 mod zoom;
 
 pub(super) use core::{compare_node_position, insert_converted_node};
@@ -39,6 +40,7 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     media::install(ctx)?;
     super::geometry::install(ctx)?;
     html_elements::install(ctx)?;
+    tables::install(ctx)?;
     Ok(())
 }
 

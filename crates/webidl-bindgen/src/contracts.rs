@@ -1439,6 +1439,7 @@ fn lower_argument(
                     legacy_null_to_empty: false,
                     boolean_default: None,
                     ushort_default: None,
+                    long_default: None,
                     union_default: None,
                 },
                 parameter: quote! { Vec<#element> },
@@ -1479,7 +1480,13 @@ fn lower_argument(
         .default
         .as_ref()
         .filter(|_| matches!(type_, ReturnType::UnsignedShort))
-        .map(parse_ushort_default)
+        .map(integer_default::<u16>)
+        .transpose()?;
+    let long_default = argument
+        .default
+        .as_ref()
+        .filter(|_| matches!(type_, ReturnType::Long))
+        .map(integer_default::<i32>)
         .transpose()?;
     let parameter = argument_parameter(&type_, arity, boolean_default)?;
     let union_default = union_default(&type_, argument)?;
@@ -1494,6 +1501,7 @@ fn lower_argument(
             legacy_null_to_empty,
             boolean_default,
             ushort_default,
+            long_default,
             union_default,
         },
         parameter,
@@ -1522,7 +1530,7 @@ fn validate_argument_optionality(
         {
             Ok(())
         }
-        (ReturnType::UnsignedShort, true, Some(default))
+        (ReturnType::UnsignedShort | ReturnType::Long, true, Some(default))
             if matches!(default.value, DefaultValue::Integer(_)) =>
         {
             Ok(())
@@ -1556,18 +1564,13 @@ fn validate_argument_optionality(
     }
 }
 
-fn parse_ushort_default(default: &weedle::common::Default<'_>) -> Result<u16, Error> {
-    let DefaultValue::Integer(lit) = &default.value else {
-        return Err(Error("unsigned short default must be an integer".into()));
+// https://webidl.spec.whatwg.org/#dfn-optional-argument-default-value
+fn integer_default<T: TryFrom<i128>>(default: &weedle::common::Default<'_>) -> Result<T, Error> {
+    let DefaultValue::Integer(literal) = &default.value else {
+        return Err(Error("integer argument default must be an integer".into()));
     };
-    let parsed = match lit {
-        weedle::literal::IntegerLit::Dec(dec) => dec.0.parse::<u16>(),
-        weedle::literal::IntegerLit::Hex(hex) => {
-            u16::from_str_radix(hex.0.trim_start_matches("0x").trim_start_matches("0X"), 16)
-        }
-        weedle::literal::IntegerLit::Oct(oct) => u16::from_str_radix(oct.0, 8),
-    };
-    parsed.map_err(|_| Error("unsigned short default out of range".into()))
+    T::try_from(model::integer_literal(literal)?)
+        .map_err(|_| Error("integer argument default is out of range".into()))
 }
 
 fn union_default(

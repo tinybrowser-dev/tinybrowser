@@ -10,7 +10,7 @@ use weedle::interface::InterfaceMember;
 
 use crate::contracts::native_type;
 use crate::database::Database;
-use crate::model::ReturnType;
+use crate::model::{ReturnType, integer_literal};
 use crate::{Error, Javascript, Source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -643,7 +643,7 @@ fn default_literal(
                 | ReturnType::Long
                 | ReturnType::Double
                 | ReturnType::RestrictedDouble,
-            ) => integer_default(default)?,
+            ) => integer_literal(default)?.to_string(),
             _ => {
                 return Err(Error(
                     "JS integer defaults require numeric arguments".into(),
@@ -665,36 +665,6 @@ fn default_literal(
         }
     };
     Ok(literal)
-}
-
-fn integer_default(default: &weedle::literal::IntegerLit<'_>) -> Result<String, Error> {
-    use weedle::literal::IntegerLit;
-
-    let (text, radix) = match default {
-        IntegerLit::Dec(value) => (value.0, 10),
-        IntegerLit::Hex(value) => (value.0, 16),
-        IntegerLit::Oct(value) => (value.0, 8),
-    };
-    let text = text.trim();
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let digits = match radix {
-        16 => digits
-            .strip_prefix("0x")
-            .or_else(|| digits.strip_prefix("0X"))
-            .unwrap_or(digits),
-        8 => digits.strip_prefix('0').unwrap_or(digits),
-        _ => digits,
-    };
-    let magnitude = if digits.is_empty() {
-        0
-    } else {
-        i128::from_str_radix(digits, radix)
-            .map_err(|_| Error(format!("IDL integer default is out of range: {text}")))?
-    };
-    Ok(if negative { -magnitude } else { magnitude }.to_string())
 }
 
 fn input(

@@ -1,23 +1,18 @@
 use super::super::{
-    CollectionKind, WebIdlCodeUnits, collection_ids, document_base_url_string, dom_string,
-    fixup_focus_after_removal, host, live_collection, schedule_mutation_delivery,
-    set_attribute_sync, throw_dom, world, world_for_node,
+    WebIdlCodeUnits, document_base_url_string, dom_string, host, schedule_mutation_delivery,
+    set_attribute_sync, world, world_for_node,
 };
 
 use markup5ever::{LocalName, QualName};
 
 use rquickjs::{Ctx, Result, Value};
 
-use crate::dom::insertion::{
-    iframe_containers_in_subtrees, insert_parsed, replace_all_journaled, unlink_journaled,
-};
+use crate::dom::insertion::{insert_parsed, replace_all_journaled};
 use crate::dom::tree::{NodeId, attr, html_namespace};
 use crate::js::world::SameObject;
 
 use super::JsNode;
-use super::element::{
-    content_attr, reflect_clamped_ulong, reflect_cross_origin, reflect_ulong, set_cross_origin,
-};
+use super::element::{content_attr, reflect_cross_origin, reflect_ulong, set_cross_origin};
 
 include!(concat!(env!("OUT_DIR"), "/HTMLAnchorElement.rs"));
 include!(concat!(env!("OUT_DIR"), "/HTMLAreaElement.rs"));
@@ -35,12 +30,6 @@ include!(concat!(env!("OUT_DIR"), "/HTMLEmbedElement.rs"));
 include!(concat!(env!("OUT_DIR"), "/HTMLSourceElement.rs"));
 include!(concat!(env!("OUT_DIR"), "/HTMLTrackElement.rs"));
 include!(concat!(env!("OUT_DIR"), "/HTMLParamElement.rs"));
-include!(concat!(env!("OUT_DIR"), "/HTMLTableElement.rs"));
-include!(concat!(env!("OUT_DIR"), "/HTMLTableSectionElement.rs"));
-include!(concat!(env!("OUT_DIR"), "/HTMLTableRowElement.rs"));
-include!(concat!(env!("OUT_DIR"), "/HTMLTableCellElement.rs"));
-include!(concat!(env!("OUT_DIR"), "/HTMLTableColElement.rs"));
-include!(concat!(env!("OUT_DIR"), "/HTMLTableCaptionElement.rs"));
 include!(concat!(env!("OUT_DIR"), "/HTMLBRElement.rs"));
 include!(concat!(env!("OUT_DIR"), "/HTMLBodyElement.rs"));
 include!(concat!(env!("OUT_DIR"), "/HTMLDataElement.rs"));
@@ -110,58 +99,6 @@ impl<'js> html_pre_element_generated::HTMLPreElement<'js> for JsNode {
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-pre-width
     fn set_width(&self, ctx: &Ctx<'js>, value: i32) -> Result<()> {
         set_attribute_sync(ctx, self.handle.get().0, "width", &value.to_string())
-    }
-}
-
-impl<'js> html_table_cell_element_generated::HTMLTableCellElement<'js> for JsNode {
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-colspan
-    fn get_col_span(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        Ok(usize::try_from(reflect_clamped_ulong(
-            content_attr(ctx, self.handle.get().0, "colspan").as_deref(),
-            1,
-            1,
-            1000,
-        ))
-        .unwrap_or(usize::MAX))
-    }
-
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-colspan
-    fn set_col_span(&self, ctx: &Ctx<'js>, value: u32) -> Result<()> {
-        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "colspan", value, 1)
-    }
-
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-rowspan
-    fn get_row_span(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        Ok(usize::try_from(reflect_clamped_ulong(
-            content_attr(ctx, self.handle.get().0, "rowspan").as_deref(),
-            1,
-            0,
-            65534,
-        ))
-        .unwrap_or(usize::MAX))
-    }
-
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-rowspan
-    fn set_row_span(&self, ctx: &Ctx<'js>, value: u32) -> Result<()> {
-        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "rowspan", value, 1)
-    }
-}
-
-impl<'js> html_table_col_element_generated::HTMLTableColElement<'js> for JsNode {
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-col-span
-    fn get_span(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        Ok(usize::try_from(reflect_clamped_ulong(
-            content_attr(ctx, self.handle.get().0, "span").as_deref(),
-            1,
-            1,
-            1000,
-        ))
-        .unwrap_or(usize::MAX))
-    }
-
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-col-span
-    fn set_span(&self, ctx: &Ctx<'js>, value: u32) -> Result<()> {
-        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "span", value, 1)
     }
 }
 
@@ -379,57 +316,6 @@ impl<'js> html_object_element_generated::HTMLObjectElement<'js> for JsNode {
     }
 }
 
-impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-table-tbodies
-    fn get_t_bodies(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        live_collection(
-            ctx,
-            self.handle.get().0,
-            CollectionKind::TableBodies,
-            Some("HTMLCollection"),
-        )
-    }
-
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-table-rows
-    fn get_rows(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        live_collection(
-            ctx,
-            self.handle.get().0,
-            CollectionKind::TableRows,
-            Some("HTMLCollection"),
-        )
-    }
-
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-table-deleterow
-    fn delete_row(&self, ctx: Ctx<'js>, index: i32) -> Result<()> {
-        delete_table_row(&ctx, self.handle.get().0, index)
-    }
-}
-
-impl<'js> html_table_section_element_generated::HTMLTableSectionElement<'js> for JsNode {
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-tbody-rows
-    fn get_rows(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        live_collection(
-            ctx,
-            self.handle.get().0,
-            CollectionKind::TableSectionRows,
-            Some("HTMLCollection"),
-        )
-    }
-}
-
-impl<'js> html_table_row_element_generated::HTMLTableRowElement<'js> for JsNode {
-    // https://html.spec.whatwg.org/multipage/tables.html#dom-tr-cells
-    fn get_cells(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        live_collection(
-            ctx,
-            self.handle.get().0,
-            CollectionKind::TableRowCells,
-            Some("HTMLCollection"),
-        )
-    }
-}
-
 impl JsNode {
     // https://dom.spec.whatwg.org/#dom-document-title
     pub(super) fn title<'js>(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
@@ -612,42 +498,6 @@ fn document_head_element(parsed: &crate::Parsed, document_element: NodeId) -> Op
             node,
         })
 }
-// https://html.spec.whatwg.org/multipage/tables.html#dom-table-deleterow
-pub(super) fn delete_table_row(ctx: &Ctx<'_>, table: NodeId, index: i32) -> Result<()> {
-    let rows = collection_ids(ctx, table, &CollectionKind::TableRows)?;
-    let length = i32::try_from(rows.len()).unwrap_or(i32::MAX);
-    if index < -1 || index >= length {
-        return Err(throw_dom(
-            ctx,
-            "IndexSizeError",
-            "row index is out of range",
-        ));
-    }
-    if index == -1 && rows.is_empty() {
-        return Ok(());
-    }
-    let slot = if index == -1 {
-        rows.len() - 1
-    } else {
-        usize::try_from(index).unwrap_or(0)
-    };
-    let Some(&row) = rows.get(slot) else {
-        return Ok(());
-    };
-    let world = world(ctx)?;
-    let world = world.borrow();
-    let Some(mut parsed) = world.document_mut(row) else {
-        return Ok(());
-    };
-    let iframes = iframe_containers_in_subtrees(&parsed, &[row]);
-    unlink_journaled(&mut parsed, row);
-    drop(parsed);
-    world.destroy_child_navigables(&iframes);
-    drop(world);
-    fixup_focus_after_removal(ctx, row)?;
-    schedule_mutation_delivery(ctx)
-}
-
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     html_anchor_element_generated::install(ctx)?;
     html_area_element_generated::install(ctx)?;
@@ -686,12 +536,6 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     html_source_element_generated::install(ctx)?;
     html_span_element_generated::install(ctx)?;
     html_style_element_generated::install(ctx)?;
-    html_table_caption_element_generated::install(ctx)?;
-    html_table_cell_element_generated::install(ctx)?;
-    html_table_col_element_generated::install(ctx)?;
-    html_table_element_generated::install(ctx)?;
-    html_table_row_element_generated::install(ctx)?;
-    html_table_section_element_generated::install(ctx)?;
     html_time_element_generated::install(ctx)?;
     html_title_element_generated::install(ctx)?;
     html_track_element_generated::install(ctx)?;

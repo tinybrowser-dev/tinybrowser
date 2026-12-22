@@ -111,6 +111,7 @@ pub(crate) struct OperationArgument {
     pub(crate) legacy_null_to_empty: bool,
     pub(crate) boolean_default: Option<bool>,
     pub(crate) ushort_default: Option<u16>,
+    pub(crate) long_default: Option<i32>,
     pub(crate) union_default: Option<UnionDefault>,
 }
 
@@ -386,6 +387,35 @@ impl Enumeration {
         }
         Ok(Self { name, values })
     }
+}
+
+// https://webidl.spec.whatwg.org/#prod-integer
+pub(crate) fn integer_literal(literal: &IntegerLit<'_>) -> Result<i128, Error> {
+    let (text, radix) = match literal {
+        IntegerLit::Dec(value) => (value.0, 10),
+        IntegerLit::Hex(value) => (value.0, 16),
+        IntegerLit::Oct(value) => (value.0, 8),
+    };
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let digits = match radix {
+        16 => digits
+            .strip_prefix("0x")
+            .or_else(|| digits.strip_prefix("0X"))
+            .unwrap_or(digits),
+        8 => digits.strip_prefix('0').unwrap_or(digits),
+        _ => digits,
+    };
+    let magnitude = if digits.is_empty() {
+        0
+    } else {
+        i128::from_str_radix(digits, radix)
+            .map_err(|_| Error(format!("IDL integer literal is out of range: {text}")))?
+    };
+    Ok(if negative { -magnitude } else { magnitude })
 }
 
 fn is_unsigned_short(type_: IntegerType) -> bool {

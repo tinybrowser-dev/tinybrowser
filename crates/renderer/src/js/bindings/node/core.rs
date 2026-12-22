@@ -896,19 +896,25 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
         }
         drop(parsed);
         drop(world_ref);
-        notify_node_iterator_pre_remove(&ctx, self.handle.get().0)?;
-        let world_ref = world_rc.borrow();
-        let Some(mut parsed) = world_ref.document_mut(self.handle.get().0) else {
-            return Ok(());
-        };
-        let iframes = iframe_containers_in_subtrees(&parsed, &[self.handle.get().0]);
-        unlink_journaled(&mut parsed, self.handle.get().0);
-        drop(parsed);
-        world_ref.destroy_child_navigables(&iframes);
-        drop(world_ref);
-        fixup_focus_after_removal(&ctx, self.handle.get().0)?;
-        schedule_mutation_delivery(&ctx)
+        remove_tree_node(&ctx, self.handle.get().0)
     }
+}
+
+// https://dom.spec.whatwg.org/#concept-node-remove
+pub(super) fn remove_tree_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+    notify_node_iterator_pre_remove(ctx, node)?;
+    let owner = world_for_node(ctx, node)?;
+    let world = owner.borrow();
+    let Some(mut parsed) = world.document_mut(node) else {
+        return Err(Exception::throw_type(ctx, "no document"));
+    };
+    let iframes = iframe_containers_in_subtrees(&parsed, &[node]);
+    unlink_journaled(&mut parsed, node);
+    drop(parsed);
+    world.destroy_child_navigables(&iframes);
+    drop(world);
+    fixup_focus_after_removal(ctx, node)?;
+    schedule_mutation_delivery(ctx)
 }
 
 // https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps
@@ -1711,18 +1717,7 @@ impl JsNode {
         }
         drop(parsed);
         drop(world_ref);
-        notify_node_iterator_pre_remove(&ctx, child)?;
-        let world_ref = world_rc.borrow();
-        let Some(mut parsed) = world_ref.document_mut(self.handle.get().0) else {
-            return Err(Exception::throw_type(&ctx, "no document"));
-        };
-        let iframes = iframe_containers_in_subtrees(&parsed, &[child]);
-        unlink_journaled(&mut parsed, child);
-        drop(parsed);
-        world_ref.destroy_child_navigables(&iframes);
-        drop(world_ref);
-        fixup_focus_after_removal(&ctx, child)?;
-        schedule_mutation_delivery(&ctx)?;
+        remove_tree_node(&ctx, child)?;
         wrap_node(&ctx, child)
     }
 
