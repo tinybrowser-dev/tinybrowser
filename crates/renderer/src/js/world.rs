@@ -43,6 +43,8 @@ pub(crate) struct RealmRegistry {
     frames: HashMap<(u64, FrameId), Weak<RefCell<World>>>,
     windows: HashMap<crate::protocol::WindowId, Weak<RefCell<World>>>,
     next_engine: u64,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    navigating_engines: HashSet<u64>,
     wrappers: WrapperCache<NodeId>,
     same_object: WrapperCache<(NodeId, SameObject)>,
     frame_documents: HashMap<NodeId, NodeId>,
@@ -511,6 +513,13 @@ impl RealmRegistry {
     pub(crate) fn allocate_engine(&mut self) -> u64 {
         self.next_engine = self.next_engine.saturating_add(1);
         self.next_engine
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a script can navigate a window that another engine runs.
+    pub(crate) fn take_navigations_outside(&mut self, engine: u64) -> bool {
+        std::mem::take(&mut self.navigating_engines)
+            .into_iter()
+            .any(|navigating| navigating != engine)
     }
 
     pub(crate) fn insert_document(&mut self, id: u32, world: &Rc<RefCell<World>>) {
@@ -3440,6 +3449,11 @@ impl World {
         {
             world.borrow_mut().await_proxy_sets_replay();
         }
+        self.runtime
+            .registry
+            .borrow_mut()
+            .navigating_engines
+            .insert(self.runtime.engine_id);
         self.doc
             .borrow_mut()
             .state

@@ -2091,6 +2091,15 @@ impl Engine {
                     ran = true;
                     self.reconcile_frames();
                 }
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — end the slice so the other window starts its navigation before this page's next task.
+                if self
+                    .runtime
+                    .registry
+                    .borrow_mut()
+                    .take_navigations_outside(self.runtime.engine_id)
+                {
+                    return true;
+                }
                 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — end the slice so the host publishes the frame commit before the new document's scripts run.
                 if self
                     .frames
