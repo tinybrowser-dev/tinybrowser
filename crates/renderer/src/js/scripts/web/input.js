@@ -1,6 +1,6 @@
 // https://w3c.github.io/webdriver/#perform-actions
 (function() {
-  const { Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, WheelEvent, DataTransfer } = globalThis;
+  const { Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, WheelEvent, DataTransfer, StaticRange } = globalThis;
   const addEventListener = Node.prototype.addEventListener;
   const { atan, cos, sin, tan, round, abs, PI } = Math;
   const changeState = host.slots('input change state');
@@ -451,13 +451,44 @@
     selection.removeAllRanges();
     selection.addRange(range);
   };
+  const selectedRange = element => {
+    const view = (element.ownerDocument || document).defaultView;
+    const selection = view && typeof view.getSelection === 'function' ? view.getSelection() : null;
+    if (!selection || selection.rangeCount === 0) return null;
+    const range = selection.getRangeAt(0);
+    return element.contains(range.commonAncestorContainer) ? range : null;
+  };
+  const extendDeletion = (range, text, inputType) => {
+    if (!range.collapsed || text || range.startContainer.nodeType !== 3) return;
+    const textLen = range.startContainer.nodeValue ? range.startContainer.nodeValue.length : 0;
+    if (inputType === 'deleteContentBackward' && range.startOffset > 0) {
+      range.setStart(range.startContainer, range.startOffset - 1);
+    } else if (inputType === 'deleteContentForward' && range.endOffset < textLen) {
+      range.setEnd(range.endContainer, range.endOffset + 1);
+    }
+  };
+  const endOfContents = element => {
+    const range = (element.ownerDocument || document).createRange();
+    range.selectNodeContents(element);
+    range.collapse(false);
+    return range;
+  };
+  // https://w3c.github.io/input-events/#dom-inputevent-gettargetranges
+  const targetRange = (element, text, inputType) => {
+    const selected = selectedRange(element);
+    const range = selected === null ? endOfContents(element) : selected.cloneRange();
+    extendDeletion(range, text, inputType);
+    return new StaticRange(range);
+  };
   const replaceContentEditable = (element, text, inputType, data, dataTransfer = null) => {
     const owner = element.ownerDocument || document;
     const before = new InputEvent('beforeinput', {
       bubbles: true, cancelable: true, composed: true, inputType: inputType, data: data,
-      dataTransfer: dataTransfer,
+      dataTransfer: dataTransfer, targetRanges: [targetRange(element, text, inputType)],
     });
-    if (!fire(element, before)) return;
+    const proceed = fire(element, before);
+    host.__tbClearTargetRanges(before);
+    if (!proceed) return;
     const insertFragment = (range, value) => {
       const parts = value.split('\n');
       let last = null;
@@ -479,30 +510,13 @@
       }
       return last;
     };
-    const view = owner.defaultView;
-    const sel = view && typeof view.getSelection === 'function' ? view.getSelection() : null;
-    if (sel && sel.rangeCount > 0) {
-      const range = sel.getRangeAt(0);
-      if (element.contains(range.commonAncestorContainer)) {
-        if (range.collapsed && !text && range.startContainer.nodeType === 3) {
-          const textLen = range.startContainer.nodeValue ? range.startContainer.nodeValue.length : 0;
-          if (inputType === 'deleteContentBackward' && range.startOffset > 0) {
-            range.setStart(range.startContainer, range.startOffset - 1);
-          } else if (inputType === 'deleteContentForward' && range.endOffset < textLen) {
-            range.setEnd(range.endContainer, range.endOffset + 1);
-          }
-        }
-        range.deleteContents();
-        if (text) insertFragment(range, text);
-        fireInput(element, inputType, data, dataTransfer);
-        return;
-      }
-    }
-    if (text) {
-      const range = owner.createRange();
-      range.selectNodeContents(element);
-      range.collapse(false);
-      insertFragment(range, text);
+    const range = selectedRange(element);
+    if (range !== null) {
+      extendDeletion(range, text, inputType);
+      range.deleteContents();
+      if (text) insertFragment(range, text);
+    } else if (text) {
+      insertFragment(endOfContents(element), text);
     }
     fireInput(element, inputType, data, dataTransfer);
   };
