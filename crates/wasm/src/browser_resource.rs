@@ -246,7 +246,7 @@ impl GuestBrowser for BrowserResource {
             Arc::new(|request: browser::PromptRequest| runtime::host_prompt(&request));
         let browser = Browser::new(BrowserOptions {
             config,
-            persistence: ProfilePersistence::Memory,
+            persistence: ProfilePersistence::memory(),
             transport: transport_config,
             carrier: Arc::new(EmbeddedCarrier::new().with_prompt_handler(prompt)),
             permission_request: None,

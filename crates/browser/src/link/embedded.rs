@@ -23,15 +23,7 @@ use crate::wire::{
 // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — UA-defined: each embedded renderer is one OS thread with its own event loop and stack, so the cap bounds the stack and event-loop state the embedded carrier reserves.
 const EMBEDDED_RENDERER_LIMIT: usize = 8;
 
-// https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
-#[cfg(target_family = "wasm")]
-const RENDERER_WORKER_HOSTING: renderer::WorkerHosting = renderer::WorkerHosting::Cooperative;
-#[cfg(not(target_family = "wasm"))]
-const RENDERER_WORKER_HOSTING: renderer::WorkerHosting = renderer::WorkerHosting::Threads;
-
 // https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — a page runs the same Rust DOM and layout code on an embedded renderer thread as in the renderer process, whose main thread gets the platform default stack, so this thread reserves the same amount: deep document walks and serializations recurse past a smaller one.
-#[cfg(not(target_family = "wasm"))]
 const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct EmbeddedCarrier {
@@ -100,60 +92,24 @@ impl RendererCarrier for EmbeddedCarrier {
             let (services, services_rx) = tokio::sync::oneshot::channel();
             let stop = Arc::new(Stop::new());
             // https://fetch.spec.whatwg.org/#concept-stream — a renderer reads a body synchronously, so native gives it its own thread while the browser keeps streaming.
-            #[cfg(target_family = "wasm")]
-            let task = rt::spawn_local(
-                Drive {
-                    inbox: to_renderer_rx,
-                    from_renderer: from_renderer_tx,
-                    services: services_rx,
-                    stop,
-                    wake: Arc::new(Notify::new()),
-                    kill,
-                    broken,
-                    turn_budget,
-                    expose_gc,
-                }
-                .run(),
-            );
-            #[cfg(not(target_family = "wasm"))]
-            let task = {
-                let (exited, exit) = tokio::sync::oneshot::channel();
-                std::thread::Builder::new()
-                    .name("tinybrowser-renderer".to_owned())
-                    .stack_size(EMBEDDED_RENDERER_STACK_BYTES)
-                    .spawn(move || {
-                        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                        else {
-                            let _ = broken.send(true);
-                            let _ = exited.send(());
-                            return;
-                        };
-                        let local = tokio::task::LocalSet::new();
-                        runtime.block_on(
-                            local.run_until(
-                                Drive {
-                                    inbox: to_renderer_rx,
-                                    from_renderer: from_renderer_tx,
-                                    services: services_rx,
-                                    stop,
-                                    wake: Arc::new(Notify::new()),
-                                    kill,
-                                    broken,
-                                    turn_budget,
-                                    expose_gc,
-                                }
-                                .run(),
-                            ),
-                        );
-                        let _ = exited.send(());
-                    })
-                    .map_err(io::Error::other)?;
-                rt::spawn(async move {
-                    let _ = exit.await;
-                })
-            };
+            let task = rt::spawn_event_loop(
+                "tinybrowser-renderer",
+                EMBEDDED_RENDERER_STACK_BYTES,
+                move || {
+                    Drive {
+                        inbox: to_renderer_rx,
+                        from_renderer: from_renderer_tx,
+                        services: services_rx,
+                        stop,
+                        wake: Arc::new(Notify::new()),
+                        kill,
+                        broken,
+                        turn_budget,
+                        expose_gc,
+                    }
+                    .run()
+                },
+            )?;
             Ok(RendererLink {
                 to_renderer,
                 from_renderer,
@@ -177,8 +133,7 @@ struct ClientInner {
     services: Arc<dyn SyncServiceHost>,
     pending: SyncMutex<HashMap<RequestId, Pending>>,
     next: AtomicU64,
-    #[cfg(not(target_family = "wasm"))]
-    session_thread: std::thread::ThreadId,
+    session_loop: rt::EventLoopId,
 }
 
 impl ClientInner {
@@ -279,39 +234,13 @@ impl HostClient for EmbeddedClient {
 
     // https://fetch.spec.whatwg.org/#synchronous-flag — the session thread routes dial replies to their completions, so a network blocking dial issued on it can never be settled and fails now instead of waiting out the deadline; a worker thread blocks on its own completion while the session thread keeps routing.
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a module worker's blocking import is served from it without a network round trip.
-    #[cfg(target_family = "wasm")]
-    fn dial_blocking(
-        &self,
-        assignment: RendererAssignmentId,
-        request: DialRequest,
-        _timeout: std::time::Duration,
-    ) -> Result<renderer::DialOutcome, DialFailure> {
-        if request.url.scheme() != crate::extension::EXTENSION_SCHEME {
-            return Err(DialFailure::Connect);
-        }
-        match self.inner.services.call(
-            assignment,
-            ServiceCall::Network(NetworkCall::Dial(network::Dial(Box::new(request)))),
-        ) {
-            Some(payload) => match payload.decode::<network::Dial>() {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(_)) => Err(DialFailure::Cancelled),
-                Err(_) => Err(DialFailure::Connect),
-            },
-            None => Err(DialFailure::Connect),
-        }
-    }
-
-    // https://fetch.spec.whatwg.org/#synchronous-flag — the session thread routes dial replies to their completions, so a network blocking dial issued on it can never be settled and fails now instead of waiting out the deadline; a worker thread blocks on its own completion while the session thread keeps routing.
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a module worker's blocking import is served from it without a network round trip.
-    #[cfg(not(target_family = "wasm"))]
     fn dial_blocking(
         &self,
         assignment: RendererAssignmentId,
         request: DialRequest,
         timeout: std::time::Duration,
     ) -> Result<renderer::DialOutcome, DialFailure> {
-        if std::thread::current().id() == self.inner.session_thread {
+        if rt::EventLoopId::current() == self.inner.session_loop {
             if request.url.scheme() != crate::extension::EXTENSION_SCHEME {
                 return Err(DialFailure::Connect);
             }
@@ -327,15 +256,9 @@ impl HostClient for EmbeddedClient {
                 None => Err(DialFailure::Connect),
             };
         }
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let cancel = self.start_dial(
-            assignment,
-            request,
-            Box::new(move |outcome| {
-                let _ = send.send(outcome);
-            }),
-        );
-        if let Ok(outcome) = receive.recv_timeout(timeout) {
+        let (reply, receiver) = rt::blocking_reply();
+        let cancel = self.start_dial(assignment, request, Box::new(reply));
+        if let Some(outcome) = receiver.wait(timeout) {
             outcome
         } else {
             cancel();
@@ -380,8 +303,7 @@ impl Drive {
                 services,
                 pending: SyncMutex::new(HashMap::new()),
                 next: AtomicU64::new(1),
-                #[cfg(not(target_family = "wasm"))]
-                session_thread: std::thread::current().id(),
+                session_loop: rt::EventLoopId::current(),
             }),
             expose_gc,
         });
@@ -389,7 +311,7 @@ impl Drive {
             Arc::clone(&stop),
             Arc::clone(&wake),
             Arc::clone(&client) as Arc<dyn HostClient>,
-            RENDERER_WORKER_HOSTING,
+            renderer::WorkerHosting::PLATFORM,
         )
         .with_turn_budget(turn_budget);
         let mut out = |message| from_renderer.try_send(message, Queue::Data).is_ok();
@@ -557,7 +479,7 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
+            persistence: ProfilePersistence::memory(),
             transport: transport(),
             carrier,
             permission_request: None,
@@ -862,7 +784,7 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
+            persistence: ProfilePersistence::memory(),
             transport: TransportConfig::Custom(Arc::new(|| {
                 Arc::new(WorkerScriptTransport) as Arc<dyn net::Transport>
             })),
@@ -1390,7 +1312,7 @@ mod tests {
                 service_worker_idle_timeout: idle_timeout,
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
+            persistence: ProfilePersistence::memory(),
             transport: TransportConfig::Custom(Arc::new(move || {
                 Arc::new(ServiceWorkerTransport {
                     script_fetches: Arc::clone(&script_fetches),

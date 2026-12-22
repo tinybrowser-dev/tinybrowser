@@ -1,6 +1,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub(in crate::download) const CAN_SAVE_FILES: bool = false;
+
 // https://w3c.github.io/webdriver-bidi/#get-download-behavior — UA-defined: an embedder without a file system has no default folder, so its downloads are canceled.
 pub(in crate::download) fn default_folder() -> Option<PathBuf> {
     None

@@ -3144,8 +3144,8 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
-            transport: TransportConfig::Native(net::NativeOptions::default()),
+            persistence: ProfilePersistence::memory(),
+            transport: TransportConfig::native(net::NativeOptions::default()),
             carrier: Arc::new(browser::EmbeddedCarrier::new()),
             permission_request: None,
             extension_test: false,

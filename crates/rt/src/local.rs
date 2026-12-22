@@ -5,6 +5,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -408,6 +409,70 @@ pub fn block_on<F: Future>(future: F) -> Result<F::Output, BlockOnError> {
         }
     }
     Err(BlockOnError::RoundsExhausted)
+}
+
+#[must_use]
+pub const fn process_id() -> u32 {
+    0
+}
+
+pub async fn run_blocking<T, F>(work: F) -> Result<T, JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    std::future::ready(Ok(work())).await
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop — one thread runs every event loop here, so it takes turns with the caller.
+pub fn spawn_event_loop<F, Fut>(
+    _name: &str,
+    _stack_bytes: usize,
+    event_loop: F,
+) -> io::Result<JoinHandle<()>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    Ok(spawn_local(event_loop()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventLoopId;
+
+impl EventLoopId {
+    #[must_use]
+    pub const fn current() -> Self {
+        Self
+    }
+}
+
+pub struct BlockingReceiver<T>(Arc<SyncMutex<Option<T>>>);
+
+pub fn blocking_reply<T: Send + 'static>() -> (impl FnOnce(T) + Send + 'static, BlockingReceiver<T>)
+{
+    let slot = Arc::new(SyncMutex::new(None));
+    let receiver = BlockingReceiver(Arc::clone(&slot));
+    (move |value| *slot.lock() = Some(value), receiver)
+}
+
+impl<T> BlockingReceiver<T> {
+    // https://fetch.spec.whatwg.org/#synchronous-flag — the only thread cannot wait for itself, so a reply that has not arrived yet never will.
+    #[must_use]
+    pub fn wait(self, _limit: Duration) -> Option<T> {
+        self.0.lock().take()
+    }
+}
+
+pub fn block_on_until<F: Future>(
+    future: F,
+    _deadline: Option<Instant>,
+    cancelled: impl Fn() -> bool,
+) -> Option<F::Output> {
+    if cancelled() {
+        return None;
+    }
+    block_on(future).ok()
 }
 
 #[must_use]

@@ -21,12 +21,8 @@ use crate::context::{
 };
 use crate::intercept::NetworkBroker;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
-use crate::network::TransportConfig;
+use crate::network::{TransportConfig, TransportOverrides, UnsupportedTransportOption};
 use crate::profile::ProfilePersistence;
-#[cfg(not(target_family = "wasm"))]
-#[cfg(not(target_family = "wasm"))]
-use crate::profile::disk::ProfileStore;
-use crate::profile::store::{MemoryProfileStorage, ProfileStorage};
 use crate::prompt::PromptBroker;
 use crate::storage::{
     OriginStorage, StorageState, changed_origins, group_origin_rows, origin_storage_rows,
@@ -106,20 +102,6 @@ impl fmt::Debug for BrowserOptions {
             .field("config", &self.config)
             .field("persistence", &self.persistence)
             .finish_non_exhaustive()
-    }
-}
-
-fn open_profile_storage(
-    options: &BrowserOptions,
-) -> Result<Arc<dyn ProfileStorage>, BrowserOpenError> {
-    match &options.persistence {
-        #[cfg(not(target_family = "wasm"))]
-        ProfilePersistence::File { data_home } => {
-            let store = ProfileStore::open_in(data_home, &options.config.profile)
-                .map_err(BrowserOpenError::Profile)?;
-            Ok(Arc::new(store))
-        }
-        ProfilePersistence::Memory => Ok(Arc::new(MemoryProfileStorage)),
     }
 }
 
@@ -245,7 +227,10 @@ impl Browser {
         if !rt::available() {
             return Err(BrowserOpenError::RuntimeUnavailable);
         }
-        let store = open_profile_storage(&options)?;
+        let store = options
+            .persistence
+            .open(&options.config.profile)
+            .map_err(BrowserOpenError::Profile)?;
         let transport = options.transport.clone();
         let carrier = Arc::clone(&options.carrier);
         let renderer_call_policy = options.config.renderer_call_policy;
@@ -1120,13 +1105,10 @@ impl BrowserHandle {
         options: UserContextOptions,
     ) -> Result<UserContextId, BrowserError> {
         let options = resolve_user_context_options(options)?;
-        if !self
-            .services
+        self.services
             .context
-            .supports_user_context_options(&options)
-        {
-            return Err(BrowserError::UnsupportedUserContextOption);
-        }
+            .check_user_context_options(&options)
+            .map_err(BrowserError::UnsupportedUserContextOption)?;
         self.call(|reply| Command::CreateUserContext {
             options: Box::new(options),
             reply,
@@ -1649,8 +1631,10 @@ fn resolve_user_context_options(
     Ok(ResolvedUserContextOptions {
         identity: options.identity,
         time_zone,
-        accept_insecure_certs: options.accept_insecure_certs,
-        proxy: options.proxy,
+        transport: TransportOverrides {
+            accept_insecure_certs: options.accept_insecure_certs,
+            proxy: options.proxy,
+        },
         prompt_behavior: options.prompt_behavior,
     })
 }
@@ -1725,7 +1709,7 @@ pub enum BrowserError {
     TabIdExhausted,
     TooManyTabs,
     InvalidTimeZone,
-    UnsupportedUserContextOption,
+    UnsupportedUserContextOption(UnsupportedTransportOption),
     OffscreenExists,
     UnknownDownload,
     Stopped,
@@ -1744,9 +1728,7 @@ impl fmt::Display for BrowserError {
             Self::TabIdExhausted => formatter.write_str("tab identity space exhausted"),
             Self::TooManyTabs => formatter.write_str("script-created tab limit reached"),
             Self::InvalidTimeZone => formatter.write_str("invalid time zone identifier"),
-            Self::UnsupportedUserContextOption => {
-                formatter.write_str("user context option is not supported by the transport")
-            }
+            Self::UnsupportedUserContextOption(option) => write!(formatter, "{option}"),
             Self::UnknownDownload => formatter.write_str("unknown or finished download"),
             Self::Stopped => formatter.write_str("browser stopped"),
             Self::OffscreenExists => formatter.write_str("an offscreen document already exists"),
@@ -1823,7 +1805,7 @@ mod tests {
     use crate::config::BrowserConfig;
     use crate::intercept::NetworkBroker;
     use crate::link::RendererCallPolicy;
-    use crate::network::TransportConfig;
+    use crate::network::{TransportConfig, UnsupportedTransportOption};
     use crate::profile::store::MemoryProfileStorage;
     use crate::profile::{Profile, ProfilePersistence};
     use crate::prompt::PromptBroker;
@@ -1834,7 +1816,7 @@ mod tests {
             BrowserContext::open(
                 Arc::new(MemoryProfileStorage),
                 net::AgentOptions::default(),
-                TransportConfig::Native(net::NativeOptions::default()),
+                TransportConfig::native(net::NativeOptions::default()),
                 Arc::new(NetworkBroker::new()),
                 crate::context::ExtensionOptions {
                     permission_request: None,
@@ -2185,9 +2167,9 @@ mod tests {
                 ..BrowserConfig::default()
             },
 
-            persistence: ProfilePersistence::Memory,
+            persistence: ProfilePersistence::memory(),
 
-            transport: TransportConfig::Native(net::NativeOptions::default()),
+            transport: TransportConfig::native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
             extension_test: false,
@@ -2216,10 +2198,8 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::File {
-                data_home: data_home.to_path_buf(),
-            },
-            transport: TransportConfig::Native(net::NativeOptions::default()),
+            persistence: ProfilePersistence::directory(data_home.to_path_buf()),
+            transport: TransportConfig::native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
             extension_test: false,
@@ -2270,7 +2250,7 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
+            persistence: ProfilePersistence::memory(),
             transport: TransportConfig::Custom(Arc::new(|| {
                 net::native_transport(&net::NativeOptions::default())
             })),
@@ -2288,25 +2268,33 @@ mod tests {
             .await;
         assert!(matches!(
             rejected,
-            Err(BrowserError::UnsupportedUserContextOption)
+            Err(BrowserError::UnsupportedUserContextOption(
+                UnsupportedTransportOption::AcceptInsecureCerts
+            ))
         ));
         let proxy = handle
             .create_user_context_with(UserContextOptions {
-                proxy: Some(net::ProxyRules::default()),
+                proxy: Some(net::ProxyRules {
+                    http: Some("http://127.0.0.1:1".parse().expect("proxy")),
+                    ..net::ProxyRules::default()
+                }),
                 ..UserContextOptions::default()
             })
             .await;
         assert!(matches!(
             proxy,
-            Err(BrowserError::UnsupportedUserContextOption)
+            Err(BrowserError::UnsupportedUserContextOption(
+                UnsupportedTransportOption::Proxy
+            ))
         ));
         handle
             .create_user_context_with(UserContextOptions {
                 accept_insecure_certs: Some(false),
+                proxy: Some(net::ProxyRules::default()),
                 ..UserContextOptions::default()
             })
             .await
-            .expect("a transport validates certificates by default");
+            .expect("a transport validates certificates and connects directly by default");
         assert_eq!(
             handle.user_contexts().expect("contexts").len(),
             2,

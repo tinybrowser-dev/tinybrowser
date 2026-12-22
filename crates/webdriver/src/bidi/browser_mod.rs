@@ -16,7 +16,6 @@ use browser::{
     PromptBehavior, PromptBehaviorMap, UserContextId, UserContextOptions, Window, WindowBounds,
     WindowId, WindowState, WindowStateRequest,
 };
-#[cfg(not(target_family = "wasm"))]
 use browser::{Proxy, ProxyRules, SocksProxy, SocksVersion};
 
 use crate::bidi::BidiState;
@@ -62,8 +61,6 @@ pub(crate) async fn create_user_context(
 ) -> BidiResult<CreateUserContextResult> {
     if let Some(proxy) = &params.proxy {
         validate_proxy(proxy)?;
-        #[cfg(target_family = "wasm")]
-        wasm_proxy(proxy)?;
     }
     let prompt_behavior = params
         .unhandled_prompt_behavior
@@ -72,17 +69,13 @@ pub(crate) async fn create_user_context(
     let options = UserContextOptions {
         accept_insecure_certs: params.accept_insecure_certs,
         prompt_behavior,
-        ..UserContextOptions::default()
-    };
-    #[cfg(not(target_family = "wasm"))]
-    let options = UserContextOptions {
         proxy: params
             .proxy
             .as_ref()
             .map(proxy_rules)
             .transpose()?
             .flatten(),
-        ..options
+        ..UserContextOptions::default()
     };
     let id = state
         .browser
@@ -97,7 +90,7 @@ pub(crate) async fn create_user_context(
 
 fn user_context_error(error: browser::BrowserError) -> BidiError {
     match error {
-        browser::BrowserError::UnsupportedUserContextOption => {
+        browser::BrowserError::UnsupportedUserContextOption(_) => {
             BidiError::unsupported_operation(error.to_string())
         }
         browser::BrowserError::UnknownTab
@@ -174,23 +167,8 @@ fn validate_proxy(proxy: &ProxyConfiguration) -> Result<(), BidiError> {
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-#[cfg(target_family = "wasm")]
-fn wasm_proxy(proxy: &ProxyConfiguration) -> Result<(), BidiError> {
-    match proxy {
-        ProxyConfiguration::SystemProxyConfiguration(_)
-        | ProxyConfiguration::DirectProxyConfiguration(_) => Ok(()),
-        ProxyConfiguration::AutodetectProxyConfiguration(_)
-        | ProxyConfiguration::ManualProxyConfiguration(_)
-        | ProxyConfiguration::PacProxyConfiguration(_) => Err(BidiError::unsupported_operation(
-            "this build cannot configure a proxy per user context",
-        )),
-    }
-}
-
 // https://w3c.github.io/webdriver/#proxy
 // https://w3c.github.io/webdriver-bidi/#type-session-ProxyConfiguration — None keeps the browser's own proxy settings.
-#[cfg(not(target_family = "wasm"))]
 fn proxy_rules(proxy: &ProxyConfiguration) -> Result<Option<ProxyRules>, BidiError> {
     match proxy {
         ProxyConfiguration::SystemProxyConfiguration(_) => Ok(None),
@@ -392,8 +370,10 @@ pub(crate) async fn set_download_behavior(
         params.user_contexts.as_ref(),
     )
     .await?;
-    #[cfg(target_family = "wasm")]
-    if matches!(behavior, Some(browser::DownloadBehavior::Allowed { .. })) {
+    if behavior
+        .as_ref()
+        .is_some_and(|behavior| !behavior.is_supported())
+    {
         return Err(BidiError::unsupported_operation(
             "this build cannot save downloads: downloadBehavior \"allowed\" needs a filesystem",
         ));

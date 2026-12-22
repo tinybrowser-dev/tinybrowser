@@ -10,17 +10,9 @@ pub(crate) async fn persist(
     local_storage: Arc<StorageAreas>,
     indexed_db: Arc<StorageAreas>,
 ) -> io::Result<()> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        tokio::task::spawn_blocking(move || save(&*store, &cookies, &local_storage, &indexed_db))
-            .await
-            .map_err(io::Error::other)??;
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        save(&*store, &cookies, &local_storage, &indexed_db)?;
-    }
-    Ok(())
+    rt::run_blocking(move || save(&*store, &cookies, &local_storage, &indexed_db))
+        .await
+        .map_err(io::Error::other)?
 }
 
 fn save(

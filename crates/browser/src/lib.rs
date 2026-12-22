@@ -6,8 +6,6 @@ mod automation;
 mod broadcast;
 mod browser;
 mod carrier;
-#[cfg(not(target_family = "wasm"))]
-pub mod child;
 mod config;
 mod context;
 mod download;
@@ -19,10 +17,10 @@ mod history;
 mod intercept;
 mod link;
 mod manager;
+#[cfg(not(target_family = "wasm"))]
+mod native;
 mod navigable;
 mod network;
-#[cfg(not(target_family = "wasm"))]
-pub mod private_fs;
 mod profile;
 mod prompt;
 mod renderer_session;
@@ -62,12 +60,6 @@ pub use download::{
     DownloadProgress,
 };
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};
-#[cfg(not(target_family = "wasm"))]
-pub use extension::ExtensionProfile;
-#[cfg(not(target_family = "wasm"))]
-pub use extension::extension_requirements;
-#[cfg(not(target_family = "wasm"))]
-pub use extension::read_unpacked_extension;
 pub use extension::{
     DYNAMIC_RULESET_ID, DebuggerSink, DebuggerTransport, DnrApiError, ExtensionActionClick,
     ExtensionActionError, ExtensionActionResult, ExtensionActionView, ExtensionInstallError,
@@ -88,13 +80,14 @@ pub use intercept::{
     wildcard_matches,
 };
 pub use link::embedded::EmbeddedCarrier;
-#[cfg(not(target_family = "wasm"))]
-pub use link::process::{ProcessCarrier, ProcessCarrierOptions};
 pub use link::{DEFAULT_RENDERER_REQUEST_TIMEOUT, RendererCallPolicy, ZeroRendererRequestTimeout};
 pub use manager::{RendererState, SpawnError};
-pub use navigable::NavigableUrl;
 #[cfg(not(target_family = "wasm"))]
-pub use net::NativeOptions;
+pub use native::{
+    ExtensionProfile, NativeOptions, ProcessCarrier, ProcessCarrierOptions, child,
+    extension_requirements, private_fs, read_unpacked_extension,
+};
+pub use navigable::NavigableUrl;
 pub use net::{
     Agent, AgentOptions, Brand, Cookie, CookieDomain, CookieFilter, DirectCookie, Identity,
     IdentitySpec, InvalidIdentity, LanguageTag, SameSite, Site, UserAgent, ValidIdentity,
@@ -103,7 +96,10 @@ pub use net::{
     InvalidCa, InvalidProxy, InvalidResolveRule, Proxy, ProxyConfig, ProxyRules, ResolveRule,
     SocksProxy, SocksVersion, TrustedCa,
 };
-pub use network::{TransportConfig, TransportFactory, mime_from_headers};
+pub use network::{
+    ConfigurableTransport, TransportConfig, TransportFactory, TransportOverrides,
+    UnsupportedTransportOption, mime_from_headers,
+};
 pub use profile::{Profile, ProfileError, ProfileName, ProfilePersistence};
 pub use prompt::{
     ActivePromptInfo, PromptBehavior, PromptBehaviorMap, PromptBroker, PromptEvent, PromptHandler,

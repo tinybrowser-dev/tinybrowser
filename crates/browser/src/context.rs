@@ -14,7 +14,10 @@ use crate::download::{DownloadBehavior, DownloadManager};
 use crate::emulation::{EmulationConfig, EmulationUpdate, Target};
 use crate::extension::{ExtensionApi, ExtensionRegistry};
 use crate::intercept::NetworkBroker;
-use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
+use crate::network::{
+    NetworkContext, TabNetworkHandle, TransportConfig, TransportOverrides,
+    UnsupportedTransportOption,
+};
 use crate::profile::store::{ProfileStorage, indexed_db_persistence, local_storage_persistence};
 use crate::storage::{CookieStore, SessionStorage, StorageAreas};
 
@@ -86,22 +89,8 @@ pub struct UserContextOptions {
 pub(crate) struct ResolvedUserContextOptions {
     pub(crate) identity: Option<net::ValidIdentity>,
     pub(crate) time_zone: Option<renderer::TimeZone>,
-    pub(crate) accept_insecure_certs: Option<bool>,
-    pub(crate) proxy: Option<net::ProxyRules>,
+    pub(crate) transport: TransportOverrides,
     pub(crate) prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
-}
-
-impl ResolvedUserContextOptions {
-    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-    pub(crate) fn supports_transport(&self, transport: &TransportConfig) -> bool {
-        match transport {
-            #[cfg(not(target_family = "wasm"))]
-            TransportConfig::Native(_) => true,
-            TransportConfig::Custom(_) => {
-                self.accept_insecure_certs != Some(true) && self.proxy.is_none()
-            }
-        }
-    }
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
@@ -342,7 +331,7 @@ impl BrowserContext {
         );
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
-        let default_transport = transport.build();
+        let default_transport = transport.build(&TransportOverrides::default());
         let extensions = Arc::new(ExtensionRegistry::open(
             Arc::clone(&store),
             net::Agent::with_transport(
@@ -351,7 +340,7 @@ impl BrowserContext {
                     options.cookie_jar = None;
                     options
                 },
-                transport.build(),
+                transport.build(&TransportOverrides::default()),
             ),
         )?);
         let extension_api = ExtensionApi::open(
@@ -439,11 +428,11 @@ impl BrowserContext {
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-    pub(crate) fn supports_user_context_options(
+    pub(crate) fn check_user_context_options(
         &self,
         options: &ResolvedUserContextOptions,
-    ) -> bool {
-        options.supports_transport(&self.transport)
+    ) -> Result<(), UnsupportedTransportOption> {
+        self.transport.check(&options.transport)
     }
 
     pub(crate) fn create_user_context(&self, options: ResolvedUserContextOptions) -> UserContextId {
@@ -456,21 +445,7 @@ impl BrowserContext {
         let mut agent_options = self.base_network.clone();
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
-        #[cfg(not(target_family = "wasm"))]
-        let transport = {
-            let mut transport = self.transport.for_user_context();
-            if let TransportConfig::Native(native) = &mut transport {
-                if let Some(accept) = options.accept_insecure_certs {
-                    native.accept_invalid_certs = accept;
-                }
-                if let Some(proxy) = options.proxy {
-                    native.proxy = net::ProxyConfig::Rules(Box::new(proxy));
-                }
-            }
-            transport.build()
-        };
-        #[cfg(target_family = "wasm")]
-        let transport = self.transport.for_user_context().build();
+        let transport = self.transport.build(&options.transport);
         let emulation = Arc::new(ContextEmulation::new(
             id.clone(),
             options.time_zone,
@@ -957,7 +932,7 @@ mod tests {
         BrowserContext::open(
             Arc::new(MemoryProfileStorage),
             net::AgentOptions::default(),
-            TransportConfig::Native(net::NativeOptions::default()),
+            TransportConfig::native(net::NativeOptions::default()),
             Arc::new(NetworkBroker::new()),
             ExtensionOptions {
                 permission_request: None,

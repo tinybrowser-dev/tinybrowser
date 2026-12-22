@@ -32,6 +32,16 @@ pub enum DownloadBehavior {
     Denied,
 }
 
+impl DownloadBehavior {
+    #[must_use]
+    pub fn is_supported(&self) -> bool {
+        match self {
+            Self::Allowed { .. } => file::CAN_SAVE_FILES,
+            Self::Denied => true,
+        }
+    }
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadNaming {

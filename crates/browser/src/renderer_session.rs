@@ -75,32 +75,15 @@ pub(crate) trait HostClient: Send + Sync + 'static {
         completion: DialCompletion,
     ) -> DialCancellation;
 
-    #[cfg(target_family = "wasm")]
-    fn dial_blocking(
-        &self,
-        _assignment: RendererAssignmentId,
-        _request: DialRequest,
-        _timeout: Duration,
-    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-        Err(renderer::DialFailure::Timeout)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
     fn dial_blocking(
         &self,
         assignment: RendererAssignmentId,
         request: DialRequest,
         timeout: Duration,
     ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let cancel = self.start_dial(
-            assignment,
-            request,
-            Box::new(move |outcome| {
-                let _ = send.send(outcome);
-            }),
-        );
-        if let Ok(outcome) = receive.recv_timeout(timeout) {
+        let (reply, receiver) = rt::blocking_reply();
+        let cancel = self.start_dial(assignment, request, Box::new(reply));
+        if let Some(outcome) = receiver.wait(timeout) {
             outcome
         } else {
             cancel();

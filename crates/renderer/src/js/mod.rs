@@ -18,6 +18,7 @@ mod host_fn;
 mod intl;
 pub(crate) mod modules;
 mod runtime;
+mod stack;
 pub(crate) mod stack_trace;
 mod url_parts;
 pub(crate) mod world;
@@ -82,11 +83,6 @@ pub(crate) use world::{CreatorInfo, NavigationReferrer, PolicyContainer, RealmRe
 
 const MAX_RUNTIME_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_WORKER_RUNTIME_MEMORY: usize = 64 * 1024 * 1024;
-#[cfg(not(target_family = "wasm"))]
-const MAX_RUNTIME_STACK: usize = 512 * 1024;
-// https://tc39.es/ecma262/#sec-agents — on wasm32 each QuickJS frame also uses host engine stack that QuickJS cannot measure, so its own limit must trip first.
-#[cfg(target_family = "wasm")]
-const MAX_RUNTIME_STACK: usize = 192 * 1024;
 
 // https://tc39.es/ecma262/#sec-agents
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,7 +543,7 @@ impl SharedJsRuntime {
 
     // https://tc39.es/ecma262/#sec-agents
     pub(crate) fn set_limits(&self, kind: RuntimeKind, clock: &rt::Clock) {
-        let limits = (kind.memory_limit(), MAX_RUNTIME_STACK);
+        let limits = (kind.memory_limit(), stack::MAX_RUNTIME_STACK);
         if self.limits.get() == Some(limits) {
             return;
         }

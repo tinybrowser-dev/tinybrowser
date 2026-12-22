@@ -1,5 +1,6 @@
 use rt::SyncMutex;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -388,30 +389,65 @@ pub(crate) struct DnrDocument {
 
 pub type TransportFactory = Arc<dyn Fn() -> Arc<dyn Transport> + Send + Sync>;
 
+// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+#[derive(Clone, Debug, Default)]
+pub struct TransportOverrides {
+    pub accept_insecure_certs: Option<bool>,
+    pub proxy: Option<net::ProxyRules>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsupportedTransportOption {
+    AcceptInsecureCerts,
+    Proxy,
+}
+
+impl fmt::Display for UnsupportedTransportOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::AcceptInsecureCerts => "acceptInsecureCerts",
+            Self::Proxy => "proxy",
+        };
+        write!(
+            formatter,
+            "the user context option \"{name}\" is not supported by an embedder-provided transport"
+        )
+    }
+}
+
+pub trait ConfigurableTransport: Send + Sync {
+    fn build(&self, overrides: &TransportOverrides) -> Arc<dyn Transport>;
+}
+
 #[derive(Clone)]
 pub enum TransportConfig {
-    #[cfg(not(target_family = "wasm"))]
-    Native(net::NativeOptions),
+    Configurable(Arc<dyn ConfigurableTransport>),
     Custom(TransportFactory),
 }
 
 impl TransportConfig {
-    pub(crate) fn build(&self) -> Arc<dyn Transport> {
+    pub(crate) fn build(&self, overrides: &TransportOverrides) -> Arc<dyn Transport> {
         match self {
-            #[cfg(not(target_family = "wasm"))]
-            Self::Native(native) => net::native_transport(native),
+            Self::Configurable(transport) => transport.build(overrides),
             Self::Custom(factory) => factory(),
         }
     }
-}
 
-impl TransportConfig {
-    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-    pub(crate) fn for_user_context(&self) -> Self {
+    pub(crate) fn check(
+        &self,
+        overrides: &TransportOverrides,
+    ) -> Result<(), UnsupportedTransportOption> {
         match self {
-            #[cfg(not(target_family = "wasm"))]
-            Self::Native(native) => Self::Native(native.clone()),
-            Self::Custom(factory) => Self::Custom(Arc::clone(factory)),
+            Self::Configurable(_) => Ok(()),
+            Self::Custom(_) => {
+                if overrides.accept_insecure_certs == Some(true) {
+                    return Err(UnsupportedTransportOption::AcceptInsecureCerts);
+                }
+                match &overrides.proxy {
+                    Some(proxy) if !proxy.is_direct() => Err(UnsupportedTransportOption::Proxy),
+                    Some(_) | None => Ok(()),
+                }
+            }
         }
     }
 }

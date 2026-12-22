@@ -16,8 +16,9 @@ use std::time::Instant;
 use renderer::{DialCancellation, DialCompletion, DialRequest, Stop};
 use tokio::sync::Notify;
 
-use crate::exchange::{self, BlockingClient, Frame, Lane as _, Queue, RequestId};
-use crate::link::process::channel::{FrameKind, decode_control, read_frame, write_frame};
+use crate::exchange::{self, Frame, Lane as _, Queue, RequestId};
+use crate::native::exchange::{self as blocking, BlockingClient};
+use crate::native::process::channel::{FrameKind, decode_control, read_frame, write_frame};
 use crate::renderer_session::{BrowserToRenderer, HostClient, RendererToBrowser, Session};
 use crate::wire::{
     BrowserCall, FromRenderer, HostNotice, NetworkCall, RendererAssignmentId, RendererNotice,
@@ -68,7 +69,7 @@ fn send_startup_failed(output: &mut Box<dyn Write + Send>, message: &str) {
     let notice: FromRenderer = Frame::Notify(RendererNotice::StartupFailed {
         message: message.to_owned(),
     });
-    let _ = crate::link::process::channel::write_control(output, &notice);
+    let _ = crate::native::process::channel::write_control(output, &notice);
     let _ = output.flush();
 }
 
@@ -80,7 +81,7 @@ async fn serve_async(
     thread::JoinHandle<io::Result<()>>,
 ) {
     let (command_tx, command_rx) = exchange::pair(INBOX_CAPACITY, INBOX_CAPACITY);
-    let (out_tx, out_rx) = exchange::blocking_pair(OUTBOX_CONTROL_CAPACITY, OUTBOX_DATA_CAPACITY);
+    let (out_tx, out_rx) = blocking::blocking_pair(OUTBOX_CONTROL_CAPACITY, OUTBOX_DATA_CAPACITY);
     let stop = Arc::new(Stop::new());
     let wake = Arc::new(Notify::new());
     let writer_stop = Arc::clone(&stop);
@@ -234,7 +235,7 @@ fn route_message(
 }
 
 fn write_messages(
-    rx: &exchange::BlockingReceiver<FromRenderer>,
+    rx: &blocking::BlockingReceiver<FromRenderer>,
     mut output: Box<dyn Write + Send>,
 ) -> io::Result<()> {
     while let Some(message) = rx.recv() {
@@ -245,7 +246,7 @@ fn write_messages(
             Frame::ResponseChunk { id, bytes } => {
                 write_frame(&mut output, FrameKind::ResponseChunk, id.get(), &bytes)?;
             }
-            _ => crate::link::process::channel::write_control(&mut output, &message)?,
+            _ => crate::native::process::channel::write_control(&mut output, &message)?,
         }
     }
     Ok(())
@@ -312,7 +313,7 @@ impl HostClient for ProcessHostClient {
 
 async fn run(
     mut inbox: exchange::Receiver<ToRenderer>,
-    outbox: &exchange::BlockingSender<FromRenderer>,
+    outbox: &blocking::BlockingSender<FromRenderer>,
     client: Arc<dyn HostClient>,
     stop: &Arc<Stop>,
     wake: Arc<Notify>,

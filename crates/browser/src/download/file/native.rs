@@ -6,6 +6,8 @@ use tokio::io::AsyncWriteExt;
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — UA-defined: a taken name gets a " (n)" suffix, as in Chromium, up to this many tries.
 const MAX_NAME_ATTEMPTS: u32 = 1000;
 
+pub(in crate::download) const CAN_SAVE_FILES: bool = true;
+
 // https://w3c.github.io/webdriver-bidi/#get-download-behavior — UA-defined: the default folder is private to this user, so no other account can read a saved file.
 pub(in crate::download) fn default_folder() -> Option<PathBuf> {
     let folder = std::env::temp_dir().join("tinybrowser-downloads");

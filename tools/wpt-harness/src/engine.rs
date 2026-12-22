@@ -216,7 +216,7 @@ impl Session {
                         renderer_call_policy: RendererCallPolicy::default(),
                         ..BrowserConfig::default()
                     },
-                    persistence: ProfilePersistence::Memory,
+                    persistence: ProfilePersistence::memory(),
                     transport: browser::TransportConfig::Custom(factory),
                     carrier: Arc::new(
                         EmbeddedCarrier::new()

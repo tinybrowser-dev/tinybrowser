@@ -2392,11 +2392,7 @@ impl World {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     pub(crate) fn scoped_handle(&self, handle: String) -> String {
-        #[cfg(not(target_family = "wasm"))]
-        let pid = std::process::id();
-        #[cfg(target_family = "wasm")]
-        let pid = 0u32;
-        let scoped = format!("r{pid}-{}-{handle}", self.realm.0);
+        let scoped = format!("r{}-{}-{handle}", rt::process_id(), self.realm.0);
         match &self.isolated {
             Some(isolated) => format!("iw:{}:{scoped}", isolated.name),
             None => scoped,

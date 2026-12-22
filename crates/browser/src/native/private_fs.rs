@@ -42,3 +42,21 @@ pub fn write_atomically(dir: &Path, name: &str, seq: u64, body: &str) -> io::Res
     }
     Ok(())
 }
+
+// https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html — a record lock belongs to the process, so a renderer forked before its exec never keeps the profile locked.
+#[cfg(unix)]
+pub(crate) fn lock_exclusive(file: &File) -> io::Result<()> {
+    match rustix::fs::fcntl_lock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::ACCESS) => {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex — the lock belongs to the handle, and std opens handles that children do not inherit.
+#[cfg(not(unix))]
+pub(crate) fn lock_exclusive(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(io::Error::from)
+}

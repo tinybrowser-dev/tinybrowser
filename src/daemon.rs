@@ -378,9 +378,7 @@ async fn serve_inner(
     let log_level = config.log_level;
     let transport = config.native_transport();
     let browser = Browser::new(BrowserOptions {
-        persistence: ProfilePersistence::File {
-            data_home: data_home.clone(),
-        },
+        persistence: ProfilePersistence::directory(data_home.clone()),
         config,
         transport,
         carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {

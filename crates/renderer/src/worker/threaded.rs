@@ -16,6 +16,11 @@ pub enum WorkerHosting {
 }
 
 impl WorkerHosting {
+    #[cfg(not(target_family = "wasm"))]
+    pub const PLATFORM: Self = Self::Threads;
+    #[cfg(target_family = "wasm")]
+    pub const PLATFORM: Self = Self::Cooperative;
+
     // https://fetch.spec.whatwg.org/#synchronous-flag — cooperative hosting runs every worker on the one thread that also answers the host, so a synchronous network call would wait for the thread that must settle it.
     #[must_use]
     pub const fn allows_blocking_network(self) -> bool {

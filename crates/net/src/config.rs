@@ -151,6 +151,11 @@ pub struct ProxyRules {
 
 impl ProxyRules {
     #[must_use]
+    pub fn is_direct(&self) -> bool {
+        self.http.is_none() && self.https.is_none() && self.socks.is_none()
+    }
+
+    #[must_use]
     pub fn all(proxy: Proxy) -> Self {
         Self {
             http: Some(proxy.clone()),

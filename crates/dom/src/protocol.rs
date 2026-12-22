@@ -1648,34 +1648,12 @@ impl NetworkHost for NoNetwork {
         rt::Clock::default()
     }
 
-    #[cfg(target_family = "wasm")]
     fn dial_blocking(
         &self,
         _request: DialRequest,
         _timeout: std::time::Duration,
     ) -> Result<DialOutcome, DialFailure> {
         Err(DialFailure::Connect)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn dial_blocking(
-        &self,
-        request: DialRequest,
-        timeout: std::time::Duration,
-    ) -> Result<DialOutcome, DialFailure> {
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let cancel = self.start_dial(
-            request,
-            Box::new(move |outcome| {
-                let _ = send.send(outcome);
-            }),
-        );
-        if let Ok(outcome) = receive.recv_timeout(timeout) {
-            outcome
-        } else {
-            cancel();
-            Err(DialFailure::Timeout)
-        }
     }
 
     fn dial_read(&self, _stream: StreamId) -> Result<Option<Vec<u8>>, DialFailure> {

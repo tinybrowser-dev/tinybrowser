@@ -44,22 +44,12 @@ pub(crate) struct StoredExtension {
     pub(crate) dnr: Arc<ExtensionDnr>,
 }
 
-#[cfg(not(target_family = "wasm"))]
-#[derive(Clone)]
-pub(crate) struct PersistentExtension {
-    pub(crate) id: ExtensionId,
-    pub(crate) package: Arc<ExtensionPackage>,
-    pub(crate) granted: GrantedPermissions,
-    pub(crate) source: ExtensionSourceKind,
-    pub(crate) dnr: Arc<ExtensionDnr>,
-}
-
 #[derive(Default)]
 pub(crate) struct ExtensionState {
-    records: SyncRwLock<BTreeMap<ExtensionId, StoredExtension>>,
-    dirty: AtomicBool,
+    pub(crate) records: SyncRwLock<BTreeMap<ExtensionId, StoredExtension>>,
+    pub(crate) dirty: AtomicBool,
     // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/updater/local_extension_cache.cc — an installed package is content-addressed and never rewritten in place; only its metadata and rules change afterwards
-    packages_dirty: AtomicBool,
+    pub(crate) packages_dirty: AtomicBool,
 }
 
 impl ExtensionState {
@@ -104,33 +94,6 @@ impl ExtensionState {
 
     pub(crate) fn installed(&self) -> Vec<StoredExtension> {
         self.records.read().values().cloned().collect()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn persistent(&self) -> Vec<PersistentExtension> {
-        self.records
-            .read()
-            .iter()
-            .filter(|(_, stored)| stored.lifetime == InstallLifetime::Persistent)
-            .map(|(id, stored)| PersistentExtension {
-                id: *id,
-                package: Arc::clone(&stored.package),
-                granted: stored.granted.clone(),
-                source: stored.source,
-                dnr: Arc::clone(&stored.dnr),
-            })
-            .collect()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/updater/local_extension_cache.cc — an installed package is content-addressed and never rewritten in place; only its metadata and rules change afterwards
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn packages_changed(&self) -> bool {
-        self.packages_dirty.load(Ordering::Acquire)
     }
 
     pub(crate) fn mark_dirty(&self) {

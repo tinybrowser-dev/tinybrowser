@@ -96,10 +96,8 @@ fn try_install_all(
                 profile: Profile::default_named(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::File {
-                data_home: fixture.data().to_path_buf(),
-            },
-            transport: TransportConfig::Native(NativeOptions::default()),
+            persistence: ProfilePersistence::directory(fixture.data().to_path_buf()),
+            transport: TransportConfig::native(NativeOptions::default()),
             carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {
                 sandbox: RendererSandbox::Disabled,
                 process_limit: 1,

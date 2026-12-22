@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use net::{Cookie, CookieDomain, SameSite, Site};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use crate::private_fs;
+use crate::native::private_fs;
 
 const IDB_META_PREFIX: &str = "m\0";
 const IDB_RECORD_PREFIX: &str = "r\0";
