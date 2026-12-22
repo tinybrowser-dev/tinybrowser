@@ -314,20 +314,6 @@ pub fn outbound_request<S: BuildHasher>(
     // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
     cache_mode_headers(request, &mut outbound);
     let destination = request.destination;
-    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
-    let sec_fetch_dest = match destination {
-        Destination::Document { .. } => "document",
-        Destination::Iframe => "iframe",
-        Destination::Subresource => match kind {
-            DialKind::JsFetch | DialKind::Ping => "empty",
-            DialKind::ClassicScript | DialKind::ModuleScript => "script",
-            DialKind::Stylesheet => "style",
-            DialKind::Image => "image",
-            DialKind::Font => "font",
-            DialKind::FrameLoad => "iframe",
-            DialKind::CspReport => "report",
-        },
-    };
     if kind == DialKind::FrameLoad {
         // https://fetch.spec.whatwg.org/#concept-main-fetch
         static_header(&mut outbound, "Accept", NAVIGATION_ACCEPT);
@@ -340,7 +326,14 @@ pub fn outbound_request<S: BuildHasher>(
         // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
         static_header(&mut outbound, "Sec-Fetch-User", "?1");
     }
-    static_header(&mut outbound, "Sec-Fetch-Dest", sec_fetch_dest);
+    if matches!(destination, Destination::Document { .. }) {
+        color_scheme_hint(&mut outbound);
+    }
+    static_header(
+        &mut outbound,
+        "Sec-Fetch-Dest",
+        sec_fetch_dest(destination, kind),
+    );
     static_header(&mut outbound, "Sec-Fetch-Mode", cors.mode.as_str());
     if !request.body.is_empty() {
         outbound.body = Some(request.body.clone());
@@ -443,8 +436,30 @@ fn cache_mode_headers(request: &DialRequest, outbound: &mut Request) {
     }
 }
 
+// https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
+fn sec_fetch_dest(destination: Destination, kind: DialKind) -> &'static str {
+    match destination {
+        Destination::Document { .. } => "document",
+        Destination::Iframe => "iframe",
+        Destination::Subresource => match kind {
+            DialKind::JsFetch | DialKind::Ping => "empty",
+            DialKind::ClassicScript | DialKind::ModuleScript => "script",
+            DialKind::Stylesheet => "style",
+            DialKind::Image => "image",
+            DialKind::Font => "font",
+            DialKind::FrameLoad => "iframe",
+            DialKind::CspReport => "report",
+        },
+    }
+}
+
 // https://wicg.github.io/user-preference-media-features-headers/#sec-ch-prefers-color-scheme
-const SEC_CH_PREFERS_COLOR_SCHEME: &str = "dark";
+// https://wicg.github.io/ua-client-hints/#secure-transport
+fn color_scheme_hint(request: &mut Request) {
+    if secure_context::is_potentially_trustworthy(&request.url) {
+        static_header(request, "Sec-CH-Prefers-Color-Scheme", "dark");
+    }
+}
 
 // https://fetch.spec.whatwg.org/#concept-main-fetch
 const NAVIGATION_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";
@@ -490,13 +505,7 @@ pub fn navigation_request(
         // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
         static_header(&mut request, "Sec-Fetch-User", "?1");
     }
-    if secure_context::is_potentially_trustworthy(url) {
-        static_header(
-            &mut request,
-            "Sec-CH-Prefers-Color-Scheme",
-            SEC_CH_PREFERS_COLOR_SCHEME,
-        );
-    }
+    color_scheme_hint(&mut request);
     request
 }
 

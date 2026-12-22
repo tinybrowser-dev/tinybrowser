@@ -891,6 +891,39 @@ mod tests {
         );
     }
 
+    // https://wicg.github.io/user-preference-media-features-headers/#sec-ch-prefers-color-scheme
+    #[test]
+    fn a_page_started_document_navigation_sends_the_hint_to_a_trustworthy_url() {
+        let page = Url::parse("http://page.test/").unwrap().origin();
+        let hint = |url: &str, destination: net::Destination| {
+            let url = Url::parse(url).unwrap();
+            let mut navigation = DialRequest::new(RequestPolicy::FrameLoad, &url, &page);
+            navigation.destination = destination;
+            crate::outbound_request(
+                &navigation,
+                Initiator {
+                    origin: &page,
+                    space: net::AddressSpace::Public,
+                },
+                Instant::now(),
+                &HashMap::new(),
+            )
+            .expect("navigation request")
+            .headers
+            .get("sec-ch-prefers-color-scheme")
+            .map(<[u8]>::to_vec)
+        };
+        let document = net::Destination::Document {
+            user_activated: false,
+        };
+        assert_eq!(
+            hint("https://other.test/", document).as_deref(),
+            Some(b"dark".as_slice())
+        );
+        assert_eq!(hint("http://other.test/", document), None);
+        assert_eq!(hint("https://other.test/", net::Destination::Iframe), None);
+    }
+
     // https://www.w3.org/TR/mixed-content/#should-block-fetch
     #[test]
     fn a_secure_initiator_blocks_insecure_fetch_and_upgrades_insecure_image() {
