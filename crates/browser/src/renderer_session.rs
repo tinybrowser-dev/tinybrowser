@@ -511,19 +511,6 @@ impl BrowsingContextHost for HostServices {
         )
     }
 
-    fn navigate_top_level(
-        &self,
-        url: &Url,
-        source: &renderer::NavigationSource,
-        payload: &renderer::NavigationPayload,
-    ) -> bool {
-        self.delivered(browsing::NavigateTopLevel {
-            url: url.clone(),
-            source: source.clone(),
-            payload: payload.clone(),
-        })
-    }
-
     fn frame_created(
         &self,
         frame: FrameId,

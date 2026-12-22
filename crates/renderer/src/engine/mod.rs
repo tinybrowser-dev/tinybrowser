@@ -3260,11 +3260,6 @@ impl Engine {
             let shared = self.runtime.shared.lock();
             shared.tree.is_alive(child) && shared.tree.top_level(child) == child
         };
-        if top_level_navigation
-            && self.delegate_cross_site_navigation(child, initiator, url, navigation)
-        {
-            return false;
-        }
         // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
         let origin = self
             .frames
@@ -3343,47 +3338,6 @@ impl Engine {
                 .get(&embedder?)?
                 .redirect_gate(net::csp::Destination::Frame),
         )
-    }
-
-    fn delegate_cross_site_navigation(
-        &self,
-        child: FrameId,
-        initiator: FrameId,
-        url: &Url,
-        navigation: &FrameNavigation,
-    ) -> bool {
-        let same_site = match self.frames.get(&child) {
-            Some(document) => same_site(document.url(), url),
-            None => net::site(url).is_none(),
-        };
-        if same_site {
-            return false;
-        }
-        let (_, referrer_policy) = self.navigation_referrer(initiator, navigation);
-        let Some(document) = self.frames.get(&initiator) else {
-            return false;
-        };
-        let world = document.world();
-        let world = world.borrow();
-        let user_activated = world.user_activation_active();
-        let doc = world.doc();
-        let source = crate::protocol::NavigationSource {
-            origin: crate::protocol::SerializedOrigin::from(&doc.origin),
-            referrer: doc.referrer_url.clone(),
-            referrer_policy,
-            frame: initiator,
-            secure_context: doc.policy.secure_context,
-            user_activated,
-        };
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — cross-site top-level POST form submissions must cross the browser process boundary just like GET navigations so the browser swaps renderers.
-        let payload = crate::protocol::NavigationPayload {
-            method: navigation.method.clone(),
-            body: navigation.body.clone(),
-            content_type: navigation.content_type.clone(),
-        };
-        self.runtime
-            .services
-            .navigate_top_level(url, &source, &payload)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
@@ -3939,16 +3893,6 @@ pub fn decode_data_url_bounded(raw: &str) -> Option<(String, Vec<u8>)> {
         return None;
     }
     Some((content_type, body))
-}
-
-// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-fn same_site(left: &Url, right: &Url) -> bool {
-    if left.scheme() == web_origin::EXTENSION_SCHEME
-        || right.scheme() == web_origin::EXTENSION_SCHEME
-    {
-        return web_origin::from_url(left) == web_origin::from_url(right);
-    }
-    net::site(left) == net::site(right)
 }
 
 fn percent_decode(source: &str) -> String {

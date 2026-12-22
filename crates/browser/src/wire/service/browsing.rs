@@ -33,13 +33,6 @@ pub struct NavigateNamed {
     pub payload: NavigationPayload,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NavigateTopLevel {
-    pub url: Url,
-    pub source: NavigationSource,
-    pub payload: NavigationPayload,
-}
-
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FrameCreated {

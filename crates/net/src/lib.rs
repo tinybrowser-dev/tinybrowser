@@ -18,9 +18,8 @@ mod wildcard;
 pub mod wire_bytes;
 
 pub use client::{
-    Agent, AgentOptions, BasicCredentials, Body, RedirectDecision,
-    RedirectGate as RequestRedirectGate, Request, RequestOverrides, Response,
-    redirect_to_bodyless_get,
+    Agent, AgentOptions, BasicCredentials, Body, RedirectDecision, Request, RequestOverrides,
+    Response,
 };
 pub use config::{
     InvalidProxy, InvalidResolveRule, Proxy, ProxyConfig, ProxyRules, ResolveRule, SocksProxy,

@@ -15,7 +15,7 @@ use self::file::DownloadFile;
 use crate::actor::{NavigationId, NavigationInitiator, TabId};
 use crate::context::UserContextId;
 use crate::emulation::{Scoped, Target};
-use crate::network::{NavBody, NavOutcome, TabNetworkHandle};
+use crate::network::{DownloadResponse, NavBody, TabNetworkHandle};
 
 const EVENT_CAPACITY: usize = 256;
 
@@ -159,7 +159,7 @@ pub(crate) enum DownloadSource {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
     NavigationResponse {
         network: TabNetworkHandle,
-        response: Box<NavOutcome>,
+        response: Box<DownloadResponse>,
     },
     // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
     Hyperlink {
@@ -448,7 +448,7 @@ impl DownloadJob {
                     &response.final_url,
                 );
                 self.begin(&suggested_filename);
-                self.save_response(network, response, destination, &suggested_filename)
+                self.save_response(network, response.into(), destination, &suggested_filename)
                     .await
             }
             Err(reason) => {
@@ -476,7 +476,7 @@ impl DownloadJob {
     async fn save_response(
         &mut self,
         network: &TabNetworkHandle,
-        response: NavOutcome,
+        response: DownloadResponse,
         destination: Option<Destination>,
         suggested_filename: &str,
     ) -> Result<PathBuf, Interrupted> {
@@ -513,7 +513,7 @@ impl DownloadJob {
     // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — an HTTP error status cancels the download, as in Chromium.
     async fn save_body(
         &mut self,
-        response: NavOutcome,
+        response: DownloadResponse,
         destination: Option<Destination>,
         suggested_filename: &str,
     ) -> Result<PathBuf, Interrupted> {

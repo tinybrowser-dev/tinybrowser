@@ -7,6 +7,7 @@ pub mod dialer;
 
 pub use dialer::{
     Admission, BodyStream, DialDelivery, DialOptions, Dialed, Dialer, StreamInput, Unlimited,
+    read_body,
 };
 
 fn document_url(origin: &url::Origin) -> Option<Url> {
@@ -15,14 +16,8 @@ fn document_url(origin: &url::Origin) -> Option<Url> {
 
 // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
 // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-pub fn watch_redirects(
-    request: &DialRequest,
-    initiator: &url::Origin,
-    outbound: &mut Request,
-    redirect: Option<&net::RequestRedirectGate>,
-) {
+pub fn watch_redirects(request: &DialRequest, initiator: &url::Origin, outbound: &mut Request) {
     let csp = request.csp.clone();
-    let redirect = redirect.cloned();
     // https://www.w3.org/TR/mixed-content/#should-block-response — dials carry Destination::Document only for top-level navigations, which the algorithm exempts.
     let mixed_prohibits = request_restricts_mixed_content(request, initiator);
     // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request — an upgradeable image or a UIR-upgraded request rewrites its insecure redirect hops instead of blocking them.
@@ -31,11 +26,11 @@ pub fn watch_redirects(
         || csp
             .as_ref()
             .is_some_and(|gate| gate.upgrades_insecure_requests());
-    if csp.is_none() && redirect.is_none() && !mixed_prohibits {
+    if csp.is_none() && !mixed_prohibits {
         return;
     }
     let document_url = document_url(initiator).unwrap_or_else(net::about_blank);
-    outbound.on_redirect = Some(Arc::new(move |next, redirects, hop_status| {
+    outbound.on_redirect = Some(Arc::new(move |next, redirects| {
         if let Some(csp) = &csp
             && !csp.allows(&document_url, next, redirects)
         {
@@ -48,10 +43,7 @@ pub fn watch_redirects(
                 net::RedirectDecision::Block { url: next.clone() }
             };
         }
-        match redirect.as_ref() {
-            Some(gate) => Arc::as_ref(gate)(next, redirects, hop_status),
-            None => net::RedirectDecision::Follow,
-        }
+        net::RedirectDecision::Follow
     }));
 }
 
@@ -219,8 +211,6 @@ impl DialHead {
 pub struct Initiator<'a> {
     pub origin: &'a url::Origin,
     pub space: net::AddressSpace,
-    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-    pub redirect: Option<&'a net::RequestRedirectGate>,
 }
 
 // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an upgradeable image request rewrites an http URL to https unless its host is an IP address.

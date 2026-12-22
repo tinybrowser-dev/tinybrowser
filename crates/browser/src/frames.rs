@@ -163,6 +163,10 @@ impl FrameTree {
         self.children.get(&frame).and_then(|entry| entry.host)
     }
 
+    pub(crate) fn main_document_id(&self) -> &str {
+        &self.main_document_id
+    }
+
     pub(crate) fn main_document(&self) -> MainDocument {
         self.main.clone()
     }

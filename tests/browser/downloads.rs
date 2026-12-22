@@ -278,6 +278,56 @@ fn a_new_tab_that_only_downloads_closes_and_reports_on_its_opener() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
+#[test]
+fn a_page_started_navigation_downloads_whatever_its_status_and_site() {
+    let page = b"<!doctype html><a id=missing href=\"/missing\">missing</a><a id=other>other</a>\
+        <script>other.href = `http://localhost:${location.port}/attachment`</script>";
+    let server = TestServer::start(
+        vec![
+            ("/page", ok("text/html", page)),
+            ("/attachment", attachment()),
+            ("/missing", attachment().status(404, "Not Found")),
+        ],
+        None,
+    );
+    let (addr, _fixture) = start(Vec::new());
+    let folder = download_folder("bidi-download-page-started");
+
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        save_into(&mut bidi, &folder).await;
+        subscribe(&mut bidi).await;
+        let context = bidi.context().await;
+        let page_url = format!("http://{}/page", server.address());
+        bidi.navigate(&context, &page_url).await;
+        for (link, status) in [("missing", "canceled"), ("other", "complete")] {
+            bidi.ok(
+                "script.evaluate",
+                json!({
+                    "expression": format!("{link}.click()"),
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await;
+            let begin = bidi.event("browsingContext.downloadWillBegin").await;
+            assert_eq!(begin["context"], json!(context), "{begin}");
+            assert!(begin["navigation"].is_string(), "{begin}");
+            let end = bidi.event("browsingContext.downloadEnd").await;
+            assert_eq!(end["status"], json!(status), "{end}");
+        }
+        let tree = bidi.ok("browsingContext.getTree", json!({})).await;
+        assert_eq!(
+            tree["contexts"][0]["url"],
+            json!(page_url),
+            "a download keeps the document"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 fn cdp_event(client: &mut cdp::Client, method: &str) -> Value {
     poll_until(method, || {
         match client

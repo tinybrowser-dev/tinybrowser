@@ -3977,3 +3977,109 @@ fn classic_perform_actions_presses_the_secondary_and_auxiliary_buttons() {
         "{res}"
     );
 }
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+#[test]
+fn a_cross_site_link_prompts_once_and_is_one_navigation() {
+    let page = b"<!doctype html><a id=next>next</a><script>\
+        next.href = `http://localhost:${location.port}/next`;\
+        onbeforeunload = event => event.preventDefault();\
+        </script>";
+    let server = TestServer::start(
+        vec![
+            ("/page", ok("text/html", page)),
+            ("/next", ok("text/html", b"<!doctype html><p>next</p>")),
+        ],
+        None,
+    );
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, &format!("http://{}/page", server.address()))
+            .await;
+        let methods = [
+            "browsingContext.userPromptOpened",
+            "browsingContext.navigationStarted",
+            "browsingContext.load",
+        ];
+        bidi.subscribe(&methods).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "document.body.click(); next.click()",
+                "target": {"context": context},
+                "awaitPromise": false,
+                "userActivation": true,
+            }),
+        )
+        .await;
+        let events = bidi.events(&methods, Duration::from_secs(3)).await;
+        let named = |method: &str| -> Vec<&Value> {
+            events
+                .iter()
+                .filter(|(name, _)| name == method)
+                .map(|(_, params)| params)
+                .collect()
+        };
+        let next = format!("http://localhost:{}/next", server.address().port());
+        assert_eq!(
+            named("browsingContext.userPromptOpened").len(),
+            1,
+            "{events:?}"
+        );
+        let started = named("browsingContext.navigationStarted");
+        let loaded = named("browsingContext.load");
+        assert_eq!(started.len(), 1, "{events:?}");
+        assert_eq!(loaded.len(), 1, "{events:?}");
+        assert_eq!(started[0]["url"], json!(next));
+        assert_eq!(loaded[0]["url"], json!(next));
+        assert_eq!(started[0]["navigation"], loaded[0]["navigation"]);
+    });
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
+#[test]
+fn a_late_cross_site_response_does_not_replace_a_newer_document() {
+    let page = b"<!doctype html><a id=next>next</a><script>\
+        next.href = `http://localhost:${location.port}/late`;\
+        </script>";
+    let server = TestServer::start(
+        vec![
+            ("/page", ok("text/html", page)),
+            ("/late", ok("text/html", b"<!doctype html><p>late</p>")),
+            ("/newer", ok("text/html", b"<!doctype html><p>newer</p>")),
+        ],
+        Some("/late"),
+    );
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, &format!("http://{}/page", server.address()))
+            .await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "next.click()",
+                "target": {"context": context},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        server.wait("/late");
+        let newer = format!("http://{}/newer", server.address());
+        bidi.navigate(&context, &newer).await;
+        bidi.subscribe(&["browsingContext.load"]).await;
+        server.release();
+        let loads = bidi
+            .events(&["browsingContext.load"], Duration::from_secs(1))
+            .await;
+        assert!(loads.is_empty(), "{loads:?}");
+        let tree = bidi
+            .ok("browsingContext.getTree", json!({"root": context}))
+            .await;
+        assert_eq!(tree["contexts"][0]["url"], json!(newer), "{tree}");
+    });
+}

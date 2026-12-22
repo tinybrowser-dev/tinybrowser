@@ -29,7 +29,10 @@ use crate::history::{
 };
 use crate::manager::{BrowsingContextGroupId, RendererGroup, RendererProcessManager};
 use crate::navigable::NavigableUrl;
-use crate::network::{DnrDocument, NavBody, NavOutcome, TabNetworkHandle, dial_failure};
+use crate::network::{
+    DnrDocument, DownloadResponse, NavBody, NavOutcome, NavigationResponse, TabNetworkHandle,
+    dial_failure,
+};
 use crate::prompt::{PromptBehavior, PromptBroker};
 use crate::site::Site;
 
@@ -344,29 +347,18 @@ struct GotoRequest {
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
     navigation: renderer::NavigationPayload,
     initiator: Option<NavigationInitiator>,
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    unload_checked: bool,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — a navigation the page started and the browser fetched.
+pub(crate) struct PageNavigation {
+    pub(crate) document_id: Option<String>,
+    pub(crate) url: Url,
+    pub(crate) initiator: url::Origin,
+    pub(crate) result: Result<NavigationResponse, DialFailure>,
 }
 
 enum Command {
-    LoadHtml {
-        html: String,
-        reply: ReplySender<()>,
-    },
-    LoadHtmlAt {
-        url: Url,
-        html: String,
-        reply: ReplySender<()>,
-    },
-    ImportHistory {
-        entries: Vec<ImportedHistoryEntry>,
-        current_index: usize,
-        reply: ReplySender<()>,
-    },
-    Goto {
-        request: GotoRequest,
-        reply: ReplySender<GotoOutcome>,
-    },
+    Navigate(NavigationCommand),
     Execute {
         frame: FrameId,
         source: renderer::ScriptSource,
@@ -485,6 +477,81 @@ macro_rules! replies_closed {
             $(Self::$variant { reply, .. } => reply.is_closed(),)+
         }
     };
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigating-across-documents
+enum NavigationCommand {
+    LoadHtml {
+        html: String,
+        reply: ReplySender<()>,
+    },
+    LoadHtmlAt {
+        url: Url,
+        html: String,
+        reply: ReplySender<()>,
+    },
+    ImportHistory {
+        entries: Vec<ImportedHistoryEntry>,
+        current_index: usize,
+        reply: ReplySender<()>,
+    },
+    Goto {
+        request: GotoRequest,
+        reply: ReplySender<GotoOutcome>,
+    },
+    SettlePageNavigation {
+        navigation: Box<PageNavigation>,
+        reply: ReplySender<()>,
+    },
+    DownloadFrameNavigation {
+        frame: FrameId,
+        response: Box<DownloadResponse>,
+        reply: ReplySender<()>,
+    },
+}
+
+impl NavigationCommand {
+    fn abandoned(&self) -> bool {
+        replies_closed!(
+            self,
+            LoadHtml,
+            LoadHtmlAt,
+            ImportHistory,
+            Goto,
+            SettlePageNavigation,
+            DownloadFrameNavigation
+        )
+    }
+
+    async fn serve(self, tab: &mut Tab, server: &TabServer, waiters: &mut Vec<Waiter>) {
+        match self {
+            Self::LoadHtml { html, reply } => answer(reply, tab.load_html(&html).await),
+            Self::LoadHtmlAt { url, html, reply } => {
+                answer(reply, tab.load_html_at(url, html).await);
+            }
+            Self::ImportHistory {
+                entries,
+                current_index,
+                reply,
+            } => answer(reply, tab.import_history(entries, current_index).await),
+            Self::Goto { request, reply } => {
+                let _result = reply.send(tab.goto_command(request).await);
+            }
+            Self::SettlePageNavigation { navigation, reply } => {
+                drain_renderer_events(tab, server, waiters).await;
+                tab.settle_page_navigation(*navigation).await;
+                answer(reply, Ok(()));
+            }
+            Self::DownloadFrameNavigation {
+                frame,
+                response,
+                reply,
+            } => {
+                tab.download_frame_navigation(frame, *response).await;
+                answer(reply, Ok(()));
+            }
+        }
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#module-emulation
@@ -694,6 +761,7 @@ type TabNotifier = exchange::Notifier<TabToBrowser>;
 
 struct ServeContext<'a> {
     tab: &'a mut Tab,
+    server: &'a TabServer,
     waiters: &'a mut Vec<Waiter>,
     id: RequestId,
 }
@@ -793,15 +861,17 @@ impl TabHandle {
     }
 
     pub async fn load_html(&self, html: &str) -> Result<(), TabError> {
-        self.ask(|reply| Command::LoadHtml {
-            html: html.to_owned(),
-            reply,
+        self.ask(|reply| {
+            Command::Navigate(NavigationCommand::LoadHtml {
+                html: html.to_owned(),
+                reply,
+            })
         })
         .await
     }
 
     pub async fn load_html_at(&self, url: Url, html: String) -> Result<(), TabError> {
-        self.ask(|reply| Command::LoadHtmlAt { url, html, reply })
+        self.ask(|reply| Command::Navigate(NavigationCommand::LoadHtmlAt { url, html, reply }))
             .await
     }
 
@@ -810,10 +880,12 @@ impl TabHandle {
         entries: Vec<ImportedHistoryEntry>,
         current_index: usize,
     ) -> Result<(), TabError> {
-        self.ask(|reply| Command::ImportHistory {
-            entries,
-            current_index,
-            reply,
+        self.ask(|reply| {
+            Command::Navigate(NavigationCommand::ImportHistory {
+                entries,
+                current_index,
+                reply,
+            })
         })
         .await
     }
@@ -838,16 +910,17 @@ impl TabHandle {
                 user_activated: true,
                 download: false,
             });
-        self.ask(|reply| Command::Goto {
-            request: GotoRequest {
-                purpose: NavigationPurpose::Navigate,
-                id: NavigationId::mint(),
-                url: url.to_owned(),
-                navigation: renderer::NavigationPayload::get(),
-                initiator,
-                unload_checked: false,
-            },
-            reply,
+        self.ask(|reply| {
+            Command::Navigate(NavigationCommand::Goto {
+                request: GotoRequest {
+                    purpose: NavigationPurpose::Navigate,
+                    id: NavigationId::mint(),
+                    url: url.to_owned(),
+                    navigation: renderer::NavigationPayload::get(),
+                    initiator,
+                },
+                reply,
+            })
         })
         .await
     }
@@ -887,16 +960,17 @@ impl TabHandle {
         initiator: NavigationInitiator,
         navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
-        self.ask(|reply| Command::Goto {
-            request: GotoRequest {
-                purpose,
-                id: NavigationId::mint(),
-                url: url.to_owned(),
-                navigation,
-                initiator: Some(initiator),
-                unload_checked: false,
-            },
-            reply,
+        self.ask(|reply| {
+            Command::Navigate(NavigationCommand::Goto {
+                request: GotoRequest {
+                    purpose,
+                    id: NavigationId::mint(),
+                    url: url.to_owned(),
+                    navigation,
+                    initiator: Some(initiator),
+                },
+                reply,
+            })
         })
         .await
     }
@@ -912,22 +986,32 @@ impl TabHandle {
         self.pending_navigations.load(Ordering::Acquire) > 0
     }
 
-    // https://www.rfc-editor.org/rfc/rfc9110#section-15.4 — the redirect continues a navigation whose unload check already ran.
-    pub(crate) async fn continue_cross_site_redirect(
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
+    pub(crate) async fn settle_page_navigation(
         &self,
-        url: &str,
-        initiator: NavigationInitiator,
-    ) -> Result<GotoOutcome, TabError> {
-        self.ask(|reply| Command::Goto {
-            request: GotoRequest {
-                purpose: NavigationPurpose::Navigate,
-                id: NavigationId::mint(),
-                url: url.to_owned(),
-                navigation: renderer::NavigationPayload::get(),
-                initiator: Some(initiator),
-                unload_checked: true,
-            },
-            reply,
+        navigation: PageNavigation,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| {
+            Command::Navigate(NavigationCommand::SettlePageNavigation {
+                navigation: Box::new(navigation),
+                reply,
+            })
+        })
+        .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
+    pub(crate) async fn download_frame_navigation(
+        &self,
+        frame: FrameId,
+        response: DownloadResponse,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| {
+            Command::Navigate(NavigationCommand::DownloadFrameNavigation {
+                frame,
+                response: Box::new(response),
+                reply,
+            })
         })
         .await
     }
@@ -1358,16 +1442,17 @@ impl TabHandle {
     ) -> Result<(), TabError> {
         if frame == FrameId::MAIN {
             return self
-                .ask(|reply| Command::Goto {
-                    request: GotoRequest {
-                        purpose: NavigationPurpose::Navigate,
-                        id: navigation,
-                        url: url.to_owned(),
-                        navigation: renderer::NavigationPayload::get(),
-                        initiator: None,
-                        unload_checked: false,
-                    },
-                    reply,
+                .ask(|reply| {
+                    Command::Navigate(NavigationCommand::Goto {
+                        request: GotoRequest {
+                            purpose: NavigationPurpose::Navigate,
+                            id: navigation,
+                            url: url.to_owned(),
+                            navigation: renderer::NavigationPayload::get(),
+                            initiator: None,
+                        },
+                        reply,
+                    })
                 })
                 .await
                 .map(|_outcome| ());
@@ -1691,38 +1776,6 @@ impl Navigation {
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-#[derive(Default)]
-struct MainNavigationReports {
-    reported: Vec<String>,
-    began: Vec<String>,
-}
-
-impl MainNavigationReports {
-    fn report(&mut self, url: &str) -> bool {
-        if let Some(index) = self.began.iter().position(|began| began == url) {
-            self.began.remove(index);
-            return true;
-        }
-        self.reported.push(url.to_owned());
-        false
-    }
-
-    fn page_navigation_began(&mut self, url: &str) -> bool {
-        if let Some(index) = self.reported.iter().position(|reported| reported == url) {
-            self.reported.remove(index);
-            return true;
-        }
-        self.began.push(url.to_owned());
-        false
-    }
-
-    fn clear(&mut self) {
-        self.reported.clear();
-        self.began.clear();
-    }
-}
-
 pub(crate) struct NewTab {
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-create
     pub(crate) active: bool,
@@ -1936,7 +1989,6 @@ struct Tab {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
     began_navigations: HashMap<FrameId, NavigationId>,
     nav_epoch: u64,
-    main_navigation_reports: MainNavigationReports,
     mount_generation: u64,
     dial_tx: mpsc::UnboundedSender<(u64, Result<NavOutcome, DialFailure>)>,
     dial_rx: mpsc::UnboundedReceiver<(u64, Result<NavOutcome, DialFailure>)>,
@@ -2016,7 +2068,6 @@ impl Tab {
             requested_navigations: HashMap::new(),
             began_navigations: HashMap::new(),
             nav_epoch: 0,
-            main_navigation_reports: MainNavigationReports::default(),
             mount_generation: 0,
             dial_tx,
             dial_rx,
@@ -2170,7 +2221,7 @@ impl Tab {
             return self.mount_local(None, url, html, tab).await;
         }
         if self.document_url != *url.as_url() {
-            self.begin_navigation(NavigationRequest::get(NavigationId::mint(), url));
+            self.begin_navigation(NavigationRequest::get(NavigationId::mint(), url), false);
             self.traversal = Some(current);
         }
         Ok(())
@@ -2264,15 +2315,7 @@ impl Tab {
         }
     }
 
-    fn begin_navigation(&mut self, request: NavigationRequest) {
-        let began = request.initiator.is_some()
-            && self
-                .main_navigation_reports
-                .page_navigation_began(request.url.as_str());
-        self.begin_reported_navigation(request, began);
-    }
-
-    fn begin_reported_navigation(&mut self, request: NavigationRequest, began: bool) {
+    fn begin_navigation(&mut self, request: NavigationRequest, began: bool) {
         self.traversal = None;
         self.nav_epoch = self.nav_epoch.saturating_add(1);
         self.navigation.clear_failure();
@@ -2316,7 +2359,6 @@ impl Tab {
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
         }
-        let unload_checked = request.unload_checked;
         let navigation = NavigationRequest {
             id: request.id,
             purpose: request.purpose,
@@ -2325,34 +2367,22 @@ impl Tab {
             initiator: request.initiator,
         };
         if self.binding.is_attached() && !self.binding.crashed() {
-            let reported = navigation.initiator.is_some()
-                && self
-                    .main_navigation_reports
-                    .page_navigation_began(navigation.url.as_str());
-            if !reported {
-                self.record_navigation_began(
-                    navigation.id,
-                    FrameId::MAIN,
-                    navigation.url.to_string(),
-                )
+            self.record_navigation_began(navigation.id, FrameId::MAIN, navigation.url.to_string())
                 .await;
+            let check = match self.prompt_to_unload(FrameId::MAIN).await {
+                Ok(UnloadCheck::Continue) => Ok(()),
+                Ok(UnloadCheck::Canceled) => Err(TabError::NavigationCanceled),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = check {
+                self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                    .await;
+                return Err(error);
             }
-            if !unload_checked {
-                let check = match self.prompt_to_unload(FrameId::MAIN).await {
-                    Ok(UnloadCheck::Continue) => Ok(()),
-                    Ok(UnloadCheck::Canceled) => Err(TabError::NavigationCanceled),
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = check {
-                    self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
-                        .await;
-                    return Err(error);
-                }
-            }
-            self.begin_reported_navigation(navigation, true);
+            self.begin_navigation(navigation, true);
             return Ok(GotoOutcome::CrossDocument);
         }
-        self.begin_navigation(navigation);
+        self.begin_navigation(navigation, false);
         Ok(GotoOutcome::CrossDocument)
     }
 
@@ -3158,6 +3188,11 @@ impl Tab {
             self.record_navigation_began(navigation, FrameId::MAIN, url.to_string())
                 .await;
         }
+        self.record_navigation_requested(navigation, &url).await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-requestWillBeSent
+    async fn record_navigation_requested(&self, navigation: NavigationId, url: &Url) {
         let _ = self
             .events
             .notify(
@@ -3168,6 +3203,40 @@ impl Tab {
                 Queue::Data,
             )
             .await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
+    async fn settle_page_navigation(&mut self, navigation: PageNavigation) {
+        let PageNavigation {
+            document_id,
+            url,
+            initiator,
+            result,
+        } = navigation;
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation — a newer document ended the navigation of the one before it.
+        let superseded = document_id != self.tabs.main_document_id(self.id);
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/navigator.cc — `ShouldIgnoreIncomingRendererRequest`: a page cannot replace a navigation the client started.
+        if superseded || self.navigation.is_active() {
+            if let Ok(response) = result {
+                response.abort("net::ERR_ABORTED");
+            }
+            return;
+        }
+        let Ok(navigable) = NavigableUrl::from_url(url.clone()) else {
+            return;
+        };
+        let id = self
+            .began_navigations
+            .get(&FrameId::MAIN)
+            .copied()
+            .unwrap_or_else(NavigationId::mint);
+        self.record_navigation_requested(id, &url).await;
+        self.begin_navigation(NavigationRequest::get(id, navigable), true);
+        let result = match result {
+            Ok(response) => Ok(self.network.main_document(response, &initiator).await),
+            Err(failure) => Err(failure),
+        };
+        Box::pin(self.handle_navigation(self.nav_epoch, result)).await;
     }
 
     fn cancel_dial(&mut self) {
@@ -3221,7 +3290,7 @@ impl Tab {
                 let url = outcome.final_url.clone();
                 let source = DownloadSource::NavigationResponse {
                     network: self.network.clone(),
-                    response: Box::new(outcome),
+                    response: Box::new(outcome.into()),
                 };
                 self.committing_nav = None;
                 self.download_navigation(FrameId::MAIN, url, source, request.purpose)
@@ -3599,7 +3668,7 @@ impl Tab {
             BrowserEvent::FileDialogOpened { picker, multiple } => {
                 self.record_file_dialog(frame, *picker, *multiple).await;
             }
-            BrowserEvent::Download(request) => self.handle_download_request(frame, request).await,
+            BrowserEvent::Download(download) => self.download_hyperlink(frame, download),
             BrowserEvent::WorkerStarted(start) => {
                 let start = start.clone();
                 self.record_event(TabEvent::WorkerStarted { frame, start })
@@ -3623,13 +3692,8 @@ impl Tab {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     async fn handle_main_navigation_started(&mut self, frame: FrameId, url: &str) {
-        let Some(url) = main_navigation_claim(self.binding.site(), frame, url) else {
-            return;
-        };
-        let url = url.to_string();
-        if !self.main_navigation_reports.report(&url) {
-            let navigation = NavigationId::mint();
-            self.record_navigation_began(navigation, FrameId::MAIN, url)
+        if let Some(url) = main_navigation_claim(self.binding.site(), frame, url) {
+            self.record_navigation_began(NavigationId::mint(), FrameId::MAIN, url.to_string())
                 .await;
         }
     }
@@ -3652,29 +3716,10 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
-    async fn handle_download_request(
-        &mut self,
-        frame: FrameId,
-        request: &renderer::DownloadRequest,
-    ) {
-        match request {
-            renderer::DownloadRequest::Hyperlink { url, filename } => {
-                self.download_hyperlink(frame, url, filename.as_deref());
-            }
-            renderer::DownloadRequest::Response {
-                url,
-                filename,
-                body,
-            } => {
-                self.download_frame_response(frame, url, filename.as_deref(), body)
-                    .await;
-            }
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
-    fn download_hyperlink(&self, frame: FrameId, spec: &str, filename: Option<&str>) {
-        let Ok(url) = Url::parse(spec) else {
+    fn download_hyperlink(&self, frame: FrameId, download: &renderer::HyperlinkDownload) {
+        let renderer::HyperlinkDownload { url, filename } = download;
+        let filename = filename.as_deref();
+        let Ok(url) = Url::parse(url) else {
             return;
         };
         let origin = if frame == FrameId::MAIN {
@@ -3685,9 +3730,7 @@ impl Tab {
         let Some(origin) = origin else {
             return;
         };
-        // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — the renderer only asks for data:, blob: and same-origin URLs; the browser checks again.
-        let eligible = url.scheme() == "data" || (origin.is_tuple() && url.origin() == origin);
-        if !eligible {
+        if !renderer::HyperlinkDownload::allows(&origin, &url) {
             return;
         }
         let source = match NavigableUrl::from_url(url.clone()) {
@@ -3727,19 +3770,11 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
-    async fn download_frame_response(
-        &mut self,
-        frame: FrameId,
-        spec: &str,
-        filename: Option<&str>,
-        body: &[u8],
-    ) {
-        let Ok(url) = Url::parse(spec) else {
-            return;
-        };
-        let source = DownloadSource::Local {
-            body: Some(body.to_owned()),
-            suggested_filename: download::suggested_filename(filename, None, &url),
+    async fn download_frame_navigation(&mut self, frame: FrameId, response: DownloadResponse) {
+        let url = response.final_url.clone();
+        let source = DownloadSource::NavigationResponse {
+            network: self.network.clone(),
+            response: Box::new(response),
         };
         self.download_navigation(frame, url, source, NavigationPurpose::Navigate)
             .await;
@@ -3909,7 +3944,6 @@ impl Tab {
             self.sync_histories().await;
             return;
         }
-        self.main_navigation_reports.clear();
         self.commit_main_navigation(navigable, outgoing_name).await;
     }
 
@@ -3918,7 +3952,6 @@ impl Tab {
         if frame != FrameId::MAIN {
             return;
         }
-        self.main_navigation_reports.clear();
         self.cancel_dial();
         if self.navigation.take_active().is_some() {
             self.navigation = Navigation::Failed;
@@ -4240,7 +4273,7 @@ impl Tab {
                 self.traverse_local(entry, url, html).await?;
             } else {
                 main_reloads = true;
-                self.begin_navigation(NavigationRequest::get(NavigationId::mint(), url));
+                self.begin_navigation(NavigationRequest::get(NavigationId::mint(), url), false);
                 self.traversal = Some(entry);
             }
         }
@@ -4316,7 +4349,7 @@ impl Tab {
                     .await;
                 return self.mount_local(None, url, html, tab).await;
             }
-            self.begin_navigation(NavigationRequest::get(navigation, url));
+            self.begin_navigation(NavigationRequest::get(navigation, url), false);
             self.traversal = Some(entry);
             return Ok(());
         }
@@ -4582,7 +4615,11 @@ fn main_navigation_claim(site: Option<&Site>, frame: FrameId, url: &str) -> Opti
         return None;
     }
     let url = NavigableUrl::parse(url)?;
-    site_allows_main_url(site, url.as_url()).then_some(url)
+    let fetched = matches!(
+        url.scheme(),
+        "http" | "https" | web_origin::EXTENSION_SCHEME
+    );
+    (fetched || site_allows_main_url(site, url.as_url())).then_some(url)
 }
 
 fn next_waiter_deadline(waiters: &[Waiter]) -> Option<Instant> {
@@ -4665,7 +4702,14 @@ async fn handle_command(
     let outcome = if command.abandoned() {
         TabOutcome::Continue
     } else {
-        command.serve(ServeContext { tab, waiters, id }).await
+        command
+            .serve(ServeContext {
+                tab,
+                server,
+                waiters,
+                id,
+            })
+            .await
     };
     if !matches!(outcome, TabOutcome::Retained | TabOutcome::Shutdown) {
         drain_renderer_events(tab, server, waiters).await;
@@ -4682,6 +4726,7 @@ impl Command {
             self,
             {
                 Self::Shutdown { .. } => false,
+                Self::Navigate(navigate) => navigate.abandoned(),
                 Self::Css(css) => css.abandoned(),
                 Self::Evaluate(evaluate) => evaluate.abandoned(),
                 Self::Inspect(inspect) => inspect.abandoned(),
@@ -4689,7 +4734,7 @@ impl Command {
                 Self::Screencast(screencast) => screencast.abandoned(),
                 Self::Input(input) => input.abandoned(),
             },
-            LoadHtml, LoadHtmlAt, ImportHistory, Goto, Execute, AddInitScript, MountInitScript,
+            Execute, AddInitScript, MountInitScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
             SetPageState, SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom,
             Screenshot, Render,
@@ -4698,7 +4743,12 @@ impl Command {
     }
 
     async fn serve(self, ctx: ServeContext<'_>) -> TabOutcome {
-        let ServeContext { tab, waiters, id } = ctx;
+        let ServeContext {
+            tab,
+            server,
+            waiters,
+            id,
+        } = ctx;
         match self {
             // https://w3c.github.io/webdriver/#executing-script — a waiter outlives this command, so it is registered before the loop resumes.
             Command::RunUntilLoadTimeout { timeout, reply } => {
@@ -4714,18 +4764,7 @@ impl Command {
                     serve_js_waiter(tab, waiters, id, frame, source, timeout, reply).await,
                 );
             }
-            Command::LoadHtml { html, reply } => answer(reply, tab.load_html(&html).await),
-            Command::LoadHtmlAt { url, html, reply } => {
-                answer(reply, tab.load_html_at(url, html).await);
-            }
-            Command::ImportHistory {
-                entries,
-                current_index,
-                reply,
-            } => answer(reply, tab.import_history(entries, current_index).await),
-            Command::Goto { request, reply } => {
-                let _result = reply.send(tab.goto_command(request).await);
-            }
+            Command::Navigate(navigate) => Box::pin(navigate.serve(tab, server, waiters)).await,
             Command::Execute {
                 frame,
                 source,
@@ -5568,9 +5607,9 @@ mod tests {
     use url::Url;
 
     use super::{
-        MainNavigationReports, TabError, TabEvent, TabId, TabTask, UnloadCheck,
-        frame_document_origin, frame_url_can_be_rewritten, main_navigation_claim, same_document,
-        seed_child_navigable, unload_check_from_renderer, unmounted_document_origin,
+        TabError, TabEvent, TabId, TabTask, UnloadCheck, frame_document_origin,
+        frame_url_can_be_rewritten, main_navigation_claim, same_document, seed_child_navigable,
+        unload_check_from_renderer, unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
@@ -5920,8 +5959,8 @@ mod tests {
         );
         assert_eq!(
             claim(Some(&site), FrameId::MAIN, "https://b.test/"),
-            None,
-            "a cross-site claim is dropped"
+            Some("https://b.test/".to_owned()),
+            "the browser fetches the page and picks its renderer, so any site may be claimed"
         );
         assert_eq!(
             claim(Some(&site), FrameId::MAIN, "data:text/html,x"),
@@ -5950,7 +5989,6 @@ mod tests {
             Some("about:blank".to_owned()),
             "an opaque site may navigate to about:blank"
         );
-        assert_eq!(claim(Some(&opaque), FrameId::MAIN, "https://a.test/"), None);
         assert_eq!(
             claim(None, FrameId::MAIN, "https://b.test/"),
             Some("https://b.test/".to_owned()),
@@ -5995,63 +6033,5 @@ mod tests {
         assert!(!handle.is_closed());
         drop(task);
         assert!(handle.is_closed(), "dropping the tab closes every handle");
-    }
-
-    #[test]
-    fn main_navigation_reports_pair_a_report_with_the_matching_begun_navigation() {
-        enum Op {
-            Report,
-            Begin,
-        }
-        type Step<'a> = (Op, &'a str, bool);
-        use Op::{Begin, Report};
-        let a = "https://example.test/a";
-        let b = "https://example.test/b";
-        let cases: [(&str, &[Step<'_>]); 6] = [
-            (
-                "report before begin",
-                &[(Report, a, false), (Begin, a, true)],
-            ),
-            (
-                "begin before report",
-                &[(Begin, a, false), (Report, a, true)],
-            ),
-            (
-                "other url does not pair",
-                &[(Report, a, false), (Begin, b, false)],
-            ),
-            (
-                "begin without report",
-                &[(Begin, a, false), (Begin, a, false)],
-            ),
-            (
-                "two rounds",
-                &[
-                    (Report, a, false),
-                    (Begin, a, true),
-                    (Report, a, false),
-                    (Begin, a, true),
-                ],
-            ),
-            (
-                "interleaved",
-                &[
-                    (Report, a, false),
-                    (Report, b, false),
-                    (Begin, a, true),
-                    (Begin, b, true),
-                ],
-            ),
-        ];
-        for (name, steps) in cases {
-            let mut reports = MainNavigationReports::default();
-            for (index, (op, url, expected)) in steps.iter().enumerate() {
-                let actual = match op {
-                    Report => reports.report(url),
-                    Begin => reports.page_navigation_began(url),
-                };
-                assert_eq!(actual, *expected, "{name} step {index}");
-            }
-        }
     }
 }

@@ -438,18 +438,17 @@ impl RendererEvent {
 
 // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DownloadRequest {
-    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
-    Hyperlink {
-        url: String,
-        filename: Option<String>,
-    },
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
-    Response {
-        url: String,
-        filename: Option<String>,
-        body: Vec<u8>,
-    },
+pub struct HyperlinkDownload {
+    pub url: String,
+    pub filename: Option<String>,
+}
+
+impl HyperlinkDownload {
+    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — a user agent may ignore the download attribute; Chromium follows cross-origin links instead, and so does tinybrowser.
+    #[must_use]
+    pub fn allows(origin: &url::Origin, url: &Url) -> bool {
+        url.scheme() == "data" || (origin.is_tuple() && url.origin() == *origin)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -534,7 +533,7 @@ pub enum BrowserEvent {
         multiple: bool,
     },
     // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
-    Download(DownloadRequest),
+    Download(HyperlinkDownload),
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     WorkerStarted(WorkerStart),
@@ -2037,14 +2036,6 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
         payload: &NavigationPayload,
     ) -> Option<WindowId>;
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    fn navigate_top_level(
-        &self,
-        url: &Url,
-        source: &NavigationSource,
-        payload: &NavigationPayload,
-    ) -> bool;
-
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
     fn set_window_name(&self, change: NameChange);
 
@@ -2115,16 +2106,6 @@ impl BrowsingContextHost for NoBrowsingContextHost {
         _payload: &NavigationPayload,
     ) -> Option<WindowId> {
         None
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    fn navigate_top_level(
-        &self,
-        _url: &Url,
-        _source: &NavigationSource,
-        _payload: &NavigationPayload,
-    ) -> bool {
-        false
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name

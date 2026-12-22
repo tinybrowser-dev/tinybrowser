@@ -1003,6 +1003,12 @@ impl TabRegistry {
         Ok(())
     }
 
+    pub(crate) fn main_document_id(&self, tab: TabId) -> Option<String> {
+        self.lock()
+            .get(&tab)
+            .map(|record| record.frames.main_document_id().to_owned())
+    }
+
     pub(crate) fn main_document(&self, tab: TabId) -> crate::frames::MainDocument {
         self.lock()
             .get(&tab)

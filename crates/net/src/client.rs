@@ -749,13 +749,7 @@ impl Agent {
                 return Err(NetError::RedirectLimit);
             }
             if let Some(gate) = dial.on_redirect {
-                next = apply_redirect_gate(
-                    gate,
-                    next,
-                    followed + 1,
-                    hop_status,
-                    &mut upgraded_redirect,
-                )?;
+                next = apply_redirect_gate(gate, next, followed + 1, &mut upgraded_redirect)?;
             }
             cross_site_redirect |= !cookies::schemeful_same_site(&url, &next);
             apply_redirect_policy(hop_status, &url, &next, &mut hop);
@@ -907,7 +901,7 @@ pub enum RedirectDecision {
     Upgrade { url: Url },
 }
 
-pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + Sync>;
+pub type RedirectGate = Arc<dyn Fn(&Url, u32) -> RedirectDecision + Send + Sync>;
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 fn layer_initial_headers(
@@ -1169,8 +1163,7 @@ fn resolve_location(current: &Url, location: &[u8]) -> Result<Url, NetError> {
 }
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
-#[must_use]
-pub fn redirect_to_bodyless_get(status: u16, method: &Method) -> bool {
+fn redirect_to_bodyless_get(status: u16, method: &Method) -> bool {
     (matches!(status, 301 | 302) && method == &Method::POST)
         || (status == 303 && method != &Method::GET && method != &Method::HEAD)
 }
@@ -1180,10 +1173,9 @@ fn apply_redirect_gate(
     gate: &RedirectGate,
     next: Url,
     hop: u32,
-    status: u16,
     upgraded_redirect: &mut Option<Url>,
 ) -> Result<Url, NetError> {
-    match gate(&next, hop, status) {
+    match gate(&next, hop) {
         RedirectDecision::Follow => Ok(next),
         RedirectDecision::Block { url } => Err(NetError::RedirectBlocked { url }),
         RedirectDecision::Upgrade { mut url } => {

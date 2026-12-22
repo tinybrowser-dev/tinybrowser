@@ -508,15 +508,6 @@ impl BrowsingContextHost for NullServices {
         None
     }
 
-    fn navigate_top_level(
-        &self,
-        url: &Url,
-        source: &crate::protocol::NavigationSource,
-        payload: &crate::protocol::NavigationPayload,
-    ) -> bool {
-        crate::protocol::NoBrowsingContextHost.navigate_top_level(url, source, payload)
-    }
-
     fn set_window_name(&self, _change: crate::protocol::NameChange) {}
 
     fn window_close(&self, _window: crate::protocol::WindowId) {}

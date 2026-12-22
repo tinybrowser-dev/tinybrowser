@@ -200,6 +200,12 @@ impl Response {
         self
     }
 
+    pub(crate) fn status(mut self, status: u16, reason: &'static str) -> Self {
+        self.status = status;
+        self.reason = reason;
+        self
+    }
+
     fn not_found() -> Self {
         Self {
             status: 404,
