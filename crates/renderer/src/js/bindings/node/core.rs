@@ -2482,6 +2482,7 @@ pub(super) fn run_html_insertion_steps(
     for step in steps {
         match step {
             InsertionStep::Iframe(id) => {
+                World::materialize_iframe(&world(ctx)?, id);
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
             }
             InsertionStep::Script(id) => prepare_classic_script(ctx, id)?,
