@@ -980,7 +980,6 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbFullyActive", 0, wrap_fully_active),
             ("__tbEmulation", 0, wrap_emulation),
             ("__tbMatchMedia", 1, wrap_match_media),
-            ("__tbMatchMediaFeature", 2, wrap_match_media_feature),
             ("__tbMaxTouchPoints", 0, wrap_max_touch_points),
             ("__tb_deliver_mutations", 0, wrap_deliver_mutations),
             ("__tb_viewport_size", 0, wrap_viewport_size),
@@ -1215,25 +1214,6 @@ fn match_media(ctx: Ctx<'_>, query: String) -> bool {
         return false;
     };
     blitz_dom::parse_media_query(&query).matches(&mut parsed.document.base)
-}
-
-// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
-// https://drafts.csswg.org/mediaqueries-5/#evaluating
-fn match_media_feature(ctx: Ctx<'_>, name: String, value: String) -> Result<Value<'_>> {
-    let matched = world(&ctx)?
-        .borrow()
-        .runtime
-        .emulation
-        .borrow()
-        .match_media_feature(&name, &value);
-    Ok(match matched {
-        None => Value::new_undefined(ctx.clone()),
-        Some(crate::protocol::MediaMatch::Matched) => Value::new_bool(ctx.clone(), true),
-        Some(crate::protocol::MediaMatch::Unmatched) => Value::new_bool(ctx.clone(), false),
-        Some(crate::protocol::MediaMatch::Unknown) => {
-            rquickjs::String::from_str(ctx.clone(), "unknown")?.into_value()
-        }
-    })
 }
 
 // https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
@@ -3650,7 +3630,6 @@ crate::js::host_fn::host_fn!(wrap_navigator_platform = navigator_platform(ctx) -
 crate::js::host_fn::host_fn!(wrap_emulation = emulation(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_fully_active = fully_active(ctx) -> try bool);
 crate::js::host_fn::host_fn!(wrap_match_media = match_media(ctx, query: String) -> bool);
-crate::js::host_fn::host_fn!(wrap_match_media_feature = match_media_feature(ctx, name: String, value: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_max_touch_points = max_touch_points(ctx) -> f64);
 crate::js::host_fn::host_fn!(wrap_viewport_size = viewport_size(ctx) -> Vec<f64>);
 crate::js::host_fn::host_fn!(wrap_device_pixel_ratio = device_pixel_ratio(ctx) -> f64);

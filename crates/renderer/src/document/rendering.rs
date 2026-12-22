@@ -11,7 +11,7 @@ const RENDER_BLOCKING_TIMEOUT: Duration = Duration::from_secs(4);
 impl Document {
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — the page has no visible work, so the event loop must not wake it for a rendering opportunity.
     pub(crate) fn rendering_needed(&self) -> bool {
-        self.resize_pending
+        self.viewport_changes.resize_pending
             || self.observations_pending.get()
             || self.animation_frames_pending()
             || self.scroll_animation_active()
@@ -34,7 +34,7 @@ impl Document {
 
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
     fn viewport_scroll_changed(&self, doc_id: u32, current: blitz_dom::Point<f64>) -> bool {
-        let previous = match self.last_viewport_scroll {
+        let previous = match self.viewport_changes.last_scroll {
             Some((id, point)) if id == doc_id => point,
             _ => blitz_dom::Point::ZERO,
         };
@@ -79,8 +79,8 @@ impl Document {
 
     // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
     pub(crate) fn run_resize_steps(&mut self) {
-        if self.resize_pending {
-            self.resize_pending = false;
+        if self.viewport_changes.resize_pending {
+            self.viewport_changes.resize_pending = false;
             self.fire_js(crate::js::JsRealm::fire_resize);
         }
         self.fire_js(crate::js::JsRealm::report_visual_viewport_changes);
@@ -115,7 +115,7 @@ impl Document {
             }
         };
         if let Some(observed) = observed {
-            self.last_viewport_scroll = Some(observed);
+            self.viewport_changes.last_scroll = Some(observed);
         }
         if events.is_empty() {
             return;
@@ -215,7 +215,11 @@ impl Document {
 
     // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
     pub(crate) fn evaluate_media_queries(&mut self) {
+        if !std::mem::take(&mut self.viewport_changes.media_environment_changed) {
+            return;
+        }
         self.fire_js(crate::js::JsRealm::report_media_changes);
+        self.for_each_isolated_realm(crate::js::JsRealm::report_media_changes);
     }
 
     // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events

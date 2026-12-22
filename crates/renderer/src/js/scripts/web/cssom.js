@@ -1636,7 +1636,31 @@ let __tbCssomRuleAddress;
   const __tbMediaQueryList = (text) => Boolean(host.__tbMatchMedia(String(text)));
   // https://drafts.csswg.org/cssom-view/#mediaquerylist
   const __tbMediaSlots = host.slots('MediaQueryList');
-  const __tbMediaLists = [];
+  // https://drafts.csswg.org/cssom-view/#mediaquerylist — a list stays alive only while a script or a change listener holds it, so the document tracks lists weakly; `onchange` holds its list here and `addEventListener` holds it in the host.
+  const __tbMediaHandlers = __tbPrivateSet();
+  const __tbMediaWeakRef = globalThis.WeakRef;
+  const __tbMediaDeref = __tbMediaWeakRef.prototype.deref;
+  const __tbMediaSweepFloor = 16;
+  let __tbMediaLists = [];
+  let __tbMediaSweepAt = __tbMediaSweepFloor;
+  function __tbLiveMediaLists() {
+    const lists = [];
+    const references = [];
+    for (let index = 0; index < __tbMediaLists.length; index++) {
+      const reference = __tbMediaLists[index];
+      const list = __tbApply(__tbMediaDeref, reference, []);
+      if (list === undefined) continue;
+      __tbArray.push(lists, list);
+      __tbArray.push(references, reference);
+    }
+    __tbMediaLists = references;
+    __tbMediaSweepAt = references.length * 2 + __tbMediaSweepFloor;
+    return lists;
+  }
+  function __tbTrackMediaList(list) {
+    if (__tbMediaLists.length >= __tbMediaSweepAt) __tbLiveMediaLists();
+    __tbArray.push(__tbMediaLists, new __tbMediaWeakRef(list));
+  }
   const __tbEventTarget = globalThis.EventTarget;
   const __tbEvent = globalThis.Event;
   const __tbAddEventListener = __tbEventTarget.prototype.addEventListener;
@@ -1685,7 +1709,10 @@ let __tbCssomRuleAddress;
   Object.defineProperty(MediaQueryList.prototype, 'onchange', {
     get() { return __tbMediaBrand(this).onchange; },
     set(value) {
-      __tbMediaBrand(this).onchange = typeof value === 'function' ? value : null;
+      const slot = __tbMediaBrand(this);
+      slot.onchange = typeof value === 'function' ? value : null;
+      if (slot.onchange === null) __tbMediaHandlers.delete(this);
+      else __tbMediaHandlers.add(this);
     },
     enumerable: true, configurable: true,
   });
@@ -1713,9 +1740,10 @@ let __tbCssomRuleAddress;
   });
   const __tbMediaQueryListEvent = globalThis.MediaQueryListEvent;
   function __tbReportMediaChanges() {
-    for (const list of __tbMediaLists) {
+    const lists = __tbLiveMediaLists();
+    for (let index = 0; index < lists.length; index++) {
+      const list = lists[index];
       const slot = __tbMediaSlots.get(list);
-      if (!slot) continue;
       const matches = __tbMediaQueryList(slot.media);
       if (matches === slot.matches) continue;
       slot.matches = matches;
@@ -1723,7 +1751,7 @@ let __tbCssomRuleAddress;
         media: slot.media,
         matches,
       });
-      __tbApply(__tbDispatchEvent, list, [event]);
+      host.__tbDispatchTargetTrusted(list, event);
     }
   }
   host.__tbReportMediaChanges = __tbReportMediaChanges;
@@ -1745,7 +1773,7 @@ let __tbCssomRuleAddress;
         matches: __tbMediaQueryList(query),
         onchange: null,
       });
-      __tbMediaLists.push(list);
+      __tbTrackMediaList(list);
       return list;
     },
     writable: true, configurable: true,
