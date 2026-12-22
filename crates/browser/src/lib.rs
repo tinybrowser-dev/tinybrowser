@@ -56,7 +56,8 @@ pub use config::{
 pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use dnr;
 pub use download::{
-    DownloadBehavior, DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted,
+    Download, DownloadBehavior, DownloadEvent, DownloadId, DownloadNaming, DownloadOutcome,
+    DownloadProgress,
 };
 pub use emulation::{EmulationUpdate, MediaFeatures, Target};
 #[cfg(not(target_family = "wasm"))]

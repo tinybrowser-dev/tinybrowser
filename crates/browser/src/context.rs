@@ -656,6 +656,11 @@ impl BrowserContext {
         true
     }
 
+    #[must_use]
+    pub(crate) fn downloads(&self) -> &DownloadManager {
+        &self.downloads
+    }
+
     pub(crate) fn add_context_init_script(
         &self,
         context: &UserContextId,

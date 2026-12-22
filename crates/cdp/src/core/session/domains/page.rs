@@ -197,15 +197,17 @@ impl Session {
             .get(&tab_id)
             .map_or_default(ToString::to_string);
         self.defer(async move {
-            let (loader_id, error_text) =
+            let ended =
                 crate::core::dispatch::wait_for_navigation_with_id(events, Duration::from_secs(30))
                     .await;
-            let loader_id = loader_id.map_or(fallback_loader, |id| id.to_string());
+            let loader_id = ended
+                .navigation
+                .map_or(fallback_loader, |id| id.to_string());
             request.reply::<cdp::NavigateParams>(cdp::NavigateResult {
                 frame_id,
                 loader_id: Some(LoaderId(loader_id)),
-                error_text: error_text.map(str::to_owned),
-                is_download: None,
+                error_text: ended.error_text.map(str::to_owned),
+                is_download: ended.is_download.then_some(true),
             })
         });
         Ok(DispatchResult::Deferred)

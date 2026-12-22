@@ -22,9 +22,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use browser::{
-    AutomationSession, BrowserHandle, BrowserLifecycleEvent, FrameId, FrameInfo, NavigationId,
-    NetworkEvent, NetworkRequestId, PromptEvent, SameDocumentKind, TabEvent, TabHandle, TabId,
-    UserContextId, now_millis,
+    AutomationSession, BrowserHandle, BrowserLifecycleEvent, Download, DownloadEvent,
+    DownloadOutcome, FrameId, FrameInfo, NavigationId, NetworkEvent, NetworkRequestId, PromptEvent,
+    SameDocumentKind, TabEvent, TabHandle, TabId, UserContextId, now_millis,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -300,8 +300,6 @@ pub(crate) struct Navigations {
     loading: HashMap<(TabId, FrameId), PendingNavigation>,
     failed: HashMap<(TabId, FrameId), PendingNavigation>,
     waiters: HashMap<NavigationId, NavigationWaiter>,
-    // https://w3c.github.io/webdriver-bidi/#download-id-map
-    downloads: HashMap<browser::DownloadId, DownloadIds>,
 }
 
 pub(crate) struct NavigationWaiter {
@@ -342,14 +340,6 @@ impl Resume {
     pub(crate) fn send(self) {
         let _ = self.sender.send(self.end);
     }
-}
-
-// https://w3c.github.io/webdriver-bidi/#download-id-map
-#[derive(Clone)]
-pub(crate) struct DownloadIds {
-    download: String,
-    navigation: Option<NavigationId>,
-    key: (TabId, FrameId),
 }
 
 pub(crate) struct PendingNavigation {
@@ -501,8 +491,6 @@ impl Navigations {
         mut matches: impl FnMut((TabId, FrameId)) -> bool,
     ) -> Vec<EndedNavigation> {
         let mut pending = Vec::new();
-        // https://w3c.github.io/webdriver-bidi/#download-id-map — a download whose browsing context is gone has no end event to wait for.
-        self.downloads.retain(|_, ids| !matches(ids.key));
         self.failed.retain(|key, _| !matches(*key));
         for (map, outcome) in [
             (&mut self.started, NavigationOutcome::Failed),
@@ -630,39 +618,26 @@ impl Navigations {
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
-    fn download_will_begin(
+    fn became_download(
         &mut self,
         key: (TabId, FrameId),
-        download: browser::DownloadId,
+        navigation: NavigationId,
         url: &str,
-        navigation: bool,
-    ) -> (DownloadIds, Option<Resume>) {
-        let nav = if navigation {
-            self.started.remove(&key)
-        } else {
-            None
-        };
-        let resume = nav.as_ref().and_then(|nav| {
-            self.resume(
-                nav.id,
-                WaitCondition::Complete,
-                NavigationEnd::DownloadStarted {
-                    url: url.to_owned(),
-                },
-            )
-        });
-        let ids = DownloadIds {
-            download: download.get().to_string(),
-            navigation: nav.map(|nav| nav.id),
-            key,
-        };
-        self.downloads.insert(download, ids.clone());
-        (ids, resume)
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-end
-    fn download_end(&mut self, download: browser::DownloadId) -> Option<DownloadIds> {
-        self.downloads.remove(&download)
+    ) -> Option<Resume> {
+        if self
+            .started
+            .get(&key)
+            .is_some_and(|nav| nav.id == navigation)
+        {
+            self.started.remove(&key);
+        }
+        self.resume(
+            navigation,
+            WaitCondition::Complete,
+            NavigationEnd::DownloadStarted {
+                url: url.to_owned(),
+            },
+        )
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
@@ -1047,6 +1022,23 @@ fn network_task(state: Arc<BidiState>, mut rx: broadcast::Receiver<NetworkEvent>
     })
 }
 
+fn download_task(state: Arc<BidiState>, mut rx: broadcast::Receiver<DownloadEvent>) -> Task {
+    Box::pin(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => forward_download_event(&state, event).await,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    logging::warn!(
+                        target: "webdriver::bidi",
+                        "download broadcast lagged by {skipped} events"
+                    );
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
 fn prompt_task(state: Arc<BidiState>, mut rx: broadcast::Receiver<PromptEvent>) -> Task {
     Box::pin(async move {
         loop {
@@ -1091,6 +1083,7 @@ impl Connection {
         let lifecycle_rx = automation.subscribe_lifecycle();
         let network_rx = automation.subscribe_network();
         let prompt_rx = automation.subscribe_prompts();
+        let download_rx = browser.subscribe_downloads();
         let extension_test_rx = browser.subscribe_extension_test_events();
         let standalone = initial_session.is_none();
         let state = Arc::new(BidiState {
@@ -1119,6 +1112,7 @@ impl Connection {
             lifecycle_task(Arc::clone(&state), lifecycle_rx),
             network_task(Arc::clone(&state), network_rx),
             prompt_task(Arc::clone(&state), prompt_rx),
+            download_task(Arc::clone(&state), download_rx),
             Box::pin(extension_test::forward(
                 Arc::clone(&state),
                 extension_test_rx,
@@ -1707,6 +1701,11 @@ async fn forward_nav_tab_event(
             kind: SameDocumentKind::HistoryUpdate | SameDocumentKind::Traversal,
             ..
         } => return emit_history_updated(state, tab_id, frame, &url, ts).await,
+        TabEvent::NavigationBecameDownload {
+            navigation: id,
+            frame,
+            url,
+        } => return forward_became_download(state, (tab_id, frame), id, &url).await,
         TabEvent::DomContentLoaded => (
             FrameId::MAIN,
             tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
@@ -1733,8 +1732,6 @@ async fn forward_nav_tab_event(
         | TabEvent::Binding { .. }
         | TabEvent::NavigationRequested { .. }
         | TabEvent::FileDialogOpened { .. }
-        | TabEvent::DownloadWillBegin(_)
-        | TabEvent::DownloadEnd(_)
         | TabEvent::WorkerStarted { .. }
         | TabEvent::WorkerOwnerAdded { .. }
         | TabEvent::WorkerStopped { .. }
@@ -1798,7 +1795,8 @@ async fn forward_tab_event(
         | TabEvent::NavigationFailed(_)
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FrameDomContentLoaded { .. }
-        | TabEvent::FrameLoad { .. }) => {
+        | TabEvent::FrameLoad { .. }
+        | TabEvent::NavigationBecameDownload { .. }) => {
             let committed = committed_frame(&event);
             forward_nav_tab_event(state, tab_id, tab, event, ts).await;
             if let Some(frame) = committed {
@@ -1854,10 +1852,6 @@ async fn forward_tab_event(
                 multiple,
             },
         ),
-        TabEvent::DownloadWillBegin(started) => {
-            forward_download_will_begin(state, tab_id, started, ts).await;
-        }
-        TabEvent::DownloadEnd(finished) => forward_download_end(state, tab_id, finished, ts).await,
         TabEvent::WorkerStarted { frame, start } => {
             realm::on_worker_started(state, tab, frame, start).await;
         }
@@ -1889,84 +1883,115 @@ async fn forward_tab_event(
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
-async fn forward_download_will_begin(
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
+async fn forward_became_download(
     state: &Arc<BidiState>,
-    tab_id: TabId,
-    started: browser::DownloadStarted,
-    timestamp: u64,
+    key: (TabId, FrameId),
+    navigation: NavigationId,
+    url: &str,
 ) {
-    let (ids, resume) = state.navigations.lock().await.download_will_begin(
-        (tab_id, started.frame),
-        started.download,
-        &started.url,
-        started.navigation,
-    );
-    state
-        .emit::<bc::DownloadWillBegin>(
-            Some(tab_id),
-            &bc::DownloadWillBeginParams {
-                download: bc::Download(ids.download),
-                suggested_filename: started.suggested_filename,
-                context: browsing_context_id(tab_id, started.frame),
-                navigation: navigation_field(ids.navigation),
-                timestamp: JsUint::saturating(timestamp),
-                url: started.url,
-                user_context: state.user_context_param(tab_id),
-            },
-        )
-        .await;
+    let resume = state
+        .navigations
+        .lock()
+        .await
+        .became_download(key, navigation, url);
     if let Some(resume) = resume {
         resume.send();
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
-async fn forward_download_end(
+async fn emit_moved_navigation_started(
     state: &Arc<BidiState>,
-    tab_id: TabId,
-    finished: browser::DownloadFinished,
-    timestamp: u64,
+    download: &Download,
+    timestamp: JsUint,
 ) {
-    let ids = state
-        .navigations
-        .lock()
-        .await
-        .download_end(finished.download);
-    let Some(ids) = ids else {
-        return;
-    };
-    let download = bc::Download(ids.download);
-    let context = browsing_context_id(tab_id, finished.frame);
-    let navigation = navigation_field(ids.navigation);
-    let timestamp = JsUint::saturating(timestamp);
-    let user_context = state.user_context_param(tab_id);
-    let params = match finished.outcome {
-        browser::DownloadOutcome::Complete { filepath } => {
-            bc::DownloadEndParams::DownloadCompleteParams(bc::DownloadCompleteParams {
-                status: bc::DownloadCompleteParamsStatus::Complete,
-                download,
-                filepath: filepath.map_or(Nullable::Null, Nullable::Value),
-                context,
-                navigation,
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    // https://github.com/GoogleChromeLabs/chromium-bidi/blob/main/src/bidiMapper/modules/context/BrowsingContextImpl.ts — the opener reports the navigation of a tab that was opened only for a download.
+    state
+        .emit_with_context::<bc::NavigationStarted>(
+            Some(download.tab),
+            Some(&download.user_context),
+            &NavigationInfo {
+                context: browsing_context_id(download.tab, download.frame),
+                navigation: navigation_field(download.navigation),
                 timestamp,
-                url: finished.url,
-                user_context,
-            })
+                url: download.url.clone(),
+                user_context: Some(user_context_id(&download.user_context)),
+            },
+        )
+        .await;
+}
+
+async fn forward_download_event(state: &Arc<BidiState>, event: DownloadEvent) {
+    let timestamp = JsUint::saturating(now_millis());
+    match event {
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
+        DownloadEvent::WillBegin {
+            download,
+            suggested_filename,
+        } => {
+            if download.opened_tab.is_some() {
+                emit_moved_navigation_started(state, &download, timestamp).await;
+            }
+            state
+                .emit_with_context::<bc::DownloadWillBegin>(
+                    Some(download.tab),
+                    Some(&download.user_context),
+                    &bc::DownloadWillBeginParams {
+                        download: bc::Download(download.id.to_string()),
+                        suggested_filename,
+                        context: browsing_context_id(download.tab, download.frame),
+                        navigation: navigation_field(download.navigation),
+                        timestamp,
+                        url: download.url.clone(),
+                        user_context: Some(user_context_id(&download.user_context)),
+                    },
+                )
+                .await;
         }
-        browser::DownloadOutcome::Canceled => {
-            bc::DownloadEndParams::DownloadCanceledParams(bc::DownloadCanceledParams {
-                status: bc::DownloadCanceledParamsStatus::Canceled,
-                download,
-                context,
-                navigation,
-                timestamp,
-                url: finished.url,
-                user_context,
-            })
+        DownloadEvent::Progress { .. } => {}
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
+        DownloadEvent::End {
+            download, outcome, ..
+        } => {
+            let id = bc::Download(download.id.to_string());
+            let context = browsing_context_id(download.tab, download.frame);
+            let navigation = navigation_field(download.navigation);
+            let user_context = Some(user_context_id(&download.user_context));
+            let params = match outcome {
+                DownloadOutcome::Complete { filepath } => {
+                    bc::DownloadEndParams::DownloadCompleteParams(bc::DownloadCompleteParams {
+                        status: bc::DownloadCompleteParamsStatus::Complete,
+                        download: id,
+                        filepath: Nullable::Value(filepath.to_string_lossy().into_owned()),
+                        context,
+                        navigation,
+                        timestamp,
+                        url: download.url.clone(),
+                        user_context,
+                    })
+                }
+                DownloadOutcome::Canceled => {
+                    bc::DownloadEndParams::DownloadCanceledParams(bc::DownloadCanceledParams {
+                        status: bc::DownloadCanceledParamsStatus::Canceled,
+                        download: id,
+                        context,
+                        navigation,
+                        timestamp,
+                        url: download.url.clone(),
+                        user_context,
+                    })
+                }
+            };
+            state
+                .emit_with_context::<bc::DownloadEnd>(
+                    Some(download.tab),
+                    Some(&download.user_context),
+                    &params,
+                )
+                .await;
         }
-    };
-    state.emit::<bc::DownloadEnd>(Some(tab_id), &params).await;
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#event-input-fileDialogOpened
@@ -2784,45 +2809,11 @@ mod tests {
         let mut navs = Navigations::default();
         let (requested, _rx) = navs.request(key.0, key.1, A, WaitCondition::Complete);
         navs.start(key, requested, A);
-        let download = browser::DownloadId::next();
-        let (ids, resume) = navs.download_will_begin(key, download, B, true);
-        assert_eq!(ids.navigation, Some(requested));
-        assert_eq!(ids.download, download.get().to_string());
         assert_eq!(
-            resumed(resume),
+            resumed(navs.became_download(key, requested, B)),
             Some(NavigationEnd::DownloadStarted { url: B.to_owned() })
         );
         assert_eq!(navs.for_request(key), None);
-        let end = navs
-            .download_end(download)
-            .expect("the download is still tracked");
-        assert_eq!(end.download, ids.download);
-        assert_eq!(end.navigation, Some(requested));
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
-    #[test]
-    fn a_hyperlink_download_leaves_the_ongoing_navigation_alone() {
-        let key = key(1);
-        let mut navs = Navigations::default();
-        let started = page_start(&mut navs, key, A);
-        let (ids, resume) = navs.download_will_begin(key, browser::DownloadId::next(), B, false);
-        assert_eq!(ids.navigation, None);
-        assert!(resume.is_none());
-        assert_eq!(navs.for_request(key), Some(started));
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#download-id-map
-    #[test]
-    fn closing_a_tab_drops_its_pending_downloads() {
-        let key = key(1);
-        let mut navs = Navigations::default();
-        let download = browser::DownloadId::next();
-        let (_, resume) = navs.download_will_begin(key, download, A, false);
-        assert!(resume.is_none());
-        let ended = navs.discard_where(|closed| closed.0 == key.0);
-        assert!(ended.is_empty());
-        assert!(navs.download_end(download).is_none());
     }
 
     #[test]

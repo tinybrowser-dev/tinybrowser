@@ -21,9 +21,7 @@ use url::Url;
 use crate::assignment::{Assignment, RendererWake};
 use crate::browser::{BrowserLifecycleEvent, LifecycleNotifier, RegistryError, TabRegistry};
 use crate::context::{PartitionServices, UserContextId};
-#[cfg(not(target_family = "wasm"))]
-use crate::download::DownloadFile;
-use crate::download::{self, DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted};
+use crate::download::{self, DownloadRequest, DownloadSource};
 use crate::exchange::{self, Queue, RequestId, ServerInput};
 use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
@@ -245,10 +243,12 @@ pub enum TabEvent {
         picker: u64,
         multiple: bool,
     },
-    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
-    DownloadWillBegin(DownloadStarted),
-    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
-    DownloadEnd(DownloadFinished),
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
+    NavigationBecameDownload {
+        navigation: NavigationId,
+        frame: FrameId,
+        url: String,
+    },
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     WorkerStarted {
@@ -328,7 +328,16 @@ impl fmt::Display for TabId {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationPurpose {
+    Navigate,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    OpenNewTab { source: (TabId, FrameId) },
+}
+
 struct GotoRequest {
+    purpose: NavigationPurpose,
     // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation
     id: NavigationId,
     url: String,
@@ -831,6 +840,7 @@ impl TabHandle {
             });
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
+                purpose: NavigationPurpose::Navigate,
                 id: NavigationId::mint(),
                 url: url.to_owned(),
                 navigation: renderer::NavigationPayload::get(),
@@ -849,8 +859,37 @@ impl TabHandle {
         initiator: NavigationInitiator,
         navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
+        self.goto_for(NavigationPurpose::Navigate, url, initiator, navigation)
+            .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable — the navigation this new tab was created for.
+    pub(crate) async fn open_from(
+        &self,
+        source: (TabId, FrameId),
+        url: &str,
+        initiator: NavigationInitiator,
+        navigation: renderer::NavigationPayload,
+    ) -> Result<GotoOutcome, TabError> {
+        self.goto_for(
+            NavigationPurpose::OpenNewTab { source },
+            url,
+            initiator,
+            navigation,
+        )
+        .await
+    }
+
+    async fn goto_for(
+        &self,
+        purpose: NavigationPurpose,
+        url: &str,
+        initiator: NavigationInitiator,
+        navigation: renderer::NavigationPayload,
+    ) -> Result<GotoOutcome, TabError> {
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
+                purpose,
                 id: NavigationId::mint(),
                 url: url.to_owned(),
                 navigation,
@@ -881,6 +920,7 @@ impl TabHandle {
     ) -> Result<GotoOutcome, TabError> {
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
+                purpose: NavigationPurpose::Navigate,
                 id: NavigationId::mint(),
                 url: url.to_owned(),
                 navigation: renderer::NavigationPayload::get(),
@@ -1320,6 +1360,7 @@ impl TabHandle {
             return self
                 .ask(|reply| Command::Goto {
                     request: GotoRequest {
+                        purpose: NavigationPurpose::Navigate,
                         id: navigation,
                         url: url.to_owned(),
                         navigation: renderer::NavigationPayload::get(),
@@ -1563,11 +1604,28 @@ pub(crate) struct NavigationInitiator {
     pub(crate) download: bool,
 }
 
-struct ActiveNavigation {
+struct NavigationRequest {
     id: NavigationId,
+    purpose: NavigationPurpose,
     url: NavigableUrl,
     navigation: renderer::NavigationPayload,
     initiator: Option<NavigationInitiator>,
+}
+
+impl NavigationRequest {
+    fn get(id: NavigationId, url: NavigableUrl) -> Self {
+        Self {
+            id,
+            purpose: NavigationPurpose::Navigate,
+            url,
+            navigation: renderer::NavigationPayload::get(),
+            initiator: None,
+        }
+    }
+}
+
+struct ActiveNavigation {
+    request: NavigationRequest,
     epoch: u64,
     submitted: bool,
     began: bool,
@@ -1875,6 +1933,8 @@ struct Tab {
     committing_nav: Option<NavigationId>,
     // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
     requested_navigations: HashMap<FrameId, NavigationId>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
+    began_navigations: HashMap<FrameId, NavigationId>,
     nav_epoch: u64,
     main_navigation_reports: MainNavigationReports,
     mount_generation: u64,
@@ -1954,6 +2014,7 @@ impl Tab {
             navigation: Navigation::Idle,
             committing_nav: None,
             requested_navigations: HashMap::new(),
+            began_navigations: HashMap::new(),
             nav_epoch: 0,
             main_navigation_reports: MainNavigationReports::default(),
             mount_generation: 0,
@@ -2109,12 +2170,7 @@ impl Tab {
             return self.mount_local(None, url, html, tab).await;
         }
         if self.document_url != *url.as_url() {
-            self.begin_navigation(
-                NavigationId::mint(),
-                url,
-                None,
-                renderer::NavigationPayload::get(),
-            );
+            self.begin_navigation(NavigationRequest::get(NavigationId::mint(), url));
             self.traversal = Some(current);
         }
         Ok(())
@@ -2208,38 +2264,21 @@ impl Tab {
         }
     }
 
-    fn begin_navigation(
-        &mut self,
-        id: NavigationId,
-        url: NavigableUrl,
-        initiator: Option<NavigationInitiator>,
-        navigation: renderer::NavigationPayload,
-    ) {
-        let began = initiator.is_some()
+    fn begin_navigation(&mut self, request: NavigationRequest) {
+        let began = request.initiator.is_some()
             && self
                 .main_navigation_reports
-                .page_navigation_began(url.as_str());
-        self.begin_reported_navigation(id, url, initiator, navigation, began);
+                .page_navigation_began(request.url.as_str());
+        self.begin_reported_navigation(request, began);
     }
 
-    fn begin_reported_navigation(
-        &mut self,
-        id: NavigationId,
-        url: NavigableUrl,
-        initiator: Option<NavigationInitiator>,
-        navigation: renderer::NavigationPayload,
-        began: bool,
-    ) {
+    fn begin_reported_navigation(&mut self, request: NavigationRequest, began: bool) {
         self.traversal = None;
         self.nav_epoch = self.nav_epoch.saturating_add(1);
-        let epoch = self.nav_epoch;
         self.navigation.clear_failure();
         self.navigation = Navigation::Active(Box::new(ActiveNavigation {
-            id,
-            url,
-            navigation,
-            initiator,
-            epoch,
+            request,
+            epoch: self.nav_epoch,
             submitted: false,
             began,
         }));
@@ -2255,12 +2294,8 @@ impl Tab {
                 return Err(TabError::InvalidUrl { spec: request.url });
             }
             Err(ResolveUrlError::Unsupported(url)) => {
-                self.record_event(TabEvent::NavigationBegan {
-                    navigation: request.id,
-                    frame: FrameId::MAIN,
-                    url: url.to_string(),
-                })
-                .await;
+                self.record_navigation_began(request.id, FrameId::MAIN, url.to_string())
+                    .await;
                 self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
                     .await;
                 return Err(TabError::InvalidUrl { spec: request.url });
@@ -2281,21 +2316,28 @@ impl Tab {
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
         }
+        let unload_checked = request.unload_checked;
+        let navigation = NavigationRequest {
+            id: request.id,
+            purpose: request.purpose,
+            url,
+            navigation: request.navigation,
+            initiator: request.initiator,
+        };
         if self.binding.is_attached() && !self.binding.crashed() {
-            let nav_id = request.id;
-            let reported = request.initiator.is_some()
+            let reported = navigation.initiator.is_some()
                 && self
                     .main_navigation_reports
-                    .page_navigation_began(url.as_str());
+                    .page_navigation_began(navigation.url.as_str());
             if !reported {
-                self.record_event(TabEvent::NavigationBegan {
-                    navigation: nav_id,
-                    frame: FrameId::MAIN,
-                    url: url.to_string(),
-                })
+                self.record_navigation_began(
+                    navigation.id,
+                    FrameId::MAIN,
+                    navigation.url.to_string(),
+                )
                 .await;
             }
-            if !request.unload_checked {
+            if !unload_checked {
                 let check = match self.prompt_to_unload(FrameId::MAIN).await {
                     Ok(UnloadCheck::Continue) => Ok(()),
                     Ok(UnloadCheck::Canceled) => Err(TabError::NavigationCanceled),
@@ -2307,16 +2349,10 @@ impl Tab {
                     return Err(error);
                 }
             }
-            self.begin_reported_navigation(
-                nav_id,
-                url,
-                request.initiator,
-                request.navigation,
-                true,
-            );
+            self.begin_reported_navigation(navigation, true);
             return Ok(GotoOutcome::CrossDocument);
         }
-        self.begin_navigation(request.id, url, request.initiator, request.navigation);
+        self.begin_navigation(navigation);
         Ok(GotoOutcome::CrossDocument)
     }
 
@@ -2495,7 +2531,7 @@ impl Tab {
         let navigation = self
             .navigation
             .active()
-            .map(|n| n.id)
+            .map(|nav| nav.request.id)
             .or(self.committing_nav)
             .unwrap_or_else(NavigationId::mint);
         self.record_event(TabEvent::DocumentCommitted {
@@ -2778,26 +2814,22 @@ impl Tab {
     fn take_data_navigation(&mut self) -> Option<(NavigationId, NavigableUrl, bool)> {
         let local = self.navigation.active().is_some_and(|nav| {
             !nav.submitted
-                && (matches!(nav.url.scheme(), "data" | "blob")
-                    || (nav.url.scheme() == "about" && nav.url.path() == "blank"))
+                && (matches!(nav.request.url.scheme(), "data" | "blob")
+                    || (nav.request.url.scheme() == "about" && nav.request.url.path() == "blank"))
         });
         if !local {
             return None;
         }
         self.navigation
             .take_active()
-            .map(|nav| (nav.id, nav.url, nav.began))
+            .map(|nav| (nav.request.id, nav.request.url, nav.began))
     }
 
     async fn run_data_navigation(&mut self, nav_id: NavigationId, url: NavigableUrl, began: bool) {
         self.committing_nav = Some(nav_id);
         if !began {
-            self.record_event(TabEvent::NavigationBegan {
-                navigation: nav_id,
-                frame: FrameId::MAIN,
-                url: url.to_string(),
-            })
-            .await;
+            self.record_navigation_began(nav_id, FrameId::MAIN, url.to_string())
+                .await;
         }
         let mounted = self.commit_data_navigation(url).await;
         if mounted {
@@ -2952,13 +2984,12 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-ua-inline — Chrome and Firefox also commit a user agent page on a network error, so the tab leaves the old document and its load event fires.
-    async fn commit_error_document(&mut self, requested: Option<&Url>, failure: &DialFailure) {
+    async fn commit_error_document(&mut self, requested: &Url, failure: &DialFailure) {
         let document_url = NavigableUrl::about_blank();
-        let history_url = requested
-            .and_then(|url| NavigableUrl::from_url(url.clone()).ok())
-            .unwrap_or_else(|| document_url.clone());
+        let history_url =
+            NavigableUrl::from_url(requested.clone()).unwrap_or_else(|_| document_url.clone());
         let detail = format!("{failure:?}");
-        let target = requested.map_or_else(|| "this address".to_owned(), log_url);
+        let target = log_url(requested);
         let body = format!(
             "<!doctype html><meta charset=utf-8><title>This page could not be loaded</title>\
              <h1>This page could not be loaded</h1>\
@@ -3099,9 +3130,9 @@ impl Tab {
             return;
         }
         let epoch = nav.epoch;
-        let url = nav.url.as_url().clone();
-        let initiator = nav.initiator.clone();
-        let navigation = nav.navigation.clone();
+        let url = nav.request.url.as_url().clone();
+        let initiator = nav.request.initiator.clone();
+        let navigation = nav.request.navigation.clone();
         let began = nav.began;
         self.cancel_dial();
         let (cancel, cancel_rx) = watch::channel(false);
@@ -3122,14 +3153,10 @@ impl Tab {
         let navigation = self
             .navigation
             .active()
-            .map_or_else(NavigationId::mint, |n| n.id);
+            .map_or_else(NavigationId::mint, |nav| nav.request.id);
         if !began {
-            self.record_event(TabEvent::NavigationBegan {
-                navigation,
-                frame: FrameId::MAIN,
-                url: url.to_string(),
-            })
-            .await;
+            self.record_navigation_began(navigation, FrameId::MAIN, url.to_string())
+                .await;
         }
         let _ = self
             .events
@@ -3153,19 +3180,19 @@ impl Tab {
     }
 
     async fn handle_navigation(&mut self, epoch: u64, result: Result<NavOutcome, DialFailure>) {
-        let active = self
+        if self
             .navigation
             .active()
-            .is_some_and(|nav| nav.epoch == epoch);
-        if !active {
+            .is_none_or(|nav| nav.epoch != epoch)
+        {
             return;
         }
-        let nav_id = self.navigation.active().map(|nav| nav.id);
-        let url = self.navigation.active().map(|nav| nav.url.as_url().clone());
+        let Some(ActiveNavigation { request, .. }) = self.navigation.take_active() else {
+            return;
+        };
         self.dial_cancel = None;
         self.dial_guard = None;
-        self.navigation.cancel();
-        self.committing_nav = nav_id;
+        self.committing_nav = Some(request.id);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry — a response with an attachment disposition is handed to the download path.
         let result = match result {
             Ok(outcome) if download::is_attachment(&outcome.headers) => {
@@ -3191,7 +3218,14 @@ impl Tab {
                     self.committing_nav = None;
                     return;
                 }
-                self.download_navigation(outcome).await;
+                let url = outcome.final_url.clone();
+                let source = DownloadSource::NavigationResponse {
+                    network: self.network.clone(),
+                    response: Box::new(outcome),
+                };
+                self.committing_nav = None;
+                self.download_navigation(FrameId::MAIN, url, source, request.purpose)
+                    .await;
                 return;
             }
             other => other,
@@ -3199,14 +3233,17 @@ impl Tab {
         self.document = DocumentLoad::Loading;
         match result {
             Ok(outcome) => {
-                self.handle_navigation_ok(nav_id, outcome).await;
+                self.handle_navigation_ok(request.id, outcome).await;
             }
-            Err(failure) => self.handle_navigation_err(url.as_ref(), &failure).await,
+            Err(failure) => {
+                self.handle_navigation_err(request.url.as_url(), &failure)
+                    .await;
+            }
         }
         self.committing_nav = None;
     }
 
-    async fn handle_navigation_ok(&mut self, nav_id: Option<NavigationId>, outcome: NavOutcome) {
+    async fn handle_navigation_ok(&mut self, navigation: NavigationId, outcome: NavOutcome) {
         let status = outcome.status;
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
         if status == 204 || status == 205 {
@@ -3257,7 +3294,6 @@ impl Tab {
                     .response_completed(req_meta, &resp_meta, body.len());
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-responseReceived
-            let navigation = nav_id.unwrap_or_else(NavigationId::mint);
             self.record_event(TabEvent::NavigationResponded {
                 navigation,
                 status,
@@ -3286,11 +3322,11 @@ impl Tab {
         }
     }
 
-    async fn handle_navigation_err(&mut self, url: Option<&Url>, failure: &DialFailure) {
+    async fn handle_navigation_err(&mut self, url: &Url, failure: &DialFailure) {
         logging::error!(
             target: "browser::tab",
             "navigation dial failed for {}: {failure:?}",
-            url.map(log_url).as_deref().unwrap_or("unknown")
+            log_url(url)
         );
         let detail = format!("{failure:?}").to_ascii_lowercase();
         let reason = if detail.contains("refused") {
@@ -3456,12 +3492,8 @@ impl Tab {
             return;
         };
         let navigation = self.take_requested_navigation(frame);
-        self.record_event(TabEvent::NavigationBegan {
-            navigation,
-            frame,
-            url: url.to_string(),
-        })
-        .await;
+        self.record_navigation_began(navigation, frame, url.to_string())
+            .await;
         self.record_event(TabEvent::NavigationStarted {
             navigation,
             url: url.to_string(),
@@ -3597,12 +3629,8 @@ impl Tab {
         let url = url.to_string();
         if !self.main_navigation_reports.report(&url) {
             let navigation = NavigationId::mint();
-            self.record_event(TabEvent::NavigationBegan {
-                navigation,
-                frame: FrameId::MAIN,
-                url,
-            })
-            .await;
+            self.record_navigation_began(navigation, FrameId::MAIN, url)
+                .await;
         }
     }
 
@@ -3631,8 +3659,7 @@ impl Tab {
     ) {
         match request {
             renderer::DownloadRequest::Hyperlink { url, filename } => {
-                self.download_hyperlink(frame, url, filename.as_deref())
-                    .await;
+                self.download_hyperlink(frame, url, filename.as_deref());
             }
             renderer::DownloadRequest::Response {
                 url,
@@ -3646,7 +3673,7 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
-    async fn download_hyperlink(&mut self, frame: FrameId, spec: &str, filename: Option<&str>) {
+    fn download_hyperlink(&self, frame: FrameId, spec: &str, filename: Option<&str>) {
         let Ok(url) = Url::parse(spec) else {
             return;
         };
@@ -3663,68 +3690,39 @@ impl Tab {
         if !eligible {
             return;
         }
-        let job = DownloadJob {
+        let source = match NavigableUrl::from_url(url.clone()) {
+            Ok(local) if matches!(local.scheme(), "data" | "blob") => DownloadSource::Local {
+                body: self
+                    .decode_local_navigation(&local)
+                    .map(|(_, body, _)| body),
+                suggested_filename: download::suggested_filename(None, filename, &url),
+            },
+            Ok(_) | Err(_) => {
+                let referrer = self.frame_url(frame).cloned();
+                DownloadSource::Hyperlink {
+                    network: self.network.clone(),
+                    initiator: Box::new(NavigationInitiator {
+                        origin,
+                        secure_context: referrer
+                            .as_ref()
+                            .is_some_and(|referrer| referrer.scheme() == "https"),
+                        referrer,
+                        referrer_policy: net::ReferrerPolicy::default(),
+                        user_activated: true,
+                        download: true,
+                    }),
+                    filename: filename.map(str::to_owned),
+                }
+            }
+        };
+        self.partition.downloads.start(DownloadRequest {
+            tab: self.id,
             frame,
-            download: DownloadId::next(),
-            url: url.to_string(),
-            navigation: false,
-            events: self.events.clone(),
-        };
-        let suggested_filename = download::suggested_filename(None, filename, &url);
-        let Some(folder) = download::destination(
-            self.partition
-                .downloads
-                .behavior(Some(self.id), &self.user_context),
-        ) else {
-            job.begin(suggested_filename).await;
-            job.end(DownloadOutcome::Canceled).await;
-            return;
-        };
-        if let Ok(navigable) = NavigableUrl::from_url(url.clone())
-            && matches!(navigable.scheme(), "data" | "blob")
-        {
-            job.begin(suggested_filename.clone()).await;
-            let outcome = match self.decode_local_navigation(&navigable) {
-                Some((_, body, _)) => save_bytes(&folder, &suggested_filename, &body),
-                None => DownloadOutcome::Canceled,
-            };
-            job.end(outcome).await;
-            return;
-        }
-        let referrer = self.frame_url(frame).cloned();
-        let initiator = NavigationInitiator {
-            origin,
-            secure_context: referrer
-                .as_ref()
-                .is_some_and(|referrer| referrer.scheme() == "https"),
-            referrer,
-            referrer_policy: net::ReferrerPolicy::default(),
-            user_activated: true,
-            download: true,
-        };
-        let attribute = filename.map(str::to_owned);
-        let network = self.network.clone();
-        let navigation = renderer::NavigationPayload::get();
-        self.partition.downloads.spawn(job.download, async move {
-            let outcome =
-                if let Ok(response) = network.navigate(&url, Some(&initiator), &navigation).await {
-                    let suggested_filename = download::suggested_filename(
-                        download::attachment_filename(&response.headers).as_deref(),
-                        attribute.as_deref(),
-                        &response.final_url,
-                    );
-                    job.begin(suggested_filename.clone()).await;
-                    save_response(&network, response, &folder, &suggested_filename).await
-                } else {
-                    job.begin(download::suggested_filename(
-                        None,
-                        attribute.as_deref(),
-                        &url,
-                    ))
-                    .await;
-                    DownloadOutcome::Canceled
-                };
-            job.end(outcome).await;
+            opened_tab: None,
+            user_context: self.user_context.clone(),
+            navigation: None,
+            url,
+            source,
         });
     }
 
@@ -3739,61 +3737,54 @@ impl Tab {
         let Ok(url) = Url::parse(spec) else {
             return;
         };
-        let job = DownloadJob {
-            frame,
-            download: DownloadId::next(),
-            url: url.to_string(),
-            navigation: true,
-            events: self.events.clone(),
+        let source = DownloadSource::Local {
+            body: Some(body.to_owned()),
+            suggested_filename: download::suggested_filename(filename, None, &url),
         };
-        let suggested_filename = download::suggested_filename(filename, None, &url);
-        job.begin(suggested_filename.clone()).await;
-        let outcome = match download::destination(
-            self.partition
-                .downloads
-                .behavior(Some(self.id), &self.user_context),
-        ) {
-            Some(folder) => save_bytes(&folder, &suggested_filename, body),
-            None => DownloadOutcome::Canceled,
-        };
-        job.end(outcome).await;
+        self.download_navigation(frame, url, source, NavigationPurpose::Navigate)
+            .await;
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
-    async fn download_navigation(&mut self, outcome: NavOutcome) {
-        let url = outcome.final_url.clone();
-        let job = DownloadJob {
-            frame: FrameId::MAIN,
-            download: DownloadId::next(),
-            url: url.to_string(),
-            navigation: true,
-            events: self.events.clone(),
-        };
-        let suggested_filename = download::suggested_filename(
-            download::attachment_filename(&outcome.headers).as_deref(),
-            None,
-            &url,
-        );
-        job.begin(suggested_filename.clone()).await;
-        let Some(folder) = download::destination(
-            self.partition
-                .downloads
-                .behavior(Some(self.id), &self.user_context),
-        ) else {
-            if let Some(ref meta) = outcome.request_meta
-                && matches!(outcome.body, NavBody::Stream(_))
-            {
-                self.network
-                    .broker()
-                    .fetch_error(meta, &url, "net::ERR_ABORTED");
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
+    async fn download_navigation(
+        &mut self,
+        frame: FrameId,
+        url: Url,
+        source: DownloadSource,
+        purpose: NavigationPurpose,
+    ) {
+        let navigation = self.began_navigations.remove(&frame);
+        if let Some(navigation) = navigation {
+            self.record_event(TabEvent::NavigationBecameDownload {
+                navigation,
+                frame,
+                url: url.to_string(),
+            })
+            .await;
+        }
+        let ((tab, frame), opened_tab) = match purpose {
+            NavigationPurpose::Navigate => ((self.id, frame), None),
+            // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/download/download_ui_controller.cc — a tab opened only for a download closes, and the download belongs to the tab that asked for it.
+            NavigationPurpose::OpenNewTab { source } => {
+                let browser = self.renderers.browser().clone();
+                let id = self.id;
+                rt::spawn(async move {
+                    if let Err(error) = browser.close_tab(id).await {
+                        logging::debug!(target: "browser::tab", "download tab {id} was not closed: {error}");
+                    }
+                });
+                (source, Some(id))
             }
-            job.end(DownloadOutcome::Canceled).await;
-            return;
         };
-        let network = self.network.clone();
-        self.partition.downloads.spawn(job.download, async move {
-            let outcome = save_response(&network, outcome, &folder, &suggested_filename).await;
-            job.end(outcome).await;
+        self.partition.downloads.start(DownloadRequest {
+            tab,
+            frame,
+            opened_tab,
+            user_context: self.user_context.clone(),
+            navigation,
+            url,
+            source,
         });
     }
 
@@ -3945,10 +3936,10 @@ impl Tab {
             .await;
             return;
         }
-        let expected = self
-            .navigation
-            .active()
-            .map_or_else(|| self.document_url.clone(), |nav| nav.url.as_url().clone());
+        let expected = self.navigation.active().map_or_else(
+            || self.document_url.clone(),
+            |nav| nav.request.url.as_url().clone(),
+        );
         let Some(state) = self.renderer_document_state().await else {
             return;
         };
@@ -3984,9 +3975,11 @@ impl Tab {
         let url = root.url;
         self.history.remove_frame(frame);
         self.requested_navigations.remove(&frame);
+        self.began_navigations.remove(&frame);
         for info in &detached {
             self.history.remove_frame(info.id);
             self.requested_navigations.remove(&info.id);
+            self.began_navigations.remove(&info.id);
         }
         self.sync_histories().await;
         self.record_event(TabEvent::FrameDetached {
@@ -4247,12 +4240,7 @@ impl Tab {
                 self.traverse_local(entry, url, html).await?;
             } else {
                 main_reloads = true;
-                self.begin_navigation(
-                    NavigationId::mint(),
-                    url,
-                    None,
-                    renderer::NavigationPayload::get(),
-                );
+                self.begin_navigation(NavigationRequest::get(NavigationId::mint(), url));
                 self.traversal = Some(entry);
             }
         }
@@ -4324,15 +4312,11 @@ impl Tab {
                     ..self.current_tab_state()
                 };
                 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-                self.record_event(TabEvent::NavigationBegan {
-                    navigation,
-                    frame: FrameId::MAIN,
-                    url: url.to_string(),
-                })
-                .await;
+                self.record_navigation_began(navigation, FrameId::MAIN, url.to_string())
+                    .await;
                 return self.mount_local(None, url, html, tab).await;
             }
-            self.begin_navigation(navigation, url, None, renderer::NavigationPayload::get());
+            self.begin_navigation(NavigationRequest::get(navigation, url));
             self.traversal = Some(entry);
             return Ok(());
         }
@@ -4347,12 +4331,8 @@ impl Tab {
         };
         self.history.discard_pending(frame);
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-        self.record_event(TabEvent::NavigationBegan {
-            navigation,
-            frame,
-            url: url.to_string(),
-        })
-        .await;
+        self.record_navigation_began(navigation, frame, url.to_string())
+            .await;
         let _result = self
             .renderer_request(command::HistoryTraverseFrame {
                 frame,
@@ -4364,6 +4344,22 @@ impl Tab {
             })
             .await;
         Ok(())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    async fn record_navigation_began(
+        &mut self,
+        navigation: NavigationId,
+        frame: FrameId,
+        url: String,
+    ) {
+        self.began_navigations.insert(frame, navigation);
+        self.record_event(TabEvent::NavigationBegan {
+            navigation,
+            frame,
+            url,
+        })
+        .await;
     }
 
     async fn record_event(&self, event: TabEvent) {
@@ -4422,9 +4418,13 @@ impl Tab {
                 url,
                 ..
             } => self.tabs.set_main_url(self.id, url.clone()),
-            TabEvent::Load | TabEvent::LoadStopped | TabEvent::NavigationFailed(_) => {
-                self.tabs.finish_navigation(self.id)
-            }
+            TabEvent::Load
+            | TabEvent::LoadStopped
+            | TabEvent::NavigationFailed(_)
+            | TabEvent::NavigationBecameDownload {
+                frame: FrameId::MAIN,
+                ..
+            } => self.tabs.finish_navigation(self.id),
             _ => Ok(()),
         }
     }
@@ -4437,167 +4437,6 @@ impl Tab {
     fn stop_renderer(&mut self) {
         self.cancel_dial();
         self.drop_renderer();
-    }
-}
-
-// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
-struct DownloadJob {
-    frame: FrameId,
-    download: DownloadId,
-    url: String,
-    navigation: bool,
-    events: TabNotifier,
-}
-
-impl DownloadJob {
-    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
-    async fn begin(&self, suggested_filename: String) {
-        let _result = self
-            .events
-            .notify(
-                TabEvent::DownloadWillBegin(DownloadStarted {
-                    frame: self.frame,
-                    download: self.download,
-                    url: self.url.clone(),
-                    suggested_filename,
-                    navigation: self.navigation,
-                }),
-                Queue::Data,
-            )
-            .await;
-    }
-
-    async fn end(self, outcome: DownloadOutcome) {
-        let _result = self
-            .events
-            .notify(
-                TabEvent::DownloadEnd(DownloadFinished {
-                    frame: self.frame,
-                    download: self.download,
-                    url: self.url,
-                    outcome,
-                }),
-                Queue::Data,
-            )
-            .await;
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
-#[cfg(target_family = "wasm")]
-fn save_bytes(_folder: &std::path::Path, _name: &str, _body: &[u8]) -> DownloadOutcome {
-    DownloadOutcome::Canceled
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
-#[cfg(not(target_family = "wasm"))]
-fn save_bytes(folder: &std::path::Path, name: &str, body: &[u8]) -> DownloadOutcome {
-    let saved = DownloadFile::create(folder, name).and_then(|mut file| {
-        file.write(body)?;
-        file.finish()
-    });
-    match saved {
-        Ok(filepath) => DownloadOutcome::Complete {
-            filepath: Some(filepath),
-        },
-        Err(error) => {
-            logging::warn!(target: "browser::tab", "download save failed: {error}");
-            DownloadOutcome::Canceled
-        }
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — an HTTP error status cancels the download, as in Chromium.
-#[cfg(target_family = "wasm")]
-async fn save_response(
-    _network: &TabNetworkHandle,
-    _outcome: NavOutcome,
-    _folder: &std::path::Path,
-    _name: &str,
-) -> DownloadOutcome {
-    DownloadOutcome::Canceled
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — an HTTP error status cancels the download, as in Chromium.
-#[cfg(not(target_family = "wasm"))]
-async fn save_response(
-    network: &TabNetworkHandle,
-    outcome: NavOutcome,
-    folder: &std::path::Path,
-    name: &str,
-) -> DownloadOutcome {
-    let resp_meta = crate::intercept::ResponseMeta {
-        url: outcome.final_url.clone(),
-        status: outcome.status,
-        status_text: outcome.status_text.clone(),
-        headers: outcome.headers.clone(),
-        mime_type: crate::network::mime_from_headers(&outcome.headers),
-        from_cache: false,
-    };
-    let request_meta = outcome.request_meta.clone();
-    let streamed = matches!(outcome.body, NavBody::Stream(_));
-    let finish = |received: Option<usize>| {
-        if let Some(ref req_meta) = request_meta
-            && streamed
-        {
-            match received {
-                Some(size) => network
-                    .broker()
-                    .response_completed(req_meta, &resp_meta, size),
-                None => network
-                    .broker()
-                    .fetch_error(req_meta, &resp_meta.url, "net::ERR_ABORTED"),
-            }
-        }
-    };
-    if !(200..300).contains(&outcome.status) {
-        finish(None);
-        return DownloadOutcome::Canceled;
-    }
-    let mut file = match DownloadFile::create(folder, name) {
-        Ok(file) => file,
-        Err(error) => {
-            logging::warn!(target: "browser::tab", "download save failed: {error}");
-            finish(None);
-            return DownloadOutcome::Canceled;
-        }
-    };
-    let mut received = 0usize;
-    match outcome.body {
-        NavBody::Bytes(bytes) => {
-            received = bytes.len();
-            if let Err(error) = file.write(&bytes) {
-                logging::warn!(target: "browser::tab", "download save failed: {error}");
-                return DownloadOutcome::Canceled;
-            }
-        }
-        NavBody::Stream(mut body) => loop {
-            match body.read_chunk().await {
-                Ok(Some(chunk)) => {
-                    received = received.saturating_add(chunk.len());
-                    if let Err(error) = file.write(&chunk) {
-                        logging::warn!(target: "browser::tab", "download save failed: {error}");
-                        finish(None);
-                        return DownloadOutcome::Canceled;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    finish(None);
-                    return DownloadOutcome::Canceled;
-                }
-            }
-        },
-    }
-    finish(Some(received));
-    match file.finish() {
-        Ok(filepath) => DownloadOutcome::Complete {
-            filepath: Some(filepath),
-        },
-        Err(error) => {
-            logging::warn!(target: "browser::tab", "download save failed: {error}");
-            DownloadOutcome::Canceled
-        }
     }
 }
 

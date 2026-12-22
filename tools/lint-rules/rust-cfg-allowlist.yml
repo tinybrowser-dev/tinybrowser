@@ -19,7 +19,8 @@ ignores:
   - crates/browser/src/child/sandbox/mod.rs
   - crates/browser/src/config.rs
   - crates/browser/src/context.rs
-  - crates/browser/src/download.rs
+  - crates/browser/src/download/file.rs
+  - crates/browser/src/download/file/native.rs
   - crates/browser/src/exchange.rs
   - crates/browser/src/extension/mod.rs
   - crates/browser/src/extension/registry.rs
@@ -67,7 +68,8 @@ metadata:
     crates/browser/src/child/sandbox/mod.rs: "platform boundary: OS sandbox module dispatch (Linux, macOS, Windows)"
     crates/browser/src/config.rs: "to ratchet: host capability inside core logic; see #761"
     crates/browser/src/context.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/download.rs: "to ratchet: host capability inside core logic; see #761"
+    crates/browser/src/download/file.rs: "platform boundary: a download is saved to the file system, which WASI embedders do not have"
+    crates/browser/src/download/file/native.rs: "platform boundary: Unix 0o700 default download folder permissions"
     crates/browser/src/exchange.rs: "to ratchet: host capability inside core logic; see #761"
     crates/browser/src/extension/mod.rs: "to ratchet: host capability inside core logic; see #761"
     crates/browser/src/extension/registry.rs: "to ratchet: host capability inside core logic; see #761"

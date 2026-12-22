@@ -311,6 +311,7 @@ dependencies = [
  "dial",
  "dnr",
  "extensions",
+ "getrandom",
  "landlock",
  "libc",
  "logging",

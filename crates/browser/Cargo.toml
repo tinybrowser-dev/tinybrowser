@@ -34,6 +34,7 @@ tokio = { version = "1.53", default-features = false, features = ["rt", "sync", 
 url = { version = "2", features = ["serde"] }
 base64 = "0.23"
 percent-encoding = "2"
+getrandom = "0.4"
 
 [dev-dependencies]
 bytes = "1"
@@ -42,7 +43,7 @@ test-support = { workspace = true }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 net = { workspace = true, features = ["native"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
-tokio = { version = "1.53", default-features = false, features = ["net", "process"] }
+tokio = { version = "1.53", default-features = false, features = ["fs", "net", "process"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

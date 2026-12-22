@@ -2,6 +2,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -57,6 +59,7 @@ impl CallBudget {
             global: self.global,
             hop: self.per_call.map(|limit| self.clock.monotonic() + limit),
             clock: self.clock.clone(),
+            lifted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -145,11 +148,19 @@ pub struct HopBudget {
     global: Option<Instant>,
     hop: Option<Instant>,
     clock: Clock,
+    lifted: Arc<AtomicBool>,
 }
 
 impl HopBudget {
+    pub(crate) fn lift_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.lifted)
+    }
+
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
+        if self.lifted.load(Ordering::Acquire) {
+            return None;
+        }
         match (self.global, self.hop) {
             (Some(global), Some(hop)) => Some(global.min(hop)),
             (global, hop) => global.or(hop),

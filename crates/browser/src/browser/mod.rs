@@ -1089,6 +1089,29 @@ impl BrowserHandle {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
+    // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadProgress
+    #[must_use]
+    pub fn subscribe_downloads(&self) -> broadcast::Receiver<crate::DownloadEvent> {
+        self.services.context.downloads().subscribe()
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-cancelDownload
+    pub fn cancel_download(&self, download: crate::DownloadId) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        known_download(self.services.context.downloads().cancel(download))
+    }
+
+    pub fn pause_download(&self, download: crate::DownloadId) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        known_download(self.services.context.downloads().pause(download))
+    }
+
+    pub fn resume_download(&self, download: crate::DownloadId) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        known_download(self.services.context.downloads().resume(download))
+    }
+
     pub fn add_context_init_script(
         &self,
         user_context: &UserContextId,
@@ -1530,6 +1553,7 @@ pub enum BrowserError {
     InvalidTimeZone,
     UnsupportedUserContextOption,
     OffscreenExists,
+    UnknownDownload,
     Stopped,
     ServiceWorker(service_workers::JobError),
 }
@@ -1548,6 +1572,7 @@ impl fmt::Display for BrowserError {
             Self::UnsupportedUserContextOption => {
                 formatter.write_str("user context option is not supported by the transport")
             }
+            Self::UnknownDownload => formatter.write_str("unknown or finished download"),
             Self::Stopped => formatter.write_str("browser stopped"),
             Self::OffscreenExists => formatter.write_str("an offscreen document already exists"),
             Self::ServiceWorker(error) => write!(formatter, "service worker rejected: {error:?}"),
@@ -1556,6 +1581,14 @@ impl fmt::Display for BrowserError {
 }
 
 impl std::error::Error for BrowserError {}
+
+fn known_download(known: bool) -> Result<(), BrowserError> {
+    if known {
+        Ok(())
+    } else {
+        Err(BrowserError::UnknownDownload)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReseedRandomError {

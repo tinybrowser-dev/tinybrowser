@@ -867,6 +867,7 @@ impl Agent {
                 offset: 0,
                 shared_error: Arc::new(SyncMutex::new(None)),
                 shared_input: Arc::new(AtomicBool::new(false)),
+                lifted: budget.lift_flag(),
             },
             content_encoding,
             redirect_count: 0,
@@ -1652,6 +1653,7 @@ pub struct Body {
     reader: Box<dyn AsyncRead + Send + Unpin>,
     shared_error: Arc<SyncMutex<Option<NetError>>>,
     shared_input: Arc<AtomicBool>,
+    lifted: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Body {
@@ -1664,7 +1666,13 @@ impl Body {
     async fn decoded(raw: RawBody, codings: &[String]) -> Self {
         let shared_error = Arc::clone(&raw.shared_error);
         let shared_input = Arc::clone(&raw.shared_input);
-        Self::wrap(Box::new(raw), codings, shared_error, shared_input).await
+        let lifted = Arc::clone(&raw.lifted);
+        Self::wrap(Box::new(raw), codings, shared_error, shared_input, lifted).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — a download reads its body for as long as the user lets it run, so the page fetch deadline no longer applies.
+    pub fn lift_deadline(&self) {
+        self.lifted.store(true, Ordering::Release);
     }
 
     async fn wrap(
@@ -1672,6 +1680,7 @@ impl Body {
         codings: &[String],
         shared_error: Arc<SyncMutex<Option<NetError>>>,
         shared_input: Arc<AtomicBool>,
+        lifted: Arc<AtomicBool>,
     ) -> Self {
         let mut applied = 0usize;
         for coding in codings.iter().rev() {
@@ -1726,6 +1735,7 @@ impl Body {
             reader,
             shared_error,
             shared_input,
+            lifted,
         }
     }
 
@@ -1757,6 +1767,7 @@ struct RawBody {
     offset: usize,
     shared_error: Arc<SyncMutex<Option<NetError>>>,
     shared_input: Arc<AtomicBool>,
+    lifted: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for RawBody {
@@ -2097,6 +2108,7 @@ mod decode_tests {
             &[coding.to_owned()],
             Arc::new(SyncMutex::new(None)),
             Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
         )
         .await;
         read_all(body).await
@@ -2140,6 +2152,7 @@ mod decode_tests {
             Box::new(tokio::io::empty()),
             &["gzip".to_owned()],
             Arc::new(SyncMutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         )
         .await;

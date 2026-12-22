@@ -35,7 +35,9 @@ impl Session {
             protocol::Command::Accessibility(command) => {
                 accessibility::execute(command, target).await
             }
-            protocol::Command::Browser(command) => self.browser_domain(command, target).await,
+            protocol::Command::Browser(command) => {
+                self.browser_domain(command, target, request).await
+            }
             protocol::Command::Css(command) => self.css(command, target, request).await,
             protocol::Command::Dom(command) => self.dom(command, target).await,
             protocol::Command::Emulation(command) => self.emulation(command, target).await,

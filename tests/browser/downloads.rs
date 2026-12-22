@@ -1,9 +1,14 @@
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::fixture::{Response, TestServer, bidi_runtime, ok};
+use crate::fixture::{
+    Fixture, Response, TestServer, attach_target, bidi_runtime, create_target, ok, poll_until,
+    read_request_head, server,
+};
 use crate::webdriver::{Bidi, start};
 
 const BODY: &[u8] = b"downloaded body";
@@ -143,5 +148,225 @@ fn a_sandboxed_frame_without_allow_downloads_cannot_download() {
         assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 1);
     });
 
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+const FIRST_HALF: &[u8] = b"first half, ";
+const SECOND_HALF: &[u8] = b"second half";
+
+struct SlowDownload {
+    address: std::net::SocketAddr,
+    finish: mpsc::Sender<()>,
+}
+
+impl SlowDownload {
+    fn start() -> Self {
+        let (listener, address) = server();
+        let (finish, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("download request");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .expect("read timeout");
+            read_request_head(&mut stream).expect("request head");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=slow.txt\r\n\
+                 Content-Length: {}\r\n\r\n",
+                FIRST_HALF.len() + SECOND_HALF.len()
+            )
+            .expect("head");
+            stream.write_all(FIRST_HALF).expect("first half");
+            if finished.recv().is_ok() {
+                stream.write_all(SECOND_HALF).expect("second half");
+            }
+        });
+        Self { address, finish }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/slow", self.address)
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
+#[test]
+fn a_download_outlives_the_tab_that_started_it() {
+    let slow = SlowDownload::start();
+    let (addr, _fixture) = start(Vec::new());
+    let folder = download_folder("bidi-download-closed-tab");
+
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        save_into(&mut bidi, &folder).await;
+        subscribe(&mut bidi).await;
+        let context = bidi
+            .ok("browsingContext.create", json!({"type": "tab"}))
+            .await["context"]
+            .as_str()
+            .expect("context")
+            .to_owned();
+        bidi.navigate(&context, &slow.url()).await;
+        let begin = bidi.event("browsingContext.downloadWillBegin").await;
+        bidi.ok("browsingContext.close", json!({"context": context}))
+            .await;
+        slow.finish.send(()).expect("finish the body");
+        let end = bidi.event("browsingContext.downloadEnd").await;
+        assert_eq!(end["status"], json!("complete"), "{end}");
+        assert_eq!(end["download"], begin["download"]);
+        assert_eq!(end["navigation"], begin["navigation"]);
+        assert_eq!(end["context"], json!(context));
+        let saved = std::fs::read(end["filepath"].as_str().expect("filepath")).expect("saved");
+        assert_eq!(saved, [FIRST_HALF, SECOND_HALF].concat());
+    });
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+#[test]
+fn a_new_tab_that_only_downloads_closes_and_reports_on_its_opener() {
+    let page = b"<!doctype html><a id=link target=_blank href=\"/attachment\">save</a>";
+    let server = TestServer::start(
+        vec![
+            ("/page", ok("text/html", page)),
+            ("/attachment", attachment()),
+        ],
+        None,
+    );
+    let (addr, _fixture) = start(Vec::new());
+    let folder = download_folder("bidi-download-new-tab");
+
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        save_into(&mut bidi, &folder).await;
+        subscribe(&mut bidi).await;
+        bidi.subscribe(&[
+            "browsingContext.contextCreated",
+            "browsingContext.contextDestroyed",
+            "browsingContext.navigationStarted",
+        ])
+        .await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, &format!("http://{}/page", server.address()))
+            .await;
+        let _existing = bidi.event("browsingContext.contextCreated").await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "link.click()",
+                "target": {"context": context},
+                "awaitPromise": false,
+                "userActivation": true,
+            }),
+        )
+        .await;
+        let created = bidi.event("browsingContext.contextCreated").await;
+        let begin = bidi.event("browsingContext.downloadWillBegin").await;
+        assert_eq!(begin["context"], json!(context), "{begin}");
+        let mut started = bidi.event("browsingContext.navigationStarted").await;
+        while started["context"] != json!(context) || started["url"] != begin["url"] {
+            started = bidi.event("browsingContext.navigationStarted").await;
+        }
+        assert_eq!(started["navigation"], begin["navigation"], "{started}");
+        let end = bidi.event("browsingContext.downloadEnd").await;
+        assert_eq!(end["status"], json!("complete"), "{end}");
+        let destroyed = bidi.event("browsingContext.contextDestroyed").await;
+        assert_eq!(destroyed["context"], created["context"]);
+    });
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+fn cdp_event(client: &mut cdp::Client, method: &str) -> Value {
+    poll_until(method, || {
+        match client
+            .read_event(Duration::from_millis(100))
+            .expect("read event")
+        {
+            cdp::ClientEvent::Event(event) if event["method"] == json!(method) => {
+                Some(event["params"].clone())
+            }
+            cdp::ClientEvent::Event(_) | cdp::ClientEvent::Idle => None,
+            cdp::ClientEvent::Closed => panic!("cdp connection closed"),
+        }
+    })
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior
+// https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadProgress
+// https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-cancelDownload
+#[test]
+fn cdp_names_reports_and_cancels_downloads() {
+    let folder = download_folder("cdp-download-events");
+    let mut fixture = Fixture::new("tinybrowser-cdp-download-events");
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    client
+        .call(
+            "Browser.setDownloadBehavior",
+            &json!({
+                "behavior": "allowAndName",
+                "downloadPath": folder.to_string_lossy(),
+                "eventsEnabled": true,
+            }),
+            None,
+        )
+        .expect("behavior");
+    let target = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target);
+
+    let slow = SlowDownload::start();
+    let reply = client
+        .call("Page.navigate", &json!({"url": slow.url()}), Some(&session))
+        .expect("navigate");
+    assert_eq!(reply["isDownload"], json!(true), "{reply}");
+    let begin = cdp_event(&mut client, "Browser.downloadWillBegin");
+    assert_eq!(begin["frameId"], json!(target));
+    assert_eq!(begin["suggestedFilename"], json!("slow.txt"));
+    slow.finish.send(()).expect("finish the body");
+    let done = cdp_event(&mut client, "Browser.downloadProgress");
+    assert_eq!(done["guid"], begin["guid"]);
+    assert_eq!(done["state"], json!("completed"), "{done}");
+    assert_eq!(done["receivedBytes"], json!(23.0));
+    assert_eq!(done["totalBytes"], json!(23.0));
+    let saved = folder.join(begin["guid"].as_str().expect("guid"));
+    assert_eq!(
+        std::fs::read(&saved).expect("a file named by its guid"),
+        [FIRST_HALF, SECOND_HALF].concat()
+    );
+    std::fs::remove_file(saved).expect("remove");
+
+    let slow = SlowDownload::start();
+    client
+        .call("Page.navigate", &json!({"url": slow.url()}), Some(&session))
+        .expect("navigate");
+    let begin = cdp_event(&mut client, "Browser.downloadWillBegin");
+    client
+        .call(
+            "Browser.cancelDownload",
+            &json!({"guid": begin["guid"]}),
+            None,
+        )
+        .expect("cancel");
+    let canceled = cdp_event(&mut client, "Browser.downloadProgress");
+    assert_eq!(canceled["guid"], begin["guid"]);
+    assert_eq!(canceled["state"], json!("canceled"), "{canceled}");
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("folder").count(),
+        0,
+        "a canceled download leaves no partial file"
+    );
+    assert!(
+        client
+            .call(
+                "Browser.cancelDownload",
+                &json!({"guid": begin["guid"]}),
+                None,
+            )
+            .is_err(),
+        "a finished download cannot be canceled"
+    );
     let _ = std::fs::remove_dir_all(&folder);
 }

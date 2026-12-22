@@ -108,6 +108,7 @@ fn user_context_error(error: browser::BrowserError) -> BidiError {
         | browser::BrowserError::TooManyTabs
         | browser::BrowserError::InvalidTimeZone
         | browser::BrowserError::OffscreenExists
+        | browser::BrowserError::UnknownDownload
         | browser::BrowserError::ServiceWorker(_)
         | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
     }
@@ -687,6 +688,7 @@ pub(crate) async fn set_download_behavior(
             allowed,
         )) => Some(browser::DownloadBehavior::Allowed {
             destination_folder: std::path::PathBuf::from(allowed.destination_folder),
+            naming: browser::DownloadNaming::SuggestedFilename,
         }),
         Nullable::Value(bidi_protocol::browser::DownloadBehavior::DownloadBehaviorDenied(_)) => {
             Some(browser::DownloadBehavior::Denied)

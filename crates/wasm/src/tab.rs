@@ -121,8 +121,7 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         | TabEvent::NavigationResponded { .. }
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FileDialogOpened { .. }
-        | TabEvent::DownloadWillBegin(_)
-        | TabEvent::DownloadEnd(_)
+        | TabEvent::NavigationBecameDownload { .. }
         | TabEvent::WorkerStarted { .. }
         | TabEvent::WorkerOwnerAdded { .. }
         | TabEvent::WorkerStopped { .. }

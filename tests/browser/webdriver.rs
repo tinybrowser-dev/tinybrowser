@@ -2014,6 +2014,38 @@ impl Bidi {
         events
     }
 
+    pub(crate) async fn event(&mut self, method: &str) -> Value {
+        use futures_util::StreamExt as _;
+        if let Some(index) = self.received.iter().position(|(name, _)| name == method) {
+            return self.received.remove(index).1;
+        }
+        let next = async {
+            loop {
+                let message = self
+                    .socket
+                    .next()
+                    .await
+                    .expect("open socket")
+                    .expect("read");
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let mut value: Value = serde_json::from_str(&text).expect("bidi message json");
+                let Some(name) = value["method"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                let params = value["params"].take();
+                if name == method {
+                    return params;
+                }
+                self.received.push((name, params));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .unwrap_or_else(|_| panic!("no {method} event"))
+    }
+
     async fn child_context(&mut self, root: &str) -> String {
         test_support::wait_until_async(
             "the iframe to appear",

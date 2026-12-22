@@ -1808,7 +1808,14 @@ impl BrowserTask {
             let handle = handle.clone();
             rt::spawn(async move {
                 let _guard = guard;
-                let _result = handle.goto_from(url.as_str(), initiator, payload).await;
+                let _result = match source {
+                    Some(tab) => {
+                        handle
+                            .open_from((tab, source_frame), url.as_str(), initiator, payload)
+                            .await
+                    }
+                    None => handle.goto_from(url.as_str(), initiator, payload).await,
+                };
             });
         }
         Ok(crate::browser::OpenedTab { handle, local })
