@@ -35,6 +35,7 @@
   const nodeTypeGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
   const firstChildGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'firstChild').get;
   const nextSiblingGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'nextSibling').get;
+  const ownerDocumentGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get;
   const internalShadowRootOf = host.__tbShadowRootOf;
   const listLengthGetter = __tbGetOwnPropertyDescriptor(NodeList.prototype, 'length').get;
   const listItem = NodeList.prototype.item;
@@ -49,6 +50,13 @@
 
   function isConnected(element) {
     return nativeApply(connectedGetter, element, []);
+  }
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-definition
+  function definitionFor(element) {
+    const definition = definitions.get(localNameOf(element));
+    if (!definition || nativeApply(ownerDocumentGetter, element, []) !== document) return undefined;
+    return definition;
   }
 
   // https://dom.spec.whatwg.org/#concept-shadow-including-descendant
@@ -188,7 +196,7 @@
 
   function upgradeTree(root) {
     visitElements(root, function(element) {
-      const definition = definitions.get(localNameOf(element));
+      const definition = definitionFor(element);
       if (definition) enqueueUpgrade(element, definition);
     });
   }
@@ -314,7 +322,7 @@
   };
   Document.prototype.createElement = function(name, options) {
     const element = nativeCreateElement.call(this, name, options);
-    const definition = definitions.get(localNameOf(element));
+    const definition = definitionFor(element);
     if (definition) {
       pushReactions();
       try { enqueueUpgrade(element, definition); } finally { popReactions(); }
@@ -324,7 +332,6 @@
 
   // https://dom.spec.whatwg.org/#concept-create-element
   // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
-  const ownerDocumentGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get;
   const defaultViewGetter = __tbGetOwnPropertyDescriptor(Document.prototype, 'defaultView').get;
   const innerHTML = __tbGetOwnPropertyDescriptor(Element.prototype, 'innerHTML');
   function upgradeFromNodeDocument(root) {
@@ -354,7 +361,7 @@
   };
   // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
   host.__tbConstructParsedElement = function(element) {
-    const definition = definitions.get(localNameOf(element));
+    const definition = definitionFor(element);
     if (!definition || upgraded.has(element)) return false;
     upgraded.add(element);
     nativeApply(observe, observer, [element, observerOptions]);
