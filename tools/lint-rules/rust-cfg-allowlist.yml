@@ -2,7 +2,7 @@ id: rust-cfg-allowlist
 language: Rust
 severity: error
 message: Non-test cfg attributes, cfg_attr attributes, and cfg! macros are banned outside explicit platform/feature boundary files.
-note: Push host capabilities behind traits and OS/runtime primitives into isolated leaf modules. Only plain #[cfg(test)] is allowed everywhere. If a file is a true platform, arch, or feature boundary, list it in ignores with a one-line reason in metadata.ignore-reasons (see #761).
+note: Push host capabilities behind traits and OS/runtime primitives into isolated leaf modules. This rule skips plain #[cfg(test)], which rust-no-unit-tests covers. If a file is a true platform, arch, or feature boundary, list it in ignores with a one-line reason in metadata.ignore-reasons (see #761).
 files:
   - src/**/*.rs
   - crates/**/*.rs

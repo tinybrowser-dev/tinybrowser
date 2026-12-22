@@ -1,0 +1,105 @@
+id: rust-no-unit-tests
+language: Rust
+severity: error
+message: Unit tests are banned inside crates/*/src.
+note: Test the behavior through a real browser in tests/browser, or through a conformance suite (WPT, Blink CDP, Playwright, Chromium extensions, test262). A file may hold in-crate tests only for memory, process, sandbox or socket behavior those suites cannot reach, for example the engine tests LeakSanitizer runs. List it in ignores with a one-line reason in metadata.ignore-reasons.
+files:
+  - crates/*/src/**/*.rs
+ignores:
+  - crates/browser/src/actor.rs
+  - crates/browser/src/assignment.rs
+  - crates/browser/src/browser/task.rs
+  - crates/browser/src/frames.rs
+  - crates/browser/src/link.rs
+  - crates/browser/src/link/embedded.rs
+  - crates/browser/src/link/navigation.rs
+  - crates/browser/src/native/child/sandbox/linux.rs
+  - crates/browser/src/native/child/sandbox/macos.rs
+  - crates/browser/src/native/child/sandbox/mod.rs
+  - crates/browser/src/native/child/sandbox/windows.rs
+  - crates/browser/src/native/process.rs
+  - crates/browser/src/native/process/channel.rs
+  - crates/browser/src/native/profile_store/mod.rs
+  - crates/browser/src/native/profile_store/sqlite.rs
+  - crates/browser/src/native/profile_store/unix_tests.rs
+  - crates/browser/src/site.rs
+  - crates/extensions/src/crx.rs
+  - crates/extensions/src/lib.rs
+  - crates/extensions/src/zip.rs
+  - crates/logging/src/file.rs
+  - crates/net/src/transport/native.rs
+  - crates/renderer/src/document/mod.rs
+  - crates/renderer/src/engine/mod.rs
+  - crates/renderer/src/engine/rendering.rs
+  - crates/renderer/src/js/bindings/mod.rs
+  - crates/renderer/src/lib.rs
+  - crates/rt/src/lib.rs
+  - crates/rt/src/local.rs
+  - crates/rt/src/native.rs
+  - crates/rt/src/sync.rs
+  - crates/server/src/guard.rs
+  - crates/server/src/lib.rs
+  - crates/server/src/ws.rs
+metadata:
+  ignore-reasons:
+    crates/browser/src/actor.rs: "process isolation: what a renderer may claim about its document, origin and site"
+    crates/browser/src/assignment.rs: "process isolation: a renderer hears only from the sites it hosts"
+    crates/browser/src/browser/task.rs: "LeakSanitizer and memory: tab, renderer and process lifetime under crashes and limits"
+    crates/browser/src/frames.rs: "process isolation: frame ownership checks on renderer messages"
+    crates/browser/src/link.rs: "process isolation: rejects forged renderer messages"
+    crates/browser/src/link/embedded.rs: "LeakSanitizer: whole-engine page loads outside the sandbox that blocks it in tests/browser"
+    crates/browser/src/link/navigation.rs: "process isolation: navigation and dial claims a renderer may not make"
+    crates/browser/src/native/child/sandbox/linux.rs: "OS sandbox: seccomp and Landlock probes inside a sandboxed child"
+    crates/browser/src/native/child/sandbox/macos.rs: "OS sandbox: Seatbelt probes inside a sandboxed child"
+    crates/browser/src/native/child/sandbox/mod.rs: "OS sandbox: shared probe child for the platform tests"
+    crates/browser/src/native/child/sandbox/windows.rs: "OS sandbox: job object probes inside a sandboxed child"
+    crates/browser/src/native/process.rs: "process: child spawn and reap"
+    crates/browser/src/native/process/channel.rs: "process and sockets: IPC frame limits and descriptor passing over real channels"
+    crates/browser/src/native/profile_store/mod.rs: "process: profile lock and file ownership between processes"
+    crates/browser/src/native/profile_store/sqlite.rs: "process: hooks the profile lock tests use"
+    crates/browser/src/native/profile_store/unix_tests.rs: "process: file modes and record locks a forked child inherits"
+    crates/browser/src/site.rs: "process isolation: which URLs share a renderer process"
+    crates/extensions/src/crx.rs: "memory: untrusted CRX headers and signatures"
+    crates/extensions/src/lib.rs: "memory: archive builder the CRX and zip tests share"
+    crates/extensions/src/zip.rs: "memory: untrusted zip sizes and paths"
+    crates/logging/src/file.rs: "process: the crash log written synchronously before an abort"
+    crates/net/src/transport/native.rs: "sockets: connection pool, address checks and dial races over real sockets"
+    crates/renderer/src/document/mod.rs: "LeakSanitizer: hooks the engine leak tests use"
+    crates/renderer/src/engine/mod.rs: "LeakSanitizer: whole-engine realm, frame and navigation lifetime"
+    crates/renderer/src/engine/rendering.rs: "LeakSanitizer: whole-engine layout and paint"
+    crates/renderer/src/js/bindings/mod.rs: "LeakSanitizer: realm and wrapper lifetime across the QuickJS boundary"
+    crates/renderer/src/lib.rs: "LeakSanitizer: in-memory services the engine leak tests run on"
+    crates/rt/src/lib.rs: "memory: compiles the single-threaded executor natively so sanitizers can run it"
+    crates/rt/src/local.rs: "memory: waker and task lifetime in the single-threaded executor"
+    crates/rt/src/native.rs: "memory: task cancellation on drop"
+    crates/rt/src/sync.rs: "memory: lock recovery after a panicking holder"
+    crates/server/src/guard.rs: "sockets: the loopback guard refuses a foreign Host and Origin"
+    crates/server/src/lib.rs: "sockets: request limits, timeouts and shutdown over real sockets"
+    crates/server/src/ws.rs: "sockets: WebSocket upgrade and close over real sockets"
+rule:
+  all:
+    - any:
+        - kind: attribute_item
+        - kind: inner_attribute_item
+    - has:
+        kind: attribute
+        any:
+          - has:
+              any:
+                - kind: identifier
+                  regex: ^(test|bench|rstest|test_case|proptest)$
+                - kind: scoped_identifier
+                  regex: ::(test|bench|rstest|test_case|proptest)$
+          - all:
+              - has:
+                  any:
+                    - kind: identifier
+                      regex: ^cfg$
+                    - kind: scoped_identifier
+                      regex: ::cfg$
+              - has:
+                  kind: token_tree
+                  has:
+                    kind: identifier
+                    regex: ^test$
+                    stopBy: end

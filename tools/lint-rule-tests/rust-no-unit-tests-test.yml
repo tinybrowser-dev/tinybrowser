@@ -1,0 +1,46 @@
+id: rust-no-unit-tests
+valid:
+  - |
+    #[cfg(unix)]
+    fn unix_only() {}
+  - |
+    #[cfg(feature = "test")]
+    mod gated;
+  - |
+    #[derive(Clone, Debug)]
+    struct Test;
+  - |
+    fn test() {}
+  - |
+    #[doc(alias = "test")]
+    fn documented() {}
+  - |
+    #[inline]
+    fn test_helper() {}
+invalid:
+  - |
+    #[test]
+    fn works() {}
+  - |
+    #[tokio::test]
+    async fn works() {}
+  - |
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn works() {}
+  - |
+    #[cfg(test)]
+    mod tests;
+  - |
+    #[cfg(test)]
+    fn helper() {}
+  - |
+    #[cfg(all(test, unix))]
+    mod unix_tests;
+  - |
+    #[core::cfg(test)]
+    mod tests;
+  - |
+    #![cfg(test)]
+  - |
+    #[rstest]
+    fn cases() {}
