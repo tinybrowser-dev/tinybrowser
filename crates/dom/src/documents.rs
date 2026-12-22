@@ -160,11 +160,95 @@ impl BlitzDocument {
                     .extend(removed.iter().map(|node| node.node));
             }
         }
+        self.journal(entry);
+    }
+
+    fn journal(&mut self, entry: JournalEntry) {
         if self.side.recording {
             let position = self.side.next_journal_position;
             self.side.next_journal_position = self.side.next_journal_position.wrapping_add(1);
             self.side.journal.push((position, entry));
         }
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-insert
+    pub fn journal_parser_insertion(&mut self, node: NodeId) {
+        if let Some((target, previous, next)) = self.recorded_position(node) {
+            self.journal(JournalEntry::ChildList {
+                target,
+                added: vec![node],
+                removed: Vec::new(),
+                previous,
+                next,
+            });
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-remove
+    pub fn journal_parser_removal(&mut self, node: NodeId) {
+        if let Some((target, previous, next)) = self.recorded_position(node) {
+            self.journal(JournalEntry::ChildList {
+                target,
+                added: Vec::new(),
+                removed: vec![node],
+                previous,
+                next,
+            });
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#adoption-agency-algorithm
+    pub fn journal_parser_move(
+        &mut self,
+        old_parent: NodeId,
+        new_parent: NodeId,
+        children: &[NodeId],
+    ) {
+        let Some(&first) = children.first() else {
+            return;
+        };
+        let Some((_, mut last, _)) = self.recorded_position(first) else {
+            return;
+        };
+        for (index, &child) in children.iter().enumerate() {
+            self.journal(JournalEntry::ChildList {
+                target: old_parent,
+                added: Vec::new(),
+                removed: vec![child],
+                previous: None,
+                next: children.get(index + 1).copied(),
+            });
+            self.journal(JournalEntry::ChildList {
+                target: new_parent,
+                added: vec![child],
+                removed: Vec::new(),
+                previous: last,
+                next: None,
+            });
+            last = Some(child);
+        }
+    }
+
+    fn recorded_position(&self, node: NodeId) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
+        if !self.side.recording {
+            return None;
+        }
+        let tree = self.base.get_node(node.node)?;
+        let parent = tree.parent?;
+        let siblings = &self.base.get_node(parent)?.children;
+        let index = tree.child_index()?;
+        let id = |id: &blitz_traits::node_id::NodeId| NodeId {
+            document: node.document,
+            node: *id,
+        };
+        Some((
+            id(&parent),
+            index
+                .checked_sub(1)
+                .and_then(|index| siblings.get(index))
+                .map(id),
+            siblings.get(index + 1).map(id),
+        ))
     }
 
     pub fn set_recording(&mut self, recording: bool) {

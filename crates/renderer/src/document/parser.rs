@@ -450,6 +450,7 @@ fn drive_input(
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — handlers, base, meta and option selectedness must exist before a parser-inserted script runs.
         drain_inserted(world, document);
         if let Some((pending, started)) = take_pending_parser_script(world, document) {
+            deliver_parser_mutations(world, document);
             if !prepare(world, document, pending, started) {
                 return Drive::Blocked;
             }
@@ -498,6 +499,7 @@ fn drive_input(
                         Some((document, node, false));
                     return Drive::DocumentElement;
                 }
+                deliver_parser_mutations(world, document);
                 if !prepare(world, document, node, false) {
                     return Drive::Blocked;
                 }
@@ -510,6 +512,23 @@ fn drive_input(
                 return Drive::Idle;
             }
         }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#scriptEndTag — when no script is running, a microtask checkpoint comes before the script is prepared, so observers see what the parser inserted.
+fn deliver_parser_mutations(world: &Rc<RefCell<World>>, document: u32) {
+    let context = {
+        let world_ref = world.borrow();
+        let recorded = world_ref
+            .document(NodeId::from_raw((document, 0)))
+            .is_some_and(|parsed| !parsed.document.side.journal.is_empty());
+        if !recorded || world_ref.doc().state.script_nesting_level > 0 {
+            return;
+        }
+        world_ref.realm_context.clone()
+    };
+    if let Some(context) = context {
+        context.with(|ctx| crate::js::deliver_parser_mutations(&ctx));
     }
 }
 

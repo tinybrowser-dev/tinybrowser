@@ -1210,7 +1210,8 @@ impl JsNode {
                     "document.write buffered more markup than the parser can hold",
                 ),
             }
-        })
+        })?;
+        schedule_mutation_delivery(&ctx)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-writeln
@@ -1249,7 +1250,8 @@ impl JsNode {
                     "document.write buffered more markup than the parser can hold",
                 ),
             }
-        })
+        })?;
+        schedule_mutation_delivery(&ctx)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-close

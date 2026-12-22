@@ -48,6 +48,21 @@ impl DocumentHandle {
     pub fn set_element_created_hook(&self, hook: impl Fn(NodeId) + 'static) {
         *self.on_element_created.borrow_mut() = Some(Rc::new(hook));
     }
+
+    fn tree_id(&self, node: NodeId) -> crate::dom::tree::NodeId {
+        crate::dom::tree::NodeId {
+            document: self.id,
+            node,
+        }
+    }
+
+    fn with_blitz_document(&self, f: impl FnOnce(&mut crate::documents::BlitzDocument)) {
+        let mut store = self.store.borrow_mut();
+        let parsed = store
+            .get_mut(self.id)
+            .expect("streaming parser outlived its document");
+        f(&mut parsed.document);
+    }
 }
 
 impl DocMutator for DocumentHandle {
@@ -120,6 +135,30 @@ impl DocMutator for DocumentHandle {
                 hook(node);
             }
         }
+    }
+
+    // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
+    fn on_child_added(&self, node: NodeId) {
+        let node = self.tree_id(node);
+        self.with_blitz_document(|document| document.journal_parser_insertion(node));
+    }
+
+    // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
+    fn on_child_removing(&self, node: NodeId) {
+        let node = self.tree_id(node);
+        self.with_blitz_document(|document| document.journal_parser_removal(node));
+    }
+
+    // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
+    fn on_children_moved(&self, old_parent: NodeId, new_parent: NodeId, children: &[NodeId]) {
+        let children: Vec<_> = children.iter().map(|&child| self.tree_id(child)).collect();
+        self.with_blitz_document(|document| {
+            document.journal_parser_move(
+                self.tree_id(old_parent),
+                self.tree_id(new_parent),
+                &children,
+            );
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream

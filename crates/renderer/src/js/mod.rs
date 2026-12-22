@@ -717,6 +717,14 @@ pub(super) fn perform_microtask_checkpoint(ctx: &Ctx<'_>) {
     JsRealm::perform_microtask_checkpoint(ctx);
 }
 
+// https://dom.spec.whatwg.org/#queue-a-mutation-observer-microtask
+pub(crate) fn deliver_parser_mutations(ctx: &Ctx<'_>) {
+    if let Err(error) = bindings::schedule_mutation_delivery(ctx) {
+        bindings::host::report_callback_error(ctx, &error);
+    }
+    perform_microtask_checkpoint(ctx);
+}
+
 pub(crate) struct JsRealm {
     runtime: Runtime,
     context: Context,
