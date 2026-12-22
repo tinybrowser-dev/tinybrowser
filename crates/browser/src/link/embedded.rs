@@ -1,5 +1,5 @@
 use rt::SyncMutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -128,8 +128,57 @@ struct EmbeddedClient {
 
 type Pending = Box<dyn FnOnce(Result<ServicePayload, exchange::Error>) + Send + 'static>;
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — one page turn can queue more frames than the link holds, so the overflow waits here in order and the session runs no further page turn until the browser has drained it.
+struct Outbox {
+    link: exchange::Sender<FromRenderer>,
+    backlog: SyncMutex<VecDeque<FromRenderer>>,
+    wake: Arc<Notify>,
+}
+
+impl Outbox {
+    fn new(link: exchange::Sender<FromRenderer>, wake: Arc<Notify>) -> Self {
+        Self {
+            link,
+            backlog: SyncMutex::new(VecDeque::new()),
+            wake,
+        }
+    }
+
+    fn send(&self, frame: FromRenderer) -> Result<(), exchange::Error> {
+        let mut backlog = self.backlog.lock();
+        if self.link.is_closed() {
+            return Err(exchange::Error::Closed);
+        }
+        let overflow = if backlog.is_empty() {
+            self.link.try_send_or_back(frame, Queue::Data)?
+        } else {
+            Some(frame)
+        };
+        if let Some(frame) = overflow {
+            backlog.push_back(frame);
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    fn is_backlogged(&self) -> bool {
+        !self.backlog.lock().is_empty()
+    }
+
+    async fn drain(&self) -> Result<(), exchange::Error> {
+        while self.is_backlogged() {
+            let permit = self.link.reserve(Queue::Data).await?;
+            let mut backlog = self.backlog.lock();
+            if let Some(frame) = backlog.pop_front() {
+                permit.send(frame);
+            }
+        }
+        Ok(())
+    }
+}
+
 struct ClientInner {
-    from_renderer: exchange::Sender<FromRenderer>,
+    outbox: Arc<Outbox>,
     services: Arc<dyn SyncServiceHost>,
     pending: SyncMutex<HashMap<RequestId, Pending>>,
     next: AtomicU64,
@@ -164,14 +213,11 @@ impl ClientInner {
         let id = RequestId::new(self.next.fetch_add(1, Ordering::Relaxed));
         self.pending.lock().insert(id, callback);
         if self
-            .from_renderer
-            .try_send(
-                Frame::Call {
-                    id,
-                    body: BrowserCall { assignment, call },
-                },
-                Queue::Data,
-            )
+            .outbox
+            .send(Frame::Call {
+                id,
+                body: BrowserCall { assignment, call },
+            })
             .is_err()
         {
             if let Some(callback) = self.pending.lock().remove(&id) {
@@ -282,7 +328,7 @@ struct Drive {
 impl Drive {
     async fn run(self) {
         let Self {
-            inbox,
+            mut inbox,
             from_renderer,
             services,
             stop,
@@ -292,14 +338,14 @@ impl Drive {
             turn_budget,
             expose_gc,
         } = self;
-        let mut inbox = inbox;
         let Ok(services) = services.await else {
             let _ = broken.send(true);
             return;
         };
+        let outbox = Arc::new(Outbox::new(from_renderer, Arc::clone(&wake)));
         let client = Arc::new(EmbeddedClient {
             inner: Arc::new(ClientInner {
-                from_renderer: from_renderer.clone(),
+                outbox: Arc::clone(&outbox),
                 services,
                 pending: SyncMutex::new(HashMap::new()),
                 next: AtomicU64::new(1),
@@ -314,13 +360,12 @@ impl Drive {
             renderer::WorkerHosting::PLATFORM,
         )
         .with_turn_budget(turn_budget);
-        let mut out = |message| from_renderer.try_send(message, Queue::Data).is_ok();
-        let _ready = from_renderer.try_send(Frame::Notify(RendererNotice::Ready), Queue::Data);
+        let mut out = |message| outbox.send(message).is_ok();
+        let _ready = outbox.send(Frame::Notify(RendererNotice::Ready));
         // https://w3c.github.io/hr-time/#dfn-monotonic-clock
         let manual = client.clock().is_manual();
         loop {
             if stop.is_set() || *kill.borrow() {
-                stop.request();
                 break;
             }
             // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — host commands and service replies are queued tasks; drain every ready one before running a page turn, so a page with continuous work cannot delay a command by a turn.
@@ -338,16 +383,25 @@ impl Drive {
                 }
             }
             if !alive {
-                stop.request();
                 break;
             }
-            let pumped = session.pump(
-                Instant::now(),
-                &mut out,
-                from_renderer.room(Queue::Data) > 1,
-            );
+            if outbox.is_backlogged() {
+                let alive = drain_backlog(
+                    &outbox,
+                    &mut inbox,
+                    &mut kill,
+                    &mut session,
+                    &client,
+                    &mut out,
+                )
+                .await;
+                if !alive {
+                    break;
+                }
+                continue;
+            }
+            let pumped = session.pump(Instant::now(), &mut out);
             if pumped.failed {
-                stop.request();
                 break;
             }
             if pumped.ran {
@@ -367,13 +421,32 @@ impl Drive {
                 () = wait_for_deadline(deadline, manual) => true,
             };
             if !alive {
-                stop.request();
                 break;
             }
         }
+        stop.request();
         session.shutdown();
         client.inner.close();
         let _ = broken.send(true);
+    }
+}
+
+async fn drain_backlog(
+    outbox: &Outbox,
+    inbox: &mut exchange::Receiver<ToRenderer>,
+    kill: &mut watch::Receiver<bool>,
+    session: &mut Session,
+    client: &EmbeddedClient,
+    out: &mut impl FnMut(FromRenderer) -> bool,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_signal(kill) => false,
+        drained = outbox.drain() => drained.is_ok(),
+        received = inbox.recv() => match received {
+            Some(frame) => route(frame, session, client, out),
+            None => false,
+        },
     }
 }
 

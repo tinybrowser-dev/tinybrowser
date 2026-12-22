@@ -387,29 +387,24 @@ fn websocket_handshake_request(
     for modification in &request.header_modifications {
         let name = hyper::header::HeaderName::from_bytes(modification.name.as_bytes())
             .map_err(|_| transport_error(TransportError::Connect("invalid header name".into())))?;
-        match modification.operation {
+        let value = match &modification.operation {
             crate::HeaderModificationOperation::Remove => {
                 headers.remove(&name);
+                continue;
             }
-            crate::HeaderModificationOperation::Set => {
-                let value = modification.value.as_deref().ok_or_else(|| {
-                    transport_error(TransportError::Connect("missing header value".into()))
-                })?;
-                let value = hyper::header::HeaderValue::from_str(value).map_err(|_| {
-                    transport_error(TransportError::Connect("invalid header value".into()))
-                })?;
-                headers.insert(name, value);
+            crate::HeaderModificationOperation::Set { value } => value.as_bytes().to_vec(),
+            crate::HeaderModificationOperation::Append { separator, value } => {
+                match headers.get(&name) {
+                    Some(existing) => {
+                        [existing.as_bytes(), separator.as_bytes(), value.as_bytes()].concat()
+                    }
+                    None => value.as_bytes().to_vec(),
+                }
             }
-            crate::HeaderModificationOperation::Append => {
-                let value = modification.value.as_deref().ok_or_else(|| {
-                    transport_error(TransportError::Connect("missing header value".into()))
-                })?;
-                let value = hyper::header::HeaderValue::from_str(value).map_err(|_| {
-                    transport_error(TransportError::Connect("invalid header value".into()))
-                })?;
-                headers.append(name, value);
-            }
-        }
+        };
+        let value = hyper::header::HeaderValue::from_bytes(&value)
+            .map_err(|_| transport_error(TransportError::Connect("invalid header value".into())))?;
+        headers.insert(name, value);
     }
     Ok(client_request)
 }

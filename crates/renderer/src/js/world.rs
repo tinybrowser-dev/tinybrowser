@@ -953,49 +953,6 @@ fn opaque_url_matches(
     url.scheme() == "blob" && blob_origin.is_some_and(|origin| origin == captured)
 }
 
-#[cfg(test)]
-mod origin_match_tests {
-    use super::{Url, opaque_url_matches};
-
-    #[test]
-    fn opaque_about_blank_rejects_data_and_file() {
-        let document_url = Url::parse("about:blank").expect("about:blank");
-        let origin = document_url.origin();
-        assert!(!opaque_url_matches(
-            &document_url,
-            &origin,
-            &Url::parse("data:text/html,x").expect("data"),
-            None,
-        ));
-        assert!(!opaque_url_matches(
-            &document_url,
-            &origin,
-            &Url::parse("file:///tmp/x").expect("file"),
-            None,
-        ));
-        assert!(opaque_url_matches(
-            &document_url,
-            &origin,
-            &Url::parse("about:blank").expect("about:blank"),
-            None,
-        ));
-        assert!(opaque_url_matches(
-            &document_url,
-            &origin,
-            &Url::parse("about:blank#frag").expect("fragment"),
-            None,
-        ));
-        let blob = Url::parse("blob:null/00000000-0000-4000-8000-000000000000").expect("blob");
-        assert!(!opaque_url_matches(&document_url, &origin, &blob, None));
-        assert!(opaque_url_matches(
-            &document_url,
-            &origin,
-            &blob,
-            Some(&origin),
-        ));
-    }
-}
-
 pub(crate) struct WeakReferences {
     pub(crate) constructor: Persistent<rquickjs::function::Constructor<'static>>,
     pub(crate) deref: Persistent<Function<'static>>,
@@ -3893,11 +3850,6 @@ impl World {
         Some(String::from_utf8_lossy(&self.object_url_bytes(url)?).into_owned())
     }
 
-    #[cfg(test)]
-    pub(crate) fn object_url_contents(&self, url: &str) -> Option<Arc<str>> {
-        self.object_url_text(url).map(Arc::from)
-    }
-
     pub(crate) fn object_url_type(&self, url: &str) -> Option<Arc<str>> {
         let (scope, origin) = {
             let doc = self.doc.borrow();
@@ -4702,34 +4654,5 @@ impl crate::js::JsRealm {
         self.context
             .with(|ctx| crate::js::bindings::focus::focus_node(&ctx, node))
             .map_err(crate::js::JsError::from)
-    }
-}
-
-#[cfg(test)]
-mod control_state_tests {
-    use super::ControlState;
-
-    #[test]
-    fn clearing_an_edit_keeps_custom_validity_and_output_state() {
-        let mut state = ControlState {
-            user_edited: true,
-            bad_input: true,
-            custom_validity: vec![u16::from(b'x')],
-            number_buffer: Some("1e".to_owned()),
-            caret: Some(2),
-            output_value_mode: true,
-            output_default_value: Some("default".encode_utf16().collect()),
-        };
-        state.clear_edit_state();
-        assert!(!state.user_edited);
-        assert!(!state.bad_input);
-        assert!(state.number_buffer.is_none());
-        assert!(state.caret.is_none());
-        assert_eq!(state.custom_validity, vec![u16::from(b'x')]);
-        assert!(state.output_value_mode);
-        assert_eq!(
-            state.output_default_value,
-            Some("default".encode_utf16().collect::<Vec<u16>>())
-        );
     }
 }

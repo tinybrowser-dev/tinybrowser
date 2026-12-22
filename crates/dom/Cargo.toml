@@ -38,7 +38,3 @@ style = { package = "stylo", version = "0.26.0" }
 style_traits = { package = "stylo_traits", version = "0.26.0" }
 url = { version = "2", features = ["serde"] }
 webstorage = { workspace = true }
-
-[dev-dependencies]
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
-serde_json = "1"

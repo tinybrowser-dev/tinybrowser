@@ -583,11 +583,12 @@ const WINDOW_CREATE_WORKER: &str = r"chrome.windows.create({url: ['about:blank',
   .then(reply => chrome.storage.local.set({windowProbe: {id: reply.id, tabs: reply.tabs.length}}))
   .catch(error => chrome.storage.local.set({windowProbe: {error: String(error)}}));";
 
-fn write_extension_dir(root: &Path, files: &[(&str, &[u8])]) {
+pub(crate) fn write_extension_dir(root: &Path, files: &[(&str, &[u8])]) {
     std::fs::create_dir_all(root).expect("extension dir");
     for &(name, contents) in files {
-        std::fs::write(root.join(name), contents)
-            .unwrap_or_else(|error| panic!("write {name}: {error}"));
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("a parent folder")).expect("resource dir");
+        std::fs::write(path, contents).unwrap_or_else(|error| panic!("write {name}: {error}"));
     }
 }
 
@@ -1759,7 +1760,7 @@ fn write_archive_extension(path: &Path) {
     std::fs::write(path, archive_extension()).expect("archive");
 }
 
-fn extension_ids(client: &mut cdp::Client) -> Vec<String> {
+pub(crate) fn extension_ids(client: &mut cdp::Client) -> Vec<String> {
     let reply = client
         .call("Extensions.getExtensions", &json!({}), None)
         .expect("getExtensions");
@@ -1889,7 +1890,7 @@ fn load_unpacked_installs_from_a_directory_and_uninstall_removes_it() {
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api — daemon.json may still name the process `daemon stop` just ended, so drop the record before waiting for the replacement.
-fn restart_daemon(fixture: &mut Fixture, extra: &[&str], env: &[(&str, &str)]) {
+pub(crate) fn restart_daemon(fixture: &mut Fixture, extra: &[&str], env: &[(&str, &str)]) {
     let stopped = fixture.run_cli(&["daemon", "stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
     let _ = std::fs::remove_file(fixture.runtime().join("tinybrowser/default/daemon.json"));

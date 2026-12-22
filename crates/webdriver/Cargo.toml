@@ -41,6 +41,3 @@ tungstenite = { version = "0.30", default-features = false, features = [
 ], optional = true }
 unicode-segmentation = "1"
 url = "2"
-
-[dev-dependencies]
-tokio = { version = "1.53", default-features = false, features = ["macros", "rt", "sync"] }

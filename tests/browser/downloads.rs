@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::fixture::{
     Fixture, Response, TestServer, attach_target, bidi_runtime, create_target, ok, poll_until,
-    read_request_head, server,
+    read_request_head, server, start_daemon,
 };
 use crate::webdriver::{Bidi, start};
 
@@ -419,4 +419,91 @@ fn cdp_names_reports_and_cancels_downloads() {
         "a finished download cannot be canceled"
     );
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
+// https://www.rfc-editor.org/rfc/rfc6266#section-4.3
+#[test]
+fn a_server_chosen_name_stays_in_the_folder_and_replaces_nothing() {
+    let names = [
+        (
+            "/up",
+            "attachment; filename=\"../../escaped.txt\"",
+            "_.._escaped.txt",
+        ),
+        ("/dots", "attachment; filename=\"..\"", "download"),
+        (
+            "/absolute",
+            "attachment; filename=\"/etc/passwd\"",
+            "_etc_passwd",
+        ),
+        (
+            "/extended",
+            "attachment; filename=\"plain.txt\"; filename*=UTF-8''na%C3%AFve%2F..%2Fname.txt",
+            "na\u{ef}ve_.._name.txt",
+        ),
+        ("/report%20one.pdf", "attachment", "report one.pdf"),
+    ];
+    let server = TestServer::start(
+        names
+            .iter()
+            .map(|(path, disposition, _)| {
+                (
+                    *path,
+                    ok("text/plain", path.as_bytes()).header("Content-Disposition", disposition),
+                )
+            })
+            .collect(),
+        None,
+    );
+    let root = download_folder("download-names");
+    let folder = root.join("inner/folder");
+    std::fs::create_dir_all(&folder).expect("download folder");
+    let (_fixture, mut client) = start_daemon("tinybrowser-download-names", &[]);
+    client
+        .call(
+            "Browser.setDownloadBehavior",
+            &json!({
+                "behavior": "allow",
+                "downloadPath": folder.to_string_lossy(),
+                "eventsEnabled": true,
+            }),
+            None,
+        )
+        .expect("behavior");
+    let target = create_target(&mut client, "about:blank");
+    let session = attach_target(&mut client, &target);
+    let mut download = |path: &str| {
+        let url = format!("http://{}{path}", server.address());
+        client
+            .call("Page.navigate", &json!({"url": url}), Some(&session))
+            .expect("navigate");
+        let begin = cdp_event(&mut client, "Browser.downloadWillBegin");
+        let done = cdp_event(&mut client, "Browser.downloadProgress");
+        assert_eq!(done["state"], json!("completed"), "{path}: {done}");
+        begin["suggestedFilename"].clone()
+    };
+    for (path, disposition, saved) in names {
+        assert_eq!(download(path), json!(saved), "{disposition}");
+        assert_eq!(
+            std::fs::read(folder.join(saved)).unwrap_or_else(|error| panic!("{saved}: {error}")),
+            path.as_bytes(),
+            "{disposition}"
+        );
+    }
+    let first = folder.join("report one.pdf");
+    std::fs::write(&first, b"kept").expect("overwrite the first copy");
+    download("/report%20one.pdf");
+    assert_eq!(std::fs::read(&first).expect("the first copy"), b"kept");
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("folder").count(),
+        names.len() + 1,
+        "the second copy gets its own name"
+    );
+    assert_eq!(
+        std::fs::read_dir(&root).expect("root").count(),
+        1,
+        "nothing is written outside the folder"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

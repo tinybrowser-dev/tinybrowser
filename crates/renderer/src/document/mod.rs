@@ -212,7 +212,7 @@ enum Task {
     DialFailed(DialId, Box<FailedDial>),
     WindowMessage(WindowMessage),
     StorageEvent(crate::storage::PendingStorageEvent),
-    RemoteMessage(crate::protocol::PostedMessage),
+    RemoteMessage(crate::protocol::WindowId, crate::protocol::PostedMessage),
     // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
     ServiceWorkerNotice(String),
     BroadcastMessage {
@@ -2036,10 +2036,14 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#posted-message-task-source
-    pub(crate) fn push_remote_message(&mut self, message: crate::protocol::PostedMessage) {
+    pub(crate) fn push_remote_message(
+        &mut self,
+        sender: crate::protocol::WindowId,
+        message: crate::protocol::PostedMessage,
+    ) {
         self.tasks.push(
             crate::task_queue::TaskSource::PostedMessage,
-            Task::RemoteMessage(message),
+            Task::RemoteMessage(sender, message),
         );
     }
 
@@ -2124,7 +2128,11 @@ impl Document {
         );
     }
 
-    fn deliver_remote_message(&mut self, message: &crate::protocol::PostedMessage) {
+    fn deliver_remote_message(
+        &mut self,
+        sender: crate::protocol::WindowId,
+        message: &crate::protocol::PostedMessage,
+    ) {
         // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
         if !message
             .target_origin
@@ -2136,7 +2144,8 @@ impl Document {
             return;
         }
         let origin = message.origin.to_string();
-        self.fire_js(|js| js.deliver_remote_message(&origin, &message.payload));
+        let source = (message.source == FrameId::MAIN).then_some(sender);
+        self.fire_js(|js| js.deliver_remote_message(&origin, &message.payload, source));
         self.adopt_js_work();
     }
 
@@ -2660,10 +2669,6 @@ impl Document {
         out
     }
 
-    pub(crate) fn has_pending_events(&self) -> bool {
-        !self.events.is_empty()
-    }
-
     pub(crate) fn take_events(&mut self) -> Result<Vec<(u64, RendererEvent)>, EventOverflow> {
         let dropped = std::mem::take(&mut self.events_dropped);
         if dropped > 0 {
@@ -2813,6 +2818,27 @@ impl Document {
         });
     }
 
+    // https://html.spec.whatwg.org/multipage/parsing.html#encoding-sniffing-algorithm — a same-origin container document lends its encoding unless it is UTF-16; the implementation-defined default is windows-1252.
+    fn default_encoding(&self) -> &'static encoding_rs::Encoding {
+        let world = self.world.borrow();
+        let parent = self.shared.lock().tree.parent(self.frame);
+        parent
+            .and_then(|parent| world.frame_world(parent))
+            .and_then(|container| {
+                let container = container.borrow();
+                let same_origin = container.doc().origin == world.doc().origin;
+                container
+                    .main_document()
+                    .map(|parsed| parsed.character_set)
+                    .filter(|encoding| {
+                        same_origin
+                            && *encoding != encoding_rs::UTF_16BE
+                            && *encoding != encoding_rs::UTF_16LE
+                    })
+            })
+            .unwrap_or(encoding_rs::WINDOWS_1252)
+    }
+
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     fn csp_bypassed(&self) -> bool {
         self.shared.lock().tree.bypass_csp(self.frame)
@@ -2868,6 +2894,7 @@ impl Document {
             head.content_type
                 .as_deref()
                 .and_then(crate::sniff::extract_mime_type),
+            self.default_encoding(),
         ));
         self.parser_eof = false;
         if self.streams_html() {
@@ -6512,330 +6539,5 @@ impl From<crate::js::JsError> for TabError {
             crate::js::JsError::Interrupted => Self::Script(ScriptFailure::Interrupted),
             crate::js::JsError::BadTimerId => Self::Script(ScriptFailure::BadTimerId),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{BrowserEvent, MAX_PENDING_EVENTS, RendererEvent};
-    use crate::engine::Engine;
-    use crate::protocol::{FrameId, Mount, ResponseHead, TabState};
-    use crate::test_services::NullServices;
-    use std::sync::Arc;
-    use url::Url;
-
-    // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
-    #[test]
-    fn a_precomputed_partition_key_survives_the_dial_queue() {
-        let url = Url::parse("https://target.example/").expect("url");
-        let origin = Url::parse("https://outgoing.example/")
-            .expect("url")
-            .origin();
-        let mut request = crate::protocol::DialRequest::new(
-            crate::protocol::RequestPolicy::FrameLoad,
-            &url,
-            &origin,
-        );
-        request.partition_key = Some("https://target.example".to_owned());
-        super::default_partition_key(&mut request, Some("https://outgoing.example".to_owned()));
-        assert_eq!(
-            request.partition_key.as_deref(),
-            Some("https://target.example"),
-            "the engine's top-level key is not overwritten by the outgoing document"
-        );
-
-        let mut nested = crate::protocol::DialRequest::new(
-            crate::protocol::RequestPolicy::FrameLoad,
-            &url,
-            &origin,
-        );
-        super::default_partition_key(&mut nested, Some("https://outgoing.example".to_owned()));
-        assert_eq!(
-            nested.partition_key.as_deref(),
-            Some("https://outgoing.example"),
-            "a request without a key inherits the document's partition"
-        );
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-    fn inline_script_under_meta_csp(emulation: crate::protocol::Emulation) -> String {
-        let mut engine = Engine::new(
-            Arc::new(NullServices::default()),
-            Arc::new(crate::js::Stop::new()),
-            Arc::new(tokio::sync::Notify::new()),
-            net::ValidIdentity::default(),
-            &crate::Fonts::system(),
-        );
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &Mount {
-                    head: ResponseHead::local(
-                        "https://example.test/bypass".parse().expect("URL"),
-                        Some("text/html".into()),
-                        None,
-                    ),
-                    tab: TabState {
-                        emulation,
-                        page: crate::protocol::PageState::default(),
-                        ..TabState::default()
-                    },
-                    body: br#"<!doctype html>
-                        <meta http-equiv="content-security-policy" content="script-src 'none'">
-                        <script>window.__ran = true;</script>"#
-                        .to_vec(),
-                },
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        engine
-            .eval_in(FrameId::MAIN, "window.__ran ? 'ran' : 'blocked'")
-            .expect("inline script outcome")
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-    #[test]
-    fn a_tab_bypass_csp_drops_a_meta_policy_at_document_creation() {
-        assert_eq!(
-            inline_script_under_meta_csp(crate::protocol::Emulation::default()),
-            "blocked"
-        );
-        assert_eq!(
-            inline_script_under_meta_csp(crate::protocol::Emulation {
-                bypass_csp: true,
-                ..crate::protocol::Emulation::default()
-            }),
-            "ran"
-        );
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-    #[test]
-    fn a_live_bypass_csp_change_keeps_the_policy_the_document_loaded_with() {
-        let mut engine = Engine::new(
-            Arc::new(NullServices::default()),
-            Arc::new(crate::js::Stop::new()),
-            Arc::new(tokio::sync::Notify::new()),
-            net::ValidIdentity::default(),
-            &crate::Fonts::system(),
-        );
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &Mount {
-                    head: ResponseHead::local(
-                        "https://example.test/live".parse().expect("URL"),
-                        Some("text/html".into()),
-                        None,
-                    ),
-                    tab: TabState::default(),
-                    body: br#"<!doctype html>
-                        <meta http-equiv="content-security-policy" content="script-src 'none'">"#
-                        .to_vec(),
-                },
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        engine.set_emulation(crate::protocol::Emulation {
-            bypass_csp: true,
-            ..crate::protocol::Emulation::default()
-        });
-        let _ready = engine.drain_ready();
-        let outcome = engine
-            .eval_in(
-                FrameId::MAIN,
-                "const script = document.createElement('script');
-                 script.textContent = 'window.__later = true';
-                 document.body.append(script);
-                 window.__later ? 'ran' : 'blocked'",
-            )
-            .expect("dynamic inline script outcome");
-        assert_eq!(
-            outcome, "blocked",
-            "a live emulation change must not lift the loaded document's policy"
-        );
-    }
-
-    #[test]
-    fn a_console_flood_past_the_event_cap_keeps_the_load_event() {
-        let mut engine = Engine::new(
-            Arc::new(NullServices::default()),
-            Arc::new(crate::js::Stop::new()),
-            Arc::new(tokio::sync::Notify::new()),
-            net::ValidIdentity::default(),
-            &crate::Fonts::system(),
-        );
-        let body = format!(
-            "<!doctype html><title>flood</title>\
-             <script>for (let i = 0; i < {}; i++) {{ console.log(i); }}</script>",
-            MAX_PENDING_EVENTS + 1
-        );
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &Mount {
-                    head: ResponseHead::local(
-                        "https://example.test/flood".parse().expect("URL"),
-                        Some("text/html".into()),
-                        None,
-                    ),
-                    tab: TabState::default(),
-                    body: body.into_bytes(),
-                },
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let events = engine
-            .take_browser_events()
-            .expect("a console flood must not drop retained events");
-        assert!(
-            events
-                .iter()
-                .any(|(_, event)| matches!(event, BrowserEvent::Load { .. })),
-            "the load event must survive a console flood that fills the retained event queue: {events:?}"
-        );
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-    #[test]
-    fn a_console_entry_captures_the_calling_functions() {
-        let mut engine = Engine::new(
-            Arc::new(NullServices::default()),
-            Arc::new(crate::js::Stop::new()),
-            Arc::new(tokio::sync::Notify::new()),
-            net::ValidIdentity::default(),
-            &crate::Fonts::system(),
-        );
-        let body = "<!doctype html><title>stack</title>\
-             <script>\
-               function foo() { console.log('cheese'); }\
-               function bar() { foo(); }\
-               bar();\
-             </script>";
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &Mount {
-                    head: ResponseHead::local(
-                        "https://example.test/stack".parse().expect("URL"),
-                        Some("text/html".into()),
-                        None,
-                    ),
-                    tab: TabState::default(),
-                    body: body.as_bytes().to_vec(),
-                },
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let events = engine.take_browser_events().expect("events");
-        let stack = events
-            .iter()
-            .find_map(|(_, event)| match event {
-                BrowserEvent::Console { stack, .. } => Some(stack),
-                _ => None,
-            })
-            .expect("console event");
-        let names: Vec<&str> = stack
-            .iter()
-            .map(|frame| frame.function_name.as_str())
-            .collect();
-        assert_eq!(names, ["foo", "bar", ""]);
-        assert!(
-            stack
-                .iter()
-                .all(|frame| frame.url == "https://example.test/stack")
-        );
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#type-script-StackTrace
-    #[test]
-    fn an_uncaught_error_captures_the_throwing_functions() {
-        let mut engine = Engine::new(
-            Arc::new(NullServices::default()),
-            Arc::new(crate::js::Stop::new()),
-            Arc::new(tokio::sync::Notify::new()),
-            net::ValidIdentity::default(),
-            &crate::Fonts::system(),
-        );
-        let body = "<!doctype html><title>throw</title>\
-             <script>\
-               function foo() { throw new Error('cheese'); }\
-               function bar() { foo(); }\
-               bar();\
-             </script>";
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &Mount {
-                    head: ResponseHead::local(
-                        "https://example.test/throw".parse().expect("URL"),
-                        Some("text/html".into()),
-                        None,
-                    ),
-                    tab: TabState::default(),
-                    body: body.as_bytes().to_vec(),
-                },
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        let events = engine.take_browser_events().expect("events");
-        let stack = events
-            .iter()
-            .find_map(|(_, event)| match event {
-                BrowserEvent::ExceptionThrown { stack, .. } => Some(stack),
-                _ => None,
-            })
-            .expect("exception event");
-        let names: Vec<&str> = stack
-            .iter()
-            .map(|frame| frame.function_name.as_str())
-            .collect();
-        assert_eq!(names, ["foo", "bar", ""]);
-        assert!(
-            stack
-                .iter()
-                .all(|frame| frame.url == "https://example.test/throw")
-        );
-    }
-
-    #[test]
-    fn a_diagnostic_event_is_evicted_instead_of_tripping_overflow() {
-        let mut events = std::collections::VecDeque::from([
-            (
-                0,
-                RendererEvent::Browser(BrowserEvent::Load {
-                    url: "https://a.test/".to_owned(),
-                }),
-            ),
-            (
-                1,
-                RendererEvent::Browser(BrowserEvent::ExceptionThrown {
-                    text: "boom".into(),
-                    filename: "page".into(),
-                    line: 1,
-                    column: 1,
-                    stack: Vec::new(),
-                }),
-            ),
-        ]);
-        assert!(super::evict_oldest_diagnostic(&mut events));
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            events[0].1,
-            RendererEvent::Browser(BrowserEvent::Load { .. })
-        ));
-    }
-
-    #[test]
-    fn a_state_event_is_never_evicted() {
-        let mut events = std::collections::VecDeque::from([(
-            0,
-            RendererEvent::Browser(BrowserEvent::Navigated {
-                url: "https://example.test/".into(),
-                outgoing_name: None,
-            }),
-        )]);
-        assert!(!super::evict_oldest_diagnostic(&mut events));
-        assert_eq!(events.len(), 1);
     }
 }

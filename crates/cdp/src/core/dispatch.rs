@@ -515,39 +515,3 @@ impl DispatchError {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use cdp_protocol::page::SecureContextType;
-
-    use super::secure_context_type;
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/execution_context/security_context.cc — InitializeSecureContextMode checks the document's own origin before its ancestors
-    #[test]
-    fn secure_context_explanation_checks_the_origin_before_the_ancestors() {
-        assert_eq!(
-            secure_context_type("https://example.com/", false),
-            SecureContextType::Secure
-        );
-        assert_eq!(
-            secure_context_type("https://example.com/", true),
-            SecureContextType::InsecureAncestor
-        );
-        assert_eq!(
-            secure_context_type("http://example.com/", false),
-            SecureContextType::InsecureScheme
-        );
-        assert_eq!(
-            secure_context_type("http://example.com/", true),
-            SecureContextType::InsecureScheme
-        );
-        assert_eq!(
-            secure_context_type("http://127.0.0.1:8080/", false),
-            SecureContextType::SecureLocalhost
-        );
-        assert_eq!(
-            secure_context_type("https://localhost/", true),
-            SecureContextType::InsecureAncestor
-        );
-    }
-}

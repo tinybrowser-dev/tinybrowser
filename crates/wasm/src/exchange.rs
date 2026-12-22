@@ -60,35 +60,4 @@ impl<T> Exchange<T> {
     pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<T> {
         self.slot.lock().poll(cx)
     }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn is_completed(&self) -> bool {
-        self.slot.lock().answer.is_some()
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct FlagWaker(std::sync::atomic::AtomicBool);
-
-#[cfg(test)]
-impl FlagWaker {
-    pub(crate) fn new() -> Self {
-        Self(std::sync::atomic::AtomicBool::new(false))
-    }
-
-    pub(crate) fn is_set(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[cfg(test)]
-impl std::task::Wake for FlagWaker {
-    fn wake(self: std::sync::Arc<Self>) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
 }

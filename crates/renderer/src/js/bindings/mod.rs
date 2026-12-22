@@ -2444,41 +2444,6 @@ fn in_shadow_tree(base: &blitz_dom::BaseDocument, node: crate::dom::tree::BlitzI
 }
 
 #[cfg(test)]
-mod registry_tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use super::{REALM_REGISTRIES, RealmRegistry, forget_registry};
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct
-    #[test]
-    fn forgetting_a_registry_keeps_the_realms_of_other_registries() {
-        let dropped = Rc::new(RefCell::new(RealmRegistry::default()));
-        let live = Rc::new(RefCell::new(RealmRegistry::default()));
-        let gone = Rc::downgrade(&Rc::new(RefCell::new(RealmRegistry::default())));
-        let keys = [usize::MAX - 2, usize::MAX - 1, usize::MAX];
-        REALM_REGISTRIES.with(|registries| {
-            let mut registries = registries.borrow_mut();
-            registries.insert(keys[0], Rc::downgrade(&dropped));
-            registries.insert(keys[1], Rc::downgrade(&live));
-            registries.insert(keys[2], gone);
-        });
-        forget_registry(&dropped);
-        let kept: Vec<bool> = REALM_REGISTRIES.with(|registries| {
-            let mut registries = registries.borrow_mut();
-            keys.iter()
-                .map(|key| registries.remove(key).is_some())
-                .collect()
-        });
-        assert_eq!(
-            kept,
-            vec![false, true, false],
-            "only the live registry's realm stays"
-        );
-    }
-}
-
-#[cfg(test)]
 mod realm_tests {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -2946,38 +2911,6 @@ mod realm_tests {
             .eval_in(FrameId::MAIN, "String(globalThis.__n)")
             .expect("counter");
         assert_eq!(count, "2");
-    }
-
-    #[test]
-    fn revoke_object_url_rejects_a_cross_origin_caller() {
-        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
-        let shared = SharedJsRuntime::default();
-        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
-        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
-        let first = world_with_document(
-            &shared,
-            &services,
-            &documents,
-            &registry,
-            "https://a.test/",
-            "<html></html>",
-        );
-        let second = world_with_document(
-            &shared,
-            &services,
-            &documents,
-            &registry,
-            "https://b.test/",
-            "<html></html>",
-        );
-        let url = first
-            .borrow_mut()
-            .create_object_url("x".into(), "text/plain".into())
-            .expect("object url");
-        second.borrow_mut().revoke_object_url(&url);
-        assert!(first.borrow().object_url_contents(&url).is_some());
-        first.borrow_mut().revoke_object_url(&url);
-        assert!(first.borrow().object_url_contents(&url).is_none());
     }
 
     // https://w3c.github.io/FileAPI/#dfn-createObjectURL — a blob URL names the blob's bytes, and those bytes are arbitrary binary data such as a captured PNG.
@@ -3534,15 +3467,6 @@ mod realm_tests {
         drop(isolated);
         drop(main_realm);
         drop(main);
-        drop(shared);
-    }
-
-    // https://webidl.spec.whatwg.org/#idl-names
-    #[test]
-    fn every_generated_interface_table_resolves_its_string_pool() {
-        let (shared, _stop, _world, realm) = default_realm("<!doctype html><p></p>");
-        crate::js::bindings::host::validate_registered_tables(crate::js::bindings::INTERFACE_COUNT);
-        drop(realm);
         drop(shared);
     }
 

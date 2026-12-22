@@ -5,15 +5,20 @@ use crate::sniff::sniff_encoding;
 // https://html.spec.whatwg.org/multipage/parsing.html#encoding-sniffing-algorithm
 pub(crate) struct ResponseDecoder {
     content_type: Option<String>,
+    fallback: &'static encoding_rs::Encoding,
     pending: Vec<u8>,
     decoder: Option<encoding_rs::Decoder>,
     encoding: Option<&'static encoding_rs::Encoding>,
 }
 
 impl ResponseDecoder {
-    pub(crate) fn new(content_type: Option<crate::sniff::MimeType>) -> Self {
+    pub(crate) fn new(
+        content_type: Option<crate::sniff::MimeType>,
+        fallback: &'static encoding_rs::Encoding,
+    ) -> Self {
         Self {
             content_type: content_type.map(|mime| mime.serialize()),
+            fallback,
             pending: Vec::new(),
             decoder: None,
             encoding: None,
@@ -25,9 +30,12 @@ impl ResponseDecoder {
             return decode_chunk(decoder, bytes, false);
         }
         self.pending.extend_from_slice(bytes);
-        let Some((encoding, bom_len)) =
-            sniff_encoding(&self.pending, self.content_type.as_deref(), false)
-        else {
+        let Some((encoding, bom_len)) = sniff_encoding(
+            &self.pending,
+            self.content_type.as_deref(),
+            self.fallback,
+            false,
+        ) else {
             return String::new();
         };
         self.encoding = Some(encoding);
@@ -47,8 +55,13 @@ impl ResponseDecoder {
             let encoding = self.encoding.unwrap_or(encoding_rs::UTF_8);
             return (decode_chunk(decoder, &[], true), encoding);
         }
-        let (encoding, bom_len) = sniff_encoding(&self.pending, self.content_type.as_deref(), true)
-            .unwrap_or((encoding_rs::WINDOWS_1252, 0));
+        let (encoding, bom_len) = sniff_encoding(
+            &self.pending,
+            self.content_type.as_deref(),
+            self.fallback,
+            true,
+        )
+        .unwrap_or((self.fallback, 0));
         let mut decoder = encoding.new_decoder_without_bom_handling();
         (
             decode_chunk(&mut decoder, &self.pending[bom_len..], true),

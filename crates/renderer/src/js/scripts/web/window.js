@@ -74,37 +74,45 @@
 
   // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-alert
   method('alert', function alert() {
+    __tbCheckWindowReceiver(this, 'alert');
     const message = arguments.length === 0 ? '' : String(arguments[0]);
     host.__tbUserPrompt('alert', message, null);
   });
   // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-confirm
   method('confirm', function confirm() {
+    __tbCheckWindowReceiver(this, 'confirm');
     const message = arguments.length === 0 || arguments[0] === undefined ? '' : String(arguments[0]);
     return Boolean(host.__tbUserPrompt('confirm', message, null));
   });
   // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-prompt
   method('prompt', function prompt() {
+    __tbCheckWindowReceiver(this, 'prompt');
     const message = arguments.length === 0 || arguments[0] === undefined ? '' : String(arguments[0]);
     const defaultValue = arguments.length < 2 || arguments[1] === undefined ? '' : String(arguments[1]);
     return host.__tbUserPrompt('prompt', message, defaultValue);
   });
-  method('print', function print() {});
+  method('print', function print() { __tbCheckWindowReceiver(this, 'print'); });
   // https://drafts.csswg.org/cssom-view/#dom-window-moveby
   for (const name of ['moveBy', 'moveTo', 'resizeBy', 'resizeTo']) {
-    method(name, function() {});
+    method(name, function() { __tbCheckWindowReceiver(this, name); });
   }
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-stop
-  method('stop', function stop() { host.__tbStop(); });
+  method('stop', function stop() {
+    __tbCheckWindowReceiver(this, 'stop');
+    host.__tbStop();
+  });
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-focus
-  method('blur', function blur() {});
+  method('blur', function blur() { __tbCheckWindowReceiver(this, 'blur'); });
   // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
   method('focus', function focus() {
+    __tbCheckWindowReceiver(this, 'focus');
     if (typeof host.__tbFocusWindow === 'function') {
       host.__tbFocusWindow();
     }
   });
   // https://w3c.github.io/selection-api/#extensions-to-the-window-interface
   method('getSelection', function getSelection() {
+    __tbCheckWindowReceiver(this, 'getSelection');
     return document.getSelection();
   });
   // https://html.spec.whatwg.org/multipage/interaction.html#update-the-visibility-state

@@ -2,7 +2,7 @@ id: rust-cfg-allowlist
 language: Rust
 severity: error
 message: Non-test cfg attributes, cfg_attr attributes, and cfg! macros are banned outside explicit platform/feature boundary files.
-note: Push host capabilities behind traits and OS/runtime primitives into isolated leaf modules. Only plain #[cfg(test)] is allowed everywhere. If a file is a true platform, arch, or feature boundary, list it in ignores with a one-line reason in metadata.ignore-reasons (see #761).
+note: Push host capabilities behind traits and OS/runtime primitives into isolated leaf modules. This rule skips plain #[cfg(test)], which rust-no-unit-tests covers. If a file is a true platform, arch, or feature boundary, list it in ignores with a one-line reason in metadata.ignore-reasons (see #761).
 files:
   - src/**/*.rs
   - crates/**/*.rs
@@ -25,7 +25,6 @@ ignores:
   - crates/cdp/src/lib.rs
   - crates/logging/src/crash.rs
   - crates/logging/src/file.rs
-  - crates/logging/src/format.rs
   - crates/logging/src/lib.rs
   - crates/net/src/lib.rs
   - crates/net/src/transport/mod.rs
@@ -54,7 +53,6 @@ metadata:
     crates/cdp/src/lib.rs: "feature boundary: gates native HTTP/WebSocket CDP transport module and re-exports"
     crates/logging/src/crash.rs: "crash-path boundary: enforces no-panic clippy denies outside tests via cfg_attr"
     crates/logging/src/file.rs: "platform boundary: Unix 0o700/0o600 log file permissions and crash-path cfg_attr denies"
-    crates/logging/src/format.rs: "crash-path boundary: enforces no-panic clippy denies outside tests via cfg_attr"
     crates/logging/src/lib.rs: "platform boundary: gates native file and stderr logging sink modules"
     crates/net/src/lib.rs: "feature boundary: gates native transport option and constructor re-exports"
     crates/net/src/transport/mod.rs: "feature boundary: dispatches native hyper/TLS transport modules vs non-native CA stub"

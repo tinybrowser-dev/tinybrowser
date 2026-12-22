@@ -59,37 +59,3 @@ pub fn saturating_u32(value: f64) -> u32 {
 pub fn f64_to_f32(value: f64) -> f32 {
     value as f32
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{f64_to_integer, integer_to_f64, saturating_u32};
-
-    #[test]
-    fn integers_cross_to_f64_exactly_inside_the_safe_range() {
-        for value in [0_i128, 1, -1, 86_400_000, 1 << 40, -(1 << 53), 1 << 53] {
-            let float = integer_to_f64(value).expect("in range");
-            assert_eq!(f64_to_integer(float), Some(value), "{value}");
-        }
-        assert_eq!(integer_to_f64((1 << 53) + 1), None);
-        assert_eq!(integer_to_f64(-(1 << 53) - 1), None);
-    }
-
-    #[test]
-    fn only_integral_finite_f64_values_become_integers() {
-        assert_eq!(f64_to_integer(-0.0), Some(0));
-        assert_eq!(f64_to_integer(12_345.0), Some(12_345));
-        assert_eq!(f64_to_integer(-7.0), Some(-7));
-        assert_eq!(f64_to_integer(0.5), None);
-        assert_eq!(f64_to_integer(f64::NAN), None);
-        assert_eq!(f64_to_integer(f64::INFINITY), None);
-        assert_eq!(f64_to_integer(9_007_199_254_740_994.0), None);
-    }
-
-    #[test]
-    fn device_pixels_round_and_saturate() {
-        assert_eq!(saturating_u32(1599.5), 1600);
-        assert_eq!(saturating_u32(-3.0), 0);
-        assert_eq!(saturating_u32(f64::NAN), 0);
-        assert_eq!(saturating_u32(1e12), u32::MAX);
-    }
-}

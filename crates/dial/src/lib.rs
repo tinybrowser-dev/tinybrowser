@@ -362,11 +362,9 @@ pub fn outbound_request<S: BuildHasher>(
     outbound.same_site_cookie_policy = request.cookie_policy;
     outbound.partition_key.clone_from(&request.partition_key);
     outbound.cookie_header.clone_from(&request.cookie_header);
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — extension header changes sit below the fetch header guard, so a no-cors request may carry a header the page cannot set
     outbound
-        .headers
-        .apply_modifications(&request.header_modifications)
-        .map_err(|_| DialFailure::Connect)?;
+        .header_modifications
+        .clone_from(&request.header_modifications);
     Ok(outbound)
 }
 
@@ -524,13 +522,15 @@ pub fn integrity_ok(request: &DialRequest, outcome: &DialOutcome) -> bool {
 }
 
 // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
-#[must_use]
-pub fn sent_headers(request: &Request) -> Vec<(String, String)> {
-    request
-        .headers
+pub fn sent_headers(request: &Request) -> Result<Vec<(String, String)>, DialFailure> {
+    let mut headers = request.headers.clone();
+    headers
+        .apply_modifications(&request.header_modifications)
+        .map_err(|_| DialFailure::Connect)?;
+    Ok(headers
         .iter()
         .map(|(name, value)| (name.to_owned(), isomorphic_decode(value)))
-        .collect()
+        .collect())
 }
 
 fn static_header(request: &mut Request, name: &str, value: &str) {

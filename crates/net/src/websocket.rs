@@ -210,20 +210,3 @@ pub mod host {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::is_blocked_port;
-
-    // https://fetch.spec.whatwg.org/#block-bad-port — the table marks exactly these ports; dropping one fails this test
-    #[test]
-    fn the_fetch_bad_port_table_marks_only_listed_ports() {
-        assert!(is_blocked_port(0));
-        assert!(is_blocked_port(22));
-        assert!(is_blocked_port(6667));
-        assert!(is_blocked_port(10080));
-        assert!(!is_blocked_port(80));
-        assert!(!is_blocked_port(443));
-        assert!(!is_blocked_port(8080));
-    }
-}

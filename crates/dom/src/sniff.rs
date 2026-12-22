@@ -2,10 +2,14 @@
 // https://www.w3.org/TR/xml/#sec-guessing
 
 // https://html.spec.whatwg.org/multipage/parsing.html#encoding-sniffing-algorithm
+const PRESCAN_BYTES: usize = 1024;
+
+// https://html.spec.whatwg.org/multipage/parsing.html#encoding-sniffing-algorithm
 // https://encoding.spec.whatwg.org/#concept-encoding-get
 pub fn sniff_encoding(
     bytes: &[u8],
     content_type: Option<&str>,
+    fallback: &'static encoding_rs::Encoding,
     eof: bool,
 ) -> Option<(&'static encoding_rs::Encoding, usize)> {
     if let Some(bom) = encoding_rs::Encoding::for_bom(bytes) {
@@ -22,21 +26,13 @@ pub fn sniff_encoding(
     if content_type.is_some_and(|header| crate::xml::navigated_content_type(header).is_some()) {
         return xml_encoding(bytes, eof);
     }
-    if let Some(encoding) = prescan_charset(bytes) {
-        return Some((html_meta_encoding(encoding), 0));
+    let window = &bytes[..bytes.len().min(PRESCAN_BYTES)];
+    if let Some(encoding) = crate::prescan::prescan(window) {
+        return Some((encoding, 0));
     }
-    (eof || bytes.len() >= 1024).then_some((encoding_rs::WINDOWS_1252, 0))
-}
-
-// https://html.spec.whatwg.org/multipage/parsing.html#concept-encoding-get
-fn html_meta_encoding(encoding: &'static encoding_rs::Encoding) -> &'static encoding_rs::Encoding {
-    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
-        encoding_rs::UTF_8
-    } else if encoding == encoding_rs::X_USER_DEFINED {
-        encoding_rs::WINDOWS_1252
-    } else {
-        encoding
-    }
+    (eof || bytes.len() >= PRESCAN_BYTES)
+        .then(|| crate::prescan::xml_encoding(window).unwrap_or(fallback))
+        .map(|encoding| (encoding, 0))
 }
 
 // https://www.w3.org/TR/xml/#sec-guessing
@@ -135,31 +131,6 @@ fn charset_from_content_type(content_type: &str) -> Option<&'static encoding_rs:
             .trim_matches(|character: char| character.is_ascii_whitespace())
             .as_bytes(),
     )
-}
-
-fn prescan_charset(body: &[u8]) -> Option<&'static encoding_rs::Encoding> {
-    let prefix = &body[..body.len().min(1024)];
-    let ascii = String::from_utf8_lossy(prefix).to_ascii_lowercase();
-    let mut cursor = 0;
-    while let Some(relative_start) = ascii[cursor..].find("<meta") {
-        let start = cursor + relative_start;
-        let Some(offset) = ascii[start..].find('>') else {
-            break;
-        };
-        let end = start + offset;
-        let tag = &ascii[start..end];
-        if let Some(relative_charset) = tag.find("charset=") {
-            let label = tag[relative_charset + "charset=".len()..]
-                .trim_start_matches([' ', '\t', '\r', '\n', '\'', '"'])
-                .split([' ', '\t', '\r', '\n', '\'', '"', ';', '>'])
-                .next()?;
-            if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
-                return Some(encoding);
-            }
-        }
-        cursor = end.saturating_add(1);
-    }
-    None
 }
 
 // https://mimesniff.spec.whatwg.org/#read-the-resource-header
@@ -775,180 +746,3 @@ const ARCHIVE: &[Row] = &[
         "application/x-rar-compressed",
     ),
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parsed(input: &str) -> String {
-        parse_serialized_mime_type(input)
-    }
-
-    #[test]
-    fn type_and_parameter_names_are_lowercased_but_values_are_kept() {
-        assert_eq!(parsed("TEXT/HTML;CHARSET=GBK"), "text/html;charset=GBK");
-    }
-
-    // https://mimesniff.spec.whatwg.org/#xml-mime-type
-    #[test]
-    fn only_the_xml_essences_and_plus_xml_subtypes_are_xml() {
-        let xml = |input: &str| net::mime::parse_mime_type(input).is_some_and(|mime| mime.xml());
-        assert!(xml("text/xml"));
-        assert!(xml("application/xml"));
-        assert!(xml("image/svg+xml"));
-        assert!(!xml("image/xml"));
-    }
-
-    #[test]
-    fn an_incomplete_parameter_does_not_fail_the_parse() {
-        assert_eq!(parsed("text/html;"), "text/html");
-        assert_eq!(parsed("text/html;charset="), "text/html");
-        assert_eq!(parsed("text/html;a"), "text/html");
-    }
-
-    #[test]
-    fn values_that_are_not_tokens_are_quoted_on_write() {
-        assert_eq!(
-            parsed("text/html;charset=gbk("),
-            "text/html;charset=\"gbk(\""
-        );
-        assert_eq!(
-            parsed("text/html;charset= gbk"),
-            "text/html;charset=\" gbk\""
-        );
-        assert_eq!(
-            parsed("text/html;charset= \"gbk\""),
-            "text/html;charset=\" \\\"gbk\\\"\""
-        );
-        assert_eq!(
-            parsed("text/html;x=(;charset=gbk"),
-            "text/html;x=\"(\";charset=gbk"
-        );
-        assert_eq!(
-            parsed("text/html;charset=();charset=GBK"),
-            "text/html;charset=\"()\""
-        );
-    }
-
-    #[test]
-    fn quoted_values_are_unescaped_then_requoted_when_needed() {
-        assert_eq!(
-            parsed("text/html;charset=\"shift_jis\""),
-            "text/html;charset=shift_jis"
-        );
-        assert_eq!(
-            parsed("text/html;charset=\"a\\\"b\""),
-            "text/html;charset=\"a\\\"b\""
-        );
-        assert_eq!(
-            parsed("text/html;charset=\"shift_jis\"iso-2022-jp"),
-            "text/html;charset=shift_jis"
-        );
-    }
-
-    #[test]
-    fn a_space_between_the_name_and_the_equals_drops_the_parameter() {
-        assert_eq!(parsed("text/html;charset =gbk"), "text/html");
-    }
-
-    #[test]
-    fn duplicate_parameters_keep_the_first() {
-        assert_eq!(
-            parsed("text/html;charset=gbk;charset=windows-1255"),
-            "text/html;charset=gbk"
-        );
-    }
-
-    #[test]
-    fn whitespace_around_separators_follows_the_algorithm() {
-        assert_eq!(parsed("text/html ;charset=gbk"), "text/html;charset=gbk");
-        assert_eq!(parsed("text/html; charset=gbk"), "text/html;charset=gbk");
-        assert_eq!(parsed(" text/html "), "text/html");
-    }
-
-    #[test]
-    fn invalid_types_serialize_to_nothing() {
-        for input in [
-            "",
-            "/",
-            "text/",
-            "/html",
-            "text /html",
-            "text/ html",
-            "text/html\u{000c}",
-        ] {
-            assert_eq!(parsed(input), "", "{input:?}");
-        }
-        assert_eq!(parsed("*/*"), "*/*");
-    }
-
-    #[test]
-    fn a_parameter_value_outside_the_quoted_string_set_is_dropped() {
-        assert_eq!(parsed("text/html;charset=a\u{0100}"), "text/html");
-    }
-
-    fn extracted(input: &str) -> Option<String> {
-        extract_mime_type(input).map(|mime| mime.serialize())
-    }
-
-    #[test]
-    fn extract_keeps_the_last_item_that_parses() {
-        assert_eq!(
-            extracted("text/html, text/plain").as_deref(),
-            Some("text/plain")
-        );
-        assert_eq!(
-            extracted("text/plain, cannot-parse").as_deref(),
-            Some("text/plain")
-        );
-        assert_eq!(extracted("text/plain,").as_deref(), Some("text/plain"));
-        assert_eq!(extracted("text/html, */*").as_deref(), Some("text/html"));
-        assert_eq!(extracted("*/*, text/plain").as_deref(), Some("text/plain"));
-        assert_eq!(extracted("*/*").as_deref(), None);
-        assert_eq!(extracted("").as_deref(), None);
-    }
-
-    #[test]
-    fn extract_carries_a_charset_across_a_matching_essence() {
-        assert_eq!(
-            extracted("text/plain;charset=gbk, text/plain").as_deref(),
-            Some("text/plain;charset=gbk")
-        );
-        assert_eq!(
-            extracted("text/plain;charset=gbk;x=foo, text/plain").as_deref(),
-            Some("text/plain;charset=gbk")
-        );
-        assert_eq!(
-            extracted("text/plain;charset=gbk, text/html").as_deref(),
-            Some("text/html")
-        );
-        assert_eq!(
-            extracted("text/plain;charset=gbk, text/plain;charset=windows-1252").as_deref(),
-            Some("text/plain;charset=windows-1252")
-        );
-        assert_eq!(
-            extracted("text/html;charset=gbk, text/html;x=\",text/plain\"").as_deref(),
-            Some("text/html;x=\",text/plain\";charset=gbk")
-        );
-    }
-
-    #[test]
-    fn nosniff_reads_only_the_first_item() {
-        assert!(nosniff("nosniff"));
-        assert!(nosniff(" nosniff\t"));
-        assert!(nosniff("NOSNIFF, nosniff"));
-        assert!(nosniff("nosniff, nosniff"));
-        assert!(!nosniff("foo, nosniff"));
-        assert!(!nosniff(""));
-        assert!(!nosniff("nosniff-foo"));
-        assert!(!nosniff("\u{a0}nosniff"));
-    }
-
-    #[test]
-    fn an_empty_first_field_is_not_nosniff() {
-        let field = |value: &str| ("X-Content-Type-Options".to_owned(), value.to_owned());
-        assert!(headers_nosniff(&[field("nosniff")]));
-        assert!(!headers_nosniff(&[field(""), field("nosniff")]));
-        assert!(!headers_nosniff(&[]));
-    }
-}

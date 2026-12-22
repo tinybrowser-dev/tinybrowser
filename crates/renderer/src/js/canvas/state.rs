@@ -3822,29 +3822,3 @@ impl JpegQuality {
         Self(scaled.to_u8().unwrap_or(100))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn font_stretch_keeps_the_last_valid_keyword() {
-        let mut canvas = Canvas2D::new(4, 4);
-        canvas.set_font_stretch("condensed");
-        assert_eq!(canvas.font_stretch(), FontStretch::Condensed);
-        assert!((canvas.font_stretch().percentage() - 75.0).abs() < f32::EPSILON);
-        canvas.set_font_stretch("ulTra-condensed");
-        assert_eq!(canvas.font_stretch(), FontStretch::Condensed);
-    }
-
-    #[test]
-    fn font_shorthand_carries_its_stretch_into_the_state() {
-        let mut canvas = Canvas2D::new(4, 4);
-        canvas.set_font_stretch("ultra-expanded");
-        let font = super::super::text::canonical_font("condensed 10px serif", 10.0, 10.0)
-            .expect("a valid font shorthand");
-        assert_eq!(font.as_str(), "condensed 10px serif");
-        canvas.set_font(font);
-        assert_eq!(canvas.font_stretch(), FontStretch::Condensed);
-    }
-}

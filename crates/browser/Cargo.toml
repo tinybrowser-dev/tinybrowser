@@ -38,7 +38,6 @@ getrandom = "0.4"
 
 [dev-dependencies]
 bytes = "1"
-test-support = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 net = { workspace = true, features = ["native"] }

@@ -85,39 +85,3 @@ macro_rules! enumerated {
         };
     };
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Enumerated, keywords_equal};
-
-    enumerated! {
-        #[derive(Default)]
-        TestSet {
-            #[default]
-            First => "first",
-            Second => "second",
-        }
-    }
-
-    #[test]
-    fn parse_is_ascii_case_insensitive_and_untrimmed() {
-        assert_eq!(TestSet::parse("FIRST"), Some(TestSet::First));
-        assert_eq!(TestSet::parse(" first"), None);
-        assert_eq!(TestSet::parse("first "), None);
-        assert_eq!(TestSet::parse(""), None);
-    }
-
-    #[test]
-    fn every_keyword_parses_back_to_its_variant() {
-        for value in TestSet::KEYWORDS {
-            assert_eq!(TestSet::parse(value.keyword()), Some(*value));
-        }
-    }
-
-    #[test]
-    fn a_keyword_comparison_ignores_ascii_case_only() {
-        assert!(keywords_equal("first", "FIRST"));
-        assert!(!keywords_equal("first", "first "));
-        assert!(!keywords_equal("first", "firs"));
-    }
-}

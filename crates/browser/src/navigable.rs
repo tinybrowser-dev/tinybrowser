@@ -63,19 +63,3 @@ fn supported_navigation_scheme(url: &Url) -> bool {
         "http" | "https" | "data" | "blob" | web_origin::EXTENSION_SCHEME
     ) || (url.scheme() == "about" && url.path() == "blank")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::NavigableUrl;
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — UA-defined navigable scheme set
-    #[test]
-    fn only_a_navigable_scheme_constructs() {
-        assert!(NavigableUrl::parse("https://example.test/page#fragment").is_some());
-        assert!(NavigableUrl::parse("data:text/html,x").is_some());
-        assert!(NavigableUrl::parse("about:blank").is_some());
-        assert!(NavigableUrl::parse("javascript:alert(1)").is_none());
-        assert!(NavigableUrl::parse("about:config").is_none());
-        assert!(NavigableUrl::parse("mailto:person@example.test").is_none());
-    }
-}

@@ -44,11 +44,3 @@ tungstenite = { version = "0.30", default-features = false, features = [
     "handshake",
 ], optional = true }
 url = "2"
-
-[dev-dependencies]
-tokio = { version = "1.53", default-features = false, features = [
-    "io-util",
-    "macros",
-    "net",
-    "rt",
-] }

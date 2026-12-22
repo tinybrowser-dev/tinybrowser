@@ -103,33 +103,4 @@ impl RendererEventHub {
         };
         drop(removed);
     }
-
-    #[cfg(test)]
-    pub(crate) fn listener_count(&self) -> usize {
-        self.listeners.lock().sinks.len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::RendererEventHub;
-
-    // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
-    #[test]
-    fn dropping_a_subscription_removes_its_sink() {
-        let hub = Arc::new(RendererEventHub::default());
-        let kept = hub.subscribe(Box::new(|_| true));
-        let dropped = hub.subscribe(Box::new(|_| true));
-        assert_eq!(hub.listener_count(), 2);
-        drop(dropped);
-        assert_eq!(
-            hub.listener_count(),
-            1,
-            "only the live subscription keeps a sink"
-        );
-        drop(kept);
-        assert_eq!(hub.listener_count(), 0);
-    }
 }

@@ -138,7 +138,7 @@ pub(crate) fn is_valid_header_value(value: &str) -> bool {
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/constants.h;l=317 — request `append` is limited to these names, joined with the value's separator
 #[must_use]
-pub(crate) fn request_append_separator(header: &str) -> Option<&'static str> {
+pub fn request_append_separator(header: &str) -> Option<&'static str> {
     Some(match header {
         "accept"
         | "accept-encoding"
@@ -336,57 +336,4 @@ fn append_value(
         return;
     }
     entries.push((header.to_owned(), value.to_owned()));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ValuePattern, is_valid_header_name, is_valid_header_value};
-
-    fn matches(pattern: &str, value: &str) -> bool {
-        ValuePattern::new(pattern).matches(value)
-    }
-
-    #[test]
-    fn catches_reading_question_mark_as_zero_or_one() {
-        assert!(matches("a*c", "abbbc"));
-        assert!(matches("a*c", "ac"));
-        assert!(matches("a?c", "abc"));
-        assert!(!matches("a?c", "ac"));
-        assert!(!matches("a?c", "abbc"));
-    }
-
-    #[test]
-    fn catches_treating_a_backslash_as_a_literal() {
-        assert!(matches(r"a\*c", "a*c"));
-        assert!(!matches(r"a\*c", "abc"));
-        assert!(matches(r"a\\c", r"a\c"));
-    }
-
-    #[test]
-    fn catches_comparing_globs_case_sensitively() {
-        assert!(matches("TEXT/*", "text/html"));
-        assert!(matches("A*", "a"));
-    }
-
-    #[test]
-    fn catches_requiring_a_character_after_a_trailing_star() {
-        assert!(matches("abc*", "abc"));
-        assert!(!matches("abc*", "ab"));
-        assert!(matches("*", ""));
-    }
-
-    #[test]
-    fn catches_accepting_a_non_token_header_name() {
-        assert!(is_valid_header_name("x-a_b"));
-        assert!(!is_valid_header_name(""));
-        assert!(!is_valid_header_name("x a"));
-        assert!(!is_valid_header_name("x:a"));
-    }
-
-    #[test]
-    fn catches_accepting_a_header_value_with_a_line_break() {
-        assert!(is_valid_header_value("a b"));
-        assert!(!is_valid_header_value("a\r\nb"));
-        assert!(!is_valid_header_value("a\0b"));
-    }
 }

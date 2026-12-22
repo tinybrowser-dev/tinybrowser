@@ -242,16 +242,6 @@ impl FrameState {
         Self::default()
     }
 
-    #[must_use]
-    pub fn is_allowlisted(&self, frame: FrameId, extension: &ExtensionId) -> bool {
-        self.frames.get(&frame).is_some_and(|entries| {
-            entries
-                .iter()
-                .flatten()
-                .any(|action| &action.extension == extension)
-        })
-    }
-
     fn get(&self, frame: Option<FrameId>, index: usize) -> Option<ActionMatch> {
         frame
             .and_then(|frame| self.frames.get(&frame))
@@ -320,27 +310,17 @@ impl HostAccess {
         }
     }
 
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/web_request/web_request_permissions.cc;l=79 — a subresource request may reach a URL through its initiator; a navigation needs the request URL only
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/web_request/web_request_permissions.cc;l=146 — a subresource needs access to its initiator as well as to the request URL; a navigation or a request without a page initiator needs the request URL only
     fn allows(&self, url: &Url, initiator: Option<&Url>, resource_type: ResourceType) -> bool {
         if self.unrestricted {
             return true;
         }
-        let request_allowed = self.patterns.iter().any(|pattern| pattern.matches(url));
-        if matches!(
+        let granted = |url: &Url| self.patterns.iter().any(|pattern| pattern.matches(url));
+        let navigation = matches!(
             resource_type,
             ResourceType::MainFrame | ResourceType::SubFrame
-        ) {
-            return request_allowed;
-        }
-        if request_allowed {
-            return true;
-        }
-        let Some(initiator) = initiator else {
-            return false;
-        };
-        self.patterns
-            .iter()
-            .any(|pattern| pattern.matches(initiator))
+        );
+        granted(url) && (navigation || initiator.is_none_or(granted))
     }
 }
 

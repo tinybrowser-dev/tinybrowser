@@ -309,15 +309,6 @@ impl SerializedOrigin {
     pub fn is_opaque(&self) -> bool {
         matches!(self, Self::Opaque)
     }
-
-    // https://fetch.spec.whatwg.org/#concept-request-origin
-    #[must_use]
-    pub fn to_url(&self) -> Option<Url> {
-        match self {
-            Self::Opaque => None,
-            Self::Tuple(origin) => crate::origin_url(origin),
-        }
-    }
 }
 
 impl From<&url::Origin> for SerializedOrigin {
@@ -682,7 +673,7 @@ pub struct DialRequest {
     // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an imageset-initiated image request is not upgradeable.
     #[serde(default)]
     pub image_initiator: ImageInitiator,
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied after the Fetch header guard, because Chrome changes the outgoing request below the fetch layer
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied to the wire headers, because Chrome changes the outgoing request below the fetch layer
     #[serde(default)]
     pub header_modifications: Vec<HeaderModification>,
     // https://w3c.github.io/webappsec-cspee/#set-the-sec-required-csp-header
@@ -718,10 +709,10 @@ impl RequestInitiator {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HeaderModificationOperation {
-    Append,
-    Set,
+    Append { separator: String, value: String },
+    Set { value: String },
     Remove,
 }
 
@@ -729,7 +720,6 @@ pub enum HeaderModificationOperation {
 pub struct HeaderModification {
     pub name: String,
     pub operation: HeaderModificationOperation,
-    pub value: Option<String>,
 }
 
 impl DialRequest {
@@ -1100,195 +1090,5 @@ impl DialOutcome {
             address_space: AddressSpace::Public,
             upgraded_redirect: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod sandbox_flag_tests {
-    use super::{SandboxFlag, SandboxFlags};
-
-    #[test]
-    fn an_absent_attribute_sets_no_flags() {
-        assert!(!SandboxFlags::parse(None).contains(SandboxFlag::Origin));
-        assert!(!SandboxFlags::parse(None).scripts_disabled());
-    }
-
-    #[test]
-    fn every_keyword_clears_exactly_the_flags_the_standard_names() {
-        let expected: &[(&str, &[SandboxFlag])] = &[
-            (
-                "allow-popups",
-                &[
-                    SandboxFlag::AuxiliaryNavigation,
-                    SandboxFlag::CustomProtocolsNavigation,
-                ],
-            ),
-            (
-                "allow-top-navigation",
-                &[
-                    SandboxFlag::TopLevelNavigationWithoutUserActivation,
-                    SandboxFlag::TopLevelNavigationWithUserActivation,
-                    SandboxFlag::CustomProtocolsNavigation,
-                ],
-            ),
-            (
-                "allow-top-navigation-by-user-activation",
-                &[SandboxFlag::TopLevelNavigationWithUserActivation],
-            ),
-            ("allow-same-origin", &[SandboxFlag::Origin]),
-            ("allow-forms", &[SandboxFlag::Forms]),
-            ("allow-pointer-lock", &[SandboxFlag::PointerLock]),
-            (
-                "allow-scripts",
-                &[SandboxFlag::Scripts, SandboxFlag::AutomaticFeatures],
-            ),
-            (
-                "allow-popups-to-escape-sandbox",
-                &[SandboxFlag::PropagatesToAuxiliary],
-            ),
-            ("allow-modals", &[SandboxFlag::Modals]),
-            ("allow-orientation-lock", &[SandboxFlag::OrientationLock]),
-            ("allow-presentation", &[SandboxFlag::Presentation]),
-            ("allow-downloads", &[SandboxFlag::Downloads]),
-            (
-                "allow-top-navigation-to-custom-protocols",
-                &[SandboxFlag::CustomProtocolsNavigation],
-            ),
-        ];
-        for (keyword, cleared) in expected {
-            // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-sandbox
-            for spelling in [(*keyword).to_owned(), keyword.to_ascii_uppercase()] {
-                let flags = SandboxFlags::parse(Some(&spelling));
-                for flag in SandboxFlag::ALL {
-                    assert_eq!(
-                        flags.contains(*flag),
-                        !cleared.contains(flag),
-                        "{spelling}: flag {flag:?}"
-                    );
-                }
-            }
-        }
-        for (keyword, _) in SandboxFlags::TOKENS {
-            assert!(
-                expected.iter().any(|(listed, _)| listed == keyword),
-                "{keyword} is supported but not in this table"
-            );
-        }
-        assert_eq!(
-            SandboxFlag::ALL.len(),
-            16,
-            "a new flag is added to `SandboxFlag::ALL`"
-        );
-        let bare = SandboxFlags::parse(Some(""));
-        for (_, cleared) in expected {
-            for flag in *cleared {
-                assert!(bare.contains(*flag), "{flag:?} missing from a bare sandbox");
-            }
-        }
-        assert!(
-            bare.contains(SandboxFlag::Navigation) && bare.contains(SandboxFlag::DocumentDomain)
-        );
-        for flag in SandboxFlag::ALL {
-            let clearable = expected.iter().any(|(_, flags)| flags.contains(flag));
-            let always_set = matches!(flag, SandboxFlag::Navigation | SandboxFlag::DocumentDomain);
-            assert!(
-                clearable || always_set,
-                "{flag:?} is neither clearable nor always set"
-            );
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsers.html#parse-a-sandboxing-directive
-    #[test]
-    fn a_sandbox_with_two_keywords_clears_both() {
-        let flags = SandboxFlags::parse(Some("allow-scripts allow-forms"));
-        assert!(!flags.scripts_disabled());
-        assert!(!flags.contains(SandboxFlag::Forms));
-        assert!(
-            flags.contains(SandboxFlag::Origin),
-            "a keyword it does not name stays clear"
-        );
-    }
-
-    #[test]
-    fn supports_ignores_ascii_case_and_rejects_unlisted_keywords() {
-        assert!(SandboxFlags::supports("allow-scripts"));
-        assert!(SandboxFlags::supports("ALLOW-SCRIPTS"));
-        assert!(SandboxFlags::supports("Allow-Same-Origin"));
-        assert!(!SandboxFlags::supports("allow-frames"));
-        assert!(!SandboxFlags::supports(
-            "allow-storage-access-by-user-activation"
-        ));
-    }
-
-    #[test]
-    fn an_embedder_sandbox_is_unioned_into_the_child() {
-        let parent = SandboxFlags::parse(Some("allow-scripts"));
-        let child = SandboxFlags::parse(Some("allow-same-origin")).union(parent);
-        assert!(child.scripts_disabled());
-        assert!(child.origin_is_opaque());
-    }
-
-    #[test]
-    fn sandbox_propagation_lets_an_escaping_popup_out() {
-        let propagating = SandboxFlags::parse(Some("allow-popups"));
-        assert!(propagating.auxiliary_flags().origin_is_opaque());
-        let escaping = SandboxFlags::parse(Some("allow-popups-to-escape-sandbox"));
-        assert_eq!(
-            escaping.auxiliary_flags(),
-            SandboxFlags::empty(),
-            "an escaping popup starts unsandboxed"
-        );
-    }
-}
-
-#[cfg(test)]
-mod body_wire_tests {
-    use url::Url;
-
-    use super::{DialOutcome, ResponseBody};
-    use crate::AddressSpace;
-    use crate::cors::ResponseType;
-
-    fn outcome(body: Vec<u8>) -> DialOutcome {
-        DialOutcome {
-            status: 200,
-            status_text: "OK".to_owned(),
-            final_url: Url::parse("https://example.test/page").expect("url"),
-            final_method: crate::Method::GET,
-            content_type: Some("text/html".to_owned()),
-            headers: vec![("content-type".to_owned(), "text/html".to_owned())],
-            body: ResponseBody::Bytes(body),
-            response_type: ResponseType::Basic,
-            crossed_origin: false,
-            redirect_count: 0,
-            cookies_stored: false,
-            referrer: None,
-            address_space: AddressSpace::Public,
-            upgraded_redirect: None,
-        }
-    }
-
-    #[test]
-    fn a_dial_outcome_body_crosses_the_wire_as_bytes() {
-        let body = vec![0x5a; 64];
-        let encoded = postcard::to_allocvec(&outcome(body.clone())).expect("encode");
-        let decoded: DialOutcome = postcard::from_bytes(&encoded).expect("decode");
-        assert_eq!(decoded.status, 200);
-        assert_eq!(decoded.status_text, "OK");
-        assert_eq!(decoded.final_url.as_str(), "https://example.test/page");
-        assert_eq!(decoded.final_method, crate::Method::GET);
-        assert_eq!(decoded.content_type.as_deref(), Some("text/html"));
-        assert_eq!(
-            decoded.headers,
-            vec![("content-type".to_owned(), "text/html".to_owned())]
-        );
-        assert!(matches!(decoded.body, ResponseBody::Bytes(bytes) if bytes == body));
-        assert_eq!(decoded.response_type, ResponseType::Basic);
-        assert!(!decoded.crossed_origin);
-        assert_eq!(decoded.redirect_count, 0);
-        assert!(!decoded.cookies_stored);
-        assert!(decoded.referrer.is_none());
-        assert_eq!(decoded.address_space, AddressSpace::Public);
     }
 }

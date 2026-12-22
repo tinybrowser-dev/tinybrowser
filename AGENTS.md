@@ -8,12 +8,13 @@ We are building the smallest, lightest, and fastest browser for infrastructure: 
 - Big changes and rewrites are welcome. If the code fights you, fix the design. Don't patch around it.
 - Simple doesn't mean short. Handle every spec step and every error case, even if it takes more lines.
 - Don't silence compiler or lint warnings. Fix the cause.
-- Turn review findings into checks. When a review catches a mistake that can happen again, add a check that catches it in the same PR as the fix: a clippy setting, an Effect diagnostic, an oxlint or ast-grep rule (`tools/check lint`), or a test. Every check fails CI.
+- Turn review findings into checks. When a review catches a mistake that can happen again, add a check that catches it in the same PR as the fix: a clippy setting, an Effect diagnostic, an oxlint or ast-grep rule (`tools/check lint`), or an E2E test. Every check fails CI.
 - If a finding can't be checked by a tool (a design choice, a missing spec step), say so in the review. Don't flag the same kind of mistake twice by hand.
 - To exempt code from a check, list it in that check's config file with a one-line reason. Never silence it inline.
 - Don't write `unsafe` by hand unless you prove it is safe (a `// SAFETY:` note, `tools/check asan` in CI, `tools/check valgrind` locally) and no safe version is as simple, clear, or fast.
 - Size matters, but never drop a feature to save bytes, and never pack the binary (nothing UPX-like).
 - Don't work around bugs in upstream engines. Fix them in our fork or open a GitHub issue.
+- No unit tests for helpers, parsers, or bookkeeping. Verify with E2E browser tests (`tests/browser`) and the conformance suites (WPT, Blink CDP, Playwright, Chromium extensions, test262). An in-crate test is allowed only for memory, process, or security behavior those suites cannot reach: the whole-engine tests LeakSanitizer runs, the OS sandbox, IPC limits, renderer isolation, profile files and locks, untrusted archives, and real sockets. `tools/check lint` (`rust-no-unit-tests`) enforces this; a new exemption needs a reason in that rule's `ignore-reasons`.
 - Keep tests fast. `cargo test --workspace` tests our own code only. Never test spec conformance there. Run the smallest set of tests that answers your question. Ask before running a long test run or a full suite.
 - A WPT test that runs past its time limit (`tools/wpt/timeouts.py`) has failed. Profile and fix the slow path. Never raise the limit, pass `--skip-timeout`, or skip a folder to hide it.
 - `tools/check clippy` must pass before you commit.

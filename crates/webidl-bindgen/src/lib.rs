@@ -10,10 +10,6 @@ pub struct Source<'source> {
     pub text: &'source str,
 }
 
-pub fn validate_sources(sources: &[Source<'_>]) -> Result<(), Error> {
-    database::Database::parse(sources).map(|_| ())
-}
-
 pub struct ReflectedEnum {
     pub interface: String,
     pub attribute: String,
@@ -30,10 +26,6 @@ pub fn parse_reflected_enumerated(source: &Source<'_>) -> Result<Vec<ReflectedEn
 pub struct Binding {
     pub interface: String,
     pub rust: String,
-}
-
-pub fn compile_contracts(idl: &[Source<'_>], rust: &[Source<'_>]) -> Result<Vec<Binding>, Error> {
-    contracts::compile(idl, rust, &[])
 }
 
 pub fn compile_contracts_with_reflection(

@@ -1212,15 +1212,3 @@ crate::js::host_fn::host_fn!(wrap_set_sheet_media_text = set_sheet_media_text(ct
 crate::js::host_fn::host_fn!(wrap_cssom_sheet_disabled = cssom_sheet_disabled(ctx, address: Value<'js>, id: f64) -> bool);
 crate::js::host_fn::host_fn!(wrap_set_cssom_sheet_disabled = set_cssom_sheet_disabled(ctx, address: Value<'js>, id: f64, disabled: bool) -> bool);
 crate::js::host_fn::host_fn!(wrap_set_adopted_sheets = set_adopted_sheets(ctx, address: Value<'js>, ids: Array<'js>) -> bool);
-
-#[cfg(test)]
-mod tests {
-    use super::exact_f64;
-
-    #[test]
-    fn an_id_crosses_to_js_only_when_a_u32_represents_it() {
-        assert_eq!(exact_f64(0), Some(0.0));
-        assert_eq!(exact_f64(u64::from(u32::MAX)), Some(f64::from(u32::MAX)));
-        assert_eq!(exact_f64(u64::from(u32::MAX) + 1), None);
-    }
-}

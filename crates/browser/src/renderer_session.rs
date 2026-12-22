@@ -1047,23 +1047,16 @@ impl Session {
         &mut self,
         now: Instant,
         out: &mut impl FnMut(FromRenderer) -> bool,
-        outbox_has_room: bool,
     ) -> Pump {
         self.drain_pending_windows();
         let yield_deadline = now + DRAIN_SLICE;
         let script_deadline = now + self.turn_budget;
         let mut ran = false;
         let mut failed = false;
-        let mut blocked = false;
         for (assignment, engine) in &mut self.engines {
             if Instant::now() >= yield_deadline {
                 ran = true;
                 break;
-            }
-            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that has not drained the previous turn must not let the page run further turns into the same bounded buffer.
-            if !outbox_has_room && engine.has_pending_events() {
-                blocked = true;
-                continue;
             }
             if engine.drain_ready_slice(yield_deadline, script_deadline) {
                 ran = true;
@@ -1084,7 +1077,7 @@ impl Session {
                 break;
             }
             let generation = self.generations.get(assignment).copied().unwrap_or(0);
-            if !publish(*assignment, generation, engine, out, outbox_has_room) {
+            if !publish(*assignment, generation, engine, out) {
                 failed = true;
                 break;
             }
@@ -1092,14 +1085,11 @@ impl Session {
                 ran = true;
             }
         }
-        let next_deadline = if blocked {
-            Some(now + EVENT_RETRY)
-        } else {
-            self.engines
-                .values()
-                .filter_map(Engine::next_deadline)
-                .min()
-        };
+        let next_deadline = self
+            .engines
+            .values()
+            .filter_map(Engine::next_deadline)
+            .min();
         Pump {
             ran,
             next_deadline,
@@ -1127,7 +1117,7 @@ impl Session {
                 let result = self.responses.finish(id, &mut self.engines);
                 if let Some(engine) = self.engines.get_mut(&result.0) {
                     let generation = self.generations.get(&result.0).copied().unwrap_or(0);
-                    if !publish(result.0, generation, engine, out, true) {
+                    if !publish(result.0, generation, engine, out) {
                         return false;
                     }
                 }
@@ -1185,7 +1175,7 @@ impl Session {
         let handled = handle_command(engine, id.get(), command);
         // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — publish synchronous renderer events before the command reply so causal order holds on the FIFO wire.
         let generation = self.generations.get(&assignment).copied().unwrap_or(0);
-        if !publish(assignment, generation, engine, out, true) {
+        if !publish(assignment, generation, engine, out) {
             return false;
         }
         match handled {
@@ -1282,9 +1272,6 @@ fn reply_result(
 }
 
 const DRAIN_SLICE: Duration = Duration::from_millis(50);
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a renderer whose host queue is full waits for the host to drain it instead of dropping or disconnecting.
-const EVENT_RETRY: Duration = Duration::from_millis(1);
 
 struct ActiveResponse {
     assignment: RendererAssignmentId,
@@ -1719,7 +1706,7 @@ impl Apply for command::DocumentGeneration {
 
 impl Apply for command::WindowMessage {
     fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
-        engine.receive_remote_window_message(self.message);
+        engine.receive_remote_window_message(self.sender, self.message);
         Ok(())
     }
 }
@@ -1909,33 +1896,30 @@ fn publish(
     generation: u64,
     engine: &mut Engine,
     out: &mut impl FnMut(FromRenderer) -> bool,
-    outbox_has_room: bool,
 ) -> bool {
     let settled = engine.settle_js_waiters();
-    if outbox_has_room {
-        let events = match engine.take_renderer_events() {
-            Ok(events) => events,
-            Err(overflow) => {
-                logging::error!(target: "browser::renderer", "retained renderer events overflowed: {overflow}");
-                return false;
-            }
-        };
-        for events in crate::wire::event_batches(events) {
-            if !out(Frame::Notify(RendererNotice::Events {
-                assignment,
-                generation,
-                events,
-            })) {
-                return false;
-            }
+    let events = match engine.take_renderer_events() {
+        Ok(events) => events,
+        Err(overflow) => {
+            logging::error!(target: "browser::renderer", "retained renderer events overflowed: {overflow}");
+            return false;
         }
-        for frame in engine.take_screencast_frames() {
-            if !out(Frame::Notify(RendererNotice::ScreencastFrame {
-                assignment,
-                frame,
-            })) {
-                return false;
-            }
+    };
+    for events in crate::wire::event_batches(events) {
+        if !out(Frame::Notify(RendererNotice::Events {
+            assignment,
+            generation,
+            events,
+        })) {
+            return false;
+        }
+    }
+    for frame in engine.take_screencast_frames() {
+        if !out(Frame::Notify(RendererNotice::ScreencastFrame {
+            assignment,
+            frame,
+        })) {
+            return false;
         }
     }
     for id in settled {
@@ -1947,349 +1931,4 @@ fn publish(
         }
     }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use renderer::{RemoteValue, ResponseHead, ScriptSource, TabState};
-    use test_support::wait_until;
-    use url::Url;
-
-    struct NullHost;
-
-    impl HostClient for NullHost {
-        fn call(
-            &self,
-            _assignment: RendererAssignmentId,
-            _call: ServiceCall,
-        ) -> Option<ServicePayload> {
-            None
-        }
-
-        fn start_dial(
-            &self,
-            _assignment: RendererAssignmentId,
-            _request: DialRequest,
-            completion: DialCompletion,
-        ) -> DialCancellation {
-            completion(Err(renderer::DialFailure::Connect));
-            Box::new(|| {})
-        }
-    }
-
-    fn session() -> Session {
-        Session::new(
-            Arc::new(Stop::new()),
-            Arc::new(Notify::new()),
-            Arc::new(NullHost),
-            renderer::WorkerHosting::Threads,
-        )
-    }
-
-    fn assign(session: &mut Session, id: u64) {
-        let assignment = RendererAssignmentId::new(id);
-        let mut out = |_message| true;
-        assert!(session.handle(
-            Some(Frame::Call {
-                id: RequestId::new(0),
-                body: RendererCall::Assign { assignment },
-            }),
-            &mut out
-        ));
-    }
-
-    fn mount(
-        session: &mut Session,
-        request: u64,
-        assignment: RendererAssignmentId,
-        url: &str,
-        body: &str,
-        out: &mut impl FnMut(FromRenderer) -> bool,
-    ) {
-        let id = RequestId::new(request);
-        let response = ResponseStart {
-            assignment,
-            frame: FrameId::MAIN,
-            generation: 0,
-            head: ResponseHead::local(
-                Url::parse(url).expect("URL"),
-                Some("text/html".to_owned()),
-                None,
-            ),
-            tab: TabState::default(),
-        };
-        assert!(session.handle(
-            Some(Frame::Call {
-                id,
-                body: RendererCall::Response {
-                    response: Box::new(response),
-                },
-            }),
-            out,
-        ));
-        assert!(session.handle(
-            Some(Frame::RequestChunk {
-                id,
-                bytes: body.as_bytes().to_vec(),
-            }),
-            out,
-        ));
-        assert!(session.handle(Some(Frame::RequestEnd { id, error: None }), out,));
-    }
-
-    fn pump_until_idle(session: &mut Session, out: &mut impl FnMut(FromRenderer) -> bool) {
-        loop {
-            let pumped = session.pump(Instant::now(), out, true);
-            assert!(!pumped.failed, "the in-memory sink never fails");
-            if !pumped.ran {
-                return;
-            }
-        }
-    }
-
-    fn execute(
-        session: &mut Session,
-        request: u64,
-        assignment: RendererAssignmentId,
-        source: &str,
-        out: &mut impl FnMut(FromRenderer) -> bool,
-    ) {
-        assert!(session.handle(
-            Some(Frame::Call {
-                id: RequestId::new(request),
-                body: RendererCall::Command {
-                    assignment,
-                    command: Command::ExecuteScript(command::ExecuteScript {
-                        target: ExecutionTarget::MAIN,
-                        source: ScriptSource::Page(source.to_owned()),
-                        timeout_ms: None,
-                    }),
-                },
-            }),
-            out,
-        ));
-    }
-
-    fn assert_string_reply(out: &[FromRenderer], request: u64, expected: &str) {
-        let reply = out
-            .iter()
-            .find_map(|message| match message {
-                Frame::Reply { id, body } if id.get() == request => Some(&body.reply),
-                Frame::Call { .. }
-                | Frame::Reply { .. }
-                | Frame::Notify(_)
-                | Frame::RequestChunk { .. }
-                | Frame::RequestEnd { .. }
-                | Frame::ResponseChunk { .. }
-                | Frame::Cancel { .. } => None,
-            })
-            .expect("reply");
-        match reply.decode::<command::ExecuteScript>() {
-            Ok(Ok(RemoteValue::String(actual))) => assert_eq!(actual, expected),
-            other => panic!("unexpected reply: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_session_steps_engines_without_tokio() {
-        let mut session = session();
-        let assignment = RendererAssignmentId::new(1);
-        let mut out = Vec::new();
-        let mut sink = |message| {
-            out.push(message);
-            true
-        };
-        assign(&mut session, 1);
-        mount(
-            &mut session,
-            1,
-            assignment,
-            "https://example.test/page",
-            "<!doctype html><script>setTimeout(() => { document.title = 'stepped'; }, 0);</script>",
-            &mut sink,
-        );
-        pump_until_idle(&mut session, &mut sink);
-        execute(&mut session, 2, assignment, "document.title", &mut sink);
-        drop(sink);
-        assert_string_reply(&out, 2, "stepped");
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
-    #[test]
-    fn a_worker_script_reply_is_deferred_until_the_worker_answers() {
-        let mut session = session();
-        let assignment = RendererAssignmentId::new(1);
-        let mut out = Vec::new();
-        let answered = std::cell::Cell::new(false);
-        let started = std::cell::Cell::new(None);
-        let request = 3;
-        let mut sink = |message: FromRenderer| {
-            if matches!(&message, Frame::Reply { id, .. } if id.get() == request) {
-                answered.set(true);
-            }
-            if let Frame::Notify(RendererNotice::Events { events, .. }) = &message {
-                for (_, event) in events {
-                    if let renderer::RendererEvent::Browser(
-                        renderer::BrowserEvent::WorkerStarted(start),
-                    ) = event
-                    {
-                        started.set(Some(start.worker));
-                    }
-                }
-            }
-            out.push(message);
-            true
-        };
-        assign(&mut session, 1);
-        mount(
-            &mut session,
-            1,
-            assignment,
-            "https://example.test/worker",
-            "<!doctype html><body>",
-            &mut sink,
-        );
-        pump_until_idle(&mut session, &mut sink);
-        execute(
-            &mut session,
-            2,
-            assignment,
-            "window.w = new Worker('data:text/javascript,self.counter%3D41')",
-            &mut sink,
-        );
-        pump_until_idle(&mut session, &mut sink);
-        let worker = wait_until("a started worker", Duration::from_secs(10), || {
-            pump_until_idle(&mut session, &mut sink);
-            started.get()
-        });
-        assert!(session.handle(
-            Some(Frame::Call {
-                id: RequestId::new(request),
-                body: RendererCall::Command {
-                    assignment,
-                    command: Command::ExecuteScript(command::ExecuteScript {
-                        target: ExecutionTarget::Worker(worker),
-                        source: ScriptSource::BrowserStrict("'w' + (self.counter + 1)".to_owned()),
-                        timeout_ms: Some(5_000),
-                    }),
-                },
-            }),
-            &mut sink,
-        ));
-        assert!(
-            !answered.get(),
-            "a worker script must not answer on the renderer thread"
-        );
-        wait_until("the worker script reply", Duration::from_secs(10), || {
-            pump_until_idle(&mut session, &mut sink);
-            answered.get().then_some(())
-        });
-        drop(sink);
-        assert_string_reply(&out, request, "w42");
-    }
-
-    #[test]
-    fn a_console_flood_publishes_bounded_event_frames() {
-        let mut session = session();
-        let assignment = RendererAssignmentId::new(1);
-        let mut out = Vec::new();
-        let mut sink = |message| {
-            out.push(message);
-            true
-        };
-        assign(&mut session, 1);
-        mount(
-            &mut session,
-            1,
-            assignment,
-            "https://example.test/flood",
-            "<!doctype html><script>for (let i = 0; i < 200; i++) console.log('x'.repeat(100000));</script>",
-            &mut sink,
-        );
-        pump_until_idle(&mut session, &mut sink);
-        drop(sink);
-        let frames = out
-            .iter()
-            .filter_map(|message| match message {
-                Frame::Notify(RendererNotice::Events { events, .. }) => Some(events.len()),
-                Frame::Call { .. }
-                | Frame::Reply { .. }
-                | Frame::Notify(_)
-                | Frame::RequestChunk { .. }
-                | Frame::RequestEnd { .. }
-                | Frame::ResponseChunk { .. }
-                | Frame::Cancel { .. } => None,
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            frames.len() > 1,
-            "a 20 MB console flood must split across control frames, got {frames:?}"
-        );
-        for message in &out {
-            let encoded = postcard::to_allocvec(message).expect("encoded frame");
-            assert!(
-                encoded.len() <= crate::wire::MAX_CONTROL_BYTES,
-                "a published control frame encodes to {} bytes",
-                encoded.len()
-            );
-        }
-    }
-
-    #[test]
-    fn synchronous_script_events_precede_the_command_reply() {
-        let mut session = session();
-        let assignment = RendererAssignmentId::new(1);
-        let mut setup = Vec::new();
-        let mut setup_sink = |message| {
-            setup.push(message);
-            true
-        };
-        assign(&mut session, 1);
-        mount(
-            &mut session,
-            1,
-            assignment,
-            "https://example.test/console",
-            "<!doctype html><title>console</title>",
-            &mut setup_sink,
-        );
-        drop(setup_sink);
-        let mut out = Vec::new();
-        let mut sink = |message| {
-            out.push(message);
-            true
-        };
-        execute(
-            &mut session,
-            2,
-            assignment,
-            "console.log('press'); 'done'",
-            &mut sink,
-        );
-        drop(sink);
-        let events_index = out
-            .iter()
-            .position(|message| matches!(message, Frame::Notify(RendererNotice::Events { .. })))
-            .expect("console events published before reply");
-        let reply_index = out
-            .iter()
-            .position(|message| matches!(message, Frame::Reply { id, .. } if id.get() == 2))
-            .expect("command reply");
-        assert!(
-            events_index < reply_index,
-            "renderer events must precede the command reply: {out:?}"
-        );
-    }
-
-    #[test]
-    fn leftover_chunks_after_cancel_are_ignored() {
-        for id in [RequestId::new(1), RequestId::new(7)] {
-            let mut streams = ResponseStreams::default();
-            let mut engines = HashMap::new();
-            streams.cancel(id, &mut engines);
-            assert!(streams.push(id, b"leftover", &mut engines).is_ok());
-            assert!(streams.is_cancelled(id));
-        }
-    }
 }

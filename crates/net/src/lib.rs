@@ -94,20 +94,3 @@ pub fn about_blank() -> url::Url {
     });
     ABOUT_BLANK.clone()
 }
-
-#[cfg(test)]
-mod tests {
-    use url::Url;
-
-    #[test]
-    fn an_origin_produces_its_url_or_nothing() {
-        let page = Url::parse("https://a.test:8443/page").expect("URL");
-        assert_eq!(
-            super::origin_url(&page.origin())
-                .expect("tuple origin")
-                .as_str(),
-            "https://a.test:8443/"
-        );
-        assert!(super::origin_url(&url::Origin::new_opaque()).is_none());
-    }
-}

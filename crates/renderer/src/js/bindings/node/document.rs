@@ -1871,6 +1871,15 @@ pub(in crate::js::bindings) fn create_node<'js>(
     document: NodeId,
     make: impl FnOnce(&mut crate::Parsed) -> BlitzId,
 ) -> Result<Value<'js>> {
+    let id = create_node_id(ctx, document, make)?;
+    wrap_node(ctx, id)
+}
+
+pub(super) fn create_node_id(
+    ctx: &Ctx<'_>,
+    document: NodeId,
+    make: impl FnOnce(&mut crate::Parsed) -> BlitzId,
+) -> Result<NodeId> {
     let world = world(ctx)?;
     let world = world.borrow();
     let Some(mut parsed) = world.document_mut(document) else {
@@ -1878,13 +1887,10 @@ pub(in crate::js::bindings) fn create_node<'js>(
     };
     let store = parsed.id;
     let blitz = make(&mut parsed);
-    let id = NodeId {
+    Ok(NodeId {
         document: store,
         node: blitz,
-    };
-    drop(parsed);
-    drop(world);
-    wrap_node(ctx, id)
+    })
 }
 
 pub(super) fn create_html_element<'js>(

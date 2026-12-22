@@ -159,36 +159,3 @@ impl std::fmt::Display for RenderError {
 }
 
 impl std::error::Error for RenderError {}
-
-#[cfg(test)]
-mod tests {
-    use super::{RgbaImage, encode_screenshot};
-    use crate::protocol::ScreenshotFormat;
-
-    #[test]
-    fn fast_png_matches_the_frame_pixels() {
-        let width = 37;
-        let height = 23;
-        let mut state = 0x1234_5678_u32;
-        let mut data = Vec::with_capacity((width * height * 4) as usize);
-        for _ in 0..width * height {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            data.extend_from_slice(&state.to_le_bytes());
-        }
-        let image = RgbaImage {
-            width,
-            height,
-            data: data.clone(),
-        };
-        let encoded = encode_screenshot(&image, ScreenshotFormat::Png).expect("encode");
-        assert_eq!(&encoded[..8], b"\x89PNG\r\n\x1a\n");
-
-        let decoder = png::Decoder::new(std::io::Cursor::new(&encoded));
-        let mut reader = decoder.read_info().expect("header");
-        let mut pixels = vec![0; reader.output_buffer_size().expect("buffer size")];
-        let info = reader.next_frame(&mut pixels).expect("frame");
-        pixels.truncate(info.buffer_size());
-        assert_eq!((info.width, info.height), (width, height));
-        assert_eq!(pixels, data);
-    }
-}

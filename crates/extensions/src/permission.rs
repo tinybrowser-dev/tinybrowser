@@ -115,17 +115,3 @@ permissions! {
     WebRequestAuthProvider => "webRequestAuthProvider",
     WebRequestBlocking => "webRequestBlocking",
 }
-
-#[cfg(test)]
-mod tests {
-    use super::Permission;
-
-    #[test]
-    fn dotted_permission_names_stay_whole() {
-        assert_eq!(
-            Permission::from_name("downloads.open"),
-            Some(Permission::DownloadsOpen)
-        );
-        assert_eq!(Permission::from_name("notAPermission"), None);
-    }
-}

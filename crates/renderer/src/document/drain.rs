@@ -262,7 +262,9 @@ impl Document {
             Task::StylesheetSettled => self.resume_stylesheet_blocked_scripts(),
             Task::WindowMessage(message) => self.deliver_window_message(&message),
             Task::StorageEvent(event) => self.deliver_storage_event(&event),
-            Task::RemoteMessage(message) => self.deliver_remote_message(&message),
+            Task::RemoteMessage(sender, message) => {
+                self.deliver_remote_message(sender, &message);
+            }
             Task::ServiceWorkerNotice(notice) => self.run_service_worker_notice(&notice),
             Task::BroadcastMessage {
                 origin,

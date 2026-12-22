@@ -4,7 +4,77 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 
 use super::*;
-use crate::extension::test_support;
+use ::extensions::{
+    ExtensionId, ExtensionPackage, ExtensionSource, FileMap, PackagePath, UnpackedRootPath,
+};
+
+const ROOT: &str = "/tmp/tinybrowser-extension-fixture";
+fn test_id() -> ExtensionId {
+    ExtensionId::from_path(std::path::Path::new(ROOT))
+}
+
+fn insert(files: &mut FileMap, path: &str, bytes: &[u8]) {
+    files
+        .insert(
+            PackagePath::parse(path).expect("package path"),
+            bytes.to_vec(),
+        )
+        .expect("unique path");
+}
+
+fn files() -> FileMap {
+    let mut files = FileMap::new();
+    insert(
+        &mut files,
+        "manifest.json",
+        br#"{"manifest_version": 3, "name": "Example", "version": "1.2.3",
+            "permissions": ["storage", "scripting"],
+            "host_permissions": ["https://a.test/*"],
+            "web_accessible_resources": [{"resources": ["shared.js"], "matches": ["https://a.test/*"]}]}"#,
+    );
+    insert(
+        &mut files,
+        "page.html",
+        b"<!doctype html><title>Example</title><script src=\"page.js\"></script>",
+    );
+    insert(
+        &mut files,
+        "page.js",
+        b"document.body.dataset.loaded = 'yes';",
+    );
+    insert(&mut files, "shared.js", b"globalThis.shared = true;");
+    files
+}
+
+fn unpacked() -> UnpackedRootPath {
+    UnpackedRootPath::new(ROOT.into()).expect("root")
+}
+
+fn source() -> ExtensionSource {
+    ExtensionSource::UnpackedFiles {
+        root_path_for_id: unpacked(),
+        files: files(),
+    }
+}
+
+fn package() -> ExtensionPackage {
+    ExtensionPackage::parse(source()).expect("package")
+}
+
+fn dnr(
+    package: &ExtensionPackage,
+    granted: &crate::extension::GrantedPermissions,
+) -> std::sync::Arc<crate::extension::dnr::ExtensionDnr> {
+    std::sync::Arc::new(
+        crate::extension::dnr::ExtensionDnr::for_package(
+            std::sync::Arc::new(package.clone()),
+            granted.api(),
+            granted.hosts(),
+            0,
+        )
+        .expect("static rulesets"),
+    )
+}
 
 struct TempDir(PathBuf);
 
@@ -67,13 +137,13 @@ fn stored_extension(lifetime: InstallLifetime) -> StoredExtension {
 
     use crate::extension::GrantedPermissions;
 
-    let package = test_support::package();
+    let package = package();
     let granted = GrantedPermissions::new(
         [Permission::Scripting, Permission::Storage],
         [MatchPattern::parse("https://a.test/*").expect("pattern")],
     );
     StoredExtension {
-        dnr: test_support::dnr(&package, &granted),
+        dnr: dnr(&package, &granted),
         package: Arc::new(package),
         granted,
         lifetime,
@@ -199,7 +269,7 @@ fn uninstalling_removes_the_saved_tree() {
     let temp = TempDir::new("profile-extensions-uninstall");
     let store = store(&temp);
     let state = ExtensionState::default();
-    let id = test_support::test_id();
+    let id = test_id();
     state.insert(stored_extension(InstallLifetime::Persistent));
     store.save_extensions(&state).expect("save");
     assert!(extensions_root(&temp).join(id.to_string()).is_dir());
@@ -217,7 +287,7 @@ fn uninstalling_removes_the_saved_tree() {
 fn a_corrupt_tree_is_moved_aside_and_ignored() {
     let temp = TempDir::new("profile-extensions-corrupt");
     let store = store(&temp);
-    let id = test_support::test_id();
+    let id = test_id();
     let directory = extensions_root(&temp).join(id.to_string());
     fs::create_dir_all(&directory).expect("directory");
     fs::write(directory.join("meta"), "not a profile extension\n").expect("meta");

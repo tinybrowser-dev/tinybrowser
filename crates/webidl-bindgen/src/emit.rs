@@ -1602,10 +1602,7 @@ fn operation_scalar_argument(
             // https://webidl.spec.whatwg.org/#es-unsigned-long
             let #variable = host::ulong_argument(params, #index)?;
         },
-        ReturnType::Long => quote! {
-            // https://webidl.spec.whatwg.org/#es-long
-            let #variable = host::long_argument(params, #index)?;
-        },
+        ReturnType::Long => long_argument_tokens(argument.long_default, index, variable),
         ReturnType::Double => quote! {
             // https://webidl.spec.whatwg.org/#es-double
             let #variable = host::double_argument(params, #index)?;
@@ -1634,6 +1631,27 @@ fn ushort_argument_tokens(
     } else {
         quote! {
             let #variable = host::ushort_argument(params, #index)?;
+        }
+    }
+}
+
+fn long_argument_tokens(
+    default: Option<i32>,
+    index: &TokenStream,
+    variable: &proc_macro2::Ident,
+) -> TokenStream {
+    // https://webidl.spec.whatwg.org/#es-long
+    if let Some(default) = default {
+        quote! {
+            let #variable = if host::fetch(params, #index).is_undefined() {
+                #default
+            } else {
+                host::long_argument(params, #index)?
+            };
+        }
+    } else {
+        quote! {
+            let #variable = host::long_argument(params, #index)?;
         }
     }
 }

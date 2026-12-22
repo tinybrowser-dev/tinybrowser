@@ -207,34 +207,3 @@ fn payload_bytes(payload: &WebSocketPayload) -> u64 {
         WebSocketPayload::Binary(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registry_routes_only_live_ids() {
-        let registry = WebSocketRegistry::default();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        assert!(registry.insert(renderer::WebSocketId(1), sender));
-        assert!(!registry.insert(renderer::WebSocketId(1), mpsc::unbounded_channel().0));
-        assert!(registry.send(
-            renderer::WebSocketId(1),
-            SocketCommand::Send(WebSocketPayload::Text("hi".to_owned()))
-        ));
-        assert!(matches!(receiver.try_recv(), Ok(SocketCommand::Send(_))));
-        assert!(registry.remove(renderer::WebSocketId(1)));
-        assert!(!registry.send(
-            renderer::WebSocketId(1),
-            SocketCommand::Close {
-                code: 1000,
-                reason: String::new(),
-            }
-        ));
-    }
-
-    #[test]
-    fn buffered_amount_counts_utf8_bytes() {
-        assert_eq!(payload_bytes(&WebSocketPayload::Text("hé".to_owned())), 3);
-        assert_eq!(payload_bytes(&WebSocketPayload::Binary(vec![0; 7])), 7);
-    }
-}

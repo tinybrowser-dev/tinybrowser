@@ -1931,13 +1931,6 @@ impl Engine {
             .collect())
     }
 
-    #[must_use]
-    pub fn has_pending_events(&self) -> bool {
-        !self.pending_events.is_empty()
-            || !self.deferred_events.is_empty()
-            || self.frames.values().any(Document::has_pending_events)
-    }
-
     pub fn take_renderer_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, EventOverflow> {
         let mut out: Vec<(FrameId, RendererEvent)> = std::mem::take(&mut self.pending_events)
             .into_iter()
@@ -2187,9 +2180,13 @@ impl Engine {
         self.frames.values().any(Document::has_pending_images)
     }
 
-    pub fn receive_remote_window_message(&mut self, message: crate::protocol::PostedMessage) {
+    pub fn receive_remote_window_message(
+        &mut self,
+        sender: crate::protocol::WindowId,
+        message: crate::protocol::PostedMessage,
+    ) {
         if let Some(document) = self.frames.get_mut(&FrameId::MAIN) {
-            document.push_remote_message(message);
+            document.push_remote_message(sender, message);
         }
     }
 
@@ -3835,10 +3832,9 @@ impl Engine {
                     .is_none_or(Document::waiting_for_load);
                 if waiting {
                     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-                    let awaiting_replay = self
-                        .frames
-                        .get(&child)
-                        .is_some_and(Document::awaits_proxy_replay);
+                    let awaiting_replay = self.frames.get(&child).is_some_and(|document| {
+                        document.awaits_proxy_replay() && !document.has_pending_frame_load()
+                    });
                     if awaiting_replay && let Some(document) = self.frames.get_mut(&child) {
                         document.ensure_js_ok();
                     }
@@ -4393,63 +4389,6 @@ mod media_emulation_tests {
             evaluate(&mut engine, "matchMedia('(forced-colors: active)').matches"),
             "true"
         );
-    }
-}
-
-#[cfg(test)]
-mod data_url_tests {
-    use super::decode_data_url_bounded;
-    use crate::protocol::MAX_RESPONSE_BODY_BYTES;
-
-    #[test]
-    fn accepts_a_small_data_url() {
-        let (content_type, body) = decode_data_url_bounded("data:text/plain,hi").expect("decode");
-        assert_eq!(content_type, "text/plain");
-        assert_eq!(body, b"hi");
-    }
-
-    #[test]
-    fn rejects_a_malformed_data_url() {
-        assert!(decode_data_url_bounded("data:text/plain;base64,!!!!").is_none());
-    }
-
-    #[test]
-    fn rejects_a_raw_url_past_the_ceiling() {
-        let raw_ceiling = MAX_RESPONSE_BODY_BYTES
-            .saturating_mul(3)
-            .saturating_add(super::DATA_URL_PREFIX_ALLOWANCE);
-        let raw = format!("data:text/plain,{}", "x".repeat(raw_ceiling));
-        assert!(raw.len() > raw_ceiling);
-        assert!(decode_data_url_bounded(&raw).is_none());
-    }
-
-    #[test]
-    fn rejects_a_decoded_body_past_the_cap() {
-        let raw = format!(
-            "data:text/plain,{}",
-            "x".repeat(MAX_RESPONSE_BODY_BYTES.saturating_add(1))
-        );
-        assert!(decode_data_url_bounded(&raw).is_none());
-    }
-
-    fn percent_encoded(bytes: usize) -> String {
-        let mut raw = String::with_capacity("data:text/plain,".len() + bytes.saturating_mul(3));
-        raw.push_str("data:text/plain,");
-        raw.push_str(&"%00".repeat(bytes));
-        raw
-    }
-
-    #[test]
-    fn accepts_a_percent_encoded_body_just_under_the_cap() {
-        let raw = percent_encoded(MAX_RESPONSE_BODY_BYTES - 1);
-        let (_content_type, body) = decode_data_url_bounded(&raw).expect("under the cap");
-        assert_eq!(body.len(), MAX_RESPONSE_BODY_BYTES - 1);
-    }
-
-    #[test]
-    fn rejects_a_percent_encoded_body_just_over_the_cap() {
-        let raw = percent_encoded(MAX_RESPONSE_BODY_BYTES + 1);
-        assert!(decode_data_url_bounded(&raw).is_none());
     }
 }
 

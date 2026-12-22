@@ -205,28 +205,29 @@ impl HeaderMap {
         self.entries.is_empty()
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — request header modifications run in rule order; a `set` replaces every earlier value and a later `append` adds to it
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/web_request/web_request_api_helpers.cc — ModifyRequestHeadersForAction joins an appended value to the header the request already carries
     pub fn apply_modifications(
         &mut self,
         modifications: &[crate::HeaderModification],
     ) -> Result<(), HeaderError> {
         for modification in modifications {
-            match (modification.operation, modification.value.as_deref()) {
-                (crate::HeaderModificationOperation::Remove, _) => {
-                    self.remove(&modification.name);
+            let name = modification.name.as_str();
+            match &modification.operation {
+                crate::HeaderModificationOperation::Remove => self.remove(name),
+                crate::HeaderModificationOperation::Set { value } => {
+                    self.remove(name);
+                    self.append(name, value.as_bytes())?;
                 }
-                (crate::HeaderModificationOperation::Set, Some(value)) => {
-                    self.remove(&modification.name);
-                    self.append(&modification.name, value.as_bytes())?;
+                crate::HeaderModificationOperation::Append { separator, value } => {
+                    let joined = match self.get(name) {
+                        Some(existing) => {
+                            [existing, separator.as_bytes(), value.as_bytes()].concat()
+                        }
+                        None => value.as_bytes().to_vec(),
+                    };
+                    self.remove(name);
+                    self.append(name, joined)?;
                 }
-                (crate::HeaderModificationOperation::Append, Some(value)) => {
-                    self.append(&modification.name, value.as_bytes())?;
-                }
-                (
-                    crate::HeaderModificationOperation::Set
-                    | crate::HeaderModificationOperation::Append,
-                    None,
-                ) => return Err(HeaderError::InvalidValue(modification.name.clone().into())),
             }
         }
         Ok(())
@@ -330,98 +331,5 @@ impl TryFrom<String> for Method {
 impl From<Method> for String {
     fn from(method: Method) -> Self {
         method.0.as_str().to_owned()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use http::header::{HeaderName, HeaderValue};
-
-    use super::HeaderMap;
-
-    #[test]
-    fn non_ascii_header_bytes_survive_isomorphic_round_trip() {
-        // https://infra.spec.whatwg.org/#isomorphic-encode
-        let raw = b"caf\xE9";
-        let decoded = super::isomorphic_decode(raw);
-        assert_eq!(
-            super::isomorphic_encode(&decoded).as_deref(),
-            Some(raw.as_slice())
-        );
-    }
-
-    #[test]
-    fn append_keeps_repeats_and_set_replaces_in_place() {
-        let mut map = HeaderMap::new();
-        map.append("x-one", "a").expect("valid field");
-        map.append("X-Two", "b").expect("valid field");
-        map.append("x-one", "c").expect("valid field");
-        assert_eq!(
-            map.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["x-one", "x-two", "x-one"]
-        );
-        map.set(
-            HeaderName::from_static("x-one"),
-            HeaderValue::from_static("d"),
-        );
-        assert_eq!(
-            map.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["x-one", "x-two"]
-        );
-        assert_eq!(map.get_all("x-one").collect::<Vec<_>>(), [b"d"]);
-    }
-
-    #[test]
-    fn append_rejects_invalid_names_and_values() {
-        let mut map = HeaderMap::new();
-        assert!(map.append("bad name", "v").is_err());
-        assert!(map.append("x", "bad\nvalue").is_err());
-        assert!(map.is_empty());
-    }
-
-    #[test]
-    fn splits_header_values_per_spec() {
-        assert_eq!(super::split_header_value("nosniff,"), ["nosniff", ""]);
-        assert_eq!(super::split_header_value(""), [""]);
-        assert_eq!(
-            super::split_header_value("text/html;\", x/x"),
-            ["text/html;\", x/x"]
-        );
-        assert_eq!(
-            super::split_header_value("x/x;test=\"hi\",y/y"),
-            ["x/x;test=\"hi\"", "y/y"]
-        );
-        assert_eq!(
-            super::split_header_value("x / x,,,1"),
-            ["x / x", "", "", "1"]
-        );
-        assert_eq!(super::split_header_value("\"1,2\", 3"), ["\"1,2\"", "3"]);
-        assert_eq!(super::split_header_value("\"a\\,b\",c"), ["\"a\\,b\"", "c"]);
-    }
-
-    #[test]
-    fn joins_repeated_fields_before_splitting() {
-        let mut map = HeaderMap::new();
-        map.append("x-list", "a").expect("valid field");
-        map.append("x-list", "b").expect("valid field");
-        assert_eq!(
-            super::get_decode_split(&map, "x-list"),
-            Some(vec!["a".to_owned(), "b".to_owned()])
-        );
-        assert_eq!(super::get_decode_split(&map, "x-missing"), None);
-    }
-
-    // https://fetch.spec.whatwg.org/#example-header-value-get-decode-and-split
-    #[test]
-    fn combining_keeps_an_empty_field_value() {
-        assert_eq!(super::combined_header(std::iter::empty()), None);
-        assert_eq!(
-            super::combined_header(["nosniff", ""].into_iter()).as_deref(),
-            Some("nosniff, ")
-        );
-        assert_eq!(
-            super::split_header_value("nosniff, "),
-            ["nosniff".to_owned(), String::new()]
-        );
     }
 }

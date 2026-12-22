@@ -1747,7 +1747,7 @@ async fn route_window_call(
             send_typed_reply::<browsing::Opener>(&context.responder, id, &opener).await?;
         }
         BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
-            route_window_message(context, assignment, id, window, message).await?;
+            route_window_message(context, assignment, tab, id, window, message).await?;
         }
         BrowsingContextCall::UserPrompt(browsing::UserPrompt {
             frame,
@@ -1764,6 +1764,7 @@ async fn route_window_call(
 async fn route_window_message(
     context: &ServiceContext,
     assignment: &Assignment,
+    sender: TabId,
     id: RequestId,
     window: renderer::WindowId,
     message: renderer::PostedMessage,
@@ -1774,9 +1775,10 @@ async fn route_window_message(
     if let Ok(target) = TabId::try_from(window)
         && message_related(context, assignment, target)
     {
-        let _queued = context
-            .tabs
-            .deliver(target, crate::actor::RemoteWindowMessage { message });
+        let _queued = context.tabs.deliver(
+            target,
+            crate::actor::RemoteWindowMessage { sender, message },
+        );
     }
     send_reply(
         &context.responder,
@@ -3251,7 +3253,7 @@ impl ServiceContext {
                 &self.tabs.opener(caller).map(TabId::window),
             )),
             BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
-                self.sync_window_message(assignment, window, message)
+                self.sync_window_message(assignment, caller, window, message)
             }
             BrowsingContextCall::WindowOpen(browsing::WindowOpen {
                 url,
@@ -3272,6 +3274,7 @@ impl ServiceContext {
     fn sync_window_message(
         &self,
         assignment: &Assignment,
+        sender: TabId,
         window: renderer::WindowId,
         message: renderer::PostedMessage,
     ) -> Option<ServicePayload> {
@@ -3281,9 +3284,10 @@ impl ServiceContext {
         if let Ok(target) = TabId::try_from(window)
             && message_related(self, assignment, target)
         {
-            let _queued = self
-                .tabs
-                .deliver(target, crate::actor::RemoteWindowMessage { message });
+            let _queued = self.tabs.deliver(
+                target,
+                crate::actor::RemoteWindowMessage { sender, message },
+            );
         }
         Some(ServicePayload::reply::<browsing::WindowMessage>(&()))
     }

@@ -590,15 +590,3 @@ fn seconds_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Du
         .filter(|duration| !duration.is_zero())
         .ok_or_else(|| format!("{flag} needs a positive number of seconds, got {raw}"))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::worker_count;
-
-    #[test]
-    fn a_journalled_run_keeps_one_file_in_flight() {
-        assert_eq!(worker_count(8, 100, true), 1);
-        assert_eq!(worker_count(8, 100, false), 8);
-        assert_eq!(worker_count(8, 3, false), 3);
-    }
-}

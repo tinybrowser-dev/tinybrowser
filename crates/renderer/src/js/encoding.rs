@@ -91,7 +91,8 @@ fn decode_xml_response<'js>(
     let bytes = super::bindings::buffer_source_copy(&source);
     let header = (!content_type.trim().is_empty()).then_some(content_type.as_str());
     let (encoding, bom_len) =
-        crate::sniff::sniff_encoding(&bytes, header, true).unwrap_or((encoding_rs::UTF_8, 0));
+        crate::sniff::sniff_encoding(&bytes, header, encoding_rs::WINDOWS_1252, true)
+            .unwrap_or((encoding_rs::UTF_8, 0));
     let mut decoder = encoding.new_decoder_without_bom_handling();
     decode_loop(
         &mut decoder,

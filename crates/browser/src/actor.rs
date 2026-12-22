@@ -1583,6 +1583,7 @@ pub(crate) struct AdoptedRenderer {
 }
 
 pub(crate) struct RemoteWindowMessage {
+    pub(crate) sender: TabId,
     pub(crate) message: renderer::PostedMessage,
 }
 
@@ -2781,7 +2782,7 @@ impl Tab {
 
     async fn deliver_window_message(
         &mut self,
-        RemoteWindowMessage { message }: RemoteWindowMessage,
+        RemoteWindowMessage { sender, message }: RemoteWindowMessage,
     ) -> Result<(), TabError> {
         if self.binding.crashed() {
             return Err(TabError::RendererCrashed);
@@ -2789,8 +2790,11 @@ impl Tab {
         if !self.binding.is_attached() {
             self.mount_virtual().await?;
         }
-        self.renderer_request(command::WindowMessage { message })
-            .await
+        self.renderer_request(command::WindowMessage {
+            sender: sender.window(),
+            message,
+        })
+        .await
     }
 
     async fn renderer_request<R: RendererRequest>(

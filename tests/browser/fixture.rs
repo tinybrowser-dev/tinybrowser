@@ -186,6 +186,14 @@ pub(crate) fn server() -> (TcpListener, std::net::SocketAddr) {
     (listener, address)
 }
 
+const TLS_CERT_PEM: &[u8] = include_bytes!("../fixtures/tls/loopback-127.0.0.1.crt.pem");
+const TLS_KEY_PEM: &[u8] = include_bytes!("../fixtures/tls/loopback-127.0.0.1.key.pem");
+pub(crate) const TLS_CA_FLAG: &str = concat!(
+    "--tls-ca=",
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/tls/loopback-127.0.0.1.crt.pem"
+);
+
 #[derive(Clone)]
 pub(crate) struct Response {
     status: u16,
@@ -206,7 +214,7 @@ impl Response {
         self
     }
 
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self {
             status: 404,
             reason: "Not Found",
@@ -278,6 +286,18 @@ pub(crate) struct RecordedRequest {
     pub(crate) head: String,
 }
 
+type Handler = Arc<dyn Fn(&str) -> Response + Send + Sync>;
+
+fn route_table(routes: Vec<(&'static str, Response)>) -> Handler {
+    Arc::new(move |head| {
+        let path = request_target(head);
+        routes
+            .iter()
+            .find(|(route, _)| path == Some(*route))
+            .map_or_else(Response::not_found, |(_, response)| response.clone())
+    })
+}
+
 pub(crate) struct TestServer {
     address: std::net::SocketAddr,
     receiver: Mutex<mpsc::Receiver<RecordedRequest>>,
@@ -290,13 +310,32 @@ impl TestServer {
         Self::with_options(routes, hold, true, Duration::ZERO)
     }
 
+    pub(crate) fn start_with(handler: impl Fn(&str) -> Response + Send + Sync + 'static) -> Self {
+        let (listener, _) = server();
+        Self::serve(
+            listener,
+            Arc::new(handler),
+            None,
+            true,
+            Duration::ZERO,
+            None,
+        )
+    }
+
     // https://fetch.spec.whatwg.org/#cors-check
     pub(crate) fn start_without_cors(routes: Vec<(&'static str, Response)>) -> Self {
         Self::with_options(routes, None, false, Duration::ZERO)
     }
 
     pub(crate) fn serve_on(listener: TcpListener, routes: Vec<(&'static str, Response)>) -> Self {
-        Self::serve(listener, routes, None, true, Duration::ZERO, None)
+        Self::serve(
+            listener,
+            route_table(routes),
+            None,
+            true,
+            Duration::ZERO,
+            None,
+        )
     }
 
     pub(crate) fn serve_on_after(
@@ -304,7 +343,7 @@ impl TestServer {
         routes: Vec<(&'static str, Response)>,
         delay: Duration,
     ) -> Self {
-        Self::serve(listener, routes, None, true, delay, None)
+        Self::serve(listener, route_table(routes), None, true, delay, None)
     }
 
     fn with_options(
@@ -314,21 +353,27 @@ impl TestServer {
         delay: Duration,
     ) -> Self {
         let (listener, _) = server();
-        Self::serve(listener, routes, hold, cors, delay, None)
+        Self::serve(listener, route_table(routes), hold, cors, delay, None)
     }
 
-    pub(crate) fn start_tls(
-        routes: Vec<(&'static str, Response)>,
-        identity: native_tls::Identity,
-    ) -> Self {
+    pub(crate) fn start_tls(handler: impl Fn(&str) -> Response + Send + Sync + 'static) -> Self {
         let (listener, _) = server();
+        let identity = native_tls::Identity::from_pkcs8(TLS_CERT_PEM, TLS_KEY_PEM)
+            .expect("the test identity parses");
         let acceptor = native_tls::TlsAcceptor::new(identity).expect("tls acceptor");
-        Self::serve(listener, routes, None, true, Duration::ZERO, Some(acceptor))
+        Self::serve(
+            listener,
+            Arc::new(handler),
+            None,
+            true,
+            Duration::ZERO,
+            Some(acceptor),
+        )
     }
 
     fn serve(
         listener: TcpListener,
-        routes: Vec<(&'static str, Response)>,
+        handler: Handler,
         hold: Option<&'static str>,
         cors: bool,
         delay: Duration,
@@ -342,7 +387,7 @@ impl TestServer {
             for mut stream in listener.incoming().flatten() {
                 let sender = sender.clone();
                 let flag = Arc::clone(&flag);
-                let routes = routes.clone();
+                let handler = Arc::clone(&handler);
                 let tls = tls.clone();
                 thread::spawn(move || {
                     if let Some(acceptor) = tls {
@@ -354,11 +399,11 @@ impl TestServer {
                         let _ = stream
                             .get_ref()
                             .set_read_timeout(Some(Duration::from_millis(100)));
-                        answer(&mut stream, &routes, hold, cors, delay, &sender, &flag);
+                        answer(&mut stream, &handler, hold, cors, delay, &sender, &flag);
                         return;
                     }
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                    answer(&mut stream, &routes, hold, cors, delay, &sender, &flag);
+                    answer(&mut stream, &handler, hold, cors, delay, &sender, &flag);
                 });
             }
         });
@@ -430,7 +475,7 @@ impl TestServer {
 
 fn answer(
     stream: &mut (impl Read + Write),
-    routes: &[(&'static str, Response)],
+    handler: &Handler,
     hold: Option<&str>,
     cors: bool,
     delay: Duration,
@@ -457,11 +502,7 @@ fn answer(
     if !delay.is_zero() {
         thread::sleep(delay);
     }
-    let response = routes
-        .iter()
-        .find(|(route, _)| *route == path)
-        .map_or_else(Response::not_found, |(_, response)| response.clone());
-    let _ = stream.write_all(&response.render(&head, cors));
+    let _ = stream.write_all(&handler(&head).render(&head, cors));
 }
 
 pub(crate) fn poll_until<T>(what: &str, probe: impl FnMut() -> Option<T>) -> T {
@@ -509,7 +550,7 @@ pub(crate) fn renderer_children(daemon: u32) -> Vec<u32> {
     children
 }
 
-fn request_target(head: &str) -> Option<&str> {
+pub(crate) fn request_target(head: &str) -> Option<&str> {
     let line = head.lines().next()?;
     let mut parts = line.split_whitespace();
     let method = parts.next()?;
@@ -621,6 +662,42 @@ pub(crate) fn evaluate(
         )
         .expect("evaluate")["result"]["value"]
         .clone()
+}
+
+pub(crate) fn start_daemon(prefix: &str, arguments: &[&str]) -> (Fixture, cdp::Client) {
+    let mut fixture = Fixture::new(prefix);
+    fixture.spawn_daemon_args(arguments, &[]);
+    fixture.wait_json();
+    let client = fixture.connect();
+    (fixture, client)
+}
+
+pub(crate) fn navigate(client: &mut cdp::Client, session: &str, url: &str, timeout: Duration) {
+    client
+        .call("Page.navigate", &json!({"url": url}), Some(session))
+        .expect("Page.navigate");
+    wait_for_load(client, session, timeout);
+}
+
+pub(crate) fn open_browser_context(client: &mut cdp::Client) -> (String, String) {
+    let context = client
+        .call("Target.createBrowserContext", &json!({}), None)
+        .expect("Target.createBrowserContext")["browserContextId"]
+        .as_str()
+        .expect("browser context id")
+        .to_owned();
+    let target = client
+        .call(
+            "Target.createTarget",
+            &json!({"url": "about:blank", "browserContextId": context}),
+            None,
+        )
+        .expect("Target.createTarget")["targetId"]
+        .as_str()
+        .expect("target id")
+        .to_owned();
+    let session = attach(client, &target);
+    (context, session)
 }
 
 pub(crate) fn open_page(prefix: &str, url: &str) -> (Fixture, cdp::Client, String) {
