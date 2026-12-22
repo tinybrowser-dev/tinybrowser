@@ -5,7 +5,9 @@ pub mod storage;
 pub mod websocket;
 pub mod worker;
 
-use renderer::{DialFailure, DialOutcome, FrameId, StorageChange, StorageError, WindowId};
+use renderer::{
+    DialFailure, DialOutcome, ExecutionTarget, FrameId, StorageChange, StorageError, WindowId,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +30,7 @@ pub enum ServiceCall {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Extension {
     pub context: ::extensions::ExtensionContext,
-    pub frame: FrameId,
+    pub caller: ExecutionTarget,
     pub call: ::extensions::ExtensionApiCall,
 }
 
@@ -70,7 +72,6 @@ pub enum BrowsingContextCall {
     WindowOpen(browsing::WindowOpen),
     WindowName(browsing::WindowName),
     NavigateNamed(browsing::NavigateNamed),
-    NavigateTopLevel(browsing::NavigateTopLevel),
     FrameCreated(browsing::FrameCreated),
     FrameDestroyed(browsing::FrameDestroyed),
     WindowClose(browsing::WindowClose),
@@ -168,7 +169,6 @@ service_requests!(browsing in BrowsingContextCall as BrowsingContext {
     WindowOpen => Option<renderer::OpenedWindow>,
     WindowName => (),
     NavigateNamed => Option<WindowId>,
-    NavigateTopLevel => (),
     FrameCreated => (),
     FrameDestroyed => (),
     WindowClose => (),

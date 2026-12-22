@@ -1,5 +1,6 @@
 use rt::SyncMutex;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -114,13 +115,209 @@ struct StreamStart<'a> {
     request_id: Option<NetworkRequestId>,
 }
 
-fn dial_delivery<'a>(
-    delivery: renderer::BodyDelivery,
-    sink: &'a TabBodySink<'a>,
-) -> DialDelivery<'a, DialPermits> {
-    match delivery {
-        renderer::BodyDelivery::Buffer => DialDelivery::Buffered,
-        renderer::BodyDelivery::Stream => DialDelivery::Streamed(sink),
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — a navigation response is settled from its head, so its body stays unread until then.
+struct HeldBody {
+    id: StreamId,
+    response: net::Response,
+    store: Option<PendingStore>,
+    completion: Option<ResponseMeta>,
+    _permits: DialPermits,
+}
+
+#[derive(Default)]
+struct HeldSlot {
+    body: SyncMutex<Option<HeldBody>>,
+    request_meta: SyncMutex<Option<RequestMeta>>,
+}
+
+#[derive(Clone, Copy)]
+enum ResponseBodies<'a> {
+    Deliver,
+    Hold(&'a HeldSlot),
+}
+
+impl ResponseBodies<'_> {
+    fn note_request(self, meta: Option<&RequestMeta>) {
+        if let Self::Hold(slot) = self {
+            *slot.request_meta.lock() = meta.cloned();
+        }
+    }
+
+    fn begin_attempt(self) {
+        if let Self::Hold(slot) = self {
+            drop(slot.body.lock().take());
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-network-responseCompleted — a held body completes when it is read.
+    fn defers_completion(self, meta: &RequestMeta, response: &ResponseMeta, id: StreamId) -> bool {
+        let Self::Hold(slot) = self else {
+            return false;
+        };
+        let HeldSlot { body, request_meta } = slot;
+        let mut body = body.lock();
+        let Some(held) = body.as_mut().filter(|held| held.id == id) else {
+            return false;
+        };
+        held.completion = Some(response.clone());
+        *request_meta.lock() = Some(meta.clone());
+        true
+    }
+}
+
+struct HeldBodySink<'a> {
+    handle: &'a TabNetworkHandle,
+    slot: &'a HeldSlot,
+}
+
+impl BodyStream<DialPermits> for HeldBodySink<'_> {
+    fn start(&self, input: StreamInput<'_, DialPermits>) -> DialOutcome {
+        let StreamInput {
+            request,
+            sent,
+            initiator,
+            partition,
+            response,
+            permit,
+            cache,
+        } = input;
+        let mut outcome = DialHead::for_policy(request.policy, &response)
+            .into_outcome(ResponseBody::Bytes(Vec::new()));
+        // https://www.rfc-editor.org/rfc/rfc9111#section-4.4
+        cache.invalidate_unsafe(request, partition, &outcome);
+        let store = PendingStore::new(cache, request, sent, initiator, partition, &outcome);
+        let id = self.handle.mint_stream();
+        *self.slot.body.lock() = Some(HeldBody {
+            id,
+            response: *response,
+            store,
+            completion: None,
+            _permits: permit,
+        });
+        outcome.body = ResponseBody::Streamed(id);
+        outcome
+    }
+}
+
+pub(crate) struct NavigationResponse {
+    pub(crate) outcome: DialOutcome,
+    held: Option<HeldBody>,
+    request_meta: Option<RequestMeta>,
+    broker: Arc<NetworkBroker>,
+}
+
+impl NavigationResponse {
+    // https://fetch.spec.whatwg.org/#body-fully-read
+    pub(crate) async fn read(self) -> Result<DialOutcome, DialFailure> {
+        let Self {
+            mut outcome,
+            held,
+            request_meta,
+            broker,
+        } = self;
+        let Some(HeldBody {
+            response,
+            store,
+            completion,
+            _permits,
+            ..
+        }) = held
+        else {
+            return Ok(outcome);
+        };
+        let pending = AbortedDial {
+            broker: Arc::clone(&broker),
+            meta: request_meta.clone(),
+        };
+        let body = dial::read_body(response, None).await;
+        pending.settle();
+        match body {
+            Ok(body) => {
+                if let Some(store) = store {
+                    store.remember(body.clone());
+                }
+                if let Some((meta, response)) = request_meta.zip(completion) {
+                    let length = match &body {
+                        ResponseBody::Bytes(bytes) => {
+                            broker.record_body(meta.request_id, meta.tab, bytes);
+                            bytes.len()
+                        }
+                        ResponseBody::Undecodable | ResponseBody::Streamed(_) => 0,
+                    };
+                    broker.response_completed(&meta, &response, length);
+                }
+                outcome.body = body;
+                Ok(outcome)
+            }
+            Err(failure) => {
+                if let Some(meta) = request_meta {
+                    broker.fetch_error(&meta, &outcome.final_url, &format!("{failure:?}"));
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    pub(crate) fn abort(self, net_error: &str) {
+        if self.held.is_some()
+            && let Some(meta) = self.request_meta
+        {
+            self.broker
+                .fetch_error(&meta, &self.outcome.final_url, net_error);
+        }
+    }
+
+    async fn into_body(self) -> (DialOutcome, NavBody, Option<RequestMeta>) {
+        let Self {
+            mut outcome,
+            held,
+            request_meta,
+            ..
+        } = self;
+        let body = match held {
+            Some(held) => NavBody::Stream(held.response.into_body().await),
+            None => match std::mem::replace(&mut outcome.body, ResponseBody::Undecodable) {
+                ResponseBody::Bytes(bytes) => NavBody::Bytes(bytes),
+                ResponseBody::Undecodable | ResponseBody::Streamed(_) => NavBody::Bytes(Vec::new()),
+            },
+        };
+        (outcome, body, request_meta)
+    }
+}
+
+pub(crate) struct DownloadResponse {
+    pub(crate) status: u16,
+    pub(crate) status_text: String,
+    pub(crate) final_url: Url,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: NavBody,
+    pub(crate) request_meta: Option<RequestMeta>,
+}
+
+impl DownloadResponse {
+    pub(crate) async fn from_navigation(response: NavigationResponse) -> Self {
+        let (outcome, body, request_meta) = response.into_body().await;
+        Self {
+            status: outcome.status,
+            status_text: outcome.status_text,
+            final_url: outcome.final_url,
+            headers: outcome.headers,
+            body,
+            request_meta,
+        }
+    }
+}
+
+impl From<NavOutcome> for DownloadResponse {
+    fn from(outcome: NavOutcome) -> Self {
+        Self {
+            status: outcome.status,
+            status_text: outcome.status_text,
+            final_url: outcome.final_url,
+            headers: outcome.headers,
+            body: outcome.body,
+            request_meta: outcome.request_meta,
+        }
     }
 }
 
@@ -192,30 +389,65 @@ pub(crate) struct DnrDocument {
 
 pub type TransportFactory = Arc<dyn Fn() -> Arc<dyn Transport> + Send + Sync>;
 
+// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+#[derive(Clone, Debug, Default)]
+pub struct TransportOverrides {
+    pub accept_insecure_certs: Option<bool>,
+    pub proxy: Option<net::ProxyRules>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsupportedTransportOption {
+    AcceptInsecureCerts,
+    Proxy,
+}
+
+impl fmt::Display for UnsupportedTransportOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::AcceptInsecureCerts => "acceptInsecureCerts",
+            Self::Proxy => "proxy",
+        };
+        write!(
+            formatter,
+            "the user context option \"{name}\" is not supported by an embedder-provided transport"
+        )
+    }
+}
+
+pub trait ConfigurableTransport: Send + Sync {
+    fn build(&self, overrides: &TransportOverrides) -> Arc<dyn Transport>;
+}
+
 #[derive(Clone)]
 pub enum TransportConfig {
-    #[cfg(not(target_family = "wasm"))]
-    Native(net::NativeOptions),
+    Configurable(Arc<dyn ConfigurableTransport>),
     Custom(TransportFactory),
 }
 
 impl TransportConfig {
-    pub(crate) fn build(&self) -> Arc<dyn Transport> {
+    pub(crate) fn build(&self, overrides: &TransportOverrides) -> Arc<dyn Transport> {
         match self {
-            #[cfg(not(target_family = "wasm"))]
-            Self::Native(native) => net::native_transport(native),
+            Self::Configurable(transport) => transport.build(overrides),
             Self::Custom(factory) => factory(),
         }
     }
-}
 
-impl TransportConfig {
-    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-    pub(crate) fn for_user_context(&self) -> Self {
+    pub(crate) fn check(
+        &self,
+        overrides: &TransportOverrides,
+    ) -> Result<(), UnsupportedTransportOption> {
         match self {
-            #[cfg(not(target_family = "wasm"))]
-            Self::Native(native) => Self::Native(native.clone()),
-            Self::Custom(factory) => Self::Custom(Arc::clone(factory)),
+            Self::Configurable(_) => Ok(()),
+            Self::Custom(_) => {
+                if overrides.accept_insecure_certs == Some(true) {
+                    return Err(UnsupportedTransportOption::AcceptInsecureCerts);
+                }
+                match &overrides.proxy {
+                    Some(proxy) if !proxy.is_direct() => Err(UnsupportedTransportOption::Proxy),
+                    Some(_) | None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -696,12 +928,15 @@ impl TabNetworkHandle {
 
     fn dnr_after_response(
         &self,
-        engine: &dnr::Engine,
-        request: &dnr::Request,
-        state: &mut dnr::RequestState,
+        preflight: &mut DnrPreflight,
         headers: &mut Vec<(String, String)>,
     ) {
-        let evaluation = self.dnr_evaluate_response(engine, request, state, headers);
+        let evaluation = self.dnr_evaluate_response(
+            &preflight.engine,
+            &preflight.request,
+            &mut preflight.state,
+            headers,
+        );
         let mut list = dnr::HeaderList::from_pairs(headers.iter().cloned());
         let operations: Vec<dnr::HeaderOperationRecord> = evaluation
             .header_operations
@@ -1186,7 +1421,7 @@ impl TabNetworkHandle {
                 });
             }
         }
-        self.dnr_after_response(&dnr.engine, &dnr.request, &mut dnr.state, &mut nav.headers);
+        self.dnr_after_response(dnr, &mut nav.headers);
         nav.apply(None, None, None);
         let document = DnrDocument {
             request: self.dnr_request(
@@ -1538,11 +1773,95 @@ impl TabNetworkHandle {
         initiator: &url::Origin,
         initiator_space: net::AddressSpace,
         owner: RendererAssignmentId,
-        redirect: Option<&net::RequestRedirectGate>,
         top_frame: Option<&Url>,
     ) -> Result<DialOutcome, DialFailure> {
+        let source = DialSource {
+            initiator: dial::Initiator {
+                origin: initiator,
+                space: initiator_space,
+            },
+            owner,
+            top_frame,
+        };
+        self.fetch(request, source, ResponseBodies::Deliver).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
+    pub(crate) async fn dial_page_navigation(
+        &self,
+        request: &DialRequest,
+        source: DialSource<'_>,
+    ) -> Result<NavigationResponse, DialFailure> {
+        let slot = HeldSlot::default();
+        let outcome = self
+            .fetch(request, source, ResponseBodies::Hold(&slot))
+            .await?;
+        let HeldSlot { body, request_meta } = slot;
+        let held = body
+            .into_inner()
+            .filter(|held| matches!(outcome.body, ResponseBody::Streamed(id) if id == held.id));
+        Ok(NavigationResponse {
+            outcome,
+            held,
+            request_meta: request_meta.into_inner(),
+            broker: Arc::clone(&self.broker),
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
+    pub(crate) async fn main_document(
+        &self,
+        response: NavigationResponse,
+        initiator: &url::Origin,
+    ) -> NavOutcome {
+        let (outcome, body, request_meta) = response.into_body().await;
+        let mut head = renderer::ResponseHead::http(
+            outcome.status,
+            outcome.final_url.clone(),
+            outcome.content_type,
+            &outcome.headers,
+            outcome.address_space,
+        );
+        head.referrer = outcome.referrer;
+        let dnr = DnrDocument {
+            request: self.dnr_request(
+                outcome.final_url.clone(),
+                &outcome.final_method,
+                dnr::ResourceType::MainFrame,
+                origin_url(initiator).as_ref(),
+                None,
+                Some(renderer::FrameId::MAIN),
+            ),
+            headers: outcome.headers.clone(),
+        };
+        NavOutcome {
+            head,
+            body,
+            status: outcome.status,
+            status_text: outcome.status_text,
+            final_url: outcome.final_url,
+            headers: outcome.headers,
+            request_meta,
+            dnr: Some(Box::new(dnr)),
+            _permit: None,
+        }
+    }
+
+    async fn fetch(
+        &self,
+        request: &DialRequest,
+        source: DialSource<'_>,
+        bodies: ResponseBodies<'_>,
+    ) -> Result<DialOutcome, DialFailure> {
+        let DialSource {
+            initiator: dial_initiator,
+            owner,
+            top_frame,
+        } = source;
+        let initiator = dial_initiator.origin;
         let started = Instant::now();
         let (mut request_meta, _keepalive) = self.begin_dial(request)?;
+        bodies.note_request(request_meta.as_ref());
         let pending = AbortedDial {
             broker: Arc::clone(&self.broker),
             meta: request_meta.clone(),
@@ -1565,11 +1884,6 @@ impl TabNetworkHandle {
                 DnrDialPreflight::OpaqueRedirect(url) => {
                     return Ok(DialOutcome::opaque_redirect(url, request.method.clone()));
                 }
-            };
-            let dial_initiator = dial::Initiator {
-                origin: initiator,
-                space: initiator_space,
-                redirect,
             };
             if let Some(meta) = request_meta.as_mut() {
                 self.record_request_cookies(meta, &current, dial_initiator, started);
@@ -1602,12 +1916,29 @@ impl TabNetworkHandle {
                 started,
                 request_meta,
                 dnr: *dnr,
+                bodies,
             })
             .await
         }
         .await;
         pending.settle();
         result
+    }
+
+    fn dial_options(
+        &self,
+        request: &DialRequest,
+        initiator: dial::Initiator<'_>,
+        credentials: Option<&AuthCredentials>,
+    ) -> dial::DialOptions {
+        dial::DialOptions {
+            overrides: self.current_overrides(),
+            credentials: credentials.map(|credentials| net::BasicCredentials {
+                username: credentials.username.clone(),
+                password: credentials.password.clone(),
+            }),
+            cors_exempt: self.extension_cors_exempt(&request.url, initiator.origin),
+        }
     }
 
     async fn exchange(&self, exchange: DialExchange<'_>) -> Result<DialOutcome, DialFailure> {
@@ -1618,6 +1949,7 @@ impl TabNetworkHandle {
             started,
             request_meta,
             mut dnr,
+            bodies,
         } = exchange;
         let admission = TabAdmission {
             global: &self.permits.global,
@@ -1628,22 +1960,21 @@ impl TabNetworkHandle {
             owner,
             request_id: request_meta.as_ref().map(|meta| meta.request_id),
         };
+        let held = match bodies {
+            ResponseBodies::Deliver => None,
+            ResponseBodies::Hold(slot) => Some(HeldBodySink { handle: self, slot }),
+        };
         let mut retry: Option<DialRequest> = None;
         let mut credentials: Option<AuthCredentials> = None;
         loop {
+            bodies.begin_attempt();
             let current = retry.as_ref().unwrap_or(request);
-            let basic = credentials
-                .as_ref()
-                .map(|credentials| net::BasicCredentials {
-                    username: credentials.username.clone(),
-                    password: credentials.password.clone(),
-                });
-            let options = dial::DialOptions {
-                overrides: self.current_overrides(),
-                credentials: basic,
-                cors_exempt: self.extension_cors_exempt(&current.url, initiator.origin),
+            let options = self.dial_options(current, initiator, credentials.as_ref());
+            let delivery = match (&held, current.delivery) {
+                (Some(held), _) => DialDelivery::Streamed(held),
+                (None, renderer::BodyDelivery::Stream) => DialDelivery::Streamed(&sink),
+                (None, renderer::BodyDelivery::Buffer) => DialDelivery::Buffered,
             };
-            let delivery = dial_delivery(current.delivery, &sink);
             let result = self
                 .dialer
                 .dial(
@@ -1672,17 +2003,13 @@ impl TabNetworkHandle {
                                 request: current,
                                 initiator,
                                 from_cache,
+                                bodies,
                             },
                         )
                         .await
                     {
                         Ok(DialStep::Done(mut done)) => {
-                            self.dnr_after_response(
-                                &dnr.engine,
-                                &dnr.request,
-                                &mut dnr.state,
-                                &mut done.headers,
-                            );
+                            self.dnr_after_response(&mut dnr, &mut done.headers);
                             done.content_type =
                                 net::combined_header_in(&done.headers, "content-type");
                             Ok(*done)
@@ -1931,7 +2258,7 @@ impl TabNetworkHandle {
     ) -> Result<DialStep, DialFailure> {
         match self.broker.auth_required(meta, &resp, eligibility).await {
             AuthOutcome::Deliver => {
-                self.record_dial_completed(meta, &outcome, &resp);
+                self.record_dial_completed(meta, &outcome, &resp, source.bodies);
                 Ok(DialStep::Done(Box::new(outcome)))
             }
             AuthOutcome::Retry(credentials) => {
@@ -1976,7 +2303,13 @@ impl TabNetworkHandle {
         meta: &RequestMeta,
         outcome: &DialOutcome,
         resp: &ResponseMeta,
+        bodies: ResponseBodies<'_>,
     ) {
+        if let ResponseBody::Streamed(id) = outcome.body
+            && bodies.defers_completion(meta, resp, id)
+        {
+            return;
+        }
         let body_len = match &outcome.body {
             ResponseBody::Bytes(bytes) => {
                 self.broker.record_body(meta.request_id, meta.tab, bytes);
@@ -2120,16 +2453,7 @@ impl TabNetworkHandle {
             return outcome;
         }
         let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHUNK_DEPTH);
-        let store = cache
-            .may_store(request, sent, &outcome)
-            .then(|| PendingStore {
-                outcome: outcome.clone(),
-                cache: Arc::clone(cache),
-                request: request.clone(),
-                sent: sent.to_vec(),
-                initiator: initiator.clone(),
-                partition: owner.get(),
-            });
+        let store = PendingStore::new(cache, request, sent, initiator, owner.get(), &outcome);
         let task = spawn_stream_body(StreamJob {
             response,
             integrity: request.integrity.clone(),
@@ -2143,7 +2467,7 @@ impl TabNetworkHandle {
                 .filter(|_| self.broker.is_active())
                 .map(|request_id| (request_id, self.tab_id)),
         });
-        let id = StreamId::mint(self.next_stream.fetch_add(1, Ordering::Relaxed));
+        let id = self.mint_stream();
         self.streams.lock().insert(
             id,
             StreamEntry {
@@ -2154,6 +2478,10 @@ impl TabNetworkHandle {
         );
         outcome.body = ResponseBody::Streamed(id);
         outcome
+    }
+
+    fn mint_stream(&self) -> StreamId {
+        StreamId::mint(self.next_stream.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) async fn read_stream(
@@ -2233,6 +2561,39 @@ struct PendingStore {
     partition: u64,
 }
 
+// https://www.rfc-editor.org/rfc/rfc9111#section-3
+impl PendingStore {
+    fn new(
+        cache: &Arc<HttpCache>,
+        request: &DialRequest,
+        sent: &[(String, String)],
+        initiator: &url::Origin,
+        partition: u64,
+        outcome: &DialOutcome,
+    ) -> Option<Self> {
+        cache.may_store(request, sent, outcome).then(|| Self {
+            outcome: outcome.clone(),
+            cache: Arc::clone(cache),
+            request: request.clone(),
+            sent: sent.to_vec(),
+            initiator: initiator.clone(),
+            partition,
+        })
+    }
+
+    fn remember(self, body: ResponseBody) {
+        let mut outcome = self.outcome;
+        outcome.body = body;
+        self.cache.remember(
+            &self.request,
+            &self.sent,
+            &self.initiator,
+            self.partition,
+            &outcome,
+        );
+    }
+}
+
 struct StreamJob {
     response: net::Response,
     integrity: Option<String>,
@@ -2285,15 +2646,8 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
                     if let (Some(bytes), Some((request_id, tab))) = (recorded, record) {
                         broker.record_body(request_id, tab, &bytes);
                     }
-                    if let Some(mut store) = store {
-                        store.outcome.body = ResponseBody::Bytes(body);
-                        store.cache.remember(
-                            &store.request,
-                            &store.sent,
-                            &store.initiator,
-                            store.partition,
-                            &store.outcome,
-                        );
+                    if let Some(store) = store {
+                        store.remember(ResponseBody::Bytes(body));
                     }
                     let _ = tx.send(StreamMessage::End).await;
                     logging::trace!(target: "browser::net", "stream done {kind:?} {url}");
@@ -2593,6 +2947,14 @@ struct DialExchange<'a> {
     started: Instant,
     request_meta: Option<RequestMeta>,
     dnr: DnrPreflight,
+    bodies: ResponseBodies<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DialSource<'a> {
+    pub(crate) initiator: dial::Initiator<'a>,
+    pub(crate) owner: RendererAssignmentId,
+    pub(crate) top_frame: Option<&'a Url>,
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — run the operations against a sentinel per touched header so `set`, `append` and `remove` keep their cross-extension precedence, then hand the net layer a plan it applies after the fetch header guard
@@ -2784,6 +3146,7 @@ struct InterceptedDial<'a> {
     initiator: dial::Initiator<'a>,
     // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
     from_cache: bool,
+    bodies: ResponseBodies<'a>,
 }
 
 enum DialIntercept {
@@ -3095,7 +3458,6 @@ mod tests {
                 dial::Initiator {
                     origin: &initiator,
                     space: net::AddressSpace::Public,
-                    redirect: None,
                 },
                 deadline,
                 &sheets,
@@ -3152,7 +3514,6 @@ mod tests {
             dial::Initiator {
                 origin: &initiator,
                 space: net::AddressSpace::Public,
-                redirect: None,
             },
             deadline,
             &sheets,
@@ -3169,7 +3530,6 @@ mod tests {
             dial::Initiator {
                 origin: &initiator,
                 space: net::AddressSpace::Public,
-                redirect: None,
             },
             deadline,
             &sheets,
@@ -3189,7 +3549,6 @@ mod tests {
             dial::Initiator {
                 origin: &initiator,
                 space: net::AddressSpace::Public,
-                redirect: None,
             },
             deadline,
             &sheets,
@@ -3251,7 +3610,6 @@ mod tests {
                 net::AddressSpace::Local,
                 owner,
                 None,
-                None,
             )
             .await
             .expect("stream head");
@@ -3284,7 +3642,6 @@ mod tests {
                 &initiator.origin(),
                 net::AddressSpace::Local,
                 owner,
-                None,
                 None,
             )),
         )
@@ -3335,7 +3692,6 @@ mod tests {
                 &initiator.origin(),
                 net::AddressSpace::Local,
                 owner,
-                None,
                 None,
             )
             .await
@@ -3406,14 +3762,7 @@ mod tests {
             &format!("http://{address}/doc"),
         );
         let outcome = handle
-            .dial_request(
-                &image,
-                &initiator,
-                net::AddressSpace::Local,
-                owner,
-                None,
-                None,
-            )
+            .dial_request(&image, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("image dial");
         assert!(
@@ -3462,14 +3811,7 @@ mod tests {
 
         let image = dial(RequestPolicy::Image { crossorigin: None }, &url);
         let outcome = handle
-            .dial_request(
-                &image,
-                &initiator,
-                net::AddressSpace::Local,
-                owner,
-                None,
-                None,
-            )
+            .dial_request(&image, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("image dial");
         assert_eq!(
@@ -3497,14 +3839,7 @@ mod tests {
 
         let page = js_fetch(renderer::CorsMode::NoCors, &url);
         let outcome = handle
-            .dial_request(
-                &page,
-                &initiator,
-                net::AddressSpace::Local,
-                owner,
-                None,
-                None,
-            )
+            .dial_request(&page, &initiator, net::AddressSpace::Local, owner, None)
             .await
             .expect("page dial");
         assert_eq!(
@@ -3577,7 +3912,6 @@ mod tests {
                 net::AddressSpace::Local,
                 owner,
                 None,
-                None,
             )
             .await
             .expect("first dial");
@@ -3596,7 +3930,6 @@ mod tests {
                 &initiator.origin(),
                 net::AddressSpace::Local,
                 owner,
-                None,
                 None,
             )
             .await
@@ -3894,7 +4227,6 @@ mod tests {
                 net::AddressSpace::Local,
                 RendererAssignmentId::new(1),
                 None,
-                None,
             )
             .await
     }
@@ -4078,7 +4410,6 @@ mod tests {
                 &initiator,
                 net::AddressSpace::Local,
                 RendererAssignmentId::new(1),
-                None,
                 None,
             )
             .await
@@ -4425,7 +4756,6 @@ mod tests {
                 &origin,
                 net::AddressSpace::Local,
                 RendererAssignmentId::new(1),
-                None,
                 None,
             )),
         )

@@ -749,13 +749,7 @@ impl Agent {
                 return Err(NetError::RedirectLimit);
             }
             if let Some(gate) = dial.on_redirect {
-                next = apply_redirect_gate(
-                    gate,
-                    next,
-                    followed + 1,
-                    hop_status,
-                    &mut upgraded_redirect,
-                )?;
+                next = apply_redirect_gate(gate, next, followed + 1, &mut upgraded_redirect)?;
             }
             cross_site_redirect |= !cookies::schemeful_same_site(&url, &next);
             apply_redirect_policy(hop_status, &url, &next, &mut hop);
@@ -867,6 +861,7 @@ impl Agent {
                 offset: 0,
                 shared_error: Arc::new(SyncMutex::new(None)),
                 shared_input: Arc::new(AtomicBool::new(false)),
+                lifted: budget.lift_flag(),
             },
             content_encoding,
             redirect_count: 0,
@@ -906,7 +901,7 @@ pub enum RedirectDecision {
     Upgrade { url: Url },
 }
 
-pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + Sync>;
+pub type RedirectGate = Arc<dyn Fn(&Url, u32) -> RedirectDecision + Send + Sync>;
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 fn layer_initial_headers(
@@ -1168,8 +1163,7 @@ fn resolve_location(current: &Url, location: &[u8]) -> Result<Url, NetError> {
 }
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
-#[must_use]
-pub fn redirect_to_bodyless_get(status: u16, method: &Method) -> bool {
+fn redirect_to_bodyless_get(status: u16, method: &Method) -> bool {
     (matches!(status, 301 | 302) && method == &Method::POST)
         || (status == 303 && method != &Method::GET && method != &Method::HEAD)
 }
@@ -1179,10 +1173,9 @@ fn apply_redirect_gate(
     gate: &RedirectGate,
     next: Url,
     hop: u32,
-    status: u16,
     upgraded_redirect: &mut Option<Url>,
 ) -> Result<Url, NetError> {
-    match gate(&next, hop, status) {
+    match gate(&next, hop) {
         RedirectDecision::Follow => Ok(next),
         RedirectDecision::Block { url } => Err(NetError::RedirectBlocked { url }),
         RedirectDecision::Upgrade { mut url } => {
@@ -1652,6 +1645,7 @@ pub struct Body {
     reader: Box<dyn AsyncRead + Send + Unpin>,
     shared_error: Arc<SyncMutex<Option<NetError>>>,
     shared_input: Arc<AtomicBool>,
+    lifted: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Body {
@@ -1664,7 +1658,13 @@ impl Body {
     async fn decoded(raw: RawBody, codings: &[String]) -> Self {
         let shared_error = Arc::clone(&raw.shared_error);
         let shared_input = Arc::clone(&raw.shared_input);
-        Self::wrap(Box::new(raw), codings, shared_error, shared_input).await
+        let lifted = Arc::clone(&raw.lifted);
+        Self::wrap(Box::new(raw), codings, shared_error, shared_input, lifted).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — a download reads its body for as long as the user lets it run, so the page fetch deadline no longer applies.
+    pub fn lift_deadline(&self) {
+        self.lifted.store(true, Ordering::Release);
     }
 
     async fn wrap(
@@ -1672,6 +1672,7 @@ impl Body {
         codings: &[String],
         shared_error: Arc<SyncMutex<Option<NetError>>>,
         shared_input: Arc<AtomicBool>,
+        lifted: Arc<AtomicBool>,
     ) -> Self {
         let mut applied = 0usize;
         for coding in codings.iter().rev() {
@@ -1726,6 +1727,7 @@ impl Body {
             reader,
             shared_error,
             shared_input,
+            lifted,
         }
     }
 
@@ -1757,6 +1759,7 @@ struct RawBody {
     offset: usize,
     shared_error: Arc<SyncMutex<Option<NetError>>>,
     shared_input: Arc<AtomicBool>,
+    lifted: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for RawBody {
@@ -2097,6 +2100,7 @@ mod decode_tests {
             &[coding.to_owned()],
             Arc::new(SyncMutex::new(None)),
             Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
         )
         .await;
         read_all(body).await
@@ -2140,6 +2144,7 @@ mod decode_tests {
             Box::new(tokio::io::empty()),
             &["gzip".to_owned()],
             Arc::new(SyncMutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         )
         .await;

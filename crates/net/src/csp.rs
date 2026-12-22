@@ -520,6 +520,29 @@ impl List {
         violations
     }
 
+    // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response — None when no enforced policy has the directive, which is when X-Frame-Options applies.
+    #[must_use]
+    pub fn enforced_frame_ancestors_allow(
+        &self,
+        child_url: &Url,
+        ancestors: &[Origin],
+    ) -> Option<bool> {
+        let origin = child_url.origin();
+        let mut lists = self
+            .policies
+            .iter()
+            .filter(|policy| policy.disposition == Disposition::Enforce)
+            .filter_map(|policy| directive_value(policy, "frame-ancestors"))
+            .peekable();
+        lists.peek()?;
+        Some(lists.all(|list| {
+            ancestors.iter().all(|ancestor| {
+                Url::parse(&ancestor.ascii_serialization())
+                    .is_ok_and(|url| url_matches_list(&url, list, &origin, child_url, 0))
+            })
+        }))
+    }
+
     // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
     #[must_use]
     pub fn check_frame_ancestors(&self, child_url: &Url, ancestors: &[Url]) -> Vec<Violation> {

@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use super::modules::{ModuleContinuation, ModuleRoot};
-use super::{CompletedDial, DialContext, Document, MAX_PENDING_JS_FETCHES, QueuedDial, Task};
+use super::{
+    CompletedDial, DialContext, Document, FailedDial, MAX_PENDING_JS_FETCHES, QueuedDial, Task,
+};
 use crate::document::dials::AdoptedDials;
 use crate::dom::tree::NodeId;
 use crate::js::{JsFetchId, RealmRequest};
@@ -120,7 +122,7 @@ impl Document {
     }
 
     // https://fetch.spec.whatwg.org/#concept-response-body
-    fn abandon_dial(&self, completed: Result<CompletedDial, DialContext>) {
+    fn abandon_dial(&self, completed: Result<CompletedDial, Box<FailedDial>>) {
         if let Ok(done) = completed
             && let crate::protocol::ResponseBody::Streamed(stream) = done.outcome.body
         {
@@ -154,7 +156,7 @@ impl Document {
         old.terminate();
         self.decoder = None;
         self.pending_frame_install = None;
-        self.shared.lock().close_frame_ports(self.frame);
+        self.shared.lock().close_target_ports(self.frame.into());
         self.world.borrow_mut().forget_owned_documents();
         self.close_js_realms();
     }
@@ -203,7 +205,11 @@ impl Document {
                         });
                     } else {
                         drop(delay);
-                        self.fail_dial(&dial.context);
+                        self.fail_dial(&FailedDial {
+                            context: dial.context,
+                            url: dial.req.url,
+                            failure: crate::protocol::DialFailure::Connect,
+                        });
                     }
                     continue;
                 }

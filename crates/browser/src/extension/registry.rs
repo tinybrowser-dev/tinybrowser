@@ -117,23 +117,6 @@ pub struct ExtensionRequirements {
     pub hosts: Vec<MatchPattern>,
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl ExtensionRequirements {
-    fn from_manifest(name: String, manifest: &Manifest) -> Self {
-        Self {
-            name,
-            api: manifest.permissions.api.clone(),
-            hosts: manifest
-                .permissions
-                .hosts
-                .iter()
-                .chain(manifest.host_permissions.hosts.iter())
-                .cloned()
-                .collect(),
-        }
-    }
-}
-
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — AllowExtensionResourceLoad separates a browser-process request from one a page makes
 #[derive(Clone, Debug)]
 pub(crate) enum ExtensionRequester {
@@ -215,23 +198,6 @@ pub(crate) struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    // https://w3c.github.io/webdriver-bidi/#command-webExtension-install — the CLI reads a manifest before it asks for a grant; no profile is opened, so a running daemon's lock is irrelevant
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn requirements_for(
-        agent: net::Agent,
-        source: ExtensionInstallSource,
-    ) -> Result<ExtensionRequirements, ExtensionInstallError> {
-        let registry = Self {
-            state: ExtensionState::default(),
-            profile: Arc::new(crate::profile::store::MemoryProfileStorage),
-            web_store: agent,
-            dnr_revision: AtomicU64::new(0),
-            next_install_order: AtomicU64::new(1),
-            engine: SyncMutex::new(None),
-        };
-        registry.requirements(source).await
-    }
-
     pub(crate) fn open(
         profile: Arc<dyn ProfileStorage>,
         web_store: net::Agent,
@@ -263,7 +229,7 @@ impl ExtensionRegistry {
         lifetime: InstallLifetime,
     ) -> Result<(ExtensionId, Option<String>), ExtensionInstallError> {
         let kind = source.kind();
-        let resolved = self.resolve(source).await?;
+        let resolved = resolve_source(&self.web_store, source).await?;
         let package = ExtensionPackage::parse(resolved)?;
         self.insert(package, granted, lifetime, kind)
     }
@@ -275,31 +241,10 @@ impl ExtensionRegistry {
         lifetime: InstallLifetime,
     ) -> Result<(ExtensionId, Option<String>), ExtensionInstallError> {
         let kind = source.kind();
-        let resolved = self.resolve(source).await?;
+        let resolved = resolve_source(&self.web_store, source).await?;
         let package = ExtensionPackage::parse(resolved)?;
         let granted = GrantedPermissions::declared(package.manifest());
         self.insert(package, granted, lifetime, kind)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn requirements(
-        &self,
-        source: ExtensionInstallSource,
-    ) -> Result<ExtensionRequirements, ExtensionInstallError> {
-        let package = self.parse_package(source).await?;
-        Ok(ExtensionRequirements::from_manifest(
-            package.display_name(),
-            package.manifest(),
-        ))
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    async fn parse_package(
-        &self,
-        source: ExtensionInstallSource,
-    ) -> Result<ExtensionPackage, ExtensionInstallError> {
-        let resolved = self.resolve(source).await?;
-        Ok(ExtensionPackage::parse(resolved)?)
     }
 
     fn insert(
@@ -674,64 +619,66 @@ impl ExtensionRegistry {
         })
     }
 
-    async fn resolve(
-        &self,
-        source: ExtensionInstallSource,
-    ) -> Result<ExtensionSource, ExtensionInstallError> {
-        Ok(match source {
-            ExtensionInstallSource::UnpackedFiles {
-                root_path_for_id,
-                files,
-            } => ExtensionSource::UnpackedFiles {
-                root_path_for_id,
-                files,
-            },
-            ExtensionInstallSource::Archive { bytes } => ExtensionSource::Archive { bytes },
-            ExtensionInstallSource::WebStore { id } => {
-                let url = web_store_download_url(&id, WEB_STORE_PRODUCT_VERSION)?;
-                let crx3 = self.download(url).await?;
-                ExtensionSource::WebStore { id, crx3 }
-            }
-        })
-    }
-
-    // https://developer.chrome.com/docs/webstore/using_webstore_api — response=redirect sends a redirect to the crx3, which the fetch core follows
-    async fn download(&self, url: Url) -> Result<Vec<u8>, ExtensionInstallError> {
-        let request = net::Request::new(net::Method::GET, url);
-        let response = self
-            .web_store
-            .send(request)
-            .await
-            .map_err(ExtensionInstallError::Download)?;
-        let status = response.status();
-        if !(200..300).contains(&status) {
-            return Err(ExtensionInstallError::DownloadStatus(status));
-        }
-        let mut body = response.into_body().await;
-        let mut bytes = Vec::new();
-        loop {
-            let Some(chunk) = body
-                .read_chunk()
-                .await
-                .map_err(ExtensionInstallError::DownloadBody)?
-            else {
-                break;
-            };
-            if bytes.len().saturating_add(chunk.len()) > MAX_EXTENSION_BODY_BYTES {
-                return Err(ExtensionInstallError::DownloadTooLarge(
-                    MAX_EXTENSION_BODY_BYTES,
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
-    }
-
     fn persist(&self) -> Result<(), ExtensionInstallError> {
         self.profile
             .save_extensions(&self.state)
             .map_err(ExtensionInstallError::Persist)
     }
+}
+
+pub(crate) async fn resolve_source(
+    web_store: &net::Agent,
+    source: ExtensionInstallSource,
+) -> Result<ExtensionSource, ExtensionInstallError> {
+    Ok(match source {
+        ExtensionInstallSource::UnpackedFiles {
+            root_path_for_id,
+            files,
+        } => ExtensionSource::UnpackedFiles {
+            root_path_for_id,
+            files,
+        },
+        ExtensionInstallSource::Archive { bytes } => ExtensionSource::Archive { bytes },
+        ExtensionInstallSource::WebStore { id } => {
+            let url = web_store_download_url(&id, WEB_STORE_PRODUCT_VERSION)?;
+            let crx3 = download_package(web_store, url).await?;
+            ExtensionSource::WebStore { id, crx3 }
+        }
+    })
+}
+
+// https://developer.chrome.com/docs/webstore/using_webstore_api — response=redirect sends a redirect to the crx3, which the fetch core follows
+async fn download_package(
+    web_store: &net::Agent,
+    url: Url,
+) -> Result<Vec<u8>, ExtensionInstallError> {
+    let request = net::Request::new(net::Method::GET, url);
+    let response = web_store
+        .send(request)
+        .await
+        .map_err(ExtensionInstallError::Download)?;
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(ExtensionInstallError::DownloadStatus(status));
+    }
+    let mut body = response.into_body().await;
+    let mut bytes = Vec::new();
+    loop {
+        let Some(chunk) = body
+            .read_chunk()
+            .await
+            .map_err(ExtensionInstallError::DownloadBody)?
+        else {
+            break;
+        };
+        if bytes.len().saturating_add(chunk.len()) > MAX_EXTENSION_BODY_BYTES {
+            return Err(ExtensionInstallError::DownloadTooLarge(
+                MAX_EXTENSION_BODY_BYTES,
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn check_grant(
@@ -1098,13 +1045,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&data_home).expect("temp dir");
         let open = || {
-            let store = crate::profile::disk::ProfileStore::open_in(
-                &data_home,
-                &crate::profile::Profile::default_named(),
-            )
-            .expect("profile store");
+            let store = crate::profile::ProfilePersistence::directory(data_home.clone())
+                .open(&crate::profile::Profile::default_named())
+                .expect("profile store");
             ExtensionRegistry::open(
-                Arc::new(store),
+                store,
                 net::Agent::with_transport(net::AgentOptions::default(), Arc::new(Unreachable)),
             )
             .expect("registry")

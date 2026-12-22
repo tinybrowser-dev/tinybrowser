@@ -122,7 +122,7 @@ fn a_same_site_redirect_to_loopback_hands_off_to_the_browser() {
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
 #[test]
-fn a_form_post_see_other_hands_off_a_cross_site_redirect() {
+fn a_form_post_see_other_becomes_a_get_across_sites() {
     let local = TestServer::start(
         vec![(
             "/secret",
@@ -152,13 +152,13 @@ fn a_form_post_see_other_hands_off_a_cross_site_redirect() {
     let secret = local.wait("/secret");
     assert!(
         secret.starts_with("GET /secret"),
-        "the 303 hands the cross-site hop off as a bodyless GET: {secret}"
+        "a 303 turns the POST into a bodyless GET: {secret}"
     );
     assert!(
         secret
             .to_ascii_lowercase()
             .contains(&format!("referer: http://localhost:{}/\r\n", origin.port())),
-        "the handed-off GET must preserve the form page referrer: {secret}"
+        "the redirected GET keeps the form page referrer: {secret}"
     );
     let href = poll_until("the loopback document", || {
         let href = evaluate(&mut client, &session, "location.href");
@@ -169,7 +169,7 @@ fn a_form_post_see_other_hands_off_a_cross_site_redirect() {
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
 #[test]
-fn a_form_post_temporary_redirect_to_loopback_fails_closed() {
+fn a_form_post_temporary_redirect_is_replayed_across_sites() {
     let local = TestServer::start(
         vec![(
             "/secret",
@@ -197,16 +197,19 @@ fn a_form_post_temporary_redirect_to_loopback_fails_closed() {
         login.starts_with("POST /login"),
         "the form reaches the server as a POST: {login}"
     );
-    std::thread::sleep(std::time::Duration::from_millis(750));
+    let secret = local.wait("/secret").to_ascii_lowercase();
     assert!(
-        !local.requested("/secret"),
-        "a 307 replays the POST body, so the cross-site hop is never dialled"
+        secret.starts_with("post /secret"),
+        "a 307 keeps the method: {secret}"
     );
-    assert_eq!(
-        evaluate(&mut client, &session, "location.href"),
-        json!(page_url),
-        "the refused navigation leaves the document in place"
+    assert!(
+        secret.contains("content-type: application/x-www-form-urlencoded\r\n")
+            && secret.contains("content-length: 6\r\n"),
+        "a 307 keeps the body: {secret}"
     );
+    poll_until("the loopback document", || {
+        (evaluate(&mut client, &session, "location.href") == json!(local_url)).then_some(())
+    });
 }
 
 // https://wicg.github.io/private-network-access/#integration-with-html

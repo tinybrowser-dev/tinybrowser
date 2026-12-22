@@ -4,7 +4,7 @@ use rquickjs::{Function, Object, Persistent};
 
 use crate::documents::{DocumentStore, JournalEntry};
 use crate::dom::tree::NodeId;
-use crate::protocol::FrameId;
+use crate::protocol::ExecutionTarget;
 
 use super::world::{
     NodeReference, Observation, ObserverOptions, ObserverState, ReadyObserver, RecordData,
@@ -25,7 +25,7 @@ pub(crate) struct MutationObservers {
 impl MutationObservers {
     pub(crate) fn create(
         &mut self,
-        owner: FrameId,
+        owner: ExecutionTarget,
         callback: Persistent<Function<'static>>,
     ) -> u64 {
         self.next_id += 1;
@@ -105,7 +105,7 @@ impl MutationObservers {
             .map_or_default(|observer| std::mem::take(&mut observer.queue))
     }
 
-    pub(crate) fn forget_frame(&mut self, owner: FrameId, documents: &mut DocumentStore) {
+    pub(crate) fn forget_owner(&mut self, owner: ExecutionTarget, documents: &mut DocumentStore) {
         self.drain(documents);
         self.observers.retain(|_, observer| observer.owner != owner);
         self.pending.retain(|id| self.observers.contains_key(id));

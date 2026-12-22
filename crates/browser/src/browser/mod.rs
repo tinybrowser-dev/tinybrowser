@@ -16,21 +16,18 @@ use crate::automation::{AutomationSession, AutomationSessionId};
 use crate::carrier::RendererCarrier;
 use crate::config::BrowserConfig;
 use crate::context::{
-    BrowserContext, ExtensionOptions, InitScriptId, ResolvedUserContextOptions, UserContextId,
-    UserContextOptions,
+    BrowserContext, ExtensionOptions, ResolvedUserContextOptions, UserContextId, UserContextOptions,
 };
 use crate::intercept::NetworkBroker;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
-use crate::network::TransportConfig;
+use crate::network::{TransportConfig, TransportOverrides, UnsupportedTransportOption};
 use crate::profile::ProfilePersistence;
-#[cfg(not(target_family = "wasm"))]
-#[cfg(not(target_family = "wasm"))]
-use crate::profile::disk::ProfileStore;
-use crate::profile::store::{MemoryProfileStorage, ProfileStorage};
 use crate::prompt::PromptBroker;
 use crate::storage::{
     OriginStorage, StorageState, changed_origins, group_origin_rows, origin_storage_rows,
 };
+use crate::window::{TabPlacement, TabSlot, Window, WindowError, WindowId, WindowStateRequest};
+use renderer::InitScriptId;
 use webstorage::{StorageChange, StorageKey, StorageKind};
 
 const BROWSER_COMMAND_CAPACITY: usize = 256;
@@ -40,6 +37,7 @@ const LIFECYCLE_EVENT_CAPACITY: usize = 256;
 pub enum BrowserLifecycleEvent {
     TabCreated {
         tab: TabId,
+        window: WindowId,
         user_context: UserContextId,
         opener: Option<TabId>,
         // https://w3c.github.io/webdriver-bidi/#original-opener
@@ -55,6 +53,7 @@ pub enum BrowserLifecycleEvent {
     },
     TabClosed {
         tab: TabId,
+        window: WindowId,
         user_context: UserContextId,
         // https://w3c.github.io/webdriver-bidi/#original-opener
         original_opener: Option<(TabId, renderer::FrameId)>,
@@ -106,20 +105,6 @@ impl fmt::Debug for BrowserOptions {
     }
 }
 
-fn open_profile_storage(
-    options: &BrowserOptions,
-) -> Result<Arc<dyn ProfileStorage>, BrowserOpenError> {
-    match &options.persistence {
-        #[cfg(not(target_family = "wasm"))]
-        ProfilePersistence::File { data_home } => {
-            let store = ProfileStore::open_in(data_home, &options.config.profile)
-                .map_err(BrowserOpenError::Profile)?;
-            Ok(Arc::new(store))
-        }
-        ProfilePersistence::Memory => Ok(Arc::new(MemoryProfileStorage)),
-    }
-}
-
 pub struct Browser {
     handle: BrowserHandle,
 }
@@ -142,6 +127,8 @@ pub struct BrowserHandle {
     lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
     next_automation_session: Arc<AtomicU64>,
+    // https://w3c.github.io/webdriver-bidi/#command-browser-setClientWindowState — the viewports of one transition are set before the next one starts.
+    window_transition: Arc<tokio::sync::Mutex<()>>,
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector names a running extension worker by its script and scope
@@ -151,6 +138,27 @@ pub struct ExtensionServiceWorker {
     pub extension: ::extensions::ExtensionId,
     pub script_url: String,
     pub scope: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewTabOptions {
+    pub user_context: UserContextId,
+    pub placement: TabPlacement,
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-create — an active tab is selected in its window, and the window takes focus.
+    pub active: bool,
+    pub index: Option<i64>,
+}
+
+impl NewTabOptions {
+    #[must_use]
+    pub const fn in_current_window(user_context: UserContextId) -> Self {
+        Self {
+            user_context,
+            placement: TabPlacement::CurrentWindow,
+            active: true,
+            index: None,
+        }
+    }
 }
 
 pub(crate) struct OpenWindowOptions {
@@ -178,8 +186,7 @@ pub(crate) struct OpenedTab {
 pub(super) enum Command {
     CreateTab {
         user_context: UserContextId,
-        active: bool,
-        index: Option<i64>,
+        slot: TabSlot,
         reply: oneshot::Sender<Result<TabHandle, BrowserError>>,
     },
     CloseTab {
@@ -220,7 +227,10 @@ impl Browser {
         if !rt::available() {
             return Err(BrowserOpenError::RuntimeUnavailable);
         }
-        let store = open_profile_storage(&options)?;
+        let store = options
+            .persistence
+            .open(&options.config.profile)
+            .map_err(BrowserOpenError::Profile)?;
         let transport = options.transport.clone();
         let carrier = Arc::clone(&options.carrier);
         let renderer_call_policy = options.config.renderer_call_policy;
@@ -271,6 +281,7 @@ impl Browser {
             lifecycle: lifecycle.clone(),
             network_broker: Arc::clone(&network_broker),
             next_automation_session: Arc::new(AtomicU64::new(1)),
+            window_transition: Arc::new(tokio::sync::Mutex::new(())),
         };
         context.extension_api().attach_tabs(&tabs);
         let task = BrowserTask::new(
@@ -350,19 +361,27 @@ impl BrowserServices {
         &self,
         user_context: &UserContextId,
     ) -> Result<TabHandle, BrowserError> {
-        self.create_tab_at(user_context, true, None).await
+        self.create_tab_with(NewTabOptions::in_current_window(user_context.clone()))
+            .await
     }
 
-    pub(crate) async fn create_tab_at(
+    pub(crate) async fn create_tab_with(
         &self,
-        user_context: &UserContextId,
-        active: bool,
-        index: Option<i64>,
+        options: NewTabOptions,
     ) -> Result<TabHandle, BrowserError> {
-        self.call(|reply| Command::CreateTab {
-            user_context: user_context.clone(),
+        let NewTabOptions {
+            user_context,
+            placement,
             active,
             index,
+        } = options;
+        self.call(|reply| Command::CreateTab {
+            user_context,
+            slot: TabSlot {
+                placement,
+                active,
+                index,
+            },
             reply,
         })
         .await?
@@ -372,6 +391,24 @@ impl BrowserServices {
         self.call(|reply| Command::CloseTab { id, reply }).await??;
         self.context.extension_api().actions().tab_closed(id);
         Ok(())
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+    pub(crate) async fn close_tab_unless_canceled(
+        &self,
+        id: TabId,
+    ) -> Result<TabClose, TabCloseError> {
+        let permit = self
+            .tab(id)
+            .map_err(TabCloseError::Browser)?
+            .prompt_to_unload(renderer::FrameId::MAIN)
+            .await
+            .map_err(TabCloseError::UnloadCheck)?;
+        if permit.is_none() {
+            return Ok(TabClose::Canceled);
+        }
+        self.close_tab(id).await.map_err(TabCloseError::Browser)?;
+        Ok(TabClose::Closed)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser creates and closes the hidden extension page, and no caller names its tab.
@@ -448,7 +485,12 @@ impl BrowserServices {
         };
         // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/extensions/extension_popup.cc — the popup is its own window, so the tab that opened it stays the active tab of the normal window.
         let popup = self
-            .create_tab_at(source.user_context(), false, None)
+            .create_tab_with(NewTabOptions {
+                user_context: source.user_context().clone(),
+                placement: self.tabs.placement_beside(tab),
+                active: false,
+                index: None,
+            })
             .await?;
         self.context.extension_api().actions().tie(popup.id(), tab);
         // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — a popup set from the API is already an absolute extension URL; a manifest one is a relative path.
@@ -477,11 +519,6 @@ impl BrowserServices {
 }
 
 impl BrowserHandle {
-    #[cfg(test)]
-    pub(crate) fn services(&self) -> &BrowserServices {
-        &self.services
-    }
-
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     #[must_use]
     pub fn identity(&self) -> &net::ValidIdentity {
@@ -688,7 +725,7 @@ impl BrowserHandle {
             .context
             .partition_services(&UserContextId::default_context())
         else {
-            return Err(renderer::TabError::UnknownFrame { frame: worker });
+            return Err(renderer::TabError::UnknownWorker { worker });
         };
         partition
             .service_workers
@@ -707,7 +744,7 @@ impl BrowserHandle {
             .context
             .partition_services(&UserContextId::default_context())
         else {
-            return Err(renderer::TabError::UnknownFrame { frame: worker });
+            return Err(renderer::TabError::UnknownWorker { worker });
         };
         partition
             .service_workers
@@ -808,9 +845,10 @@ impl BrowserHandle {
     ) -> bool {
         let snapshot = tab
             .or_else(|| {
-                self.services
-                    .tabs
-                    .active_tab(&UserContextId::default_context())
+                let windows = self.services.tabs.windows();
+                windows
+                    .current_in(&UserContextId::default_context())
+                    .and_then(|window| windows.selected_tab(window))
             })
             .and_then(|tab| self.services.tabs.snapshot(tab));
         self.services
@@ -850,26 +888,116 @@ impl BrowserHandle {
         &self,
         user_context: &UserContextId,
     ) -> Result<TabHandle, BrowserError> {
-        self.create_tab_active(user_context, true).await
-    }
-
-    pub async fn create_tab_active(
-        &self,
-        user_context: &UserContextId,
-        active: bool,
-    ) -> Result<TabHandle, BrowserError> {
-        self.create_tab_at(user_context, active, None).await
-    }
-
-    pub async fn create_tab_at(
-        &self,
-        user_context: &UserContextId,
-        active: bool,
-        index: Option<i64>,
-    ) -> Result<TabHandle, BrowserError> {
-        self.services
-            .create_tab_at(user_context, active, index)
+        self.create_tab_with(NewTabOptions::in_current_window(user_context.clone()))
             .await
+    }
+
+    pub async fn create_tab_with(&self, options: NewTabOptions) -> Result<TabHandle, BrowserError> {
+        self.services.create_tab_with(options).await
+    }
+
+    #[must_use]
+    pub fn window_of(&self, tab: TabId) -> Option<WindowId> {
+        self.services.tabs.windows().window_of(tab)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-activate
+    pub async fn activate_tab(&self, tab: TabId) -> Result<(), BrowserError> {
+        self.services.tabs.set_active(tab)?;
+        self.sync_page_states().await;
+        Ok(())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-the-client-window-info — the window is as large as the viewport of its selected tab.
+    pub async fn window(&self, id: WindowId) -> Result<Window, WindowError> {
+        let size = self.window_size(id).await?;
+        self.services
+            .tabs
+            .windows()
+            .view(id, size)
+            .ok_or(WindowError::UnknownWindow(id))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-getClientWindows
+    pub async fn windows(&self) -> Result<Vec<Window>, BrowserError> {
+        self.ensure_open()?;
+        let ids = self.services.tabs.windows().ids();
+        let mut windows = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.window(id).await {
+                Ok(window) => windows.push(window),
+                Err(error) => {
+                    logging::debug!(target: "browser::window", "window {id} closed while it was listed: {error}");
+                }
+            }
+        }
+        Ok(windows)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-setClientWindowState
+    pub async fn set_window_state(
+        &self,
+        id: WindowId,
+        request: WindowStateRequest,
+    ) -> Result<Window, WindowError> {
+        let transition = self.window_transition.lock().await;
+        let current = self.window_size(id).await?;
+        let size = self
+            .services
+            .tabs
+            .windows()
+            .transition(id, request, current)
+            .ok_or(WindowError::UnknownWindow(id))?;
+        if size != current {
+            self.resize_window(id, size).await?;
+        }
+        drop(transition);
+        self.sync_page_states().await;
+        self.window(id).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state — a client that manages windows tells each page whether its window shows it. Headless Chromium also reports every page as visible until then.
+    pub async fn sync_page_states(&self) {
+        let changes = self.services.tabs.windows().take_page_state_changes();
+        for (tab, page) in changes {
+            let Ok(handle) = self.tab(tab) else {
+                continue;
+            };
+            if let Err(error) = handle.notify_page_state(page).await {
+                logging::debug!(target: "browser::window", "tab {tab} closed before it learned its page state: {error}");
+            }
+        }
+    }
+
+    async fn window_size(&self, id: WindowId) -> Result<(u32, u32), WindowError> {
+        let handle = self
+            .services
+            .tabs
+            .windows()
+            .selected_tab(id)
+            .and_then(|tab| self.tab(tab).ok())
+            .ok_or(WindowError::UnknownWindow(id))?;
+        let viewport = handle.viewport().await.map_err(WindowError::Tab)?;
+        Ok((viewport.width, viewport.height))
+    }
+
+    async fn resize_window(
+        &self,
+        id: WindowId,
+        (width, height): (u32, u32),
+    ) -> Result<(), WindowError> {
+        let tabs = self.services.tabs.windows().tabs(id);
+        for tab in tabs {
+            let Ok(handle) = self.tab(tab) else {
+                continue;
+            };
+            let viewport = handle.viewport().await.map_err(WindowError::Tab)?;
+            handle
+                .set_viewport(viewport.with_size(width, height))
+                .await
+                .map_err(WindowError::Tab)?;
+        }
+        Ok(())
     }
 
     pub fn all_tabs(&self) -> Result<Vec<TabId>, BrowserError> {
@@ -957,8 +1085,14 @@ impl BrowserHandle {
         self.services.has_offscreen_document(extension)
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
     pub async fn close_tab(&self, id: TabId) -> Result<(), BrowserError> {
         self.services.close_tab(id).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+    pub async fn close_tab_unless_canceled(&self, id: TabId) -> Result<TabClose, TabCloseError> {
+        self.services.close_tab_unless_canceled(id).await
     }
 
     pub async fn create_user_context(&self) -> Result<UserContextId, BrowserError> {
@@ -971,13 +1105,10 @@ impl BrowserHandle {
         options: UserContextOptions,
     ) -> Result<UserContextId, BrowserError> {
         let options = resolve_user_context_options(options)?;
-        if !self
-            .services
+        self.services
             .context
-            .supports_user_context_options(&options)
-        {
-            return Err(BrowserError::UnsupportedUserContextOption);
-        }
+            .check_user_context_options(&options)
+            .map_err(BrowserError::UnsupportedUserContextOption)?;
         self.call(|reply| Command::CreateUserContext {
             options: Box::new(options),
             reply,
@@ -1089,25 +1220,62 @@ impl BrowserHandle {
         }
     }
 
-    pub fn add_context_init_script(
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
+    // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadProgress
+    #[must_use]
+    pub fn subscribe_downloads(&self) -> broadcast::Receiver<crate::DownloadEvent> {
+        self.services.context.downloads().subscribe()
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-cancelDownload
+    pub fn cancel_download(&self, download: crate::DownloadId) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        known_download(self.services.context.downloads().cancel(download))
+    }
+
+    pub fn pause_download(&self, download: crate::DownloadId) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        known_download(self.services.context.downloads().pause(download))
+    }
+
+    pub fn resume_download(&self, download: crate::DownloadId) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        known_download(self.services.context.downloads().resume(download))
+    }
+
+    pub async fn add_context_init_script(
         &self,
         user_context: &UserContextId,
         source: String,
     ) -> Result<InitScriptId, BrowserError> {
         self.add_context_init_script_source(user_context, renderer::ScriptSource::Page(source))
+            .await
     }
 
-    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — later mounts in the user context carry it; a live tab needs `TabHandle::mount_init_script`.
-    pub fn add_context_init_script_source(
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    pub async fn add_context_init_script_source(
         &self,
         user_context: &UserContextId,
         source: renderer::ScriptSource,
     ) -> Result<InitScriptId, BrowserError> {
         self.ensure_open()?;
-        self.services
+        let id = self
+            .services
             .context
             .add_context_init_script(user_context, source)
-            .ok_or(BrowserError::UnknownUserContext)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        let Some(source) = self.services.context.context_init_script(user_context, id) else {
+            return Ok(id);
+        };
+        for tab in self.services.tabs.ids_in(user_context) {
+            let Ok(tab) = self.services.tab(tab) else {
+                continue;
+            };
+            if let Err(error) = tab.install_context_script(id, Arc::clone(&source)).await {
+                logging::debug!(target: "browser::init_scripts", "context script not pushed to tab {}: {error}", tab.id());
+            }
+        }
+        Ok(id)
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
@@ -1123,16 +1291,30 @@ impl BrowserHandle {
             .ok_or(BrowserError::UnknownUserContext)
     }
 
-    pub fn remove_context_init_script(
+    // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+    pub async fn remove_context_init_script(
         &self,
         user_context: &UserContextId,
         id: InitScriptId,
     ) -> Result<bool, BrowserError> {
         self.ensure_open()?;
-        self.services
+        let removed = self
+            .services
             .context
             .remove_context_init_script(user_context, id)
-            .ok_or(BrowserError::UnknownUserContext)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        if !removed {
+            return Ok(false);
+        }
+        for tab in self.services.tabs.ids_in(user_context) {
+            let Ok(tab) = self.services.tab(tab) else {
+                continue;
+            };
+            if let Err(error) = tab.remove_context_script(id).await {
+                logging::debug!(target: "browser::init_scripts", "context script not withdrawn from tab {}: {error}", tab.id());
+            }
+        }
+        Ok(true)
     }
 
     pub async fn remove_user_context(&self, id: &UserContextId) -> Result<(), BrowserError> {
@@ -1477,8 +1659,10 @@ fn resolve_user_context_options(
     Ok(ResolvedUserContextOptions {
         identity: options.identity,
         time_zone,
-        accept_insecure_certs: options.accept_insecure_certs,
-        proxy: options.proxy,
+        transport: TransportOverrides {
+            accept_insecure_certs: options.accept_insecure_certs,
+            proxy: options.proxy,
+        },
         prompt_behavior: options.prompt_behavior,
     })
 }
@@ -1518,9 +1702,34 @@ impl From<BrowserOpenError> for io::Error {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabClose {
+    Closed,
+    Canceled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabCloseError {
+    Browser(BrowserError),
+    UnloadCheck(renderer::TabError),
+}
+
+impl fmt::Display for TabCloseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Browser(error) => write!(formatter, "{error}"),
+            Self::UnloadCheck(error) => write!(formatter, "beforeunload failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TabCloseError {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserError {
     UnknownTab,
+    UnknownWindow,
     UnknownUserContext,
     InvalidOrigin,
     InvalidStorageState,
@@ -1528,8 +1737,9 @@ pub enum BrowserError {
     TabIdExhausted,
     TooManyTabs,
     InvalidTimeZone,
-    UnsupportedUserContextOption,
+    UnsupportedUserContextOption(UnsupportedTransportOption),
     OffscreenExists,
+    UnknownDownload,
     Stopped,
     ServiceWorker(service_workers::JobError),
 }
@@ -1538,6 +1748,7 @@ impl fmt::Display for BrowserError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownTab => formatter.write_str("unknown tab"),
+            Self::UnknownWindow => formatter.write_str("unknown window"),
             Self::UnknownUserContext => formatter.write_str("unknown user context"),
             Self::InvalidOrigin => formatter.write_str("invalid storage origin"),
             Self::InvalidStorageState => formatter.write_str("invalid storage state"),
@@ -1545,9 +1756,8 @@ impl fmt::Display for BrowserError {
             Self::TabIdExhausted => formatter.write_str("tab identity space exhausted"),
             Self::TooManyTabs => formatter.write_str("script-created tab limit reached"),
             Self::InvalidTimeZone => formatter.write_str("invalid time zone identifier"),
-            Self::UnsupportedUserContextOption => {
-                formatter.write_str("user context option is not supported by the transport")
-            }
+            Self::UnsupportedUserContextOption(option) => write!(formatter, "{option}"),
+            Self::UnknownDownload => formatter.write_str("unknown or finished download"),
             Self::Stopped => formatter.write_str("browser stopped"),
             Self::OffscreenExists => formatter.write_str("an offscreen document already exists"),
             Self::ServiceWorker(error) => write!(formatter, "service worker rejected: {error:?}"),
@@ -1556,6 +1766,14 @@ impl fmt::Display for BrowserError {
 }
 
 impl std::error::Error for BrowserError {}
+
+fn known_download(known: bool) -> Result<(), BrowserError> {
+    if known {
+        Ok(())
+    } else {
+        Err(BrowserError::UnknownDownload)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReseedRandomError {
@@ -1615,7 +1833,7 @@ mod tests {
     use crate::config::BrowserConfig;
     use crate::intercept::NetworkBroker;
     use crate::link::RendererCallPolicy;
-    use crate::network::TransportConfig;
+    use crate::network::{TransportConfig, UnsupportedTransportOption};
     use crate::profile::store::MemoryProfileStorage;
     use crate::profile::{Profile, ProfilePersistence};
     use crate::prompt::PromptBroker;
@@ -1626,7 +1844,7 @@ mod tests {
             BrowserContext::open(
                 Arc::new(MemoryProfileStorage),
                 net::AgentOptions::default(),
-                TransportConfig::Native(net::NativeOptions::default()),
+                TransportConfig::native(net::NativeOptions::default()),
                 Arc::new(NetworkBroker::new()),
                 crate::context::ExtensionOptions {
                     permission_request: None,
@@ -1666,6 +1884,7 @@ mod tests {
             lifecycle,
             network_broker: Arc::new(NetworkBroker::new()),
             next_automation_session: Arc::new(AtomicU64::new(1)),
+            window_transition: Arc::new(tokio::sync::Mutex::new(())),
         };
         (handle, commands_rx)
     }
@@ -1976,9 +2195,9 @@ mod tests {
                 ..BrowserConfig::default()
             },
 
-            persistence: ProfilePersistence::Memory,
+            persistence: ProfilePersistence::memory(),
 
-            transport: TransportConfig::Native(net::NativeOptions::default()),
+            transport: TransportConfig::native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
             extension_test: false,
@@ -2007,10 +2226,8 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::File {
-                data_home: data_home.to_path_buf(),
-            },
-            transport: TransportConfig::Native(net::NativeOptions::default()),
+            persistence: ProfilePersistence::directory(data_home.to_path_buf()),
+            transport: TransportConfig::native(net::NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
             extension_test: false,
@@ -2061,7 +2278,7 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
+            persistence: ProfilePersistence::memory(),
             transport: TransportConfig::Custom(Arc::new(|| {
                 net::native_transport(&net::NativeOptions::default())
             })),
@@ -2079,25 +2296,33 @@ mod tests {
             .await;
         assert!(matches!(
             rejected,
-            Err(BrowserError::UnsupportedUserContextOption)
+            Err(BrowserError::UnsupportedUserContextOption(
+                UnsupportedTransportOption::AcceptInsecureCerts
+            ))
         ));
         let proxy = handle
             .create_user_context_with(UserContextOptions {
-                proxy: Some(net::ProxyRules::default()),
+                proxy: Some(net::ProxyRules {
+                    http: Some("http://127.0.0.1:1".parse().expect("proxy")),
+                    ..net::ProxyRules::default()
+                }),
                 ..UserContextOptions::default()
             })
             .await;
         assert!(matches!(
             proxy,
-            Err(BrowserError::UnsupportedUserContextOption)
+            Err(BrowserError::UnsupportedUserContextOption(
+                UnsupportedTransportOption::Proxy
+            ))
         ));
         handle
             .create_user_context_with(UserContextOptions {
                 accept_insecure_certs: Some(false),
+                proxy: Some(net::ProxyRules::default()),
                 ..UserContextOptions::default()
             })
             .await
-            .expect("a transport validates certificates by default");
+            .expect("a transport validates certificates and connects directly by default");
         assert_eq!(
             handle.user_contexts().expect("contexts").len(),
             2,

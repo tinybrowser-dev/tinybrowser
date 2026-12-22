@@ -7,9 +7,10 @@ pub use crate::emulation::{MediaFeature, MediaFeatureValue, MediaKeyword, MediaM
 pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
-    BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest, FrameId,
-    MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache, RequestInitiator, RequestPolicy,
-    ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, cross_origin_credentials,
+    BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest,
+    ExecutionTarget, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache,
+    RequestInitiator, RequestPolicy, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
+    StreamId, WorkerId, cross_origin_credentials,
 };
 pub use webstorage::{
     BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,
@@ -29,7 +30,7 @@ pub struct WebSocketId(pub u64);
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WebSocketTarget {
     Document { frame: FrameId, realm: u64 },
-    Worker { worker: u64 },
+    Worker { worker: WorkerId },
 }
 
 // https://websockets.spec.whatwg.org/#data-frames
@@ -189,6 +190,16 @@ impl<'a> DriverScript<&'a str> {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-ScriptIdentifier
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InitScriptId {
+    Context(u64),
+    Tab(u64),
+}
+
+pub type InitScript = (InitScriptId, std::sync::Arc<ScriptSource>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptSource<T = String> {
     Page(T),
@@ -279,6 +290,8 @@ impl ScriptSource<&str> {
 pub enum TabError {
     InvalidUrl { spec: String },
     UnknownFrame { frame: u64 },
+    // https://html.spec.whatwg.org/multipage/workers.html#the-worker's-lifetime
+    UnknownWorker { worker: u64 },
     UnknownHistoryEntry { entry: u64 },
     HistoryImport { message: String },
     Script(ScriptFailure),
@@ -292,6 +305,8 @@ pub enum TabError {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     NavigationCanceled,
     ProtocolMismatch { message: String },
+    // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+    ForeignInitScript { id: InitScriptId },
 }
 
 impl fmt::Display for TabError {
@@ -299,6 +314,7 @@ impl fmt::Display for TabError {
         match self {
             Self::InvalidUrl { spec } => write!(f, "invalid url: {spec}"),
             Self::UnknownFrame { frame } => write!(f, "unknown frame: {frame}"),
+            Self::UnknownWorker { worker } => write!(f, "unknown worker: {worker}"),
             Self::UnknownHistoryEntry { entry } => write!(f, "unknown history entry: {entry}"),
             Self::HistoryImport { message } => write!(f, "history import: {message}"),
             Self::Script(failure) => write!(f, "script: {failure}"),
@@ -318,6 +334,12 @@ impl fmt::Display for TabError {
             Self::Render { message } => write!(f, "render: {message}"),
             Self::Dom { message } => write!(f, "dom: {message}"),
             Self::NavigationCanceled => f.write_str("navigation canceled by beforeunload"),
+            Self::ForeignInitScript { id } => {
+                write!(
+                    f,
+                    "init script {id:?} belongs to the user context, not the tab"
+                )
+            }
             Self::ProtocolMismatch { message } => {
                 write!(f, "renderer protocol mismatch: {message}")
             }
@@ -438,25 +460,29 @@ impl RendererEvent {
 
 // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DownloadRequest {
-    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
-    Hyperlink {
-        url: String,
-        filename: Option<String>,
-    },
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
-    Response {
-        url: String,
-        filename: Option<String>,
-        body: Vec<u8>,
-    },
+pub struct HyperlinkDownload {
+    pub url: String,
+    pub filename: Option<String>,
+}
+
+impl HyperlinkDownload {
+    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — a user agent may ignore the download attribute; Chromium follows cross-origin links instead, and so does tinybrowser.
+    #[must_use]
+    pub fn allows(origin: &url::Origin, url: &Url) -> bool {
+        url.scheme() == "data" || (origin.is_tuple() && url.origin() == *origin)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BrowserEvent {
-    Load,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
-    DomContentLoaded,
+    Load {
+        url: String,
+    },
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    DomContentLoaded {
+        url: String,
+    },
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
     Navigated {
         url: String,
@@ -529,19 +555,19 @@ pub enum BrowserEvent {
         multiple: bool,
     },
     // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
-    Download(DownloadRequest),
+    Download(HyperlinkDownload),
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     WorkerStarted(WorkerStart),
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
     WorkerOwnerAdded {
-        worker: u64,
-        owner: FrameId,
+        worker: WorkerId,
+        owner: WorkerOwner,
     },
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
     WorkerStopped {
-        worker: u64,
+        worker: WorkerId,
     },
 }
 
@@ -549,14 +575,14 @@ pub enum BrowserEvent {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum WorkerOwner {
     Document(FrameId),
-    Worker(u64),
+    Worker(WorkerId),
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
 // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerStart {
-    pub worker: u64,
+    pub worker: WorkerId,
     pub owner: WorkerOwner,
     pub url: String,
     pub shared: bool,
@@ -972,7 +998,7 @@ pub struct ResponseHead {
     pub history: HistorySnapshot,
     pub viewport: Option<Viewport>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-    pub init_scripts: Vec<(u64, ScriptSource)>,
+    pub init_scripts: Vec<InitScript>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     pub bindings: Vec<String>,
     pub source: ResponseSource,
@@ -1644,34 +1670,12 @@ impl NetworkHost for NoNetwork {
         rt::Clock::default()
     }
 
-    #[cfg(target_family = "wasm")]
     fn dial_blocking(
         &self,
         _request: DialRequest,
         _timeout: std::time::Duration,
     ) -> Result<DialOutcome, DialFailure> {
         Err(DialFailure::Connect)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn dial_blocking(
-        &self,
-        request: DialRequest,
-        timeout: std::time::Duration,
-    ) -> Result<DialOutcome, DialFailure> {
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let cancel = self.start_dial(
-            request,
-            Box::new(move |outcome| {
-                let _ = send.send(outcome);
-            }),
-        );
-        if let Ok(outcome) = receive.recv_timeout(timeout) {
-            outcome
-        } else {
-            cancel();
-            Err(DialFailure::Timeout)
-        }
     }
 
     fn dial_read(&self, _stream: StreamId) -> Result<Option<Vec<u8>>, DialFailure> {
@@ -1700,7 +1704,7 @@ pub trait StorageHost: Send + Sync + 'static {
         url: &str,
         key: &str,
         value: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<Option<StorageChange>, StorageError>;
 
     fn storage_remove(
@@ -1709,7 +1713,7 @@ pub trait StorageHost: Send + Sync + 'static {
         origin: &StorageKey,
         url: &str,
         key: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Option<StorageChange>;
 
     fn storage_clear(
@@ -1717,7 +1721,7 @@ pub trait StorageHost: Send + Sync + 'static {
         kind: StorageKind,
         origin: &StorageKey,
         url: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Option<StorageChange>;
 
     fn remote_session_get(
@@ -1973,7 +1977,7 @@ pub struct LocalWindowInit {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalWindowScripts {
-    pub init_scripts: Vec<(u64, ScriptSource)>,
+    pub init_scripts: Vec<InitScript>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     pub bindings: Vec<String>,
 }
@@ -2031,14 +2035,6 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
         source: &NavigationSource,
         payload: &NavigationPayload,
     ) -> Option<WindowId>;
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    fn navigate_top_level(
-        &self,
-        url: &Url,
-        source: &NavigationSource,
-        payload: &NavigationPayload,
-    ) -> bool;
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
     fn set_window_name(&self, change: NameChange);
@@ -2112,16 +2108,6 @@ impl BrowsingContextHost for NoBrowsingContextHost {
         None
     }
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    fn navigate_top_level(
-        &self,
-        _url: &Url,
-        _source: &NavigationSource,
-        _payload: &NavigationPayload,
-    ) -> bool {
-        false
-    }
-
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
     fn set_window_name(&self, _change: NameChange) {}
 
@@ -2143,7 +2129,7 @@ pub trait ExtensionHost: Send + Sync + 'static {
     fn extension_call(
         &self,
         context: extensions::ExtensionContext,
-        frame: FrameId,
+        caller: ExecutionTarget,
         call: extensions::ExtensionApiCall,
     ) -> extensions::ExtensionApiReply;
 
@@ -2161,7 +2147,7 @@ impl ExtensionHost for NoExtensionHost {
     fn extension_call(
         &self,
         _context: extensions::ExtensionContext,
-        _frame: FrameId,
+        _caller: ExecutionTarget,
         _call: extensions::ExtensionApiCall,
     ) -> extensions::ExtensionApiReply {
         extensions::ExtensionApiReply::Error {
@@ -2191,7 +2177,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
     fn register_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         script_url: &str,
         scope: Option<&str>,
         worker_type: WorkerType,
@@ -2202,21 +2188,21 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
     fn service_worker_registration(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Option<RegistrationSnapshot>;
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
     fn service_worker_registrations(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Vec<RegistrationSnapshot>;
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-update
     fn update_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         client_url: &str,
     ) -> Result<u64, JobError>;
@@ -2224,7 +2210,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-unregister
     fn unregister_service_worker(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         client_url: &str,
     ) -> Result<u64, JobError>;
@@ -2232,7 +2218,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
     fn post_service_worker_message(
         &self,
-        frame: FrameId,
+        client: ExecutionTarget,
         scope: &str,
         data: &str,
         client_url: &str,
@@ -2286,7 +2272,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a dedicated or shared worker created by a client is itself a client.
     fn service_worker_worker_client(
         &self,
-        _frame: FrameId,
+        _client: ExecutionTarget,
         _client_url: &str,
         _client_type: &str,
     ) -> Option<RegisteredClient> {
@@ -2299,7 +2285,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a transferred port is named by a browser token so its messages can relay across renderers.
     fn service_worker_port_register(
         &self,
-        _frame: FrameId,
+        _client: ExecutionTarget,
         _client_url: &str,
         _endpoint: Option<u64>,
     ) -> Option<String> {
@@ -2452,12 +2438,18 @@ pub enum InputEvent {
         id: String,
         pointer_type: Option<String>,
         button: u32,
+        // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent — x/y place the press and clickCount sets detail; WebDriver uses the pointer's position and click chain.
+        at: Option<[f64; 2]>,
+        click_count: Option<u32>,
         props: PointerActionProps,
     },
     PointerUp {
         id: String,
         pointer_type: Option<String>,
         button: u32,
+        // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent — x/y place the press and clickCount sets detail; WebDriver uses the pointer's position and click chain.
+        at: Option<[f64; 2]>,
+        click_count: Option<u32>,
         props: PointerActionProps,
     },
     PointerCancel {
@@ -2473,6 +2465,11 @@ pub enum InputEvent {
         id: String,
         value: String,
         modifiers: Option<u32>,
+    },
+    // https://w3c.github.io/uievents/#event-type-beforeinput
+    InsertText {
+        id: String,
+        value: String,
     },
     WheelScroll {
         x: f64,

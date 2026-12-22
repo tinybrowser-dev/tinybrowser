@@ -1263,8 +1263,9 @@ fn bidi_a_page_navigation_is_reported_once() {
         .await;
         bidi.wait_for_value(&main, "location.pathname", "/b").await;
         let started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_secs(1),
             )
             .await;
@@ -1297,8 +1298,9 @@ fn bidi_a_second_navigation_to_the_same_url_starts_again() {
         bidi.navigate(&main, &format!("{origin}/b")).await;
         bidi.navigate(&main, &format!("{origin}/b")).await;
         let started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                2,
                 Duration::from_secs(1),
             )
             .await;
@@ -1354,11 +1356,12 @@ fn bidi_a_navigation_aborted_after_commit_returns_the_aborted_url() {
         .expect("an aborted navigation must end the wait");
         assert_eq!(reply["url"], json!(format!("{origin}/")), "{reply}");
         let ended = bidi
-            .events(
+            .expect_events(
                 &[
                     "browsingContext.navigationAborted",
                     "browsingContext.navigationFailed",
                 ],
+                1,
                 Duration::from_secs(1),
             )
             .await;
@@ -1407,8 +1410,9 @@ fn bidi_a_committed_navigation_clears_stale_navigation_reports() {
         .await;
         site_a.wait("/slow");
         let first_started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_millis(500),
             )
             .await;
@@ -1451,8 +1455,9 @@ fn bidi_a_committed_navigation_clears_stale_navigation_reports() {
         .await;
         site_a.wait_count("/slow", 2);
         let second_started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_millis(500),
             )
             .await;
@@ -1501,8 +1506,9 @@ fn bidi_a_stopped_navigation_clears_stale_navigation_reports() {
         .await;
         site_a.wait("/slow");
         let first_started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_millis(500),
             )
             .await;
@@ -1543,8 +1549,9 @@ fn bidi_a_stopped_navigation_clears_stale_navigation_reports() {
         .await;
         site_a.wait_count("/slow", 2);
         let second_started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_millis(500),
             )
             .await;
@@ -1580,12 +1587,13 @@ fn bidi_a_network_error_fails_the_navigate_command_and_commits_an_error_page() {
         assert_eq!(reply["type"], json!("error"), "{reply}");
         assert_eq!(reply["error"], json!("unknown error"), "{reply}");
         let ended = bidi
-            .events(
+            .expect_events(
                 &[
                     "browsingContext.navigationFailed",
                     "browsingContext.navigationCommitted",
                     "browsingContext.load",
                 ],
+                3,
                 Duration::from_secs(1),
             )
             .await;
@@ -1874,6 +1882,17 @@ impl Bidi {
         let url = created["value"]["capabilities"]["webSocketUrl"]
             .as_str()
             .expect("webSocketUrl capability");
+        Self::open(url).await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#establishing
+    async fn connect_without_http_session(addr: &str) -> Self {
+        let mut bidi = Self::open(&format!("ws://{addr}/session")).await;
+        bidi.ok("session.new", json!({"capabilities": {}})).await;
+        bidi
+    }
+
+    async fn open(url: &str) -> Self {
         let (socket, _response) = tokio_tungstenite::connect_async(url)
             .await
             .expect("bidi websocket");
@@ -1968,13 +1987,27 @@ impl Bidi {
         methods: &[&str],
         quiet: Duration,
     ) -> Vec<(String, Value)> {
+        self.expect_events(methods, 0, quiet).await
+    }
+
+    pub(crate) async fn expect_events(
+        &mut self,
+        methods: &[&str],
+        count: usize,
+        quiet: Duration,
+    ) -> Vec<(String, Value)> {
         use futures_util::StreamExt as _;
         let mut events: Vec<(String, Value)> = std::mem::take(&mut self.received)
             .into_iter()
             .filter(|(method, _)| methods.contains(&method.as_str()))
             .collect();
         loop {
-            match tokio::time::timeout(quiet, self.socket.next()).await {
+            let limit = if events.len() < count {
+                Duration::from_secs(30)
+            } else {
+                quiet
+            };
+            match tokio::time::timeout(limit, self.socket.next()).await {
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
                     let value: Value = serde_json::from_str(&text).expect("bidi message json");
                     let Some(method) = value["method"].as_str() else {
@@ -1990,6 +2023,38 @@ impl Bidi {
             }
         }
         events
+    }
+
+    pub(crate) async fn event(&mut self, method: &str) -> Value {
+        use futures_util::StreamExt as _;
+        if let Some(index) = self.received.iter().position(|(name, _)| name == method) {
+            return self.received.remove(index).1;
+        }
+        let next = async {
+            loop {
+                let message = self
+                    .socket
+                    .next()
+                    .await
+                    .expect("open socket")
+                    .expect("read");
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let mut value: Value = serde_json::from_str(&text).expect("bidi message json");
+                let Some(name) = value["method"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                let params = value["params"].take();
+                if name == method {
+                    return params;
+                }
+                self.received.push((name, params));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .unwrap_or_else(|_| panic!("no {method} event"))
     }
 
     async fn child_context(&mut self, root: &str) -> String {
@@ -3922,4 +3987,212 @@ fn classic_perform_actions_presses_the_secondary_and_auxiliary_buttons() {
         json!("mousedown:2|contextmenu:2|mouseup:2|mousedown:3|mouseup:3|mousedown:4|mouseup:4"),
         "{res}"
     );
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+#[test]
+fn a_cross_site_link_prompts_once_and_is_one_navigation() {
+    let page = b"<!doctype html><a id=next>next</a><script>\
+        next.href = `http://localhost:${location.port}/next`;\
+        onbeforeunload = event => event.preventDefault();\
+        </script>";
+    let server = TestServer::start(
+        vec![
+            ("/page", ok("text/html", page)),
+            ("/next", ok("text/html", b"<!doctype html><p>next</p>")),
+        ],
+        None,
+    );
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, &format!("http://{}/page", server.address()))
+            .await;
+        let methods = [
+            "browsingContext.userPromptOpened",
+            "browsingContext.navigationStarted",
+            "browsingContext.load",
+        ];
+        bidi.subscribe(&methods).await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "document.body.click(); next.click()",
+                "target": {"context": context},
+                "awaitPromise": false,
+                "userActivation": true,
+            }),
+        )
+        .await;
+        let events = bidi.events(&methods, Duration::from_secs(3)).await;
+        let named = |method: &str| -> Vec<&Value> {
+            events
+                .iter()
+                .filter(|(name, _)| name == method)
+                .map(|(_, params)| params)
+                .collect()
+        };
+        let next = format!("http://localhost:{}/next", server.address().port());
+        assert_eq!(
+            named("browsingContext.userPromptOpened").len(),
+            1,
+            "{events:?}"
+        );
+        let started = named("browsingContext.navigationStarted");
+        let loaded = named("browsingContext.load");
+        assert_eq!(started.len(), 1, "{events:?}");
+        assert_eq!(loaded.len(), 1, "{events:?}");
+        assert_eq!(started[0]["url"], json!(next));
+        assert_eq!(loaded[0]["url"], json!(next));
+        assert_eq!(started[0]["navigation"], loaded[0]["navigation"]);
+    });
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
+#[test]
+fn a_late_cross_site_response_does_not_replace_a_newer_document() {
+    let page = b"<!doctype html><a id=next>next</a><script>\
+        next.href = `http://localhost:${location.port}/late`;\
+        </script>";
+    let server = TestServer::start(
+        vec![
+            ("/page", ok("text/html", page)),
+            ("/late", ok("text/html", b"<!doctype html><p>late</p>")),
+            ("/newer", ok("text/html", b"<!doctype html><p>newer</p>")),
+        ],
+        Some("/late"),
+    );
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, &format!("http://{}/page", server.address()))
+            .await;
+        bidi.ok(
+            "script.evaluate",
+            json!({
+                "expression": "next.click()",
+                "target": {"context": context},
+                "awaitPromise": false,
+            }),
+        )
+        .await;
+        server.wait("/late");
+        let newer = format!("http://{}/newer", server.address());
+        bidi.navigate(&context, &newer).await;
+        bidi.subscribe(&["browsingContext.load"]).await;
+        server.release();
+        let loads = bidi
+            .events(&["browsingContext.load"], Duration::from_secs(1))
+            .await;
+        assert!(loads.is_empty(), "{loads:?}");
+        let tree = bidi
+            .ok("browsingContext.getTree", json!({"root": context}))
+            .await;
+        assert_eq!(tree["contexts"][0]["url"], json!(newer), "{tree}");
+    });
+}
+
+// https://w3c.github.io/webdriver/#switch-to-window — a prompt pauses its own page only, so the session can leave that window and come back.
+#[test]
+fn a_session_can_leave_a_window_that_shows_a_prompt() {
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    let post = |path: &str, body: &Value| {
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/{path}"),
+            Some(&body.to_string()),
+        )
+    };
+    let alert_text = || request(&addr, "GET", &format!("/session/{id}/alert/text"), None);
+    let first = request(&addr, "GET", &format!("/session/{id}/window"), None)["value"].clone();
+    let second = post("window/new", &json!({"type": "tab"}))["value"]["handle"].clone();
+    post("window", &json!({"handle": second}));
+    post(
+        "execute/sync",
+        &json!({"script": "window.alert('Hello')", "args": []}),
+    );
+    assert_eq!(alert_text()["value"], "Hello");
+    assert_eq!(
+        post("window", &json!({"handle": first}))["value"],
+        Value::Null
+    );
+    assert_eq!(alert_text()["value"]["error"], "no such alert");
+    assert_eq!(
+        post("window", &json!({"handle": second}))["value"],
+        Value::Null
+    );
+    assert_eq!(alert_text()["value"], "Hello");
+    post("alert/accept", &json!({}));
+    let visibility = post(
+        "execute/sync",
+        &json!({"script": "return document.visibilityState", "args": []}),
+    );
+    assert_eq!(visibility["value"], "visible");
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-browser-ClientWindowInfo
+#[test]
+fn every_client_sees_the_same_windows() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut first = Bidi::connect(&addr).await;
+        let context = first.context().await;
+        let tab = first
+            .ok(
+                "browsingContext.create",
+                json!({"type": "tab", "referenceContext": context}),
+            )
+            .await["context"]
+            .clone();
+        let window = first
+            .ok("browsingContext.create", json!({"type": "window"}))
+            .await["context"]
+            .clone();
+        let tree = first.ok("browsingContext.getTree", json!({})).await;
+        let client_window = |context: &Value| -> Value {
+            tree["contexts"]
+                .as_array()
+                .expect("contexts")
+                .iter()
+                .find(|info| info["context"] == *context)
+                .map(|info| info["clientWindow"].clone())
+                .expect("a context has a client window")
+        };
+        let shared = client_window(&json!(context));
+        assert_eq!(client_window(&tab), shared, "{tree}");
+        assert_ne!(client_window(&window), shared, "{tree}");
+        first
+            .ok(
+                "browser.setClientWindowState",
+                json!({"clientWindow": shared, "state": "maximized"}),
+            )
+            .await;
+
+        let mut second = Bidi::connect_without_http_session(&addr).await;
+        let windows = second.ok("browser.getClientWindows", json!({})).await;
+        let state = |windows: &Value| -> Value {
+            windows["clientWindows"]
+                .as_array()
+                .expect("client windows")
+                .iter()
+                .find(|info| info["clientWindow"] == shared)
+                .expect("the other session's window")
+                .clone()
+        };
+        assert_eq!(state(&windows)["state"], json!("maximized"), "{windows}");
+        let restored = second
+            .ok(
+                "browser.setClientWindowState",
+                json!({"clientWindow": shared, "state": "normal"}),
+            )
+            .await;
+        let windows = first.ok("browser.getClientWindows", json!({})).await;
+        assert_eq!(state(&windows)["state"], json!("normal"), "{windows}");
+        assert_eq!(state(&windows)["width"], restored["width"], "{windows}");
+    });
 }

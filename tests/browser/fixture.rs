@@ -155,7 +155,7 @@ pub(crate) fn read_request_head(stream: &mut impl Read) -> Option<String> {
     Some(String::from_utf8_lossy(&head).into_owned())
 }
 
-fn read_request_head_bytes(stream: &mut impl Read) -> Option<Vec<u8>> {
+pub(crate) fn read_request_head_bytes(stream: &mut impl Read) -> Option<Vec<u8>> {
     let mut head = Vec::new();
     let mut chunk = [0_u8; 512];
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -197,6 +197,12 @@ pub(crate) struct Response {
 impl Response {
     pub(crate) fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    pub(crate) fn status(mut self, status: u16, reason: &'static str) -> Self {
+        self.status = status;
+        self.reason = reason;
         self
     }
 

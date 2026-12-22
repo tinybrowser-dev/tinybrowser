@@ -83,7 +83,7 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     if let Some(slots) = &mut registry.borrow_mut().private_slots {
         slots.realms.insert(ctx.as_raw().as_ptr() as usize);
     }
-    world.borrow_mut().bridge = Some(Persistent::save(ctx, bridge));
+    world.borrow_mut().handles.bridge = Some(Persistent::save(ctx, bridge));
     // https://html.spec.whatwg.org/multipage/webappapis.html#dom-issecurecontext
     ctx.globals().prop(
         "isSecureContext",
@@ -136,6 +136,7 @@ pub(crate) fn release(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) {
 pub(crate) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     world(ctx)?
         .borrow()
+        .handles
         .bridge
         .clone()
         .ok_or_else(|| Exception::throw_internal(ctx, "realm bridge is not initialized"))?

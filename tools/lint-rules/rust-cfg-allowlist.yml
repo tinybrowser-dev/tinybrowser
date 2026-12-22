@@ -12,47 +12,28 @@ files:
   - packages/**/*.rs
   - examples/**/*.rs
 ignores:
-  - crates/browser/src/actor.rs
-  - crates/browser/src/browser/mod.rs
-  - crates/browser/src/child/mod.rs
-  - crates/browser/src/child/sandbox/linux.rs
-  - crates/browser/src/child/sandbox/mod.rs
-  - crates/browser/src/config.rs
-  - crates/browser/src/context.rs
-  - crates/browser/src/download.rs
-  - crates/browser/src/exchange.rs
-  - crates/browser/src/extension/mod.rs
-  - crates/browser/src/extension/registry.rs
-  - crates/browser/src/extension/source.rs
-  - crates/browser/src/extension/store.rs
+  - crates/browser/src/download/file.rs
+  - crates/browser/src/download/file/native.rs
   - crates/browser/src/lib.rs
-  - crates/browser/src/link.rs
-  - crates/browser/src/link/embedded.rs
-  - crates/browser/src/link/process.rs
-  - crates/browser/src/link/process/channel.rs
-  - crates/browser/src/network.rs
-  - crates/browser/src/private_fs.rs
-  - crates/browser/src/profile/disk/mod.rs
-  - crates/browser/src/profile/mod.rs
-  - crates/browser/src/profile/save.rs
-  - crates/browser/src/renderer_session.rs
-  - crates/browser/src/storage.rs
+  - crates/browser/src/native/child/mod.rs
+  - crates/browser/src/native/child/sandbox/linux.rs
+  - crates/browser/src/native/child/sandbox/mod.rs
+  - crates/browser/src/native/private_fs.rs
+  - crates/browser/src/native/process.rs
+  - crates/browser/src/native/process/channel.rs
+  - crates/browser/src/native/profile_store/unix_tests.rs
   - crates/cdp/src/lib.rs
-  - crates/dom/src/protocol.rs
   - crates/logging/src/crash.rs
   - crates/logging/src/file.rs
   - crates/logging/src/format.rs
   - crates/logging/src/lib.rs
   - crates/net/src/lib.rs
   - crates/net/src/transport/mod.rs
-  - crates/renderer/src/engine/mod.rs
   - crates/renderer/src/fonts/mod.rs
-  - crates/renderer/src/js/mod.rs
-  - crates/renderer/src/js/world.rs
+  - crates/renderer/src/js/stack.rs
   - crates/renderer/src/worker/threaded.rs
   - crates/rt/src/lib.rs
   - crates/wasm/src/runtime.rs
-  - crates/webdriver/src/bidi/browser_mod.rs
   - crates/webdriver/src/lib.rs
   - src/cli.rs
   - src/daemon.rs
@@ -60,47 +41,28 @@ ignores:
   - tests/browser/modes.rs
 metadata:
   ignore-reasons:
-    crates/browser/src/actor.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/browser/mod.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/child/mod.rs: "platform boundary: OS child-process parent-death signal and IPC lifecycle"
-    crates/browser/src/child/sandbox/linux.rs: "platform boundary: Linux/Android seccomp-bpf and arch syscall numbers"
-    crates/browser/src/child/sandbox/mod.rs: "platform boundary: OS sandbox module dispatch (Linux, macOS, Windows)"
-    crates/browser/src/config.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/context.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/download.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/exchange.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/extension/mod.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/extension/registry.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/extension/source.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/extension/store.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/lib.rs: "to ratchet: crate-root native module and extension disk re-exports; see #761"
-    crates/browser/src/link.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/link/embedded.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/link/process.rs: "platform boundary: OS child-process spawning and Windows job objects"
-    crates/browser/src/link/process/channel.rs: "platform boundary: native process IPC channel and Unix fd passing"
-    crates/browser/src/network.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/private_fs.rs: "platform boundary: Unix 0o700/0o600 private filesystem permissions"
-    crates/browser/src/profile/disk/mod.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/profile/mod.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/profile/save.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/renderer_session.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/browser/src/storage.rs: "to ratchet: host capability inside core logic; see #761"
+    crates/browser/src/download/file.rs: "platform boundary: a download is saved to the file system, which WASI embedders do not have"
+    crates/browser/src/download/file/native.rs: "platform boundary: Unix 0o700 default download folder permissions"
+    crates/browser/src/lib.rs: "platform boundary: gates the native module, which holds every process, sandbox, disk and socket host"
+    crates/browser/src/native/child/mod.rs: "platform boundary: OS child-process parent-death signal and IPC lifecycle"
+    crates/browser/src/native/child/sandbox/linux.rs: "platform boundary: Linux/Android seccomp-bpf and arch syscall numbers"
+    crates/browser/src/native/child/sandbox/mod.rs: "platform boundary: OS sandbox module dispatch (Linux, macOS, Windows)"
+    crates/browser/src/native/private_fs.rs: "platform boundary: Unix 0o700/0o600 private file permissions and OS file locks"
+    crates/browser/src/native/process.rs: "platform boundary: OS child-process spawning and Windows job objects"
+    crates/browser/src/native/process/channel.rs: "platform boundary: native process IPC channel and Unix fd passing"
+    crates/browser/src/native/profile_store/unix_tests.rs: "platform boundary: Unix-only tests for file modes and inherited record locks"
     crates/cdp/src/lib.rs: "feature boundary: gates native HTTP/WebSocket CDP transport module and re-exports"
-    crates/dom/src/protocol.rs: "to ratchet: host capability inside core logic; see #761"
     crates/logging/src/crash.rs: "crash-path boundary: enforces no-panic clippy denies outside tests via cfg_attr"
     crates/logging/src/file.rs: "platform boundary: Unix 0o700/0o600 log file permissions and crash-path cfg_attr denies"
     crates/logging/src/format.rs: "crash-path boundary: enforces no-panic clippy denies outside tests via cfg_attr"
     crates/logging/src/lib.rs: "platform boundary: gates native file and stderr logging sink modules"
     crates/net/src/lib.rs: "feature boundary: gates native transport option and constructor re-exports"
     crates/net/src/transport/mod.rs: "feature boundary: dispatches native hyper/TLS transport modules vs non-native CA stub"
-    crates/renderer/src/engine/mod.rs: "to ratchet: host capability inside core logic; see #761"
     crates/renderer/src/fonts/mod.rs: "platform boundary: dispatches Linux fontconfig discovery vs default system fonts"
-    crates/renderer/src/js/mod.rs: "to ratchet: host capability inside core logic; see #761"
-    crates/renderer/src/js/world.rs: "to ratchet: host capability inside core logic; see #761"
+    crates/renderer/src/js/stack.rs: "platform boundary: JavaScript stack limit per target, because wasm32 frames also use host stack"
     crates/renderer/src/worker/threaded.rs: "platform boundary: native OS-thread worker runner and WorkerHosting dispatch"
     crates/rt/src/lib.rs: "platform boundary: dispatches tokio runtime vs wasm single-threaded local executor"
     crates/wasm/src/runtime.rs: "platform boundary: WASI host clock and async poll bindings"
-    crates/webdriver/src/bidi/browser_mod.rs: "to ratchet: host capability inside core logic; see #761"
     crates/webdriver/src/lib.rs: "feature boundary: gates native HTTP/WebSocket WebDriver transport module and re-exports"
     src/cli.rs: "platform boundary: CLI binary OS data-directory and system-memory queries"
     src/daemon.rs: "platform boundary: CLI daemon OS process, signal, and socket management"

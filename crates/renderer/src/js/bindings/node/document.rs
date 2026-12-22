@@ -842,10 +842,11 @@ impl JsNode {
     pub(super) fn has_focus(&self, ctx: &Ctx<'_>) -> bool {
         world_for_node(ctx, self.handle.get().0).is_ok_and(|world| {
             let world = world.borrow();
-            let frame = world.frame();
             let focused_frame = world.runtime.shared.lock().focused_frame;
             world.is_main_document(self.handle.get().0)
-                && (frame == crate::protocol::FrameId::MAIN || frame == focused_frame)
+                && world.frame().is_some_and(|frame| {
+                    frame == crate::protocol::FrameId::MAIN || frame == focused_frame
+                })
                 && !world.runtime.page_state.borrow().unfocused
         })
     }

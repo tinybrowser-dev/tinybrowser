@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, MutexGuard};
 
 use crate::dom::tree::NodeId;
-use crate::protocol::{FrameId, SandboxFlags, TargetName};
+use crate::protocol::{ExecutionTarget, FrameId, SandboxFlags, TargetName};
 
 #[derive(Clone)]
 pub(crate) struct SharedHandle(Arc<SyncMutex<Shared>>);
@@ -37,7 +37,7 @@ impl SharedHandle {
     pub(crate) fn take_port_message_unless_owned(
         &self,
         endpoint: u64,
-        frame: FrameId,
+        frame: ExecutionTarget,
         message: SerializedMessage,
     ) -> Option<SerializedMessage> {
         let mut shared = self.lock();
@@ -52,7 +52,11 @@ impl SharedHandle {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#port-message-queue
-    pub(crate) fn take_port_close_unless_owned(&self, endpoint: u64, frame: FrameId) -> bool {
+    pub(crate) fn take_port_close_unless_owned(
+        &self,
+        endpoint: u64,
+        frame: ExecutionTarget,
+    ) -> bool {
         let mut shared = self.lock();
         if shared.ports.owner(endpoint) == Some(frame) {
             return true;
@@ -400,12 +404,12 @@ impl FrameTree {
 )]
 pub(crate) struct PortEndpoint {
     peer: Option<u64>,
-    owner: Option<FrameId>,
+    owner: Option<ExecutionTarget>,
     enabled: bool,
     closed: bool,
     detached: bool,
     // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-    recipient: Option<FrameId>,
+    recipient: Option<ExecutionTarget>,
     close_pending: bool,
     queue: VecDeque<QueuedPortMessage>,
 }
@@ -428,7 +432,7 @@ impl PortTable {
         id
     }
 
-    pub(crate) fn new_pair(&mut self, owner: FrameId) -> (u64, u64) {
+    pub(crate) fn new_pair(&mut self, owner: ExecutionTarget) -> (u64, u64) {
         let port1 = self.alloc();
         let port2 = self.alloc();
         let first = self.ports.get_mut(&port1).expect("fresh endpoint");
@@ -443,7 +447,7 @@ impl PortTable {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-    pub(crate) fn route(&mut self, endpoint: u64, recipient: FrameId) {
+    pub(crate) fn route(&mut self, endpoint: u64, recipient: ExecutionTarget) {
         if let Some(port) = self.ports.get_mut(&endpoint)
             && port.detached
         {
@@ -566,7 +570,7 @@ impl PortTable {
         self.ports.remove(&endpoint);
     }
 
-    pub(crate) fn detach(&mut self, endpoint: u64, frame: FrameId) -> bool {
+    pub(crate) fn detach(&mut self, endpoint: u64, frame: ExecutionTarget) -> bool {
         let Some(port) = self.ports.get_mut(&endpoint) else {
             return false;
         };
@@ -581,7 +585,7 @@ impl PortTable {
         true
     }
 
-    pub(crate) fn adopt(&mut self, endpoint: u64, frame: FrameId) -> Option<bool> {
+    pub(crate) fn adopt(&mut self, endpoint: u64, frame: ExecutionTarget) -> Option<bool> {
         let port = self.ports.get_mut(&endpoint)?;
         if !port.detached || port.recipient != Some(frame) {
             return None;
@@ -597,23 +601,27 @@ impl PortTable {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-    pub(crate) fn in_transit_from(&self, endpoint: u64, frame: FrameId) -> bool {
+    pub(crate) fn in_transit_from(&self, endpoint: u64, frame: ExecutionTarget) -> bool {
         self.ports
             .get(&endpoint)
             .is_some_and(|port| port.detached && !port.closed && port.recipient == Some(frame))
     }
 
-    pub(crate) fn all_in_transit_from(&self, endpoints: &[u64], frame: FrameId) -> bool {
+    pub(crate) fn all_in_transit_from(&self, endpoints: &[u64], frame: ExecutionTarget) -> bool {
         endpoints
             .iter()
             .all(|endpoint| self.in_transit_from(*endpoint, frame))
     }
 
-    pub(crate) fn owner(&self, endpoint: u64) -> Option<FrameId> {
+    pub(crate) fn owner(&self, endpoint: u64) -> Option<ExecutionTarget> {
         self.ports.get(&endpoint).and_then(|port| port.owner)
     }
 
-    pub(crate) fn close_frame_ports(&mut self, frame: FrameId, deliveries: &mut Vec<Delivery>) {
+    pub(crate) fn close_target_ports(
+        &mut self,
+        frame: ExecutionTarget,
+        deliveries: &mut Vec<Delivery>,
+    ) {
         let owned: Vec<u64> = self
             .ports
             .iter()
@@ -725,8 +733,8 @@ impl Shared {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#disentangle
-    pub(crate) fn close_frame_ports(&mut self, frame: FrameId) {
-        self.ports.close_frame_ports(frame, &mut self.deliveries);
+    pub(crate) fn close_target_ports(&mut self, target: ExecutionTarget) {
+        self.ports.close_target_ports(target, &mut self.deliveries);
     }
 
     pub(crate) fn forget_endpoints(&mut self, endpoints: &[u64]) {
@@ -756,7 +764,7 @@ impl Shared {
                 FrameOrigin::Auxiliary { .. } => None,
             });
             self.forget_document(*child);
-            self.close_frame_ports(*child);
+            self.close_target_ports((*child).into());
             self.removed_frames.push((*child, container));
         }
     }
@@ -765,7 +773,7 @@ impl Shared {
         self.detach_child_frames(frame);
         self.tree.remove(frame);
         self.forget_document(frame);
-        self.close_frame_ports(frame);
+        self.close_target_ports(frame.into());
         self.removed_frames.push((frame, Some(container)));
     }
 
@@ -776,7 +784,7 @@ impl Shared {
         self.detach_child_frames(frame);
         self.tree.remove(frame);
         self.forget_document(frame);
-        self.close_frame_ports(frame);
+        self.close_target_ports(frame.into());
         self.removed_frames.push((frame, None));
     }
 

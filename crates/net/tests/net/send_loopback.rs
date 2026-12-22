@@ -216,6 +216,50 @@ async fn timeout_per_call_bounds_a_single_slow_hop() {
     server.assert_clean();
 }
 
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
+#[tokio::test]
+async fn a_download_reads_its_body_past_the_fetch_deadline() {
+    let per_call = Duration::from_millis(200);
+    let read = async |lift: bool| {
+        let server = TestServer::start(move |connection| {
+            connection.read_request();
+            connection
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhe")
+                .expect("first half");
+            std::thread::sleep(per_call * 2);
+            let _peer_may_be_gone = connection.write_all(b"ad");
+        });
+        let mut body = Agent::new(
+            AgentOptions {
+                timeout_per_call: Some(per_call),
+                ..AgentOptions::default()
+            },
+            &NativeOptions::default(),
+        )
+        .send(loopback_request(Method::GET, server.url("/slow")))
+        .await
+        .expect("head")
+        .into_body()
+        .await;
+        if lift {
+            body.lift_deadline();
+        }
+        let mut read = Vec::new();
+        loop {
+            match body.read_chunk().await {
+                Ok(Some(chunk)) => read.extend_from_slice(&chunk),
+                Ok(None) => return Ok(read),
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    assert!(matches!(
+        read(false).await,
+        Err(NetError::Transport(TransportError::Timeout(_)))
+    ));
+    assert_eq!(read(true).await.expect("download"), b"head");
+}
+
 #[tokio::test]
 async fn response_bodies_stream_and_drop_cancels_the_socket() {
     let first_chunk_delivered = Arc::new(AtomicBool::new(false));
@@ -449,11 +493,11 @@ async fn redirect_gate_can_refuse_the_next_hop() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut request = loopback_request(Method::GET, server.url("/start"));
     let seen_gate = Arc::clone(&seen);
-    request.on_redirect = Some(Arc::new(move |next, redirects, hop_status| {
+    request.on_redirect = Some(Arc::new(move |next, redirects| {
         seen_gate
             .lock()
             .expect("gate log")
-            .push((next.path().to_owned(), redirects, hop_status));
+            .push((next.path().to_owned(), redirects));
         net::RedirectDecision::Block { url: next.clone() }
     }));
     let error = default_agent()
@@ -466,7 +510,7 @@ async fn redirect_gate_can_refuse_the_next_hop() {
     ));
     assert_eq!(
         seen.lock().expect("gate log").as_slice(),
-        &[("/landed".to_owned(), 1, 302)]
+        &[("/landed".to_owned(), 1)]
     );
     assert_eq!(server.requests().len(), 1);
     server.assert_clean();

@@ -231,7 +231,7 @@ struct SpawnedRenderer {
     reader: Box<dyn AsyncRead + Send + Unpin>,
     writer: Box<dyn AsyncWrite + Send + Unpin>,
     #[cfg(windows)]
-    job: Option<crate::child::sandbox::ProcessJob>,
+    job: Option<crate::native::child::sandbox::ProcessJob>,
 }
 
 #[cfg(unix)]
@@ -263,8 +263,9 @@ fn spawn_transport(options: &ProcessCarrierOptions) -> io::Result<SpawnedRendere
     let job = match child
         .raw_handle()
         .ok_or_else(|| io::Error::other("renderer process handle missing"))
-        .and_then(|handle| crate::child::sandbox::ProcessJob::assign(handle, options.sandbox))
-    {
+        .and_then(|handle| {
+            crate::native::child::sandbox::ProcessJob::assign(handle, options.sandbox)
+        }) {
         Ok(job) => Some(job),
         Err(error) => {
             let _ = child.start_kill();
@@ -325,7 +326,7 @@ async fn child_task(
     mut child: Child,
     mut kill: watch::Receiver<bool>,
     broken: watch::Sender<bool>,
-    #[cfg(windows)] _job: Option<crate::child::sandbox::ProcessJob>,
+    #[cfg(windows)] _job: Option<crate::native::child::sandbox::ProcessJob>,
 ) {
     let mut broken_rx = broken.subscribe();
     let status = tokio::select! {

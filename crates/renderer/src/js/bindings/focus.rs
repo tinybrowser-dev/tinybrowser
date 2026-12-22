@@ -948,9 +948,7 @@ fn download_hyperlink(world: &World, spec: &str, filename: String) -> bool {
     let Ok(url) = world.main_base_url().join(spec) else {
         return true;
     };
-    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — the UA may ignore the attribute; Chromium follows cross-origin links instead, and so does tinybrowser.
-    let eligible = url.scheme() == "data" || (doc.origin.is_tuple() && url.origin() == doc.origin);
-    if !eligible {
+    if !crate::protocol::HyperlinkDownload::allows(&doc.origin, &url) {
         return false;
     }
     let filename = Some(filename).filter(|name| !name.trim().is_empty());
@@ -958,7 +956,7 @@ fn download_hyperlink(world: &World, spec: &str, filename: String) -> bool {
         .outbox
         .borrow_mut()
         .push_back(crate::js::world::RealmRequest::Browser(
-            crate::protocol::BrowserEvent::Download(crate::protocol::DownloadRequest::Hyperlink {
+            crate::protocol::BrowserEvent::Download(crate::protocol::HyperlinkDownload {
                 url: url.to_string(),
                 filename,
             }),

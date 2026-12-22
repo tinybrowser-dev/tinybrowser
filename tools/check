@@ -255,17 +255,12 @@ run_buffer_source_guard() {
 run_runtime_guard() {
   local status=0 file
   while IFS= read -r -d '' file; do
-    case "$file" in
-      crates/browser/src/link/process.rs|crates/browser/src/child/*|crates/browser/src/profile/save.rs)
-        continue
-        ;;
-    esac
     if grep -nE '\btokio::(spawn|time)\b|\btokio::task::spawn_blocking\b|\bJoinSet\b' "$file"; then
       status=1
     fi
   done < <(find crates/browser/src -name '*.rs' -print0)
   if [[ "$status" -ne 0 ]]; then
-    echo "runtime: manager code spawns and waits through crates/rt; only the native process carrier (link/process.rs, child/, profile/save.rs) may name tokio tasks or time" >&2
+    echo "runtime: crates/browser spawns and waits through crates/rt; it may not name tokio tasks or time" >&2
   fi
   return "$status"
 }

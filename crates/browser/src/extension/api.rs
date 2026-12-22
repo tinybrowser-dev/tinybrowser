@@ -41,6 +41,7 @@ use crate::actor::TabId;
 use crate::browser::{TabChange, TabRegistry, TabSnapshot};
 use crate::profile::store::ProfileStorage;
 use crate::storage::CookieStores;
+use crate::window::WindowId;
 use crate::wire::RendererAssignmentId;
 
 // https://developer.chrome.com/docs/extensions/reference/api/storage#property-local-QUOTA_BYTES
@@ -440,6 +441,24 @@ impl ExtensionApi {
                     window_id: *window_id,
                     is_window_closing: *is_window_closing,
                 }),
+                TabChange::Detached {
+                    tab_id,
+                    old_window_id,
+                    old_position,
+                } => ExtensionApiEvent::Tabs(TabsApiEvent::Detached {
+                    tab_id: tab_id.to_wire(),
+                    old_window_id: *old_window_id,
+                    old_position: *old_position,
+                }),
+                TabChange::Attached {
+                    tab_id,
+                    new_window_id,
+                    new_position,
+                } => ExtensionApiEvent::Tabs(TabsApiEvent::Attached {
+                    tab_id: tab_id.to_wire(),
+                    new_window_id: *new_window_id,
+                    new_position: *new_position,
+                }),
                 TabChange::Activated { tab } => {
                     let tab = self.tab_view(installed.id, tab);
                     ExtensionApiEvent::Tabs(TabsApiEvent::Activated {
@@ -455,7 +474,10 @@ impl ExtensionApi {
             TabChange::Removed { tab_id, .. } => {
                 self.active_tabs.lock().retain(|(_, tab), _| tab != tab_id);
             }
-            TabChange::Created { .. } | TabChange::Activated { .. } => {}
+            TabChange::Created { .. }
+            | TabChange::Activated { .. }
+            | TabChange::Detached { .. }
+            | TabChange::Attached { .. } => {}
         }
     }
 
@@ -1652,7 +1674,10 @@ impl ExtensionApi {
         let Some(window_id) = window_id else {
             return ExtensionApiReply::Value(StructuredValue::Null);
         };
-        match self.tabs.move_tabs(&ids, window_id, properties.index) {
+        match self
+            .tabs
+            .move_tabs(&ids, WindowId::from_wire(window_id), properties.index)
+        {
             Ok(snapshots) => {
                 let views: Vec<StructuredValue> = snapshots
                     .iter()
@@ -3665,7 +3690,11 @@ impl ExtensionApi {
             }
             TabGroupsApiCall::Move { group_id, mov } => {
                 if let Some(window_id) = mov.window_id
-                    && self.tabs.window_context(window_id).is_none()
+                    && self
+                        .tabs
+                        .windows()
+                        .state(WindowId::from_wire(window_id))
+                        .is_none()
                 {
                     return ExtensionApiReply::error(format!("No window with id: {window_id}."));
                 }

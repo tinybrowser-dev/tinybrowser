@@ -507,7 +507,7 @@ impl<'js> rquickjs::FromJs<'js> for WebIdlCodeUnits {
 
 impl<'js> rquickjs::FromJs<'js> for WebIdlUnsignedLong {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let pristine = world(ctx)?.borrow().pristine_number.clone();
+        let pristine = world(ctx)?.borrow().handles.pristine_number.clone();
         if let Some(pristine) = pristine {
             let to_number: Function = pristine.restore(ctx)?;
             let number: f64 = to_number.call((value.clone(),))?;
@@ -618,6 +618,7 @@ fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -
                 let Some(ports) = messaging::accept_worker_transfer(&ctx, &payload, ports) else {
                     return;
                 };
+                let worker = crate::worker::WorkerId::new(id);
                 let world = post_world.borrow();
                 let message = world.take_serialized_message(payload, ports);
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
@@ -627,15 +628,16 @@ fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -
                     for endpoint in &message.ports {
                         shared
                             .ports
-                            .route(*endpoint, crate::protocol::FrameId::worker(id));
+                            .route(*endpoint, crate::protocol::ExecutionTarget::Worker(worker));
                     }
                 }
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
                 let endpoints = message.ports.clone();
-                if !world.runtime.worker_dir.send(
-                    crate::worker::WorkerId::new(id),
-                    crate::worker::WorkerCommand::Post { message },
-                ) {
+                if !world
+                    .runtime
+                    .worker_dir
+                    .send(worker, crate::worker::WorkerCommand::Post { message })
+                {
                     world.shared().lock().forget_endpoints(&endpoints);
                 }
             },
@@ -699,10 +701,10 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                     None => net::SameSiteCookiePolicy::NoneOnly,
                 };
                 let id = current.runtime.next_worker_id();
-                let (frame, shared) = (current.frame(), current.shared());
+                let (target, shared) = (current.target(), current.shared());
                 if worker_script_blocked(&current, id, &parsed) {
                     let (page_endpoint, worker_endpoint) =
-                        shared.lock().ports.new_pair(frame);
+                        shared.lock().ports.new_pair(target);
                     shared.lock().forget_endpoints(&[worker_endpoint]);
                     return Ok(vec![
                         crate::js::js_number(id.get()),
@@ -722,9 +724,9 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                         same_site_cookies,
                     },
                 );
-                let (page_endpoint, worker_endpoint) = shared.lock().ports.new_pair(frame);
+                let (page_endpoint, worker_endpoint) = shared.lock().ports.new_pair(target);
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-                if !shared.lock().ports.detach(worker_endpoint, frame) {
+                if !shared.lock().ports.detach(worker_endpoint, target) {
                     return Err(Exception::throw_type(&ctx, "Cannot transfer MessagePort"));
                 }
                 current.runtime.push_worker_request_waking(
@@ -980,7 +982,6 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbFullyActive", 0, wrap_fully_active),
             ("__tbEmulation", 0, wrap_emulation),
             ("__tbMatchMedia", 1, wrap_match_media),
-            ("__tbMatchMediaFeature", 2, wrap_match_media_feature),
             ("__tbMaxTouchPoints", 0, wrap_max_touch_points),
             ("__tb_deliver_mutations", 0, wrap_deliver_mutations),
             ("__tb_viewport_size", 0, wrap_viewport_size),
@@ -1217,25 +1218,6 @@ fn match_media(ctx: Ctx<'_>, query: String) -> bool {
     blitz_dom::parse_media_query(&query).matches(&mut parsed.document.base)
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
-// https://drafts.csswg.org/mediaqueries-5/#evaluating
-fn match_media_feature(ctx: Ctx<'_>, name: String, value: String) -> Result<Value<'_>> {
-    let matched = world(&ctx)?
-        .borrow()
-        .runtime
-        .emulation
-        .borrow()
-        .match_media_feature(&name, &value);
-    Ok(match matched {
-        None => Value::new_undefined(ctx.clone()),
-        Some(crate::protocol::MediaMatch::Matched) => Value::new_bool(ctx.clone(), true),
-        Some(crate::protocol::MediaMatch::Unmatched) => Value::new_bool(ctx.clone(), false),
-        Some(crate::protocol::MediaMatch::Unknown) => {
-            rquickjs::String::from_str(ctx.clone(), "unknown")?.into_value()
-        }
-    })
-}
-
 // https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
 // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-max-touch-points
 fn max_touch_points(ctx: Ctx<'_>) -> f64 {
@@ -1386,19 +1368,19 @@ fn capture_host_primitives<'js>(
     let weak_ref_prototype: Object = weak_ref.get("prototype")?;
     let weak_ref_deref: Function = weak_ref_prototype.get("deref")?;
     let mut world = world.borrow_mut();
-    world.weak_references = Some(WeakReferences {
+    world.handles.weak_references = Some(WeakReferences {
         constructor: Persistent::save(ctx, weak_ref),
         deref: Persistent::save(ctx, weak_ref_deref),
     });
-    world.pristine_number = Some(Persistent::save(ctx, number));
-    world.pristine_boolean = Some(Persistent::save(ctx, boolean));
-    world.pristine_eval_error = Some(Persistent::save(ctx, eval_error));
-    world.pristine_reflect_set = Some(Persistent::save(ctx, reflect_set));
-    world.pristine_queue_microtask = globals
+    world.handles.pristine_number = Some(Persistent::save(ctx, number));
+    world.handles.pristine_boolean = Some(Persistent::save(ctx, boolean));
+    world.handles.pristine_eval_error = Some(Persistent::save(ctx, eval_error));
+    world.handles.pristine_reflect_set = Some(Persistent::save(ctx, reflect_set));
+    world.handles.pristine_queue_microtask = globals
         .get::<_, Function>("queueMicrotask")
         .ok()
         .map(|queue| Persistent::save(ctx, queue));
-    world.deliver_mutations_fn = Some(Persistent::save(ctx, deliver));
+    world.handles.deliver_mutations_fn = Some(Persistent::save(ctx, deliver));
     Ok(())
 }
 
@@ -1845,6 +1827,7 @@ pub(super) fn html_element_interface(local: &str) -> &'static str {
 pub(super) fn make_weak<'js>(ctx: &Ctx<'js>, target: Value<'js>) -> Result<Value<'js>> {
     let ctor = world(ctx)?
         .borrow()
+        .handles
         .weak_references
         .as_ref()
         .ok_or_else(|| Exception::throw_internal(ctx, "weak references are not initialized"))?
@@ -1864,6 +1847,7 @@ pub(super) fn deref_weak<'js>(
         .ok_or_else(|| Exception::throw_type(ctx, "weak wrapper"))?;
     let deref = world(ctx)?
         .borrow()
+        .handles
         .weak_references
         .as_ref()
         .ok_or_else(|| Exception::throw_internal(ctx, "weak references are not initialized"))?
@@ -3309,12 +3293,35 @@ mod realm_tests {
                 },
             )
             .expect("render");
+        let mouse = || "mouse".to_owned();
         engine
-            .execute_remote_in(
+            .dispatch_input(
                 FrameId::MAIN,
-                crate::ScriptSource::BrowserStrict(
-                    r#"(function(){const source = {"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"}};return host.__tbWebDriverActionTick([{"source":source,"item":{"type":"pointerMove","origin":"viewport","x":20,"y":20}},{"source":source,"item":{"type":"pointerDown","button":0}},{"source":source,"item":{"type":"pointerUp","button":0}}], null);})()"#,
-                ),
+                &[
+                    crate::InputEvent::PointerMove {
+                        id: mouse(),
+                        pointer_type: Some(mouse()),
+                        x: 20.0,
+                        y: 20.0,
+                        props: crate::PointerActionProps::default(),
+                    },
+                    crate::InputEvent::PointerDown {
+                        id: mouse(),
+                        pointer_type: Some(mouse()),
+                        button: 0,
+                        at: None,
+                        click_count: None,
+                        props: crate::PointerActionProps::default(),
+                    },
+                    crate::InputEvent::PointerUp {
+                        id: mouse(),
+                        pointer_type: Some(mouse()),
+                        button: 0,
+                        at: None,
+                        click_count: None,
+                        props: crate::PointerActionProps::default(),
+                    },
+                ],
                 None,
             )
             .expect("input");
@@ -3625,7 +3632,6 @@ crate::js::host_fn::host_fn!(wrap_navigator_platform = navigator_platform(ctx) -
 crate::js::host_fn::host_fn!(wrap_emulation = emulation(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_fully_active = fully_active(ctx) -> try bool);
 crate::js::host_fn::host_fn!(wrap_match_media = match_media(ctx, query: String) -> bool);
-crate::js::host_fn::host_fn!(wrap_match_media_feature = match_media_feature(ctx, name: String, value: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_max_touch_points = max_touch_points(ctx) -> f64);
 crate::js::host_fn::host_fn!(wrap_viewport_size = viewport_size(ctx) -> Vec<f64>);
 crate::js::host_fn::host_fn!(wrap_device_pixel_ratio = device_pixel_ratio(ctx) -> f64);

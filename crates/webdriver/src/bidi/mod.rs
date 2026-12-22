@@ -22,9 +22,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use browser::{
-    AutomationSession, BrowserHandle, BrowserLifecycleEvent, FrameId, FrameInfo, NetworkEvent,
-    NetworkRequestId, PromptEvent, SameDocumentKind, TabEvent, TabHandle, TabId, UserContextId,
-    now_millis,
+    AutomationSession, BrowserHandle, BrowserLifecycleEvent, Download, DownloadEvent,
+    DownloadOutcome, FrameId, FrameInfo, NavigationId, NetworkEvent, NetworkRequestId, PromptEvent,
+    SameDocumentKind, TabEvent, TabHandle, TabId, UserContextId, now_millis,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -296,18 +296,18 @@ pub(crate) struct BufferedLogEntry {
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-id
 #[derive(Default)]
 pub(crate) struct Navigations {
-    requested: HashMap<(TabId, FrameId), VecDeque<PendingNavigation>>,
     started: HashMap<(TabId, FrameId), PendingNavigation>,
     loading: HashMap<(TabId, FrameId), PendingNavigation>,
     failed: HashMap<(TabId, FrameId), PendingNavigation>,
-    waiters: HashMap<String, NavigationWaiter>,
-    // https://w3c.github.io/webdriver-bidi/#download-id-map
-    downloads: HashMap<browser::DownloadId, DownloadIds>,
+    waiters: HashMap<NavigationId, NavigationWaiter>,
 }
 
 pub(crate) struct NavigationWaiter {
     sender: oneshot::Sender<NavigationEnd>,
     condition: WaitCondition,
+    key: (TabId, FrameId),
+    url: String,
+    started: bool,
 }
 
 // https://w3c.github.io/webdriver-bidi/#await-a-navigation
@@ -342,16 +342,8 @@ impl Resume {
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#download-id-map
-#[derive(Clone)]
-pub(crate) struct DownloadIds {
-    download: String,
-    navigation: Option<String>,
-    key: (TabId, FrameId),
-}
-
 pub(crate) struct PendingNavigation {
-    id: String,
+    id: NavigationId,
     url: String,
 }
 
@@ -383,7 +375,7 @@ pub(crate) enum NavigationEnd {
 
 pub(crate) struct EndedNavigation {
     frame: FrameId,
-    id: String,
+    id: NavigationId,
     url: String,
     outcome: NavigationOutcome,
     resume: Option<Resume>,
@@ -397,69 +389,63 @@ impl Navigations {
         frame: FrameId,
         url: &str,
         condition: WaitCondition,
-    ) -> (String, oneshot::Receiver<NavigationEnd>) {
-        let id = new_navigation_id();
-        self.requested
-            .entry((tab, frame))
-            .or_default()
-            .push_back(PendingNavigation {
-                id: id.clone(),
-                url: url.to_owned(),
-            });
+    ) -> (NavigationId, oneshot::Receiver<NavigationEnd>) {
+        let id = NavigationId::mint();
         let (tx, rx) = oneshot::channel();
         self.waiters.insert(
-            id.clone(),
+            id,
             NavigationWaiter {
                 sender: tx,
                 condition,
+                key: (tab, frame),
+                url: url.to_owned(),
+                started: false,
             },
         );
         (id, rx)
     }
 
-    pub(crate) fn finish_command(&mut self, id: &str) {
-        self.waiters.remove(id);
+    // https://w3c.github.io/webdriver-bidi/#module-browsingContext
+    pub(crate) fn forget(&mut self, id: NavigationId) {
+        self.waiters.remove(&id);
     }
 
     // https://w3c.github.io/webdriver-bidi/#await-a-navigation
-    fn resume(&mut self, id: &str, reached: WaitCondition, end: NavigationEnd) -> Option<Resume> {
-        if self.waiters.get(id)?.condition > reached {
+    fn resume(
+        &mut self,
+        id: NavigationId,
+        reached: WaitCondition,
+        end: NavigationEnd,
+    ) -> Option<Resume> {
+        if self.waiters.get(&id)?.condition > reached {
             return None;
         }
-        let waiter = self.waiters.remove(id)?;
+        let waiter = self.waiters.remove(&id)?;
         Some(Resume {
             sender: waiter.sender,
             end,
         })
     }
 
-    // https://w3c.github.io/webdriver-bidi/#module-browsingContext
-    pub(crate) fn forget_request(&mut self, id: &str) {
-        self.waiters.remove(id);
-        for queue in self.requested.values_mut() {
-            queue.retain(|nav| nav.id != id);
-        }
-        self.requested.retain(|_, queue| !queue.is_empty());
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-    fn take_requested(&mut self, key: (TabId, FrameId), url: &str) -> Option<String> {
-        let queue = self.requested.get_mut(&key)?;
-        let index = queue.iter().position(|nav| nav.url == url)?;
-        let nav = queue.remove(index)?;
-        if queue.is_empty() {
-            self.requested.remove(&key);
-        }
-        Some(nav.id)
+    fn unstarted(&self, key: (TabId, FrameId)) -> impl Iterator<Item = NavigationId> + '_ {
+        self.waiters
+            .iter()
+            .filter(move |(_, waiter)| waiter.key == key && !waiter.started)
+            .map(|(id, _)| *id)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-    fn start(&mut self, key: (TabId, FrameId), url: &str) -> (String, Vec<EndedNavigation>) {
+    fn start(
+        &mut self,
+        key: (TabId, FrameId),
+        id: NavigationId,
+        url: &str,
+    ) -> Vec<EndedNavigation> {
         self.failed.remove(&key);
-        let id = self
-            .take_requested(key, url)
-            .unwrap_or_else(new_navigation_id);
+        if let Some(waiter) = self.waiters.get_mut(&id) {
+            waiter.started = true;
+        }
         let mut aborted = Vec::new();
         if let Some(nav) = self.started.remove(&key) {
             aborted.push(self.end(key.1, nav, NavigationOutcome::Failed));
@@ -470,11 +456,11 @@ impl Navigations {
         self.started.insert(
             key,
             PendingNavigation {
-                id: id.clone(),
+                id,
                 url: url.to_owned(),
             },
         );
-        (id, aborted)
+        aborted
     }
 
     fn end(
@@ -489,7 +475,7 @@ impl Navigations {
             },
             NavigationOutcome::Failed => NavigationEnd::Failed,
         };
-        let resume = self.resume(&nav.id, WaitCondition::Complete, end);
+        let resume = self.resume(nav.id, WaitCondition::Complete, end);
         EndedNavigation {
             frame,
             id: nav.id,
@@ -505,17 +491,7 @@ impl Navigations {
         mut matches: impl FnMut((TabId, FrameId)) -> bool,
     ) -> Vec<EndedNavigation> {
         let mut pending = Vec::new();
-        // https://w3c.github.io/webdriver-bidi/#download-id-map — a download whose browsing context is gone has no end event to wait for.
-        self.downloads.retain(|_, ids| !matches(ids.key));
-        let failed: Vec<_> = self
-            .failed
-            .keys()
-            .copied()
-            .filter(|key| matches(*key))
-            .collect();
-        for key in failed {
-            self.failed.remove(&key);
-        }
+        self.failed.retain(|key, _| !matches(*key));
         for (map, outcome) in [
             (&mut self.started, NavigationOutcome::Failed),
             (&mut self.loading, NavigationOutcome::Aborted),
@@ -527,21 +503,23 @@ impl Navigations {
                 }
             }
         }
-        let keys: Vec<_> = self
-            .requested
-            .keys()
-            .copied()
-            .filter(|key| matches(*key))
+        let mut unstarted: Vec<_> = self
+            .waiters
+            .iter()
+            .filter(|(_, waiter)| !waiter.started && matches(waiter.key))
+            .map(|(id, waiter)| {
+                (
+                    waiter.key.1,
+                    PendingNavigation {
+                        id: *id,
+                        url: waiter.url.clone(),
+                    },
+                    NavigationOutcome::Failed,
+                )
+            })
             .collect();
-        for key in keys {
-            if let Some(queue) = self.requested.remove(&key) {
-                pending.extend(
-                    queue
-                        .into_iter()
-                        .map(|nav| (key.1, nav, NavigationOutcome::Failed)),
-                );
-            }
-        }
+        unstarted.sort_by_key(|(_, nav, _)| nav.id);
+        pending.extend(unstarted);
         pending
             .into_iter()
             .map(|(frame, nav, outcome)| self.end(frame, nav, outcome))
@@ -552,15 +530,15 @@ impl Navigations {
     fn commit(
         &mut self,
         key: (TabId, FrameId),
-    ) -> (Option<String>, Option<Resume>, Vec<EndedNavigation>) {
+    ) -> (Option<NavigationId>, Option<Resume>, Vec<EndedNavigation>) {
         let nav = self
             .started
             .remove(&key)
             .or_else(|| self.failed.remove(&key));
-        let id = nav.as_ref().map(|nav| nav.id.clone());
+        let id = nav.as_ref().map(|nav| nav.id);
         let resume = if let Some(nav) = nav {
             let resume = self.resume(
-                &nav.id,
+                nav.id,
                 WaitCondition::Committed,
                 NavigationEnd::Committed {
                     url: nav.url.clone(),
@@ -582,12 +560,16 @@ impl Navigations {
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-domContentLoaded
-    fn loading(&mut self, key: (TabId, FrameId), url: &str) -> (Option<String>, Option<Resume>) {
-        let Some(id) = self.loading.get(&key).map(|nav| nav.id.clone()) else {
+    fn loading(
+        &mut self,
+        key: (TabId, FrameId),
+        url: &str,
+    ) -> (Option<NavigationId>, Option<Resume>) {
+        let Some(id) = self.loading.get(&key).map(|nav| nav.id) else {
             return (None, None);
         };
         let resume = self.resume(
-            &id,
+            id,
             WaitCondition::Interactive,
             NavigationEnd::DomContentLoaded {
                 url: url.to_owned(),
@@ -597,12 +579,16 @@ impl Navigations {
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-load
-    fn loaded(&mut self, key: (TabId, FrameId), url: &str) -> (Option<String>, Option<Resume>) {
+    fn loaded(
+        &mut self,
+        key: (TabId, FrameId),
+        url: &str,
+    ) -> (Option<NavigationId>, Option<Resume>) {
         let Some(nav) = self.loading.remove(&key) else {
             return (None, None);
         };
         let resume = self.resume(
-            &nav.id,
+            nav.id,
             WaitCondition::Complete,
             NavigationEnd::Loaded {
                 url: url.to_owned(),
@@ -612,98 +598,73 @@ impl Navigations {
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
-    fn same_document(&mut self, key: (TabId, FrameId), url: &str) -> (String, Option<Resume>) {
-        let id = self
-            .take_requested(key, url)
-            .unwrap_or_else(new_navigation_id);
-        let resume = self.resume(
-            &id,
+    fn same_document(&mut self, id: NavigationId, url: &str) -> Option<Resume> {
+        self.resume(
+            id,
             WaitCondition::Complete,
             NavigationEnd::FragmentNavigated {
                 url: url.to_owned(),
             },
-        );
-        (id, resume)
+        )
     }
 
     // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
-    fn for_request(&self, key: (TabId, FrameId)) -> Option<String> {
+    fn for_request(&self, key: (TabId, FrameId)) -> Option<NavigationId> {
         self.started
             .get(&key)
-            .map(|nav| nav.id.clone())
-            .or_else(|| {
-                self.requested
-                    .get(&key)
-                    .and_then(|queue| queue.back())
-                    .map(|nav| nav.id.clone())
-            })
-            .or_else(|| self.loading.get(&key).map(|nav| nav.id.clone()))
+            .map(|nav| nav.id)
+            .or_else(|| self.unstarted(key).max())
+            .or_else(|| self.loading.get(&key).map(|nav| nav.id))
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
-    fn download_will_begin(
+    fn became_download(
         &mut self,
         key: (TabId, FrameId),
-        download: browser::DownloadId,
+        navigation: NavigationId,
         url: &str,
-        navigation: bool,
-    ) -> (DownloadIds, Option<Resume>) {
-        let nav = if navigation {
-            self.started.remove(&key)
-        } else {
-            None
-        };
-        let resume = nav.as_ref().and_then(|nav| {
-            self.resume(
-                &nav.id,
-                WaitCondition::Complete,
-                NavigationEnd::DownloadStarted {
-                    url: url.to_owned(),
-                },
-            )
-        });
-        let ids = DownloadIds {
-            download: new_navigation_id(),
-            navigation: nav.map(|nav| nav.id),
-            key,
-        };
-        self.downloads.insert(download, ids.clone());
-        (ids, resume)
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-end
-    fn download_end(&mut self, download: browser::DownloadId) -> Option<DownloadIds> {
-        self.downloads.remove(&download)
+    ) -> Option<Resume> {
+        if self
+            .started
+            .get(&key)
+            .is_some_and(|nav| nav.id == navigation)
+        {
+            self.started.remove(&key);
+        }
+        self.resume(
+            navigation,
+            WaitCondition::Complete,
+            NavigationEnd::DownloadStarted {
+                url: url.to_owned(),
+            },
+        )
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
-    fn fail(&mut self, key: (TabId, FrameId)) -> (Option<String>, Option<String>, Option<Resume>) {
+    fn fail(
+        &mut self,
+        key: (TabId, FrameId),
+    ) -> (Option<NavigationId>, Option<String>, Option<Resume>) {
         let (nav, url) = if let Some(nav) = self.started.remove(&key) {
             let url = Some(nav.url.clone());
             (Some(nav), url)
         } else {
-            let (nav, empty) = if let Some(queue) = self.requested.get_mut(&key) {
-                (queue.pop_front(), queue.is_empty())
-            } else {
-                (None, false)
-            };
-            if empty {
-                self.requested.remove(&key);
-            }
+            let nav = self.unstarted(key).min().and_then(|id| {
+                self.waiters.get(&id).map(|waiter| PendingNavigation {
+                    id,
+                    url: waiter.url.clone(),
+                })
+            });
             (nav, None)
         };
         let Some(nav) = nav else {
             return (None, url, None);
         };
-        let id = nav.id.clone();
-        let resume = self.resume(&id, WaitCondition::Complete, NavigationEnd::Failed);
+        let id = nav.id;
+        let resume = self.resume(id, WaitCondition::Complete, NavigationEnd::Failed);
         self.failed.insert(key, nav);
         (Some(id), url, resume)
     }
-}
-
-fn new_navigation_id() -> String {
-    browser::NavigationId::mint().to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -743,8 +704,6 @@ pub(crate) struct BidiState {
     pub(crate) realms: Arc<Mutex<realm::RealmRegistry>>,
     pub(crate) log_buffer: Arc<Mutex<VecDeque<BufferedLogEntry>>>,
     pub(crate) data_collectors: Arc<Mutex<HashMap<String, DataCollector>>>,
-    pub(crate) client_windows: SyncMutex<browser_mod::ClientWindows>,
-    pub(crate) client_window_transition: Mutex<()>,
     pub(crate) extension_sources: Arc<dyn crate::core::ExtensionSources>,
 }
 
@@ -866,7 +825,7 @@ impl BidiState {
             self.attaching_tabs.lock().remove(&tab_id);
             return;
         };
-        let Ok(rx) = tab.subscribe() else {
+        let Ok(subscription) = tab.subscribe_with_backlog() else {
             self.attaching_tabs.lock().remove(&tab_id);
             return;
         };
@@ -875,10 +834,13 @@ impl BidiState {
         self.attaching_tabs.lock().remove(&tab_id);
         let state = Arc::clone(self);
         self.pending_tasks.lock().push(Box::pin(async move {
+            let Ok(rx) = subscription.await else {
+                state.attached_tabs.lock().remove(&tab_id);
+                return;
+            };
             if attach == TabAttach::Existing {
                 realm::register_existing(&state, &tab).await;
             }
-            let _ = tab.release_held_bindings().await;
             forward_tab_events(&state, tab_id, tab, rx, cancel_rx).await;
             state.attached_tabs.lock().remove(&tab_id);
         }));
@@ -969,15 +931,18 @@ fn lifecycle_task(
             match event {
                 BrowserLifecycleEvent::TabCreated {
                     tab,
+                    window,
                     user_context,
                     original_opener,
                     ..
                 } => {
                     state.attach_tab(tab, TabAttach::Created);
+                    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state — a tab that a page opens in front hides the page that opened it.
+                    state.browser.sync_page_states().await;
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextCreated
                     let root = blank_root();
                     let info = browsing_context::navigable_info(
-                        tab,
+                        (tab, window),
                         &user_context,
                         original_opener,
                         &root,
@@ -996,6 +961,7 @@ fn lifecycle_task(
                 }
                 BrowserLifecycleEvent::TabClosed {
                     tab,
+                    window,
                     user_context,
                     original_opener,
                     frames,
@@ -1009,7 +975,6 @@ fn lifecycle_task(
                     )
                     .await;
                     realm::on_tab_closed(&state, tab, &user_context).await;
-                    state.client_windows.lock().remove(tab);
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
                     let fallback = blank_root();
                     let root = frames
@@ -1017,7 +982,7 @@ fn lifecycle_task(
                         .find(|f| f.id == FrameId::MAIN)
                         .unwrap_or(&fallback);
                     let info = browsing_context::navigable_info(
-                        tab,
+                        (tab, window),
                         &user_context,
                         original_opener,
                         root,
@@ -1035,7 +1000,7 @@ fn lifecycle_task(
                     if let Some(cancel) = state.attached_tabs.lock().remove(&tab) {
                         let _ = cancel.send(());
                     }
-                    browser_mod::sync_page_focus(&state).await;
+                    state.browser.sync_page_states().await;
                 }
                 BrowserLifecycleEvent::RendererCrashed { .. }
                 | BrowserLifecycleEvent::RendererReloadedAfterCrash { .. } => {}
@@ -1053,6 +1018,23 @@ fn network_task(state: Arc<BidiState>, mut rx: broadcast::Receiver<NetworkEvent>
                     logging::warn!(
                         target: "webdriver::bidi",
                         "network broadcast lagged by {skipped} events"
+                    );
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+fn download_task(state: Arc<BidiState>, mut rx: broadcast::Receiver<DownloadEvent>) -> Task {
+    Box::pin(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => forward_download_event(&state, event).await,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    logging::warn!(
+                        target: "webdriver::bidi",
+                        "download broadcast lagged by {skipped} events"
                     );
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -1105,6 +1087,7 @@ impl Connection {
         let lifecycle_rx = automation.subscribe_lifecycle();
         let network_rx = automation.subscribe_network();
         let prompt_rx = automation.subscribe_prompts();
+        let download_rx = browser.subscribe_downloads();
         let extension_test_rx = browser.subscribe_extension_test_events();
         let standalone = initial_session.is_none();
         let state = Arc::new(BidiState {
@@ -1124,8 +1107,6 @@ impl Connection {
             realms: Arc::new(Mutex::new(realm::RealmRegistry::default())),
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             data_collectors: Arc::new(Mutex::new(HashMap::new())),
-            client_windows: SyncMutex::new(browser_mod::ClientWindows::default()),
-            client_window_transition: Mutex::new(()),
             extension_sources,
         });
         state.attach_all_existing_tabs();
@@ -1133,6 +1114,7 @@ impl Connection {
             lifecycle_task(Arc::clone(&state), lifecycle_rx),
             network_task(Arc::clone(&state), network_rx),
             prompt_task(Arc::clone(&state), prompt_rx),
+            download_task(Arc::clone(&state), download_rx),
             Box::pin(extension_test::forward(
                 Arc::clone(&state),
                 extension_test_rx,
@@ -1321,6 +1303,8 @@ enum NavStage {
 struct NavEvent<'a> {
     tab_id: TabId,
     frame: FrameId,
+    // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation
+    navigation: Option<NavigationId>,
     url: &'a str,
     timestamp: u64,
     stage: NavStage,
@@ -1333,8 +1317,8 @@ async fn emit_nav_event(state: &Arc<BidiState>, ev: NavEvent<'_>) {
         let mut navs = state.navigations.lock().await;
         match ev.stage {
             NavStage::Started => {
-                let (id, replaced) = navs.start(key, ev.url);
-                ended = replaced;
+                let id = ev.navigation.unwrap_or_else(NavigationId::mint);
+                ended = navs.start(key, id, ev.url);
                 (Some(id), ev.url.to_owned(), None)
             }
             NavStage::Committed => {
@@ -1351,7 +1335,8 @@ async fn emit_nav_event(state: &Arc<BidiState>, ev: NavEvent<'_>) {
                 (id, ev.url.to_owned(), resume)
             }
             NavStage::SameDocument => {
-                let (id, resume) = navs.same_document(key, ev.url);
+                let id = ev.navigation.unwrap_or_else(NavigationId::mint);
+                let resume = navs.same_document(id, ev.url);
                 (Some(id), ev.url.to_owned(), resume)
             }
             NavStage::Failed => {
@@ -1415,8 +1400,10 @@ async fn emit_nav_event(state: &Arc<BidiState>, ev: NavEvent<'_>) {
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation
-fn navigation_field(navigation: Option<String>) -> Nullable<bc::Navigation> {
-    navigation.map_or(Nullable::Null, |id| Nullable::Value(bc::Navigation(id)))
+fn navigation_field(navigation: Option<NavigationId>) -> Nullable<bc::Navigation> {
+    navigation.map_or(Nullable::Null, |id| {
+        Nullable::Value(bc::Navigation(id.to_string()))
+    })
 }
 
 // https://w3c.github.io/webdriver-bidi/#emit-a-context-created-event
@@ -1494,7 +1481,7 @@ pub(crate) async fn emit_navigation_ended(
     for nav in ended {
         let info = NavigationInfo {
             context: browsing_context_id(tab_id, nav.frame),
-            navigation: Nullable::Value(bc::Navigation(nav.id)),
+            navigation: Nullable::Value(bc::Navigation(nav.id.to_string())),
             timestamp: JsUint::saturating(timestamp),
             url: nav.url,
             user_context: user_context.map(user_context_id),
@@ -1619,6 +1606,10 @@ struct FrameLifecycle<'a> {
 
 // https://w3c.github.io/webdriver-bidi/#get-the-navigable-info
 async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) {
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed — a tab that closed already reported its whole frame tree.
+    let Some(window) = state.browser.window_of(info.tab_id) else {
+        return;
+    };
     let root = FrameInfo {
         id: info.frame,
         parent: Some(info.parent),
@@ -1633,7 +1624,7 @@ async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) 
         None => (&[][..], Some(0)),
     };
     let navigable = browsing_context::navigable_info(
-        info.tab_id,
+        (info.tab_id, window),
         info.user_context,
         None,
         &root,
@@ -1688,16 +1679,27 @@ async fn forward_nav_tab_event(
     event: TabEvent,
     ts: u64,
 ) {
+    let mut navigation = None;
     let (frame, url, nav_stage) = match event {
-        TabEvent::NavigationBegan { frame, url, .. } => (frame, url, NavStage::Started),
+        TabEvent::NavigationBegan {
+            navigation: id,
+            frame,
+            url,
+        } => {
+            navigation = Some(id);
+            (frame, url, NavStage::Started)
+        }
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — sent from the event's own URL, because the tab is busy running the new document's scripts until the mount ends.
         TabEvent::DocumentCommitted { url, .. } => (FrameId::MAIN, url, NavStage::Committed),
         TabEvent::SameDocumentNavigation {
+            navigation: id,
             frame,
             url,
             kind: SameDocumentKind::Fragment,
-            ..
-        } => (frame, url, NavStage::SameDocument),
+        } => {
+            navigation = Some(id);
+            (frame, url, NavStage::SameDocument)
+        }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application — HTML does not send historyUpdated for a same-document traversal, but WPT history_updated.py::test_history_back_forward, Chrome, and Firefox do.
         TabEvent::SameDocumentNavigation {
             frame,
@@ -1705,6 +1707,11 @@ async fn forward_nav_tab_event(
             kind: SameDocumentKind::HistoryUpdate | SameDocumentKind::Traversal,
             ..
         } => return emit_history_updated(state, tab_id, frame, &url, ts).await,
+        TabEvent::NavigationBecameDownload {
+            navigation: id,
+            frame,
+            url,
+        } => return forward_became_download(state, (tab_id, frame), id, &url).await,
         TabEvent::DomContentLoaded => (
             FrameId::MAIN,
             tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
@@ -1731,8 +1738,6 @@ async fn forward_nav_tab_event(
         | TabEvent::Binding { .. }
         | TabEvent::NavigationRequested { .. }
         | TabEvent::FileDialogOpened { .. }
-        | TabEvent::DownloadWillBegin(_)
-        | TabEvent::DownloadEnd(_)
         | TabEvent::WorkerStarted { .. }
         | TabEvent::WorkerOwnerAdded { .. }
         | TabEvent::WorkerStopped { .. }
@@ -1756,6 +1761,7 @@ async fn forward_nav_tab_event(
         NavEvent {
             tab_id,
             frame,
+            navigation,
             url: &url,
             timestamp: ts,
             stage: nav_stage,
@@ -1795,7 +1801,8 @@ async fn forward_tab_event(
         | TabEvent::NavigationFailed(_)
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FrameDomContentLoaded { .. }
-        | TabEvent::FrameLoad { .. }) => {
+        | TabEvent::FrameLoad { .. }
+        | TabEvent::NavigationBecameDownload { .. }) => {
             let committed = committed_frame(&event);
             forward_nav_tab_event(state, tab_id, tab, event, ts).await;
             if let Some(frame) = committed {
@@ -1851,15 +1858,11 @@ async fn forward_tab_event(
                 multiple,
             },
         ),
-        TabEvent::DownloadWillBegin(started) => {
-            forward_download_will_begin(state, tab_id, started, ts).await;
-        }
-        TabEvent::DownloadEnd(finished) => forward_download_end(state, tab_id, finished, ts).await,
         TabEvent::WorkerStarted { frame, start } => {
             realm::on_worker_started(state, tab, frame, start).await;
         }
-        TabEvent::WorkerOwnerAdded { worker, owner, .. } => {
-            realm::on_worker_owner_added(state, tab, worker, owner).await;
+        TabEvent::WorkerOwnerAdded { frame, worker, .. } => {
+            realm::on_worker_owner_added(state, tab, worker, frame).await;
         }
         TabEvent::WorkerStopped { worker, .. } => {
             realm::on_worker_stopped(state, tab, worker).await;
@@ -1886,84 +1889,115 @@ async fn forward_tab_event(
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
-async fn forward_download_will_begin(
+// https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
+async fn forward_became_download(
     state: &Arc<BidiState>,
-    tab_id: TabId,
-    started: browser::DownloadStarted,
-    timestamp: u64,
+    key: (TabId, FrameId),
+    navigation: NavigationId,
+    url: &str,
 ) {
-    let (ids, resume) = state.navigations.lock().await.download_will_begin(
-        (tab_id, started.frame),
-        started.download,
-        &started.url,
-        started.navigation,
-    );
-    state
-        .emit::<bc::DownloadWillBegin>(
-            Some(tab_id),
-            &bc::DownloadWillBeginParams {
-                download: bc::Download(ids.download),
-                suggested_filename: started.suggested_filename,
-                context: browsing_context_id(tab_id, started.frame),
-                navigation: navigation_field(ids.navigation),
-                timestamp: JsUint::saturating(timestamp),
-                url: started.url,
-                user_context: state.user_context_param(tab_id),
-            },
-        )
-        .await;
+    let resume = state
+        .navigations
+        .lock()
+        .await
+        .became_download(key, navigation, url);
     if let Some(resume) = resume {
         resume.send();
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
-async fn forward_download_end(
+async fn emit_moved_navigation_started(
     state: &Arc<BidiState>,
-    tab_id: TabId,
-    finished: browser::DownloadFinished,
-    timestamp: u64,
+    download: &Download,
+    timestamp: JsUint,
 ) {
-    let ids = state
-        .navigations
-        .lock()
-        .await
-        .download_end(finished.download);
-    let Some(ids) = ids else {
-        return;
-    };
-    let download = bc::Download(ids.download);
-    let context = browsing_context_id(tab_id, finished.frame);
-    let navigation = navigation_field(ids.navigation);
-    let timestamp = JsUint::saturating(timestamp);
-    let user_context = state.user_context_param(tab_id);
-    let params = match finished.outcome {
-        browser::DownloadOutcome::Complete { filepath } => {
-            bc::DownloadEndParams::DownloadCompleteParams(bc::DownloadCompleteParams {
-                status: bc::DownloadCompleteParamsStatus::Complete,
-                download,
-                filepath: filepath.map_or(Nullable::Null, Nullable::Value),
-                context,
-                navigation,
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    // https://github.com/GoogleChromeLabs/chromium-bidi/blob/main/src/bidiMapper/modules/context/BrowsingContextImpl.ts — the opener reports the navigation of a tab that was opened only for a download.
+    state
+        .emit_with_context::<bc::NavigationStarted>(
+            Some(download.tab),
+            Some(&download.user_context),
+            &NavigationInfo {
+                context: browsing_context_id(download.tab, download.frame),
+                navigation: navigation_field(download.navigation),
                 timestamp,
-                url: finished.url,
-                user_context,
-            })
+                url: download.url.clone(),
+                user_context: Some(user_context_id(&download.user_context)),
+            },
+        )
+        .await;
+}
+
+async fn forward_download_event(state: &Arc<BidiState>, event: DownloadEvent) {
+    let timestamp = JsUint::saturating(now_millis());
+    match event {
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
+        DownloadEvent::WillBegin {
+            download,
+            suggested_filename,
+        } => {
+            if download.opened_tab.is_some() {
+                emit_moved_navigation_started(state, &download, timestamp).await;
+            }
+            state
+                .emit_with_context::<bc::DownloadWillBegin>(
+                    Some(download.tab),
+                    Some(&download.user_context),
+                    &bc::DownloadWillBeginParams {
+                        download: bc::Download(download.id.to_string()),
+                        suggested_filename,
+                        context: browsing_context_id(download.tab, download.frame),
+                        navigation: navigation_field(download.navigation),
+                        timestamp,
+                        url: download.url.clone(),
+                        user_context: Some(user_context_id(&download.user_context)),
+                    },
+                )
+                .await;
         }
-        browser::DownloadOutcome::Canceled => {
-            bc::DownloadEndParams::DownloadCanceledParams(bc::DownloadCanceledParams {
-                status: bc::DownloadCanceledParamsStatus::Canceled,
-                download,
-                context,
-                navigation,
-                timestamp,
-                url: finished.url,
-                user_context,
-            })
+        DownloadEvent::Progress { .. } => {}
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
+        DownloadEvent::End {
+            download, outcome, ..
+        } => {
+            let id = bc::Download(download.id.to_string());
+            let context = browsing_context_id(download.tab, download.frame);
+            let navigation = navigation_field(download.navigation);
+            let user_context = Some(user_context_id(&download.user_context));
+            let params = match outcome {
+                DownloadOutcome::Complete { filepath } => {
+                    bc::DownloadEndParams::DownloadCompleteParams(bc::DownloadCompleteParams {
+                        status: bc::DownloadCompleteParamsStatus::Complete,
+                        download: id,
+                        filepath: Nullable::Value(filepath.to_string_lossy().into_owned()),
+                        context,
+                        navigation,
+                        timestamp,
+                        url: download.url.clone(),
+                        user_context,
+                    })
+                }
+                DownloadOutcome::Canceled => {
+                    bc::DownloadEndParams::DownloadCanceledParams(bc::DownloadCanceledParams {
+                        status: bc::DownloadCanceledParamsStatus::Canceled,
+                        download: id,
+                        context,
+                        navigation,
+                        timestamp,
+                        url: download.url.clone(),
+                        user_context,
+                    })
+                }
+            };
+            state
+                .emit_with_context::<bc::DownloadEnd>(
+                    Some(download.tab),
+                    Some(&download.user_context),
+                    &params,
+                )
+                .await;
         }
-    };
-    state.emit::<bc::DownloadEnd>(Some(tab_id), &params).await;
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#event-input-fileDialogOpened
@@ -2566,7 +2600,7 @@ mod tests {
         (TabId::new(tab), FrameId::MAIN)
     }
 
-    fn request(navs: &mut Navigations, tab: u32) -> String {
+    fn request(navs: &mut Navigations, tab: u32) -> NavigationId {
         navs.request(TabId::new(tab), FrameId::MAIN, A, WaitCondition::Complete)
             .0
     }
@@ -2575,38 +2609,49 @@ mod tests {
         resume.map(|resume| resume.end)
     }
 
+    fn page_start(navs: &mut Navigations, key: (TabId, FrameId), url: &str) -> NavigationId {
+        let id = NavigationId::mint();
+        navs.start(key, id, url);
+        id
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#await-a-navigation
     #[test]
-    fn start_reuses_the_request_id_for_the_same_frame() {
+    fn a_request_resolves_by_id_when_the_started_url_differs() {
+        let key = key(1);
         let mut navs = Navigations::default();
-        let requested = request(&mut navs, 1);
-        assert_eq!(navs.start(key(1), A).0, requested);
+        let (id, _rx) = navs.request(
+            key.0,
+            key.1,
+            "https://example.test",
+            WaitCondition::Committed,
+        );
+        assert!(navs.start(key, id, "https://example.test/").is_empty());
+        let (committed, resume, _) = navs.commit(key);
+        assert_eq!(committed, Some(id));
+        assert_eq!(
+            resumed(resume),
+            Some(NavigationEnd::Committed {
+                url: "https://example.test/".to_owned()
+            })
+        );
     }
 
     #[test]
-    fn start_ignores_a_request_recorded_for_another_tab() {
+    fn a_page_navigation_in_another_tab_leaves_the_request_waiting() {
         let mut navs = Navigations::default();
         let requested = request(&mut navs, 1);
-        let started = navs.start(key(2), B).0;
-        assert_ne!(started, requested);
-        assert_eq!(navs.same_document(key(1), A).0, requested);
-    }
-
-    #[test]
-    fn start_ignores_a_request_recorded_for_another_frame() {
-        let mut navs = Navigations::default();
-        let other = (TabId::new(1), FrameId::new(1));
-        let requested = navs.request(other.0, other.1, A, WaitCondition::Complete).0;
-        let started = navs.start(key(1), B).0;
-        assert_ne!(started, requested);
-        assert_eq!(navs.same_document(other, A).0, requested);
+        page_start(&mut navs, key(2), A);
+        assert_eq!(navs.for_request(key(1)), Some(requested));
+        assert!(navs.same_document(requested, A).is_some());
     }
 
     #[test]
     fn commit_moves_the_started_navigation_into_the_loading_document() {
         let mut navs = Navigations::default();
-        let id = navs.start(key(1), A).0;
-        assert_eq!(navs.commit(key(1)).0, Some(id.clone()));
-        assert_eq!(navs.loading(key(1), A).0, Some(id.clone()));
+        let id = page_start(&mut navs, key(1), A);
+        assert_eq!(navs.commit(key(1)).0, Some(id));
+        assert_eq!(navs.loading(key(1), A).0, Some(id));
         assert_eq!(navs.loaded(key(1), A).0, Some(id));
         assert_eq!(navs.loading(key(1), A).0, None);
     }
@@ -2614,31 +2659,31 @@ mod tests {
     #[test]
     fn commit_without_a_started_navigation_clears_a_stale_loading_id() {
         let mut navs = Navigations::default();
-        let id = navs.start(key(1), A).0;
+        let id = page_start(&mut navs, key(1), A);
         assert_eq!(navs.commit(key(1)).0, Some(id));
         assert_eq!(navs.commit(key(1)).0, None);
         assert_eq!(navs.loading(key(1), A).0, None);
     }
 
     #[test]
-    fn same_document_claims_the_requested_id_once() {
+    fn same_document_resumes_the_requested_waiter_once() {
         let mut navs = Navigations::default();
         let requested = request(&mut navs, 1);
-        assert_eq!(navs.same_document(key(1), A).0, requested);
-        assert_ne!(navs.same_document(key(1), A).0, requested);
+        assert!(navs.same_document(requested, A).is_some());
+        assert!(navs.same_document(requested, A).is_none());
     }
 
     #[test]
     fn fail_reports_the_started_url_before_the_requested_id() {
         let mut navs = Navigations::default();
-        let id = navs.start(key(1), A).0;
+        let id = page_start(&mut navs, key(1), A);
         let (failed, url, _) = navs.fail(key(1));
         assert_eq!((failed, url), (Some(id), Some(A.to_owned())));
         let requested = request(&mut navs, 1);
         let (failed, url, resume) = navs.fail(key(1));
         assert_eq!((failed, url), (Some(requested), None));
         assert_eq!(resumed(resume), Some(NavigationEnd::Failed));
-        assert!(!navs.requested.contains_key(&key(1)));
+        assert!(navs.waiters.is_empty());
         let (failed, url, resume) = navs.fail(key(1));
         assert_eq!((failed, url), (None, None));
         assert!(resume.is_none());
@@ -2650,12 +2695,12 @@ mod tests {
         let key = key(1);
         let mut navs = Navigations::default();
         let (id, _rx) = navs.request(key.0, key.1, A, WaitCondition::Committed);
-        assert_eq!(navs.start(key, A).0, id);
+        navs.start(key, id, A);
         let (failed, url, resume) = navs.fail(key);
-        assert_eq!((failed, url), (Some(id.clone()), Some(A.to_owned())));
+        assert_eq!((failed, url), (Some(id), Some(A.to_owned())));
         assert_eq!(resumed(resume), Some(NavigationEnd::Failed));
         let (committed, resume, _) = navs.commit(key);
-        assert_eq!(committed, Some(id.clone()));
+        assert_eq!(committed, Some(id));
         assert!(resume.is_none());
         assert_eq!(navs.loading(key, A).0, Some(id));
         assert!(!navs.failed.contains_key(&key));
@@ -2667,7 +2712,7 @@ mod tests {
         let key = key(1);
         let mut navs = Navigations::default();
         let (id, _rx) = navs.request(key.0, key.1, A, WaitCondition::Committed);
-        assert_eq!(navs.start(key, A).0, id);
+        navs.start(key, id, A);
         assert_eq!(
             resumed(navs.commit(key).1),
             Some(NavigationEnd::Committed { url: A.to_owned() })
@@ -2680,7 +2725,7 @@ mod tests {
         let key = key(1);
         let mut navs = Navigations::default();
         let (id, _rx) = navs.request(key.0, key.1, A, WaitCondition::Interactive);
-        assert_eq!(navs.start(key, A).0, id);
+        navs.start(key, id, A);
         assert!(navs.commit(key).1.is_none());
         let (loading, resume) = navs.loading(key, B);
         assert_eq!(loading, Some(id));
@@ -2696,7 +2741,7 @@ mod tests {
         let key = key(1);
         let mut navs = Navigations::default();
         let (id, _rx) = navs.request(key.0, key.1, A, WaitCondition::Complete);
-        assert_eq!(navs.start(key, A).0, id);
+        navs.start(key, id, A);
         assert!(navs.commit(key).1.is_none());
         assert!(navs.loading(key, A).1.is_none());
         let (loaded, resume) = navs.loaded(key, B);
@@ -2713,8 +2758,8 @@ mod tests {
         let key = key(1);
         let mut navs = Navigations::default();
         let (id, _rx) = navs.request(key.0, key.1, A, WaitCondition::Complete);
-        navs.start(key, A);
-        navs.finish_command(&id);
+        navs.start(key, id, A);
+        navs.forget(id);
         navs.commit(key);
         assert!(navs.loaded(key, A).1.is_none());
     }
@@ -2730,10 +2775,8 @@ mod tests {
         ] {
             let mut navs = Navigations::default();
             let (id, _rx) = navs.request(key.0, key.1, B, condition);
-            let (navigation, resume) = navs.same_document(key, B);
-            assert_eq!(navigation, id);
             assert_eq!(
-                resumed(resume),
+                resumed(navs.same_document(id, B)),
                 Some(NavigationEnd::FragmentNavigated { url: B.to_owned() })
             );
         }
@@ -2742,27 +2785,26 @@ mod tests {
     #[test]
     fn request_does_not_replace_the_loading_document_id() {
         let mut navs = Navigations::default();
-        let loading = navs.start(key(1), A).0;
-        assert_eq!(navs.commit(key(1)).0, Some(loading.clone()));
+        let loading = page_start(&mut navs, key(1), A);
+        assert_eq!(navs.commit(key(1)).0, Some(loading));
         let requested = request(&mut navs, 1);
-        assert_eq!(navs.loading(key(1), A).0, Some(loading.clone()));
+        assert_eq!(navs.loading(key(1), A).0, Some(loading));
         assert_eq!(navs.for_request(key(1)), Some(requested));
-        let next = navs.start(key(1), B).0;
-        assert_eq!(navs.commit(key(1)).0, Some(next.clone()));
-        assert_eq!(navs.loading(key(1), B).0, Some(next));
-        assert_ne!(navs.loading(key(1), B).0, Some(loading));
+        navs.start(key(1), requested, B);
+        assert_eq!(navs.commit(key(1)).0, Some(requested));
+        assert_eq!(navs.loading(key(1), B).0, Some(requested));
     }
 
     #[test]
     fn for_request_prefers_started_then_requested_then_loading() {
         let mut navs = Navigations::default();
-        let loading = navs.start(key(1), A).0;
-        assert_eq!(navs.for_request(key(1)), Some(loading.clone()));
-        assert_eq!(navs.commit(key(1)).0, Some(loading.clone()));
+        let loading = page_start(&mut navs, key(1), A);
+        assert_eq!(navs.for_request(key(1)), Some(loading));
+        assert_eq!(navs.commit(key(1)).0, Some(loading));
         assert_eq!(navs.for_request(key(1)), Some(loading));
         let requested = request(&mut navs, 1);
         assert_eq!(navs.for_request(key(1)), Some(requested));
-        let started = navs.start(key(1), B).0;
+        let started = page_start(&mut navs, key(1), B);
         assert_eq!(navs.for_request(key(1)), Some(started));
     }
 
@@ -2772,45 +2814,12 @@ mod tests {
         let key = key(1);
         let mut navs = Navigations::default();
         let (requested, _rx) = navs.request(key.0, key.1, A, WaitCondition::Complete);
-        navs.start(key, A);
-        let download = browser::DownloadId::next();
-        let (ids, resume) = navs.download_will_begin(key, download, B, true);
-        assert_eq!(ids.navigation, Some(requested.clone()));
+        navs.start(key, requested, A);
         assert_eq!(
-            resumed(resume),
+            resumed(navs.became_download(key, requested, B)),
             Some(NavigationEnd::DownloadStarted { url: B.to_owned() })
         );
         assert_eq!(navs.for_request(key), None);
-        let end = navs
-            .download_end(download)
-            .expect("the download is still tracked");
-        assert_eq!(end.download, ids.download);
-        assert_eq!(end.navigation, Some(requested));
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-download-will-begin
-    #[test]
-    fn a_hyperlink_download_leaves_the_ongoing_navigation_alone() {
-        let key = key(1);
-        let mut navs = Navigations::default();
-        let started = navs.start(key, A).0;
-        let (ids, resume) = navs.download_will_begin(key, browser::DownloadId::next(), B, false);
-        assert_eq!(ids.navigation, None);
-        assert!(resume.is_none());
-        assert_eq!(navs.for_request(key), Some(started));
-    }
-
-    // https://w3c.github.io/webdriver-bidi/#download-id-map
-    #[test]
-    fn closing_a_tab_drops_its_pending_downloads() {
-        let key = key(1);
-        let mut navs = Navigations::default();
-        let download = browser::DownloadId::next();
-        let (_, resume) = navs.download_will_begin(key, download, A, false);
-        assert!(resume.is_none());
-        let ended = navs.discard_where(|closed| closed.0 == key.0);
-        assert!(ended.is_empty());
-        assert!(navs.download_end(download).is_none());
     }
 
     #[test]
@@ -2818,12 +2827,9 @@ mod tests {
         let key = key(1);
         let mut navs = Navigations::default();
         let (first, _first_rx) = navs.request(key.0, key.1, A, WaitCondition::Complete);
-        let (started, ended) = navs.start(key, A);
-        assert_eq!(started, first);
-        assert!(ended.is_empty());
+        assert!(navs.start(key, first, A).is_empty());
         let (second, _second_rx) = navs.request(key.0, key.1, B, WaitCondition::Complete);
-        let (started, mut ended) = navs.start(key, B);
-        assert_eq!(started, second);
+        let mut ended = navs.start(key, second, B);
         assert_eq!(ended.len(), 1);
         let ended = ended.remove(0);
         assert_eq!(ended.id, first);
@@ -2833,40 +2839,16 @@ mod tests {
     }
 
     #[test]
-    fn a_second_start_for_the_same_url_is_a_new_navigation() {
-        let key = key(1);
-        let mut navs = Navigations::default();
-        let (first, ended) = navs.start(key, A);
-        assert!(ended.is_empty());
-        let (second, ended) = navs.start(key, A);
-        assert_ne!(second, first);
-        assert_eq!(ended[0].id, first);
-        assert_eq!(ended[0].outcome, NavigationOutcome::Failed);
-    }
-
-    #[test]
     fn a_page_navigation_does_not_take_a_queued_command() {
         let key = key(1);
         let mut navs = Navigations::default();
         let (requested, _rx) = navs.request(key.0, key.1, B, WaitCondition::Complete);
-        let (page, ended) = navs.start(key, A);
-        assert_ne!(page, requested);
-        assert!(ended.is_empty());
-        let (started, ended) = navs.start(key, B);
-        assert_eq!(started, requested);
+        let page = NavigationId::mint();
+        assert!(navs.start(key, page, A).is_empty());
+        assert!(navs.waiters.contains_key(&requested));
+        let ended = navs.start(key, requested, B);
         assert_eq!(ended[0].id, page);
-    }
-
-    #[test]
-    fn late_start_event_keeps_its_own_id() {
-        let key = key(1);
-        let mut navs = Navigations::default();
-        let (first, _) = navs.request(key.0, key.1, A, WaitCondition::Complete);
-        let (second, _) = navs.request(key.0, key.1, B, WaitCondition::Complete);
-        assert_eq!(navs.start(key, A).0, first);
-        let (started, ended) = navs.start(key, B);
-        assert_eq!(started, second);
-        assert_eq!(ended[0].id, first);
+        assert_eq!(navs.commit(key).0, Some(requested));
     }
 
     #[test]
@@ -2874,9 +2856,9 @@ mod tests {
         let key = key(1);
         let mut navs = Navigations::default();
         let (first, _first_rx) = navs.request(key.0, key.1, A, WaitCondition::Complete);
-        navs.start(key, A);
-        assert_eq!(navs.commit(key).0, Some(first.clone()));
-        let (_, mut ended) = navs.start(key, B);
+        navs.start(key, first, A);
+        assert_eq!(navs.commit(key).0, Some(first));
+        let mut ended = navs.start(key, NavigationId::mint(), B);
         let ended = ended.remove(0);
         assert_eq!(ended.id, first);
         assert_eq!(ended.outcome, NavigationOutcome::Aborted);
@@ -2894,8 +2876,8 @@ mod tests {
         let main = (tab, FrameId::MAIN);
         let mut navs = Navigations::default();
         let (child_nav, _child_rx) = navs.request(tab, child.1, B, WaitCondition::Complete);
-        navs.start(child, B);
-        navs.start(main, A);
+        navs.start(child, child_nav, B);
+        page_start(&mut navs, main, A);
         let (_, _, mut ended) = navs.commit(main);
         assert_eq!(ended.len(), 1);
         let ended = ended.remove(0);

@@ -18,6 +18,7 @@ mod host_fn;
 mod intl;
 pub(crate) mod modules;
 mod runtime;
+mod stack;
 pub(crate) mod stack_trace;
 mod url_parts;
 pub(crate) mod world;
@@ -74,19 +75,14 @@ use url::Url;
 use ::extensions::ExtensionContext;
 
 use crate::protocol::{
-    ConsoleLevel, DialRequest, FrameId, ReferrerRequest, RequestPolicy, TargetName, WebSocketId,
-    WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
+    ConsoleLevel, DialRequest, ExecutionTarget, FrameId, ReferrerRequest, RequestPolicy,
+    TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
 };
 
 pub(crate) use world::{CreatorInfo, NavigationReferrer, PolicyContainer, RealmRequest, World};
 
 const MAX_RUNTIME_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_WORKER_RUNTIME_MEMORY: usize = 64 * 1024 * 1024;
-#[cfg(not(target_family = "wasm"))]
-const MAX_RUNTIME_STACK: usize = 512 * 1024;
-// https://tc39.es/ecma262/#sec-agents — on wasm32 each QuickJS frame also uses host engine stack that QuickJS cannot measure, so its own limit must trip first.
-#[cfg(target_family = "wasm")]
-const MAX_RUNTIME_STACK: usize = 192 * 1024;
 
 // https://tc39.es/ecma262/#sec-agents
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,7 +543,7 @@ impl SharedJsRuntime {
 
     // https://tc39.es/ecma262/#sec-agents
     pub(crate) fn set_limits(&self, kind: RuntimeKind, clock: &rt::Clock) {
-        let limits = (kind.memory_limit(), MAX_RUNTIME_STACK);
+        let limits = (kind.memory_limit(), stack::MAX_RUNTIME_STACK);
         if self.limits.get() == Some(limits) {
             return;
         }
@@ -2344,6 +2340,7 @@ impl JsRealm {
             if let Ok(ctor) = ctx.globals().get::<_, Object>(name) {
                 world
                     .borrow_mut()
+                    .handles
                     .event_ctors
                     .insert(name.to_owned(), Persistent::save(ctx, ctor));
             }
@@ -2885,16 +2882,12 @@ impl JsRealm {
         let outbox = Rc::clone(&world.borrow().outbox);
         let target = {
             let world = world.borrow();
-            match world.kind {
-                world::GlobalKind::Document => WebSocketTarget::Document {
-                    frame: world.frame(),
+            match world.target() {
+                ExecutionTarget::Frame(frame) => WebSocketTarget::Document {
+                    frame,
                     realm: world.realm_id().0,
                 },
-                world::GlobalKind::DedicatedWorker { id, .. }
-                | world::GlobalKind::SharedWorker { id, .. }
-                | world::GlobalKind::ServiceWorker { id, .. } => {
-                    WebSocketTarget::Worker { worker: id.get() }
-                }
+                ExecutionTarget::Worker(worker) => WebSocketTarget::Worker { worker },
             }
         };
         bridge::object(ctx)?.set(
@@ -3741,7 +3734,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
             let opener = opener.upgrade()?;
             let world = opener.borrow();
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
-            if world.frame() != FrameId::MAIN {
+            if world.frame() != Some(FrameId::MAIN) {
                 return None;
             }
             world
@@ -3819,10 +3812,11 @@ fn install_user_prompt_host_function(
                         world.runtime.services.clone(),
                     )
                 };
-                let outcome = if blocked {
-                    crate::protocol::PromptOutcome::Dismissed
-                } else {
-                    services.user_prompt(frame, kind, &message, default_value.as_deref())
+                let outcome = match frame {
+                    Some(frame) if !blocked => {
+                        services.user_prompt(frame, kind, &message, default_value.as_deref())
+                    }
+                    _ => crate::protocol::PromptOutcome::Dismissed,
                 };
                 Ok(PromptJsAnswer { kind, outcome })
             },
@@ -4073,7 +4067,7 @@ fn install_auxiliary_host_functions(
         Func::from(move || {
             let opener = opener.upgrade()?;
             let world = opener.borrow();
-            let frame = world.frame();
+            let frame = world.frame()?;
             let shared = world.runtime.shared.lock();
             shared
                 .tree
@@ -4095,14 +4089,17 @@ fn install_auxiliary_host_functions(
                 crate::js::bindings::host::report_callback_error(&ctx, &error);
             }
             let world = close.borrow();
+            let Some(frame) = world.frame() else {
+                return;
+            };
             // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-            if world.frame() == FrameId::MAIN
+            if frame == FrameId::MAIN
                 && let Some(window) = world.win().own_window
             {
                 world.runtime.services.window_close(window);
                 return;
             }
-            world.close_auxiliary(world.frame());
+            world.close_auxiliary(frame);
         }),
     )?;
     Ok(())
@@ -4220,10 +4217,11 @@ impl Drop for JsRealm {
         let world = self.world.clone();
         let mut world = world.borrow_mut();
         world.forget_owned_documents();
-        world.clear_listeners();
-        world.release_host_primitives();
+        world.forget_realm_registrations();
+        let handles = std::mem::take(&mut world.handles);
         let context = world.realm_context.take();
         drop(world);
+        drop(handles);
         drop(context);
     }
 }
@@ -4851,7 +4849,7 @@ fn eval_denied_message(violations: &[net::csp::Violation]) -> String {
 // https://tc39.es/ecma262/#sec-eval-x
 fn throw_eval_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     let constructor = bindings::try_world(ctx)
-        .and_then(|world| world.borrow().pristine_eval_error.clone())
+        .and_then(|world| world.borrow().handles.pristine_eval_error.clone())
         .and_then(|saved| saved.restore(ctx).ok());
     let Some(constructor) = constructor else {
         return Exception::throw_internal(ctx, message);
@@ -5331,26 +5329,24 @@ fn build_input_entry<'js>(
             id,
             pointer_type,
             button,
+            at,
+            click_count,
             props,
         } => {
             entry.set("source", pointer_source(ctx, id, pointer_type.as_deref())?)?;
-            let item = rquickjs::Object::new(ctx.clone())?;
-            item.set("type", "pointerDown")?;
-            item.set("button", *button)?;
-            apply_pointer_props(&item, props)?;
+            let item = pointer_button_item(ctx, "pointerDown", *button, *at, *click_count, props)?;
             entry.set("item", item)?;
         }
         crate::InputEvent::PointerUp {
             id,
             pointer_type,
             button,
+            at,
+            click_count,
             props,
         } => {
             entry.set("source", pointer_source(ctx, id, pointer_type.as_deref())?)?;
-            let item = rquickjs::Object::new(ctx.clone())?;
-            item.set("type", "pointerUp")?;
-            item.set("button", *button)?;
-            apply_pointer_props(&item, props)?;
+            let item = pointer_button_item(ctx, "pointerUp", *button, *at, *click_count, props)?;
             entry.set("item", item)?;
         }
         crate::InputEvent::PointerCancel { id, pointer_type } => {
@@ -5369,6 +5365,9 @@ fn build_input_entry<'js>(
             value,
             modifiers,
         } => set_key_entry(ctx, &entry, id, "keyUp", value, *modifiers)?,
+        crate::InputEvent::InsertText { id, value } => {
+            set_key_entry(ctx, &entry, id, "insertText", value, None)?;
+        }
         crate::InputEvent::WheelScroll {
             x,
             y,
@@ -5390,6 +5389,29 @@ fn build_input_entry<'js>(
         }
     }
     Ok(entry)
+}
+
+// https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
+fn pointer_button_item<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    kind: &str,
+    button: u32,
+    at: Option<[f64; 2]>,
+    click_count: Option<u32>,
+    props: &crate::PointerActionProps,
+) -> rquickjs::Result<rquickjs::Object<'js>> {
+    let item = rquickjs::Object::new(ctx.clone())?;
+    item.set("type", kind)?;
+    item.set("button", button)?;
+    if let Some([x, y]) = at {
+        item.set("x", x)?;
+        item.set("y", y)?;
+    }
+    if let Some(count) = click_count {
+        item.set("clickCount", count)?;
+    }
+    apply_pointer_props(&item, props)?;
+    Ok(item)
 }
 
 fn set_key_entry<'js>(

@@ -3,9 +3,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
-    ExecuteScriptOptions, FrameId, FrameInfo, GotoOutcome, PromptBehavior, PromptBehaviorMap,
-    RenderRequest, ScreencastFormat, ScreencastOptions, ScreenshotClip, ScreenshotFormat,
-    ScreenshotRequest, ScriptInstallTiming, TabHandle, TabId,
+    ExecuteScriptOptions, ExecutionTarget, FrameId, FrameInfo, GotoOutcome, PromptBehavior,
+    PromptBehaviorMap, RenderRequest, ScreencastFormat, ScreencastOptions, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, ScriptInstallTiming, TabHandle, TabId,
 };
 use cdp_protocol::dom::Rect;
 use cdp_protocol::network::LoaderId;
@@ -197,15 +197,17 @@ impl Session {
             .get(&tab_id)
             .map_or_default(ToString::to_string);
         self.defer(async move {
-            let (loader_id, error_text) =
+            let ended =
                 crate::core::dispatch::wait_for_navigation_with_id(events, Duration::from_secs(30))
                     .await;
-            let loader_id = loader_id.map_or(fallback_loader, |id| id.to_string());
+            let loader_id = ended
+                .navigation
+                .map_or(fallback_loader, |id| id.to_string());
             request.reply::<cdp::NavigateParams>(cdp::NavigateResult {
                 frame_id,
                 loader_id: Some(LoaderId(loader_id)),
-                error_text: error_text.map(str::to_owned),
-                is_download: None,
+                error_text: ended.error_text.map(str::to_owned),
+                is_download: ended.is_download.then_some(true),
             })
         });
         Ok(DispatchResult::Deferred)
@@ -378,7 +380,7 @@ async fn set_document_content(
         json_string(&params.html)
     );
     tab.execute_script(ExecuteScriptOptions {
-        frame,
+        target: ExecutionTarget::Frame(frame),
         source: browser::ScriptSource::BrowserStrict(&script),
         timeout: None,
     })
@@ -401,6 +403,11 @@ async fn add_init_script(
         .add_init_script(params.source, timing)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
+    let browser::InitScriptId::Tab(id) = id else {
+        return Err(DispatchError::Failed(format!(
+            "tab returned a user-context script id {id:?}"
+        )));
+    };
     Ok(cdp::AddScriptToEvaluateOnNewDocumentResult {
         identifier: cdp::ScriptIdentifier(id.to_string()),
     })
@@ -691,7 +698,7 @@ async fn remove_init_script(
         .0
         .parse::<u64>()
         .map_err(|_| DispatchError::InvalidParams("identifier".to_owned()))?;
-    tab.remove_init_script(id)
+    tab.remove_init_script(browser::InitScriptId::Tab(id))
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))
 }

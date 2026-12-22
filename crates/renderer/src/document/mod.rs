@@ -85,6 +85,17 @@ pub(crate) enum ContentScriptSource {
     Keep,
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+#[derive(Default)]
+struct ViewportChanges {
+    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+    resize_pending: bool,
+    // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
+    media_environment_changed: bool,
+    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
+    last_scroll: Option<(u32, blitz_dom::Point<f64>)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParserDrive {
     Continue,
@@ -104,8 +115,8 @@ pub(crate) fn blitz_viewport_for_emulation(
 ) -> blitz_traits::shell::Viewport {
     use crate::protocol::{ForcedColorsTheme, MediaFeature, MediaFeatureValue, MediaKeyword};
     use blitz_traits::shell::{
-        ColorScheme, ContrastPreference, MediaOverrides, ReducedMotionPreference,
-        ReducedTransparencyPreference,
+        ColorScheme, ContrastPreference, MediaOverrides, PointerAccuracy, PointerOverrides,
+        ReducedMotionPreference, ReducedTransparencyPreference,
     };
 
     let (physical_width, physical_height) = viewport.physical_size();
@@ -145,10 +156,24 @@ pub(crate) fn blitz_viewport_for_emulation(
         }
         _ => ReducedTransparencyPreference::NoPreference,
     };
+    let pointer_overrides = |pointer: MediaFeature, hover: MediaFeature| PointerOverrides {
+        accuracy: match emulation.media_features.get(&pointer) {
+            Some(MediaFeatureValue::Keyword(MediaKeyword::None)) => Some(PointerAccuracy::None),
+            Some(MediaFeatureValue::Keyword(MediaKeyword::Coarse)) => Some(PointerAccuracy::Coarse),
+            Some(MediaFeatureValue::Keyword(MediaKeyword::Fine)) => Some(PointerAccuracy::Fine),
+            _ => None,
+        },
+        can_hover: emulation
+            .media_features
+            .get(&hover)
+            .map(|value| *value == MediaFeatureValue::Keyword(MediaKeyword::Hover)),
+    };
     let media_overrides = MediaOverrides {
         prefers_contrast,
         prefers_reduced_motion,
         prefers_reduced_transparency,
+        primary_pointer: pointer_overrides(MediaFeature::Pointer, MediaFeature::Hover),
+        all_pointers: pointer_overrides(MediaFeature::AnyPointer, MediaFeature::AnyHover),
     };
     blitz_traits::shell::Viewport::new(physical_width, physical_height, scale, color_scheme)
         .with_layout_size(width, height)
@@ -184,7 +209,7 @@ impl DialTiming {
 enum Task {
     Timer(TimerId),
     DialFinished(DialId, Box<CompletedDial>),
-    DialFailed(DialId, DialContext),
+    DialFailed(DialId, Box<FailedDial>),
     WindowMessage(WindowMessage),
     StorageEvent(crate::storage::PendingStorageEvent),
     RemoteMessage(crate::protocol::PostedMessage),
@@ -329,6 +354,12 @@ struct PendingFrameInstall {
     referrer: Option<Url>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
     history: Option<crate::protocol::HistorySnapshot>,
+}
+
+pub(crate) struct FailedDial {
+    pub(crate) context: DialContext,
+    pub(crate) url: Url,
+    pub(crate) failure: crate::protocol::DialFailure,
 }
 
 pub(crate) struct CompletedDial {
@@ -666,10 +697,7 @@ pub(crate) struct Document {
     url: Url,
     tasks: crate::task_queue::TaskQueue<Task>,
     toggles: crate::task_queue::ToggleCoalescer,
-    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
-    resize_pending: bool,
-    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    last_viewport_scroll: Option<(u32, blitz_dom::Point<f64>)>,
+    viewport_changes: ViewportChanges,
     // https://drafts.csswg.org/resize-observer/#html-event-loop
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
     observations_pending: Rc<Cell<bool>>,
@@ -1031,7 +1059,7 @@ struct NewWorld {
 fn new_world(
     frame: FrameId,
     runtime: &FrameRuntime,
-    init_scripts: &Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+    init_scripts: &crate::js::world::SharedInitScripts,
     bindings: &Rc<RefCell<Vec<String>>>,
 ) -> NewWorld {
     let world = Rc::new(RefCell::new(World::new(
@@ -1064,7 +1092,7 @@ impl Document {
     pub(crate) fn with_shared(
         frame: FrameId,
         runtime: &FrameRuntime,
-        init_scripts: &Rc<RefCell<Vec<(u64, crate::ScriptSource)>>>,
+        init_scripts: &crate::js::world::SharedInitScripts,
         bindings: &Rc<RefCell<Vec<String>>>,
     ) -> Self {
         runtime.shared.lock().begin_document(frame);
@@ -1107,8 +1135,7 @@ impl Document {
             url: about_blank(),
             tasks,
             toggles,
-            resize_pending: false,
-            last_viewport_scroll: None,
+            viewport_changes: ViewportChanges::default(),
             observations_pending,
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
@@ -1710,6 +1737,20 @@ impl Document {
         self.ensure_js_ok();
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows an inline document of an opaque origin, so the embedder's contentDocument is null.
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — only a null document leaves the session history alone, so the error document adds its entry.
+    fn load_error_document(&mut self, url: &Url) {
+        self.record_navigated(url);
+        self.load_about_blank(
+            Some(&about_blank()),
+            &about_blank(),
+            Some(InheritedOrigin {
+                origin: url::Origin::new_opaque(),
+                domain: Rc::new(RefCell::new(None)),
+            }),
+        );
+    }
+
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
     pub(crate) fn load_frame_srcdoc(
@@ -2201,9 +2242,9 @@ impl Document {
         message: crate::messaging::SerializedMessage,
     ) {
         // https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
-        let Some(message) = self
-            .shared
-            .take_port_message_unless_owned(endpoint, self.frame, message)
+        let Some(message) =
+            self.shared
+                .take_port_message_unless_owned(endpoint, self.frame.into(), message)
         else {
             return;
         };
@@ -2241,7 +2282,7 @@ impl Document {
     fn deliver_port_close(&mut self, endpoint: u64) {
         if !self
             .shared
-            .take_port_close_unless_owned(endpoint, self.frame)
+            .take_port_close_unless_owned(endpoint, self.frame.into())
         {
             return;
         }
@@ -3199,14 +3240,14 @@ impl Document {
 
     fn run_init_scripts(&mut self) {
         let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
-        let scripts: Vec<crate::ScriptSource> = self
+        let scripts: Vec<std::sync::Arc<crate::ScriptSource>> = self
             .world
             .borrow()
             .win()
             .init_scripts
             .borrow()
             .iter()
-            .map(|(_, source)| source.clone())
+            .map(|(_, source)| std::sync::Arc::clone(source))
             .collect();
         for source in scripts {
             if self.js.is_none() {
@@ -3272,7 +3313,9 @@ impl Document {
         self.events.retain(|(_, event)| {
             !matches!(
                 event,
-                RendererEvent::Browser(BrowserEvent::Load | BrowserEvent::DomContentLoaded)
+                RendererEvent::Browser(
+                    BrowserEvent::Load { .. } | BrowserEvent::DomContentLoaded { .. }
+                )
             )
         });
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened
@@ -3280,13 +3323,6 @@ impl Document {
     }
 
     fn close_js_realms(&mut self) {
-        self.world
-            .borrow()
-            .doc
-            .borrow_mut()
-            .state
-            .module_map
-            .clear();
         self.js = None;
         self.isolated_js.clear();
         self.isolated_names.clear();
@@ -3331,13 +3367,15 @@ impl Document {
         self.events.retain(|(_, event)| {
             !matches!(
                 event,
-                RendererEvent::Browser(BrowserEvent::Load | BrowserEvent::DomContentLoaded)
+                RendererEvent::Browser(
+                    BrowserEvent::Load { .. } | BrowserEvent::DomContentLoaded { .. }
+                )
             )
         });
         // https://html.spec.whatwg.org/multipage/web-messaging.html#disentangle
         {
             let mut shared = self.shared.lock();
-            shared.close_frame_ports(self.frame);
+            shared.close_target_ports(self.frame.into());
             shared.detach_child_frames(self.frame);
         }
         self.load_fired = false;
@@ -3613,7 +3651,8 @@ impl Document {
         }
     }
 
-    fn apply_viewport(&self) {
+    fn apply_viewport(&mut self) {
+        self.viewport_changes.media_environment_changed = true;
         self.world.borrow().win().viewport.set(self.viewport);
         let world = self.world.borrow();
         let Some(mut parsed) = world.main_document_mut() else {
@@ -3645,7 +3684,7 @@ impl Document {
         let scale_changed = self.viewport.device_scale_factor != viewport.device_scale_factor;
         if self.viewport != viewport {
             // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
-            self.resize_pending = true;
+            self.viewport_changes.resize_pending = true;
         }
         self.viewport = viewport;
         self.apply_viewport();
@@ -4648,32 +4687,6 @@ impl Document {
         required_csp: Option<&str>,
         request_origin: &url::Origin,
     ) {
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry — a 2xx attachment response is handed to the browser as a download and the current document stays.
-        if (200..300).contains(&outcome.status)
-            && let Some(disposition) = net::ContentDisposition::from_headers(&outcome.headers)
-            && disposition.attachment
-        {
-            // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-downloads-browsing-context-flag
-            if self
-                .world
-                .borrow()
-                .doc()
-                .sandbox
-                .contains(crate::protocol::SandboxFlag::Downloads)
-            {
-                return;
-            }
-            if let crate::protocol::ResponseBody::Bytes(body) = &outcome.body {
-                self.record_event(RendererEvent::Browser(BrowserEvent::Download(
-                    crate::protocol::DownloadRequest::Response {
-                        url: url.to_string(),
-                        filename: disposition.filename,
-                        body: body.clone(),
-                    },
-                )));
-                return;
-            }
-        }
         let mut head = ResponseHead::http(
             outcome.status,
             url.clone(),
@@ -4706,14 +4719,7 @@ impl Document {
             );
             match decision {
                 net::csp::RequiredCspDecision::Blocked => {
-                    self.load_about_blank(
-                        Some(&about_blank()),
-                        &about_blank(),
-                        Some(InheritedOrigin {
-                            origin: url::Origin::new_opaque(),
-                            domain: Rc::new(RefCell::new(None)),
-                        }),
-                    );
+                    self.load_error_document(url);
                     return;
                 }
                 net::csp::RequiredCspDecision::AllowedWithRequired => {
@@ -4928,9 +4934,9 @@ impl Document {
         }
     }
 
-    pub(in crate::document) fn fail_dial(&mut self, fail: &DialContext) {
+    pub(in crate::document) fn fail_dial(&mut self, fail: &FailedDial) {
         self.record_event(RendererEvent::FetchFailed);
-        match fail {
+        match &fail.context {
             DialContext::JsFetch { id, realm } => {
                 self.settle_js_fetch(*id, *realm, None);
             }
@@ -4979,7 +4985,12 @@ impl Document {
                     }
                 }
             }
-            DialContext::FrameLoad { .. } | DialContext::CspReport => {}
+            DialContext::FrameLoad { embedder, .. } => {
+                if embedder.is_some() && fail.failure != crate::protocol::DialFailure::Cancelled {
+                    self.load_error_document(&fail.url);
+                }
+            }
+            DialContext::CspReport => {}
             DialContext::BlitzResource { id, .. } => {
                 if let Some(request) = self.blitz_requests.remove(id) {
                     self.fail_blitz_request(request);
@@ -5348,7 +5359,9 @@ impl Document {
         if self.world.borrow().main_ready_state() != ReadyState::Interactive {
             return;
         }
-        self.record_event(RendererEvent::Browser(BrowserEvent::DomContentLoaded));
+        self.record_event(RendererEvent::Browser(BrowserEvent::DomContentLoaded {
+            url: self.url.to_string(),
+        }));
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_idle runs after DOMContentLoaded.
         self.run_content_scripts(::extensions::RunAt::DocumentIdle);
         // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
@@ -5996,7 +6009,9 @@ impl Document {
         self.complete_ready_state();
         self.load_fired = true;
         self.arm_refresh();
-        self.record_event(RendererEvent::Browser(BrowserEvent::Load));
+        self.record_event(RendererEvent::Browser(BrowserEvent::Load {
+            url: self.url.to_string(),
+        }));
         self.fire_js(crate::js::JsRealm::fire_load);
         // https://w3c.github.io/navigation-timing/#marking-navigation-timing
         self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
@@ -6242,14 +6257,7 @@ impl Document {
             self.queue_csp_reports(&violations);
         }
         if blocked {
-            self.load_about_blank(
-                Some(&about_blank()),
-                &about_blank(),
-                Some(InheritedOrigin {
-                    origin: url::Origin::new_opaque(),
-                    domain: Rc::new(RefCell::new(None)),
-                }),
-            );
+            self.load_error_document(child_url);
         }
         blocked
     }
@@ -6681,7 +6689,9 @@ mod tests {
             .take_browser_events()
             .expect("a console flood must not drop retained events");
         assert!(
-            events.iter().any(|(_, event)| *event == BrowserEvent::Load),
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, BrowserEvent::Load { .. })),
             "the load event must survive a console flood that fills the retained event queue: {events:?}"
         );
     }
@@ -6791,7 +6801,12 @@ mod tests {
     #[test]
     fn a_diagnostic_event_is_evicted_instead_of_tripping_overflow() {
         let mut events = std::collections::VecDeque::from([
-            (0, RendererEvent::Browser(BrowserEvent::Load)),
+            (
+                0,
+                RendererEvent::Browser(BrowserEvent::Load {
+                    url: "https://a.test/".to_owned(),
+                }),
+            ),
             (
                 1,
                 RendererEvent::Browser(BrowserEvent::ExceptionThrown {
@@ -6805,7 +6820,10 @@ mod tests {
         ]);
         assert!(super::evict_oldest_diagnostic(&mut events));
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].1, RendererEvent::Browser(BrowserEvent::Load));
+        assert!(matches!(
+            events[0].1,
+            RendererEvent::Browser(BrowserEvent::Load { .. })
+        ));
     }
 
     #[test]

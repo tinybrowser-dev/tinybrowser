@@ -49,6 +49,7 @@ pub(crate) fn get_element_reference_list<'js>(
     let caller = crate::js::bindings::world(ctx)?;
     let cached = caller
         .borrow()
+        .handles
         .caches
         .element_reference_cache
         .get(&(element, content.to_owned()))
@@ -63,13 +64,18 @@ pub(crate) fn get_element_reference_list<'js>(
         array.set(index, wrap_node(ctx, *node)?)?;
     }
     let value = freeze(ctx, array.into_value())?;
-    caller.borrow_mut().caches.element_reference_cache.insert(
-        (element, content.to_owned()),
-        ElementReferenceCache {
-            nodes,
-            object: rquickjs::Persistent::save(ctx, value.clone()),
-        },
-    );
+    caller
+        .borrow_mut()
+        .handles
+        .caches
+        .element_reference_cache
+        .insert(
+            (element, content.to_owned()),
+            ElementReferenceCache {
+                nodes,
+                object: rquickjs::Persistent::save(ctx, value.clone()),
+            },
+        );
     Ok(value)
 }
 

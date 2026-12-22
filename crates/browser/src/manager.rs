@@ -174,6 +174,10 @@ impl Default for ManagerState {
 }
 
 impl RendererProcessManager {
+    pub(crate) fn browser(&self) -> &crate::browser::BrowserServices {
+        &self.inner.browser
+    }
+
     pub(crate) fn registry(&self) -> &Arc<AssignmentRegistry> {
         &self.inner.registry
     }

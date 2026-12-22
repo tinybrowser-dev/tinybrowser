@@ -532,6 +532,49 @@ pub mod accessibility {
 
 #[rustfmt::skip]
 pub mod browser {
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-cancelDownload>
+    #[derive(Clone)]
+    pub struct CancelDownloadParams {
+        pub guid: String,
+        pub browser_context_id: Option<BrowserContextId>,
+    }
+
+    impl crate::FromValue for CancelDownloadParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                guid: crate::req_parse(map, "guid")?,
+                browser_context_id: crate::opt_parse(map, "browserContextId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#type-BrowserContextID>
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+    pub struct BrowserContextId(pub String);
+
+    impl crate::FromValue for BrowserContextId {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            crate::FromValue::from_value(value).map(Self)
+        }
+    }
+
+    impl crate::ToValue for BrowserContextId {
+        fn to_value(&self) -> serde_json::Value {
+            self.0.to_value()
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-cancelDownload>
+    #[derive(Clone)]
+    pub struct CancelDownloadResult {}
+
+    impl crate::ToValue for CancelDownloadResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-close>
     #[derive(Clone)]
     pub struct CloseParams {}
@@ -627,22 +670,6 @@ pub mod browser {
         }
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#type-BrowserContextID>
-    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-    pub struct BrowserContextId(pub String);
-
-    impl crate::FromValue for BrowserContextId {
-        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
-            crate::FromValue::from_value(value).map(Self)
-        }
-    }
-
-    impl crate::ToValue for BrowserContextId {
-        fn to_value(&self) -> serde_json::Value {
-            self.0.to_value()
-        }
-    }
-
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior>
     #[derive(Clone)]
     pub struct SetDownloadBehaviorResult {}
@@ -653,10 +680,71 @@ pub mod browser {
         }
     }
 
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadProgress>
+    #[derive(Clone)]
+    pub struct DownloadProgressEvent {
+        pub guid: String,
+        pub total_bytes: f64,
+        pub received_bytes: f64,
+        pub state: DownloadProgressState,
+        pub file_path: Option<String>,
+    }
+
+    impl crate::ToValue for DownloadProgressEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "guid", &self.guid);
+            crate::put_val(&mut map, "totalBytes", &self.total_bytes);
+            crate::put_val(&mut map, "receivedBytes", &self.received_bytes);
+            crate::put_val(&mut map, "state", &self.state);
+            crate::put_opt(&mut map, "filePath", self.file_path.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum DownloadProgressState {
+        InProgress,
+        Completed,
+        Canceled,
+    }
+
+    impl crate::ToValue for DownloadProgressState {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::InProgress => "inProgress",
+                Self::Completed => "completed",
+                Self::Canceled => "canceled",
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadWillBegin>
+    #[derive(Clone)]
+    pub struct DownloadWillBeginEvent {
+        pub frame_id: super::page::FrameId,
+        pub guid: String,
+        pub url: String,
+        pub suggested_filename: String,
+    }
+
+    impl crate::ToValue for DownloadWillBeginEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "guid", &self.guid);
+            crate::put_val(&mut map, "url", &self.url);
+            crate::put_val(&mut map, "suggestedFilename", &self.suggested_filename);
+            serde_json::Value::Object(map)
+        }
+    }
+
     use super::{CommandError, params_of};
 
     #[derive(Clone)]
     pub enum Command {
+        /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-cancelDownload>
+        CancelDownload(CancelDownloadParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-close>
         Close(CloseParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getVersion>
@@ -671,6 +759,7 @@ pub mod browser {
             params: Option<&serde_json::Value>,
         ) -> Result<Self, CommandError> {
             match name {
+                "cancelDownload" => params_of(params).map(Self::CancelDownload),
                 "close" => params_of(params).map(Self::Close),
                 "getVersion" => params_of(params).map(Self::GetVersion),
                 "setDownloadBehavior" => params_of(params).map(Self::SetDownloadBehavior),
@@ -9887,6 +9976,11 @@ impl Method for accessibility::GetFullAxTreeParams {
     type Result = accessibility::GetFullAxTreeResult;
 }
 
+impl Method for browser::CancelDownloadParams {
+    const NAME: &'static str = "Browser.cancelDownload";
+    type Result = browser::CancelDownloadResult;
+}
+
 impl Method for browser::CloseParams {
     const NAME: &'static str = "Browser.close";
     type Result = browser::CloseResult;
@@ -10520,6 +10614,14 @@ impl Method for target::SetDiscoverTargetsParams {
 impl Method for tracing::EndParams {
     const NAME: &'static str = "Tracing.end";
     type Result = tracing::EndResult;
+}
+
+impl Event for browser::DownloadProgressEvent {
+    const METHOD: &'static str = "Browser.downloadProgress";
+}
+
+impl Event for browser::DownloadWillBeginEvent {
+    const METHOD: &'static str = "Browser.downloadWillBegin";
 }
 
 impl Event for css::StyleSheetAddedEvent {

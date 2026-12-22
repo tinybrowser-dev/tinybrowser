@@ -18,9 +18,8 @@ mod wildcard;
 pub mod wire_bytes;
 
 pub use client::{
-    Agent, AgentOptions, BasicCredentials, Body, RedirectDecision,
-    RedirectGate as RequestRedirectGate, Request, RequestOverrides, Response,
-    redirect_to_bodyless_get,
+    Agent, AgentOptions, BasicCredentials, Body, RedirectDecision, Request, RequestOverrides,
+    Response,
 };
 pub use config::{
     InvalidProxy, InvalidResolveRule, Proxy, ProxyConfig, ProxyRules, ResolveRule, SocksProxy,
@@ -37,10 +36,11 @@ pub use disposition::ContentDisposition;
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
     AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
-    DialOutcome, DialRequest, FrameId, HeaderModification, HeaderModificationOperation,
-    ImageInitiator, MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest, RequestCache,
-    RequestInitiator, RequestPolicy, RequestTimeout, ResponseBody, SandboxFlag, SandboxFlags,
-    SerializedOrigin, StreamId, classify_ip, cross_origin_credentials,
+    DialOutcome, DialRequest, ExecutionTarget, FrameId, HeaderModification,
+    HeaderModificationOperation, ImageInitiator, MAX_RESPONSE_BODY_BYTES, Navigation,
+    ReferrerRequest, RequestCache, RequestInitiator, RequestPolicy, RequestTimeout, ResponseBody,
+    SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, WorkerId, classify_ip,
+    cross_origin_credentials,
 };
 pub use identity::{
     Brand, CHROME_FULL_VERSION, ClientHints, Identity, IdentitySpec, InvalidIdentity, LanguageTag,

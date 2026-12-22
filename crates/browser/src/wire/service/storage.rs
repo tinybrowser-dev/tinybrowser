@@ -1,4 +1,4 @@
-use renderer::{FrameId, SerializedOrigin, StorageKind, WindowId};
+use renderer::{ExecutionTarget, SerializedOrigin, StorageKind, WindowId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -21,7 +21,7 @@ pub struct Set {
     pub url: String,
     pub key: String,
     pub value: String,
-    pub source: FrameId,
+    pub source: ExecutionTarget,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ pub struct Remove {
     pub origin: SerializedOrigin,
     pub url: String,
     pub key: String,
-    pub source: FrameId,
+    pub source: ExecutionTarget,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,7 +38,7 @@ pub struct Clear {
     pub kind: StorageKind,
     pub origin: SerializedOrigin,
     pub url: String,
-    pub source: FrameId,
+    pub source: ExecutionTarget,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

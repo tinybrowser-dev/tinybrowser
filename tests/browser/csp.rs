@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until, server};
+use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until, redirect_status, server};
 
 const PAGE: &str = r"<!doctype html><body>
 <script>
@@ -56,5 +56,51 @@ fn a_violation_names_the_page_script_that_triggered_it() {
     assert!(
         column_number.as_u64().unwrap_or_default() > 0,
         "{violations:?}"
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#check-a-navigation-response's-adherence-to-x-frame-options
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
+#[test]
+fn a_blocked_or_failed_frame_shows_an_opaque_error_document() {
+    const FRAMES: &str = r"<!doctype html><body><script>
+window.__frames = {};
+for (const path of ['deny', 'list', 'reset', 'allowed']) {
+  const frame = document.createElement('iframe');
+  frame.src = path;
+  frame.onload = () => { window.__frames[path] = frame.contentDocument === null ? 'error' : 'document'; };
+  document.body.append(frame);
+}
+</script>
+";
+    let (listener, origin) = server();
+    let page_with = |value: &str| {
+        ok("text/html", b"<!doctype html><p>framed</p>").header("X-Frame-Options", value)
+    };
+    TestServer::serve_on(
+        listener,
+        vec![
+            ("/page.html", ok("text/html", FRAMES.as_bytes())),
+            ("/deny", page_with("DENY")),
+            ("/list", page_with("SAMEORIGIN, DENY")),
+            (
+                "/reset",
+                redirect_status(302, "Found", "http://127.0.0.1:1/"),
+            ),
+            ("/allowed", page_with("SAMEORIGIN")),
+        ],
+    );
+    let page = format!("http://{origin}/page.html");
+    let (_fixture, mut client, session) = open_page("tinybrowser-frame-options", &page);
+    let shown = poll_until("every frame to load", || {
+        let loaded = evaluate(&mut client, &session, "window.__frames");
+        loaded
+            .as_object()
+            .is_some_and(|paths| paths.len() == 4)
+            .then_some(loaded)
+    });
+    assert_eq!(
+        shown,
+        json!({"deny": "error", "list": "error", "reset": "error", "allowed": "document"})
     );
 }

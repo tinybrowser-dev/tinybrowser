@@ -27,25 +27,68 @@ impl FrameId {
         self.0
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details — `frameId` is an integer; a document frame keeps its value and a worker's tag bit makes it negative, so the mapping stays one-to-one.
+    // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details
     #[must_use]
     pub const fn to_wire(self) -> i64 {
         self.0.cast_signed()
     }
+}
 
+// https://html.spec.whatwg.org/multipage/workers.html#the-worker's-lifetime
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WorkerId(u64);
+
+impl WorkerId {
     #[must_use]
-    pub fn worker(id: u64) -> Self {
-        Self((1u64 << 63) | id)
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
     }
 
-    // https://html.spec.whatwg.org/multipage/workers.html#dedicated-workers-and-the-dedicatedworkerglobalscope-interface
     #[must_use]
-    pub const fn as_worker(self) -> Option<u64> {
-        if self.0 >> 63 == 0 {
-            None
-        } else {
-            Some(self.0 & !(1u64 << 63))
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#environment-settings-object — script runs in a document's Window or in a worker's global scope.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ExecutionTarget {
+    Frame(FrameId),
+    Worker(WorkerId),
+}
+
+impl ExecutionTarget {
+    pub const MAIN: Self = Self::Frame(FrameId::MAIN);
+
+    #[must_use]
+    pub const fn frame(self) -> Option<FrameId> {
+        match self {
+            Self::Frame(frame) => Some(frame),
+            Self::Worker(_) => None,
         }
+    }
+
+    #[must_use]
+    pub const fn worker(self) -> Option<WorkerId> {
+        match self {
+            Self::Frame(_) => None,
+            Self::Worker(worker) => Some(worker),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/webRequest#type-OnBeforeRequestOptions — `frameId` is an integer; a worker's id sets the sign bit so it never collides with a frame's.
+    #[must_use]
+    pub const fn to_wire(self) -> i64 {
+        match self {
+            Self::Frame(frame) => frame.to_wire(),
+            Self::Worker(worker) => ((1u64 << 63) | worker.get()).cast_signed(),
+        }
+    }
+}
+
+impl From<FrameId> for ExecutionTarget {
+    fn from(frame: FrameId) -> Self {
+        Self::Frame(frame)
     }
 }
 
@@ -316,6 +359,8 @@ pub enum DialFailure {
     Timeout,
     Limit,
     QueueFull,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — the response arrived, but a policy forbids showing it in this frame.
+    Blocked,
     Cancelled,
 }
 

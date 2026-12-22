@@ -1,4 +1,4 @@
-use browser::{BrowserHandle, FrameId, TabHandle, UserContextId};
+use browser::{BrowserHandle, FrameId, NewTabOptions, TabHandle};
 
 use crate::core::dispatch::{DispatchError, open_url};
 
@@ -24,11 +24,11 @@ async fn page_entry(tab: &TabHandle) -> TargetEntry {
 // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createTarget
 pub(crate) async fn create_page_target(
     browser: &BrowserHandle,
-    user_context: &UserContextId,
+    options: NewTabOptions,
     url: &str,
 ) -> Result<TabHandle, DispatchError> {
     let tab = browser
-        .create_tab(user_context)
+        .create_tab_with(options)
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?;
     let open_result = if url.is_empty() || url == "about:blank" {

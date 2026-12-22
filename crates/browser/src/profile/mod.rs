@@ -1,11 +1,11 @@
-#[cfg(not(target_family = "wasm"))]
-pub(crate) mod disk;
 pub(crate) mod save;
 pub(crate) mod store;
 
 use std::fmt;
-#[cfg(not(target_family = "wasm"))]
-use std::path::PathBuf;
+use std::io;
+use std::sync::Arc;
+
+use store::{MemoryProfileStorage, ProfileStorage};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -80,13 +80,31 @@ impl fmt::Display for ProfileName {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProfilePersistence {
-    #[cfg(not(target_family = "wasm"))]
-    File {
-        data_home: PathBuf,
-    },
-    Memory,
+pub(crate) trait ProfileSource: fmt::Debug + Send + Sync {
+    fn open(&self, profile: &Profile) -> io::Result<Arc<dyn ProfileStorage>>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ProfilePersistence(pub(crate) Arc<dyn ProfileSource>);
+
+impl ProfilePersistence {
+    #[must_use]
+    pub fn memory() -> Self {
+        Self(Arc::new(MemoryProfileSource))
+    }
+
+    pub(crate) fn open(&self, profile: &Profile) -> io::Result<Arc<dyn ProfileStorage>> {
+        self.0.open(profile)
+    }
+}
+
+#[derive(Debug)]
+struct MemoryProfileSource;
+
+impl ProfileSource for MemoryProfileSource {
+    fn open(&self, _profile: &Profile) -> io::Result<Arc<dyn ProfileStorage>> {
+        Ok(Arc::new(MemoryProfileStorage))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

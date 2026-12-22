@@ -216,7 +216,7 @@ impl Session {
                         renderer_call_policy: RendererCallPolicy::default(),
                         ..BrowserConfig::default()
                     },
-                    persistence: ProfilePersistence::Memory,
+                    persistence: ProfilePersistence::memory(),
                     transport: browser::TransportConfig::Custom(factory),
                     carrier: Arc::new(
                         EmbeddedCarrier::new()
@@ -540,8 +540,7 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
                 | TabEvent::FetchFailed
                 | TabEvent::ScriptFailed
                 | TabEvent::FileDialogOpened { .. }
-                | TabEvent::DownloadWillBegin(_)
-                | TabEvent::DownloadEnd(_)
+                | TabEvent::NavigationBecameDownload { .. }
                 | TabEvent::WorkerStarted { .. }
                 | TabEvent::WorkerOwnerAdded { .. }
                 | TabEvent::WorkerStopped { .. }
@@ -692,7 +691,7 @@ async fn render_image(tab: &TabHandle, run: &Run) -> Result<renderer::RgbaImage,
 async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
     matches!(
         run.within(tab.execute_script(browser::ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: browser::ExecutionTarget::MAIN,
             source: browser::ScriptSource::BrowserStrict("String(host.__tbPendingFrameCallbacks())"),
             timeout: None,
         }))

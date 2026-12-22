@@ -6,7 +6,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use browser::{BrowserHandle, NavigableUrl, TabHandle, TabId, UserContextId};
+use browser::{BrowserHandle, NavigableUrl, NewTabOptions, TabHandle, TabId, UserContextId};
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::{Method, StatusCode};
 use percent_encoding::percent_decode_str;
@@ -190,7 +190,8 @@ async fn new_target_route(request: &Request, state: &AppState) -> Response {
     let decoded = new_target_url(request);
     let url = NavigableUrl::parse(&decoded)
         .map_or_else(|| "about:blank".to_owned(), |parsed| parsed.to_string());
-    match create_page_target(&state.browser, &UserContextId::default_context(), &url).await {
+    let options = NewTabOptions::in_current_window(UserContextId::default_context());
+    match create_page_target(&state.browser, options, &url).await {
         Ok(tab) => json_route(&target_json(
             state.bound,
             &TargetEntry {

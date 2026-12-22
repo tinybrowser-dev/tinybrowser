@@ -7,6 +7,7 @@ pub mod dialer;
 
 pub use dialer::{
     Admission, BodyStream, DialDelivery, DialOptions, Dialed, Dialer, StreamInput, Unlimited,
+    read_body,
 };
 
 fn document_url(origin: &url::Origin) -> Option<Url> {
@@ -15,14 +16,8 @@ fn document_url(origin: &url::Origin) -> Option<Url> {
 
 // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
 // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-pub fn watch_redirects(
-    request: &DialRequest,
-    initiator: &url::Origin,
-    outbound: &mut Request,
-    redirect: Option<&net::RequestRedirectGate>,
-) {
+pub fn watch_redirects(request: &DialRequest, initiator: &url::Origin, outbound: &mut Request) {
     let csp = request.csp.clone();
-    let redirect = redirect.cloned();
     // https://www.w3.org/TR/mixed-content/#should-block-response — dials carry Destination::Document only for top-level navigations, which the algorithm exempts.
     let mixed_prohibits = request_restricts_mixed_content(request, initiator);
     // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request — an upgradeable image or a UIR-upgraded request rewrites its insecure redirect hops instead of blocking them.
@@ -31,11 +26,11 @@ pub fn watch_redirects(
         || csp
             .as_ref()
             .is_some_and(|gate| gate.upgrades_insecure_requests());
-    if csp.is_none() && redirect.is_none() && !mixed_prohibits {
+    if csp.is_none() && !mixed_prohibits {
         return;
     }
     let document_url = document_url(initiator).unwrap_or_else(net::about_blank);
-    outbound.on_redirect = Some(Arc::new(move |next, redirects, hop_status| {
+    outbound.on_redirect = Some(Arc::new(move |next, redirects| {
         if let Some(csp) = &csp
             && !csp.allows(&document_url, next, redirects)
         {
@@ -48,10 +43,7 @@ pub fn watch_redirects(
                 net::RedirectDecision::Block { url: next.clone() }
             };
         }
-        match redirect.as_ref() {
-            Some(gate) => Arc::as_ref(gate)(next, redirects, hop_status),
-            None => net::RedirectDecision::Follow,
-        }
+        net::RedirectDecision::Follow
     }));
 }
 
@@ -219,8 +211,6 @@ impl DialHead {
 pub struct Initiator<'a> {
     pub origin: &'a url::Origin,
     pub space: net::AddressSpace,
-    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-    pub redirect: Option<&'a net::RequestRedirectGate>,
 }
 
 // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an upgradeable image request rewrites an http URL to https unless its host is an IP address.
@@ -324,20 +314,6 @@ pub fn outbound_request<S: BuildHasher>(
     // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
     cache_mode_headers(request, &mut outbound);
     let destination = request.destination;
-    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
-    let sec_fetch_dest = match destination {
-        Destination::Document { .. } => "document",
-        Destination::Iframe => "iframe",
-        Destination::Subresource => match kind {
-            DialKind::JsFetch | DialKind::Ping => "empty",
-            DialKind::ClassicScript | DialKind::ModuleScript => "script",
-            DialKind::Stylesheet => "style",
-            DialKind::Image => "image",
-            DialKind::Font => "font",
-            DialKind::FrameLoad => "iframe",
-            DialKind::CspReport => "report",
-        },
-    };
     if kind == DialKind::FrameLoad {
         // https://fetch.spec.whatwg.org/#concept-main-fetch
         static_header(&mut outbound, "Accept", NAVIGATION_ACCEPT);
@@ -350,7 +326,14 @@ pub fn outbound_request<S: BuildHasher>(
         // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
         static_header(&mut outbound, "Sec-Fetch-User", "?1");
     }
-    static_header(&mut outbound, "Sec-Fetch-Dest", sec_fetch_dest);
+    if matches!(destination, Destination::Document { .. }) {
+        color_scheme_hint(&mut outbound);
+    }
+    static_header(
+        &mut outbound,
+        "Sec-Fetch-Dest",
+        sec_fetch_dest(destination, kind),
+    );
     static_header(&mut outbound, "Sec-Fetch-Mode", cors.mode.as_str());
     if !request.body.is_empty() {
         outbound.body = Some(request.body.clone());
@@ -453,8 +436,30 @@ fn cache_mode_headers(request: &DialRequest, outbound: &mut Request) {
     }
 }
 
+// https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
+fn sec_fetch_dest(destination: Destination, kind: DialKind) -> &'static str {
+    match destination {
+        Destination::Document { .. } => "document",
+        Destination::Iframe => "iframe",
+        Destination::Subresource => match kind {
+            DialKind::JsFetch | DialKind::Ping => "empty",
+            DialKind::ClassicScript | DialKind::ModuleScript => "script",
+            DialKind::Stylesheet => "style",
+            DialKind::Image => "image",
+            DialKind::Font => "font",
+            DialKind::FrameLoad => "iframe",
+            DialKind::CspReport => "report",
+        },
+    }
+}
+
 // https://wicg.github.io/user-preference-media-features-headers/#sec-ch-prefers-color-scheme
-const SEC_CH_PREFERS_COLOR_SCHEME: &str = "dark";
+// https://wicg.github.io/ua-client-hints/#secure-transport
+fn color_scheme_hint(request: &mut Request) {
+    if secure_context::is_potentially_trustworthy(&request.url) {
+        static_header(request, "Sec-CH-Prefers-Color-Scheme", "dark");
+    }
+}
 
 // https://fetch.spec.whatwg.org/#concept-main-fetch
 const NAVIGATION_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";
@@ -500,13 +505,7 @@ pub fn navigation_request(
         // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
         static_header(&mut request, "Sec-Fetch-User", "?1");
     }
-    if secure_context::is_potentially_trustworthy(url) {
-        static_header(
-            &mut request,
-            "Sec-CH-Prefers-Color-Scheme",
-            SEC_CH_PREFERS_COLOR_SCHEME,
-        );
-    }
+    color_scheme_hint(&mut request);
     request
 }
 

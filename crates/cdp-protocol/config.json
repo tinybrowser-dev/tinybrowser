@@ -3,6 +3,7 @@
     "Accessibility.disable",
     "Accessibility.enable",
     "Accessibility.getFullAXTree",
+    "Browser.cancelDownload",
     "Browser.close",
     "Browser.getVersion",
     "Browser.setDownloadBehavior",
@@ -132,6 +133,8 @@
     "Tracing.end"
   ],
   "events": [
+    "Browser.downloadProgress",
+    "Browser.downloadWillBegin",
     "CSS.styleSheetAdded",
     "Fetch.authRequired",
     "Fetch.requestPaused",

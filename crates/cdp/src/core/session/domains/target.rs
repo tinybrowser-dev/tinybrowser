@@ -1,4 +1,4 @@
-use browser::{TabId, UserContextId};
+use browser::{NewTabOptions, TabId, TabPlacement, UserContextId};
 use cdp_protocol::browser::BrowserContextId;
 use cdp_protocol::target as cdp;
 
@@ -226,7 +226,17 @@ impl Session {
             params.browser_context_id.as_ref().map(|id| id.0.as_str()),
             &UserContextId::default_context(),
         )?;
-        let tab = create_page_target(&self.browser, &user_context, &params.url).await?;
+        let options = NewTabOptions {
+            user_context,
+            placement: if params.new_window == Some(true) {
+                TabPlacement::NewWindow
+            } else {
+                TabPlacement::CurrentWindow
+            },
+            active: params.background != Some(true),
+            index: None,
+        };
+        let tab = create_page_target(&self.browser, options, &params.url).await?;
         if self.auto_attach {
             let session_id = self.mint(Target::Page(tab.clone()));
             self.auto_attached_tabs.insert(tab.id());

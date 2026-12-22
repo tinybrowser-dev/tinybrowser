@@ -256,7 +256,7 @@ impl Dialer {
         let deadline = Instant::now() + crate::budget(request);
         let permit = admission.acquire(deadline).await?;
         validators.apply(&mut outbound)?;
-        watch_redirects(request, initiator.origin, &mut outbound, initiator.redirect);
+        watch_redirects(request, initiator.origin, &mut outbound);
         let response = match self.agent.send(outbound).await {
             Ok(response) => response,
             Err(net::NetError::RedirectBlocked { url }) => {
@@ -296,21 +296,7 @@ impl Dialer {
         let body = if head.null_body() {
             ResponseBody::Bytes(Vec::new())
         } else {
-            let mut reader = BodyReader::new(
-                response,
-                BodyMode::Buffer {
-                    integrity: request.integrity.clone(),
-                },
-            )
-            .await;
-            loop {
-                match reader.next().await {
-                    BodyEvent::Chunk(_) => {}
-                    BodyEvent::Done(body) => break ResponseBody::Bytes(body),
-                    BodyEvent::DecodeError => break ResponseBody::Undecodable,
-                    BodyEvent::Failed(failure) => return Err(failure),
-                }
-            }
+            read_body(response, request.integrity.clone()).await?
         };
         let outcome = head.into_outcome(body);
         self.cache
@@ -351,6 +337,22 @@ impl Dialer {
     ) -> Result<Request, DialFailure> {
         let sheets = self.sheets.lock();
         outbound_request(request, initiator, deadline, &sheets)
+    }
+}
+
+// https://fetch.spec.whatwg.org/#body-fully-read
+pub async fn read_body(
+    response: net::Response,
+    integrity: Option<String>,
+) -> Result<ResponseBody, DialFailure> {
+    let mut reader = BodyReader::new(response, BodyMode::Buffer { integrity }).await;
+    loop {
+        match reader.next().await {
+            BodyEvent::Chunk(_) => {}
+            BodyEvent::Done(body) => return Ok(ResponseBody::Bytes(body)),
+            BodyEvent::DecodeError => return Ok(ResponseBody::Undecodable),
+            BodyEvent::Failed(failure) => return Err(failure),
+        }
     }
 }
 
@@ -555,7 +557,6 @@ mod tests {
         let initiator = Initiator {
             origin: &origin,
             space: net::AddressSpace::Public,
-            redirect: None,
         };
         let request = test_request(
             "https://page.test/data",
@@ -642,7 +643,6 @@ mod tests {
         let initiator = Initiator {
             origin: &origin,
             space: net::AddressSpace::Public,
-            redirect: None,
         };
         let overrides = net::RequestOverrides {
             identity: None,
@@ -742,7 +742,6 @@ mod tests {
         let initiator = Initiator {
             origin: &origin,
             space: net::AddressSpace::Public,
-            redirect: None,
         };
         let fetch_req = test_request(
             "https://page.test/clock",
@@ -781,7 +780,6 @@ mod tests {
         let initiator = Initiator {
             origin: &origin,
             space: net::AddressSpace::Public,
-            redirect: None,
         };
 
         let sheet_req = test_request(
@@ -852,7 +850,6 @@ mod tests {
             Initiator {
                 origin: &rp_origin,
                 space: net::AddressSpace::Public,
-                redirect: None,
             },
             Instant::now(),
             &HashMap::new(),
@@ -877,7 +874,6 @@ mod tests {
             Initiator {
                 origin: &rp_origin,
                 space: net::AddressSpace::Public,
-                redirect: None,
             },
             Instant::now(),
             &HashMap::new(),
@@ -895,6 +891,39 @@ mod tests {
         );
     }
 
+    // https://wicg.github.io/user-preference-media-features-headers/#sec-ch-prefers-color-scheme
+    #[test]
+    fn a_page_started_document_navigation_sends_the_hint_to_a_trustworthy_url() {
+        let page = Url::parse("http://page.test/").unwrap().origin();
+        let hint = |url: &str, destination: net::Destination| {
+            let url = Url::parse(url).unwrap();
+            let mut navigation = DialRequest::new(RequestPolicy::FrameLoad, &url, &page);
+            navigation.destination = destination;
+            crate::outbound_request(
+                &navigation,
+                Initiator {
+                    origin: &page,
+                    space: net::AddressSpace::Public,
+                },
+                Instant::now(),
+                &HashMap::new(),
+            )
+            .expect("navigation request")
+            .headers
+            .get("sec-ch-prefers-color-scheme")
+            .map(<[u8]>::to_vec)
+        };
+        let document = net::Destination::Document {
+            user_activated: false,
+        };
+        assert_eq!(
+            hint("https://other.test/", document).as_deref(),
+            Some(b"dark".as_slice())
+        );
+        assert_eq!(hint("http://other.test/", document), None);
+        assert_eq!(hint("https://other.test/", net::Destination::Iframe), None);
+    }
+
     // https://www.w3.org/TR/mixed-content/#should-block-fetch
     #[test]
     fn a_secure_initiator_blocks_insecure_fetch_and_upgrades_insecure_image() {
@@ -904,7 +933,6 @@ mod tests {
         let initiator = Initiator {
             origin: &secure_origin,
             space: net::AddressSpace::Public,
-            redirect: None,
         };
 
         let fetch = DialRequest::new(
@@ -935,7 +963,6 @@ mod tests {
         let http_initiator = Initiator {
             origin: &insecure_origin,
             space: net::AddressSpace::Public,
-            redirect: None,
         };
         assert!(
             crate::outbound_request(&fetch, http_initiator, Instant::now(), &HashMap::new())

@@ -41,8 +41,8 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     {
         let world = world(ctx)?;
         let mut world = world.borrow_mut();
-        world.pristine_blob = Some(Persistent::save(ctx, blob));
-        world.pristine_set_timeout = Some(Persistent::save(ctx, set_timeout));
+        world.handles.pristine_blob = Some(Persistent::save(ctx, blob));
+        world.handles.pristine_set_timeout = Some(Persistent::save(ctx, set_timeout));
     }
 
     if let Ok(canvas) = globals.get::<_, Object>("HTMLCanvasElement") {
@@ -235,6 +235,7 @@ fn to_blob<'js>(
         .call((callback, blob))?;
     let schedule = world(&ctx)?
         .borrow()
+        .handles
         .pristine_set_timeout
         .clone()
         .ok_or_else(|| Exception::throw_internal(&ctx, "setTimeout is missing"))?;
@@ -308,6 +309,7 @@ fn reject_dom<'js>(
 fn blob_value<'js>(ctx: &Ctx<'js>, mime: &str, bytes: Vec<u8>) -> Result<Value<'js>> {
     let constructor = world(ctx)?
         .borrow()
+        .handles
         .pristine_blob
         .clone()
         .ok_or_else(|| Exception::throw_internal(ctx, "Blob is missing"))?

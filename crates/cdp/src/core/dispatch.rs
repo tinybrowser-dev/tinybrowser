@@ -329,12 +329,20 @@ pub(crate) fn requested_frame(
     Ok(FrameId::new(renderer_frame))
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate
+pub(crate) struct AwaitedNavigation {
+    pub(crate) navigation: Option<browser::NavigationId>,
+    pub(crate) error_text: Option<&'static str>,
+    pub(crate) is_download: bool,
+}
+
 pub(crate) async fn wait_for_navigation_with_id(
     mut events: mpsc::Receiver<TabEvent>,
     duration: Duration,
-) -> (Option<browser::NavigationId>, Option<&'static str>) {
+) -> AwaitedNavigation {
     let deadline = Instant::now() + duration;
     let mut nav_id = None;
+    let mut is_download = false;
     let navigation = async {
         loop {
             match events.recv().await {
@@ -352,9 +360,11 @@ pub(crate) async fn wait_for_navigation_with_id(
                     }
                 }
                 Some(TabEvent::Navigated) => return None,
-                Some(TabEvent::DownloadWillBegin(started))
-                    if started.frame == FrameId::MAIN && started.navigation =>
-                {
+                Some(TabEvent::NavigationBecameDownload {
+                    frame: FrameId::MAIN,
+                    ..
+                }) => {
+                    is_download = true;
                     return Some("net::ERR_ABORTED");
                 }
                 Some(TabEvent::NavigationFailed(reason)) => {
@@ -374,12 +384,16 @@ pub(crate) async fn wait_for_navigation_with_id(
             }
         }
     };
-    let err = tokio::select! {
+    let error_text = tokio::select! {
         biased;
         result = navigation => result,
         () = rt::sleep_until(deadline) => Some("net::ERR_TIMED_OUT"),
     };
-    (nav_id, err)
+    AwaitedNavigation {
+        navigation: nav_id,
+        error_text,
+        is_download,
+    }
 }
 
 pub(crate) async fn open_url(tab: &TabHandle, url: &str) -> Result<GotoOutcome, DispatchError> {

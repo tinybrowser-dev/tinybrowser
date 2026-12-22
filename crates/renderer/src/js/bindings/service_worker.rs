@@ -67,7 +67,7 @@ fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) ->
                 };
                 let (frame, services) = {
                     let world = register_world.borrow();
-                    (world.frame(), Arc::clone(&world.runtime.services))
+                    (world.target(), Arc::clone(&world.runtime.services))
                 };
                 let reply = services.register_service_worker(
                     frame,
@@ -100,7 +100,7 @@ fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) ->
                 let (frame, client_url, services) = {
                     let world = client_world.borrow();
                     (
-                        world.frame(),
+                        world.frame()?,
                         world.doc().document_url.to_string(),
                         Arc::clone(&world.runtime.services),
                     )
@@ -139,7 +139,7 @@ fn install_registration(
             let get_world = get_world.upgrade()?;
             let (frame, services) = {
                 let world = get_world.borrow();
-                (world.frame(), Arc::clone(&world.runtime.services))
+                (world.target(), Arc::clone(&world.runtime.services))
             };
             services
                 .service_worker_registration(frame, &client_url)
@@ -157,7 +157,7 @@ fn install_registration(
             };
             let (frame, services) = {
                 let world = get_all_world.borrow();
-                (world.frame(), Arc::clone(&world.runtime.services))
+                (world.target(), Arc::clone(&world.runtime.services))
             };
             services
                 .service_worker_registrations(frame, &client_url)
@@ -177,7 +177,7 @@ fn install_registration(
             };
             let (frame, services) = {
                 let world = update_world.borrow();
-                (world.frame(), Arc::clone(&world.runtime.services))
+                (world.target(), Arc::clone(&world.runtime.services))
             };
             job_json(services.update_service_worker(frame, &scope, &client_url))
         }),
@@ -193,7 +193,7 @@ fn install_registration(
             };
             let (frame, services) = {
                 let world = unregister_world.borrow();
-                (world.frame(), Arc::clone(&world.runtime.services))
+                (world.target(), Arc::clone(&world.runtime.services))
             };
             job_json(services.unregister_service_worker(frame, &scope, &client_url))
         }),
@@ -224,7 +224,7 @@ fn install_service_worker_ports(
                 let (frame, client_url, services) = {
                     let world = post_world.borrow();
                     (
-                        world.frame(),
+                        world.target(),
                         world.doc().document_url.to_string(),
                         Arc::clone(&world.runtime.services),
                     )
@@ -250,7 +250,7 @@ fn install_service_worker_ports(
             let (frame, client_url, services) = {
                 let world = relay_world.borrow();
                 (
-                    world.frame(),
+                    world.target(),
                     world.doc().document_url.to_string(),
                     Arc::clone(&world.runtime.services),
                 )
@@ -282,7 +282,9 @@ fn install_service_worker_ports(
             };
             let (frame, services) = {
                 let world = focus_world.borrow();
-                let frame = world.frame();
+                let Some(frame) = world.frame() else {
+                    return;
+                };
                 world.runtime.shared.lock().focused_frame = frame;
                 (frame, Arc::clone(&world.runtime.services))
             };
@@ -448,7 +450,7 @@ fn install_worker_clients(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>
             let worker_client_world = worker_client_world.upgrade()?;
             let (frame, services) = {
                 let world = worker_client_world.borrow();
-                (world.frame(), Arc::clone(&world.runtime.services))
+                (world.target(), Arc::clone(&world.runtime.services))
             };
             services
                 .service_worker_worker_client(frame, &url, &client_type)

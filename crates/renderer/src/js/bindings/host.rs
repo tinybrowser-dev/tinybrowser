@@ -1326,6 +1326,7 @@ pub(crate) fn put_forwards<'js>(
         .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let reflect_set = world(ctx)?
         .borrow()
+        .handles
         .pristine_reflect_set
         .clone()
         .ok_or_else(|| Exception::throw_internal(ctx, "Reflect.set was not captured"))?;

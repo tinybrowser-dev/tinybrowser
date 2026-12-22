@@ -78,8 +78,7 @@ impl BrowserConfig {
     #[must_use]
     pub fn unsupported_option(&self, transport: &TransportConfig) -> Option<TransportOnlyOption> {
         match transport {
-            #[cfg(not(target_family = "wasm"))]
-            TransportConfig::Native(_) => None,
+            TransportConfig::Configurable(_) => None,
             TransportConfig::Custom(_) => {
                 if !matches!(self.proxy, net::ProxyConfig::None) {
                     Some(TransportOnlyOption::Proxy)
@@ -92,17 +91,6 @@ impl BrowserConfig {
                 }
             }
         }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[must_use]
-    pub fn native_transport(&self) -> TransportConfig {
-        TransportConfig::Native(net::NativeOptions {
-            proxy: self.proxy.clone(),
-            accept_invalid_certs: false,
-            resolve: self.resolve.clone(),
-            tls_cas: self.tls_ca.clone(),
-        })
     }
 }
 

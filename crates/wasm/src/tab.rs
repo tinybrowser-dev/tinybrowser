@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use browser::{
     AutomationSession, BrowserHandle, ExecuteScriptOptions, FrameInfo, ImportedHistoryEntry,
-    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle, UserContextId,
+    InitScriptId, NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle, UserContextId,
 };
-use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
+use renderer::{ExecutionTarget, FrameId, HistoryHandling, RemoteValue, ScriptSource};
 
 use crate::ax;
 use crate::bindings::exports::tinybrowser::browser::engine::{
@@ -121,8 +121,7 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         | TabEvent::NavigationResponded { .. }
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FileDialogOpened { .. }
-        | TabEvent::DownloadWillBegin(_)
-        | TabEvent::DownloadEnd(_)
+        | TabEvent::NavigationBecameDownload { .. }
         | TabEvent::WorkerStarted { .. }
         | TabEvent::WorkerOwnerAdded { .. }
         | TabEvent::WorkerStopped { .. }
@@ -295,18 +294,27 @@ impl GuestTab for TabBinding {
         self.last_response.lock().clone()
     }
 
-    fn add_preload_script(&self, script: String) -> u64 {
-        runtime::drive_sync(
+    // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript
+    fn add_preload_script(&self, script: String) -> Result<u64, String> {
+        self.ensure_open()?;
+        let id = runtime::drive_sync(
             self.handle
                 .add_init_script(script, ScriptInstallTiming::OnlyNextDocument),
-        )
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
+        )?
+        .map_err(|error| error.to_string())?;
+        match id {
+            InitScriptId::Tab(id) => Ok(id),
+            InitScriptId::Context(_) => {
+                Err(format!("tab returned a user-context script id {id:?}"))
+            }
+        }
     }
 
-    fn remove_preload_script(&self, id: u64) {
-        let _ = runtime::drive_sync(self.handle.remove_init_script(id));
+    // https://w3c.github.io/webdriver-bidi/#command-script-removePreloadScript
+    fn remove_preload_script(&self, id: u64) -> Result<(), String> {
+        self.ensure_open()?;
+        runtime::drive_sync(self.handle.remove_init_script(InitScriptId::Tab(id)))?
+            .map_err(|error| error.to_string())
     }
 
     fn add_binding(&self, name: String) {
@@ -332,7 +340,7 @@ impl GuestTab for TabBinding {
             return Err("evaluate timeoutMs must be a positive integer".to_owned());
         }
         let value = runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
-            frame,
+            target: ExecutionTarget::Frame(frame),
             source: ScriptSource::Page(&expression),
             timeout: Some(Duration::from_millis(timeout_ms)),
         }))?;
@@ -425,7 +433,7 @@ impl GuestTab for TabBinding {
         self.ensure_open()?;
         let script = input::upload_script(&selector, &files, append)?;
         let value = runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: ExecutionTarget::MAIN,
             source: ScriptSource::BrowserStrict(&script),
             timeout: None,
         }))?
@@ -490,14 +498,9 @@ impl GuestTab for TabBinding {
 
     fn dispatch_input(&self, event: InputEvent) -> Result<(), String> {
         self.ensure_open()?;
-        let script = input::action_script(&event)?;
-        runtime::drive_sync(self.handle.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
-            source: ScriptSource::BrowserStrict(&script),
-            timeout: None,
-        }))?
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        let events = input::input_events(&event)?;
+        runtime::drive_sync(self.handle.dispatch_input(FrameId::MAIN, events, None))?
+            .map_err(|error| error.to_string())
     }
 
     fn set_user_agent_override(&self, value: Option<WireIdentitySpec>) -> Result<(), String> {

@@ -140,10 +140,11 @@ fn user_context_error(error: browser::BrowserError, user_context: &UserContextId
         browser::BrowserError::UnknownUserContext => {
             BidiError::no_such_user_context(user_context.as_str())
         }
-        browser::BrowserError::UnsupportedUserContextOption => {
+        browser::BrowserError::UnsupportedUserContextOption(_) => {
             BidiError::unsupported_operation(error.to_string())
         }
         browser::BrowserError::UnknownTab
+        | browser::BrowserError::UnknownWindow
         | browser::BrowserError::InvalidOrigin
         | browser::BrowserError::InvalidStorageState
         | browser::BrowserError::PersistFailed
@@ -151,6 +152,7 @@ fn user_context_error(error: browser::BrowserError, user_context: &UserContextId
         | browser::BrowserError::TooManyTabs
         | browser::BrowserError::InvalidTimeZone
         | browser::BrowserError::OffscreenExists
+        | browser::BrowserError::UnknownDownload
         | browser::BrowserError::ServiceWorker(_)
         | browser::BrowserError::Stopped => BidiError::unknown_error(error.to_string()),
     }
@@ -1030,8 +1032,8 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
-            transport: TransportConfig::Native(NativeOptions::default()),
+            persistence: ProfilePersistence::memory(),
+            transport: TransportConfig::native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
             extension_test: false,
@@ -1085,8 +1087,8 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
-            transport: TransportConfig::Native(NativeOptions::default()),
+            persistence: ProfilePersistence::memory(),
+            transport: TransportConfig::native(NativeOptions::default()),
             carrier: Arc::new(NoRenderer),
             permission_request: None,
             extension_test: false,

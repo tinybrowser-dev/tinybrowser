@@ -642,7 +642,9 @@ fn window_named_non_id_names(
 }
 
 fn window_frame_signature(world: &crate::js::world::World) -> Vec<WindowFrameState> {
-    let root = world.frame();
+    let Some(root) = world.frame() else {
+        return Vec::new();
+    };
     let initial_children = {
         let shared = world.shared();
         let shared = shared.lock();

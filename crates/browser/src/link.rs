@@ -23,6 +23,7 @@ use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
 use crate::site::Site;
 use crate::storage::SessionStorage;
+use crate::window::WindowId;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall,
     NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply,
@@ -40,7 +41,8 @@ use ::extensions::{
     user_script_world_name,
 };
 use renderer::{
-    FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError, UnloadCheck,
+    ExecutionTarget, FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind,
+    TabError,
 };
 use rt::JoinHandle;
 use rt::timeout;
@@ -48,8 +50,7 @@ use tokio::sync::{oneshot, watch};
 use url::Url;
 
 pub(crate) mod embedded;
-#[cfg(not(target_family = "wasm"))]
-pub(crate) mod process;
+mod navigation;
 
 pub const DEFAULT_RENDERER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -98,11 +99,7 @@ const MAX_RENDERER_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — a window open from an embedded renderer runs on that renderer's own thread, so it has its own bound: a call that outlives it is a stalled browser or a shutdown, never progress.
-#[cfg(not(target_family = "wasm"))]
 const SYNC_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[cfg(not(target_family = "wasm"))]
-const SYNC_HOST_CALL_POLL: Duration = Duration::from_millis(2);
 
 type RendererClient = exchange::Client<BrowserToRenderer, RendererToBrowser>;
 type BrowserServiceServer = exchange::Server<BrowserToRenderer, RendererToBrowser>;
@@ -758,23 +755,27 @@ struct DialTask {
     initiator: url::Origin,
     initiator_space: net::AddressSpace,
     assignment: RendererAssignmentId,
-    redirect: Option<net::RequestRedirectGate>,
-    refused: Arc<SyncMutex<Option<(Url, u16)>>>,
     kill: watch::Receiver<bool>,
     cancel: watch::Receiver<bool>,
     registry: Arc<AssignmentRegistry>,
     tabs: TabRegistry,
-    browser: crate::browser::BrowserServices,
-    site: Site,
     tab_id: Option<TabId>,
 }
 
 impl DialTask {
+    fn top_frame(&self) -> Option<Url> {
+        let url = self.tabs.frame_url(self.tab_id?, FrameId::MAIN)?;
+        Url::parse(&url).ok()
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.cancel.borrow()
+            || *self.kill.borrow()
+            || self.registry.resolve(self.assignment).is_none()
+    }
+
     async fn race(&mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-        let top_frame = self
-            .tab_id
-            .and_then(|tab_id| self.tabs.frame_url(tab_id, FrameId::MAIN))
-            .and_then(|url| Url::parse(&url).ok());
+        let top_frame = self.top_frame();
         // https://fetch.spec.whatwg.org/#fetch-controller-abort — poll the dial first so a request aborted as it starts still begins and reports its abort
         tokio::select! {
             biased;
@@ -783,59 +784,11 @@ impl DialTask {
                 &self.initiator,
                 self.initiator_space,
                 self.assignment,
-                self.redirect.as_ref(),
                 top_frame.as_ref(),
             )) => result,
             _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
             _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
         }
-    }
-
-    fn cancel_streamed(&self, outcome: &Result<renderer::DialOutcome, renderer::DialFailure>) {
-        if let Ok(head) = outcome
-            && let renderer::ResponseBody::Streamed(stream) = &head.body
-        {
-            self.network.cancel_stream(self.assignment, *stream);
-        }
-    }
-
-    // https://fetch.spec.whatwg.org/#http-redirect-fetch
-    fn refuse_cross_site(
-        &self,
-        next: Url,
-        hop_status: u16,
-        outcome: &Result<renderer::DialOutcome, renderer::DialFailure>,
-    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-        self.cancel_streamed(outcome);
-        if redirect_is_bodyless_get(&self.request, hop_status)
-            && let Some(tab_id) = self.tab_id
-            && let Ok(handle) = self.browser.tab(tab_id)
-        {
-            let navigation = crate::actor::NavigationInitiator {
-                origin: self.initiator.clone(),
-                referrer: redirect_navigation_referrer(&self.request, &self.initiator),
-                referrer_policy: self.request.referrer_policy,
-                // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
-                secure_context: matches!(
-                    &self.initiator,
-                    url::Origin::Tuple(scheme, _, _) if scheme.as_str() == "https"
-                ),
-                // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
-                user_activated: matches!(
-                    self.request.destination,
-                    net::Destination::Document {
-                        user_activated: true
-                    }
-                ),
-                download: false,
-            };
-            rt::spawn(async move {
-                let _result = handle
-                    .continue_cross_site_redirect(next.as_str(), navigation)
-                    .await;
-            });
-        }
-        Err(renderer::DialFailure::Cancelled)
     }
 
     async fn run(mut self) -> Result<renderer::DialOutcome, renderer::DialFailure> {
@@ -846,82 +799,18 @@ impl DialTask {
             self.cancel_streamed(&outcome);
             outcome = self.race().await;
         }
-        let released = self.registry.resolve(self.assignment).is_none();
-        if released {
+        if self.registry.resolve(self.assignment).is_none() {
             self.cancel_streamed(&outcome);
         }
-        let refused = self.refused.lock().take();
-        if let Some((next, hop_status)) = refused {
-            if released || *self.cancel.borrow() || *self.kill.borrow() {
-                self.cancel_streamed(&outcome);
-                return Err(renderer::DialFailure::Cancelled);
-            }
-            outcome = self.refuse_cross_site(next, hop_status, &outcome);
-        }
-        if self.request.policy == renderer::RequestPolicy::FrameLoad
-            && let Some(frame) = self.request.frame
-            && let Some(tab_id) = self.tab_id
-            && let Ok(head) = &outcome
-        {
-            let mut cancel = |stream| self.network.cancel_stream(self.assignment, stream);
-            let committed = commit_frame_load(
-                &self.tabs,
-                &self.site,
-                tab_id,
-                frame,
-                head,
-                self.assignment,
-                &mut cancel,
-            );
-            if committed
-                && frame != FrameId::MAIN
-                && let Some(assignment) = self.registry.resolve(self.assignment)
-            {
-                assignment.refresh_grants(&self.tabs);
-            }
-            if committed
-                && !matches!(outcome.as_ref(), Ok(head) if matches!(head.status, 204 | 205 | 304))
-            {
-                if let Ok(head) = &outcome {
-                    let initiator = crate::network::origin_url(&self.initiator);
-                    let top_frame = self
-                        .tabs
-                        .frame_url(tab_id, FrameId::MAIN)
-                        .and_then(|url| Url::parse(&url).ok());
-                    let resource_type = if frame == FrameId::MAIN {
-                        dnr::ResourceType::MainFrame
-                    } else {
-                        dnr::ResourceType::SubFrame
-                    };
-                    let request = self.network.dnr_request(
-                        head.final_url.clone(),
-                        &head.final_method,
-                        resource_type,
-                        initiator.as_ref(),
-                        top_frame.as_ref(),
-                        Some(frame),
-                    );
-                    let parent = self.tabs.parent_of(tab_id, frame);
-                    self.network.dnr_record_document(
-                        frame,
-                        parent,
-                        dnr::DocumentKind::Committed,
-                        &request,
-                        &head.headers,
-                    );
-                }
-            } else if !committed {
-                if frame == FrameId::MAIN {
-                    self.network.dnr_reset_tab();
-                } else {
-                    self.network.dnr_forget_frame(frame);
-                }
-            }
-            if !committed {
-                outcome = Err(renderer::DialFailure::Cancelled);
-            }
-        }
         outcome
+    }
+
+    fn cancel_streamed(&self, outcome: &Result<renderer::DialOutcome, renderer::DialFailure>) {
+        if let Ok(head) = outcome
+            && let renderer::ResponseBody::Streamed(stream) = &head.body
+        {
+            self.network.cancel_stream(self.assignment, *stream);
+        }
     }
 }
 
@@ -1002,10 +891,10 @@ async fn route_service_call(
         }
         ServiceCall::Extension(Extension {
             context: extension_context,
-            frame,
+            caller,
             call,
         }) => {
-            let reply = context.extension_call(&assignment, extension_context, frame, call);
+            let reply = context.extension_call(&assignment, extension_context, caller, call);
             send_typed_reply::<Extension>(&context.responder, id, &reply).await?;
         }
         ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
@@ -1046,58 +935,6 @@ fn partition_key_for(request: &renderer::DialRequest, site: &crate::site::Site) 
     match request.destination {
         net::Destination::Document { .. } => net::site(&request.url).map(|site| site.to_string()),
         net::Destination::Iframe | net::Destination::Subresource => site.as_partition_key(),
-    }
-}
-
-// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-// https://wicg.github.io/private-network-access/#integration-with-fetch
-fn main_frame_load_allowed(site: &Site, request: &renderer::DialRequest) -> bool {
-    request.policy != renderer::RequestPolicy::FrameLoad
-        || request.frame != Some(FrameId::MAIN)
-        || site.allows_url(&request.url)
-}
-
-// https://fetch.spec.whatwg.org/#http-redirect-fetch
-// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-fn main_frame_redirect_gate(
-    site: &Site,
-    request: &renderer::DialRequest,
-    blocked: &Arc<SyncMutex<Option<(Url, u16)>>>,
-) -> Option<net::RequestRedirectGate> {
-    if request.policy != renderer::RequestPolicy::FrameLoad || request.frame != Some(FrameId::MAIN)
-    {
-        return None;
-    }
-    let site = site.clone();
-    let blocked = Arc::clone(blocked);
-    Some(Arc::new(
-        move |next: &Url, _redirects: u32, hop_status: u16| {
-            if site.allows_url(next) {
-                return net::RedirectDecision::Follow;
-            }
-            *blocked.lock() = Some((next.clone(), hop_status));
-            net::RedirectDecision::Block { url: next.clone() }
-        },
-    ))
-}
-
-// https://fetch.spec.whatwg.org/#http-redirect-fetch
-fn redirect_is_bodyless_get(request: &renderer::DialRequest, hop_status: u16) -> bool {
-    net::redirect_to_bodyless_get(hop_status, &request.method)
-        || (request.method == net::Method::GET && request.body.is_empty())
-}
-
-// https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-fn redirect_navigation_referrer(
-    request: &renderer::DialRequest,
-    initiator: &url::Origin,
-) -> Option<Url> {
-    match &request.referrer {
-        renderer::ReferrerRequest::Client { url } | renderer::ReferrerRequest::Url(url) => {
-            // https://url.spec.whatwg.org/#origin — an extension URL keeps the tuple origin the browser assigns its scheme
-            (web_origin::from_url(url) == *initiator).then(|| url.clone())
-        }
-        renderer::ReferrerRequest::NoReferrer => None,
     }
 }
 
@@ -1249,54 +1086,6 @@ fn content_script_url(recorded: &Url, reported: &Url, initiator: Option<&Url>) -
         };
     }
     None
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
-// https://w3c.github.io/webappsec-csp/#sandbox
-// https://wicg.github.io/private-network-access/#integration-with-html
-fn commit_frame_load(
-    tabs: &TabRegistry,
-    site: &crate::site::Site,
-    tab: TabId,
-    frame: FrameId,
-    head: &renderer::DialOutcome,
-    host: RendererAssignmentId,
-    cancel_stream: &mut dyn FnMut(renderer::StreamId),
-) -> bool {
-    if frame == FrameId::MAIN {
-        if !site.allows_url(&head.final_url) {
-            if let renderer::ResponseBody::Streamed(stream) = &head.body {
-                cancel_stream(*stream);
-            }
-            return false;
-        }
-        // https://fetch.spec.whatwg.org/#statuses
-        if matches!(head.status, 204 | 205 | 304) {
-            return true;
-        }
-        if tabs
-            .commit_main_document(
-                tab,
-                &head.final_url,
-                crate::frames::MainSpace::Set(head.address_space),
-                Some(host),
-            )
-            .is_err()
-        {
-            return false;
-        }
-        return true;
-    }
-    let ancestors = tabs.ancestor_origins(tab, frame);
-    if frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors) {
-        if let renderer::ResponseBody::Streamed(stream) = &head.body {
-            cancel_stream(*stream);
-        }
-        return false;
-    }
-    let csp = renderer::SandboxFlags::from_csp_headers(&head.headers);
-    tabs.commit_child_frame(tab, frame, &head.final_url, csp, head.address_space)
-        .is_ok()
 }
 
 async fn route_websocket_call(
@@ -1477,14 +1266,9 @@ fn route_dial_call(
     if !destination_matches_policy(&request) {
         return Err(RendererViolation);
     }
-    if !main_frame_load_allowed(&assignment.site, &request) {
-        return Err(RendererViolation);
-    }
     // https://wicg.github.io/private-network-access/#integration-with-fetch
     let initiator_space = assignment.address_space(&context.tabs, &initiator);
     request.partition_key = partition_key_for(&request, &assignment.site);
-    let blocked_navigation = Arc::new(SyncMutex::new(None));
-    let redirect = main_frame_redirect_gate(&assignment.site, &request, &blocked_navigation);
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
     let worker_kill = context.kill.clone();
@@ -1504,18 +1288,23 @@ fn route_dial_call(
         initiator,
         initiator_space,
         assignment: assignment_id,
-        redirect,
-        refused: blocked_navigation,
         kill,
         cancel: cancel_rx,
         registry: context.registry.clone(),
         tabs: context.tabs.clone(),
-        browser: context.browser.clone(),
-        site: assignment.site.clone(),
         tab_id: assignment.tab(),
     };
+    let browser = context.browser.clone();
+    let site = assignment.site.clone();
     rt::spawn(async move {
-        let outcome = task.run().await;
+        let outcome = match (task.request.policy, task.request.frame, task.tab_id) {
+            (renderer::RequestPolicy::FrameLoad, Some(frame), Some(tab)) => {
+                navigation::NavigationTask::new(task, browser, site, tab, frame)
+                    .run()
+                    .await
+            }
+            _ => task.run().await,
+        };
         dials.lock().remove(&id);
         if responder
             .reply(
@@ -1563,139 +1352,15 @@ fn spawn_window_close(
         if !script_closable {
             return;
         }
-        // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
-        if matches!(
-            tab.prompt_to_unload(FrameId::MAIN).await,
-            Ok(UnloadCheck::Canceled)
-        ) {
-            return;
+        if let Err(error) = browser.close_tab_unless_canceled(target).await {
+            logging::warn!(target: "browser::link", "window.close kept tab {target:?} open: {error}");
         }
-        let _result = browser.close_tab(target).await;
     });
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
 fn navigable_popup_url(url: Url) -> Option<Url> {
     matches!(url.scheme(), "about" | "blob" | "http" | "https").then_some(url)
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
-// https://w3c.github.io/webappsec-csp/#directive-frame-ancestors
-fn frame_blocked_by_headers(
-    headers: &[(String, String)],
-    url: &Url,
-    ancestors: &[url::Origin],
-) -> bool {
-    let target_origin = web_origin::from_url(url);
-    let mut has_frame_ancestors = false;
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("content-security-policy") {
-            continue;
-        }
-        for policy in value.split(',') {
-            for directive in policy.split(';') {
-                let mut tokens = directive.split_ascii_whitespace();
-                let Some(directive_name) = tokens.next() else {
-                    continue;
-                };
-                if !directive_name.eq_ignore_ascii_case("frame-ancestors") {
-                    continue;
-                }
-                let sources: Vec<&str> = tokens.collect();
-                has_frame_ancestors = true;
-                if ancestors.iter().any(|ancestor| {
-                    !sources
-                        .iter()
-                        .any(|source| ancestor_matches_source(ancestor, &target_origin, source))
-                }) {
-                    return true;
-                }
-            }
-        }
-    }
-    if has_frame_ancestors {
-        return false;
-    }
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("x-frame-options") {
-            continue;
-        }
-        let trimmed = value.trim();
-        if trimmed.eq_ignore_ascii_case("deny") {
-            return true;
-        }
-        if trimmed.eq_ignore_ascii_case("sameorigin")
-            && ancestors.iter().any(|ancestor| ancestor != &target_origin)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn ancestor_matches_source(
-    ancestor: &url::Origin,
-    target_origin: &url::Origin,
-    source: &str,
-) -> bool {
-    if source.eq_ignore_ascii_case("'none'") {
-        return false;
-    }
-    if source.eq_ignore_ascii_case("'self'") {
-        return ancestor == target_origin;
-    }
-    let url::Origin::Tuple(scheme, host, port) = ancestor else {
-        return false;
-    };
-    if source == "*" {
-        return matches!(scheme.as_str(), "http" | "https");
-    }
-    if let Some(required_scheme) = source.strip_suffix(':') {
-        return scheme.eq_ignore_ascii_case(required_scheme);
-    }
-    let (required_scheme, rest) = match source.split_once("://") {
-        Some((s, r)) => (Some(s), r),
-        None => (None, source),
-    };
-    if let Some(required) = required_scheme {
-        if !scheme.eq_ignore_ascii_case(required) {
-            return false;
-        }
-    } else if let url::Origin::Tuple(target_scheme, _, _) = target_origin {
-        let scheme_ok = scheme == target_scheme || (target_scheme == "http" && scheme == "https");
-        if !scheme_ok {
-            return false;
-        }
-    } else {
-        return false;
-    }
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let (host_pattern, required_port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.contains(']') => (h, Some(p)),
-        _ => (authority, None),
-    };
-    if let Some(req_port) = required_port {
-        if req_port != "*" && req_port.parse::<u16>().ok() != Some(*port) {
-            return false;
-        }
-    } else {
-        let default_port = match scheme.as_str() {
-            "http" => Some(80u16),
-            "https" => Some(443u16),
-            _ => None,
-        };
-        if default_port != Some(*port) {
-            return false;
-        }
-    }
-    let host_str = host.to_string();
-    if let Some(suffix) = host_pattern.strip_prefix("*.") {
-        let suffix = suffix.to_ascii_lowercase();
-        let host_lower = host_str.to_ascii_lowercase();
-        host_lower.ends_with(&format!(".{suffix}"))
-    } else {
-        host_str.eq_ignore_ascii_case(host_pattern)
-    }
 }
 
 fn window_initiator(
@@ -1869,124 +1534,40 @@ fn sync_window_open(
     match plan {
         WindowOpenPlan::Refused => Some(ServicePayload::reply::<browsing::WindowOpen>(&None)),
         WindowOpenPlan::Open(options) => {
-            #[cfg(target_family = "wasm")]
-            {
-                let window =
-                    rt::local::block_on(open_browser_window(context, assignment, options)).ok()?;
-                Some(ServicePayload::reply::<browsing::WindowOpen>(&window))
-            }
-            #[cfg(not(target_family = "wasm"))]
-            {
-                // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — an embedded renderer runs on its own thread, so it can wait for the browser to create the popup's tab instead of dropping the window.
-                let window = block_on_host_call(
-                    &context.kill,
-                    SYNC_HOST_CALL_TIMEOUT,
-                    without_task_budget(open_browser_window(context, assignment, options)),
-                )
-                .flatten();
-                Some(ServicePayload::reply::<browsing::WindowOpen>(&window))
-            }
+            // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — an embedded renderer waits for the browser to create the popup's tab instead of dropping the window.
+            let window = wait_for_host(
+                &context.kill,
+                Some(SYNC_HOST_CALL_TIMEOUT),
+                open_browser_window(context, assignment, options),
+            )
+            .flatten();
+            Some(ServicePayload::reply::<browsing::WindowOpen>(&window))
         }
     }
 }
 
-#[cfg(target_family = "wasm")]
+// https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body while the browser keeps the stream producer running, and a chunk may take arbitrarily long to arrive, so only the kill watch may end the wait.
 fn sync_dial_read(
-    _kill: &watch::Sender<bool>,
+    kill: &watch::Sender<bool>,
     authority: &Assignment,
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
 ) -> ServicePayload {
-    let result = rt::local::block_on(authority.network.read_stream(assignment, id))
-        .unwrap_or(Err(renderer::DialFailure::Connect))
+    let result = wait_for_host(kill, None, authority.network.read_stream(assignment, id))
+        .unwrap_or(Err(renderer::DialFailure::Timeout))
         .map(|chunk| chunk.map(BodyChunk::new));
     ServicePayload::reply::<network::DialRead>(&result)
 }
 
-// https://fetch.spec.whatwg.org/#concept-stream
-#[cfg(not(target_family = "wasm"))]
-fn sync_dial_read(
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a browser that is shutting down must end the wait instead of leaking the renderer thread.
+fn wait_for_host<T>(
     kill: &watch::Sender<bool>,
-    authority: &Assignment,
-    assignment: RendererAssignmentId,
-    id: renderer::StreamId,
-) -> ServicePayload {
-    // https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body on its own thread while the browser runtime keeps the stream producer running, and a chunk may take arbitrarily long to arrive, so only the kill watch may end the wait.
-    let result = block_on_host_call_until_killed(
-        kill,
-        without_task_budget(authority.network.read_stream(assignment, id)),
-    )
-    .unwrap_or(Err(renderer::DialFailure::Timeout))
-    .map(|chunk| chunk.map(BodyChunk::new));
-    ServicePayload::reply::<network::DialRead>(&result)
-}
-
-// https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html — a host read blocks the renderer task, whose cooperative budget is never replenished inside a nested block_on, so the read must opt out or it starves on a ready channel.
-#[cfg(not(target_family = "wasm"))]
-fn without_task_budget<F: Future>(future: F) -> tokio::task::coop::Unconstrained<F> {
-    tokio::task::coop::unconstrained(future)
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a nested block_on on a renderer's runtime thread stops that runtime's timer driver, so the bound is wall-clock polling of the kill watch and the call itself; a browser that is shutting down must end the wait instead of leaking the renderer thread.
-#[cfg(not(target_family = "wasm"))]
-fn block_on_host_call<T>(
-    kill: &watch::Sender<bool>,
-    limit: Duration,
+    limit: Option<Duration>,
     future: impl Future<Output = T>,
 ) -> Option<T> {
-    poll_host_call(kill, Some(Instant::now() + limit), future)
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a body read has no bound of its own: the producer alone decides when a chunk arrives, so only the kill watch ends the wait.
-#[cfg(not(target_family = "wasm"))]
-fn block_on_host_call_until_killed<T>(
-    kill: &watch::Sender<bool>,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    poll_host_call(kill, None, future)
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn poll_host_call<T>(
-    kill: &watch::Sender<bool>,
-    deadline: Option<Instant>,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    struct Unpark(std::thread::Thread);
-
-    impl std::task::Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    if *kill.borrow() {
-        return None;
-    }
-    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut context = std::task::Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return Some(value);
-        }
-        if *kill.borrow() {
-            return None;
-        }
-        let Some(deadline) = deadline else {
-            std::thread::park_timeout(SYNC_HOST_CALL_POLL);
-            continue;
-        };
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        std::thread::park_timeout((deadline - now).min(SYNC_HOST_CALL_POLL));
-    }
+    rt::block_on_until(future, limit.map(|limit| Instant::now() + limit), || {
+        *kill.borrow()
+    })
 }
 
 impl WindowRouter<'_> {
@@ -2143,13 +1724,6 @@ async fn route_window_call(
             .navigate(name, url, payload, opener, source)
             .await?;
         }
-        BrowsingContextCall::NavigateTopLevel(browsing::NavigateTopLevel {
-            url,
-            source,
-            payload,
-        }) => {
-            route_navigate_top_level(context, assignment, id, url, source, payload).await?;
-        }
         BrowsingContextCall::FrameCreated(browsing::FrameCreated {
             frame,
             parent,
@@ -2208,40 +1782,6 @@ async fn route_window_message(
         &context.responder,
         id,
         ServicePayload::reply::<browsing::WindowMessage>(&()),
-    )
-    .await
-}
-
-async fn route_navigate_top_level(
-    context: &ServiceContext,
-    assignment: &Assignment,
-    id: RequestId,
-    url: Url,
-    source: renderer::NavigationSource,
-    payload: renderer::NavigationPayload,
-) -> Result<(), RendererViolation> {
-    let Some(tab) = assignment.tab() else {
-        return Err(RendererViolation);
-    };
-    if let Some(url) = navigable_popup_url(url) {
-        let initiator = window_initiator(
-            &context.tabs,
-            assignment,
-            source,
-            renderer::OpenerPolicy::Keep,
-        )?;
-        if let Ok(handle) = context.browser.tab(tab) {
-            let guard = handle.begin_pending_navigation();
-            rt::spawn(async move {
-                let _guard = guard;
-                let _result = handle.goto_from(url.as_str(), initiator, payload).await;
-            });
-        }
-    }
-    send_reply(
-        &context.responder,
-        id,
-        ServicePayload::reply::<browsing::NavigateTopLevel>(&()),
     )
     .await
 }
@@ -2605,7 +2145,7 @@ impl StorageRouter<'_> {
         url: &str,
         key: &str,
         value: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
@@ -2636,7 +2176,7 @@ impl StorageRouter<'_> {
         origin: &StorageKey,
         url: &str,
         key: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
@@ -2656,7 +2196,7 @@ impl StorageRouter<'_> {
         kind: StorageKind,
         origin: &StorageKey,
         url: &str,
-        source: FrameId,
+        source: ExecutionTarget,
     ) -> Result<ServicePayload, RendererViolation> {
         self.authorize_storage_event_url(url)?;
         let change = match kind {
@@ -2673,7 +2213,7 @@ impl StorageRouter<'_> {
 
     fn publish(
         &self,
-        source: FrameId,
+        source: ExecutionTarget,
         kind: StorageKind,
         origin: &StorageKey,
         url: &str,
@@ -2772,12 +2312,12 @@ impl ServiceContext {
             ServiceCall::WebSocket(_) => None,
             ServiceCall::Extension(Extension {
                 context: extension_context,
-                frame,
+                caller,
                 call,
             }) => Some(ServicePayload::reply::<Extension>(&self.extension_call(
                 &authority,
                 extension_context,
-                frame,
+                caller,
                 call,
             ))),
             ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
@@ -2795,7 +2335,7 @@ impl ServiceContext {
             ServiceCall::Network(NetworkCall::Dial(network::Dial(request))) => {
                 if request.url.scheme() != crate::extension::EXTENSION_SCHEME
                     || !destination_matches_policy(&request)
-                    || !main_frame_load_allowed(&authority.site, &request)
+                    || request.policy == renderer::RequestPolicy::FrameLoad
                 {
                     return Some(ServicePayload::reply::<network::Dial>(&Err(
                         renderer::DialFailure::Connect,
@@ -2866,10 +2406,10 @@ impl ServiceContext {
         &self,
         assignment: &Arc<Assignment>,
         context: ExtensionContext,
-        frame: FrameId,
+        target: ExecutionTarget,
         call: ExtensionApiCall,
     ) -> ExtensionApiReply {
-        let caller = match self.extension_caller(assignment, context, frame) {
+        let caller = match self.extension_caller(assignment, context, target) {
             Ok(caller) => caller,
             Err(reply) => return reply,
         };
@@ -2948,7 +2488,7 @@ impl ServiceContext {
         &self,
         assignment: &Arc<Assignment>,
         context: ExtensionContext,
-        frame: FrameId,
+        target: ExecutionTarget,
     ) -> Result<ExtensionCaller, ExtensionApiReply> {
         let tab = assignment.tab();
         let (extension, kind, url, sender_frame) = match context {
@@ -2969,11 +2509,13 @@ impl ServiceContext {
                         None,
                     )
                 } else {
-                    let Some(tab) = tab else {
+                    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — only the page's own top-level document speaks as the page.
+                    let (Some(tab), ExecutionTarget::MAIN) = (tab, target) else {
                         return Err(ExtensionApiReply::error("Extension context invalidated."));
                     };
                     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer may only speak for a frame it committed in this tab.
-                    let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
+                    let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), FrameId::MAIN)
+                    else {
                         return Err(ExtensionApiReply::error("Extension context invalidated."));
                     };
                     // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender — a document sender names the tab, not a subframe.
@@ -2982,7 +2524,7 @@ impl ServiceContext {
             }
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts — a web-page renderer may only speak for an extension this frame actually hosts.
             ExtensionContext::ContentScript { extension } => {
-                let Some(tab) = tab else {
+                let (Some(tab), ExecutionTarget::Frame(frame)) = (tab, target) else {
                     return Err(ExtensionApiReply::error("Extension context invalidated."));
                 };
                 let Some(hosted) = self.tabs.hosted_frame(tab, assignment.id(), frame) else {
@@ -3004,9 +2546,6 @@ impl ServiceContext {
                 )
             }
         };
-        if kind == ExtensionContextKind::Document && frame != FrameId::MAIN {
-            return Err(ExtensionApiReply::error("Extension context invalidated."));
-        }
         Ok(ExtensionCaller {
             extension,
             assignment: assignment.id(),
@@ -3344,7 +2883,7 @@ impl ServiceContext {
                 let entry = match browser.tab(tab) {
                     Ok(handle) => match handle
                         .execute_script(crate::actor::ExecuteScriptOptions {
-                            frame: frame.id,
+                            target: ExecutionTarget::Frame(frame.id),
                             source: source.as_ref(),
                             timeout: None,
                         })
@@ -3555,16 +3094,26 @@ impl ServiceContext {
         caller: &ExtensionCaller,
         window_id: Option<i64>,
     ) -> ExtensionApiReply {
-        let context = match window_id {
-            Some(window_id) => match self.tabs.window_context(window_id) {
-                Some(context) => context,
-                None => {
-                    return ExtensionApiReply::error(format!("No window with id: {window_id}."));
+        let tab = {
+            let windows = self.tabs.windows();
+            let window = match window_id {
+                Some(window_id) => {
+                    let window = WindowId::from_wire(window_id);
+                    if windows.state(window).is_none() {
+                        return ExtensionApiReply::error(format!(
+                            "No window with id: {window_id}."
+                        ));
+                    }
+                    Some(window)
                 }
-            },
-            None => caller.tab.map_or_default(|tab| self.tabs.user_context(tab)),
+                None => caller
+                    .tab
+                    .and_then(|tab| windows.window_of(tab))
+                    .or_else(|| windows.last_focused()),
+            };
+            window.and_then(|window| windows.selected_tab(window))
         };
-        let Some(tab) = self.tabs.active_tab(&context) else {
+        let Some(tab) = tab else {
             return ExtensionApiReply::error("Could not find an active browser window.");
         };
         if self
@@ -3653,29 +3202,6 @@ impl ServiceContext {
                     ) => {}
                 }
                 Some(ServicePayload::reply::<browsing::WindowName>(&()))
-            }
-            BrowsingContextCall::NavigateTopLevel(browsing::NavigateTopLevel {
-                url,
-                source,
-                payload,
-            }) => {
-                if let Some(url) = navigable_popup_url(url) {
-                    let initiator = window_initiator(
-                        &self.tabs,
-                        assignment,
-                        source,
-                        renderer::OpenerPolicy::Keep,
-                    )
-                    .ok()?;
-                    if let Ok(handle) = self.browser.tab(caller) {
-                        let guard = handle.begin_pending_navigation();
-                        rt::spawn(async move {
-                            let _guard = guard;
-                            let _result = handle.goto_from(url.as_str(), initiator, payload).await;
-                        });
-                    }
-                }
-                Some(ServicePayload::reply::<browsing::NavigateTopLevel>(&()))
             }
             BrowsingContextCall::NavigateNamed(browsing::NavigateNamed {
                 name,
@@ -3803,7 +3329,7 @@ fn check_duplicate_files(files: &[String]) -> Result<(), String> {
 fn broadcast_local_storage_event(
     partition: &PartitionServices,
     assignment: RendererAssignmentId,
-    source: FrameId,
+    source: ExecutionTarget,
     origin: &StorageKey,
     url: &str,
     change: &StorageChange,
@@ -3817,7 +3343,7 @@ fn broadcast_local_storage_event(
             old_value: change.old_value().map(str::to_owned),
             new_value: change.new_value().map(str::to_owned),
             url: url.to_owned(),
-            source: Some((assignment, source)),
+            source: source.frame().map(|frame| (assignment, frame)),
         }));
 }
 
@@ -4056,13 +3582,13 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
     fn worker_event(
         &self,
         assignment: RendererAssignmentId,
-        frame: Option<renderer::FrameId>,
+        client: Option<ExecutionTarget>,
         event: service_workers::ServiceWorkerEvent,
     ) -> bool {
         notify_reliable_client(
             &self.client,
             HostNotice::ServiceWorker(ServiceWorkerNotice {
-                target: ServiceWorkerTarget::Worker { assignment, frame },
+                target: ServiceWorkerTarget::Worker { assignment, client },
                 event,
             }),
         )
@@ -4122,13 +3648,13 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
     fn wait_for_js(
         &self,
         assignment: RendererAssignmentId,
-        frame: renderer::FrameId,
+        worker: u64,
         id: u64,
         source: renderer::ScriptSource,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TabError>> + Send>> {
         let client = self.client.clone();
         let kill = self.kill.clone();
-        let request = command::WaitForJs { id, frame, source };
+        let request = command::WaitForServiceWorkerJs { id, worker, source };
         Box::pin(async move { worker_request(&client, &kill, assignment, request).await })
     }
 
@@ -4216,69 +3742,69 @@ fn route_service_worker_call(
     let broker = Arc::clone(&assignment.partition.service_workers);
     match call {
         ServiceWorkerCall::Register(worker::Register {
-            frame,
+            client,
             script_url,
             scope,
             worker_type,
             update_via_cache,
             client_url,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             let outcome =
                 door.register(&script_url, scope.as_deref(), worker_type, update_via_cache)?;
             Ok(ServicePayload::reply::<worker::Register>(&outcome))
         }
-        ServiceWorkerCall::GetRegistration(worker::GetRegistration { frame, client_url }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+        ServiceWorkerCall::GetRegistration(worker::GetRegistration { client, client_url }) => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::GetRegistration>(
                 &door.registration(),
             ))
         }
-        ServiceWorkerCall::GetRegistrations(worker::GetRegistrations { frame, client_url }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+        ServiceWorkerCall::GetRegistrations(worker::GetRegistrations { client, client_url }) => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::GetRegistrations>(
                 &door.registrations(),
             ))
         }
         ServiceWorkerCall::Update(worker::Update {
-            frame,
+            client,
             scope,
             client_url,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::Update>(
                 &door.update(&scope)?,
             ))
         }
         ServiceWorkerCall::Unregister(worker::Unregister {
-            frame,
+            client,
             scope,
             client_url,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::Unregister>(
                 &door.unregister(&scope)?,
             ))
         }
         ServiceWorkerCall::PostMessage(worker::PostMessage {
-            frame,
+            client,
             scope,
             data,
             client_url,
             ports,
             worker_id,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::PostMessage>(
                 &door.post_message(&scope, data, ports, worker_id)?,
             ))
         }
         ServiceWorkerCall::PortRegister(worker::PortRegister {
-            frame,
+            client,
             client_url,
             endpoint,
         }) => {
-            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, client, &client_url)?;
             Ok(ServicePayload::reply::<worker::PortRegister>(&Some(
                 door.register_port(endpoint),
             )))
@@ -4317,9 +3843,13 @@ fn route_service_worker_worker_call(
             focused,
             visibility_state,
         }) => {
-            let Some(door) =
-                ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
-            else {
+            let Some(door) = ServiceWorkerDoor::open_client(
+                context,
+                assignment,
+                broker,
+                ExecutionTarget::Frame(frame),
+                &client_url,
+            ) else {
                 return Ok(ServicePayload::reply::<worker::ClientCreated>(&None));
             };
             Ok(ServicePayload::reply::<worker::ClientCreated>(&Some(
@@ -4339,12 +3869,12 @@ fn route_service_worker_worker_call(
             ),
         )),
         ServiceWorkerCall::WorkerClientCreated(worker::WorkerClientCreated {
-            frame,
+            client,
             client_url,
             client_type,
         }) => {
             let Some(door) =
-                ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
+                ServiceWorkerDoor::open_client(context, assignment, broker, client, &client_url)
             else {
                 return Ok(ServicePayload::reply::<worker::WorkerClientCreated>(&None));
             };
@@ -4420,14 +3950,14 @@ impl ServiceWorkerDoor {
         context: &ServiceContext,
         assignment: &Assignment,
         broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Result<Self, RendererViolation> {
         let Some(tab) = assignment.tab() else {
             return Err(RendererViolation);
         };
-        if frame != FrameId::MAIN
-            && frame.as_worker().is_none()
+        if let ExecutionTarget::Frame(frame) = client
+            && frame != FrameId::MAIN
             && context.tabs.frame_parent(tab, frame).is_none()
         {
             return Err(RendererViolation);
@@ -4440,7 +3970,7 @@ impl ServiceWorkerDoor {
             client: crate::service_worker::ClientRef {
                 renderer: context.renderer,
                 assignment: assignment.id(),
-                frame,
+                target: client,
                 space,
             },
             storage: service_worker_storage(&context.tabs, assignment, client_url)?,
@@ -4453,7 +3983,7 @@ impl ServiceWorkerDoor {
         context: &ServiceContext,
         assignment: &Assignment,
         broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
-        frame: FrameId,
+        client: ExecutionTarget,
         client_url: &str,
     ) -> Option<Self> {
         assignment.tab()?;
@@ -4465,7 +3995,7 @@ impl ServiceWorkerDoor {
             client: crate::service_worker::ClientRef {
                 renderer: context.renderer,
                 assignment: assignment.id(),
-                frame,
+                target: client,
                 space,
             },
             storage,
@@ -4625,23 +4155,13 @@ fn parse_service_worker_url(raw: &str) -> Result<Url, RendererViolation> {
 
 #[cfg(test)]
 mod tests {
-    use rt::SyncMutex;
-    use std::sync::Arc;
-
-    use renderer::{FrameId, SandboxFlags};
+    use renderer::SandboxFlags;
     use url::Url;
 
-    use crate::actor::TabId;
-    use crate::browser::TabRegistry;
-
-    #[cfg(not(target_family = "wasm"))]
     use std::future::pending;
-    #[cfg(not(target_family = "wasm"))]
     use std::time::{Duration, Instant};
-    #[cfg(not(target_family = "wasm"))]
     use tokio::sync::watch;
 
-    #[cfg(not(target_family = "wasm"))]
     fn assert_kill_ends_wait(message: &str, wait: impl FnOnce(&watch::Sender<bool>) -> Option<u8>) {
         let (killed, _receiver) = watch::channel(false);
         let sender = killed.clone();
@@ -4658,18 +4178,17 @@ mod tests {
         handle.join().expect("kill thread");
     }
 
-    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_host_call_ends_at_its_bound_and_at_the_kill_signal() {
         let (kill, _receiver) = watch::channel(false);
         assert_eq!(
-            super::block_on_host_call(&kill, Duration::from_secs(1), async { 7 }),
+            super::wait_for_host(&kill, Some(Duration::from_secs(1)), async { 7 }),
             Some(7),
             "a ready call returns its value"
         );
         let started = Instant::now();
         assert_eq!(
-            super::block_on_host_call(&kill, Duration::from_millis(20), pending::<u8>()),
+            super::wait_for_host(&kill, Some(Duration::from_millis(20)), pending::<u8>()),
             None,
             "a call that never settles ends at its bound"
         );
@@ -4681,11 +4200,10 @@ mod tests {
 
         assert_kill_ends_wait(
             "a killed renderer stops waiting long before its bound",
-            |killed| super::block_on_host_call(killed, Duration::from_secs(30), pending::<u8>()),
+            |killed| super::wait_for_host(killed, Some(Duration::from_secs(30)), pending::<u8>()),
         );
     }
 
-    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_body_read_waits_for_the_producer_and_ends_at_the_kill_signal() {
         let (kill, _receiver) = watch::channel(false);
@@ -4696,7 +4214,7 @@ mod tests {
         });
         let started = Instant::now();
         assert_eq!(
-            super::block_on_host_call_until_killed(&kill, async move { receiver.recv().await }),
+            super::wait_for_host(&kill, None, async move { receiver.recv().await }),
             Some(Some(7)),
             "a chunk that arrives after a host call would have ended still reaches the renderer"
         );
@@ -4705,37 +4223,8 @@ mod tests {
 
         assert_kill_ends_wait(
             "a killed browser ends the read instead of leaking the renderer thread",
-            |killed| super::block_on_host_call_until_killed(killed, pending::<u8>()),
+            |killed| super::wait_for_host(killed, None, pending::<u8>()),
         );
-    }
-
-    // https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html
-    #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn a_sync_body_read_ignores_an_exhausted_task_budget() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async {
-            rt::spawn(async {
-                let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-                sender.send(7u8).await.expect("buffered chunk");
-                while tokio::task::coop::has_budget_remaining() {
-                    tokio::task::coop::consume_budget().await;
-                }
-                let mut read = std::pin::pin!(super::without_task_budget(receiver.recv()));
-                let waker = std::task::Waker::noop();
-                let mut context = std::task::Context::from_waker(waker);
-                assert_eq!(
-                    read.as_mut().poll(&mut context),
-                    std::task::Poll::Ready(Some(7)),
-                    "a buffered chunk is ready no matter how much budget the caller spent"
-                );
-            })
-            .await
-            .expect("read task");
-        });
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing
@@ -4784,132 +4273,6 @@ mod tests {
         );
     }
 
-    // https://w3c.github.io/webappsec-csp/#directive-frame-ancestors
-    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#the-x-frame-options-header
-    #[test]
-    fn frame_ancestors_and_xfo_enforce_exact_ancestor_chain() {
-        let target = url::Url::parse("https://app.example.test/embed").expect("target");
-        let same_origin = target.origin();
-        let same_site_other = url::Url::parse("https://other.example.test/")
-            .expect("url")
-            .origin();
-        let partner = url::Url::parse("https://partner.test/")
-            .expect("url")
-            .origin();
-        let sub_partner = url::Url::parse("https://sub.partner.test/")
-            .expect("url")
-            .origin();
-        let evil = url::Url::parse("https://evilpartner.test/")
-            .expect("url")
-            .origin();
-
-        let csp_self = vec![(
-            "content-security-policy".to_owned(),
-            "frame-ancestors 'self'".to_owned(),
-        )];
-        assert!(!super::frame_blocked_by_headers(
-            &csp_self,
-            &target,
-            std::slice::from_ref(&same_origin),
-        ));
-        assert!(super::frame_blocked_by_headers(
-            &csp_self,
-            &target,
-            std::slice::from_ref(&same_site_other),
-        ));
-
-        let csp_allow = vec![(
-            "content-security-policy".to_owned(),
-            "frame-ancestors https://partner.test *.partner.test".to_owned(),
-        )];
-        assert!(!super::frame_blocked_by_headers(
-            &csp_allow,
-            &target,
-            &[partner, sub_partner],
-        ));
-        assert!(super::frame_blocked_by_headers(
-            &csp_allow,
-            &target,
-            std::slice::from_ref(&evil),
-        ));
-
-        let permissive_fa_overrides_xfo = vec![
-            (
-                "content-security-policy".to_owned(),
-                "frame-ancestors 'self'".to_owned(),
-            ),
-            ("x-frame-options".to_owned(), "DENY".to_owned()),
-        ];
-        assert!(!super::frame_blocked_by_headers(
-            &permissive_fa_overrides_xfo,
-            &target,
-            std::slice::from_ref(&same_origin),
-        ));
-
-        let xfo_sameorigin = vec![("x-frame-options".to_owned(), "SAMEORIGIN".to_owned())];
-        assert!(!super::frame_blocked_by_headers(
-            &xfo_sameorigin,
-            &target,
-            std::slice::from_ref(&same_origin),
-        ));
-        assert!(super::frame_blocked_by_headers(
-            &xfo_sameorigin,
-            &target,
-            &[same_origin, evil],
-        ));
-        assert!(super::frame_blocked_by_headers(
-            &xfo_sameorigin,
-            &target,
-            &[same_site_other],
-        ));
-
-        let schemeless = vec![(
-            "content-security-policy".to_owned(),
-            "frame-ancestors partner.test".to_owned(),
-        )];
-        let http_partner = url::Url::parse("http://partner.test/")
-            .expect("url")
-            .origin();
-        let alt_port_partner = url::Url::parse("https://partner.test:8443/")
-            .expect("url")
-            .origin();
-        assert!(super::frame_blocked_by_headers(
-            &schemeless,
-            &target,
-            std::slice::from_ref(&http_partner),
-        ));
-        assert!(super::frame_blocked_by_headers(
-            &schemeless,
-            &target,
-            std::slice::from_ref(&alt_port_partner),
-        ));
-        let http_target = url::Url::parse("http://app.example.test/embed").expect("target");
-        let secure_partner = url::Url::parse("https://partner.test/")
-            .expect("url")
-            .origin();
-        assert!(!super::frame_blocked_by_headers(
-            &schemeless,
-            &http_target,
-            &[http_partner, secure_partner],
-        ));
-    }
-
-    // https://w3c.github.io/webappsec-csp/#directive-frame-ancestors
-    #[test]
-    fn empty_frame_ancestors_blocks_embedding() {
-        let target = url::Url::parse("https://app.example.test/embed").expect("target");
-        let same_origin = target.origin();
-        let empty = vec![(
-            "content-security-policy".to_owned(),
-            "frame-ancestors".to_owned(),
-        )];
-        assert!(super::frame_blocked_by_headers(
-            &empty,
-            &target,
-            std::slice::from_ref(&same_origin),
-        ));
-    }
-
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
     #[test]
     fn the_partition_key_follows_the_typed_destination() {
@@ -4946,244 +4309,6 @@ mod tests {
         assert!(
             !super::destination_matches_policy(&request),
             "a subresource cannot claim a frame navigation"
-        );
-    }
-
-    fn main_frame_request(site_url: &str, target: &str) -> renderer::DialRequest {
-        let site = Url::parse(site_url).expect("site URL");
-        let target = Url::parse(target).expect("target URL");
-        let mut request =
-            renderer::DialRequest::new(renderer::RequestPolicy::FrameLoad, &target, &site.origin());
-        request.frame = Some(FrameId::MAIN);
-        request.destination = net::Destination::Document {
-            user_activated: false,
-        };
-        request
-    }
-
-    fn outcome(
-        url: &str,
-        status: u16,
-        body: renderer::ResponseBody,
-        space: net::AddressSpace,
-    ) -> renderer::DialOutcome {
-        renderer::DialOutcome {
-            status,
-            status_text: String::new(),
-            final_url: Url::parse(url).expect("outcome URL"),
-            final_method: net::Method::GET,
-            content_type: None,
-            headers: Vec::new(),
-            body,
-            response_type: net::cors::ResponseType::Basic,
-            crossed_origin: false,
-            redirect_count: 0,
-            cookies_stored: false,
-            referrer: None,
-            address_space: space,
-            upgraded_redirect: None,
-        }
-    }
-
-    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-    // https://wicg.github.io/private-network-access/#integration-with-fetch
-    #[test]
-    fn a_public_renderer_cannot_dial_a_cross_site_main_frame() {
-        let site =
-            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
-                .expect("site");
-        let request = main_frame_request("https://public.example/", "http://127.0.0.1:8080/secret");
-        assert!(
-            !super::main_frame_load_allowed(&site, &request),
-            "a cross-site main-frame FrameLoad is a renderer violation"
-        );
-
-        let same_site = main_frame_request("https://public.example/", "https://public.example/");
-        assert!(
-            super::main_frame_load_allowed(&site, &same_site),
-            "a same-site main-frame FrameLoad is the renderer's own document"
-        );
-
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        assert_eq!(
-            tabs.address_space_for(
-                tab,
-                &Url::parse("https://public.example/").expect("url").origin()
-            ),
-            net::AddressSpace::Public,
-            "a rejected dial leaves the tab's main space alone"
-        );
-    }
-
-    // https://fetch.spec.whatwg.org/#http-redirect-fetch
-    #[test]
-    fn a_main_frame_redirect_off_the_site_is_refused_and_recorded() {
-        let site =
-            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
-                .expect("site");
-        let request = main_frame_request("https://public.example/", "https://public.example/r");
-        let blocked = Arc::new(SyncMutex::new(None));
-        let gate = super::main_frame_redirect_gate(&site, &request, &blocked)
-            .expect("a main-frame dial installs a redirect gate");
-
-        assert!(
-            matches!(
-                gate(
-                    &Url::parse("https://public.example/next").expect("next URL"),
-                    1,
-                    302
-                ),
-                net::RedirectDecision::Follow
-            ),
-            "a same-site redirect is followed inside the renderer"
-        );
-        let loopback = Url::parse("http://127.0.0.1:8080/secret").expect("loopback URL");
-        assert!(
-            matches!(gate(&loopback, 2, 302), net::RedirectDecision::Block { .. }),
-            "a cross-site redirect is refused before the dial"
-        );
-        assert_eq!(
-            blocked.lock().as_ref(),
-            Some(&(loopback, 302)),
-            "the refused hop and its status are recorded for the browser handoff"
-        );
-
-        let child = renderer::FrameId::new(2);
-        let mut nested = main_frame_request("https://public.example/", "https://public.example/r");
-        nested.frame = Some(child);
-        assert!(
-            super::main_frame_redirect_gate(&site, &nested, &blocked).is_none(),
-            "only a main-frame renderer dial delegates a cross-site redirect"
-        );
-    }
-
-    // https://fetch.spec.whatwg.org/#http-redirect-fetch
-    #[test]
-    fn a_refused_hop_hands_off_only_a_bodyless_get() {
-        let mut form =
-            main_frame_request("https://public.example/", "https://public.example/login");
-        form.method = net::Method::POST;
-        form.body = b"user=t".to_vec();
-        assert!(super::redirect_is_bodyless_get(&form, 301));
-        assert!(super::redirect_is_bodyless_get(&form, 302));
-        assert!(
-            super::redirect_is_bodyless_get(&form, 303),
-            "303 rewrites any non-GET/HEAD into a bodyless GET"
-        );
-        assert!(
-            !super::redirect_is_bodyless_get(&form, 307),
-            "307 replays the POST body, so the cross-site hop fails closed"
-        );
-        assert!(!super::redirect_is_bodyless_get(&form, 308));
-
-        let mut get = main_frame_request("https://public.example/", "https://public.example/");
-        assert!(super::redirect_is_bodyless_get(&get, 302));
-        assert!(super::redirect_is_bodyless_get(&get, 307));
-        get.body = b"payload".to_vec();
-        assert!(
-            !super::redirect_is_bodyless_get(&get, 302),
-            "a GET with a body is not a bodyless GET"
-        );
-
-        let mut put = main_frame_request("https://public.example/", "https://public.example/");
-        put.method = net::Method::PUT;
-        put.body = b"payload".to_vec();
-        assert!(
-            !super::redirect_is_bodyless_get(&put, 301),
-            "301 and 302 rewrite only POST"
-        );
-        assert!(super::redirect_is_bodyless_get(&put, 303));
-    }
-
-    fn commit(
-        tabs: &TabRegistry,
-        site: &crate::site::Site,
-        tab: TabId,
-        head: &renderer::DialOutcome,
-    ) -> (bool, Vec<net::StreamId>) {
-        let mut cancelled = Vec::new();
-        let allowed = {
-            let mut cancel = |stream| cancelled.push(stream);
-            super::commit_frame_load(
-                tabs,
-                site,
-                tab,
-                FrameId::MAIN,
-                head,
-                crate::wire::RendererAssignmentId::new(1),
-                &mut cancel,
-            )
-        };
-        (allowed, cancelled)
-    }
-
-    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
-    // https://wicg.github.io/private-network-access/#integration-with-html
-    #[tokio::test]
-    async fn a_cross_site_final_url_never_commits_the_main_document() {
-        let tabs = TabRegistry::new();
-        let tab = TabId::new(1);
-        tabs.add_fixture(tab);
-        let site =
-            crate::site::Site::for_url(&Url::parse("https://public.example/").expect("site URL"))
-                .expect("site");
-        let poison = outcome(
-            "http://127.0.0.1:8080/secret",
-            200,
-            renderer::ResponseBody::Streamed(net::StreamId::mint(7)),
-            net::AddressSpace::Local,
-        );
-        let (allowed, cancelled) = commit(&tabs, &site, tab, &poison);
-        assert!(!allowed, "the backstop refuses a cross-site final URL");
-        assert_eq!(
-            cancelled,
-            vec![net::StreamId::mint(7)],
-            "the rejected streamed body is cancelled"
-        );
-        assert_eq!(
-            tabs.address_space_for(
-                tab,
-                &Url::parse("https://public.example/").expect("url").origin()
-            ),
-            net::AddressSpace::Public,
-            "the refused response does not stamp the main document"
-        );
-
-        let committed = outcome(
-            "https://public.example/",
-            200,
-            renderer::ResponseBody::Bytes(Vec::new()),
-            net::AddressSpace::Local,
-        );
-        let (allowed, _) = commit(&tabs, &site, tab, &committed);
-        assert!(allowed);
-        assert_eq!(
-            tabs.address_space_for(
-                tab,
-                &Url::parse("https://public.example/").expect("url").origin()
-            ),
-            net::AddressSpace::Local,
-            "an accepted same-site response commits its space"
-        );
-
-        let no_content = outcome(
-            "https://public.example/",
-            204,
-            renderer::ResponseBody::Bytes(Vec::new()),
-            net::AddressSpace::Public,
-        );
-        let fresh = TabRegistry::new();
-        let fresh_tab = TabId::new(2);
-        let (allowed, _) = commit(&fresh, &site, fresh_tab, &no_content);
-        assert!(allowed);
-        assert_eq!(
-            fresh.address_space_for(
-                fresh_tab,
-                &Url::parse("https://public.example/").expect("url").origin()
-            ),
-            net::AddressSpace::Public,
-            "a 204 never commits a main document"
         );
     }
 
@@ -5242,300 +4367,5 @@ mod tests {
             None,
             "a blob: claim names the creator's site, so another site is refused"
         );
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[derive(Clone)]
-    struct RecordedHandoff {
-        url: String,
-        referer: Option<String>,
-        fetch_user: Option<String>,
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    struct HandoffTransport {
-        seen: Arc<SyncMutex<Vec<RecordedHandoff>>>,
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    impl net::Transport for HandoffTransport {
-        fn exchange(
-            &self,
-            request: net::WireRequest,
-            _budget: net::HopBudget,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<net::WireResponse, net::NetError>>
-                    + Send
-                    + '_,
-            >,
-        > {
-            let seen = Arc::clone(&self.seen);
-            Box::pin(async move {
-                let url = request.url.as_str().to_owned();
-                let referer = request
-                    .headers
-                    .get("referer")
-                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-                let fetch_user = request
-                    .headers
-                    .get("sec-fetch-user")
-                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-                seen.lock().push(RecordedHandoff {
-                    url: url.clone(),
-                    referer,
-                    fetch_user,
-                });
-                let mut headers = net::HeaderMap::new();
-                if url == "https://site.test/login" {
-                    headers
-                        .append("location", "https://other.test/landed")
-                        .expect("location");
-                    return Ok(net::WireResponse {
-                        status: 303,
-                        headers,
-                        body: net::buffered_body(bytes::Bytes::new()),
-                        http2: false,
-                        address_space: net::AddressSpace::Public,
-                    });
-                }
-                headers
-                    .append("content-type", "text/html")
-                    .expect("content-type");
-                Ok(net::WireResponse {
-                    status: 200,
-                    headers,
-                    body: net::buffered_body(bytes::Bytes::from_static(
-                        b"<!doctype html><p>landed</p>",
-                    )),
-                    http2: false,
-                    address_space: net::AddressSpace::Public,
-                })
-            })
-        }
-
-        fn websocket(
-            &self,
-            _request: net::WireWebSocketRequest,
-            _budget: net::HopBudget,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<net::WireWebSocket, net::NetError>>
-                    + Send
-                    + '_,
-            >,
-        > {
-            Box::pin(async { Err(net::NetError::RejectedRequest) })
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn handoff_dial_request() -> Box<renderer::DialRequest> {
-        let login_url = Url::parse("https://site.test/login").expect("login url");
-        let form_url = Url::parse("https://site.test/form").expect("form url");
-        Box::new(renderer::DialRequest {
-            policy: renderer::RequestPolicy::FrameLoad,
-            url: login_url,
-            frame: Some(FrameId::MAIN),
-            initiator: renderer::SerializedOrigin::parse("https://site.test").expect("origin"),
-            delivery: renderer::BodyDelivery::Buffer,
-            user_prompts: true,
-            method: net::Method::POST,
-            body: b"field=1".to_vec(),
-            content_type: Some("text/plain".to_owned()),
-            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
-            referrer: renderer::ReferrerRequest::Client { url: form_url },
-            timeout: net::RequestTimeout::PageDefault,
-            csp: None,
-            keepalive: false,
-            body_len: Some(7),
-            integrity: None,
-            cache: renderer::RequestCache::Default,
-            referrer_policy: net::ReferrerPolicy::StrictOriginWhenCrossOrigin,
-            cookie_policy: net::SameSiteCookiePolicy::All,
-            partition_key: None,
-            destination: net::Destination::Document {
-                user_activated: true,
-            },
-            cookie_header: None,
-            origin_tainted: false,
-            initiator_type: None,
-            image_initiator: net::ImageInitiator::default(),
-            header_modifications: Vec::new(),
-            required_csp: None,
-            ancestor_restricts_mixed_content: None,
-        })
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    async fn handoff_fixture() -> (
-        crate::Browser,
-        crate::actor::TabHandle,
-        crate::network::TabNetworkHandle,
-        Arc<SyncMutex<Vec<RecordedHandoff>>>,
-    ) {
-        let seen = Arc::new(SyncMutex::new(Vec::new()));
-        let seen_for_transport = Arc::clone(&seen);
-        let browser = crate::Browser::new(crate::BrowserOptions {
-            config: crate::BrowserConfig {
-                profile: crate::Profile::default(),
-                network: net::AgentOptions::default(),
-                renderer_call_policy: crate::RendererCallPolicy::default(),
-                ..crate::BrowserConfig::default()
-            },
-            persistence: crate::ProfilePersistence::Memory,
-            transport: crate::TransportConfig::Custom(Arc::new(move || {
-                Arc::new(HandoffTransport {
-                    seen: Arc::clone(&seen_for_transport),
-                }) as Arc<dyn net::Transport>
-            })),
-            carrier: Arc::new(crate::EmbeddedCarrier::new()),
-            permission_request: None,
-            extension_test: false,
-        })
-        .expect("browser opens");
-        let user_context = crate::UserContextId::default_context();
-        let tab = browser
-            .handle()
-            .create_tab(&user_context)
-            .await
-            .expect("tab");
-        let dial_transport: Arc<dyn net::Transport> = Arc::new(HandoffTransport {
-            seen: Arc::clone(&seen),
-        });
-        let extensions = Arc::new(
-            crate::extension::ExtensionRegistry::open(
-                Arc::new(crate::profile::store::MemoryProfileStorage),
-                net::Agent::with_transport(
-                    net::AgentOptions::default(),
-                    Arc::clone(&dial_transport),
-                ),
-            )
-            .expect("extension registry"),
-        );
-        let network = crate::network::NetworkContext::new(
-            net::AgentOptions::default(),
-            dial_transport,
-            Arc::new(crate::intercept::NetworkBroker::new()),
-            user_context,
-            Arc::new(crate::context::ContextEmulation::default()),
-            extensions,
-            None,
-        )
-        .tab_handle();
-        (browser, tab, network, seen)
-    }
-
-    // https://fetch.spec.whatwg.org/#http-redirect-fetch
-    #[cfg(not(target_family = "wasm"))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_stale_cross_site_redirect_is_not_handed_off() {
-        let (browser, tab, network, seen) = handoff_fixture().await;
-        let login_url = Url::parse("https://site.test/login").expect("login url");
-        let form_url = Url::parse("https://site.test/form").expect("form url");
-        let site = crate::site::Site::for_url(&login_url).expect("site");
-        let (releases_tx, _releases_rx) = tokio::sync::mpsc::unbounded_channel();
-        let stale_request = handoff_dial_request();
-        let refused = Arc::new(SyncMutex::new(None));
-        let redirect = super::main_frame_redirect_gate(&site, &stale_request, &refused);
-        let (_kill_tx, kill_rx) = watch::channel(false);
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let stale_task = super::DialTask {
-            network,
-            request: stale_request,
-            initiator: form_url.origin(),
-            initiator_space: net::AddressSpace::Public,
-            assignment: crate::wire::RendererAssignmentId::new(1),
-            redirect,
-            refused,
-            kill: kill_rx,
-            cancel: cancel_rx,
-            registry: Arc::new(crate::assignment::AssignmentRegistry::new(releases_tx)),
-            tabs: TabRegistry::new(),
-            browser: browser.handle().services().clone(),
-            site,
-            tab_id: Some(tab.id()),
-        };
-        assert!(matches!(
-            stale_task.run().await,
-            Err(renderer::DialFailure::Cancelled)
-        ));
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        let _ = tab.viewport().await;
-        let stale_landed = seen
-            .lock()
-            .iter()
-            .any(|entry| entry.url == "https://other.test/landed");
-        assert!(
-            !stale_landed,
-            "a released assignment's cross-site redirect must not navigate the tab"
-        );
-        drop(tab);
-        browser.close().await.expect("browser closes");
-    }
-
-    // https://fetch.spec.whatwg.org/#http-redirect-fetch
-    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
-    #[cfg(not(target_family = "wasm"))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn refuse_cross_site_preserves_referrer_and_user_activation() {
-        let (browser, tab, network, seen) = handoff_fixture().await;
-        let login_url = Url::parse("https://site.test/login").expect("login url");
-        let form_url = Url::parse("https://site.test/form").expect("form url");
-        let landed_url = Url::parse("https://other.test/landed").expect("landed url");
-        let site = crate::site::Site::for_url(&login_url).expect("site");
-        let (releases_tx, _releases_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_kill_tx, kill_rx) = watch::channel(false);
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let live_task = super::DialTask {
-            network,
-            request: handoff_dial_request(),
-            initiator: form_url.origin(),
-            initiator_space: net::AddressSpace::Public,
-            assignment: crate::wire::RendererAssignmentId::new(2),
-            redirect: None,
-            refused: Arc::new(SyncMutex::new(None)),
-            kill: kill_rx,
-            cancel: cancel_rx,
-            registry: Arc::new(crate::assignment::AssignmentRegistry::new(releases_tx)),
-            tabs: TabRegistry::new(),
-            browser: browser.handle().services().clone(),
-            site,
-            tab_id: Some(tab.id()),
-        };
-        assert!(matches!(
-            live_task.refuse_cross_site(
-                landed_url.clone(),
-                303,
-                &Err(renderer::DialFailure::Cancelled),
-            ),
-            Err(renderer::DialFailure::Cancelled)
-        ));
-        let handed_off = test_support::wait_until_async(
-            "cross-site redirect handoff request",
-            Duration::from_secs(5),
-            async || {
-                seen.lock()
-                    .iter()
-                    .find(|entry| entry.url == landed_url.as_str())
-                    .cloned()
-            },
-        )
-        .await;
-        assert_eq!(
-            handed_off.referer.as_deref(),
-            Some("https://site.test/"),
-            "cross-site redirect handoff must preserve the initiator referrer"
-        );
-        assert_eq!(
-            handed_off.fetch_user.as_deref(),
-            Some("?1"),
-            "user-activated cross-site redirect handoff must preserve Sec-Fetch-User: ?1"
-        );
-        drop(live_task);
-        drop(tab);
-        browser.close().await.expect("browser closes");
     }
 }

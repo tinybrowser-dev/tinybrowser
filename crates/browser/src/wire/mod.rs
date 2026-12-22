@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::exchange::Frame;
 pub use command::{Command, RendererRequest, ReplyPayload};
 pub use payload::ReplyMismatch;
-use renderer::{FrameId, RendererEvent, StorageKey, StorageKind, WebSocketEvent};
+use renderer::{ExecutionTarget, FrameId, RendererEvent, StorageKey, StorageKind, WebSocketEvent};
 pub use service::{
     AssignmentReleased, BrowsingContextCall, MessagingCall, NetworkCall, ServiceCall,
     ServicePayload, ServiceRequest, ServiceWorkerCall, StorageCall, WebSocketCall,
@@ -233,7 +233,7 @@ pub enum ServiceWorkerTarget {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
     Worker {
         assignment: RendererAssignmentId,
-        frame: Option<FrameId>,
+        client: Option<ExecutionTarget>,
     },
     // https://w3c.github.io/ServiceWorker/#update-worker-state-algorithm — the renderer fans a registration change out to every document it hosts.
     Registration,
@@ -294,7 +294,12 @@ mod tests {
             vec![
                 console(0, 4),
                 console(1, 4096),
-                (FrameId::MAIN, RendererEvent::Browser(BrowserEvent::Load)),
+                (
+                    FrameId::MAIN,
+                    RendererEvent::Browser(BrowserEvent::Load {
+                        url: "https://a.test/".to_owned(),
+                    }),
+                ),
             ],
             limit,
         );
@@ -304,10 +309,10 @@ mod tests {
             "only the oversized console message is dropped"
         );
         assert!(
-            batches
-                .iter()
-                .flatten()
-                .any(|(_, event)| matches!(event, RendererEvent::Browser(BrowserEvent::Load)))
+            batches.iter().flatten().any(|(_, event)| matches!(
+                event,
+                RendererEvent::Browser(BrowserEvent::Load { .. })
+            ))
         );
     }
 }

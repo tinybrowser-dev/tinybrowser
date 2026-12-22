@@ -19,7 +19,7 @@ We are building the smallest, lightest, and fastest browser for infrastructure: 
 - `tools/check clippy` must pass before you commit.
 - After a refactor, WPT results must match the results from before, exactly.
 - Write your decisions in the commit message.
-- Release builds abort on panic (`panic = "abort"`), with no unwinding. So no cleanup may rely on `Drop` after a panic, never use `catch_unwind` outside tests, and a child process must exit when its parent does (`crates/browser/src/child/mod.rs` exits on channel EOF).
+- Release builds abort on panic (`panic = "abort"`), with no unwinding. So no cleanup may rely on `Drop` after a panic, never use `catch_unwind` outside tests, and a child process must exit when its parent does (`crates/browser/src/native/child/mod.rs` exits on channel EOF).
 - A panic must be logged. The panic hook writes to the log file synchronously, before the abort (`crates/logging/src/crash.rs`), because the async log queue is lost. Crash-path code must never panic.
 - Build each feature as a transport-free core: typed messages in, typed messages out, no sockets, processes, or files (`crates/cdp` is the example). The CLI and `@tinybrowser/wasm` both use that core through the same options type and the same checks. If a surface can't support an option, it rejects it with an error that names the option and the surface.
 - Design both public and internal APIs explicit, verbose, zero magic, no hidden behavior.

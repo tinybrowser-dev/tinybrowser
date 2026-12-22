@@ -200,12 +200,15 @@ async fn emit_existing_contexts(state: &Arc<BidiState>, tabs: &[TabId]) {
         let Ok(frames) = tab.frames().await else {
             continue;
         };
+        let Some(window) = state.browser.window_of(tab_id) else {
+            continue;
+        };
         let opener = state.browser.original_opener(tab_id);
         let mut stack: Vec<&FrameInfo> = frames.iter().filter(|f| f.parent.is_none()).collect();
         stack.reverse();
         while let Some(frame) = stack.pop() {
             let info = navigable_info(
-                tab_id,
+                (tab_id, window),
                 tab.user_context(),
                 opener,
                 frame,

@@ -1,6 +1,6 @@
 use cdp_protocol::browser as cdp;
 
-use crate::core::dispatch::{DispatchError, DispatchResult, Target, reply};
+use crate::core::dispatch::{DispatchError, DispatchResult, Request, Target, reply};
 use crate::core::session::Session;
 
 impl Session {
@@ -8,6 +8,7 @@ impl Session {
         &mut self,
         command: cdp::Command,
         target: &Target,
+        request: Request<'_>,
     ) -> Result<DispatchResult, DispatchError> {
         target.browser()?;
         match command {
@@ -29,6 +30,16 @@ impl Session {
                 result.map_err(|error| DispatchError::Failed(error.to_string()))?;
                 reply::<cdp::CloseParams>(cdp::CloseResult {})
             }
+            // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-cancelDownload
+            cdp::Command::CancelDownload(params) => {
+                let download = browser::DownloadId::parse(&params.guid).ok_or_else(|| {
+                    DispatchError::InvalidParams("guid is not a download id".to_owned())
+                })?;
+                self.browser
+                    .cancel_download(download)
+                    .map_err(|error| DispatchError::InvalidParams(error.to_string()))?;
+                reply::<cdp::CancelDownloadParams>(cdp::CancelDownloadResult {})
+            }
             // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior
             cdp::Command::SetDownloadBehavior(params) => {
                 let target = match params.browser_context_id {
@@ -46,8 +57,8 @@ impl Session {
                     cdp::SetDownloadBehaviorBehavior::Deny => {
                         Some(browser::DownloadBehavior::Denied)
                     }
-                    cdp::SetDownloadBehaviorBehavior::Allow
-                    | cdp::SetDownloadBehaviorBehavior::AllowAndName => {
+                    allowed @ (cdp::SetDownloadBehaviorBehavior::Allow
+                    | cdp::SetDownloadBehaviorBehavior::AllowAndName) => {
                         let path = params.download_path.ok_or_else(|| {
                             DispatchError::InvalidParams(
                                 "downloadPath is required when behavior is allow or allowAndName"
@@ -56,6 +67,11 @@ impl Session {
                         })?;
                         Some(browser::DownloadBehavior::Allowed {
                             destination_folder: std::path::PathBuf::from(path),
+                            naming: if allowed == cdp::SetDownloadBehaviorBehavior::AllowAndName {
+                                browser::DownloadNaming::DownloadId
+                            } else {
+                                browser::DownloadNaming::SuggestedFilename
+                            },
                         })
                     }
                     cdp::SetDownloadBehaviorBehavior::Default => None,
@@ -63,6 +79,7 @@ impl Session {
                 self.browser
                     .set_download_behavior(target, behavior)
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
+                self.set_download_events(request.session, params.events_enabled == Some(true));
                 reply::<cdp::SetDownloadBehaviorParams>(cdp::SetDownloadBehaviorResult {})
             }
         }

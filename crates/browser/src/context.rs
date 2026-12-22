@@ -1,3 +1,4 @@
+use renderer::InitScriptId;
 use rt::{SyncMutex, SyncRwLock};
 use std::collections::HashMap;
 use std::fmt;
@@ -14,7 +15,10 @@ use crate::download::{DownloadBehavior, DownloadManager};
 use crate::emulation::{EmulationConfig, EmulationUpdate, Target};
 use crate::extension::{ExtensionApi, ExtensionRegistry};
 use crate::intercept::NetworkBroker;
-use crate::network::{NetworkContext, TabNetworkHandle, TransportConfig};
+use crate::network::{
+    NetworkContext, TabNetworkHandle, TransportConfig, TransportOverrides,
+    UnsupportedTransportOption,
+};
 use crate::profile::store::{ProfileStorage, indexed_db_persistence, local_storage_persistence};
 use crate::storage::{CookieStore, SessionStorage, StorageAreas};
 
@@ -86,53 +90,16 @@ pub struct UserContextOptions {
 pub(crate) struct ResolvedUserContextOptions {
     pub(crate) identity: Option<net::ValidIdentity>,
     pub(crate) time_zone: Option<renderer::TimeZone>,
-    pub(crate) accept_insecure_certs: Option<bool>,
-    pub(crate) proxy: Option<net::ProxyRules>,
+    pub(crate) transport: TransportOverrides,
     pub(crate) prompt_behavior: Option<crate::prompt::PromptBehaviorMap>,
 }
 
-impl ResolvedUserContextOptions {
-    // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-    pub(crate) fn supports_transport(&self, transport: &TransportConfig) -> bool {
-        match transport {
-            #[cfg(not(target_family = "wasm"))]
-            TransportConfig::Native(_) => true,
-            TransportConfig::Custom(_) => {
-                self.accept_insecure_certs != Some(true) && self.proxy.is_none()
-            }
-        }
-    }
-}
-
-// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct InitScriptId(u64);
-
-impl InitScriptId {
-    const CONTEXT_BASE: u64 = 1 << 63;
-
-    fn context(raw: u64) -> Self {
-        Self(Self::CONTEXT_BASE | raw)
-    }
-
-    #[must_use]
-    pub fn get(self) -> u64 {
-        self.0
-    }
-
-    #[must_use]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-}
-
 // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — context-wide scripts only; tab-scoped scripts live on `Tab`.
-type ContextInitScript = (InitScriptId, renderer::ScriptSource);
 
 #[derive(Default)]
 pub(crate) struct ContextInitScripts {
     // https://w3c.github.io/webdriver-bidi/#command-script-addPreloadScript — insertion order is the order a tab runs them in.
-    scripts: SyncMutex<Vec<ContextInitScript>>,
+    scripts: SyncMutex<Vec<renderer::InitScript>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     bindings: SyncMutex<Vec<String>>,
     next: AtomicU64,
@@ -140,8 +107,8 @@ pub(crate) struct ContextInitScripts {
 
 impl ContextInitScripts {
     pub(crate) fn add(&self, source: renderer::ScriptSource) -> InitScriptId {
-        let id = InitScriptId::context(self.next.fetch_add(1, Ordering::Relaxed));
-        self.lock().push((id, source));
+        let id = InitScriptId::Context(self.next.fetch_add(1, Ordering::Relaxed));
+        self.lock().push((id, Arc::new(source)));
         id
     }
 
@@ -171,20 +138,31 @@ impl ContextInitScripts {
 
     pub(crate) fn compose(
         &self,
-        tab_scripts: &[(u64, renderer::ScriptSource)],
-    ) -> Vec<(u64, renderer::ScriptSource)> {
+        tab_scripts: &[renderer::InitScript],
+    ) -> Vec<renderer::InitScript> {
         let context_scripts = self.lock();
         let mut mounted = Vec::with_capacity(context_scripts.len() + tab_scripts.len());
         mounted.extend(
             context_scripts
                 .iter()
-                .map(|(id, source)| (id.get(), source.clone())),
+                .map(|(id, source)| (*id, Arc::clone(source))),
         );
-        mounted.extend(tab_scripts.iter().cloned());
+        mounted.extend(
+            tab_scripts
+                .iter()
+                .map(|(id, source)| (*id, Arc::clone(source))),
+        );
         mounted
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ContextInitScript>> {
+    pub(crate) fn source(&self, id: InitScriptId) -> Option<Arc<renderer::ScriptSource>> {
+        self.lock()
+            .iter()
+            .find(|(script, _)| *script == id)
+            .map(|(_, source)| Arc::clone(source))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<renderer::InitScript>> {
         self.scripts.lock()
     }
 }
@@ -342,7 +320,7 @@ impl BrowserContext {
         );
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
-        let default_transport = transport.build();
+        let default_transport = transport.build(&TransportOverrides::default());
         let extensions = Arc::new(ExtensionRegistry::open(
             Arc::clone(&store),
             net::Agent::with_transport(
@@ -351,7 +329,7 @@ impl BrowserContext {
                     options.cookie_jar = None;
                     options
                 },
-                transport.build(),
+                transport.build(&TransportOverrides::default()),
             ),
         )?);
         let extension_api = ExtensionApi::open(
@@ -439,11 +417,11 @@ impl BrowserContext {
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
-    pub(crate) fn supports_user_context_options(
+    pub(crate) fn check_user_context_options(
         &self,
         options: &ResolvedUserContextOptions,
-    ) -> bool {
-        options.supports_transport(&self.transport)
+    ) -> Result<(), UnsupportedTransportOption> {
+        self.transport.check(&options.transport)
     }
 
     pub(crate) fn create_user_context(&self, options: ResolvedUserContextOptions) -> UserContextId {
@@ -456,21 +434,7 @@ impl BrowserContext {
         let mut agent_options = self.base_network.clone();
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
-        #[cfg(not(target_family = "wasm"))]
-        let transport = {
-            let mut transport = self.transport.for_user_context();
-            if let TransportConfig::Native(native) = &mut transport {
-                if let Some(accept) = options.accept_insecure_certs {
-                    native.accept_invalid_certs = accept;
-                }
-                if let Some(proxy) = options.proxy {
-                    native.proxy = net::ProxyConfig::Rules(Box::new(proxy));
-                }
-            }
-            transport.build()
-        };
-        #[cfg(target_family = "wasm")]
-        let transport = self.transport.for_user_context().build();
+        let transport = self.transport.build(&options.transport);
         let emulation = Arc::new(ContextEmulation::new(
             id.clone(),
             options.time_zone,
@@ -656,6 +620,11 @@ impl BrowserContext {
         true
     }
 
+    #[must_use]
+    pub(crate) fn downloads(&self) -> &DownloadManager {
+        &self.downloads
+    }
+
     pub(crate) fn add_context_init_script(
         &self,
         context: &UserContextId,
@@ -663,6 +632,15 @@ impl BrowserContext {
     ) -> Option<InitScriptId> {
         self.partition(context)
             .map(|partition| partition.services.init_scripts.add(source))
+    }
+
+    pub(crate) fn context_init_script(
+        &self,
+        context: &UserContextId,
+        id: InitScriptId,
+    ) -> Option<Arc<renderer::ScriptSource>> {
+        self.partition(context)
+            .and_then(|partition| partition.services.init_scripts.source(id))
     }
 
     pub(crate) fn add_context_binding(&self, context: &UserContextId, name: &str) -> Option<()> {
@@ -947,12 +925,13 @@ mod tests {
     use crate::intercept::NetworkBroker;
     use crate::network::TransportConfig;
     use crate::profile::store::MemoryProfileStorage;
+    use renderer::InitScriptId;
 
     fn context() -> BrowserContext {
         BrowserContext::open(
             Arc::new(MemoryProfileStorage),
             net::AgentOptions::default(),
-            TransportConfig::Native(net::NativeOptions::default()),
+            TransportConfig::native(net::NativeOptions::default()),
             Arc::new(NetworkBroker::new()),
             ExtensionOptions {
                 permission_request: None,
@@ -1272,30 +1251,29 @@ mod tests {
 
     #[test]
     fn context_init_scripts_precede_tab_scripts_and_remove_by_id() {
-        let page = |source: &str| renderer::ScriptSource::Page(source.to_owned());
+        let page = |source: &str| Arc::new(renderer::ScriptSource::Page(source.to_owned()));
         let scripts = ContextInitScripts::default();
-        let first = scripts.add(page("context-one"));
-        let second = scripts.add(page("context-two"));
-        let mounted = scripts.compose(&[(7, page("tab"))]);
+        let first = scripts.add(renderer::ScriptSource::Page("context-one".to_owned()));
+        let second = scripts.add(renderer::ScriptSource::Page("context-two".to_owned()));
+        let tab = InitScriptId::Tab(7);
+        let mounted = scripts.compose(&[(tab, page("tab"))]);
 
         assert_eq!(
             mounted,
             vec![
-                (first.get(), page("context-one")),
-                (second.get(), page("context-two")),
-                (7, page("tab")),
+                (first, page("context-one")),
+                (second, page("context-two")),
+                (tab, page("tab")),
             ],
             "context scripts run before the tab's own scripts"
         );
+        assert!(matches!(first, InitScriptId::Context(_)));
         assert!(scripts.remove(first));
         assert!(
             !scripts.remove(first),
             "removing a missing script reports false"
         );
-        assert_eq!(
-            scripts.compose(&[]),
-            vec![(second.get(), page("context-two"))]
-        );
+        assert_eq!(scripts.compose(&[]), vec![(second, page("context-two"))]);
     }
 
     #[test]

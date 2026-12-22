@@ -192,7 +192,7 @@ pub(crate) async fn set_files(
     );
     match tab
         .execute_script(browser::ExecuteScriptOptions {
-            frame,
+            target: browser::ExecutionTarget::Frame(frame),
             source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(10)),
         })
@@ -247,7 +247,7 @@ pub(crate) async fn emit_file_dialog_opened(
     );
     let shared_id = tab
         .execute_script(browser::ExecuteScriptOptions {
-            frame: dialog.frame,
+            target: browser::ExecutionTarget::Frame(dialog.frame),
             source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(10)),
         })

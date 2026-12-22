@@ -236,7 +236,7 @@ async fn serialize_args(
     };
     let serialized = tab
         .execute_script(browser::ExecuteScriptOptions {
-            frame,
+            target: browser::ExecutionTarget::Frame(frame),
             source,
             timeout: Some(Duration::from_secs(5)),
         })

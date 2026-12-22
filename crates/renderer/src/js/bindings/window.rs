@@ -170,7 +170,7 @@ fn sandbox_allows_cross_window_navigation(
     if owner_is_popup_of_caller {
         return true;
     }
-    if owner.frame() == FrameId::MAIN {
+    if owner.frame() == Some(FrameId::MAIN) {
         let top_flag = if caller.user_activation_active() {
             crate::protocol::SandboxFlag::TopLevelNavigationWithUserActivation
         } else {
@@ -198,7 +198,7 @@ fn navigate_location_from(
         ));
     }
     let same_engine = caller.borrow().runtime.engine_id == owner.borrow().runtime.engine_id;
-    let source = same_engine.then(|| caller.borrow().frame());
+    let source = same_engine.then(|| caller.borrow().frame()).flatten();
     let user_activated = caller.borrow().user_activation_active();
     navigate_location(owner, spec, source, user_activated);
     if !same_engine {
@@ -332,7 +332,7 @@ pub(crate) fn install_location<'js>(
     world: &Rc<RefCell<World>>,
 ) -> Result<()> {
     let location = build_location(ctx, world)?;
-    world.borrow_mut().location_object = Some(Persistent::save(ctx, location));
+    world.borrow_mut().handles.location_object = Some(Persistent::save(ctx, location));
     let getter_owner = Rc::downgrade(world);
     let setter_owner = Rc::downgrade(world);
     globals.prop(
@@ -342,7 +342,7 @@ pub(crate) fn install_location<'js>(
                 let Some(getter_owner) = getter_owner.upgrade() else {
                     return Err(Exception::throw_internal(&ctx, "location is gone"));
                 };
-                let saved = getter_owner.borrow().location_object.clone();
+                let saved = getter_owner.borrow().handles.location_object.clone();
                 let Some(saved) = saved else {
                     return Err(Exception::throw_internal(&ctx, "location is gone"));
                 };
@@ -486,7 +486,7 @@ fn navigate_scripted_location<'js>(
     if only_fragment_changed(owner, &url) {
         navigate_to_fragment(ctx, &caller, owner, &url, replace);
     } else {
-        navigate_location(owner, url.as_str().to_owned(), Some(source), user_activated);
+        navigate_location(owner, url.as_str().to_owned(), source, user_activated);
     }
     Ok(())
 }
@@ -500,7 +500,7 @@ fn navigate_scripted_reload(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Result
     let source = caller.borrow().frame();
     let user_activated = caller.borrow().user_activation_active();
     let current = owner.borrow().doc().document_url.as_str().to_owned();
-    navigate_location(owner, current, Some(source), user_activated);
+    navigate_location(owner, current, source, user_activated);
     Ok(())
 }
 

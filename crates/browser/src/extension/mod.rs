@@ -1,17 +1,15 @@
 mod action;
 mod api;
 mod debugger;
-mod dnr;
+pub(crate) mod dnr;
 mod events;
 mod grant;
 mod navigation;
 mod prefs;
-#[cfg(not(target_family = "wasm"))]
-mod profile;
 mod protocol;
-mod registry;
+pub(crate) mod registry;
 mod source;
-mod store;
+pub(crate) mod store;
 mod tab_groups;
 mod tabs;
 mod test;
@@ -30,10 +28,6 @@ pub use dnr::{
     MAX_NUMBER_OF_UNSAFE_SESSION_RULES, RulesetSummary, SESSION_RULESET_ID,
 };
 pub use grant::GrantedPermissions;
-#[cfg(not(target_family = "wasm"))]
-pub use profile::ExtensionProfile;
-#[cfg(not(target_family = "wasm"))]
-pub use profile::extension_requirements;
 pub use registry::{
     ExtensionActionError, ExtensionInstallError, ExtensionRequirements, ExtensionUninstallError,
     InstalledExtension, MissingExtensionPermissions,
@@ -46,17 +40,11 @@ pub(crate) use api::{
     ExtensionApi, ExtensionCaller, ExtensionContextKind, StorageData, extension_url,
 };
 pub(crate) use debugger::{DebuggerClient, ExtensionDebuggerSink};
-#[cfg(not(target_family = "wasm"))]
-pub(crate) use dnr::ExtensionDnr;
 pub(crate) use events::{ExtensionEventSubscription, ExtensionListenerKind};
 pub(crate) use prefs::ExtensionPrefs;
 pub(crate) use protocol::{EXTENSION_SCHEME, extension_id_of_origin, parse_extension_url};
 pub(crate) use registry::{ExtensionRegistry, ExtensionRequester, ServedExtension};
-#[cfg(not(target_family = "wasm"))]
-pub use source::read_unpacked_extension;
 pub(crate) use store::ExtensionState;
-#[cfg(not(target_family = "wasm"))]
-pub(crate) use store::{PersistentExtension, StoredExtension};
 pub(crate) use tab_groups::TabGroups;
 pub(crate) use tabs::TabsService;
 pub(crate) use windows::WindowsService;
@@ -86,14 +74,7 @@ impl ExtensionApiReplyExt for ::extensions::ExtensionApiReply {
 
 // https://developer.chrome.com/docs/extensions/reference/api/webNavigation#type-Details — a page's process is its renderer: the OS process natively, and the single Wasm process on the Wasm surface.
 pub(crate) fn renderer_process_id() -> i64 {
-    #[cfg(target_family = "wasm")]
-    {
-        0
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        i64::from(std::process::id())
-    }
+    i64::from(rt::process_id())
 }
 
 #[cfg(test)]
@@ -187,9 +168,9 @@ pub(crate) mod test_support {
     pub(crate) fn dnr(
         package: &ExtensionPackage,
         granted: &super::GrantedPermissions,
-    ) -> std::sync::Arc<super::ExtensionDnr> {
+    ) -> std::sync::Arc<super::dnr::ExtensionDnr> {
         std::sync::Arc::new(
-            super::ExtensionDnr::for_package(
+            super::dnr::ExtensionDnr::for_package(
                 std::sync::Arc::new(package.clone()),
                 granted.api(),
                 granted.hosts(),

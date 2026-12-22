@@ -114,7 +114,7 @@ impl<'js> mutation_observer_generated::MutationObserver<'js> for JsMutationObser
         let world_rc = world(ctx)?;
         let (registry, owner) = {
             let world = world_rc.borrow();
-            (Rc::clone(&world.runtime.registry), world.frame())
+            (Rc::clone(&world.runtime.registry), world.target())
         };
         let id = registry
             .borrow_mut()
@@ -294,9 +294,10 @@ pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
             Rc::clone(&world.runtime.registry),
             Rc::clone(&world.runtime.documents),
             world
+                .handles
                 .deliver_mutations_fn
                 .clone()
-                .zip(world.pristine_queue_microtask.clone()),
+                .zip(world.handles.pristine_queue_microtask.clone()),
         )
     };
     {

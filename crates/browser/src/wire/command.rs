@@ -3,7 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use renderer::{EntryId, FrameId, RemoteValue, TabError};
+use renderer::{EntryId, ExecutionTarget, FrameId, RemoteValue, TabError};
 
 use super::RgbaSize;
 use super::payload::{self, ReplyMismatch};
@@ -14,7 +14,7 @@ pub trait RendererRequest: Into<Command> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecuteScript {
-    pub frame: FrameId,
+    pub target: ExecutionTarget,
     pub source: renderer::ScriptSource,
     pub timeout_ms: Option<u64>,
 }
@@ -83,7 +83,15 @@ pub struct DocumentGeneration {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaitForJs {
     pub id: u64,
-    pub frame: FrameId,
+    pub target: ExecutionTarget,
+    pub source: renderer::ScriptSource,
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-script-evaluate — a service worker is named by the browser's worker id, not by a renderer's
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WaitForServiceWorkerJs {
+    pub id: u64,
+    pub worker: u64,
     pub source: renderer::ScriptSource,
 }
 
@@ -154,8 +162,8 @@ pub struct NavigateFrame {
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddInitScript {
-    pub id: u64,
-    pub source: Box<renderer::ScriptSource>,
+    pub id: renderer::InitScriptId,
+    pub source: std::sync::Arc<renderer::ScriptSource>,
     pub timing: renderer::ScriptInstallTiming,
 }
 
@@ -168,7 +176,7 @@ pub struct AddBinding {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoveInitScript {
-    pub id: u64,
+    pub id: renderer::InitScriptId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -263,6 +271,7 @@ pub enum Command {
     Render(Render),
     DocumentGeneration(DocumentGeneration),
     WaitForJs(WaitForJs),
+    WaitForServiceWorkerJs(WaitForServiceWorkerJs),
     CancelWait(CancelWait),
     WindowMessage(WindowMessage),
     HistoryTraverse(HistoryTraverse),
@@ -318,6 +327,7 @@ renderer_requests! {
     Render => RgbaSize;
     DocumentGeneration => u64;
     WaitForJs => ();
+    WaitForServiceWorkerJs => ();
     CancelWait => ();
     WindowMessage => ();
     HistoryTraverse => ();

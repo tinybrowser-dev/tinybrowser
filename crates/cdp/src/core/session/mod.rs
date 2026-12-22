@@ -8,8 +8,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     ActivePromptInfo, AutomationSession, BrowserHandle, BrowserLifecycleEvent, ConsoleLevel,
-    ExecuteScriptOptions, FrameId, FrameInfo, InterceptId, NetworkEvent, NetworkRequestId,
-    PromptEvent, SameDocumentKind, ScreencastFrame, TabEvent, TabHandle, TabId, UserContextId,
+    DownloadEvent, ExecuteScriptOptions, ExecutionTarget, FrameId, FrameInfo, InterceptId,
+    NetworkEvent, NetworkRequestId, PromptEvent, SameDocumentKind, ScreencastFrame, TabEvent,
+    TabHandle, TabId, UserContextId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -68,6 +69,9 @@ pub struct Session {
     fetch_intercepts: HashMap<TabId, Vec<InterceptId>>,
     network_rx: Option<tokio::sync::broadcast::Receiver<NetworkEvent>>,
     prompt_rx: Option<tokio::sync::broadcast::Receiver<PromptEvent>>,
+    downloads_rx: Option<tokio::sync::broadcast::Receiver<DownloadEvent>>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior — the sessions that passed eventsEnabled.
+    download_sessions: HashSet<Option<String>>,
     compiled_scripts: HashMap<String, (TabId, String)>,
     compiled_script_order: VecDeque<String>,
     next_script: u64,
@@ -384,6 +388,8 @@ impl Session {
             fetch_intercepts: HashMap::new(),
             network_rx: None,
             prompt_rx: None,
+            downloads_rx: None,
+            download_sessions: HashSet::new(),
             compiled_scripts: HashMap::new(),
             compiled_script_order: VecDeque::new(),
             next_script: 1,
@@ -526,6 +532,7 @@ impl Session {
                 result = self.lifecycle.recv() => Wake::Lifecycle(result),
                 result = recv_optional(&mut self.network_rx) => Wake::Network(result),
                 result = recv_optional(&mut self.prompt_rx) => Wake::Prompt(result),
+                result = recv_optional(&mut self.downloads_rx) => Wake::Download(result),
                 (tab, session, event) = next_subscription(&mut self.subscriptions) => {
                     Wake::Subscription(tab, session, event)
                 }
@@ -560,6 +567,13 @@ impl Session {
                     logging::warn!(target: "cdp", "prompt broadcast lagged by {skipped} events");
                 }
                 Wake::Prompt(Err(broadcast::error::RecvError::Closed)) => self.prompt_rx = None,
+                Wake::Download(Ok(event)) => self.push_download_event(&event),
+                Wake::Download(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    logging::warn!(target: "cdp", "download broadcast lagged by {skipped} events");
+                }
+                Wake::Download(Err(broadcast::error::RecvError::Closed)) => {
+                    self.downloads_rx = None;
+                }
                 Wake::Subscription(tab, session, event) => {
                     let timestamp = self.clock_origin.elapsed().as_secs_f64();
                     self.push_tab_job(tab, session, event, timestamp);
@@ -610,7 +624,6 @@ impl Session {
     }
 
     fn drain_ready_channels(&mut self) {
-        const MAX_DRAIN_PER_CHANNEL: usize = 256;
         for _ in 0..MAX_DRAIN_PER_CHANNEL {
             match self.lifecycle.try_recv() {
                 Ok(event) => self.jobs.push_back(EventJob::Lifecycle(event)),
@@ -628,52 +641,15 @@ impl Session {
                 }
             }
         }
-        if let Some(mut network_rx) = self.network_rx.take() {
-            let mut closed = false;
-            for _ in 0..MAX_DRAIN_PER_CHANNEL {
-                match network_rx.try_recv() {
-                    Ok(event) => {
-                        let messages = self.handle_network_event(event);
-                        self.events.extend(messages);
-                    }
-                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                        logging::warn!(
-                            target: "cdp",
-                            "network broadcast lagged by {skipped} events"
-                        );
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => break,
-                    Err(broadcast::error::TryRecvError::Closed) => {
-                        closed = true;
-                        break;
-                    }
-                }
-            }
-            if !closed {
-                self.network_rx = Some(network_rx);
-            }
+        for event in drain_broadcast(&mut self.network_rx, "network") {
+            let messages = self.handle_network_event(event);
+            self.events.extend(messages);
         }
-        if let Some(mut prompt_rx) = self.prompt_rx.take() {
-            let mut closed = false;
-            for _ in 0..MAX_DRAIN_PER_CHANNEL {
-                match prompt_rx.try_recv() {
-                    Ok(event) => self.jobs.push_back(EventJob::Prompt(event)),
-                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                        logging::warn!(
-                            target: "cdp",
-                            "prompt broadcast lagged by {skipped} events"
-                        );
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => break,
-                    Err(broadcast::error::TryRecvError::Closed) => {
-                        closed = true;
-                        break;
-                    }
-                }
-            }
-            if !closed {
-                self.prompt_rx = Some(prompt_rx);
-            }
+        for event in drain_broadcast(&mut self.prompt_rx, "prompt") {
+            self.jobs.push_back(EventJob::Prompt(event));
+        }
+        for event in drain_broadcast(&mut self.downloads_rx, "download") {
+            self.push_download_event(&event);
         }
         let mut ended = Vec::new();
         let mut drained = Vec::new();
@@ -764,7 +740,7 @@ impl Session {
                         let url = page.document_url(FrameId::MAIN).await.unwrap_or_default();
                         let _ = page
                             .execute_script(ExecuteScriptOptions {
-                                frame: FrameId::MAIN,
+                                target: ExecutionTarget::MAIN,
                                 source: browser::ScriptSource::BrowserStrict(RUNTIME_CLEAR_HANDLES),
                                 timeout: None,
                             })
@@ -1111,8 +1087,7 @@ impl Session {
             | TabEvent::FetchFailed
             | TabEvent::ScriptFailed
             | TabEvent::FileDialogOpened { .. }
-            | TabEvent::DownloadWillBegin(_)
-            | TabEvent::DownloadEnd(_)
+            | TabEvent::NavigationBecameDownload { .. }
             | TabEvent::WorkerStarted { .. }
             | TabEvent::WorkerOwnerAdded { .. }
             | TabEvent::WorkerStopped { .. }
@@ -2179,11 +2154,14 @@ impl Session {
                 if self.auto_attached_tabs.contains(&tab) {
                     continue;
                 }
-                if let Ok(handle) = self.browser.tab(tab) {
+                if let (Ok(handle), Some(window)) =
+                    (self.browser.tab(tab), self.browser.window_of(tab))
+                {
                     let user_context = handle.user_context().clone();
                     self.jobs
                         .push_back(EventJob::Lifecycle(BrowserLifecycleEvent::TabCreated {
                             tab,
+                            window,
                             user_context,
                             opener: None,
                             original_opener: None,
@@ -2549,6 +2527,82 @@ impl Session {
         self.remove_subscriptions(|s| s.tab.id() == tab_id && s.session.as_deref() == session);
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setDownloadBehavior
+    fn set_download_events(&mut self, session: Option<&str>, enabled: bool) {
+        let session = session.map(str::to_owned);
+        if enabled {
+            self.download_sessions.insert(session);
+            if self.downloads_rx.is_none() {
+                self.downloads_rx = Some(self.browser.subscribe_downloads());
+            }
+        } else {
+            self.download_sessions.remove(&session);
+            if self.download_sessions.is_empty() {
+                self.downloads_rx = None;
+            }
+        }
+    }
+
+    fn push_download_event(&mut self, event: &DownloadEvent) {
+        let length = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+        let progress = |download: &browser::Download,
+                        progress: &browser::DownloadProgress,
+                        state: protocol::browser::DownloadProgressState,
+                        filepath: Option<&std::path::Path>| {
+            protocol::browser::DownloadProgressEvent {
+                guid: download.id.to_string(),
+                total_bytes: byte_count(length(progress.total_bytes.unwrap_or(0))),
+                received_bytes: byte_count(length(progress.received_bytes)),
+                state,
+                file_path: filepath.map(|path| path.to_string_lossy().into_owned()),
+            }
+        };
+        match event {
+            // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadWillBegin
+            DownloadEvent::WillBegin {
+                download,
+                suggested_filename,
+            } => self.push_to_download_sessions(&protocol::browser::DownloadWillBeginEvent {
+                frame_id: protocol::page::FrameId(cdp_frame_id(download.tab, download.frame)),
+                guid: download.id.to_string(),
+                url: download.url.clone(),
+                suggested_filename: suggested_filename.clone(),
+            }),
+            // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadProgress
+            DownloadEvent::Progress {
+                download,
+                progress: at,
+            } => self.push_to_download_sessions(&progress(
+                download,
+                at,
+                protocol::browser::DownloadProgressState::InProgress,
+                None,
+            )),
+            DownloadEvent::End {
+                download,
+                progress: at,
+                outcome,
+            } => {
+                let (state, filepath) = match outcome {
+                    browser::DownloadOutcome::Complete { filepath } => (
+                        protocol::browser::DownloadProgressState::Completed,
+                        Some(filepath.as_path()),
+                    ),
+                    browser::DownloadOutcome::Canceled => {
+                        (protocol::browser::DownloadProgressState::Canceled, None)
+                    }
+                };
+                self.push_to_download_sessions(&progress(download, at, state, filepath));
+            }
+        }
+    }
+
+    fn push_to_download_sessions<E: protocol::Event>(&mut self, event: &E) {
+        for session in &self.download_sessions {
+            push_event(&mut self.events, session.as_deref(), event);
+        }
+    }
+
     fn stop_subscriptions(&mut self) {
         self.remove_subscriptions(|_| true);
     }
@@ -2559,13 +2613,38 @@ impl Session {
 
     fn unsubscribe_session(&mut self, session: &str) {
         self.remove_subscriptions(|s| s.session.as_deref() == Some(session));
+        self.set_download_events(Some(session), false);
     }
+}
+
+const MAX_DRAIN_PER_CHANNEL: usize = 256;
+
+fn drain_broadcast<T: Clone>(receiver: &mut Option<broadcast::Receiver<T>>, name: &str) -> Vec<T> {
+    let mut events = Vec::new();
+    let Some(channel) = receiver else {
+        return events;
+    };
+    for _ in 0..MAX_DRAIN_PER_CHANNEL {
+        match channel.try_recv() {
+            Ok(event) => events.push(event),
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                logging::warn!(target: "cdp", "{name} broadcast lagged by {skipped} events");
+            }
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Closed) => {
+                *receiver = None;
+                break;
+            }
+        }
+    }
+    events
 }
 
 enum Wake {
     Lifecycle(Result<BrowserLifecycleEvent, broadcast::error::RecvError>),
     Network(Result<NetworkEvent, broadcast::error::RecvError>),
     Prompt(Result<PromptEvent, broadcast::error::RecvError>),
+    Download(Result<DownloadEvent, broadcast::error::RecvError>),
     Subscription(TabHandle, Option<String>, TabEvent),
     Work(ResolvedWork),
     Deferred(usize, Value),
@@ -3065,8 +3144,8 @@ mod tests {
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::Memory,
-            transport: TransportConfig::Native(net::NativeOptions::default()),
+            persistence: ProfilePersistence::memory(),
+            transport: TransportConfig::native(net::NativeOptions::default()),
             carrier: Arc::new(browser::EmbeddedCarrier::new()),
             permission_request: None,
             extension_test: false,
@@ -3316,7 +3395,7 @@ mod tests {
             .await
             .expect("load html");
         tab.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: ExecutionTarget::MAIN,
             source: browser::ScriptSource::BrowserStrict("document.querySelector('input').focus()"),
             timeout: None,
         })
@@ -3803,7 +3882,7 @@ mod tests {
 
     async fn run_script(tab: &TabHandle, source: &str) {
         tab.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: ExecutionTarget::MAIN,
             source: browser::ScriptSource::BrowserStrict(source),
             timeout: None,
         })
