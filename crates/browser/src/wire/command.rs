@@ -103,6 +103,7 @@ pub struct CancelWait {
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowMessage {
+    pub sender: renderer::WindowId,
     pub message: renderer::PostedMessage,
 }
 

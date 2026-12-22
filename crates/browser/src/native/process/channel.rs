@@ -489,16 +489,19 @@ mod tests {
         let opaque_target = url::Url::parse("about:blank").expect("URL");
         let cases = [
             PostedMessage {
+                source: renderer::FrameId::MAIN,
                 origin: SerializedOrigin::Opaque,
                 target_origin: TargetOrigin::Any,
                 payload: "v1|opaque".to_owned(),
             },
             PostedMessage {
+                source: renderer::FrameId::MAIN,
                 origin: SerializedOrigin::from(&tuple.origin()),
                 target_origin: TargetOrigin::Exact(tuple.origin()),
                 payload: "v1|tuple".to_owned(),
             },
             PostedMessage {
+                source: renderer::FrameId::MAIN,
                 origin: SerializedOrigin::from(&tuple.origin()),
                 target_origin: TargetOrigin::Exact(opaque_target.origin()),
                 payload: "v1|opaque target".to_owned(),

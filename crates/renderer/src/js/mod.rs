@@ -2085,13 +2085,14 @@ impl JsRealm {
         &self,
         origin: &str,
         payload: &str,
+        source: Option<WindowId>,
     ) -> Result<(), JsError> {
         let origin = origin.to_owned();
         let payload = payload.to_owned();
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let deliver: Function = bridge::object(&ctx)?.get("__tbDeliverRemoteMessage")?;
-                deliver.call::<_, ()>((origin, payload))?;
+                deliver.call::<_, ()>((origin, payload, source.map(WindowId::get)))?;
                 Ok(())
             })
         })
@@ -3838,6 +3839,9 @@ fn install_window_messaging_functions(
                     return Ok(());
                 };
                 let world = post_message.borrow();
+                let Some(source) = world.frame() else {
+                    return Ok(());
+                };
                 let origin = world.doc().origin.clone();
                 let message = world.take_serialized_message(payload, Vec::new());
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
@@ -3859,6 +3863,7 @@ fn install_window_messaging_functions(
                 world.runtime.services.window_post_message(
                     crate::protocol::WindowId::new(window),
                     crate::protocol::PostedMessage {
+                        source,
                         origin: crate::protocol::SerializedOrigin::from(&origin),
                         target_origin: target,
                         payload: message.data,

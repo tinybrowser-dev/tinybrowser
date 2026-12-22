@@ -60,7 +60,7 @@ host.__tbWindowProxyAccess = value => {
   // https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
   if (value === globalThis) return undefined;
   const entry = __tbWindowData.get(value);
-  if (entry === undefined) return undefined;
+  if (entry === undefined || entry.frame === undefined) return undefined;
   return host.__tbFrameSameOrigin(entry.frame) ? 'same' : 'cross';
 };
 
@@ -1308,20 +1308,6 @@ host.__tbDeliverMessageError = function(sourceFrame, origin) {
     data: null, origin: origin, source: __tbFrameProxy(sourceFrame),
   }));
 };
-// https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
-host.__tbDeliverRemoteMessage = function(origin, payload) {
-  if (String(payload).indexOf(__tbPayloadVersion) !== 0) return;
-  let data;
-  try {
-    data = __tbDecode(payload, [], false);
-  } catch (error) {
-    return;
-  }
-  host.__tbDispatchTrusted(new __tbMessageEventConstructor('message', {
-    data: data, origin: origin, source: null, ports: Object.freeze([]),
-  }));
-};
-
 // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcastchannel
 const __tbBroadcastData = host.slots('tinybrowser.broadcastchannel.data');
 const __tbBroadcastChannels = new __tbPrivateSet();
@@ -1654,7 +1640,6 @@ Object.defineProperty(globalThis, 'name', {
 // https://html.spec.whatwg.org/multipage/window-object.html#dom-open
 (function() {
   const remoteWindows = new __tbPrivateMap();
-  const remoteWindowTabs = new __tbPrivateMap();
   const remoteSessions = new __tbPrivateMap();
   const closedTabs = new __tbPrivateSet();
   const __tbReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
@@ -1756,12 +1741,34 @@ Object.defineProperty(globalThis, 'name', {
     };
     const proxy = new Proxy({}, handler);
     remoteWindows.set(tab, proxy);
-    remoteWindowTabs.set(proxy, tab);
+    __tbWindowData.set(proxy, { tab });
     return proxy;
   }
 
   // https://w3c.github.io/webdriver-bidi/#get-the-navigable
-  host.__tbRemoteWindowTab = value => remoteWindowTabs.get(value);
+  host.__tbRemoteWindowTab = value => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined;
+    const data = __tbWindowData.get(value);
+    return data === undefined ? undefined : data.tab;
+  };
+
+  // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
+  host.__tbDeliverRemoteMessage = function(origin, payload, sourceTab) {
+    if (String(payload).indexOf(__tbPayloadVersion) !== 0) return;
+    const source = sourceTab === undefined ? null : remoteWindow(sourceTab);
+    let data;
+    try {
+      data = __tbDecode(payload, [], false);
+    } catch {
+      host.__tbDispatchTrusted(new __tbMessageEventConstructor('messageerror', {
+        data: null, origin, source,
+      }));
+      return;
+    }
+    host.__tbDispatchTrusted(new __tbMessageEventConstructor('message', {
+      data, origin, source, ports: Object.freeze([]),
+    }));
+  };
 
   function remoteSession(tab) {
     const existing = remoteSessions.get(tab);

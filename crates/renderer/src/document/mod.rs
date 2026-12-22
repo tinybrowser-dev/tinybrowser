@@ -212,7 +212,7 @@ enum Task {
     DialFailed(DialId, Box<FailedDial>),
     WindowMessage(WindowMessage),
     StorageEvent(crate::storage::PendingStorageEvent),
-    RemoteMessage(crate::protocol::PostedMessage),
+    RemoteMessage(crate::protocol::WindowId, crate::protocol::PostedMessage),
     // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
     ServiceWorkerNotice(String),
     BroadcastMessage {
@@ -2036,10 +2036,14 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#posted-message-task-source
-    pub(crate) fn push_remote_message(&mut self, message: crate::protocol::PostedMessage) {
+    pub(crate) fn push_remote_message(
+        &mut self,
+        sender: crate::protocol::WindowId,
+        message: crate::protocol::PostedMessage,
+    ) {
         self.tasks.push(
             crate::task_queue::TaskSource::PostedMessage,
-            Task::RemoteMessage(message),
+            Task::RemoteMessage(sender, message),
         );
     }
 
@@ -2124,7 +2128,11 @@ impl Document {
         );
     }
 
-    fn deliver_remote_message(&mut self, message: &crate::protocol::PostedMessage) {
+    fn deliver_remote_message(
+        &mut self,
+        sender: crate::protocol::WindowId,
+        message: &crate::protocol::PostedMessage,
+    ) {
         // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
         if !message
             .target_origin
@@ -2136,7 +2144,8 @@ impl Document {
             return;
         }
         let origin = message.origin.to_string();
-        self.fire_js(|js| js.deliver_remote_message(&origin, &message.payload));
+        let source = (message.source == FrameId::MAIN).then_some(sender);
+        self.fire_js(|js| js.deliver_remote_message(&origin, &message.payload, source));
         self.adopt_js_work();
     }
 

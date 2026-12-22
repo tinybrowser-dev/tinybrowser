@@ -2361,6 +2361,8 @@ impl<'de> Deserialize<'de> for TargetOrigin {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PostedMessage {
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps — the frame whose settings object is the incumbent one; the browser knows the tab it lives in.
+    pub source: FrameId,
     pub origin: SerializedOrigin,
     pub target_origin: TargetOrigin,
     pub payload: String,

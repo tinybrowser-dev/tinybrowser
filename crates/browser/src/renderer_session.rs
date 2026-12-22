@@ -1706,7 +1706,7 @@ impl Apply for command::DocumentGeneration {
 
 impl Apply for command::WindowMessage {
     fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
-        engine.receive_remote_window_message(self.message);
+        engine.receive_remote_window_message(self.sender, self.message);
         Ok(())
     }
 }

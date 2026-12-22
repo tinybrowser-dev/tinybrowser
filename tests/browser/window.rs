@@ -1526,3 +1526,44 @@ fn a_same_origin_popup_exposes_the_full_window_surface() {
         "the popup sees the opener and the browser-visible name"
     );
 }
+
+// https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
+#[test]
+fn a_message_from_a_cross_site_popup_names_its_source_window() {
+    let popup = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><script>addEventListener('message', event => \
+                  opener.postMessage('from opener: ' + (event.source === opener), '*')); \
+                  opener.postMessage('ping', '*');</script>",
+            ),
+        )],
+        None,
+    );
+    let target = format!("http://localhost:{}/", popup.address().port());
+    let page = format!(
+        "<!doctype html><script>addEventListener('message', event => {{ \
+           if (event.data !== 'ping') {{ window.__reply = event.data; return; }} \
+           window.__source = event.source === window.__popup; \
+           event.source.postMessage('pong', '*'); \
+         }}); \
+         window.__popup = window.open({target:?});</script>"
+    );
+    let opener = TestServer::start(vec![("/", ok("text/html", page.as_bytes()))], None);
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-message-source",
+        &format!("http://127.0.0.1:{}/", opener.address().port()),
+    );
+    let reply = poll_until("the popup answers", || {
+        let value = evaluate(&mut client, &session, "window.__reply ?? null");
+        (!value.is_null()).then_some(value)
+    });
+    assert_eq!(reply, json!("from opener: true"));
+    assert_eq!(
+        evaluate(&mut client, &session, "window.__source"),
+        json!(true),
+        "`event.source` is the popup's `WindowProxy`"
+    );
+}

@@ -2180,9 +2180,13 @@ impl Engine {
         self.frames.values().any(Document::has_pending_images)
     }
 
-    pub fn receive_remote_window_message(&mut self, message: crate::protocol::PostedMessage) {
+    pub fn receive_remote_window_message(
+        &mut self,
+        sender: crate::protocol::WindowId,
+        message: crate::protocol::PostedMessage,
+    ) {
         if let Some(document) = self.frames.get_mut(&FrameId::MAIN) {
-            document.push_remote_message(message);
+            document.push_remote_message(sender, message);
         }
     }
 
