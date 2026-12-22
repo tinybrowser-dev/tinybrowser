@@ -1117,6 +1117,19 @@ impl TabRegistry {
         Ok(())
     }
 
+    pub(crate) fn commit_child_error(
+        &self,
+        tab: TabId,
+        frame: renderer::FrameId,
+        url: &url::Url,
+    ) -> Result<(), RegistryError> {
+        let mut records = self.lock();
+        record_mut(&mut records, tab)?
+            .frames
+            .commit_child_error(frame, url);
+        Ok(())
+    }
+
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
     pub(crate) fn authorize_origin(
         &self,

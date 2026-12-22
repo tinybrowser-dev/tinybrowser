@@ -421,6 +421,19 @@ impl FrameTree {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows a document of an opaque origin.
+    pub(crate) fn commit_child_error(&mut self, frame: FrameId, url: &Url) {
+        if let Some(entry) = self.children.get_mut(&frame) {
+            entry.active = entry.creation;
+            entry.document_id = new_document_id();
+            entry.url = url.to_string();
+            entry.space = None;
+            entry.content_scripts.clear();
+            entry.origin = Some(url::Origin::new_opaque());
+            entry.site = None;
+        }
+    }
+
     pub(crate) fn remove(&mut self, frame: FrameId) -> bool {
         if frame == FrameId::MAIN {
             return false;

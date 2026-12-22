@@ -316,6 +316,8 @@ pub enum DialFailure {
     Timeout,
     Limit,
     QueueFull,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — the response arrived, but a policy forbids showing it in this frame.
+    Blocked,
     Cancelled,
 }
 

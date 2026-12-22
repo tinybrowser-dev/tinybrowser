@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use renderer::{DialFailure, DialOutcome, FrameId};
 use url::Url;
 
@@ -48,7 +50,16 @@ impl NavigationTask {
         if self.frame == FrameId::MAIN {
             self.settle_main(result).await
         } else {
-            self.settle_child(result?).await
+            let settled = match result {
+                Ok(response) => self.settle_child(response).await,
+                Err(failure) => Err(failure),
+            };
+            if let Err(failure) = settled
+                && failure != DialFailure::Cancelled
+            {
+                self.commit_child_error()?;
+            }
+            settled
         }
     }
 
@@ -154,8 +165,19 @@ impl NavigationTask {
         });
     }
 
+    fn commit_child_error(&self) -> Result<(), DialFailure> {
+        self.dial
+            .tabs
+            .commit_child_error(self.tab, self.frame, &self.dial.request.url)
+            .map_err(|_| DialFailure::Cancelled)?;
+        if let Some(assignment) = self.dial.registry.resolve(self.dial.assignment) {
+            assignment.refresh_grants(&self.dial.tabs);
+        }
+        Ok(())
+    }
+
     async fn settle_child(
-        mut self,
+        &mut self,
         response: NavigationResponse,
     ) -> Result<DialOutcome, DialFailure> {
         let head = &response.outcome;
@@ -164,7 +186,7 @@ impl NavigationTask {
         if frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors) {
             response.abort("net::ERR_BLOCKED_BY_RESPONSE");
             self.dial.network.dnr_forget_frame(self.frame);
-            return Err(DialFailure::Cancelled);
+            return Err(DialFailure::Blocked);
         }
         if download::is_attachment(&head.headers) {
             Box::pin(self.download(response)).await;
@@ -246,122 +268,40 @@ fn keeps_document(status: u16) -> bool {
     matches!(status, 204 | 205)
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
-// https://w3c.github.io/webappsec-csp/#directive-frame-ancestors
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#check-a-navigation-response's-adherence-to-x-frame-options
+// https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
 fn frame_blocked_by_headers(
     headers: &[(String, String)],
     url: &Url,
     ancestors: &[url::Origin],
 ) -> bool {
-    let target_origin = web_origin::from_url(url);
-    let mut has_frame_ancestors = false;
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("content-security-policy") {
-            continue;
-        }
-        for policy in value.split(',') {
-            for directive in policy.split(';') {
-                let mut tokens = directive.split_ascii_whitespace();
-                let Some(directive_name) = tokens.next() else {
-                    continue;
-                };
-                if !directive_name.eq_ignore_ascii_case("frame-ancestors") {
-                    continue;
-                }
-                let sources: Vec<&str> = tokens.collect();
-                has_frame_ancestors = true;
-                if ancestors.iter().any(|ancestor| {
-                    !sources
-                        .iter()
-                        .any(|source| ancestor_matches_source(ancestor, &target_origin, source))
-                }) {
-                    return true;
-                }
-            }
-        }
+    let policy = net::csp::List::from_headers(net::csp::CspHeaders {
+        enforce: net::combined_header_in(headers, "content-security-policy").as_deref(),
+        report_only: None,
+    });
+    if let Some(allowed) = policy.enforced_frame_ancestors_allow(url, ancestors) {
+        return !allowed;
     }
-    if has_frame_ancestors {
-        return false;
-    }
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("x-frame-options") {
-            continue;
-        }
-        let trimmed = value.trim();
-        if trimmed.eq_ignore_ascii_case("deny") {
-            return true;
-        }
-        if trimmed.eq_ignore_ascii_case("sameorigin")
-            && ancestors.iter().any(|ancestor| ancestor != &target_origin)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn ancestor_matches_source(
-    ancestor: &url::Origin,
-    target_origin: &url::Origin,
-    source: &str,
-) -> bool {
-    if source.eq_ignore_ascii_case("'none'") {
-        return false;
-    }
-    if source.eq_ignore_ascii_case("'self'") {
-        return ancestor == target_origin;
-    }
-    let url::Origin::Tuple(scheme, host, port) = ancestor else {
+    let Some(values) = net::get_decode_split_decoded(headers, "x-frame-options") else {
         return false;
     };
-    if source == "*" {
-        return matches!(scheme.as_str(), "http" | "https");
-    }
-    if let Some(required_scheme) = source.strip_suffix(':') {
-        return scheme.eq_ignore_ascii_case(required_scheme);
-    }
-    let (required_scheme, rest) = match source.split_once("://") {
-        Some((s, r)) => (Some(s), r),
-        None => (None, source),
-    };
-    if let Some(required) = required_scheme {
-        if !scheme.eq_ignore_ascii_case(required) {
-            return false;
+    let options: BTreeSet<String> = values
+        .into_iter()
+        .map(|value| value.to_ascii_lowercase())
+        .collect();
+    let mut options = options.iter().map(String::as_str);
+    match (options.next(), options.next()) {
+        (Some("deny"), None) => true,
+        (Some("sameorigin"), None) => {
+            let origin = web_origin::from_url(url);
+            ancestors.iter().any(|ancestor| *ancestor != origin)
         }
-    } else if let url::Origin::Tuple(target_scheme, _, _) = target_origin {
-        let scheme_ok = scheme == target_scheme || (target_scheme == "http" && scheme == "https");
-        if !scheme_ok {
-            return false;
-        }
-    } else {
-        return false;
-    }
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let (host_pattern, required_port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.contains(']') => (h, Some(p)),
-        _ => (authority, None),
-    };
-    if let Some(req_port) = required_port {
-        if req_port != "*" && req_port.parse::<u16>().ok() != Some(*port) {
-            return false;
-        }
-    } else {
-        let default_port = match scheme.as_str() {
-            "http" => Some(80u16),
-            "https" => Some(443u16),
-            _ => None,
-        };
-        if default_port != Some(*port) {
-            return false;
-        }
-    }
-    let host_str = host.to_string();
-    if let Some(suffix) = host_pattern.strip_prefix("*.") {
-        let suffix = suffix.to_ascii_lowercase();
-        let host_lower = host_str.to_ascii_lowercase();
-        host_lower.ends_with(&format!(".{suffix}"))
-    } else {
-        host_str.eq_ignore_ascii_case(host_pattern)
+        (None | Some(_), None) => false,
+        (first, second) => first
+            .into_iter()
+            .chain(second)
+            .chain(options)
+            .any(|value| matches!(value, "deny" | "allowall" | "sameorigin")),
     }
 }
 
@@ -514,6 +454,51 @@ mod tests {
             &schemeless,
             &http_target,
             &[http_partner, secure_partner],
+        ));
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#check-a-navigation-response's-adherence-to-x-frame-options
+    #[test]
+    fn x_frame_options_is_checked_as_a_set_of_values() {
+        let target = url::Url::parse("https://app.example.test/embed").expect("target");
+        let blocked = |values: &[&str], ancestor: &str| {
+            let headers: Vec<_> = values
+                .iter()
+                .map(|value| ("X-Frame-Options".to_owned(), (*value).to_owned()))
+                .collect();
+            let ancestor = url::Url::parse(ancestor).expect("ancestor").origin();
+            frame_blocked_by_headers(&headers, &target, &[ancestor])
+        };
+        let same = "https://app.example.test/";
+        let cross = "https://other.test/";
+        assert!(blocked(&["SAMEORIGIN, DENY"], same));
+        assert!(blocked(&["SAMEORIGIN", "DENY"], same));
+        assert!(blocked(&["INVALID", "SAMEORIGIN"], same));
+        assert!(blocked(&["ALLOWALL, INVALID"], same));
+        assert!(!blocked(&["SAMEORIGIN, sameorigin"], same));
+        assert!(blocked(&["SAMEORIGIN, sameorigin"], cross));
+        assert!(blocked(&["deny,DENY"], same));
+        assert!(!blocked(&["INVALID", "other"], cross));
+        assert!(!blocked(&["ALLOWALL"], cross));
+        assert!(!blocked(&["\"DENY\""], cross));
+        assert!(!blocked(&[], cross));
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#check-a-navigation-response's-adherence-to-x-frame-options — only an enforced frame-ancestors directive replaces X-Frame-Options
+    #[test]
+    fn a_report_only_frame_ancestors_does_not_replace_x_frame_options() {
+        let target = url::Url::parse("https://app.example.test/embed").expect("target");
+        let headers = vec![
+            (
+                "content-security-policy-report-only".to_owned(),
+                "frame-ancestors *".to_owned(),
+            ),
+            ("x-frame-options".to_owned(), "DENY".to_owned()),
+        ];
+        assert!(frame_blocked_by_headers(
+            &headers,
+            &target,
+            &[target.origin()],
         ));
     }
 
