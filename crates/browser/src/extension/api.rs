@@ -3160,6 +3160,7 @@ impl ExtensionApi {
         ExtensionApiReply::Value(StructuredValue::Bool(true))
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/permissions/permissions_api.cc — PermissionsRemoveFunction refuses the whole call when it names an unlisted or a required permission
     fn remove_permissions(
         &self,
         extension: ExtensionId,
@@ -3174,33 +3175,27 @@ impl ExtensionApi {
         let Some(origins) = parse_origins(&requested.origins) else {
             return ExtensionApiReply::error("Invalid origin pattern.");
         };
-        let required: BTreeSet<Permission> = stored
-            .package
-            .manifest()
-            .permissions
-            .api
+        let manifest = stored.package.manifest();
+        let required = api
             .iter()
-            .copied()
-            .collect();
-        let removable: BTreeSet<Permission> = api.difference(&required).copied().collect();
-        let removable_origins: Vec<MatchPattern> = origins
-            .into_iter()
-            .filter(|origin| {
-                !stored
-                    .package
-                    .manifest()
-                    .host_permissions
-                    .hosts
-                    .iter()
-                    .any(|required| required == origin)
-            })
-            .collect();
-        if removable.is_empty() && removable_origins.is_empty() {
-            return ExtensionApiReply::Value(StructuredValue::Bool(false));
+            .any(|permission| manifest.permissions.api.contains(permission))
+            || origins.iter().any(|origin| {
+                required_hosts(manifest)
+                    .chain(scriptable_hosts(manifest))
+                    .any(|host| host.contains(origin))
+            });
+        let unpacked = unpack_requested_permissions(manifest, api, origins);
+        if unpacked.unlisted {
+            return ExtensionApiReply::error(
+                "Only permissions specified in the manifest may be requested.",
+            );
+        }
+        if required {
+            return ExtensionApiReply::error("You cannot remove required permissions.");
         }
         if let Err(error) = self
             .registry
-            .revoke(extension, &removable, &removable_origins)
+            .revoke(extension, &unpacked.optional_api, &unpacked.hosts)
         {
             return ExtensionApiReply::error(error.to_string());
         }
@@ -4645,6 +4640,7 @@ fn url_host_allowed(granted: &GrantedPermissions, raw: &str) -> bool {
     Url::parse(raw).is_ok_and(|url| granted.hosts().iter().any(|pattern| pattern.matches(&url)))
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/permissions/permissions_api.cc — PermissionsContainsFunction asks whether an active host pattern contains the origin
 fn contains(granted: &GrantedPermissions, requested: &PermissionsSet) -> bool {
     let Some(api) = parse_api_permissions(&requested.permissions) else {
         return false;
@@ -4653,7 +4649,9 @@ fn contains(granted: &GrantedPermissions, requested: &PermissionsSet) -> bool {
         return false;
     };
     api.iter().all(|permission| granted.allows_api(*permission))
-        && origins.iter().all(|origin| granted.allows_host(origin))
+        && origins
+            .iter()
+            .all(|origin| granted.hosts().iter().any(|host| host.contains(origin)))
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/permissions/permissions_api_helpers.cc — UnpackPermissionSet sorts each requested permission into the required, optional or unlisted set.
@@ -4661,6 +4659,21 @@ struct UnpackedPermissions {
     optional_api: BTreeSet<Permission>,
     hosts: Vec<MatchPattern>,
     unlisted: bool,
+}
+
+fn required_hosts(manifest: &::extensions::Manifest) -> impl Iterator<Item = &MatchPattern> {
+    manifest
+        .permissions
+        .hosts
+        .iter()
+        .chain(manifest.host_permissions.hosts.iter())
+}
+
+fn scriptable_hosts(manifest: &::extensions::Manifest) -> impl Iterator<Item = &MatchPattern> {
+    manifest
+        .content_scripts
+        .iter()
+        .flat_map(|script| script.matches.iter())
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/permissions/permissions_api_helpers.cc — an origin is requestable when a required explicit host, an optional host, or a content script match contains it.
@@ -4681,26 +4694,15 @@ fn unpack_requested_permissions(
             unlisted = true;
         }
     }
-    let required_hosts: Vec<&MatchPattern> = manifest
-        .permissions
-        .hosts
-        .iter()
-        .chain(manifest.host_permissions.hosts.iter())
-        .collect();
-    let scriptable_hosts: Vec<&MatchPattern> = manifest
-        .content_scripts
-        .iter()
-        .flat_map(|script| script.matches.iter())
-        .collect();
     let mut hosts = Vec::new();
     for origin in origins {
-        let listed = required_hosts.iter().any(|host| host.contains(&origin))
+        let listed = required_hosts(manifest).any(|host| host.contains(&origin))
             || manifest
                 .optional_host_permissions
                 .hosts
                 .iter()
                 .any(|host| host.contains(&origin))
-            || scriptable_hosts.iter().any(|host| host.contains(&origin));
+            || scriptable_hosts(manifest).any(|host| host.contains(&origin));
         if listed {
             hosts.push(origin);
         } else {
