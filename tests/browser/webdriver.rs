@@ -1263,8 +1263,9 @@ fn bidi_a_page_navigation_is_reported_once() {
         .await;
         bidi.wait_for_value(&main, "location.pathname", "/b").await;
         let started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_secs(1),
             )
             .await;
@@ -1297,8 +1298,9 @@ fn bidi_a_second_navigation_to_the_same_url_starts_again() {
         bidi.navigate(&main, &format!("{origin}/b")).await;
         bidi.navigate(&main, &format!("{origin}/b")).await;
         let started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                2,
                 Duration::from_secs(1),
             )
             .await;
@@ -1354,11 +1356,12 @@ fn bidi_a_navigation_aborted_after_commit_returns_the_aborted_url() {
         .expect("an aborted navigation must end the wait");
         assert_eq!(reply["url"], json!(format!("{origin}/")), "{reply}");
         let ended = bidi
-            .events(
+            .expect_events(
                 &[
                     "browsingContext.navigationAborted",
                     "browsingContext.navigationFailed",
                 ],
+                1,
                 Duration::from_secs(1),
             )
             .await;
@@ -1407,8 +1410,9 @@ fn bidi_a_committed_navigation_clears_stale_navigation_reports() {
         .await;
         site_a.wait("/slow");
         let first_started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_millis(500),
             )
             .await;
@@ -1451,8 +1455,9 @@ fn bidi_a_committed_navigation_clears_stale_navigation_reports() {
         .await;
         site_a.wait_count("/slow", 2);
         let second_started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_millis(500),
             )
             .await;
@@ -1501,8 +1506,9 @@ fn bidi_a_stopped_navigation_clears_stale_navigation_reports() {
         .await;
         site_a.wait("/slow");
         let first_started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_millis(500),
             )
             .await;
@@ -1543,8 +1549,9 @@ fn bidi_a_stopped_navigation_clears_stale_navigation_reports() {
         .await;
         site_a.wait_count("/slow", 2);
         let second_started = bidi
-            .events(
+            .expect_events(
                 &["browsingContext.navigationStarted"],
+                1,
                 Duration::from_millis(500),
             )
             .await;
@@ -1580,12 +1587,13 @@ fn bidi_a_network_error_fails_the_navigate_command_and_commits_an_error_page() {
         assert_eq!(reply["type"], json!("error"), "{reply}");
         assert_eq!(reply["error"], json!("unknown error"), "{reply}");
         let ended = bidi
-            .events(
+            .expect_events(
                 &[
                     "browsingContext.navigationFailed",
                     "browsingContext.navigationCommitted",
                     "browsingContext.load",
                 ],
+                3,
                 Duration::from_secs(1),
             )
             .await;
@@ -1968,13 +1976,27 @@ impl Bidi {
         methods: &[&str],
         quiet: Duration,
     ) -> Vec<(String, Value)> {
+        self.expect_events(methods, 0, quiet).await
+    }
+
+    pub(crate) async fn expect_events(
+        &mut self,
+        methods: &[&str],
+        count: usize,
+        quiet: Duration,
+    ) -> Vec<(String, Value)> {
         use futures_util::StreamExt as _;
         let mut events: Vec<(String, Value)> = std::mem::take(&mut self.received)
             .into_iter()
             .filter(|(method, _)| methods.contains(&method.as_str()))
             .collect();
         loop {
-            match tokio::time::timeout(quiet, self.socket.next()).await {
+            let limit = if events.len() < count {
+                Duration::from_secs(30)
+            } else {
+                quiet
+            };
+            match tokio::time::timeout(limit, self.socket.next()).await {
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
                     let value: Value = serde_json::from_str(&text).expect("bidi message json");
                     let Some(method) = value["method"].as_str() else {
