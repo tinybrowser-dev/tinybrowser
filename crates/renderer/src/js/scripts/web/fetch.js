@@ -322,9 +322,11 @@ const __tbExtractBody = body => {
   }
   return { bytes: __tbUtf8Encode(__tbToDOMString(body)), type: 'text/plain;charset=UTF-8', stream: null };
 };
-// https://w3c.github.io/FileAPI/#dfn-type
-const __tbBlobTypeFromHeader = header =>
-  header === null ? '' : header.toLowerCase();
+// https://fetch.spec.whatwg.org/#concept-body-mime-type
+const __tbBodyMimeType = headers => {
+  const header = __tbHeadersLookupRaw(headers, 'content-type');
+  return header === null ? '' : host.__tbExtractMimeType(header);
+};
 const __tbBodyStream = extracted => {
   if (extracted.stream !== null) return extracted.stream;
   if (extracted.bytes === null) return null;
@@ -437,7 +439,7 @@ const __tbInstallBody = (proto, slots) => {
       value() {
         const data = __tbBodyData(this, slots);
         return __tbBodyCheckAbort(data, () => {
-          const type = __tbBlobTypeFromHeader(__tbHeadersLookupRaw(data.headers, 'content-type'));
+          const type = __tbBodyMimeType(data.headers);
           return __tbConsumeBody(data).then(result => __tbMakeBlob(result.bytes, type));
         });
       },
