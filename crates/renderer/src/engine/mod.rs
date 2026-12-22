@@ -65,10 +65,10 @@ struct PendingWork {
     ran_scripts: bool,
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-struct PendingUnload {
+// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+struct ChosenNavigation {
     initiator: FrameId,
-    chosen: FrameId,
+    frame: FrameId,
     container: Option<crate::dom::tree::NodeId>,
     navigation: FrameNavigation,
     replace: bool,
@@ -123,7 +123,7 @@ pub struct Engine {
     entry_cache: HashMap<EntryId, FrameHistoryEntry>,
     pending_entries: HashMap<FrameId, (EntryId, FrameHistoryEntry)>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    pending_unloads: Vec<PendingUnload>,
+    pending_unloads: Vec<ChosenNavigation>,
     next_history_entry: u64,
     pending_events: Vec<(FrameId, BrowserEvent)>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
@@ -2136,21 +2136,14 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the unload check is a task of its own, so the script that started the navigation returns before the user is prompted.
     fn run_pending_unload_checks(&mut self) {
-        for PendingUnload {
-            initiator,
-            chosen,
-            container,
-            navigation,
-            replace,
-        } in std::mem::take(&mut self.pending_unloads)
-        {
-            if !self.frames.contains_key(&chosen) {
+        for chosen in std::mem::take(&mut self.pending_unloads) {
+            if !self.frames.contains_key(&chosen.frame) {
                 continue;
             }
-            if self.check_unload(chosen) == UnloadCheck::Canceled {
+            if self.check_unload(chosen.frame) == UnloadCheck::Canceled {
                 continue;
             }
-            self.commit_navigation(initiator, chosen, container, &navigation, replace);
+            self.commit_navigation(&chosen);
             self.reconcile_frames();
         }
     }
@@ -2224,7 +2217,9 @@ impl Engine {
             return Err(TabError::NavigationCanceled);
         }
         let navigation = FrameNavigation::get(NavigationTarget::Frame(frame), spec.to_owned());
-        self.apply_navigations(vec![(frame, navigation)], true);
+        if let Some(chosen) = self.choose_navigable(frame, navigation) {
+            self.commit_navigation(&chosen);
+        }
         Ok(())
     }
 
@@ -2637,7 +2632,7 @@ impl Engine {
             for container in removed_containers {
                 self.remove_subtree(container);
             }
-            self.apply_navigations(navigations, false);
+            self.apply_navigations(navigations);
             // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
             let replayed = self.flush_pending_proxy_sets();
             self.deferred_events.extend(
@@ -3539,82 +3534,84 @@ impl Engine {
         }
     }
 
-    fn apply_navigations(
-        &mut self,
-        navigations: Vec<(FrameId, FrameNavigation)>,
-        unload_checked: bool,
-    ) {
-        for (queued_on, mut navigation) in navigations {
-            // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
-            let initiator = navigation.source.unwrap_or(queued_on);
-            let chosen = {
-                let shared = self.runtime.shared.lock();
-                let tree = &shared.tree;
-                match &navigation.target {
-                    NavigationTarget::Container(container) => tree
-                        .frame_for_container(*container)
-                        .map(|frame| (frame, Some(*container))),
-                    NavigationTarget::Frame(frame) => tree
-                        .is_alive(*frame)
-                        .then(|| (*frame, tree.container(*frame))),
-                    NavigationTarget::Target(target) => tree
-                        .choose_navigable(target, queued_on)
-                        .map(|frame| (frame, tree.container(frame))),
-                }
-            };
-            let Some((chosen, container)) = chosen else {
+    fn apply_navigations(&mut self, navigations: Vec<(FrameId, FrameNavigation)>) {
+        for (queued_on, navigation) in navigations {
+            let Some(chosen) = self.choose_navigable(queued_on, navigation) else {
                 continue;
             };
-            if !self.sandbox_allows_navigation(initiator, chosen) {
+            if self.unloads_document(&chosen) && self.subtree_listens_for_beforeunload(chosen.frame)
+            {
+                self.pending_unloads.push(chosen);
                 continue;
             }
-            // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-            if let Some(container) = container
-                && let Some(embedder) = self.runtime.shared.lock().tree.parent(chosen)
-                && let Some(embedder) = self.frames.get(&embedder)
-            {
-                navigation.sandbox =
-                    crate::document::sandboxing_flags(&embedder.world(), container);
-            }
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-            let replace = self
-                .frames
-                .get(&chosen)
-                .is_some_and(Document::is_initial_blank);
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
-            self.pending_unloads
-                .retain(|pending| pending.chosen != chosen);
-            if !unload_checked
-                && self.unloads_document(chosen, initiator, &navigation)
-                && self.subtree_listens_for_beforeunload(chosen)
-            {
-                self.pending_unloads.push(PendingUnload {
-                    initiator,
-                    chosen,
-                    container,
-                    navigation,
-                    replace,
-                });
-                continue;
-            }
-            self.commit_navigation(initiator, chosen, container, &navigation, replace);
+            self.commit_navigation(&chosen);
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    fn commit_navigation(
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    fn choose_navigable(
         &mut self,
-        initiator: FrameId,
-        chosen: FrameId,
-        container: Option<crate::dom::tree::NodeId>,
-        navigation: &FrameNavigation,
-        replace: bool,
-    ) {
-        if self.navigate_frame(chosen, initiator, navigation) == NavOutcome::Loaded {
-            self.record_navigation(chosen, initiator, navigation, replace);
+        queued_on: FrameId,
+        mut navigation: FrameNavigation,
+    ) -> Option<ChosenNavigation> {
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
+        let initiator = navigation.source.unwrap_or(queued_on);
+        let (frame, container) = {
+            let shared = self.runtime.shared.lock();
+            let tree = &shared.tree;
+            match &navigation.target {
+                NavigationTarget::Container(container) => tree
+                    .frame_for_container(*container)
+                    .map(|frame| (frame, Some(*container))),
+                NavigationTarget::Frame(frame) => tree
+                    .is_alive(*frame)
+                    .then(|| (*frame, tree.container(*frame))),
+                NavigationTarget::Target(target) => tree
+                    .choose_navigable(target, queued_on)
+                    .map(|frame| (frame, tree.container(frame))),
+            }
+        }?;
+        if !self.sandbox_allows_navigation(initiator, frame) {
+            return None;
+        }
+        // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
+        if let Some(container) = container
+            && let Some(embedder) = self.runtime.shared.lock().tree.parent(frame)
+            && let Some(embedder) = self.frames.get(&embedder)
+        {
+            navigation.sandbox = crate::document::sandboxing_flags(&embedder.world(), container);
+        }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+        let replace = self
+            .frames
+            .get(&frame)
+            .is_some_and(Document::is_initial_blank);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
+        self.pending_unloads
+            .retain(|pending| pending.frame != frame);
+        Some(ChosenNavigation {
+            initiator,
+            frame,
+            container,
+            navigation,
+            replace,
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    fn commit_navigation(&mut self, chosen: &ChosenNavigation) {
+        let ChosenNavigation {
+            initiator,
+            frame,
+            container,
+            navigation,
+            replace,
+        } = chosen;
+        if self.navigate_frame(*frame, *initiator, navigation) == NavOutcome::Loaded {
+            self.record_navigation(*frame, *initiator, navigation, *replace);
         }
         if let Some(container) = container {
-            self.publish_frame_document(container, chosen);
+            self.publish_frame_document(*container, *frame);
         }
     }
 
@@ -3628,13 +3625,14 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — true when the navigation replaces the chosen navigable's document instead of keeping it.
-    fn unloads_document(
-        &self,
-        chosen: FrameId,
-        initiator: FrameId,
-        navigation: &FrameNavigation,
-    ) -> bool {
-        let Some(target) = self.frames.get(&chosen) else {
+    fn unloads_document(&self, chosen: &ChosenNavigation) -> bool {
+        let ChosenNavigation {
+            initiator,
+            frame,
+            navigation,
+            ..
+        } = chosen;
+        let Some(target) = self.frames.get(frame) else {
             return false;
         };
         if target.is_initial_blank() {
@@ -3652,7 +3650,7 @@ impl Engine {
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url — navigate_frame keeps the document when the URL does not parse.
         let Some(url) = self
             .frames
-            .get(&initiator)
+            .get(initiator)
             .and_then(|document| document.resolve_frame_url(&navigation.spec))
         else {
             return false;

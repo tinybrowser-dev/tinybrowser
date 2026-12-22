@@ -30,6 +30,7 @@ mod sandbox;
 mod service_worker;
 mod site;
 mod storage;
+mod unload;
 mod websocket;
 mod wire;
 
@@ -47,7 +48,7 @@ pub use actor::{
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
-    ExtensionServiceWorker, ReseedRandomError,
+    ExtensionServiceWorker, ReseedRandomError, TabClose, TabCloseError,
 };
 pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{
@@ -118,7 +119,7 @@ pub use renderer::{
     ResolvedActionOrigin, ResourceLimit, ScreenOrientation, ScreencastFormat, ScreencastFrame,
     ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
     ScriptFailure, ScriptInstallTiming, ScriptSource, SerializedOrigin, StackFrame, TabError,
-    TimeZone, UnloadCheck, Viewport, WorkerOwner, WorkerStart, is_structurally_valid_language_tag,
+    TimeZone, Viewport, WorkerOwner, WorkerStart, is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use service_workers::{

@@ -12,7 +12,7 @@ use ::extensions::ExtensionId;
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
     Mount, Override, RemoteValue, RendererEvent, ResourceLimit, ResponseHead, ScriptInstallTiming,
-    StackFrame, TabError, UnloadCheck,
+    StackFrame, TabError,
 };
 use rt::{JoinHandle, sleep_until, timeout};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -35,6 +35,7 @@ use crate::network::{
 };
 use crate::prompt::{PromptBehavior, PromptBroker};
 use crate::site::Site;
+use crate::unload::UnloadPermit;
 
 const EVENT_SUBSCRIBER_CAPACITY: usize = 256;
 const COMMAND_CAPACITY: usize = 256;
@@ -694,7 +695,7 @@ enum InspectionCommand {
     },
     PromptToUnload {
         frame: FrameId,
-        reply: ReplySender<UnloadCheck>,
+        reply: ReplySender<Option<UnloadPermit>>,
     },
     NavigateFrame {
         navigation: NavigationId,
@@ -1423,14 +1424,12 @@ impl TabHandle {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    pub async fn prompt_to_unload(&self, frame: FrameId) -> Result<UnloadCheck, TabError> {
+    pub(crate) async fn prompt_to_unload(
+        &self,
+        frame: FrameId,
+    ) -> Result<Option<UnloadPermit>, TabError> {
         self.ask(|reply| Command::Inspect(InspectionCommand::PromptToUnload { frame, reply }))
             .await
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    pub async fn navigate_frame(&self, frame: FrameId, url: &str) -> Result<(), TabError> {
-        self.navigate_as(NavigationId::mint(), frame, url).await
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate — the navigation's events carry `navigation`.
@@ -1541,24 +1540,6 @@ pub(crate) struct AdoptedRenderer {
     // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
     pub(crate) init_scripts: Vec<(u64, renderer::ScriptSource)>,
     pub(crate) bindings: Vec<String>,
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a renderer that is gone has no document left to cancel the unload; any other failure is a real error.
-fn unload_check_from_renderer(
-    reply: Result<UnloadCheck, TabError>,
-) -> Result<UnloadCheck, TabError> {
-    match reply {
-        Ok(check) => Ok(check),
-        Err(
-            error @ (TabError::RendererCrashed
-            | TabError::RendererUnavailable { .. }
-            | TabError::ActorStopped),
-        ) => {
-            logging::debug!(target: "browser::tab", "beforeunload skipped, no renderer: {error}");
-            Ok(UnloadCheck::Continue)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 pub(crate) struct RemoteWindowMessage {
@@ -1709,11 +1690,19 @@ impl NavigationRequest {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a navigation becomes active once unloading was not canceled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationPhase {
+    Accepted,
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    Announced,
+    Fetching,
+}
+
 struct ActiveNavigation {
     request: NavigationRequest,
     epoch: u64,
-    submitted: bool,
-    began: bool,
+    phase: NavigationPhase,
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
@@ -2185,7 +2174,8 @@ impl Tab {
         self.tabs
             .settle_document_name(self.id, outgoing.as_ref(), name)?;
         let tab = self.tab_state_at(&url);
-        self.mount_local(Some(history), url, html, tab).await
+        self.mount_local(Some(history), url, html, tab, UnloadPermit::set_by_client())
+            .await
     }
 
     async fn import_history(
@@ -2218,10 +2208,16 @@ impl Tab {
                 name: self.history.name(current),
                 ..self.current_tab_state()
             };
-            return self.mount_local(None, url, html, tab).await;
+            return self
+                .mount_local(None, url, html, tab, UnloadPermit::set_by_client())
+                .await;
         }
         if self.document_url != *url.as_url() {
-            self.begin_navigation(NavigationRequest::get(NavigationId::mint(), url), false);
+            self.begin_navigation(
+                NavigationRequest::get(NavigationId::mint(), url),
+                NavigationPhase::Accepted,
+                UnloadPermit::set_by_client(),
+            );
             self.traversal = Some(current);
         }
         Ok(())
@@ -2261,6 +2257,7 @@ impl Tab {
         url: NavigableUrl,
         html: String,
         tab: renderer::TabState,
+        _unload: UnloadPermit,
     ) -> Result<(), TabError> {
         self.cancel_dial();
         self.navigation.cancel();
@@ -2315,15 +2312,19 @@ impl Tab {
         }
     }
 
-    fn begin_navigation(&mut self, request: NavigationRequest, began: bool) {
+    fn begin_navigation(
+        &mut self,
+        request: NavigationRequest,
+        phase: NavigationPhase,
+        _unload: UnloadPermit,
+    ) {
         self.traversal = None;
         self.nav_epoch = self.nav_epoch.saturating_add(1);
         self.navigation.clear_failure();
         self.navigation = Navigation::Active(Box::new(ActiveNavigation {
             request,
             epoch: self.nav_epoch,
-            submitted: false,
-            began,
+            phase,
         }));
     }
 
@@ -2366,36 +2367,45 @@ impl Tab {
             navigation: request.navigation,
             initiator: request.initiator,
         };
-        if self.binding.is_attached() && !self.binding.crashed() {
+        let announced = self.has_live_document();
+        if announced {
             self.record_navigation_began(navigation.id, FrameId::MAIN, navigation.url.to_string())
                 .await;
-            let check = match self.prompt_to_unload(FrameId::MAIN).await {
-                Ok(UnloadCheck::Continue) => Ok(()),
-                Ok(UnloadCheck::Canceled) => Err(TabError::NavigationCanceled),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = check {
+        }
+        let check = self
+            .prompt_to_unload(FrameId::MAIN)
+            .await
+            .and_then(|permit| permit.ok_or(TabError::NavigationCanceled));
+        let permit = match check {
+            Ok(permit) => permit,
+            Err(error) => {
                 self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
                     .await;
                 return Err(error);
             }
-            self.begin_navigation(navigation, true);
-            return Ok(GotoOutcome::CrossDocument);
-        }
-        self.begin_navigation(navigation, false);
+        };
+        let phase = if announced {
+            NavigationPhase::Announced
+        } else {
+            NavigationPhase::Accepted
+        };
+        self.begin_navigation(navigation, phase, permit);
         Ok(GotoOutcome::CrossDocument)
     }
 
+    fn has_live_document(&self) -> bool {
+        self.binding.is_attached() && !self.binding.crashed()
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    async fn prompt_to_unload(&mut self, frame: FrameId) -> Result<UnloadCheck, TabError> {
-        if !self.binding.is_attached() || self.binding.crashed() {
-            return Ok(UnloadCheck::Continue);
+    async fn prompt_to_unload(&mut self, frame: FrameId) -> Result<Option<UnloadPermit>, TabError> {
+        if !self.has_live_document() {
+            return Ok(Some(UnloadPermit::nothing_unloads()));
         }
-        // https://html.spec.whatwg.org/multipage/webappapis.html#pause — the document is paused inside the open prompt and cannot run beforeunload until the prompt closes.
         if self.prompts.active_prompt(self.id).is_some() {
-            return Ok(UnloadCheck::Continue);
+            return Ok(Some(UnloadPermit::document_paused()));
         }
-        unload_check_from_renderer(
+        UnloadPermit::from_renderer(
             self.renderer_request(command::PromptToUnload { frame })
                 .await,
         )
@@ -2841,9 +2851,9 @@ impl Tab {
 
     // https://fetch.spec.whatwg.org/#data-url-processor
     // https://w3c.github.io/FileAPI/#blob-url-resolve
-    fn take_data_navigation(&mut self) -> Option<(NavigationId, NavigableUrl, bool)> {
+    fn take_data_navigation(&mut self) -> Option<(NavigationId, NavigableUrl, NavigationPhase)> {
         let local = self.navigation.active().is_some_and(|nav| {
-            !nav.submitted
+            nav.phase != NavigationPhase::Fetching
                 && (matches!(nav.request.url.scheme(), "data" | "blob")
                     || (nav.request.url.scheme() == "about" && nav.request.url.path() == "blank"))
         });
@@ -2852,12 +2862,17 @@ impl Tab {
         }
         self.navigation
             .take_active()
-            .map(|nav| (nav.request.id, nav.request.url, nav.began))
+            .map(|nav| (nav.request.id, nav.request.url, nav.phase))
     }
 
-    async fn run_data_navigation(&mut self, nav_id: NavigationId, url: NavigableUrl, began: bool) {
+    async fn run_data_navigation(
+        &mut self,
+        nav_id: NavigationId,
+        url: NavigableUrl,
+        phase: NavigationPhase,
+    ) {
         self.committing_nav = Some(nav_id);
-        if !began {
+        if phase == NavigationPhase::Accepted {
             self.record_navigation_began(nav_id, FrameId::MAIN, url.to_string())
                 .await;
         }
@@ -3156,14 +3171,14 @@ impl Tab {
         let Some(nav) = self.navigation.active() else {
             return;
         };
-        if nav.submitted {
+        let phase = nav.phase;
+        if phase == NavigationPhase::Fetching {
             return;
         }
         let epoch = nav.epoch;
         let url = nav.request.url.as_url().clone();
         let initiator = nav.request.initiator.clone();
         let navigation = nav.request.navigation.clone();
-        let began = nav.began;
         self.cancel_dial();
         let (cancel, cancel_rx) = watch::channel(false);
         let guard = self.network.dial_navigation(
@@ -3177,14 +3192,13 @@ impl Tab {
         self.dial_cancel = Some(cancel);
         self.dial_guard = Some(guard);
         if let Some(nav) = self.navigation.active_mut() {
-            nav.submitted = true;
-            nav.began = true;
+            nav.phase = NavigationPhase::Fetching;
         }
         let navigation = self
             .navigation
             .active()
             .map_or_else(NavigationId::mint, |nav| nav.request.id);
-        if !began {
+        if phase == NavigationPhase::Accepted {
             self.record_navigation_began(navigation, FrameId::MAIN, url.to_string())
                 .await;
         }
@@ -3231,7 +3245,11 @@ impl Tab {
             .copied()
             .unwrap_or_else(NavigationId::mint);
         self.record_navigation_requested(id, &url).await;
-        self.begin_navigation(NavigationRequest::get(id, navigable), true);
+        self.begin_navigation(
+            NavigationRequest::get(id, navigable),
+            NavigationPhase::Announced,
+            UnloadPermit::checked_by_page(),
+        );
         let result = match result {
             Ok(response) => Ok(self.network.main_document(response, &initiator).await),
             Err(failure) => Err(failure),
@@ -4214,12 +4232,15 @@ impl Tab {
                 child_moves.push((frame, target, same_document));
             }
         }
-        if Self::traversal_loads_documents(main_move, &child_moves)
-            && self.prompt_to_unload(FrameId::MAIN).await? == UnloadCheck::Canceled
-        {
+        let permit = if Self::traversal_loads_documents(main_move, &child_moves) {
+            self.prompt_to_unload(FrameId::MAIN).await?
+        } else {
+            Some(UnloadPermit::nothing_unloads())
+        };
+        let Some(permit) = permit else {
             return Ok(());
-        }
-        self.perform_traversal(main_move, child_moves, target_step)
+        };
+        self.perform_traversal(main_move, child_moves, target_step, permit)
             .await
     }
 
@@ -4239,6 +4260,7 @@ impl Tab {
         main_move: Option<(EntryId, bool)>,
         child_moves: Vec<(FrameId, EntryId, bool)>,
         target_step: u64,
+        permit: UnloadPermit,
     ) -> Result<(), TabError> {
         let mut main_reloads = false;
         if let Some((entry, same_document)) = main_move {
@@ -4270,10 +4292,14 @@ impl Tab {
                     .await;
                 }
             } else if let Some(html) = self.history.entry_local_html(entry).map(str::to_owned) {
-                self.traverse_local(entry, url, html).await?;
+                self.traverse_local(entry, url, html, permit).await?;
             } else {
                 main_reloads = true;
-                self.begin_navigation(NavigationRequest::get(NavigationId::mint(), url), false);
+                self.begin_navigation(
+                    NavigationRequest::get(NavigationId::mint(), url),
+                    NavigationPhase::Accepted,
+                    permit,
+                );
                 self.traversal = Some(entry);
             }
         }
@@ -4310,6 +4336,7 @@ impl Tab {
         entry: EntryId,
         url: NavigableUrl,
         html: String,
+        permit: UnloadPermit,
     ) -> Result<(), TabError> {
         let mut history = self.history.clone();
         if !history.commit(Commit::Traverse {
@@ -4322,7 +4349,8 @@ impl Tab {
             name: history.name(entry),
             ..self.current_tab_state()
         };
-        self.mount_local(Some(history), url, html, tab).await
+        self.mount_local(Some(history), url, html, tab, permit)
+            .await
     }
 
     async fn reload_frame(
@@ -4331,9 +4359,10 @@ impl Tab {
         frame: FrameId,
     ) -> Result<(), TabError> {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-        if self.prompt_to_unload(frame).await? == UnloadCheck::Canceled {
-            return Err(TabError::NavigationCanceled);
-        }
+        let permit = self
+            .prompt_to_unload(frame)
+            .await?
+            .ok_or(TabError::NavigationCanceled)?;
         if frame == FrameId::MAIN {
             let entry = self.history.current_entry();
             let Some(url) = self.history.entry_navigable(entry).cloned() else {
@@ -4347,9 +4376,13 @@ impl Tab {
                 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
                 self.record_navigation_began(navigation, FrameId::MAIN, url.to_string())
                     .await;
-                return self.mount_local(None, url, html, tab).await;
+                return self.mount_local(None, url, html, tab, permit).await;
             }
-            self.begin_navigation(NavigationRequest::get(navigation, url), false);
+            self.begin_navigation(
+                NavigationRequest::get(navigation, url),
+                NavigationPhase::Accepted,
+                permit,
+            );
             self.traversal = Some(entry);
             return Ok(());
         }
@@ -4517,8 +4550,8 @@ async fn coordinator_loop(
     let mut waiters = Vec::new();
     let mut delivery_rx = Some(delivery_rx);
     loop {
-        if let Some((nav_id, url, began)) = tab.take_data_navigation() {
-            tab.run_data_navigation(nav_id, url, began).await;
+        if let Some((nav_id, url, phase)) = tab.take_data_navigation() {
+            tab.run_data_navigation(nav_id, url, phase).await;
             continue;
         }
         tab.launch_navigation().await;
@@ -5607,43 +5640,14 @@ mod tests {
     use url::Url;
 
     use super::{
-        TabError, TabEvent, TabId, TabTask, UnloadCheck, frame_document_origin,
-        frame_url_can_be_rewritten, main_navigation_claim, same_document, seed_child_navigable,
-        unload_check_from_renderer, unmounted_document_origin,
+        TabError, TabEvent, TabId, TabTask, frame_document_origin, frame_url_can_be_rewritten,
+        main_navigation_claim, same_document, seed_child_navigable, unmounted_document_origin,
     };
     use crate::browser::TabRegistry;
     use crate::history::SessionHistory;
     use crate::navigable::NavigableUrl;
     use crate::site::Site;
     use renderer::{EntryId, FrameId, FrameKind, SandboxFlags};
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    #[test]
-    fn only_a_missing_renderer_lets_the_unload_continue() {
-        for gone in [
-            TabError::RendererCrashed,
-            TabError::RendererUnavailable {
-                message: "gone".to_owned(),
-            },
-            TabError::ActorStopped,
-        ] {
-            assert_eq!(
-                unload_check_from_renderer(Err(gone)),
-                Ok(UnloadCheck::Continue)
-            );
-        }
-        let mismatch = TabError::ProtocolMismatch {
-            message: "reply".to_owned(),
-        };
-        assert_eq!(
-            unload_check_from_renderer(Err(mismatch.clone())),
-            Err(mismatch)
-        );
-        assert_eq!(
-            unload_check_from_renderer(Ok(UnloadCheck::Canceled)),
-            Ok(UnloadCheck::Canceled)
-        );
-    }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag

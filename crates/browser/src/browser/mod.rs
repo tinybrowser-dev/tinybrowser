@@ -374,6 +374,24 @@ impl BrowserServices {
         Ok(())
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+    pub(crate) async fn close_tab_unless_canceled(
+        &self,
+        id: TabId,
+    ) -> Result<TabClose, TabCloseError> {
+        let permit = self
+            .tab(id)
+            .map_err(TabCloseError::Browser)?
+            .prompt_to_unload(renderer::FrameId::MAIN)
+            .await
+            .map_err(TabCloseError::UnloadCheck)?;
+        if permit.is_none() {
+            return Ok(TabClose::Canceled);
+        }
+        self.close_tab(id).await.map_err(TabCloseError::Browser)?;
+        Ok(TabClose::Closed)
+    }
+
     // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the browser creates and closes the hidden extension page, and no caller names its tab.
     pub(crate) async fn create_offscreen_document(
         &self,
@@ -952,8 +970,14 @@ impl BrowserHandle {
         self.services.has_offscreen_document(extension)
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
     pub async fn close_tab(&self, id: TabId) -> Result<(), BrowserError> {
         self.services.close_tab(id).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+    pub async fn close_tab_unless_canceled(&self, id: TabId) -> Result<TabClose, TabCloseError> {
+        self.services.close_tab_unless_canceled(id).await
     }
 
     pub async fn create_user_context(&self) -> Result<UserContextId, BrowserError> {
@@ -1535,6 +1559,30 @@ impl From<BrowserOpenError> for io::Error {
         }
     }
 }
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabClose {
+    Closed,
+    Canceled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabCloseError {
+    Browser(BrowserError),
+    UnloadCheck(renderer::TabError),
+}
+
+impl fmt::Display for TabCloseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Browser(error) => write!(formatter, "{error}"),
+            Self::UnloadCheck(error) => write!(formatter, "beforeunload failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TabCloseError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserError {

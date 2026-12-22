@@ -39,9 +39,7 @@ use ::extensions::{
     ScriptingApiCall, StructuredValue, StyleOrigin, UserScriptInjection, UserScriptsApiCall, World,
     user_script_world_name,
 };
-use renderer::{
-    FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError, UnloadCheck,
-};
+use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
 use rt::JoinHandle;
 use rt::timeout;
 use tokio::sync::{oneshot, watch};
@@ -1356,16 +1354,9 @@ fn spawn_window_close(
         if !script_closable {
             return;
         }
-        // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
-        match tab.prompt_to_unload(FrameId::MAIN).await {
-            Ok(UnloadCheck::Continue) => {}
-            Ok(UnloadCheck::Canceled) => return,
-            Err(error) => {
-                logging::warn!(target: "browser::link", "window.close kept tab {target:?} open: beforeunload failed: {error}");
-                return;
-            }
+        if let Err(error) = browser.close_tab_unless_canceled(target).await {
+            logging::warn!(target: "browser::link", "window.close kept tab {target:?} open: {error}");
         }
-        let _result = browser.close_tab(target).await;
     });
 }
 

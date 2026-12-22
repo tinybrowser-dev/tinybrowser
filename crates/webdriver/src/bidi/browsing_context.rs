@@ -17,7 +17,8 @@ use bidi_protocol::script::NodeRemoteValue;
 use bidi_protocol::{EmptyResult, ErrorCode, NonEmpty, Nullable};
 use browser::{
     EmulationUpdate, FrameId, FrameInfo, RemoteValue, RenderRequest, ScreenshotClip,
-    ScreenshotFormat, ScreenshotRequest, TabError, TabHandle, TabId, UnloadCheck, UserContextId,
+    ScreenshotFormat, ScreenshotRequest, TabClose, TabCloseError, TabError, TabHandle, TabId,
+    UserContextId,
 };
 use serde_json::{Value, json};
 
@@ -167,14 +168,16 @@ pub(crate) async fn close(
         ));
     }
     // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
-    if prompt_unload
-        && tab
-            .prompt_to_unload(FrameId::MAIN)
-            .await
-            .map_err(|error| BidiError::unknown_error(error.to_string()))?
-            == UnloadCheck::Canceled
-    {
-        return Ok(EmptyResult::default());
+    if prompt_unload {
+        return match state.browser.close_tab_unless_canceled(tab.id()).await {
+            Ok(TabClose::Closed | TabClose::Canceled) => Ok(EmptyResult::default()),
+            Err(TabCloseError::Browser(_)) => {
+                Err(BidiError::no_such_frame(format!("unknown context: {ctx}")))
+            }
+            Err(error @ TabCloseError::UnloadCheck(_)) => {
+                Err(BidiError::unknown_error(error.to_string()))
+            }
+        };
     }
     state
         .browser
