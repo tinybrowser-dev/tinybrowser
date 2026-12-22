@@ -2532,6 +2532,7 @@ mod realm_tests {
     use super::{world, wrap_node};
     use crate::dom::tree::NodeId;
     use crate::js::Stop;
+    use crate::js::node_wrappers::NodeWrappers;
     use crate::js::{JsRealm, SharedJsRuntime, World};
     use crate::protocol::{BrowserServices, FrameId};
     use crate::test_services::{ManualClock, NullServices};
@@ -2541,6 +2542,7 @@ mod realm_tests {
         services: &Arc<dyn BrowserServices>,
         documents: &Rc<RefCell<crate::documents::DocumentStore>>,
         registry: &Rc<RefCell<crate::js::RealmRegistry>>,
+        wrappers: &Rc<NodeWrappers>,
         url: &str,
         html: &str,
     ) -> Rc<RefCell<World>> {
@@ -2565,7 +2567,7 @@ mod realm_tests {
             js_runtime: js_runtime.handle(),
             documents: Rc::clone(documents),
             registry: Rc::clone(registry),
-            wrappers: crate::js::node_wrappers::NodeWrappers::new(documents),
+            wrappers: Rc::clone(wrappers),
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
@@ -2603,7 +2605,10 @@ mod realm_tests {
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
-        let world = world_with_document(&shared, &services, &documents, &registry, url, html);
+        let wrappers = NodeWrappers::new(&documents);
+        let world = world_with_document(
+            &shared, &services, &documents, &registry, &wrappers, url, html,
+        );
         let realm =
             JsRealm::new(&shared.handle(), Rc::clone(&world), Arc::clone(&stop)).expect("realm");
         (shared, stop, world, realm)
@@ -2749,11 +2754,13 @@ mod realm_tests {
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let wrappers = NodeWrappers::new(&documents);
         let main = world_with_document(
             &shared,
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://a.test/",
             "<!doctype html><p>page</p>",
         );
@@ -2791,11 +2798,13 @@ mod realm_tests {
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let wrappers = NodeWrappers::new(&documents);
         let world_a = world_with_document(
             &shared,
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://a.test/",
             "<!doctype html><p id=a></p>",
         );
@@ -2804,6 +2813,7 @@ mod realm_tests {
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://b.test/",
             "<!doctype html><p id=b></p>",
         );
@@ -2851,11 +2861,13 @@ mod realm_tests {
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let wrappers = NodeWrappers::new(&documents);
         let world_a = world_with_document(
             &shared,
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://a.test/",
             "<!doctype html><p id=a></p>",
         );
@@ -2864,6 +2876,7 @@ mod realm_tests {
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://b.test/",
             "<!doctype html><p id=b></p>",
         );
@@ -3151,11 +3164,13 @@ mod realm_tests {
         let shared = SharedJsRuntime::default();
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let wrappers = NodeWrappers::new(&documents);
         let world = world_with_document(
             &shared,
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://a.test/",
             "<!doctype html><p></p>",
         );
