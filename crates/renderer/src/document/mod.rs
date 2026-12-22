@@ -2660,10 +2660,6 @@ impl Document {
         out
     }
 
-    pub(crate) fn has_pending_events(&self) -> bool {
-        !self.events.is_empty()
-    }
-
     pub(crate) fn take_events(&mut self) -> Result<Vec<(u64, RendererEvent)>, EventOverflow> {
         let dropped = std::mem::take(&mut self.events_dropped);
         if dropped > 0 {

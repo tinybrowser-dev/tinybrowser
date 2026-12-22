@@ -1047,23 +1047,16 @@ impl Session {
         &mut self,
         now: Instant,
         out: &mut impl FnMut(FromRenderer) -> bool,
-        outbox_has_room: bool,
     ) -> Pump {
         self.drain_pending_windows();
         let yield_deadline = now + DRAIN_SLICE;
         let script_deadline = now + self.turn_budget;
         let mut ran = false;
         let mut failed = false;
-        let mut blocked = false;
         for (assignment, engine) in &mut self.engines {
             if Instant::now() >= yield_deadline {
                 ran = true;
                 break;
-            }
-            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that has not drained the previous turn must not let the page run further turns into the same bounded buffer.
-            if !outbox_has_room && engine.has_pending_events() {
-                blocked = true;
-                continue;
             }
             if engine.drain_ready_slice(yield_deadline, script_deadline) {
                 ran = true;
@@ -1084,7 +1077,7 @@ impl Session {
                 break;
             }
             let generation = self.generations.get(assignment).copied().unwrap_or(0);
-            if !publish(*assignment, generation, engine, out, outbox_has_room) {
+            if !publish(*assignment, generation, engine, out) {
                 failed = true;
                 break;
             }
@@ -1092,14 +1085,11 @@ impl Session {
                 ran = true;
             }
         }
-        let next_deadline = if blocked {
-            Some(now + EVENT_RETRY)
-        } else {
-            self.engines
-                .values()
-                .filter_map(Engine::next_deadline)
-                .min()
-        };
+        let next_deadline = self
+            .engines
+            .values()
+            .filter_map(Engine::next_deadline)
+            .min();
         Pump {
             ran,
             next_deadline,
@@ -1127,7 +1117,7 @@ impl Session {
                 let result = self.responses.finish(id, &mut self.engines);
                 if let Some(engine) = self.engines.get_mut(&result.0) {
                     let generation = self.generations.get(&result.0).copied().unwrap_or(0);
-                    if !publish(result.0, generation, engine, out, true) {
+                    if !publish(result.0, generation, engine, out) {
                         return false;
                     }
                 }
@@ -1185,7 +1175,7 @@ impl Session {
         let handled = handle_command(engine, id.get(), command);
         // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — publish synchronous renderer events before the command reply so causal order holds on the FIFO wire.
         let generation = self.generations.get(&assignment).copied().unwrap_or(0);
-        if !publish(assignment, generation, engine, out, true) {
+        if !publish(assignment, generation, engine, out) {
             return false;
         }
         match handled {
@@ -1282,9 +1272,6 @@ fn reply_result(
 }
 
 const DRAIN_SLICE: Duration = Duration::from_millis(50);
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a renderer whose host queue is full waits for the host to drain it instead of dropping or disconnecting.
-const EVENT_RETRY: Duration = Duration::from_millis(1);
 
 struct ActiveResponse {
     assignment: RendererAssignmentId,
@@ -1909,33 +1896,30 @@ fn publish(
     generation: u64,
     engine: &mut Engine,
     out: &mut impl FnMut(FromRenderer) -> bool,
-    outbox_has_room: bool,
 ) -> bool {
     let settled = engine.settle_js_waiters();
-    if outbox_has_room {
-        let events = match engine.take_renderer_events() {
-            Ok(events) => events,
-            Err(overflow) => {
-                logging::error!(target: "browser::renderer", "retained renderer events overflowed: {overflow}");
-                return false;
-            }
-        };
-        for events in crate::wire::event_batches(events) {
-            if !out(Frame::Notify(RendererNotice::Events {
-                assignment,
-                generation,
-                events,
-            })) {
-                return false;
-            }
+    let events = match engine.take_renderer_events() {
+        Ok(events) => events,
+        Err(overflow) => {
+            logging::error!(target: "browser::renderer", "retained renderer events overflowed: {overflow}");
+            return false;
         }
-        for frame in engine.take_screencast_frames() {
-            if !out(Frame::Notify(RendererNotice::ScreencastFrame {
-                assignment,
-                frame,
-            })) {
-                return false;
-            }
+    };
+    for events in crate::wire::event_batches(events) {
+        if !out(Frame::Notify(RendererNotice::Events {
+            assignment,
+            generation,
+            events,
+        })) {
+            return false;
+        }
+    }
+    for frame in engine.take_screencast_frames() {
+        if !out(Frame::Notify(RendererNotice::ScreencastFrame {
+            assignment,
+            frame,
+        })) {
+            return false;
         }
     }
     for id in settled {
@@ -2040,7 +2024,7 @@ mod tests {
 
     fn pump_until_idle(session: &mut Session, out: &mut impl FnMut(FromRenderer) -> bool) {
         loop {
-            let pumped = session.pump(Instant::now(), out, true);
+            let pumped = session.pump(Instant::now(), out);
             assert!(!pumped.failed, "the in-memory sink never fails");
             if !pumped.ran {
                 return;

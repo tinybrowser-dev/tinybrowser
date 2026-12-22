@@ -1931,13 +1931,6 @@ impl Engine {
             .collect())
     }
 
-    #[must_use]
-    pub fn has_pending_events(&self) -> bool {
-        !self.pending_events.is_empty()
-            || !self.deferred_events.is_empty()
-            || self.frames.values().any(Document::has_pending_events)
-    }
-
     pub fn take_renderer_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, EventOverflow> {
         let mut out: Vec<(FrameId, RendererEvent)> = std::mem::take(&mut self.pending_events)
             .into_iter()
@@ -3835,10 +3828,9 @@ impl Engine {
                     .is_none_or(Document::waiting_for_load);
                 if waiting {
                     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-                    let awaiting_replay = self
-                        .frames
-                        .get(&child)
-                        .is_some_and(Document::awaits_proxy_replay);
+                    let awaiting_replay = self.frames.get(&child).is_some_and(|document| {
+                        document.awaits_proxy_replay() && !document.has_pending_frame_load()
+                    });
                     if awaiting_replay && let Some(document) = self.frames.get_mut(&child) {
                         document.ensure_js_ok();
                     }
