@@ -22,6 +22,7 @@ mod runtime;
 mod stack;
 pub(crate) mod stack_trace;
 mod url_parts;
+mod url_pattern;
 pub(crate) mod world;
 
 mod observers;
@@ -2455,6 +2456,7 @@ impl JsRealm {
             install_window_messaging_functions(&ctx, &world)?;
             install_history_host_functions(&ctx, &world)?;
             url_parts::install(&ctx)?;
+            url_pattern::install(&ctx)?;
             bindings::install_messaging(&ctx)?;
             reactions::install(&ctx)?;
             if isolated {
@@ -2523,6 +2525,7 @@ impl JsRealm {
             Self::install_crypto_host_functions(&ctx)?;
             install_storage_host_functions(&ctx, &world)?;
             url_parts::install(&ctx)?;
+            url_pattern::install(&ctx)?;
             compression::install(&ctx)?;
             encoding::install(&ctx)?;
             bindings::install_messaging(&ctx)?;
