@@ -13,7 +13,9 @@ pub use engine::{
     FrameState, HostAccess, MatchedRule, Request, RequestState, ResponseHeaders,
 };
 pub use extensions::ExtensionId;
-pub use headers::{HeaderList, HeaderOperation, HeaderOperationRecord, HeaderTarget};
+pub use headers::{
+    HeaderList, HeaderOperation, HeaderOperationRecord, HeaderTarget, request_append_separator,
+};
 pub use json::{
     ParseOutcome, RuleError, Ruleset, RulesetError, RulesetId, RulesetKind, ValidationError,
     parse_rule_values, parse_ruleset,

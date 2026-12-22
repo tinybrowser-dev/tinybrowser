@@ -156,7 +156,7 @@ impl Dialer {
         outbound.owner = self.owner;
         outbound.cors_exempt = options.cors_exempt;
         // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
-        let mut sent = sent_headers(&outbound);
+        let mut sent = sent_headers(&outbound)?;
         if let Some(cookie) = self.agent.outbound_cookie_header(&outbound) {
             sent.push(("cookie".to_owned(), cookie));
         }

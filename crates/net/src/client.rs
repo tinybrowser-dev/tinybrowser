@@ -539,6 +539,7 @@ impl Agent {
             None,
             request.referrer_policy,
             request.cookie_header.clone(),
+            request.header_modifications.clone(),
         );
         layer_initial_headers(identity, request, &mut hop, empty_body).ok()?;
         let dial = Dial {
@@ -575,6 +576,7 @@ impl Agent {
             &operation,
         )
         .ok()?;
+        hop.apply_extension_changes(&mut headers).ok()?;
         Some(
             headers
                 .iter()
@@ -652,6 +654,7 @@ impl Agent {
             request.body.take().map(Bytes::from),
             request.referrer_policy,
             request.cookie_header.take(),
+            std::mem::take(&mut request.header_modifications),
         );
         let identity = request.overrides.selected_identity(&self.identity);
         let (fetch_site, fetch_metadata, determined) =
@@ -771,6 +774,35 @@ impl Agent {
         Ok(())
     }
 
+    // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1
+    async fn send_with_retry(
+        &self,
+        dial: &Dial<'_>,
+        hop: &Hop,
+        url: Url,
+        headers: HeaderMap,
+        budget: &HopBudget,
+    ) -> Result<WireResponse, NetError> {
+        let mut retried = false;
+        loop {
+            let request = WireRequest {
+                method: hop.method.clone(),
+                url: url.clone(),
+                headers: headers.clone(),
+                body: hop.body.clone(),
+                initiator_space: dial.initiator_space,
+                destination: dial.destination,
+                owner: dial.owner,
+            };
+            match self.transport.exchange(request, budget.clone()).await {
+                Err(error) if !retried && retry_on_closed_connection(&error, hop) => {
+                    retried = true;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
     // https://fetch.spec.whatwg.org/#http-fetch
     async fn exchange(
         &self,
@@ -810,34 +842,18 @@ impl Agent {
             &mut hop_headers,
             &operation,
         )?;
+        hop.apply_extension_changes(&mut hop_headers)?;
         let send_credentials =
             crate::cors::credentials_admitted(dial.cors.credentials, cross_origin);
-        let mut retried = false;
-        let wire_response = loop {
-            let request = WireRequest {
-                method: hop.method.clone(),
-                url: wire.clone(),
-                headers: hop_headers.clone(),
-                body: hop.body.clone(),
-                initiator_space: dial.initiator_space,
-                destination: dial.destination,
-                owner: dial.owner,
-            };
-            match self.transport.exchange(request, budget.clone()).await {
-                Ok(response) => break response,
-                Err(error) if !retried && retry_on_closed_connection(&error, hop) => {
-                    retried = true;
-                }
-                Err(error) => return Err(error),
-            }
-        };
         let WireResponse {
             status,
             headers: response_headers,
             body: reader,
             http2,
             address_space,
-        } = wire_response;
+        } = self
+            .send_with_retry(dial, hop, wire, hop_headers, &budget)
+            .await?;
         let content_encoding = parse_content_encoding(&response_headers)?;
         let mut response = Response {
             status,
@@ -973,6 +989,7 @@ fn hop(
     body: Option<Bytes>,
     referrer_policy: ReferrerPolicy,
     cookie_override: Option<String>,
+    header_modifications: Vec<crate::HeaderModification>,
 ) -> Hop {
     Hop {
         method,
@@ -985,6 +1002,7 @@ fn hop(
         crossed_origin: false,
         referrer_policy,
         cookie_override,
+        header_modifications,
     }
 }
 
@@ -1055,6 +1073,8 @@ pub struct Request {
     pub owner: Option<u64>,
     // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
     pub cookie_header: Option<String>,
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo
+    pub header_modifications: Vec<crate::HeaderModification>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension request with host permission skips the CORS check and keeps a basic response
     pub cors_exempt: bool,
 }
@@ -1081,6 +1101,7 @@ impl std::fmt::Debug for Request {
             .field("overrides", &self.overrides)
             .field("owner", &self.owner)
             .field("cookie_header", &self.cookie_header)
+            .field("header_modifications", &self.header_modifications)
             .field("cors_exempt", &self.cors_exempt)
             .finish()
     }
@@ -1114,6 +1135,7 @@ impl Request {
             overrides: RequestOverrides::default(),
             owner: None,
             cookie_header: None,
+            header_modifications: Vec::new(),
             cors_exempt: false,
         }
     }
@@ -1183,17 +1205,17 @@ fn apply_redirect_policy(status: u16, current: &Url, next: &Url, hop: &mut Hop) 
     if redirect_to_bodyless_get(status, &hop.method) {
         hop.method = Method::GET;
         hop.body = None;
-        hop.headers.remove("content-encoding");
-        hop.headers.remove("content-language");
-        hop.headers.remove("content-location");
-        hop.headers.remove("content-type");
-        hop.headers.remove("content-length");
-        hop.headers.remove("transfer-encoding");
+        hop.drop_headers(&[
+            "content-encoding",
+            "content-language",
+            "content-location",
+            "content-type",
+            "content-length",
+            "transfer-encoding",
+        ]);
     }
     if current.origin() != next.origin() {
-        hop.headers.remove("authorization");
-        hop.headers.remove("cookie");
-        hop.headers.remove("host");
+        hop.drop_headers(&["authorization", "cookie", "host"]);
     }
     // https://wicg.github.io/ua-client-hints/#secure-transport
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
@@ -1369,9 +1391,27 @@ struct Hop {
     referrer_policy: ReferrerPolicy,
     // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
     cookie_override: Option<String>,
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo
+    header_modifications: Vec<crate::HeaderModification>,
 }
 
 impl Hop {
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo
+    fn apply_extension_changes(&self, headers: &mut HeaderMap) -> Result<(), NetError> {
+        headers
+            .apply_modifications(&self.header_modifications)
+            .map_err(|_| NetError::RejectedRequest)
+    }
+
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    fn drop_headers(&mut self, names: &[&str]) {
+        for name in names {
+            self.headers.remove(name);
+        }
+        self.header_modifications
+            .retain(|modification| !names.contains(&modification.name.as_str()));
+    }
+
     // https://fetch.spec.whatwg.org/#serializing-a-request-origin
     fn serialized_origin<'a>(&self, settings: &'a crate::cors::CorsSettings) -> Cow<'a, str> {
         if self.origin_tainted {

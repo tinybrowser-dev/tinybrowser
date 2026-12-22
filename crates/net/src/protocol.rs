@@ -205,28 +205,29 @@ impl HeaderMap {
         self.entries.is_empty()
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — request header modifications run in rule order; a `set` replaces every earlier value and a later `append` adds to it
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/web_request/web_request_api_helpers.cc — ModifyRequestHeadersForAction joins an appended value to the header the request already carries
     pub fn apply_modifications(
         &mut self,
         modifications: &[crate::HeaderModification],
     ) -> Result<(), HeaderError> {
         for modification in modifications {
-            match (modification.operation, modification.value.as_deref()) {
-                (crate::HeaderModificationOperation::Remove, _) => {
-                    self.remove(&modification.name);
+            let name = modification.name.as_str();
+            match &modification.operation {
+                crate::HeaderModificationOperation::Remove => self.remove(name),
+                crate::HeaderModificationOperation::Set { value } => {
+                    self.remove(name);
+                    self.append(name, value.as_bytes())?;
                 }
-                (crate::HeaderModificationOperation::Set, Some(value)) => {
-                    self.remove(&modification.name);
-                    self.append(&modification.name, value.as_bytes())?;
+                crate::HeaderModificationOperation::Append { separator, value } => {
+                    let joined = match self.get(name) {
+                        Some(existing) => {
+                            [existing, separator.as_bytes(), value.as_bytes()].concat()
+                        }
+                        None => value.as_bytes().to_vec(),
+                    };
+                    self.remove(name);
+                    self.append(name, joined)?;
                 }
-                (crate::HeaderModificationOperation::Append, Some(value)) => {
-                    self.append(&modification.name, value.as_bytes())?;
-                }
-                (
-                    crate::HeaderModificationOperation::Set
-                    | crate::HeaderModificationOperation::Append,
-                    None,
-                ) => return Err(HeaderError::InvalidValue(modification.name.clone().into())),
             }
         }
         Ok(())

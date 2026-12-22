@@ -918,17 +918,27 @@ impl TabNetworkHandle {
         }
     }
 
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/web_request/extension_web_request_event_router.cc;l=1240 — a rule with a response header condition acts once the headers arrive
     fn dnr_after_response(
         &self,
         preflight: &mut DnrPreflight,
         headers: &mut Vec<(String, String)>,
-    ) {
+    ) -> DnrResponse {
         let evaluation = self.dnr_evaluate_response(
             &preflight.engine,
             &preflight.request,
             &mut preflight.state,
             headers,
         );
+        if matches!(
+            evaluation.action,
+            Some(dnr::ActionMatch {
+                action: dnr::ActionKind::Block,
+                ..
+            })
+        ) {
+            return DnrResponse::Block;
+        }
         let mut list = dnr::HeaderList::from_pairs(headers.iter().cloned());
         let operations: Vec<dnr::HeaderOperationRecord> = evaluation
             .header_operations
@@ -939,6 +949,7 @@ impl TabNetworkHandle {
         if !operations.is_empty() {
             *headers = list.into_entries();
         }
+        DnrResponse::Deliver
     }
 
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
@@ -1033,7 +1044,7 @@ impl TabNetworkHandle {
             initiator_type: None,
             body_size,
         })?;
-        let Ok(probe) = self.build_nav_request(
+        let probe = self.build_nav_request(
             PreparedNavRequest {
                 url: url.clone(),
                 method: navigation.method.clone(),
@@ -1046,9 +1057,7 @@ impl TabNetworkHandle {
             },
             source,
             deadline,
-        ) else {
-            return None;
-        };
+        );
         if let Some(headers) = self.dialer.agent().preview_request_headers(&probe) {
             meta.headers = headers;
         }
@@ -1089,6 +1098,13 @@ impl TabNetworkHandle {
             dnr_initiator.as_ref(),
             request_meta.as_ref(),
         )?;
+        // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#property-Redirect-extensionPath
+        if preflight.url.scheme() == crate::extension::EXTENSION_SCHEME {
+            return self.extension_navigation(&preflight.url, source, request_meta);
+        }
+        if let Some(meta) = request_meta.as_mut() {
+            meta.url = preflight.url.clone();
+        }
         let prepared = PreparedNavRequest {
             url: preflight.url,
             method: navigation.method.clone(),
@@ -1130,7 +1146,7 @@ impl TabNetworkHandle {
     ) -> Result<NavOutcome, DialFailure> {
         loop {
             let request =
-                self.build_nav_request(attempt.prepared.clone(), attempt.source, attempt.deadline)?;
+                self.build_nav_request(attempt.prepared.clone(), attempt.source, attempt.deadline);
             let probe = request.clone();
             let response = match self.dialer.agent().send(request).await {
                 Ok(response) => {
@@ -1244,11 +1260,9 @@ impl TabNetworkHandle {
                 headers,
                 body,
             } => {
-                let probe = self
-                    .build_nav_request(prepared.clone(), source, deadline)
-                    .ok();
+                let probe = self.build_nav_request(prepared.clone(), source, deadline);
                 NavIntercept::Synthetic(Box::new(self.synthetic_nav_outcome(
-                    probe.as_ref(),
+                    &probe,
                     meta.clone(),
                     SyntheticResponse {
                         url: prepared.url,
@@ -1280,7 +1294,7 @@ impl TabNetworkHandle {
         prepared: PreparedNavRequest,
         source: Option<&NavigationInitiator>,
         deadline: Instant,
-    ) -> Result<Request, DialFailure> {
+    ) -> Request {
         // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
         let navigation = if source.is_some_and(|source| source.download) {
             net::Navigation::download()
@@ -1326,12 +1340,27 @@ impl TabNetworkHandle {
             };
             request.referrer_policy = source.referrer_policy;
         }
-        // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — extension header changes sit below the fetch header guard, so a navigation may carry a header the page cannot set
+        request.header_modifications = prepared.header_modifications;
         request
-            .headers
-            .apply_modifications(&prepared.header_modifications)
-            .map_err(|_| DialFailure::Connect)?;
-        Ok(request)
+    }
+
+    fn dnr_document(
+        &self,
+        preflight: &DnrPreflight,
+        nav: &NavResponse,
+        method: &Method,
+    ) -> DnrDocument {
+        DnrDocument {
+            request: self.dnr_request(
+                nav.final_url.clone(),
+                method,
+                dnr::ResourceType::MainFrame,
+                preflight.request.initiator_url(),
+                None,
+                Some(renderer::FrameId::MAIN),
+            ),
+            headers: nav.headers.clone(),
+        }
     }
 
     async fn finish_nav_response(
@@ -1368,7 +1397,7 @@ impl TabNetworkHandle {
                     body,
                 } => {
                     return Ok(NavStep::Done(Box::new(self.synthetic_nav_outcome(
-                        Some(request),
+                        request,
                         meta.clone(),
                         SyntheticResponse {
                             url: nav.final_url,
@@ -1413,19 +1442,15 @@ impl TabNetworkHandle {
                 });
             }
         }
-        self.dnr_after_response(dnr, &mut nav.headers);
+        if self.dnr_after_response(dnr, &mut nav.headers) == DnrResponse::Block {
+            if let Some(meta) = request_meta.as_ref() {
+                self.broker
+                    .fetch_error(meta, &nav.final_url, "net::ERR_BLOCKED_BY_CLIENT");
+            }
+            return Err(DialFailure::Cancelled);
+        }
         nav.apply(None, None, None);
-        let document = DnrDocument {
-            request: self.dnr_request(
-                nav.final_url.clone(),
-                &final_method,
-                dnr::ResourceType::MainFrame,
-                dnr.request.initiator_url(),
-                None,
-                Some(renderer::FrameId::MAIN),
-            ),
-            headers: nav.headers.clone(),
-        };
+        let document = self.dnr_document(dnr, &nav, &final_method);
         let body = response.into_body().await;
         Ok(NavStep::Done(Box::new(NavOutcome {
             head: nav.head,
@@ -1456,7 +1481,7 @@ impl TabNetworkHandle {
                 headers,
                 body,
             } => Ok(Some(NavAuth::Done(Box::new(self.synthetic_nav_outcome(
-                Some(request),
+                request,
                 meta.clone(),
                 SyntheticResponse {
                     url: resp.url.clone(),
@@ -1596,13 +1621,11 @@ impl TabNetworkHandle {
 
     fn synthetic_nav_outcome(
         &self,
-        request: Option<&net::Request>,
+        request: &net::Request,
         meta: RequestMeta,
         resp: SyntheticResponse,
     ) -> NavOutcome {
-        if let Some(request) = request {
-            self.store_intercepted_cookies(request, &resp.url, &[], &resp.headers);
-        }
+        self.store_intercepted_cookies(request, &resp.url, &[], &resp.headers);
         let ct = net::combined_header_in(&resp.headers, "content-type");
         let mime = mime_from_headers(&resp.headers);
         let head = renderer::ResponseHead::http(
@@ -1628,7 +1651,7 @@ impl TabNetworkHandle {
             .record_body(meta.request_id, meta.tab, &resp.body);
         self.broker
             .response_completed(&meta, &resp_meta, resp.body.len());
-        let method = request.map_or(Method::GET, |request| request.method.clone());
+        let method = request.method.clone();
         let dnr = DnrDocument {
             request: self.dnr_request(
                 resp.url.clone(),
@@ -1877,7 +1900,12 @@ impl TabNetworkHandle {
                     return Ok(DialOutcome::opaque_redirect(url, request.method.clone()));
                 }
             };
+            // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#property-Redirect-extensionPath
+            if current.url.scheme() == crate::extension::EXTENSION_SCHEME {
+                return self.extension_dial(&current, initiator, request_meta.as_ref());
+            }
             if let Some(meta) = request_meta.as_mut() {
+                meta.url = current.url.clone();
                 self.record_request_cookies(meta, &current, dial_initiator, started);
             }
             logging::trace!(
@@ -1995,17 +2023,20 @@ impl TabNetworkHandle {
                                 request: current,
                                 initiator,
                                 from_cache,
-                                bodies,
                             },
                         )
                         .await
                     {
-                        Ok(DialStep::Done(mut done)) => {
-                            self.dnr_after_response(&mut dnr, &mut done.headers);
-                            done.content_type =
-                                net::combined_header_in(&done.headers, "content-type");
-                            Ok(*done)
-                        }
+                        Ok(DialStep::Done {
+                            outcome,
+                            completion,
+                        }) => self.deliver_dial_response(
+                            &mut dnr,
+                            owner,
+                            *outcome,
+                            request_meta.as_ref().zip(completion.as_deref()),
+                            bodies,
+                        ),
                         Ok(DialStep::RetryWithCredentials(retry_step)) => {
                             let mut next = current.clone();
                             retry_dial_request(&mut next, &retry_step);
@@ -2026,6 +2057,35 @@ impl TabNetworkHandle {
             };
             trace_dial_result(current, started, result.as_ref());
             return result;
+        }
+    }
+
+    fn deliver_dial_response(
+        &self,
+        dnr: &mut DnrPreflight,
+        owner: RendererAssignmentId,
+        mut outcome: DialOutcome,
+        completion: Option<(&RequestMeta, &ResponseMeta)>,
+        bodies: ResponseBodies<'_>,
+    ) -> Result<DialOutcome, DialFailure> {
+        match self.dnr_after_response(dnr, &mut outcome.headers) {
+            DnrResponse::Block => {
+                if let ResponseBody::Streamed(stream) = outcome.body {
+                    self.cancel_stream(owner, stream);
+                }
+                if let Some((meta, _)) = completion {
+                    self.broker
+                        .fetch_error(meta, &outcome.final_url, "net::ERR_BLOCKED_BY_CLIENT");
+                }
+                Err(DialFailure::Cancelled)
+            }
+            DnrResponse::Deliver => {
+                if let Some((meta, response)) = completion {
+                    self.record_dial_completed(meta, &outcome, response, bodies);
+                }
+                outcome.content_type = net::combined_header_in(&outcome.headers, "content-type");
+                Ok(outcome)
+            }
         }
     }
 
@@ -2146,7 +2206,7 @@ impl TabNetworkHandle {
         source: InterceptedDial<'_>,
     ) -> Result<DialStep, DialFailure> {
         let Some(meta) = request_meta else {
-            return Ok(DialStep::Done(Box::new(outcome)));
+            return Ok(DialStep::delivered(outcome));
         };
         let eligibility = AuthPromptEligibility::for_response(
             source.initiator.origin,
@@ -2215,7 +2275,7 @@ impl TabNetworkHandle {
                     self.cancel_stream(owner, stream);
                 }
                 let probe = self.outbound_probe(source.request, source.initiator);
-                Ok(DialStep::Done(Box::new(self.synthetic_dial_outcome(
+                Ok(DialStep::delivered(self.synthetic_dial_outcome(
                     probe.as_ref(),
                     meta,
                     SyntheticResponse {
@@ -2226,7 +2286,7 @@ impl TabNetworkHandle {
                         body,
                         emit_started: false,
                     },
-                ))))
+                )))
             }
             ResponseAction::Fail => {
                 if let ResponseBody::Streamed(stream) = outcome.body {
@@ -2249,10 +2309,10 @@ impl TabNetworkHandle {
         source: InterceptedDial<'_>,
     ) -> Result<DialStep, DialFailure> {
         match self.broker.auth_required(meta, &resp, eligibility).await {
-            AuthOutcome::Deliver => {
-                self.record_dial_completed(meta, &outcome, &resp, source.bodies);
-                Ok(DialStep::Done(Box::new(outcome)))
-            }
+            AuthOutcome::Deliver => Ok(DialStep::Done {
+                outcome: Box::new(outcome),
+                completion: Some(Box::new(resp)),
+            }),
             AuthOutcome::Retry(credentials) => {
                 let final_method = outcome.final_method.clone();
                 if let ResponseBody::Streamed(stream) = outcome.body {
@@ -2274,7 +2334,7 @@ impl TabNetworkHandle {
                     self.cancel_stream(owner, stream);
                 }
                 let probe = self.outbound_probe(source.request, source.initiator);
-                Ok(DialStep::Done(Box::new(self.synthetic_dial_outcome(
+                Ok(DialStep::delivered(self.synthetic_dial_outcome(
                     probe.as_ref(),
                     meta,
                     SyntheticResponse {
@@ -2285,7 +2345,7 @@ impl TabNetworkHandle {
                         body,
                         emit_started: false,
                     },
-                ))))
+                )))
             }
         }
     }
@@ -2907,6 +2967,12 @@ struct DnrPreflight {
     state: dnr::RequestState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DnrResponse {
+    Deliver,
+    Block,
+}
+
 enum DnrDialPreflight {
     Proceed(Box<DnrPreflight>, Box<DialRequest>),
     OpaqueRedirect(Url),
@@ -2949,7 +3015,7 @@ pub(crate) struct DialSource<'a> {
     pub(crate) top_frame: Option<&'a Url>,
 }
 
-// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — run the operations against a sentinel per touched header so `set`, `append` and `remove` keep their cross-extension precedence, then hand the net layer a plan it applies after the fetch header guard
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — run the operations against a sentinel per touched header so `set`, `append` and `remove` keep their cross-extension precedence, then hand the net layer a plan it applies to the wire headers
 fn request_header_modifications(
     operations: &[dnr::HeaderOperationRecord],
 ) -> Vec<net::HeaderModification> {
@@ -2974,37 +3040,30 @@ fn request_header_modifications(
         }
     }
     list.apply(&request);
-    let entries = list.into_entries();
-    let mut modifications = Vec::new();
-    for name in names {
-        let values: Vec<&str> = entries
-            .iter()
-            .filter(|(header, _)| header.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-            .collect();
-        if values.contains(&SENTINEL) {
-            for value in values.iter().filter(|value| **value != SENTINEL) {
-                modifications.push(net::HeaderModification {
-                    name: name.to_owned(),
-                    operation: net::HeaderModificationOperation::Append,
-                    value: Some((*value).to_owned()),
-                });
-            }
-        } else if let Some(value) = values.first() {
-            modifications.push(net::HeaderModification {
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let operation = match list.values(name).next() {
+                None => net::HeaderModificationOperation::Remove,
+                Some(value) => match value.strip_prefix(SENTINEL) {
+                    None => net::HeaderModificationOperation::Set {
+                        value: value.to_owned(),
+                    },
+                    Some(appended) => {
+                        let separator = dnr::request_append_separator(name)?;
+                        net::HeaderModificationOperation::Append {
+                            separator: separator.to_owned(),
+                            value: appended.strip_prefix(separator)?.to_owned(),
+                        }
+                    }
+                },
+            };
+            Some(net::HeaderModification {
                 name: name.to_owned(),
-                operation: net::HeaderModificationOperation::Set,
-                value: Some((*value).to_owned()),
-            });
-        } else {
-            modifications.push(net::HeaderModification {
-                name: name.to_owned(),
-                operation: net::HeaderModificationOperation::Remove,
-                value: None,
-            });
-        }
-    }
-    modifications
+                operation,
+            })
+        })
+        .collect()
 }
 
 fn header_name_seen(names: &[&str], name: &str) -> bool {
@@ -3101,8 +3160,20 @@ enum NavIntercept {
     Synthetic(Box<NavOutcome>),
 }
 enum DialStep {
-    Done(Box<DialOutcome>),
+    Done {
+        outcome: Box<DialOutcome>,
+        completion: Option<Box<ResponseMeta>>,
+    },
     RetryWithCredentials(Box<DialRetry>),
+}
+
+impl DialStep {
+    fn delivered(outcome: DialOutcome) -> Self {
+        Self::Done {
+            outcome: Box::new(outcome),
+            completion: None,
+        }
+    }
 }
 
 struct DialRetry {
@@ -3138,7 +3209,6 @@ struct InterceptedDial<'a> {
     initiator: dial::Initiator<'a>,
     // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
     from_cache: bool,
-    bodies: ResponseBodies<'a>,
 }
 
 enum DialIntercept {

@@ -673,7 +673,7 @@ pub struct DialRequest {
     // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an imageset-initiated image request is not upgradeable.
     #[serde(default)]
     pub image_initiator: ImageInitiator,
-    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied after the Fetch header guard, because Chrome changes the outgoing request below the fetch layer
+    // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo — applied to the wire headers, because Chrome changes the outgoing request below the fetch layer
     #[serde(default)]
     pub header_modifications: Vec<HeaderModification>,
     // https://w3c.github.io/webappsec-cspee/#set-the-sec-required-csp-header
@@ -709,10 +709,10 @@ impl RequestInitiator {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HeaderModificationOperation {
-    Append,
-    Set,
+    Append { separator: String, value: String },
+    Set { value: String },
     Remove,
 }
 
@@ -720,7 +720,6 @@ pub enum HeaderModificationOperation {
 pub struct HeaderModification {
     pub name: String,
     pub operation: HeaderModificationOperation,
-    pub value: Option<String>,
 }
 
 impl DialRequest {

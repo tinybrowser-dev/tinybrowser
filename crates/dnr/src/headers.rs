@@ -138,7 +138,7 @@ pub(crate) fn is_valid_header_value(value: &str) -> bool {
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/api/declarative_net_request/constants.h;l=317 — request `append` is limited to these names, joined with the value's separator
 #[must_use]
-pub(crate) fn request_append_separator(header: &str) -> Option<&'static str> {
+pub fn request_append_separator(header: &str) -> Option<&'static str> {
     Some(match header {
         "accept"
         | "accept-encoding"
