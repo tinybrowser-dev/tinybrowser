@@ -2,7 +2,8 @@ use rquickjs::{Class, Ctx, FromJs, Persistent, Result, Value};
 
 use super::range::{JsRange, wrap_range};
 use super::{host_node_id, world};
-use crate::documents::SelectionDirection;
+use crate::documents::{BlitzDocument, SelectionDirection};
+use crate::dom::caret::{Alteration, FocusMove, Granularity, MoveDirection};
 use crate::dom::range::{BoundaryPoint, RangeState};
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
@@ -17,6 +18,7 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbSelectionSetRange", 6, wrap_set_range),
             ("__tbSelectionRemoveRange", 2, wrap_remove_range),
             ("__tbSelectionClear", 1, wrap_clear),
+            ("__tbSelectionModify", 4, wrap_modify),
         ],
     );
     Ok(())
@@ -190,6 +192,132 @@ fn set_range<'js>(
     Ok(())
 }
 
+// https://w3c.github.io/selection-api/#dom-selection-modify
+fn modify<'js>(
+    ctx: Ctx<'js>,
+    document: Value<'js>,
+    alteration: String,
+    direction: String,
+    granularity: String,
+) -> Result<()> {
+    let (Some(alteration), Some(direction), Some(granularity)) = (
+        Alteration::parse(&alteration),
+        MoveDirection::parse(&direction),
+        Granularity::parse(&granularity),
+    ) else {
+        return Ok(());
+    };
+    let Some(document) = host_node_id(&ctx, &document) else {
+        return Ok(());
+    };
+    let breaks_sentences = matches!(
+        granularity,
+        Granularity::Sentence | Granularity::SentenceBoundary
+    );
+    let sentences = if breaks_sentences {
+        Some(crate::js::intl::sentence_segmenter(&ctx)?)
+    } else {
+        None
+    };
+    let sentence_breaks = |text: &str| -> Vec<usize> {
+        sentences
+            .as_ref()
+            .map_or_default(|segmenter| segmenter.as_borrowed().segment_str(text).collect())
+    };
+    let caller = world(&ctx)?;
+    {
+        let borrowed = caller.borrow();
+        let Some(mut parsed) = borrowed.document_mut_by_id(document.document) else {
+            return Ok(());
+        };
+        parsed
+            .document
+            .base
+            .resolve_if_needed(borrowed.runtime.animation_seconds());
+        modify_selection(
+            &mut parsed.document,
+            document.document,
+            alteration,
+            direction,
+            granularity,
+            &sentence_breaks,
+        );
+    }
+    caller
+        .borrow_mut()
+        .handles
+        .caches
+        .selection_range
+        .remove(&document.document);
+    Ok(())
+}
+
+// https://w3c.github.io/selection-api/#dom-selection-modify
+fn modify_selection(
+    document: &mut BlitzDocument,
+    id: u32,
+    alteration: Alteration,
+    direction: MoveDirection,
+    granularity: Granularity,
+    sentence_breaks: &dyn Fn(&str) -> Vec<usize>,
+) {
+    let Some(selection) = document.document_selection() else {
+        return;
+    };
+    let Some(range) = document.side.ranges.get(selection.range_slot) else {
+        return;
+    };
+    let (anchor, focus) = if selection.direction == SelectionDirection::Backward {
+        (range.end, range.start)
+    } else {
+        (range.start, range.end)
+    };
+    let base = &document.base;
+    let collapses = alteration == Alteration::Move
+        && granularity == Granularity::Character
+        && range.start != range.end;
+    let (focus, caret) = if collapses {
+        let edge = if crate::dom::caret::moves_forward(base, focus, direction, granularity) {
+            range.end
+        } else {
+            range.start
+        };
+        (edge, None)
+    } else {
+        let moved = crate::dom::caret::move_focus(
+            base,
+            &FocusMove {
+                focus,
+                memory: selection.caret,
+                direction,
+                granularity,
+                sentence_breaks,
+            },
+        );
+        (moved.map_or(focus, |caret| caret.point), moved)
+    };
+    let anchor = if alteration == Alteration::Move {
+        focus
+    } else {
+        anchor
+    };
+    let backward = crate::dom::range::position(base, id, focus, anchor) == std::cmp::Ordering::Less;
+    let (start, end, direction) = if backward {
+        (focus, anchor, SelectionDirection::Backward)
+    } else {
+        (anchor, focus, SelectionDirection::Forward)
+    };
+    let state = RangeState {
+        start,
+        end,
+        attr: None,
+    };
+    document.set_document_selection_range(state, direction);
+    if let Some(caret) = caret {
+        document.remember_caret(caret);
+    }
+}
+
 // https://w3c.github.io/selection-api/#dom-selection-removerange
 fn remove_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>) -> Result<bool> {
     let Some(document) = host_node_id(&ctx, &document) else {
@@ -257,3 +385,4 @@ crate::js::host_fn::host_fn!(wrap_add_range = add_range(ctx, document: Value<'js
 crate::js::host_fn::host_fn!(wrap_set_range = set_range(ctx, document: Value<'js>, start: Value<'js>, start_offset: u32, end: Value<'js>, end_offset: u32, direction: String) -> try ());
 crate::js::host_fn::host_fn!(wrap_remove_range = remove_range(ctx, document: Value<'js>, candidate: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_clear = clear(ctx, document: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_modify = modify(ctx, document: Value<'js>, alteration: String, direction: String, granularity: String) -> try ());

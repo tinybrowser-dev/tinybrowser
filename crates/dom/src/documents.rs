@@ -88,10 +88,11 @@ pub struct TextSelection {
 }
 
 // https://w3c.github.io/selection-api/#selection-interface
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DocumentSelection {
     pub range_slot: usize,
     pub direction: SelectionDirection,
+    pub caret: Option<crate::dom::caret::CaretMemory>,
 }
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
@@ -536,6 +537,7 @@ impl BlitzDocument {
             self.side.selection = Some(DocumentSelection {
                 range_slot,
                 direction,
+                caret: None,
             });
             return true;
         }
@@ -545,6 +547,7 @@ impl BlitzDocument {
         if let Some(previous) = self.side.selection.replace(DocumentSelection {
             range_slot,
             direction,
+            caret: None,
         }) {
             self.side.ranges.free(previous.range_slot);
         }
@@ -561,10 +564,18 @@ impl BlitzDocument {
         if let Some(previous) = self.side.selection.replace(DocumentSelection {
             range_slot,
             direction,
+            caret: None,
         }) {
             self.side.ranges.free(previous.range_slot);
         }
         range_slot
+    }
+
+    // https://w3c.github.io/selection-api/#dom-selection-modify
+    pub const fn remember_caret(&mut self, caret: crate::dom::caret::CaretMemory) {
+        if let Some(selection) = &mut self.side.selection {
+            selection.caret = Some(caret);
+        }
     }
 
     // https://w3c.github.io/selection-api/#selection-interface

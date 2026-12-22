@@ -1528,6 +1528,13 @@ fn format_list_args<'js>(
     parts_array(ctx, rendered)
 }
 
+// https://unicode.org/reports/tr29/#Sentence_Boundaries
+pub(super) fn sentence_segmenter(ctx: &Ctx<'_>) -> Result<SentenceSegmenter> {
+    let (_, _, provider) = intl_data(ctx)?;
+    SentenceSegmenter::try_new_with_buffer_provider(&*provider, SentenceBreakOptions::default())
+        .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))
+}
+
 // https://tc39.es/ecma402/#sec-intl.segmenter.prototype.segment
 fn segment_args<'js>(
     ctx: &Ctx<'js>,
