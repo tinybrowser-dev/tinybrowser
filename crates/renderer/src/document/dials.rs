@@ -8,7 +8,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use tokio::sync::Notify;
 
-use super::{CompletedDial, DialContext, DialId, LoadDelay, LoadDelayGuard, QueuedDial};
+use super::{
+    CompletedDial, DialContext, DialId, FailedDial, LoadDelay, LoadDelayGuard, QueuedDial,
+};
 use crate::js::{JsFetchId, Stop};
 use crate::protocol::{DialCancellation, DialCompletion, DialRequest};
 
@@ -19,8 +21,8 @@ pub(crate) struct QueuedEntry {
 
 #[derive(Default)]
 pub(crate) struct AdoptedDials {
-    pub(crate) settled: Vec<(DialId, Result<CompletedDial, DialContext>)>,
-    pub(crate) abandoned: Vec<Result<CompletedDial, DialContext>>,
+    pub(crate) settled: Vec<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
+    pub(crate) abandoned: Vec<Result<CompletedDial, Box<FailedDial>>>,
 }
 
 pub(crate) struct InFlightDial {
@@ -32,8 +34,8 @@ pub(crate) struct InFlightDial {
 }
 
 pub(crate) struct DialLedger {
-    tx: Sender<(DialId, Result<CompletedDial, DialContext>)>,
-    rx: Receiver<(DialId, Result<CompletedDial, DialContext>)>,
+    tx: Sender<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
+    rx: Receiver<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
     queued: VecDeque<QueuedEntry>,
     in_flight: HashMap<DialId, InFlightDial>,
     next_id: DialId,

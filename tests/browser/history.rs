@@ -1,8 +1,6 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history
 
-use std::time::Duration;
-
 use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until};
 
 fn wait_for_value(
@@ -34,49 +32,30 @@ fn joint_history_page() -> (TestServer, cdp::Client, String, crate::fixture::Fix
     (server, client, session, fixture)
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
 #[test]
-fn a_failed_child_navigation_does_not_add_a_joint_step() {
+fn a_failed_child_navigation_shows_an_error_document_in_its_own_step() {
     let (_server, mut client, session, _fixture) = joint_history_page();
     let frame = "document.getElementById('f')";
-    wait_for_value(
-        &mut client,
-        &session,
-        &format!("{frame}.contentWindow.__marker"),
-        &serde_json::json!("one"),
-    );
+    let marker = format!("{frame}.contentWindow.__marker");
+    wait_for_value(&mut client, &session, &marker, &serde_json::json!("one"));
     assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     evaluate(
         &mut client,
         &session,
         &format!("{frame}.contentWindow.location.href = 'http://127.0.0.1:9/never'"),
     );
-    std::thread::sleep(Duration::from_millis(300));
-    wait_for_value(
-        &mut client,
-        &session,
-        &format!("{frame}.contentWindow.__marker"),
-        &serde_json::json!("one"),
-    );
-    assert_eq!(
-        evaluate(&mut client, &session, "history.length"),
-        1,
-        "a failed child load leaves the joint history alone"
-    );
+    let shown = format!("[{frame}.contentDocument === null, history.length].join()");
+    wait_for_value(&mut client, &session, &shown, &serde_json::json!("true,2"));
 
-    evaluate(
-        &mut client,
-        &session,
-        &format!("{frame}.contentWindow.location.href = '/child2'"),
-    );
-    wait_for_value(
-        &mut client,
-        &session,
-        &format!("{frame}.contentWindow.__marker"),
-        &serde_json::json!("two"),
-    );
-    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+    evaluate(&mut client, &session, &format!("{frame}.src = '/child2'"));
+    wait_for_value(&mut client, &session, &marker, &serde_json::json!("two"));
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 3);
+
+    evaluate(&mut client, &session, "history.go(-2)");
+    wait_for_value(&mut client, &session, &marker, &serde_json::json!("one"));
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length

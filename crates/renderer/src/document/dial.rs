@@ -1,4 +1,4 @@
-use super::{CompletedDial, DialContext, QueuedDial};
+use super::{CompletedDial, FailedDial, QueuedDial};
 use crate::protocol::DialOutcome;
 use crate::sniff::sniff_encoding;
 
@@ -86,7 +86,7 @@ fn decode_chunk(decoder: &mut encoding_rs::Decoder, bytes: &[u8], last: bool) ->
 pub(in crate::document) fn complete(
     dial: QueuedDial,
     outcome: Result<DialOutcome, crate::protocol::DialFailure>,
-) -> Result<CompletedDial, DialContext> {
+) -> Result<CompletedDial, Box<FailedDial>> {
     let QueuedDial {
         context,
         req,
@@ -94,7 +94,16 @@ pub(in crate::document) fn complete(
         ancestors,
         integrity,
     } = dial;
-    let outcome = outcome.map_err(|_| context.clone())?;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            return Err(Box::new(FailedDial {
+                context,
+                url: req.url,
+                failure,
+            }));
+        }
+    };
     Ok(CompletedDial {
         context,
         outcome,

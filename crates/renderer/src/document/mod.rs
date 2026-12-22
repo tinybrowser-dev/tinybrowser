@@ -184,7 +184,7 @@ impl DialTiming {
 enum Task {
     Timer(TimerId),
     DialFinished(DialId, Box<CompletedDial>),
-    DialFailed(DialId, DialContext),
+    DialFailed(DialId, Box<FailedDial>),
     WindowMessage(WindowMessage),
     StorageEvent(crate::storage::PendingStorageEvent),
     RemoteMessage(crate::protocol::PostedMessage),
@@ -329,6 +329,12 @@ struct PendingFrameInstall {
     referrer: Option<Url>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
     history: Option<crate::protocol::HistorySnapshot>,
+}
+
+pub(crate) struct FailedDial {
+    pub(crate) context: DialContext,
+    pub(crate) url: Url,
+    pub(crate) failure: crate::protocol::DialFailure,
 }
 
 pub(crate) struct CompletedDial {
@@ -1708,6 +1714,20 @@ impl Document {
         self.csp.http_status = 0;
         self.load_html("", ContentScriptSource::Match);
         self.ensure_js_ok();
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows an inline document of an opaque origin, so the embedder's contentDocument is null.
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — only a null document leaves the session history alone, so the error document adds its entry.
+    fn load_error_document(&mut self, url: &Url) {
+        self.record_navigated(url);
+        self.load_about_blank(
+            Some(&about_blank()),
+            &about_blank(),
+            Some(InheritedOrigin {
+                origin: url::Origin::new_opaque(),
+                domain: Rc::new(RefCell::new(None)),
+            }),
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
@@ -4684,14 +4704,7 @@ impl Document {
             );
             match decision {
                 net::csp::RequiredCspDecision::Blocked => {
-                    self.load_about_blank(
-                        Some(&about_blank()),
-                        &about_blank(),
-                        Some(InheritedOrigin {
-                            origin: url::Origin::new_opaque(),
-                            domain: Rc::new(RefCell::new(None)),
-                        }),
-                    );
+                    self.load_error_document(url);
                     return;
                 }
                 net::csp::RequiredCspDecision::AllowedWithRequired => {
@@ -4906,9 +4919,9 @@ impl Document {
         }
     }
 
-    pub(in crate::document) fn fail_dial(&mut self, fail: &DialContext) {
+    pub(in crate::document) fn fail_dial(&mut self, fail: &FailedDial) {
         self.record_event(RendererEvent::FetchFailed);
-        match fail {
+        match &fail.context {
             DialContext::JsFetch { id, realm } => {
                 self.settle_js_fetch(*id, *realm, None);
             }
@@ -4957,7 +4970,12 @@ impl Document {
                     }
                 }
             }
-            DialContext::FrameLoad { .. } | DialContext::CspReport => {}
+            DialContext::FrameLoad { embedder, .. } => {
+                if embedder.is_some() && fail.failure != crate::protocol::DialFailure::Cancelled {
+                    self.load_error_document(&fail.url);
+                }
+            }
+            DialContext::CspReport => {}
             DialContext::BlitzResource { id, .. } => {
                 if let Some(request) = self.blitz_requests.remove(id) {
                     self.fail_blitz_request(request);
@@ -6224,14 +6242,7 @@ impl Document {
             self.queue_csp_reports(&violations);
         }
         if blocked {
-            self.load_about_blank(
-                Some(&about_blank()),
-                &about_blank(),
-                Some(InheritedOrigin {
-                    origin: url::Origin::new_opaque(),
-                    domain: Rc::new(RefCell::new(None)),
-                }),
-            );
+            self.load_error_document(child_url);
         }
         blocked
     }
