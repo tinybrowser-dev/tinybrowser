@@ -8,6 +8,7 @@ mod bindings;
 mod blob;
 mod bridge;
 mod canvas;
+mod compression;
 mod encoding;
 mod events;
 mod extension;
@@ -155,6 +156,8 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "ReadableStream",
     "WritableStream",
     "TransformStream",
+    "CompressionStream",
+    "DecompressionStream",
     "ByteLengthQueuingStrategy",
     "CountQueuingStrategy",
     "Blob",
@@ -2373,6 +2376,7 @@ impl JsRealm {
                 intl::install(&ctx)?;
                 Self::install_crypto_host_functions(&ctx)
                     .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
+                compression::install(&ctx)?;
                 encoding::install(&ctx)?;
                 Self::install_websocket_host_functions(&ctx, &extra_world)
                     .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
@@ -2466,6 +2470,7 @@ impl JsRealm {
                 fonts::install(&ctx)?;
                 intl::install(&ctx)?;
                 Self::install_crypto_host_functions(&ctx)?;
+                compression::install(&ctx)?;
                 encoding::install(&ctx)?;
                 bridge::evaluate_shim(&ctx, &WEB_APIS_SHIM)?;
                 crate::js::canvas::install_serialization(&ctx)?;
@@ -2518,6 +2523,7 @@ impl JsRealm {
             Self::install_crypto_host_functions(&ctx)?;
             install_storage_host_functions(&ctx, &world)?;
             url_parts::install(&ctx)?;
+            compression::install(&ctx)?;
             encoding::install(&ctx)?;
             bindings::install_messaging(&ctx)?;
             // https://html.spec.whatwg.org/multipage/workers.html#apis-available-to-workers

@@ -36,6 +36,9 @@ base64 = "0.23"
 # an sfnt, so both loaders decode through the same crate Blitz uses.
 wuff = { workspace = true }
 sha2 = "0.11"
+# Compression Streams. Already in the graph through `net`'s
+# `async-compression`, so this adds no new crate.
+compression-codecs = { version = "0.4", features = ["brotli", "deflate", "gzip", "zlib"] }
 # Web Crypto SHA-1 digests (`crypto.subtle.digest('SHA-1', data)`).
 sha1 = "0.11"
 # Web Crypto HMAC-SHA-256 keys (`crypto.subtle.sign('HMAC', ...)`).
