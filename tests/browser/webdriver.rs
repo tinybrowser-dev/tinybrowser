@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fixture::{
-    BidiSocket, Fixture, PIXEL, TestServer, archive_extension, base64_decode, bidi_call,
-    bidi_runtime, ok, png_dimensions, poll_until, renderer_children,
+    BidiSocket, Fixture, PIXEL, TLS_CA_FLAG, TestServer, archive_extension, base64_decode,
+    bidi_call, bidi_runtime, ok, png_dimensions, poll_until, renderer_children,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -88,28 +88,15 @@ fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Value {
     serde_json::from_slice(&send(addr, method, path, body).body).expect("json")
 }
 
-const TLS_SERVER_CERT_PEM: &str = include_str!("../fixtures/tls/loopback-127.0.0.1.crt.pem");
-
-const TLS_SERVER_KEY_PEM: &str = include_str!("../fixtures/tls/loopback-127.0.0.1.key.pem");
-
-fn https_server() -> (String, TestServer) {
-    let identity = native_tls::Identity::from_pkcs8(
-        TLS_SERVER_CERT_PEM.as_bytes(),
-        TLS_SERVER_KEY_PEM.as_bytes(),
-    )
-    .expect("the test identity parses");
-    let server = TestServer::start_tls(
-        vec![(
-            "/",
-            ok(
-                "text/html",
-                b"<!doctype html><script>\
-                  if (parent !== window) parent.postMessage(String(isSecureContext), '*');\
-                  </script><title>trusted</title>",
-            ),
-        )],
-        identity,
-    );
+pub(crate) fn https_server() -> (String, TestServer) {
+    let server = TestServer::start_tls(|_| {
+        ok(
+            "text/html",
+            b"<!doctype html><script>\
+              if (parent !== window) parent.postMessage(String(isSecureContext), '*');\
+              </script><title>trusted</title>",
+        )
+    });
     (format!("https://{}/", server.address()), server)
 }
 
@@ -136,9 +123,7 @@ fn a_tls_ca_from_the_command_line_makes_an_https_navigation_load() {
     );
 
     let trusted = Fixture::new("tinybrowser-webdriver-tls-ca-trusted");
-    let ca = trusted.data().join("test-ca.pem");
-    std::fs::write(&ca, TLS_SERVER_CERT_PEM).expect("write CA");
-    let (addr, _fixture) = start_in(trusted, vec![format!("--tls-ca={}", ca.display())]);
+    let (addr, _fixture) = start_in(trusted, vec![TLS_CA_FLAG.to_owned()]);
     let loaded = navigate_new_session(&addr, &url);
     assert_eq!(loaded["value"], Value::Null, "{loaded}");
 }
@@ -163,12 +148,10 @@ fn an_https_child_of_an_insecure_parent_is_not_a_secure_context() {
     );
 
     let fixture = Fixture::new("tinybrowser-webdriver-secure-context");
-    let ca = fixture.data().join("test-ca.pem");
-    std::fs::write(&ca, TLS_SERVER_CERT_PEM).expect("write CA");
     let (addr, _fixture) = start_in(
         fixture,
         vec![
-            format!("--tls-ca={}", ca.display()),
+            TLS_CA_FLAG.to_owned(),
             "--resolve=*.test=127.0.0.1".to_owned(),
         ],
     );

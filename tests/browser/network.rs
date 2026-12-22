@@ -1,0 +1,361 @@
+use std::io::Write as _;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::extensions::restart_daemon;
+use crate::fixture::{
+    TestServer, attach, create_target, evaluate, load_page, navigate, ok, open_browser_context,
+    open_page, poll_until, read_request_head, redirect, request_header, server, start_daemon,
+    wait_for_load,
+};
+
+const LOAD: Duration = Duration::from_secs(10);
+const RESOLVE_TEST_HOSTS: &[&str] = &["--resolve", "*.test=127.0.0.1"];
+
+fn fetch_outcome(client: &mut cdp::Client, session: &str, url: &str, init: &Value) -> Value {
+    evaluate(
+        client,
+        session,
+        &format!("fetch({url:?}, {init}).then(response => response.type, () => 'failed')"),
+    )
+}
+
+fn relay(mut from: TcpStream, mut to: TcpStream) {
+    let _ = std::io::copy(&mut from, &mut to);
+    let _ = to.shutdown(Shutdown::Write);
+}
+
+// https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
+fn serve_tunnel(mut client: TcpStream, origin: SocketAddr, heads: &mpsc::Sender<String>) {
+    let _ = client.set_read_timeout(Some(Duration::from_millis(100)));
+    let Some(head) = read_request_head(&mut client) else {
+        return;
+    };
+    let denied = head.starts_with("CONNECT denied.test:");
+    let _ = heads.send(head);
+    if denied {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+    let upstream = TcpStream::connect(origin).expect("the origin accepts");
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .expect("tunnel reply");
+    client.set_read_timeout(None).expect("blocking tunnel");
+    let downstream = client.try_clone().expect("tunnel clone");
+    let answers = upstream.try_clone().expect("origin clone");
+    thread::spawn(move || relay(answers, downstream));
+    relay(client, upstream);
+}
+
+fn start_proxy(origin: SocketAddr) -> (SocketAddr, mpsc::Receiver<String>) {
+    let (listener, address) = server();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let sender = sender.clone();
+            thread::spawn(move || serve_tunnel(client, origin, &sender));
+        }
+    });
+    (address, receiver)
+}
+
+// https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
+// https://www.rfc-editor.org/rfc/rfc9110#section-11.7.1
+#[test]
+fn a_proxy_resolves_every_host_and_is_the_only_one_to_see_its_credentials() {
+    let origin = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>page</title>")),
+            ("/data", ok("text/plain", b"data")),
+        ],
+        None,
+    );
+    let port = origin.address().port();
+    let (proxy, heads) = start_proxy(origin.address());
+    let (_fixture, mut client) = start_daemon(
+        "tinybrowser-proxy",
+        &["--proxy", &format!("http://user:p%40ss@{proxy}")],
+    );
+    let session = load_page(&mut client, &format!("http://page.test:{port}/"), LOAD);
+    let data = format!("http://page.test:{port}/data");
+    assert_eq!(
+        fetch_outcome(&mut client, &session, &data, &json!({})),
+        json!("basic")
+    );
+    assert_eq!(
+        fetch_outcome(
+            &mut client,
+            &session,
+            &format!("http://denied.test:{port}/data"),
+            &json!({"mode": "no-cors"}),
+        ),
+        json!("failed"),
+        "a refused tunnel is a network error"
+    );
+
+    let heads: Vec<String> = heads.try_iter().collect();
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.starts_with(&format!("CONNECT page.test:{port} HTTP/1.1\r\n"))),
+        "the proxy gets the name, not an address: {heads:?}"
+    );
+    for head in &heads {
+        assert_eq!(
+            request_header(head, "proxy-authorization"),
+            Some("Basic dXNlcjpwQHNz"),
+            "{head}"
+        );
+    }
+    for path in ["/", "/data"] {
+        let head = origin.wait(path);
+        assert_eq!(request_header(&head, "proxy-authorization"), None, "{head}");
+        assert!(head.starts_with(&format!("GET {path} ")), "{head}");
+    }
+}
+
+// https://fetch.spec.whatwg.org/#http-cache-partitions
+#[test]
+fn the_http_cache_is_split_by_site_and_context_and_ends_with_the_browser() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/page",
+                ok("text/html", b"<!doctype html><title>page</title>"),
+            ),
+            (
+                "/cached",
+                ok("text/plain", b"cached").header("Cache-Control", "max-age=3600"),
+            ),
+        ],
+        None,
+    );
+    let port = server.address().port();
+    let cached = format!("http://page.test:{port}/cached");
+    let page = format!("http://page.test:{port}/page");
+    let (mut fixture, mut client) = start_daemon("tinybrowser-http-cache", RESOLVE_TEST_HOSTS);
+    let expect = |client: &mut cdp::Client, session: &str, count: usize, context: &str| {
+        assert_ne!(
+            fetch_outcome(client, session, &cached, &json!({})),
+            json!("failed"),
+            "{context}"
+        );
+        assert_eq!(server.history("/cached").len(), count, "{context}");
+    };
+
+    let first = load_page(&mut client, &page, LOAD);
+    expect(&mut client, &first, 1, "the first request");
+    expect(&mut client, &first, 1, "a fresh stored response");
+
+    let other_site = load_page(&mut client, &format!("http://other.test:{port}/page"), LOAD);
+    expect(&mut client, &other_site, 2, "another top-level site");
+
+    let (_context, isolated) = open_browser_context(&mut client);
+    navigate(&mut client, &isolated, &page, LOAD);
+    expect(&mut client, &isolated, 3, "another browser context");
+
+    let network = |client: &mut cdp::Client, method: &str, params: Value| {
+        client
+            .call(method, &params, Some(&first))
+            .unwrap_or_else(|error| panic!("{method}: {error}"));
+    };
+    network(
+        &mut client,
+        "Network.setCacheDisabled",
+        json!({"cacheDisabled": true}),
+    );
+    expect(&mut client, &first, 4, "a disabled cache");
+    network(
+        &mut client,
+        "Network.setCacheDisabled",
+        json!({"cacheDisabled": false}),
+    );
+    expect(&mut client, &first, 4, "an enabled cache");
+    network(&mut client, "Network.clearBrowserCache", json!({}));
+    expect(&mut client, &first, 5, "a cleared cache");
+    expect(
+        &mut client,
+        &isolated,
+        5,
+        "the other context keeps its cache",
+    );
+
+    restart_daemon(&mut fixture, RESOLVE_TEST_HOSTS, &[]);
+    let mut client = fixture.connect();
+    let restarted = load_page(&mut client, &page, LOAD);
+    expect(&mut client, &restarted, 6, "a new browser process");
+}
+
+// https://wicg.github.io/private-network-access/#integration-with-fetch
+#[test]
+fn a_public_document_reaches_no_loopback_server() {
+    let local = TestServer::start(
+        vec![
+            ("/secret", ok("text/plain", b"secret")),
+            ("/bounce", redirect("/secret")),
+        ],
+        None,
+    );
+    let origin = local.address();
+    let port = origin.port();
+    let (_fixture, mut client) = start_daemon("tinybrowser-ssrf", RESOLVE_TEST_HOSTS);
+    let target = create_target(&mut client, "about:blank");
+    let session = attach(&mut client, &target);
+    client
+        .call(
+            "Fetch.enable",
+            &json!({"patterns": [{"urlPattern": "http://public.test/*"}]}),
+            Some(&session),
+        )
+        .expect("Fetch.enable");
+    evaluate(
+        &mut client,
+        &session,
+        "void (location.href = 'http://public.test/')",
+    );
+    let request = poll_until("the paused navigation", || {
+        match client.read_event(Duration::from_millis(100)) {
+            Ok(cdp::ClientEvent::Event(event)) if event["method"] == "Fetch.requestPaused" => {
+                Some(event["params"]["requestId"].clone())
+            }
+            _ => None,
+        }
+    });
+    client
+        .call(
+            "Fetch.fulfillRequest",
+            &json!({
+                "requestId": request,
+                "responseCode": 200,
+                "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                "body": "PCFkb2N0eXBlIGh0bWw+PHRpdGxlPnB1YmxpYzwvdGl0bGU+",
+            }),
+            Some(&session),
+        )
+        .expect("Fetch.fulfillRequest");
+    wait_for_load(&mut client, &session, LOAD);
+    assert_eq!(
+        evaluate(&mut client, &session, "document.title"),
+        json!("public")
+    );
+
+    for host in [
+        "127.0.0.1",
+        "localhost",
+        "rebound.test",
+        "[::ffff:127.0.0.1]",
+    ] {
+        for path in ["/secret", "/bounce"] {
+            assert_eq!(
+                fetch_outcome(
+                    &mut client,
+                    &session,
+                    &format!("http://{host}:{port}{path}"),
+                    &json!({"mode": "no-cors"}),
+                ),
+                json!("failed"),
+                "{host}{path}"
+            );
+        }
+    }
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            &format!(
+                "Promise.all([\
+                   new Promise(done => {{\
+                     const image = new Image();\
+                     image.onload = () => done('loaded');\
+                     image.onerror = () => done('error');\
+                     image.src = 'http://127.0.0.1:{port}/secret';\
+                   }}),\
+                   new Promise(done => {{\
+                     const socket = new WebSocket('ws://127.0.0.1:{port}/secret');\
+                     socket.onopen = () => done('open');\
+                     socket.onerror = () => done('error');\
+                   }}),\
+                 ]).then(results => results.join())"
+            ),
+        ),
+        json!("error,error")
+    );
+    assert!(!local.requested("/secret") && !local.requested("/bounce"));
+}
+
+// https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html
+#[test]
+fn no_document_reaches_a_cloud_metadata_address() {
+    let page = TestServer::start(
+        vec![("/", ok("text/html", b"<!doctype html><title>local</title>"))],
+        None,
+    );
+    let local = page.address();
+    let (_fixture, mut client) = start_daemon(
+        "tinybrowser-metadata",
+        &[
+            "--resolve",
+            "metadata.test=169.254.169.254",
+            "--resolve",
+            "unresolved.test=fail",
+        ],
+    );
+    let session = load_page(&mut client, &format!("http://{local}/"), LOAD);
+    for url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://2852039166/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://metadata.test/latest/meta-data/",
+        "http://unresolved.test/",
+    ] {
+        assert_eq!(
+            fetch_outcome(&mut client, &session, url, &json!({"mode": "no-cors"})),
+            json!("failed"),
+            "{url}"
+        );
+        let navigated = client
+            .call("Page.navigate", &json!({"url": url}), Some(&session))
+            .expect("navigate");
+        assert!(navigated["errorText"].is_string(), "{url}: {navigated}");
+        navigate(&mut client, &session, &format!("http://{local}/"), LOAD);
+    }
+}
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+#[test]
+fn a_server_cannot_redirect_a_page_to_a_local_scheme() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><title>page</title>")),
+            ("/file", redirect("file:///etc/hosts")),
+            ("/data", redirect("data:text/html,<title>data</title>")),
+            ("/script", redirect("javascript:document.title='script'")),
+            (
+                "/extension",
+                redirect("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x"),
+            ),
+        ],
+        None,
+    );
+    let origin = server.address();
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-redirect-scheme", &format!("http://{origin}/"));
+    for path in ["/file", "/data", "/script", "/extension"] {
+        let url = format!("http://{origin}{path}");
+        assert_eq!(
+            fetch_outcome(&mut client, &session, &url, &json!({})),
+            json!("failed"),
+            "{path}"
+        );
+        let navigated = client
+            .call("Page.navigate", &json!({"url": url}), Some(&session))
+            .expect("navigate");
+        assert!(navigated["errorText"].is_string(), "{path}: {navigated}");
+        navigate(&mut client, &session, &format!("http://{origin}/"), LOAD);
+    }
+}

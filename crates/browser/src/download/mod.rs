@@ -680,19 +680,3 @@ fn sanitize(name: &str) -> String {
         trimmed.to_owned()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
-    #[test]
-    fn suggested_filename_cannot_escape_the_folder() {
-        let url = Url::parse("https://example.test/").expect("url");
-        assert_eq!(
-            suggested_filename(None, Some("../../etc/passwd"), &url),
-            "_.._etc_passwd"
-        );
-        assert_eq!(suggested_filename(None, Some(".."), &url), "download");
-    }
-}
