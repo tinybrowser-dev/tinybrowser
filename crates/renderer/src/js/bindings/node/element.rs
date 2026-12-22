@@ -137,15 +137,10 @@ pub(super) fn replace_with_markup(
         .map_err(|err| throw_dom_error(ctx, err))?;
     let added = fragment_children(&parsed.document, replacement);
     let iframes = replace_all_journaled(&mut parsed, container, added.clone());
-    let controls = crate::dom::forms::descendant_controls(
-        &parsed.document.base,
-        container.document,
-        container.node,
-    );
     drop(parsed);
     world.destroy_child_navigables(&iframes);
     drop(world);
-    fixup_controls_on_insert(ctx, container.document, &controls)?;
+    fixup_controls_on_insert(ctx, container.document, &added)?;
     register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
@@ -507,16 +502,10 @@ fn insert_html_unsafe(
     for child in &added {
         place_journaled(&mut parsed, point.container, *child, reference);
     }
-    let controls: Vec<_> = added
-        .iter()
-        .flat_map(|root| {
-            crate::dom::forms::descendant_controls(&parsed.document.base, root.document, root.node)
-        })
-        .collect();
     drop(parsed);
     world.destroy_child_navigables(&iframes);
     drop(world);
-    fixup_controls_on_insert(ctx, point.container.document, &controls)?;
+    fixup_controls_on_insert(ctx, point.container.document, &added)?;
     register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
@@ -2727,19 +2716,9 @@ impl JsNode {
             }
             _ => place_adjacent_rest(&ctx, &mut parsed, position.as_str(), element, moved.clone())?,
         }
-        let controls: Vec<_> = moved
-            .iter()
-            .flat_map(|root| {
-                crate::dom::forms::descendant_controls(
-                    &parsed.document.base,
-                    root.document,
-                    root.node,
-                )
-            })
-            .collect();
         drop(parsed);
         drop(world);
-        fixup_controls_on_insert(&ctx, element.document, &controls)?;
+        fixup_controls_on_insert(&ctx, element.document, &moved)?;
         register_inserted_iframes(&ctx, &moved)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &moved {
@@ -2816,6 +2795,7 @@ impl JsNode {
         let added = replace_parsed(&mut parsed, parent, target, replacement);
         drop(parsed);
         drop(world);
+        fixup_controls_on_insert(ctx, parent.document, &added)?;
         register_inserted_iframes(ctx, &added)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &added {

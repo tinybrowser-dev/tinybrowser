@@ -772,7 +772,6 @@ pub(crate) fn drain_inserted(world: &Rc<RefCell<World>>, document: u32) {
 
 enum InsertedKind {
     Other,
-    Option,
     Input,
     Base,
     Meta,
@@ -829,8 +828,6 @@ fn collect_inserted(
         });
         let kind = if !crate::dom::tree::is_connected(base, node) {
             InsertedKind::Other
-        } else if crate::dom::tree::is_html_element(base, node, "option") {
-            InsertedKind::Option
         } else if crate::dom::tree::is_html_element(base, node, "input") {
             InsertedKind::Input
         } else if crate::dom::tree::is_html_element(base, node, "base") {
@@ -887,18 +884,6 @@ fn process_inserted(
             });
         }
     }
-    // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
-    let options: Vec<blitz_traits::node_id::NodeId> = inserted
-        .iter()
-        .filter(|node| matches!(node.kind, InsertedKind::Option))
-        .map(|node| node.id.node)
-        .collect();
-    if !options.is_empty() {
-        let world_ref = world.borrow();
-        if let Some(mut parsed) = world_ref.document_mut_by_id(document) {
-            crate::dom::forms::options_inserted(&mut parsed, options);
-        }
-    }
     // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
     let inputs: Vec<blitz_traits::node_id::NodeId> = inserted
         .iter()
@@ -933,10 +918,7 @@ fn process_inserted(
                 world_ref.apply_meta_referrer(node.id);
                 world_ref.apply_meta_policy(node.id);
             }
-            InsertedKind::Iframe
-            | InsertedKind::Other
-            | InsertedKind::Option
-            | InsertedKind::Input => {}
+            InsertedKind::Iframe | InsertedKind::Other | InsertedKind::Input => {}
         }
     }
 }

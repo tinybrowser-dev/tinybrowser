@@ -2299,13 +2299,13 @@ pub(super) fn register_inserted_iframes(ctx: &Ctx<'_>, inserted: &[NodeId]) -> R
     for step in steps {
         match step {
             InsertionStep::Iframe(id) => {
-                World::materialize_iframe(&world(ctx)?, id);
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
             }
             // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
             InsertionStep::Base(id) => {
                 world(ctx)?.borrow_mut().apply_base_element(id);
             }
+            InsertionStep::SelectDescendant(id) => super::core::perform_select_update(ctx, id)?,
             InsertionStep::Script(_) | InsertionStep::Meta(_) => {}
         }
     }

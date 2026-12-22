@@ -1242,6 +1242,7 @@ pub(crate) struct RealmHandles {
     pub(crate) event_ctors: HashMap<String, Persistent<Object<'static>>>,
     pub(crate) weak_references: Option<WeakReferences>,
     pub(crate) deliver_mutations_fn: Option<Persistent<Function<'static>>>,
+    pub(crate) update_selectedcontents_fn: Option<Persistent<Function<'static>>>,
 }
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal

@@ -373,6 +373,7 @@ pub fn detach_for_adopt(doc: &mut BlitzDocument, id: NodeId) -> std::result::Res
         };
         crate::dom::range::adjust_for_remove(&doc.base, &mut doc.side.ranges, parent_id, index, id);
     }
+    crate::dom::forms::select_descendants_leaving(doc, id.node);
     doc.base.mutate().remove_node(id.node);
     doc.record(JournalEntry::ChildList {
         target: NodeId {

@@ -28,7 +28,9 @@ pub struct SideTables {
     // https://html.spec.whatwg.org/multipage/scripting.html#already-started
     started_scripts: HashSet<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-    selectedness_normalized: HashSet<blitz_traits::node_id::NodeId>,
+    settled_selects: HashMap<blitz_traits::node_id::NodeId, Selectedness>,
+    // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
+    pending_selectedcontent: Vec<blitz_traits::node_id::NodeId>,
     pub ranges: crate::dom::range::RangeTable,
     // https://infra.spec.whatwg.org/#javascript-string-convert
     exact_text: HashMap<blitz_traits::node_id::NodeId, DomString>,
@@ -47,6 +49,13 @@ pub struct SideTables {
     text_selections: HashMap<blitz_traits::node_id::NodeId, TextSelection>,
     // https://w3c.github.io/selection-api/#selection-interface
     selection: Option<DocumentSelection>,
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selectedness {
+    NoneSelected,
+    SomeSelected,
 }
 
 // https://w3c.github.io/selection-api/#dfn-directionless
@@ -148,16 +157,49 @@ impl BlitzDocument {
         }
     }
 
-    pub fn selectedness_normalized(&self, select: blitz_traits::node_id::NodeId) -> bool {
-        self.side.selectedness_normalized.contains(&select)
+    #[must_use]
+    pub fn settled_selectedness(
+        &self,
+        select: blitz_traits::node_id::NodeId,
+    ) -> Option<Selectedness> {
+        self.side.settled_selects.get(&select).copied()
     }
 
-    pub fn mark_selectedness_normalized(&mut self, select: blitz_traits::node_id::NodeId) {
-        self.side.selectedness_normalized.insert(select);
+    pub fn settle_selectedness(
+        &mut self,
+        select: blitz_traits::node_id::NodeId,
+        selectedness: Selectedness,
+    ) {
+        self.side.settled_selects.insert(select, selectedness);
     }
 
     pub fn invalidate_selectedness(&mut self, select: blitz_traits::node_id::NodeId) {
-        self.side.selectedness_normalized.remove(&select);
+        self.side.settled_selects.remove(&select);
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
+    #[must_use]
+    pub fn selectedcontent_update_pending(&self, select: blitz_traits::node_id::NodeId) -> bool {
+        self.side.pending_selectedcontent.contains(&select)
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
+    pub fn set_selectedcontent_update_pending(
+        &mut self,
+        select: blitz_traits::node_id::NodeId,
+        pending: bool,
+    ) {
+        self.side
+            .pending_selectedcontent
+            .retain(|other| *other != select);
+        if pending {
+            self.side.pending_selectedcontent.push(select);
+        }
+    }
+
+    #[must_use]
+    pub fn pending_selectedcontent_updates(&self) -> Vec<blitz_traits::node_id::NodeId> {
+        self.side.pending_selectedcontent.clone()
     }
 
     pub fn record(&mut self, entry: JournalEntry) {
@@ -656,9 +698,33 @@ impl BlitzDocument {
 pub struct DocumentStore {
     documents: Vec<Option<Parsed>>,
     next_id: u32,
+    // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+    selectedcontent_microtask: bool,
 }
 
 impl DocumentStore {
+    // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+    pub fn claim_selectedcontent_microtask(&mut self) -> bool {
+        let needed = !self.selectedcontent_microtask
+            && self
+                .documents
+                .iter()
+                .flatten()
+                .any(|parsed| !parsed.document.side.pending_selectedcontent.is_empty());
+        self.selectedcontent_microtask |= needed;
+        needed
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-elements.html#perform-a-select's-pending-selectedcontent-update
+    pub fn finish_selectedcontent_microtask(&mut self) {
+        self.selectedcontent_microtask = false;
+        for parsed in self.values_mut() {
+            for select in parsed.document.pending_selectedcontent_updates() {
+                crate::dom::forms::perform_selectedcontent_update(parsed, select);
+            }
+        }
+    }
+
     fn index(id: u32) -> Option<usize> {
         usize::try_from(id).ok().filter(|index| *index != 0)
     }

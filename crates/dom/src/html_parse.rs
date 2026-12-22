@@ -56,12 +56,16 @@ impl DocumentHandle {
         }
     }
 
-    fn with_blitz_document(&self, f: impl FnOnce(&mut crate::documents::BlitzDocument)) {
+    fn with_parsed(&self, f: impl FnOnce(&mut crate::Parsed)) {
         let mut store = self.store.borrow_mut();
         let parsed = store
             .get_mut(self.id)
             .expect("streaming parser outlived its document");
-        f(&mut parsed.document);
+        f(parsed);
+    }
+
+    fn with_blitz_document(&self, f: impl FnOnce(&mut crate::documents::BlitzDocument)) {
+        self.with_parsed(|parsed| f(&mut parsed.document));
     }
 }
 
@@ -140,7 +144,17 @@ impl DocMutator for DocumentHandle {
     // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
     fn on_child_added(&self, node: NodeId) {
         let node = self.tree_id(node);
-        self.with_blitz_document(|document| document.journal_parser_insertion(node));
+        self.with_parsed(|parsed| {
+            parsed.document.journal_parser_insertion(node);
+            // https://dom.spec.whatwg.org/#concept-node-insert
+            crate::dom::forms::select_descendants_inserted(parsed, &[node]);
+            crate::dom::forms::select_descendant_connected(parsed, node.node);
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#stack-of-open-elements
+    fn on_option_parsed(&self, option: NodeId) {
+        self.with_parsed(|parsed| crate::dom::forms::option_children_parsed(parsed, option));
     }
 
     // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record

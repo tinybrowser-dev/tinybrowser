@@ -1072,20 +1072,22 @@ impl JsNode {
 pub(super) fn fixup_controls_on_insert(
     ctx: &Ctx<'_>,
     document: u32,
-    controls: &[NodeId],
+    roots: &[NodeId],
 ) -> Result<()> {
     let world_rc = world(ctx)?;
     let world = world_rc.borrow();
     let Some(mut parsed) = world.document_mut_by_id(document) else {
         return Ok(());
     };
-    let mut ordered = controls.to_vec();
-    ordered.sort_by(|a, b| {
-        crate::dom::tree::tree_order(&parsed.document.base, document, a.node, b.node)
-    });
-    crate::dom::forms::options_inserted(&mut parsed, ordered.iter().map(|id| id.node));
+    let controls: Vec<NodeId> = roots
+        .iter()
+        .flat_map(|root| {
+            crate::dom::forms::descendant_controls(&parsed.document.base, document, root.node)
+        })
+        .collect();
+    crate::dom::forms::select_descendants_inserted(&mut parsed, &controls);
     let mut radios = Vec::new();
-    for id in &ordered {
+    for id in &controls {
         let group = crate::dom::forms::radios_to_uncheck(&parsed.document.base, document, id.node);
         if !group.is_empty() {
             radios.push((id.node, group));

@@ -78,7 +78,7 @@ pub(super) use messaging::{
 };
 pub(super) use mutation::{
     JsMutationObserver, JsMutationRecord, deliver_mutations, drain_mutation_journal,
-    schedule_mutation_delivery,
+    schedule_mutation_delivery, update_selectedcontents,
 };
 pub(super) use node::JsNode;
 use node::{compare_node_position, create_node};
@@ -988,6 +988,11 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbMatchMedia", 1, wrap_match_media),
             ("__tbMaxTouchPoints", 0, wrap_max_touch_points),
             ("__tb_deliver_mutations", 0, wrap_deliver_mutations),
+            (
+                "__tb_update_selectedcontents",
+                0,
+                wrap_update_selectedcontents
+            ),
             ("__tb_viewport_size", 0, wrap_viewport_size),
             ("__tb_device_pixel_ratio", 0, wrap_device_pixel_ratio),
             ("__tb_construct", 1, wrap_construct_node),
@@ -1369,6 +1374,8 @@ fn capture_host_primitives<'js>(
     let reflect: Object = globals.get("Reflect")?;
     let reflect_set: Function = reflect.get("set")?;
     let deliver: Function = crate::js::bridge::object(ctx)?.get("__tb_deliver_mutations")?;
+    let update_selectedcontents: Function =
+        crate::js::bridge::object(ctx)?.get("__tb_update_selectedcontents")?;
     let weak_ref: Constructor = globals.get("WeakRef")?;
     let weak_ref_prototype: Object = weak_ref.get("prototype")?;
     let weak_ref_deref: Function = weak_ref_prototype.get("deref")?;
@@ -1386,6 +1393,7 @@ fn capture_host_primitives<'js>(
         .ok()
         .map(|queue| Persistent::save(ctx, queue));
     world.handles.deliver_mutations_fn = Some(Persistent::save(ctx, deliver));
+    world.handles.update_selectedcontents_fn = Some(Persistent::save(ctx, update_selectedcontents));
     Ok(())
 }
 
@@ -3617,6 +3625,7 @@ mod realm_tests {
 }
 
 crate::js::host_fn::host_fn!(wrap_deliver_mutations = deliver_mutations(ctx) -> try ());
+crate::js::host_fn::host_fn!(wrap_update_selectedcontents = update_selectedcontents(ctx) -> try ());
 crate::js::host_fn::host_fn!(wrap_is_proxy = is_proxy(value: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_languages = languages(ctx) -> try Vec<String>);

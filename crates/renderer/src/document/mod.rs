@@ -3805,7 +3805,7 @@ impl Document {
                     markup5ever::interface::QuirksMode::NoQuirks
                 }
             };
-            crate::dom::forms::initialize_controls(&mut parsed);
+            crate::dom::forms::initialize_control_state(&mut parsed);
         }
         self.stream_guard = None;
         {
