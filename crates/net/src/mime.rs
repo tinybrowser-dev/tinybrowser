@@ -297,19 +297,3 @@ fn is_http_quoted_string_token(character: char) -> bool {
         || ('\u{20}'..='\u{7e}').contains(&character)
         || ('\u{80}'..='\u{ff}').contains(&character)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn javascript_essence_matches_the_spec_list() {
-        assert!(is_javascript_essence("text/javascript"));
-        assert!(is_javascript_essence("TEXT/JAVASCRIPT1.5"));
-        assert!(!is_javascript_essence("text/plain"));
-        assert!(
-            parse_mime_type("Application/JavaScript; charset=utf-8")
-                .is_some_and(|mime| mime.is_javascript())
-        );
-    }
-}

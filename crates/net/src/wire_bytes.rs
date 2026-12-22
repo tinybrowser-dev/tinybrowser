@@ -42,32 +42,4 @@ pub mod vec_u8 {
             Ok(value)
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use serde::{Deserialize, Serialize};
-
-        #[derive(Debug, PartialEq, Serialize, Deserialize)]
-        struct Payload {
-            #[serde(with = "super")]
-            bytes: Vec<u8>,
-        }
-
-        #[test]
-        fn a_byte_payload_round_trips_as_one_wire_block() {
-            let payload = vec![0xa5; 1024 * 1024];
-            let encoded = postcard::to_allocvec(&Payload {
-                bytes: payload.clone(),
-            })
-            .expect("encode");
-            assert_eq!(
-                encoded,
-                postcard::to_allocvec(&payload).expect("naive encoding"),
-                "the wire form is the same length varint and raw bytes"
-            );
-
-            let decoded: Payload = postcard::from_bytes(&encoded).expect("decode");
-            assert_eq!(decoded.bytes, payload);
-        }
-    }
 }

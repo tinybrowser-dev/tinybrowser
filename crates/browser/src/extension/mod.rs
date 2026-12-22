@@ -83,38 +83,9 @@ pub(crate) mod test_support {
         ExtensionId, ExtensionPackage, ExtensionSource, FileMap, PackagePath, UnpackedRootPath,
     };
 
-    use super::source::ExtensionInstallSource;
-
     pub(crate) const ROOT: &str = "/tmp/tinybrowser-extension-fixture";
-    pub(crate) const DNR_ROOT: &str = "/tmp/tinybrowser-extension-dnr-fixture";
-
     pub(crate) fn test_id() -> ExtensionId {
         ExtensionId::from_path(std::path::Path::new(ROOT))
-    }
-
-    pub(crate) fn dnr_id() -> ExtensionId {
-        ExtensionId::from_path(std::path::Path::new(DNR_ROOT))
-    }
-
-    pub(crate) fn dnr_files() -> FileMap {
-        let mut files = FileMap::new();
-        insert(
-            &mut files,
-            "manifest.json",
-            br#"{"manifest_version": 3, "name": "DNRTests", "version": "1.0.0",
-                "permissions": ["declarativeNetRequest"],
-                "host_permissions": ["<all_urls>"],
-                "declarative_net_request": {"rule_resources": [{"id": "main", "enabled": true, "path": "rules.json"}]}}"#,
-        );
-        insert(&mut files, "rules.json", b"[]");
-        files
-    }
-
-    pub(crate) fn dnr_install_source() -> ExtensionInstallSource {
-        ExtensionInstallSource::UnpackedFiles {
-            root_path_for_id: UnpackedRootPath::new(DNR_ROOT.into()).expect("root"),
-            files: dnr_files(),
-        }
     }
 
     fn insert(files: &mut FileMap, path: &str, bytes: &[u8]) {
@@ -178,12 +149,5 @@ pub(crate) mod test_support {
             )
             .expect("static rulesets"),
         )
-    }
-
-    pub(crate) fn install_source() -> ExtensionInstallSource {
-        ExtensionInstallSource::UnpackedFiles {
-            root_path_for_id: unpacked(),
-            files: files(),
-        }
     }
 }

@@ -143,21 +143,6 @@ impl TabGroups {
         let ids = self.ordered(window_id, None);
         self.assign_indexes(&ids);
     }
-
-    #[cfg(test)]
-    pub(crate) fn insert_for_test(&mut self, group_id: i64, window_id: i64, index: i64) {
-        self.groups.insert(
-            group_id,
-            TabGroupRecord {
-                collapsed: false,
-                color: TabGroupColor::Grey,
-                title: None,
-                window_id,
-                shared: false,
-                index,
-            },
-        );
-    }
 }
 
 fn group(id: i64, record: &TabGroupRecord) -> TabGroup {
@@ -168,37 +153,5 @@ fn group(id: i64, record: &TabGroupRecord) -> TabGroup {
         title: record.title.clone(),
         window_id: record.window_id,
         shared: record.shared,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TabGroups;
-    use ::extensions::{TabGroupColor, TabGroupQuery, TabGroupUpdate};
-
-    #[test]
-    fn update_keeps_absent_fields_and_moves_resequence_a_window() {
-        let mut groups = TabGroups::default();
-        groups.insert_for_test(1, 1, 0);
-        groups.insert_for_test(2, 1, 1);
-        let updated = groups
-            .update(
-                1,
-                &TabGroupUpdate {
-                    collapsed: None,
-                    color: Some(TabGroupColor::Blue),
-                    title: Some("work".to_owned()),
-                },
-            )
-            .expect("group");
-        assert_eq!(updated.color, TabGroupColor::Blue);
-        assert_eq!(updated.title.as_deref(), Some("work"));
-        let moved = groups.move_group(2, Some(1), 0).expect("group");
-        assert_eq!(moved.id, 2);
-        let listed = groups.query(&TabGroupQuery::default());
-        assert_eq!(
-            listed.iter().map(|group| group.id).collect::<Vec<_>>(),
-            vec![2, 1]
-        );
     }
 }

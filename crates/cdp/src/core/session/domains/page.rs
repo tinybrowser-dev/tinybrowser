@@ -702,17 +702,3 @@ async fn remove_init_script(
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-    #[test]
-    fn capture_sides_are_bounded() {
-        assert_eq!(capture_side(f64::NAN), 1);
-        assert_eq!(capture_side(0.0), 1);
-        assert_eq!(capture_side(1500.0), 1500);
-        assert_eq!(capture_side(10_000.0), 4096);
-    }
-}

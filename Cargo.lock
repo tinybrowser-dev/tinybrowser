@@ -800,14 +800,10 @@ dependencies = [
 name = "dial"
 version = "0.0.26"
 dependencies = [
- "base64",
- "bytes",
  "httpdate",
  "net",
  "rt",
  "secure-context",
- "sha2",
- "tokio",
  "url",
 ]
 
@@ -868,10 +864,8 @@ dependencies = [
  "markup5ever",
  "net",
  "parley",
- "postcard",
  "rt",
  "serde",
- "serde_json",
  "service-workers",
  "stylo",
  "stylo_traits",
@@ -2309,7 +2303,6 @@ dependencies = [
  "bytes",
  "cookies",
  "enumerated",
- "flate2",
  "futures-util",
  "http",
  "http-body",
@@ -2319,7 +2312,6 @@ dependencies = [
  "hyper-util",
  "native-tls",
  "percent-encoding",
- "postcard",
  "rt",
  "secure-context",
  "serde",

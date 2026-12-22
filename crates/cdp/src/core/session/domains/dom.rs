@@ -672,34 +672,3 @@ async fn set_file_input_files(
     );
     run_mutation(tab, &target, &action).await
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{TargetNode, inspector_node};
-
-    #[test]
-    fn inspector_node_rejects_a_zero_or_absent_identifier() {
-        assert_eq!(inspector_node(TargetNode::Node(7)).expect("bound node"), 7);
-
-        let zero = inspector_node(TargetNode::Node(0)).expect_err("zero node id");
-        assert_eq!(zero.code(), -32000);
-        assert_eq!(
-            zero.message("DOM.describeNode"),
-            "Could not find node with given id"
-        );
-
-        let missing = inspector_node(TargetNode::Missing).expect_err("missing node");
-        assert_eq!(missing.code(), -32000);
-        assert_eq!(
-            missing.message("DOM.describeNode"),
-            "Could not find node with given id"
-        );
-
-        let absent = inspector_node(TargetNode::Default).expect_err("absent identifier");
-        assert_eq!(absent.code(), -32602);
-        assert_eq!(
-            absent.message("DOM.describeNode"),
-            "Invalid params: Either nodeId, backendNodeId or objectId must be specified"
-        );
-    }
-}

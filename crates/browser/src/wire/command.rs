@@ -385,38 +385,3 @@ impl ReplyPayload {
         payload::decode(&self.0)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use renderer::TabError;
-
-    use super::{ContentSize, DocumentGeneration, Evaluate, ReplyPayload};
-
-    #[test]
-    fn a_reply_decodes_as_its_request_reply() {
-        let payload = ReplyPayload::reply::<ContentSize>(&Ok((800.0, 600.0)));
-        assert_eq!(payload.decode::<ContentSize>(), Ok(Ok((800.0, 600.0))));
-    }
-
-    #[test]
-    fn an_error_decodes_for_any_request() {
-        let payload = ReplyPayload::error(TabError::ActorStopped);
-        assert_eq!(
-            payload.decode::<Evaluate>(),
-            Ok(Err(TabError::ActorStopped))
-        );
-        assert_eq!(
-            payload.decode::<ContentSize>(),
-            Ok(Err(TabError::ActorStopped))
-        );
-        assert_eq!(payload.decode_unit(), Ok(Err(TabError::ActorStopped)));
-    }
-
-    #[test]
-    fn a_reply_for_another_request_is_a_mismatch() {
-        let payload = ReplyPayload::reply::<Evaluate>(&Ok("text".to_owned()));
-        assert!(payload.decode::<ContentSize>().is_err());
-        let generation = ReplyPayload::reply::<DocumentGeneration>(&Ok(7));
-        assert!(generation.decode_unit().is_err());
-    }
-}

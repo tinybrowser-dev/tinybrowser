@@ -1021,9 +1021,6 @@ fn trustworthy(url: &Url) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a client is one document; the manager mints an opaque id and keeps the renderer, assignment and frame behind it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

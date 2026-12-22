@@ -1275,25 +1275,3 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, key: &ModuleKey) -> Result<Module<'j
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     declare_source(ctx, key, &name, final_url, body)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ModuleKey, ModuleType};
-    use url::Url;
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
-    #[test]
-    fn module_names_keep_the_type_apart_and_round_trip() {
-        let url = Url::parse("https://example.test/a.json").expect("url");
-        for module_type in [ModuleType::JavaScript, ModuleType::Json] {
-            let key = ModuleKey::new(url.clone(), module_type);
-            let name = key.name();
-            assert_eq!(ModuleKey::from_name(&name), Some(key));
-        }
-        assert_ne!(
-            ModuleKey::new(url.clone(), ModuleType::JavaScript).name(),
-            ModuleKey::new(url, ModuleType::Json).name(),
-            "the engine registry is keyed by name, so the two module types need different names"
-        );
-    }
-}

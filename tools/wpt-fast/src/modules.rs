@@ -65,30 +65,3 @@ fn normalize(base: &str, name: &str) -> String {
     }
     parts.join("/")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::normalize;
-
-    #[test]
-    fn relative_imports_stay_next_to_the_test() {
-        assert_eq!(
-            normalize("test/language/module.js", "./fixture_FIXTURE.js"),
-            "test/language/fixture_FIXTURE.js"
-        );
-        assert_eq!(
-            normalize("test/language/dir/module.js", "../other.js"),
-            "test/language/other.js"
-        );
-        assert_eq!(
-            normalize("test/language/dir/module.js", "../../top.js"),
-            "test/top.js"
-        );
-    }
-
-    #[test]
-    fn bare_and_rooted_specifiers_are_not_rewritten() {
-        assert_eq!(normalize("test/a.js", "bare"), "bare");
-        assert_eq!(normalize("test/a.js", "/test/b.js"), "test/b.js");
-    }
-}

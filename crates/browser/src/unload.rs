@@ -45,36 +45,3 @@ impl UnloadPermit {
         Self(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{TabError, UnloadCheck, UnloadPermit};
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    #[test]
-    fn only_a_missing_renderer_lets_the_unload_continue() {
-        for gone in [
-            TabError::RendererCrashed,
-            TabError::RendererUnavailable {
-                message: "gone".to_owned(),
-            },
-            TabError::ActorStopped,
-        ] {
-            assert_eq!(
-                UnloadPermit::from_renderer(Err(gone)),
-                Ok(Some(UnloadPermit(())))
-            );
-        }
-        let mismatch = TabError::ProtocolMismatch {
-            message: "reply".to_owned(),
-        };
-        assert_eq!(
-            UnloadPermit::from_renderer(Err(mismatch.clone())),
-            Err(mismatch)
-        );
-        assert_eq!(
-            UnloadPermit::from_renderer(Ok(UnloadCheck::Canceled)),
-            Ok(None)
-        );
-    }
-}

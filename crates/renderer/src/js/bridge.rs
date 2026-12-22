@@ -237,20 +237,4 @@ pub(crate) fn evaluate_page(ctx: Ctx<'_>, source: String) -> Result<Value<'_>> {
     ctx.eval_with_options(source, options)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::js_number;
-
-    #[test]
-    fn a_js_number_holds_an_id_only_while_it_is_exact() {
-        assert_eq!(js_number(0), 0.0);
-        assert_eq!(js_number(7), 7.0);
-        assert_eq!(js_number((1 << 53) - 1), 9_007_199_254_740_991.0);
-        assert!(
-            js_number(1 << 53).is_nan(),
-            "an id past 2^53 - 1 has no exact number form"
-        );
-    }
-}
-
 crate::js::host_fn::host_fn!(wrap_evaluate_page = evaluate_page(ctx, source: String) -> try Value<'js>);

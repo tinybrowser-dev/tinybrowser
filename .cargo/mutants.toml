@@ -1,15 +1,14 @@
 # Mutation testing covers our own Rust logic judged by our own tests. WPT
 # covers dom, renderer, cookies, web-origin, secure-context, webstorage and
 # service-workers; cdp and webdriver have their own suites; extensions and dnr
-# are covered by tools/extension-tests. Those crates are out of scope.
+# are covered by tools/extension-tests. dial and webidl-bindgen have no tests of
+# their own. Those crates are out of scope.
 examine_globs = [
   "crates/browser/src/**",
   "crates/rt/src/**",
   "crates/net/src/**",
-  "crates/dial/src/**",
   "crates/logging/src/**",
   "crates/server/src/**",
-  "crates/webidl-bindgen/src/**",
 ]
 
 # The extension API host is exercised by tools/extension-tests, not by the

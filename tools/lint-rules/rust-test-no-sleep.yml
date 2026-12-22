@@ -19,8 +19,6 @@ ignores:
   - crates/rt/src/local.rs
   - crates/browser/src/link.rs
   - crates/browser/src/link/embedded.rs
-  - crates/browser/src/network.rs
-  - crates/cdp/src/core/session/mod.rs
   - crates/renderer/src/engine/mod.rs
   - crates/renderer/src/engine/rendering.rs
   - tests/browser/fixture.rs
@@ -33,8 +31,6 @@ ignores:
   - tests/browser/crossorigin.rs
   - tests/browser/renderer_process.rs
   - tests/browser/pseudo_attributes.rs
-  - tools/wpt-harness/src/engine.rs
-  - tools/wpt-harness/src/sidecar.rs
 metadata:
   ignore-reasons:
     crates/test-support/src/lib.rs: "holds wait_until and wait_until_async, the only polling sleeps"
@@ -43,8 +39,6 @@ metadata:
     crates/rt/src/local.rs: "the test checks timer order against the real monotonic clock, so real time has to pass"
     crates/browser/src/link.rs: "fake body producers and kill threads stall on purpose so the wait, not its bound, is what returns"
     crates/browser/src/link/embedded.rs: "waits out the service-worker idle timer and lets a busy script start before the tab closes"
-    crates/browser/src/network.rs: "fake peers hold a stream open and idle a keep-alive close on purpose"
-    crates/cdp/src/core/session/mod.rs: "the evaluated timer must settle in real time before the navigation replaces the document"
     crates/renderer/src/engine/mod.rs: "CSS animation events and the worker-event window need real time to pass"
     crates/renderer/src/engine/rendering.rs: "an animation frame timestamp is sampled on the real clock"
     tests/browser/fixture.rs: "the fake server paces a configured response delay and the CLI reap loop must kill on timeout"
@@ -57,8 +51,6 @@ metadata:
     tests/browser/crossorigin.rs: "asserts that an unchanged referrer policy does not restart the request"
     tests/browser/renderer_process.rs: "lets an infinite script start and asserts that nothing happened after real time passes"
     tests/browser/pseudo_attributes.rs: "asserts that the released stylesheet never takes effect"
-    tools/wpt-harness/src/engine.rs: "the test asserts that real time moves the clock, so the sleep is its subject"
-    tools/wpt-harness/src/sidecar.rs: "paces a fake HTTP body, not a synchronization wait"
 rule:
   any:
     - pattern: std::thread::sleep($$$)

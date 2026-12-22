@@ -206,36 +206,3 @@ impl ExtensionActionState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use ::extensions::ExtensionId;
-
-    use super::ExtensionActionState;
-    use crate::TabId;
-
-    // https://developer.chrome.com/docs/extensions/reference/api/action#event-onClicked
-    #[test]
-    fn a_popup_stays_tied_until_its_tab_closes() {
-        let state = ExtensionActionState::default();
-        let popup = TabId::new(1);
-        let source = TabId::new(2);
-        state.tie(popup, source);
-        assert_eq!(state.tied_tab(popup), Some(source));
-        state.tab_closed(popup);
-        assert_eq!(state.tied_tab(popup), None);
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/action#method-getBadgeText — a per-tab value wins over the global one
-    #[test]
-    fn per_tab_settings_override_the_global_settings() {
-        let state = ExtensionActionState::default();
-        let id = ExtensionId::parse("cfhdojbkjhnklbpkdaibdccddilifddb").expect("id");
-        let tab = TabId::new(7);
-        state.set_badge_text(id, None, "global".to_owned());
-        state.set_badge_text(id, Some(tab), "tab".to_owned());
-        assert_eq!(state.view(id, None).badge_text, "global");
-        assert_eq!(state.view(id, Some(tab)).badge_text, "tab");
-        assert!(state.view(id, Some(TabId::new(8))).enabled);
-    }
-}

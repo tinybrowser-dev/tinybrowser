@@ -242,16 +242,6 @@ impl FrameState {
         Self::default()
     }
 
-    #[must_use]
-    pub fn is_allowlisted(&self, frame: FrameId, extension: &ExtensionId) -> bool {
-        self.frames.get(&frame).is_some_and(|entries| {
-            entries
-                .iter()
-                .flatten()
-                .any(|action| &action.extension == extension)
-        })
-    }
-
     fn get(&self, frame: Option<FrameId>, index: usize) -> Option<ActionMatch> {
         frame
             .and_then(|frame| self.frames.get(&frame))

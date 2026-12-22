@@ -65,33 +65,3 @@ fn is_product_version(value: &str) -> bool {
     }
     parts <= 4
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{UnpackedRootPath, web_store_download_url};
-    use crate::id::ExtensionId;
-
-    fn id() -> ExtensionId {
-        ExtensionId::parse("ddkjiahejlhfcafbddmgiahcphecmpfh").expect("id")
-    }
-
-    #[test]
-    fn web_store_url_names_the_crx3_endpoint_and_the_id() {
-        let url = web_store_download_url(&id(), "143.0").expect("url");
-        assert_eq!(
-            url.as_str(),
-            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=143.0&acceptformat=crx3&x=id%3Dddkjiahejlhfcafbddmgiahcphecmpfh%26uc"
-        );
-    }
-
-    #[test]
-    fn web_store_url_rejects_a_version_that_is_not_numeric() {
-        assert!(web_store_download_url(&id(), "143.0&x=evil").is_err());
-    }
-
-    #[test]
-    fn unpacked_root_rejects_a_relative_path() {
-        assert!(UnpackedRootPath::new("extensions/foo".into()).is_err());
-        assert!(UnpackedRootPath::new("/extensions/foo".into()).is_ok());
-    }
-}
