@@ -1502,7 +1502,7 @@ impl Document {
             }
             self.modulepreload_pending_roots
                 .extend(added.iter().copied());
-            let ::dom::documents::BlitzDocument { base, side } = &mut parsed.document;
+            let ::dom::documents::BlitzDocument { base, side, .. } = &mut parsed.document;
             for root in &removed {
                 let mut stack = vec![root.node];
                 while let Some(node) = stack.pop() {

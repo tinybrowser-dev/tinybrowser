@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::Parsed;
 use crate::dom::tree::NodeId;
@@ -9,6 +11,10 @@ use blitz_dom::NodeData;
 pub struct BlitzDocument {
     pub base: blitz_dom::BaseDocument,
     pub side: SideTables,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    without_browsing_context: bool,
+    // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+    selectedcontent_queued: Rc<Cell<bool>>,
 }
 
 #[derive(Default)]
@@ -43,8 +49,6 @@ pub struct SideTables {
     element_references: HashMap<ReferenceKey, ElementReference>,
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
     template_host: Option<(u32, blitz_traits::node_id::NodeId)>,
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
-    without_browsing_context: bool,
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     active_element: Option<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
@@ -156,6 +160,8 @@ impl BlitzDocument {
         Self {
             base,
             side: SideTables::default(),
+            without_browsing_context: false,
+            selectedcontent_queued: Rc::default(),
         }
     }
 
@@ -196,6 +202,7 @@ impl BlitzDocument {
             .retain(|other| *other != select);
         if pending {
             self.side.pending_selectedcontent.push(select);
+            self.selectedcontent_queued.set(true);
         }
     }
 
@@ -506,13 +513,13 @@ impl BlitzDocument {
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     pub fn mark_without_browsing_context(&mut self) {
-        self.side.without_browsing_context = true;
+        self.without_browsing_context = true;
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     #[must_use]
     pub fn is_without_browsing_context(&self) -> bool {
-        self.side.without_browsing_context
+        self.without_browsing_context
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
@@ -712,18 +719,14 @@ pub struct DocumentStore {
     documents: Vec<Option<Parsed>>,
     next_id: u32,
     // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+    selectedcontent_queued: Rc<Cell<bool>>,
     selectedcontent_microtask: bool,
 }
 
 impl DocumentStore {
     // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
     pub fn claim_selectedcontent_microtask(&mut self) -> bool {
-        let needed = !self.selectedcontent_microtask
-            && self
-                .documents
-                .iter()
-                .flatten()
-                .any(|parsed| !parsed.document.side.pending_selectedcontent.is_empty());
+        let needed = !self.selectedcontent_microtask && self.selectedcontent_queued.get();
         self.selectedcontent_microtask |= needed;
         needed
     }
@@ -731,6 +734,7 @@ impl DocumentStore {
     // https://html.spec.whatwg.org/multipage/form-elements.html#perform-a-select's-pending-selectedcontent-update
     pub fn finish_selectedcontent_microtask(&mut self) {
         self.selectedcontent_microtask = false;
+        self.selectedcontent_queued.set(false);
         for parsed in self.values_mut() {
             for select in parsed.document.pending_selectedcontent_updates() {
                 crate::dom::forms::perform_selectedcontent_update(parsed, select);
@@ -804,6 +808,10 @@ impl DocumentStore {
             parsed.id = self.next_id;
         }
         let id = parsed.id;
+        if !parsed.document.side.pending_selectedcontent.is_empty() {
+            self.selectedcontent_queued.set(true);
+        }
+        parsed.document.selectedcontent_queued = Rc::clone(&self.selectedcontent_queued);
         if let Some(slot) = self.slot_mut(id) {
             *slot = Some(parsed);
         }
