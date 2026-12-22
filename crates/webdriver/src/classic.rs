@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use browser::{
-    ActionElementRef, ActionOriginError, Cookie, CookieDomain, DirectCookie, FrameId, GotoOutcome,
-    PromptBehavior, PromptEvent, PromptKind, RemoteValue, RenderRequest, SameSite, ScreenshotClip,
-    ScreenshotFormat, ScreenshotRequest, ScriptFailure, TabError, TabEvent, TabHandle, TabId,
+    ActionElementRef, ActionOriginError, BrowserHandle, Cookie, CookieDomain, DirectCookie,
+    FrameId, GotoOutcome, NewTabOptions, PromptBehavior, PromptEvent, PromptKind, RemoteValue,
+    RenderRequest, SameSite, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
+    TabError, TabEvent, TabHandle, TabId, TabPlacement, WindowBounds, WindowStateRequest,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -16,8 +17,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::actions::{self, ActionError};
 use crate::navigation::{self, ReadinessError};
 use crate::session::{
-    CapabilityError, PageLoadStrategy, SCREEN_SIZE, Sessions, Window, WindowSnapshot,
-    duration_millis, parse_timeouts_object, process_capabilities, tab_handle_id,
+    CapabilityError, PageLoadStrategy, Sessions, Window, WindowSnapshot, duration_millis,
+    parse_timeouts_object, process_capabilities, tab_handle_id,
 };
 
 pub(crate) const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
@@ -144,12 +145,7 @@ async fn dispatch_session_and_nav(
         ("GET", ["session", session, "window"]) => {
             with_session_sync(sessions, session, |guard| current_window(guard, session)).await
         }
-        ("POST", ["session", session, "window"]) => {
-            with_session_sync(sessions, session, |guard| {
-                switch_window(guard, session, body)
-            })
-            .await
-        }
+        ("POST", ["session", session, "window"]) => switch_window(sessions, session, body).await,
         ("DELETE", ["session", session, "window"]) => close_window(sessions, session).await,
         ("GET", ["session", session, "window", "handles"]) => {
             with_session_sync(sessions, session, |guard| window_handles(guard, session)).await
@@ -164,7 +160,12 @@ async fn dispatch_session_and_nav(
         ("POST", ["session", session, "window", op])
             if matches!(*op, "minimize" | "maximize" | "fullscreen") =>
         {
-            window_op(sessions, session, op).await
+            let request = match *op {
+                "minimize" => WindowStateRequest::Minimized,
+                "maximize" => WindowStateRequest::Maximized,
+                _ => WindowStateRequest::Fullscreen,
+            };
+            set_window_state(sessions, session, request).await
         }
         // https://w3c.github.io/webdriver/#switch-to-frame
         ("POST", ["session", session, "frame"]) => switch_to_frame(sessions, session, body).await,
@@ -633,11 +634,6 @@ async fn get_page_source(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         Ok(_) => ok(json!("")),
         Err(err) => script_error(&err),
     }
-}
-
-async fn set_css_viewport(tab: &browser::TabHandle, width: u32, height: u32) {
-    let current = tab.viewport().await.unwrap_or(browser::DEFAULT_VIEWPORT);
-    let _ = tab.set_viewport(current.with_size(width, height)).await;
 }
 
 // https://w3c.github.io/webdriver/#take-screenshot
@@ -2710,58 +2706,61 @@ async fn delete_cookies(sessions: &Mutex<Sessions>, session: &str) -> (u16, Valu
     }
 }
 
-fn rect_number(value: f64) -> Value {
-    if value.is_finite()
-        && value.fract() == 0.0
-        && (-2_147_483_648.0..=2_147_483_647.0).contains(&value)
-        && let Ok(int) = format!("{value:.0}").parse::<i64>()
-    {
-        json!(int)
-    } else {
-        json!(value)
-    }
+fn window_rect_value(window: browser::Window) -> Value {
+    json!({
+        "x": window.x,
+        "y": window.y,
+        "width": window.width,
+        "height": window.height,
+    })
 }
 
-fn session_rect(rect: [f64; 4]) -> Value {
-    json!({
-        "x": rect_number(rect[0]),
-        "y": rect_number(rect[1]),
-        "width": rect_number(rect[2]),
-        "height": rect_number(rect[3]),
-    })
+fn current_browser_window(
+    browser: &BrowserHandle,
+    snapshot: &WindowSnapshot,
+) -> Result<browser::WindowId, (u16, Value)> {
+    browser
+        .window_of(snapshot.tab.id())
+        .ok_or_else(|| error(404, "no such window", "the window closed"))
+}
+
+fn window_reply(result: Result<browser::Window, browser::WindowError>) -> (u16, Value) {
+    match result {
+        Ok(window) => ok(window_rect_value(window)),
+        Err(err @ browser::WindowError::UnknownWindow(_)) => {
+            error(404, "no such window", &err.to_string())
+        }
+        Err(err @ browser::WindowError::Tab(_)) => error(500, "unknown error", &err.to_string()),
+    }
 }
 
 // https://w3c.github.io/webdriver/#get-window-rect
 async fn window_rect(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    if let Err(reply) = snapshot_top_level_checking_alert(sessions, session).await {
-        return reply;
-    }
-    let guard = sessions.lock().await;
-    match guard.open.get(session) {
-        Some(found) => ok(session_rect(found.window_rect)),
-        None => error(404, "invalid session id", session),
+    let snapshot = match snapshot_top_level_checking_alert(sessions, session).await {
+        Ok(snapshot) => snapshot,
+        Err(reply) => return reply,
+    };
+    let browser = sessions.lock().await.browser.clone();
+    match current_browser_window(&browser, &snapshot) {
+        Ok(window) => window_reply(browser.window(window).await),
+        Err(reply) => reply,
     }
 }
 
-async fn window_op(sessions: &Mutex<Sessions>, session: &str, op: &str) -> (u16, Value) {
+async fn set_window_state(
+    sessions: &Mutex<Sessions>,
+    session: &str,
+    request: WindowStateRequest,
+) -> (u16, Value) {
     let snapshot = match snapshot_checking_alert(sessions, session).await {
         Ok(snapshot) => snapshot,
         Err(reply) => return reply,
     };
-    let rect = {
-        let mut guard = sessions.lock().await;
-        let Some(found) = guard.open.get_mut(session) else {
-            return error(404, "invalid session id", session);
-        };
-        if matches!(op, "maximize" | "fullscreen") {
-            found.window_rect = [0.0, 0.0, f64::from(SCREEN_SIZE.0), f64::from(SCREEN_SIZE.1)];
-        }
-        found.window_rect
-    };
-    if matches!(op, "maximize" | "fullscreen") {
-        set_css_viewport(&snapshot.tab, SCREEN_SIZE.0, SCREEN_SIZE.1).await;
+    let browser = sessions.lock().await.browser.clone();
+    match current_browser_window(&browser, &snapshot) {
+        Ok(window) => window_reply(browser.set_window_state(window, request).await),
+        Err(reply) => reply,
     }
-    ok(session_rect(rect))
 }
 
 // https://w3c.github.io/webdriver/#set-window-rect
@@ -2773,56 +2772,38 @@ async fn set_window_rect(sessions: &Mutex<Sessions>, session: &str, body: &str) 
     if !parsed.is_object() {
         return error(400, "invalid argument", "parameters must be an object");
     }
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let updated = {
-        let mut guard = sessions.lock().await;
-        let Some(found) = guard.open.get_mut(session) else {
-            return error(404, "invalid session id", session);
+    match window_bounds(&parsed) {
+        Ok(bounds) => set_window_state(sessions, session, WindowStateRequest::Normal(bounds)).await,
+        Err(message) => error(400, "invalid argument", message),
+    }
+}
+
+// https://w3c.github.io/webdriver/#set-window-rect — an omitted or null member keeps its value.
+fn window_bounds(parsed: &Value) -> Result<WindowBounds, &'static str> {
+    let member = |name: &str, minimum: f64| -> Result<Option<i64>, &'static str> {
+        let Some(value) = parsed.get(name).filter(|value| !value.is_null()) else {
+            return Ok(None);
         };
-        let mut updated = found.window_rect;
-        for (key, index) in [("x", 0), ("y", 1), ("width", 2), ("height", 3)] {
-            if let Some(value) = parsed.get(key) {
-                if value.is_null() {
-                    continue;
-                }
-                let Some(number) = value.as_f64() else {
-                    return error(
-                        400,
-                        "invalid argument",
-                        "window rect values must be numbers",
-                    );
-                };
-                let valid = if index < 2 {
-                    (-2_147_483_648.0..=2_147_483_647.0).contains(&number)
-                } else {
-                    (0.0..=2_147_483_647.0).contains(&number)
-                };
-                if !valid {
-                    return error(400, "invalid argument", "window rect value is out of range");
-                }
-                updated[index] = number;
-            }
+        let number = value.as_f64().ok_or("window rect values must be numbers")?;
+        if !(minimum..=f64::from(i32::MAX)).contains(&number) {
+            return Err("window rect value is out of range");
         }
-        found.window_rect = updated;
-        updated
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the range check keeps the value inside i32"
+        )]
+        let whole = number as i64;
+        Ok(Some(whole))
     };
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "width and height are validated non-negative within i32 range and clamped to >= 1"
-    )]
-    let w = (updated[2] as u32).max(1);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "width and height are validated non-negative within i32 range and clamped to >= 1"
-    )]
-    let h = (updated[3] as u32).max(1);
-    set_css_viewport(&snapshot.tab, w, h).await;
-    ok(session_rect(updated))
+    let size = |name: &str| -> Result<Option<u32>, &'static str> {
+        Ok(member(name, 0.0)?.and_then(|size| u32::try_from(size.max(1)).ok()))
+    };
+    Ok(WindowBounds {
+        x: member("x", f64::from(i32::MIN))?,
+        y: member("y", f64::from(i32::MIN))?,
+        width: size("width")?,
+        height: size("height")?,
+    })
 }
 
 // https://w3c.github.io/webdriver/#get-element-rect
@@ -2898,7 +2879,8 @@ fn window_handles(sessions: &Sessions, session: &str) -> (u16, Value) {
     }
 }
 
-fn switch_window(sessions: &mut Sessions, session: &str, body: &str) -> (u16, Value) {
+// https://w3c.github.io/webdriver/#switch-to-window — Firefox also selects the tab, so its page is visible.
+async fn switch_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
     let handle = serde_json::from_str::<Value>(body).ok().and_then(|value| {
         value
             .get("handle")
@@ -2908,15 +2890,25 @@ fn switch_window(sessions: &mut Sessions, session: &str, body: &str) -> (u16, Va
     let Some(handle) = handle else {
         return error(400, "invalid argument", "missing handle");
     };
-    let Some(found) = sessions.open.get_mut(session) else {
-        return error(404, "invalid session id", session);
+    let (browser, tab) = {
+        let mut guard = sessions.lock().await;
+        guard.sync_windows(session);
+        let browser = guard.browser.clone();
+        let Some(found) = guard.open.get_mut(session) else {
+            return error(404, "invalid session id", session);
+        };
+        let Some(window) = found.windows.get(&handle) else {
+            return error(404, "no such window", &handle);
+        };
+        let tab = window.tab.id();
+        found.current.clone_from(&handle);
+        found.current_frame = FrameId::MAIN;
+        (browser, tab)
     };
-    if !found.windows.contains_key(&handle) {
-        return error(404, "no such window", &handle);
+    match browser.activate_tab(tab).await {
+        Ok(()) => ok(Value::Null),
+        Err(_) => error(404, "no such window", &handle),
     }
-    found.current = handle;
-    found.current_frame = FrameId::MAIN;
-    ok(Value::Null)
 }
 
 // https://w3c.github.io/webdriver/#new-window
@@ -2937,15 +2929,34 @@ async fn new_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u
     if let Err(reply) = snapshot_top_level_checking_alert(sessions, session).await {
         return reply;
     }
-    let (browser, user_context) = {
+    let (browser, user_context, current) = {
         let mut guard = sessions.lock().await;
         guard.sync_windows(session);
         let Some(found) = guard.open.get(session) else {
             return error(404, "invalid session id", session);
         };
-        (guard.browser.clone(), found.user_context.clone())
+        let current = found.windows.get(&found.current);
+        (
+            guard.browser.clone(),
+            found.user_context.clone(),
+            current.map(|window| window.tab.id()),
+        )
     };
-    let tab = match crate::session::blank_window(&browser, user_context).await {
+    let placement = if kind == "window" {
+        TabPlacement::NewWindow
+    } else {
+        current
+            .and_then(|tab| browser.window_of(tab))
+            .map_or(TabPlacement::CurrentWindow, TabPlacement::Window)
+    };
+    // https://w3c.github.io/webdriver/#new-window — the new browsing context does not take focus.
+    let options = NewTabOptions {
+        user_context,
+        placement,
+        active: false,
+        index: None,
+    };
+    let tab = match crate::session::blank_window(&browser, options).await {
         Ok(tab) => tab,
         Err(err) => return error(500, "unknown error", &err),
     };

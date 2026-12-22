@@ -520,6 +520,66 @@ fn closing_a_window_announces_it() {
     assert_eq!(state["removed"], json!([others[0].clone()]), "{state}");
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/windows#method-create
+// https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onDetached
+#[test]
+fn a_created_window_is_new_and_closes_when_its_last_tab_moves_away() {
+    let mut fixture = Fixture::new("tinybrowser-extension-window-create");
+    let id = install_with(
+        &fixture,
+        surface_files(),
+        GrantedPermissions::new([Permission::Tabs], []),
+    );
+    fixture.spawn_daemon();
+    let _ = fixture.wait_json();
+    let mut client = fixture.connect();
+    let page = load_page(
+        &mut client,
+        &format!("chrome-extension://{id}/page.html"),
+        Duration::from_secs(10),
+    );
+    let state = evaluate(
+        &mut client,
+        &page,
+        r"(async () => {
+          const ids = async () => (await chrome.windows.getAll()).map(window => window.id);
+          const home = await chrome.windows.getCurrent();
+          const created = await chrome.windows.create({url: ['about:blank']});
+          const during = await ids();
+          const focused = (await chrome.windows.getLastFocused()).id;
+          const current = (await chrome.windows.getCurrent()).id;
+          const events = [];
+          const attached = new Promise(resolve => chrome.tabs.onAttached.addListener((tab, info) => {
+            events.push(['attached', tab, info.newWindowId, info.newPosition]);
+            resolve();
+          }));
+          chrome.tabs.onDetached.addListener((tab, info) => {
+            events.push(['detached', tab, info.oldWindowId, info.oldPosition]);
+          });
+          const tab = created.tabs[0].id;
+          const moved = await chrome.tabs.move(tab, {windowId: home.id, index: 0});
+          await attached;
+          return {
+            home: home.id, created: created.id, during, focused, current, tab, events,
+            movedWindow: moved.windowId, movedActive: moved.active, after: await ids(),
+          };
+        })()",
+    );
+    let (home, created, tab) = (&state["home"], &state["created"], &state["tab"]);
+    assert_ne!(home, created, "{state}");
+    assert_eq!(state["during"], json!([home, created]), "{state}");
+    assert_eq!(&state["focused"], created, "{state}");
+    assert_eq!(&state["current"], home, "{state}");
+    assert_eq!(
+        state["events"],
+        json!([["detached", tab, created, 0], ["attached", tab, home, 0]]),
+        "{state}"
+    );
+    assert_eq!(&state["movedWindow"], home, "{state}");
+    assert_eq!(state["movedActive"], json!(false), "{state}");
+    assert_eq!(state["after"], json!([home]), "{state}");
+}
+
 // https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle — the worker's top-level code runs before the browser records it as running, so the reply it awaits must still arrive.
 const WINDOW_CREATE_WORKER: &str = r"chrome.windows.create({url: ['about:blank', 'about:blank']})
   .then(reply => chrome.storage.local.set({windowProbe: {id: reply.id, tabs: reply.tabs.length}}))

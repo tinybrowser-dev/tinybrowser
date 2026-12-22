@@ -704,8 +704,6 @@ pub(crate) struct BidiState {
     pub(crate) realms: Arc<Mutex<realm::RealmRegistry>>,
     pub(crate) log_buffer: Arc<Mutex<VecDeque<BufferedLogEntry>>>,
     pub(crate) data_collectors: Arc<Mutex<HashMap<String, DataCollector>>>,
-    pub(crate) client_windows: SyncMutex<browser_mod::ClientWindows>,
-    pub(crate) client_window_transition: Mutex<()>,
     pub(crate) extension_sources: Arc<dyn crate::core::ExtensionSources>,
 }
 
@@ -930,15 +928,18 @@ fn lifecycle_task(
             match event {
                 BrowserLifecycleEvent::TabCreated {
                     tab,
+                    window,
                     user_context,
                     original_opener,
                     ..
                 } => {
                     state.attach_tab(tab, TabAttach::Created);
+                    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state — a tab that a page opens in front hides the page that opened it.
+                    state.browser.sync_page_states().await;
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextCreated
                     let root = blank_root();
                     let info = browsing_context::navigable_info(
-                        tab,
+                        (tab, window),
                         &user_context,
                         original_opener,
                         &root,
@@ -957,6 +958,7 @@ fn lifecycle_task(
                 }
                 BrowserLifecycleEvent::TabClosed {
                     tab,
+                    window,
                     user_context,
                     original_opener,
                     frames,
@@ -970,7 +972,6 @@ fn lifecycle_task(
                     )
                     .await;
                     realm::on_tab_closed(&state, tab, &user_context).await;
-                    state.client_windows.lock().remove(tab);
                     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
                     let fallback = blank_root();
                     let root = frames
@@ -978,7 +979,7 @@ fn lifecycle_task(
                         .find(|f| f.id == FrameId::MAIN)
                         .unwrap_or(&fallback);
                     let info = browsing_context::navigable_info(
-                        tab,
+                        (tab, window),
                         &user_context,
                         original_opener,
                         root,
@@ -996,7 +997,7 @@ fn lifecycle_task(
                     if let Some(cancel) = state.attached_tabs.lock().remove(&tab) {
                         let _ = cancel.send(());
                     }
-                    browser_mod::sync_page_focus(&state).await;
+                    state.browser.sync_page_states().await;
                 }
                 BrowserLifecycleEvent::RendererCrashed { .. }
                 | BrowserLifecycleEvent::RendererReloadedAfterCrash { .. } => {}
@@ -1103,8 +1104,6 @@ impl Connection {
             realms: Arc::new(Mutex::new(realm::RealmRegistry::default())),
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             data_collectors: Arc::new(Mutex::new(HashMap::new())),
-            client_windows: SyncMutex::new(browser_mod::ClientWindows::default()),
-            client_window_transition: Mutex::new(()),
             extension_sources,
         });
         state.attach_all_existing_tabs();
@@ -1604,6 +1603,10 @@ struct FrameLifecycle<'a> {
 
 // https://w3c.github.io/webdriver-bidi/#get-the-navigable-info
 async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) {
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed — a tab that closed already reported its whole frame tree.
+    let Some(window) = state.browser.window_of(info.tab_id) else {
+        return;
+    };
     let root = FrameInfo {
         id: info.frame,
         parent: Some(info.parent),
@@ -1618,7 +1621,7 @@ async fn emit_frame_lifecycle(state: &Arc<BidiState>, info: FrameLifecycle<'_>) 
         None => (&[][..], Some(0)),
     };
     let navigable = browsing_context::navigable_info(
-        info.tab_id,
+        (info.tab_id, window),
         info.user_context,
         None,
         &root,

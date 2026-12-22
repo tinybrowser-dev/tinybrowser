@@ -32,6 +32,7 @@ mod site;
 mod storage;
 mod unload;
 mod websocket;
+mod window;
 mod wire;
 
 use std::time::Duration;
@@ -48,7 +49,7 @@ pub use actor::{
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
-    ExtensionServiceWorker, ReseedRandomError, TabClose, TabCloseError,
+    ExtensionServiceWorker, NewTabOptions, ReseedRandomError, TabClose, TabCloseError,
 };
 pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{
@@ -127,4 +128,8 @@ pub use service_workers::{
     UpdateViaCache as ServiceWorkerUpdateViaCache, WorkerType as ServiceWorkerType,
 };
 pub use storage::{OriginStorage, StorageState};
+pub use window::{
+    SCREEN_SIZE, TabPlacement, Window, WindowBounds, WindowError, WindowId, WindowState,
+    WindowStateRequest,
+};
 pub use wire::RgbaFrame;

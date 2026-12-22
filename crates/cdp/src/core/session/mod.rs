@@ -2154,11 +2154,14 @@ impl Session {
                 if self.auto_attached_tabs.contains(&tab) {
                     continue;
                 }
-                if let Ok(handle) = self.browser.tab(tab) {
+                if let (Ok(handle), Some(window)) =
+                    (self.browser.tab(tab), self.browser.window_of(tab))
+                {
                     let user_context = handle.user_context().clone();
                     self.jobs
                         .push_back(EventJob::Lifecycle(BrowserLifecycleEvent::TabCreated {
                             tab,
+                            window,
                             user_context,
                             opener: None,
                             original_opener: None,

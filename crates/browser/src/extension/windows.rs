@@ -5,14 +5,14 @@ use ::extensions::{
     WindowCreateData, WindowState, WindowType, WindowUpdateInfo, WindowsApiCall, WindowsApiEvent,
 };
 
-use crate::actor::TabId;
-use crate::browser::{BrowserServices, TabRegistry};
+use crate::browser::{BrowserServices, NewTabOptions, TabRegistry};
 use crate::context::UserContextId;
 use crate::extension::{ExtensionApi, ExtensionApiReplyExt, ExtensionCaller};
+use crate::window::{TabPlacement, WindowId};
 
-use super::tabs::resolve_url;
+use super::tabs::{caller_window, no_current_window, no_window, resolve_url};
 
-// https://developer.chrome.com/docs/extensions/reference/api/windows — the embedder owns one window per user context and has no on-screen frame, so window ids come from the tab registry rather than a second map.
+// https://developer.chrome.com/docs/extensions/reference/api/windows
 pub(crate) struct WindowsService<'a> {
     pub(crate) registry: &'a TabRegistry,
     pub(crate) browser: &'a BrowserServices,
@@ -26,10 +26,14 @@ impl WindowsService<'_> {
                 window_id,
                 populate,
             } => self.get(caller, window_id, populate),
-            WindowsApiCall::GetCurrent { populate }
-            | WindowsApiCall::GetLastFocused { populate } => {
-                let context = self.caller_context(caller);
-                self.current(caller, &context, populate)
+            WindowsApiCall::GetCurrent { populate } => self.view(
+                caller,
+                caller_window(self.registry, self.browser, caller),
+                populate,
+            ),
+            WindowsApiCall::GetLastFocused { populate } => {
+                let window = self.registry.windows().last_focused();
+                self.view(caller, window, populate)
             }
             WindowsApiCall::GetAll {
                 populate,
@@ -43,28 +47,11 @@ impl WindowsService<'_> {
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#method-get
     fn get(&self, caller: &ExtensionCaller, window_id: i64, populate: bool) -> ExtensionApiReply {
-        let window_id = self.resolve_window(caller, window_id);
-        let Some(context) = self.registry.window_context(window_id) else {
+        let window = self.resolve_window(caller, window_id);
+        if window.is_some_and(|window| self.registry.windows().state(window).is_none()) {
             return no_window(window_id);
-        };
-        ExtensionApiReply::Value(
-            self.view(caller, window_id, &context, populate)
-                .to_structured(),
-        )
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-getCurrent — the current window holds the context the call came from, and a worker with no tab answers the default window.
-    fn current(
-        &self,
-        caller: &ExtensionCaller,
-        context: &UserContextId,
-        populate: bool,
-    ) -> ExtensionApiReply {
-        let window_id = self.registry.window_id(context);
-        ExtensionApiReply::Value(
-            self.view(caller, window_id, context, populate)
-                .to_structured(),
-        )
+        }
+        self.view(caller, window, populate)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#method-getAll — windowTypes defaults to normal and popup; there is no filter when the list is empty.
@@ -74,37 +61,31 @@ impl WindowsService<'_> {
         populate: bool,
         window_types: &[WindowType],
     ) -> ExtensionApiReply {
-        let focused = self.registry.window_id(&self.caller_context(caller));
-        let mut windows = Vec::new();
-        for window_id in self.registry.window_ids() {
-            let Some(context) = self.registry.window_context(window_id) else {
-                continue;
-            };
-            if !window_types.is_empty() && !window_types.contains(&WindowType::Normal) {
-                continue;
-            }
-            windows.push(
-                window_view(
-                    self.api,
-                    self.registry,
-                    caller.extension,
-                    window_id,
-                    &context,
-                    populate,
-                    window_id == focused,
-                )
-                .to_structured(),
-            );
-        }
+        let ids = if window_types.is_empty() || window_types.contains(&WindowType::Normal) {
+            self.registry.windows().ids()
+        } else {
+            Vec::new()
+        };
+        let windows = ids
+            .into_iter()
+            .filter_map(|id| window_view(self.api, self.registry, caller.extension, id, populate))
+            .map(|window| window.to_structured())
+            .collect();
         ExtensionApiReply::Value(StructuredValue::Array(windows))
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-create — the embedder has no independent windows, so the URLs open as tabs in the caller's window and that window is the result.
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-create — the URLs open as tabs of one new window in the user context of the caller.
     fn create(&self, caller: &ExtensionCaller, data: &WindowCreateData) -> ExtensionApiReply {
         if let Some(option) = unsupported_create_option(data) {
             return unsupported("create", option);
         }
-        let context = self.caller_context(caller);
+        let user_context = {
+            let window = caller_window(self.registry, self.browser, caller);
+            let windows = self.registry.windows();
+            window
+                .and_then(|window| windows.user_context(window))
+                .unwrap_or_else(UserContextId::default_context)
+        };
         let mut urls = Vec::with_capacity(data.url.len());
         for spec in &data.url {
             match resolve_url(caller.extension, spec) {
@@ -122,8 +103,15 @@ impl WindowsService<'_> {
         let assignment = caller.assignment;
         let request_id = self.api.next_id();
         rt::spawn(async move {
-            for (index, url) in urls.into_iter().enumerate() {
-                let handle = match browser.create_tab_at(&context, index == 0, None).await {
+            let mut window = None;
+            for url in urls {
+                let options = NewTabOptions {
+                    user_context: user_context.clone(),
+                    placement: window.map_or(TabPlacement::NewWindow, TabPlacement::Window),
+                    active: window.is_none(),
+                    index: None,
+                };
+                let handle = match browser.create_tab_with(options).await {
                     Ok(handle) => handle,
                     Err(error) => {
                         let reply = ExtensionApiReply::error(error.to_string());
@@ -131,6 +119,7 @@ impl WindowsService<'_> {
                         return;
                     }
                 };
+                window = registry.windows().window_of(handle.id());
                 // https://developer.chrome.com/docs/extensions/reference/api/windows#method-create — the reply describes a loading window, so each navigation continues after it is sent.
                 if let Err(error) = registry.begin_navigation(handle.id(), &url) {
                     logging::debug!(target: "browser::extension", "window tab closed before it loaded: {error}");
@@ -140,11 +129,11 @@ impl WindowsService<'_> {
                     let _ = handle.goto(&url).await;
                 });
             }
-            let window_id = registry.window_id(&context);
-            let reply = ExtensionApiReply::Value(
-                window_view(&api, &registry, extension, window_id, &context, true, true)
-                    .to_structured(),
-            );
+            let reply = window
+                .and_then(|window| window_view(&api, &registry, extension, window, true))
+                .map_or_else(no_current_window, |window| {
+                    ExtensionApiReply::Value(window.to_structured())
+                });
             api.respond(extension, assignment, request_id, reply);
         });
         ExtensionApiReply::Pending(request_id)
@@ -160,43 +149,31 @@ impl WindowsService<'_> {
         if let Some(option) = unsupported_update_option(info) {
             return unsupported("update", option);
         }
-        let window_id = self.resolve_window(caller, window_id);
-        let Some(context) = self.registry.window_context(window_id) else {
+        let window = self.resolve_window(caller, window_id);
+        let selected = window.and_then(|window| self.registry.windows().selected_tab(window));
+        let (Some(window), Some(tab)) = (window, selected) else {
             return no_window(window_id);
         };
-        if info.focused == Some(true)
-            && let Some(tab) = self
-                .registry
-                .active_tab(&context)
-                .or_else(|| first_tab(self.registry, window_id))
-            && let Err(error) = self.registry.set_active(tab)
-        {
-            return ExtensionApiReply::error(error.to_string());
-        }
-        // https://developer.chrome.com/docs/extensions/reference/api/windows#event-onFocusChanged — the embedder has one window per user context, so focusing a window focuses the browser.
         if info.focused == Some(true) {
-            let event = ExtensionApiEvent::Windows(WindowsApiEvent::FocusChanged { window_id });
+            if let Err(error) = self.registry.set_active(tab) {
+                return ExtensionApiReply::error(error.to_string());
+            }
+            // https://developer.chrome.com/docs/extensions/reference/api/windows#event-onFocusChanged
+            let event = ExtensionApiEvent::Windows(WindowsApiEvent::FocusChanged {
+                window_id: window.to_wire(),
+            });
             let _ = self.api.broadcast(caller.extension, None, &event);
         }
-        ExtensionApiReply::Value(
-            self.view(caller, window_id, &context, false)
-                .to_structured(),
-        )
+        self.view(caller, Some(window), false)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#method-remove — closing a window closes every tab it holds.
     fn remove(&self, caller: &ExtensionCaller, window_id: i64) -> ExtensionApiReply {
-        let window_id = self.resolve_window(caller, window_id);
-        if self.registry.window_context(window_id).is_none() {
+        let window = self.resolve_window(caller, window_id);
+        let tabs = window.map_or_else(Vec::new, |window| self.registry.windows().tabs(window));
+        let (Some(window), false) = (window, tabs.is_empty()) else {
             return no_window(window_id);
-        }
-        let tabs: Vec<TabId> = self
-            .registry
-            .snapshots()
-            .into_iter()
-            .filter(|snapshot| snapshot.window_id == window_id)
-            .map(|snapshot| snapshot.id)
-            .collect();
+        };
         let extension = caller.extension;
         let browser = self.browser.clone();
         let registry = self.registry.clone();
@@ -211,11 +188,11 @@ impl WindowsService<'_> {
                     break;
                 }
             }
-            if matches!(reply, ExtensionApiReply::Value(_))
-                && registry.remove_window(window_id).is_some()
-            {
+            if registry.windows().state(window).is_none() {
                 // https://developer.chrome.com/docs/extensions/reference/api/windows#event-onRemoved — a removed window fires the event once with its id.
-                let event = ExtensionApiEvent::Windows(WindowsApiEvent::Removed { window_id });
+                let event = ExtensionApiEvent::Windows(WindowsApiEvent::Removed {
+                    window_id: window.to_wire(),
+                });
                 let _ = api.broadcast(extension, None, &event);
             }
             api.respond(extension, assignment, request_id, reply);
@@ -226,38 +203,24 @@ impl WindowsService<'_> {
     fn view(
         &self,
         caller: &ExtensionCaller,
-        window_id: i64,
-        context: &UserContextId,
+        window: Option<WindowId>,
         populate: bool,
-    ) -> Window {
-        let focused = self.registry.window_id(&self.caller_context(caller)) == window_id;
-        window_view(
-            self.api,
-            self.registry,
-            caller.extension,
-            window_id,
-            context,
-            populate,
-            focused,
-        )
-    }
-
-    fn caller_context(&self, caller: &ExtensionCaller) -> UserContextId {
-        caller.tab.map_or_else(
-            || self.registry.last_focused_context(),
-            |tab| {
-                let tab = self.browser.extension_popup_tied_tab(tab).unwrap_or(tab);
-                self.registry.user_context(tab)
-            },
-        )
+    ) -> ExtensionApiReply {
+        window
+            .and_then(|window| {
+                window_view(self.api, self.registry, caller.extension, window, populate)
+            })
+            .map_or_else(no_current_window, |window| {
+                ExtensionApiReply::Value(window.to_structured())
+            })
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#property-WINDOW_ID_CURRENT — the renderer cannot know the caller's window, so the browser resolves it here for every method.
-    fn resolve_window(&self, caller: &ExtensionCaller, window_id: i64) -> i64 {
+    fn resolve_window(&self, caller: &ExtensionCaller, window_id: i64) -> Option<WindowId> {
         if window_id == -2 {
-            self.registry.window_id(&self.caller_context(caller))
+            caller_window(self.registry, self.browser, caller)
         } else {
-            window_id
+            Some(WindowId::from_wire(window_id))
         }
     }
 }
@@ -267,36 +230,39 @@ fn window_view(
     api: &ExtensionApi,
     registry: &TabRegistry,
     extension: ExtensionId,
-    window_id: i64,
-    context: &UserContextId,
+    id: WindowId,
     populate: bool,
-    focused: bool,
-) -> Window {
+) -> Option<Window> {
+    let (state, user_context, focused) = {
+        let windows = registry.windows();
+        (
+            windows.state(id)?,
+            windows.user_context(id)?,
+            windows.focused() == Some(id),
+        )
+    };
     let tabs: Option<Vec<Tab>> = populate.then(|| {
         registry
             .snapshots()
             .into_iter()
-            .filter(|snapshot| snapshot.window_id == window_id)
+            .filter(|snapshot| snapshot.window_id == id.to_wire())
             .map(|snapshot| api.tab_snapshot_view(extension, &snapshot))
             .collect()
     });
-    Window {
-        id: window_id,
+    Some(Window {
+        id: id.to_wire(),
         focused,
-        incognito: !context.is_default(),
+        incognito: !user_context.is_default(),
         kind: WindowType::Normal,
-        state: WindowState::Normal,
+        state: match state {
+            crate::window::WindowState::Fullscreen => WindowState::Fullscreen,
+            crate::window::WindowState::Maximized => WindowState::Maximized,
+            crate::window::WindowState::Minimized => WindowState::Minimized,
+            crate::window::WindowState::Normal => WindowState::Normal,
+        },
         always_on_top: false,
         tabs,
-    }
-}
-
-fn first_tab(registry: &TabRegistry, window_id: i64) -> Option<TabId> {
-    registry
-        .snapshots()
-        .into_iter()
-        .find(|snapshot| snapshot.window_id == window_id)
-        .map(|snapshot| snapshot.id)
+    })
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/windows#method-create — every option is either answered by the embedder or rejected by name.
@@ -363,8 +329,4 @@ fn unsupported(method: &str, option: &str) -> ExtensionApiReply {
     ExtensionApiReply::error(format!(
         "chrome.windows.{method} does not support the {option} option in tinybrowser; the embedder has no on-screen window."
     ))
-}
-
-fn no_window(window_id: i64) -> ExtensionApiReply {
-    ExtensionApiReply::error(format!("No window with id: {window_id}."))
 }

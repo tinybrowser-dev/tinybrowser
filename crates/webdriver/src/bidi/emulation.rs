@@ -144,6 +144,7 @@ fn user_context_error(error: browser::BrowserError, user_context: &UserContextId
             BidiError::unsupported_operation(error.to_string())
         }
         browser::BrowserError::UnknownTab
+        | browser::BrowserError::UnknownWindow
         | browser::BrowserError::InvalidOrigin
         | browser::BrowserError::InvalidStorageState
         | browser::BrowserError::PersistFailed

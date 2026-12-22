@@ -36,6 +36,7 @@ use crate::network::{
 use crate::prompt::{PromptBehavior, PromptBroker};
 use crate::site::Site;
 use crate::unload::UnloadPermit;
+use crate::window::TabSlot;
 
 const EVENT_SUBSCRIBER_CAPACITY: usize = 256;
 const COMMAND_CAPACITY: usize = 256;
@@ -398,11 +399,6 @@ enum Command {
         reply: ReplySender<()>,
     },
     Emulate(EmulationCommand),
-    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
-    SetPageState {
-        state: renderer::PageState,
-        reply: ReplySender<()>,
-    },
     Identity {
         reply: ReplySender<net::ValidIdentity>,
     },
@@ -740,12 +736,18 @@ impl EvaluateCommand {
 
 type ReplySender<T> = oneshot::Sender<Result<T, TabError>>;
 
+#[derive(Clone, Copy, Debug)]
+enum TabNotice {
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    PageState(renderer::PageState),
+}
+
 struct BrowserToTab;
 
 impl exchange::Direction for BrowserToTab {
     type Call = Command;
     type Reply = Infallible;
-    type Notice = Infallible;
+    type Notice = TabNotice;
 }
 
 struct TabToBrowser;
@@ -1232,9 +1234,15 @@ impl TabHandle {
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
-    pub async fn set_page_state(&self, state: renderer::PageState) -> Result<(), TabError> {
-        self.ask(|reply| Command::SetPageState { state, reply })
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#pause — a page that a prompt pauses learns its state after the prompt closes, so the browser does not wait for it.
+    pub(crate) async fn notify_page_state(
+        &self,
+        state: renderer::PageState,
+    ) -> Result<(), TabError> {
+        self.client
+            .notify(TabNotice::PageState(state), Queue::Data)
             .await
+            .map_err(|_| TabError::ActorStopped)
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
@@ -1766,9 +1774,8 @@ impl Navigation {
 }
 
 pub(crate) struct NewTab {
-    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-create
-    pub(crate) active: bool,
-    pub(crate) index: Option<i64>,
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — a hidden document has no window.
+    pub(crate) slot: Option<TabSlot>,
     pub(crate) user_context: UserContextId,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-name
     pub(crate) name: Option<renderer::ContextName>,
@@ -1788,15 +1795,12 @@ pub(crate) struct NewTab {
     pub(crate) time_zone: Option<renderer::TimeZone>,
     // https://wicg.github.io/private-network-access/#integration-with-html
     pub(crate) initial_space: net::AddressSpace,
-    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an offscreen document is owned by the browser and is not a tab the user or automation can see.
-    pub(crate) hidden: bool,
 }
 
 impl NewTab {
-    pub(crate) fn browser_created(user_context: UserContextId) -> Self {
+    pub(crate) fn browser_created(user_context: UserContextId, slot: Option<TabSlot>) -> Self {
         Self {
-            active: true,
-            index: None,
+            slot,
             user_context,
             name: None,
             opener: None,
@@ -1808,7 +1812,6 @@ impl NewTab {
             time_zone: None,
             // https://wicg.github.io/private-network-access/#integration-with-html
             initial_space: net::AddressSpace::Public,
-            hidden: false,
         }
     }
 }
@@ -4525,7 +4528,7 @@ impl Drop for Tab {
 }
 
 enum Wake {
-    Command(Option<ServerInput<Command, Infallible>>),
+    Command(Option<ServerInput<Command, TabNotice>>),
     Navigation(Box<Option<(u64, Result<NavOutcome, DialFailure>)>>),
     Renderer(Option<RendererWake>),
     Delivery(Option<RemoteWindowMessage>),
@@ -4590,7 +4593,13 @@ async fn coordinator_loop(
             }
             Wake::Command(Some(ServerInput::RequestChunk | ServerInput::RequestEnd))
             | Wake::WaiterDeadline => {}
-            Wake::Command(Some(ServerInput::Notify(_)) | None) => break,
+            Wake::Command(Some(ServerInput::Notify(TabNotice::PageState(state)))) => {
+                if let Err(error) = set_page_state(&mut tab, state).await {
+                    logging::debug!(target: "browser::window", "tab {} did not learn its page state: {error}", tab.id);
+                }
+                drain_renderer_events(&mut tab, &server, &mut waiters).await;
+            }
+            Wake::Command(None) => break,
             Wake::Navigation(boxed) => {
                 if let Some((epoch, result)) = *boxed {
                     Box::pin(tab.handle_navigation(epoch, result)).await;
@@ -4769,7 +4778,7 @@ impl Command {
             },
             Execute, AddInitScript, MountInitScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
-            SetPageState, SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom,
+            SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom,
             Screenshot, Render,
             DocumentGeneration, RunUntilLoadTimeout, RunUntilJsTrue, AdoptRenderer
         )
@@ -4833,9 +4842,6 @@ impl Command {
                 reply,
             } => answer(reply, set_viewport(tab, frame, viewport).await),
             Command::Emulate(emulate) => emulate.serve(tab).await,
-            Command::SetPageState { state, reply } => {
-                answer(reply, set_page_state(tab, state).await);
-            }
             Command::Identity { reply } => answer(reply, Ok(tab.network.identity())),
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));

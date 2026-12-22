@@ -23,6 +23,7 @@ use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
 use crate::site::Site;
 use crate::storage::SessionStorage;
+use crate::window::WindowId;
 use crate::wire::{
     BodyChunk, BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall,
     NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply,
@@ -3181,16 +3182,26 @@ impl ServiceContext {
         caller: &ExtensionCaller,
         window_id: Option<i64>,
     ) -> ExtensionApiReply {
-        let context = match window_id {
-            Some(window_id) => match self.tabs.window_context(window_id) {
-                Some(context) => context,
-                None => {
-                    return ExtensionApiReply::error(format!("No window with id: {window_id}."));
+        let tab = {
+            let windows = self.tabs.windows();
+            let window = match window_id {
+                Some(window_id) => {
+                    let window = WindowId::from_wire(window_id);
+                    if windows.state(window).is_none() {
+                        return ExtensionApiReply::error(format!(
+                            "No window with id: {window_id}."
+                        ));
+                    }
+                    Some(window)
                 }
-            },
-            None => caller.tab.map_or_default(|tab| self.tabs.user_context(tab)),
+                None => caller
+                    .tab
+                    .and_then(|tab| windows.window_of(tab))
+                    .or_else(|| windows.last_focused()),
+            };
+            window.and_then(|window| windows.selected_tab(window))
         };
-        let Some(tab) = self.tabs.active_tab(&context) else {
+        let Some(tab) = tab else {
             return ExtensionApiReply::error("Could not find an active browser window.");
         };
         if self

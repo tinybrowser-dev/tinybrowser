@@ -16,6 +16,9 @@ use crate::frames::FrameInfo;
 use crate::intercept::NetworkBroker;
 use crate::manager::{BrowsingContextGroupId, RendererProcessManager};
 use crate::prompt::PromptBroker;
+use crate::window::{
+    PlacementError, RemovedTab, TabPlacement, TabPosition, TabSlot, WindowId, Windows,
+};
 
 use super::{BrowserError, BrowserLifecycleEvent, Command, LifecycleNotifier, OpenWindowOptions};
 
@@ -44,7 +47,6 @@ struct TabRecord {
     user_context: UserContextId,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
     group: BrowsingContextGroupId,
-    hidden: bool,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
     // https://w3c.github.io/webdriver-bidi/#original-opener
@@ -54,9 +56,6 @@ struct TabRecord {
     script_created: bool,
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
     time_zone: Option<renderer::TimeZone>,
-    created: u64,
-    // https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab — the position of the tab in its window.
-    index: i64,
     title: String,
     status: TabStatus,
     pending_url: Option<String>,
@@ -67,18 +66,11 @@ struct TabRecord {
 }
 
 impl TabRecord {
-    fn new(
-        user_context: UserContextId,
-        group: BrowsingContextGroupId,
-        hidden: bool,
-        created: u64,
-        index: i64,
-    ) -> Self {
+    fn new(user_context: UserContextId, group: BrowsingContextGroupId) -> Self {
         Self {
             task: None,
             user_context,
             group,
-            hidden,
             opener: None,
             opener_frame: None,
             original_opener: None,
@@ -86,8 +78,6 @@ impl TabRecord {
             frames: crate::frames::FrameTree::default(),
             script_created: false,
             time_zone: None,
-            created,
-            index,
             title: String::new(),
             status: TabStatus::Complete,
             pending_url: None,
@@ -149,15 +139,18 @@ pub(crate) enum TabChange {
     Activated {
         tab: TabSnapshot,
     },
+    Detached {
+        tab_id: TabId,
+        old_window_id: i64,
+        old_position: i64,
+    },
+    Attached {
+        tab_id: TabId,
+        new_window_id: i64,
+        new_position: i64,
+    },
 }
 
-#[derive(Default)]
-struct WindowMap {
-    ids: HashMap<UserContextId, i64>,
-    next: i64,
-}
-
-// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query — one window per user context, and the newest tab of a window is its active tab.
 const TAB_CHANGE_CAPACITY: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,13 +191,9 @@ fn record_mut(
     records.get_mut(&id).ok_or(RegistryError::UnknownTab(id))
 }
 
-fn index_locked(records: &HashMap<TabId, TabRecord>, id: TabId) -> i64 {
-    records.get(&id).map_or(0, |record| record.index)
-}
-
 #[derive(Clone)]
 struct TabRecordView {
-    window_context: UserContextId,
+    user_context: UserContextId,
     opener: Option<TabId>,
     title: String,
     status: TabStatus,
@@ -218,7 +207,7 @@ struct TabRecordView {
 
 fn record_view(record: &TabRecord) -> TabRecordView {
     TabRecordView {
-        window_context: record.user_context.clone(),
+        user_context: record.user_context.clone(),
         opener: record.opener,
         title: record.title.clone(),
         status: record.status,
@@ -231,17 +220,12 @@ fn record_view(record: &TabRecord) -> TabRecordView {
     }
 }
 
-fn record_snapshot(
-    id: TabId,
-    view: TabRecordView,
-    index: i64,
-    window_id: i64,
-    active: bool,
-) -> TabSnapshot {
+fn record_snapshot(id: TabId, view: TabRecordView, position: TabPosition) -> TabSnapshot {
+    let active = position.selected;
     TabSnapshot {
         id,
-        index,
-        window_id,
+        index: position.index,
+        window_id: position.window.to_wire(),
         opener_tab_id: view.opener.map(TabId::to_wire),
         active,
         highlighted: active,
@@ -253,7 +237,7 @@ fn record_snapshot(
         auto_discardable: view.auto_discardable,
         group_id: view.group_id,
         status: view.status,
-        incognito: !view.window_context.is_default(),
+        incognito: !view.user_context.is_default(),
         url: view.url,
         pending_url: view.pending_url,
         title: view.title,
@@ -310,12 +294,8 @@ pub(crate) struct HostedFrame {
 #[derive(Clone)]
 pub(crate) struct TabRegistry {
     records: Arc<SyncMutex<HashMap<TabId, TabRecord>>>,
-    windows: Arc<SyncMutex<WindowMap>>,
-    active: Arc<SyncMutex<HashMap<UserContextId, TabId>>>,
-    // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window — a caller without a window of its own, such as a service worker, acts on the last focused window.
-    last_focused: Arc<SyncMutex<Option<UserContextId>>>,
+    windows: Arc<SyncMutex<Windows>>,
     changes: broadcast::Sender<TabChange>,
-    next_created: Arc<std::sync::atomic::AtomicU64>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — group 0 is never assigned, so a missing record can never collide with a live group.
     next_group: Arc<std::sync::atomic::AtomicU64>,
     // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
@@ -324,19 +304,11 @@ pub(crate) struct TabRegistry {
 
 impl TabRegistry {
     pub(crate) fn new() -> Self {
-        let mut windows = WindowMap {
-            ids: HashMap::new(),
-            next: 2,
-        };
-        windows.ids.insert(UserContextId::default_context(), 1);
         let (changes, _) = broadcast::channel(TAB_CHANGE_CAPACITY);
         Self {
             records: Arc::new(SyncMutex::new(HashMap::new())),
-            windows: Arc::new(SyncMutex::new(windows)),
-            active: Arc::new(SyncMutex::new(HashMap::new())),
-            last_focused: Arc::new(SyncMutex::new(None)),
+            windows: Arc::new(SyncMutex::new(Windows::new())),
             changes,
-            next_created: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             next_group: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             // https://developer.chrome.com/docs/extensions/reference/api/offscreen — an extension owns at most one offscreen document, and it is a hidden tab.
             offscreen: Arc::new(SyncMutex::new(std::collections::BTreeMap::new())),
@@ -351,44 +323,15 @@ impl TabRegistry {
         let _ = self.changes.send(change);
     }
 
-    pub(crate) fn window_id(&self, context: &UserContextId) -> i64 {
-        let mut windows = self.windows.lock();
-        if let Some(id) = windows.ids.get(context) {
-            return *id;
-        }
-        let id = windows.next;
-        windows.next += 1;
-        windows.ids.insert(context.clone(), id);
-        id
+    // https://developer.chrome.com/docs/extensions/reference/api/windows#type-Window — every read and every change of the browser's windows holds this one lock.
+    pub(crate) fn windows(&self) -> MutexGuard<'_, Windows> {
+        self.windows.lock()
     }
 
-    pub(crate) fn window_context(&self, window_id: i64) -> Option<UserContextId> {
-        self.windows
-            .lock()
-            .ids
-            .iter()
-            .find(|(_, id)| **id == window_id)
-            .map(|(context, _)| context.clone())
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-remove — a removed window is forgotten, and asking for its context again allocates a fresh id.
-    pub(crate) fn remove_window(&self, window_id: i64) -> Option<UserContextId> {
-        let mut windows = self.windows.lock();
-        let context = windows
-            .ids
-            .iter()
-            .find(|(_, id)| **id == window_id)
-            .map(|(context, _)| context.clone())?;
-        windows.ids.remove(&context);
-        Some(context)
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/windows#method-getAll — the window map is the single source of window ids, and a context keeps its id for its lifetime.
-    pub(crate) fn window_ids(&self) -> Vec<i64> {
-        let windows = self.windows.lock();
-        let mut ids: Vec<i64> = windows.ids.values().copied().collect();
-        ids.sort_unstable();
-        ids
+    pub(crate) fn placement_beside(&self, tab: TabId) -> TabPlacement {
+        self.windows()
+            .window_of(tab)
+            .map_or(TabPlacement::CurrentWindow, TabPlacement::Window)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-group — group membership is a tab property, so the registry records it with the tab.
@@ -399,17 +342,17 @@ impl TabRegistry {
     ) -> Result<Vec<TabSnapshot>, RegistryError> {
         let mut snapshots = Vec::with_capacity(ids.len());
         for id in ids {
-            let (index, context, view) = {
+            let view = {
                 let mut records = self.lock();
                 let record = live_record_mut(&mut records, *id)?;
                 record.group_id = group_id;
-                let view = record_view(record);
-                let context = record.user_context.clone();
-                (index_locked(&records, *id), context, view)
+                record_view(record)
             };
-            let window_id = self.window_id(&context);
-            let active = self.active_tab(&context) == Some(*id);
-            let snapshot = record_snapshot(*id, view, index, window_id, active);
+            let position = self
+                .windows()
+                .position(*id)
+                .ok_or(RegistryError::UnknownTab(*id))?;
+            let snapshot = record_snapshot(*id, view, position);
             self.publish(TabChange::Updated {
                 tab: snapshot.clone(),
                 change: TabChangeInfo {
@@ -431,85 +374,41 @@ impl TabRegistry {
             .collect()
     }
 
-    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move — this browser has one window per user context, so a move only ever reorders the tab strip.
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move
     pub(crate) fn move_tabs(
         &self,
         ids: &[TabId],
-        window_id: i64,
+        window: WindowId,
         index: i64,
-    ) -> Result<Vec<TabSnapshot>, RegistryError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let context = self
-            .window_context(window_id)
-            .ok_or(RegistryError::UnknownTab(ids[0]))?;
-        let mut records = self.lock();
-        for id in ids {
-            let record = records.get(id).ok_or(RegistryError::UnknownTab(*id))?;
-            if record.user_context != context {
-                return Err(RegistryError::UnknownTab(*id));
+    ) -> Result<Vec<TabSnapshot>, PlacementError> {
+        let transfers = self.windows().move_tabs(window, ids, index)?;
+        let snapshots: Vec<TabSnapshot> = ids.iter().filter_map(|id| self.snapshot(*id)).collect();
+        for transfer in transfers {
+            self.publish(TabChange::Detached {
+                tab_id: transfer.tab,
+                old_window_id: transfer.from.window.to_wire(),
+                old_position: transfer.from.index,
+            });
+            if let Some(moved) = snapshots.iter().find(|tab| tab.id == transfer.tab) {
+                self.publish(TabChange::Attached {
+                    tab_id: moved.id,
+                    new_window_id: moved.window_id,
+                    new_position: moved.index,
+                });
+            }
+            if let Some(selected) = transfer.newly_selected {
+                self.announce_active(selected);
             }
         }
-        let mut ordered: Vec<TabId> = records
-            .iter()
-            .filter(|(_, record)| record.is_live() && record.user_context == context)
-            .map(|(id, _)| *id)
-            .collect();
-        ordered.sort_by_key(|id| records.get(id).map_or(i64::MAX, |record| record.index));
-        ordered.retain(|id| !ids.contains(id));
-        // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-move — a negative index means the end of the strip.
-        let position = if index < 0 {
-            ordered.len()
-        } else {
-            usize::try_from(index)
-                .unwrap_or(usize::MAX)
-                .min(ordered.len())
-        };
-        ordered.splice(position..position, ids.iter().copied());
-        for (position, id) in (0_i64..).zip(&ordered) {
-            if let Some(record) = records.get_mut(id) {
-                record.index = position;
-            }
-        }
-        drop(records);
-        Ok(ids
-            .iter()
-            .filter_map(|id| self.snapshot(*id))
-            .collect::<Vec<_>>())
-    }
-
-    pub(crate) fn active_tab(&self, context: &UserContextId) -> Option<TabId> {
-        self.active.lock().get(context).copied()
+        Ok(snapshots)
     }
 
     pub(crate) fn set_active(&self, id: TabId) -> Result<(), RegistryError> {
-        let context = {
-            let mut records = self.lock();
-            live_record_mut(&mut records, id)?.user_context.clone()
-        };
-        self.activate(context, id);
-        Ok(())
-    }
-
-    fn activate(&self, context: UserContextId, id: TabId) {
-        if self.mark_active(context, id) != Some(id) {
+        live_record_mut(&mut self.lock(), id)?;
+        if self.windows().select(id) {
             self.announce_active(id);
         }
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onCreated — a tab created active is reported active before its onActivated event follows.
-    fn mark_active(&self, context: UserContextId, id: TabId) -> Option<TabId> {
-        self.last_focused.lock().replace(context.clone());
-        self.active.lock().insert(context, id)
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window — the window of the most recently activated tab, or the default window once that one is gone.
-    pub(crate) fn last_focused_context(&self) -> UserContextId {
-        let last = self.last_focused.lock().clone();
-        let windows = self.windows.lock();
-        last.filter(|context| windows.ids.contains_key(context))
-            .unwrap_or_else(UserContextId::default_context)
+        Ok(())
     }
 
     pub(crate) fn announce_active(&self, id: TabId) {
@@ -519,31 +418,17 @@ impl TabRegistry {
     }
 
     pub(crate) fn snapshot(&self, id: TabId) -> Option<TabSnapshot> {
-        let (view, index, context) = {
-            let records = self.lock();
-            let record = records
-                .get(&id)
-                .filter(|record| record.is_live() && !record.hidden)?;
-            let view = record_view(record);
-            let context = record.user_context.clone();
-            (view, index_locked(&records, id), context)
-        };
-        let window_id = self.window_id(&context);
-        let active = self.active_tab(&context) == Some(id);
-        Some(record_snapshot(id, view, index, window_id, active))
+        let view = record_view(self.lock().get(&id).filter(|record| record.is_live())?);
+        let position = self.windows().position(id)?;
+        Some(record_snapshot(id, view, position))
     }
 
     pub(crate) fn snapshots(&self) -> Vec<TabSnapshot> {
-        let ids: Vec<TabId> = {
-            let records = self.lock();
-            records
-                .iter()
-                .filter(|(_, record)| record.is_live() && !record.hidden)
-                .map(|(id, _)| *id)
-                .collect()
-        };
-        let mut snapshots: Vec<TabSnapshot> =
-            ids.into_iter().filter_map(|id| self.snapshot(id)).collect();
+        let mut snapshots: Vec<TabSnapshot> = self
+            .ids()
+            .into_iter()
+            .filter_map(|id| self.snapshot(id))
+            .collect();
         snapshots.sort_by_key(|snapshot| (snapshot.window_id, snapshot.index));
         snapshots
     }
@@ -556,28 +441,14 @@ impl TabRegistry {
         Some(snapshot)
     }
 
-    pub(crate) fn tab_removed(&self, id: TabId, window_id: i64) {
+    pub(crate) fn tab_removed(&self, id: TabId, removed: RemovedTab) {
         self.publish(TabChange::Removed {
             tab_id: id,
-            window_id,
-            is_window_closing: false,
+            window_id: removed.window.to_wire(),
+            is_window_closing: removed.window_closed,
         });
-    }
-
-    pub(crate) fn activate_after_removal(&self, context: &UserContextId) {
-        if self.active_tab(context).is_some() {
-            return;
-        }
-        let next = {
-            let records = self.lock();
-            records
-                .iter()
-                .filter(|(_, record)| record.is_live() && record.user_context == *context)
-                .max_by_key(|(_, record)| record.created)
-                .map(|(id, _)| *id)
-        };
-        if let Some(id) = next {
-            self.activate(context.clone(), id);
+        if let Some(selected) = removed.newly_selected {
+            self.announce_active(selected);
         }
     }
 
@@ -586,19 +457,15 @@ impl TabRegistry {
         id: TabId,
         mutate: impl FnOnce(&mut TabRecord) -> Result<Option<TabChangeInfo>, RegistryError>,
     ) -> Result<(), RegistryError> {
-        let (index, context, view, change) = {
+        let (view, change) = {
             let mut records = self.lock();
             let record = live_record_mut(&mut records, id)?;
             let Some(change) = mutate(record)? else {
                 return Ok(());
             };
-            let view = record_view(record);
-            let context = record.user_context.clone();
-            let index = index_locked(&records, id);
-            (index, context, view, change)
+            (record_view(record), change)
         };
-        let tab = self.snapshot_with(id, index, &context, view);
-        self.publish(TabChange::Updated { tab, change });
+        self.publish_update(id, view, change);
         Ok(())
     }
 
@@ -686,35 +553,29 @@ impl TabRegistry {
         })
     }
 
-    fn snapshot_with(
-        &self,
-        id: TabId,
-        index: i64,
-        context: &UserContextId,
-        view: TabRecordView,
-    ) -> TabSnapshot {
-        let window_id = self.window_id(context);
-        let active = self.active_tab(context) == Some(id);
-        record_snapshot(id, view, index, window_id, active)
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — a hidden document has no window, so it is no tab an extension can see.
+    fn publish_update(&self, id: TabId, view: TabRecordView, change: TabChangeInfo) {
+        let Some(position) = self.windows().position(id) else {
+            return;
+        };
+        let tab = record_snapshot(id, view, position);
+        self.publish(TabChange::Updated { tab, change });
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onUpdated — a tab that is not live yet has no observers; onCreated carries its URL.
     fn publish_url_change(&self, id: TabId) {
-        let (index, context, view) = {
+        let view = {
             let records = self.lock();
             let Some(record) = records.get(&id).filter(|record| record.is_live()) else {
                 return;
             };
-            let view = record_view(record);
-            let context = record.user_context.clone();
-            (index_locked(&records, id), context, view)
+            record_view(record)
         };
         let change = TabChangeInfo {
             url: Some(view.url.clone()),
             ..TabChangeInfo::default()
         };
-        let tab = self.snapshot_with(id, index, &context, view);
-        self.publish(TabChange::Updated { tab, change });
+        self.publish_update(id, view, change);
     }
 
     pub(crate) fn offscreen_tab(&self, extension: ::extensions::ExtensionId) -> Option<TabId> {
@@ -838,7 +699,16 @@ impl TabRegistry {
 
     #[cfg(test)]
     pub(crate) fn add_fixture(&self, id: TabId) {
-        self.create(id, UserContextId::default_context(), None, false);
+        self.create(
+            id,
+            UserContextId::default_context(),
+            Some(TabSlot {
+                placement: TabPlacement::CurrentWindow,
+                active: true,
+                index: None,
+            }),
+        )
+        .expect("the current window accepts a fixture tab");
         self.attach(id, TabTask::fixture(id))
             .expect("a fixture tab is registered");
     }
@@ -1147,40 +1017,23 @@ impl TabRegistry {
             })
     }
 
-    fn create(&self, tab: TabId, user_context: UserContextId, index: Option<i64>, hidden: bool) {
-        let created = self
-            .next_created
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut records = self.lock();
-        let mut order: Vec<(TabId, i64)> = records
-            .iter()
-            .filter(|(_, record)| {
-                record.is_live() && !record.hidden && record.user_context == user_context
-            })
-            .map(|(id, record)| (*id, record.index))
-            .collect();
-        order.sort_by_key(|(_, index)| *index);
-        let requested = index.filter(|index| *index >= 0);
-        let mut position = 0;
-        for (slot, (id, current)) in (0_i64..).zip(&order) {
-            if requested.is_some_and(|requested| slot >= requested) {
-                if let Some(record) = records.get_mut(id) {
-                    record.index = current.saturating_add(1);
-                }
-            } else {
-                position = slot + 1;
-            }
+    fn create(
+        &self,
+        tab: TabId,
+        user_context: UserContextId,
+        slot: Option<TabSlot>,
+    ) -> Result<(), PlacementError> {
+        if let Some(slot) = slot {
+            self.windows().insert_tab(&user_context, slot, tab)?;
         }
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — a traversable created without an opener starts a new browsing context group; an auxiliary popup joins its opener's group in `join_browsing_context_group`.
         let group = BrowsingContextGroupId::new(
             self.next_group
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
-        let previous = records.insert(
-            tab,
-            TabRecord::new(user_context, group, hidden, created, position),
-        );
+        let previous = self.lock().insert(tab, TabRecord::new(user_context, group));
         debug_assert!(previous.is_none(), "tab {tab} is registered twice");
+        Ok(())
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setTimezoneOverride
@@ -1201,13 +1054,28 @@ impl TabRegistry {
     }
 
     pub(crate) fn ids_in(&self, user_context: &UserContextId) -> Vec<TabId> {
-        let mut ids: Vec<TabId> = self
-            .lock()
-            .iter()
-            .filter(|(_, record)| {
-                record.is_live() && !record.hidden && &record.user_context == user_context
-            })
-            .map(|(id, _)| *id)
+        self.window_tabs(|window_context| window_context == user_context)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/offscreen — a hidden document is in no window, so no list of tabs holds it.
+    fn window_tabs(&self, matches: impl Fn(&UserContextId) -> bool) -> Vec<TabId> {
+        let placed: Vec<TabId> = {
+            let windows = self.windows();
+            windows
+                .ids()
+                .into_iter()
+                .filter(|id| {
+                    windows
+                        .user_context(*id)
+                        .is_some_and(|context| matches(&context))
+                })
+                .flat_map(|id| windows.tabs(id))
+                .collect()
+        };
+        let records = self.lock();
+        let mut ids: Vec<TabId> = placed
+            .into_iter()
+            .filter(|id| records.get(id).is_some_and(TabRecord::is_live))
             .collect();
         ids.sort_unstable();
         ids
@@ -1374,14 +1242,7 @@ impl TabRegistry {
     }
 
     pub(crate) fn ids(&self) -> Vec<TabId> {
-        let mut ids: Vec<TabId> = self
-            .lock()
-            .iter()
-            .filter(|(_, record)| record.is_live() && !record.hidden)
-            .map(|(id, _)| *id)
-            .collect();
-        ids.sort_unstable();
-        ids
+        self.window_tabs(|_| true)
     }
 
     fn attach(&self, id: TabId, task: TabTask) -> Result<(), RegistryError> {
@@ -1390,23 +1251,10 @@ impl TabRegistry {
         Ok(())
     }
 
-    fn remove(&self, id: TabId) -> Option<TabTask> {
-        let mut records = self.lock();
-        let record = records.remove(&id)?;
-        for other in records.values_mut() {
-            if other.is_live()
-                && other.user_context == record.user_context
-                && other.index > record.index
-            {
-                other.index -= 1;
-            }
-        }
-        drop(records);
-        let mut active = self.active.lock();
-        if active.get(&record.user_context) == Some(&id) {
-            active.remove(&record.user_context);
-        }
-        record.task
+    fn remove(&self, id: TabId) -> Option<(TabTask, Option<RemovedTab>)> {
+        let record = self.lock().remove(&id)?;
+        let removed = self.windows().remove_tab(id);
+        record.task.map(|task| (task, removed))
     }
 
     fn drain(&self) -> Vec<TabTask> {
@@ -1566,14 +1414,11 @@ impl BrowserTask {
             match command {
                 Command::CreateTab {
                     user_context,
-                    active,
-                    index,
+                    slot,
                     reply,
                 } => {
-                    let mut new_tab = NewTab::browser_created(user_context);
-                    new_tab.active = active;
-                    new_tab.index = index;
-                    let _ = reply.send(self.create_tab(new_tab));
+                    let tab = NewTab::browser_created(user_context, Some(slot));
+                    let _ = reply.send(self.create_tab(tab));
                 }
                 Command::CloseTab { id, reply } => {
                     let _ = reply.send(self.close_tab(id));
@@ -1627,7 +1472,6 @@ impl BrowserTask {
 
     fn create_tab(&mut self, tab: NewTab) -> Result<TabHandle, BrowserError> {
         let user_context = tab.user_context.clone();
-        let active = tab.active;
         let network = self
             .context
             .tab_network(&user_context)
@@ -1641,10 +1485,8 @@ impl BrowserTask {
         let id = TabId::new(raw);
         let opener = tab.opener;
         let original_opener = tab.original_opener;
-        let hidden = tab.hidden;
+        self.tabs.create(id, user_context.clone(), tab.slot)?;
         self.context.create_tab(id);
-        self.tabs
-            .create(id, user_context.clone(), tab.index, tab.hidden);
         self.tabs.insert_name(id, tab.name.as_ref())?;
         self.tabs.set_sandbox(id, tab.popup_sandbox)?;
         self.tabs.set_time_zone(id, tab.time_zone.clone())?;
@@ -1679,16 +1521,14 @@ impl BrowserTask {
         self.tabs
             .attach(id, task)
             .expect("the tab was registered before its task spawned");
-        if !hidden {
-            if active {
-                self.tabs.mark_active(user_context.clone(), id);
-            }
-            self.tabs.tab_created(id);
-            if active {
+        // https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onCreated — a tab created active is reported active before its onActivated event follows.
+        if let Some(snapshot) = self.tabs.tab_created(id) {
+            if snapshot.active {
                 self.tabs.announce_active(id);
             }
             self.lifecycle.notify(BrowserLifecycleEvent::TabCreated {
                 tab: id,
+                window: WindowId::from_wire(snapshot.window_id),
                 user_context,
                 opener,
                 original_opener,
@@ -1701,8 +1541,7 @@ impl BrowserTask {
         let user_context = self.tabs.user_context(id);
         let original_opener = self.tabs.original_opener(id);
         let frames = self.tabs.frame_snapshot(id);
-        let window_id = self.tabs.window_id(&user_context);
-        let Some(mut task) = self.tabs.remove(id) else {
+        let Some((mut task, removed)) = self.tabs.remove(id) else {
             return Err(BrowserError::UnknownTab);
         };
         // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the tab's renderer starts leaving the process budget here, so a page that needs that slot waits for this teardown instead of failing.
@@ -1712,14 +1551,17 @@ impl BrowserTask {
         self.context.extension_api().forget_navigation(id);
         rt::spawn(async move { task.shutdown().await });
         self.context.close_tab(id);
-        self.tabs.tab_removed(id, window_id);
-        self.tabs.activate_after_removal(&user_context);
-        self.lifecycle.notify(BrowserLifecycleEvent::TabClosed {
-            tab: id,
-            user_context,
-            original_opener,
-            frames,
-        });
+        // https://developer.chrome.com/docs/extensions/reference/api/offscreen — a hidden document was never announced, so its end is not either.
+        if let Some(removed) = removed {
+            self.tabs.tab_removed(id, removed);
+            self.lifecycle.notify(BrowserLifecycleEvent::TabClosed {
+                tab: id,
+                window: removed.window,
+                user_context,
+                original_opener,
+                frames,
+            });
+        }
         Ok(())
     }
 
@@ -1765,9 +1607,16 @@ impl BrowserTask {
         let initial_space = source.map_or(net::AddressSpace::Public, |tab| {
             self.tabs.address_space_for(tab, &initiator.origin)
         });
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable — a tab that a page opens goes in the window of that page, in front.
+        let placement = source.map_or(TabPlacement::CurrentWindow, |tab| {
+            self.tabs.placement_beside(tab)
+        });
         let handle = self.create_tab(NewTab {
-            active: true,
-            index: None,
+            slot: Some(TabSlot {
+                placement,
+                active: true,
+                index: None,
+            }),
             user_context: user_context.clone(),
             name: target.new_context_name().cloned(),
             opener: opener_tab,
@@ -1781,7 +1630,6 @@ impl BrowserTask {
             creator_secure_context: Some(initiator.secure_context),
             time_zone: source.and_then(|tab| self.tabs.time_zone(tab)),
             initial_space,
-            hidden: false,
         })?;
         let id = handle.id();
         self.tabs.mark_script_created(id)?;
@@ -1836,8 +1684,7 @@ impl BrowserTask {
         if self.tabs.offscreen_tab(extension).is_some() {
             return Err(BrowserError::OffscreenExists);
         }
-        let mut new_tab = NewTab::browser_created(UserContextId::default_context());
-        new_tab.hidden = true;
+        let mut new_tab = NewTab::browser_created(UserContextId::default_context(), None);
         // https://developer.chrome.com/docs/extensions/reference/api/offscreen — the hidden page is an extension document, so its origin is the extension's, not an opaque one.
         new_tab.document_origin = url.origin();
         let handle = self.create_tab(new_tab)?;
@@ -1987,32 +1834,6 @@ mod tests {
             renderer::FrameKind::Child,
             renderer::SandboxFlags::empty(),
         )
-    }
-
-    // https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window
-    #[tokio::test]
-    async fn the_last_activated_tab_names_the_current_window() {
-        let tabs = TabRegistry::new();
-        let default = crate::UserContextId::default_context();
-        let other = crate::UserContextId::parse("user-context-b").expect("user context id");
-        assert_eq!(tabs.last_focused_context(), default);
-        let first = TabId::new(1);
-        let second = TabId::new(2);
-        tabs.add_fixture(first);
-        tabs.create(second, other.clone(), None, false);
-        tabs.attach(second, super::TabTask::fixture(second))
-            .expect("a fixture tab is registered");
-        tabs.set_active(first).expect("a live tab activates");
-        assert_eq!(tabs.last_focused_context(), default);
-        tabs.set_active(second).expect("a live tab activates");
-        assert_eq!(tabs.last_focused_context(), other);
-        let window = tabs.window_id(&other);
-        assert_eq!(tabs.remove_window(window), Some(other));
-        assert_eq!(
-            tabs.last_focused_context(),
-            default,
-            "a removed window is no longer current"
-        );
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName

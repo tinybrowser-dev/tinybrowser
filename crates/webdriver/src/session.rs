@@ -8,8 +8,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
-    AutomationSession, BrowserHandle, FrameId, Override, PromptBehavior, PromptBehaviorMap,
-    TabHandle, TabId, Target, UserContextId,
+    AutomationSession, BrowserHandle, FrameId, NewTabOptions, Override, PromptBehavior,
+    PromptBehaviorMap, TabHandle, TabId, Target, UserContextId,
 };
 use serde_json::{Map, Value, json};
 
@@ -19,8 +19,6 @@ use crate::core::{Endpoint, ExtensionSources, Uploads};
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
-
-pub(crate) const SCREEN_SIZE: (u32, u32) = (1280, 720);
 
 pub(crate) fn is_safe_i64(n: i64) -> bool {
     n.unsigned_abs() <= MAX_SAFE_INT
@@ -690,7 +688,6 @@ pub(crate) struct Session {
     pub(crate) page_load_strategy: PageLoadStrategy,
     pub(crate) prompt_behavior: PromptBehaviorMap,
     pub(crate) prompt_text: Option<String>,
-    pub(crate) window_rect: [f64; 4],
     pub(crate) permissions: HashMap<String, String>,
     // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
     pub(crate) emulated_user_contexts: HashSet<UserContextId>,
@@ -844,10 +841,10 @@ impl Sessions {
 
 pub(crate) async fn blank_window(
     browser: &BrowserHandle,
-    user_context: UserContextId,
+    options: NewTabOptions,
 ) -> Result<TabHandle, String> {
     let tab = browser
-        .create_tab(&user_context)
+        .create_tab_with(options)
         .await
         .map_err(|err| err.to_string())?;
     if let Err(error) = tab.load_html("<!doctype html><title></title>").await {
@@ -971,7 +968,6 @@ pub(crate) async fn create_session(
             page_load_strategy: caps.page_load_strategy,
             prompt_behavior: caps.prompt_behavior,
             prompt_text: None,
-            window_rect: [0.0, 0.0, 800.0, 600.0],
             permissions: HashMap::new(),
             emulated_user_contexts: HashSet::new(),
             emulated_tabs: HashSet::new(),
@@ -993,7 +989,12 @@ async fn build_session_tabs(
             .create_user_context()
             .await
             .map_err(|err| err.to_string())?;
-        let tab = match blank_window(browser, user_context.clone()).await {
+        let tab = match blank_window(
+            browser,
+            NewTabOptions::in_current_window(user_context.clone()),
+        )
+        .await
+        {
             Ok(tab) => tab,
             Err(error) => {
                 let _ = browser.remove_user_context(&user_context).await;
@@ -1012,7 +1013,13 @@ async fn build_session_tabs(
         }
     }
     if tabs.is_empty() {
-        tabs.push(blank_window(browser, user_context.clone()).await?);
+        tabs.push(
+            blank_window(
+                browser,
+                NewTabOptions::in_current_window(user_context.clone()),
+            )
+            .await?,
+        );
     }
     Ok((user_context, tabs))
 }

@@ -1882,6 +1882,17 @@ impl Bidi {
         let url = created["value"]["capabilities"]["webSocketUrl"]
             .as_str()
             .expect("webSocketUrl capability");
+        Self::open(url).await
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#establishing
+    async fn connect_without_http_session(addr: &str) -> Self {
+        let mut bidi = Self::open(&format!("ws://{addr}/session")).await;
+        bidi.ok("session.new", json!({"capabilities": {}})).await;
+        bidi
+    }
+
+    async fn open(url: &str) -> Self {
         let (socket, _response) = tokio_tungstenite::connect_async(url)
             .await
             .expect("bidi websocket");
@@ -4081,5 +4092,107 @@ fn a_late_cross_site_response_does_not_replace_a_newer_document() {
             .ok("browsingContext.getTree", json!({"root": context}))
             .await;
         assert_eq!(tree["contexts"][0]["url"], json!(newer), "{tree}");
+    });
+}
+
+// https://w3c.github.io/webdriver/#switch-to-window — a prompt pauses its own page only, so the session can leave that window and come back.
+#[test]
+fn a_session_can_leave_a_window_that_shows_a_prompt() {
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    let post = |path: &str, body: &Value| {
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/{path}"),
+            Some(&body.to_string()),
+        )
+    };
+    let alert_text = || request(&addr, "GET", &format!("/session/{id}/alert/text"), None);
+    let first = request(&addr, "GET", &format!("/session/{id}/window"), None)["value"].clone();
+    let second = post("window/new", &json!({"type": "tab"}))["value"]["handle"].clone();
+    post("window", &json!({"handle": second}));
+    post(
+        "execute/sync",
+        &json!({"script": "window.alert('Hello')", "args": []}),
+    );
+    assert_eq!(alert_text()["value"], "Hello");
+    assert_eq!(
+        post("window", &json!({"handle": first}))["value"],
+        Value::Null
+    );
+    assert_eq!(alert_text()["value"]["error"], "no such alert");
+    assert_eq!(
+        post("window", &json!({"handle": second}))["value"],
+        Value::Null
+    );
+    assert_eq!(alert_text()["value"], "Hello");
+    post("alert/accept", &json!({}));
+    let visibility = post(
+        "execute/sync",
+        &json!({"script": "return document.visibilityState", "args": []}),
+    );
+    assert_eq!(visibility["value"], "visible");
+}
+
+// https://w3c.github.io/webdriver-bidi/#type-browser-ClientWindowInfo
+#[test]
+fn every_client_sees_the_same_windows() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut first = Bidi::connect(&addr).await;
+        let context = first.context().await;
+        let tab = first
+            .ok(
+                "browsingContext.create",
+                json!({"type": "tab", "referenceContext": context}),
+            )
+            .await["context"]
+            .clone();
+        let window = first
+            .ok("browsingContext.create", json!({"type": "window"}))
+            .await["context"]
+            .clone();
+        let tree = first.ok("browsingContext.getTree", json!({})).await;
+        let client_window = |context: &Value| -> Value {
+            tree["contexts"]
+                .as_array()
+                .expect("contexts")
+                .iter()
+                .find(|info| info["context"] == *context)
+                .map(|info| info["clientWindow"].clone())
+                .expect("a context has a client window")
+        };
+        let shared = client_window(&json!(context));
+        assert_eq!(client_window(&tab), shared, "{tree}");
+        assert_ne!(client_window(&window), shared, "{tree}");
+        first
+            .ok(
+                "browser.setClientWindowState",
+                json!({"clientWindow": shared, "state": "maximized"}),
+            )
+            .await;
+
+        let mut second = Bidi::connect_without_http_session(&addr).await;
+        let windows = second.ok("browser.getClientWindows", json!({})).await;
+        let state = |windows: &Value| -> Value {
+            windows["clientWindows"]
+                .as_array()
+                .expect("client windows")
+                .iter()
+                .find(|info| info["clientWindow"] == shared)
+                .expect("the other session's window")
+                .clone()
+        };
+        assert_eq!(state(&windows)["state"], json!("maximized"), "{windows}");
+        let restored = second
+            .ok(
+                "browser.setClientWindowState",
+                json!({"clientWindow": shared, "state": "normal"}),
+            )
+            .await;
+        let windows = first.ok("browser.getClientWindows", json!({})).await;
+        assert_eq!(state(&windows)["state"], json!("normal"), "{windows}");
+        assert_eq!(state(&windows)["width"], restored["width"], "{windows}");
     });
 }

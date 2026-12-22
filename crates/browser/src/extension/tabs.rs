@@ -9,9 +9,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use url::Url;
 
 use crate::actor::{TabHandle, TabId};
-use crate::browser::{BrowserServices, RegistryError, TabRegistry, TabSnapshot};
+use crate::browser::{BrowserServices, NewTabOptions, RegistryError, TabRegistry, TabSnapshot};
 use crate::context::UserContextId;
 use crate::extension::{ExtensionApi, ExtensionApiReplyExt, ExtensionCaller, extension_url};
+use crate::window::{TabPlacement, WindowId};
 
 // https://developer.chrome.com/docs/extensions/reference/api/tabs — the tab service owns the browser operations; the extension layer owns the protocol types and the per-extension redaction.
 pub(crate) struct TabsService<'a> {
@@ -54,11 +55,7 @@ impl TabsService<'_> {
             if self.lookup(tab_id).is_none() {
                 return no_tab(tab_id);
             }
-        } else if self
-            .registry
-            .active_tab(&self.caller_context(caller))
-            .is_none()
-        {
+        } else if self.caller_active_tab(caller).is_none() {
             return ExtensionApiReply::error("No active web contents to read a zoom factor from");
         }
         ExtensionApiReply::Value(StructuredValue::Number(1.0))
@@ -101,8 +98,8 @@ impl TabsService<'_> {
                 return ExtensionApiReply::error(error.to_string());
             }
         };
-        let caller_context = self.caller_context(caller);
-        let caller_window = self.registry.window_id(&caller_context);
+        let caller_window =
+            caller_window(self.registry, self.browser, caller).map(WindowId::to_wire);
         // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/tabs/tabs_api.cc — an action popup is not a tab, so it never matches and the tab it is tied to answers as active.
         let popup = caller
             .tab
@@ -152,12 +149,19 @@ impl TabsService<'_> {
         properties: TabCreateProperties,
     ) -> ExtensionApiReply {
         let extension = caller.extension;
-        let context = match properties.window_id {
-            Some(window_id) => match self.registry.window_context(window_id) {
-                Some(context) => context,
-                None => return no_window(window_id),
+        let window = properties
+            .window_id
+            .map(WindowId::from_wire)
+            .or_else(|| caller_window(self.registry, self.browser, caller));
+        let (user_context, placement) = match window {
+            Some(window) => match self.registry.windows().user_context(window) {
+                Some(user_context) => (user_context, TabPlacement::Window(window)),
+                None => return no_window(window.to_wire()),
             },
-            None => self.caller_context(caller),
+            None => (
+                UserContextId::default_context(),
+                TabPlacement::CurrentWindow,
+            ),
         };
         let url = match properties.url.as_deref() {
             Some(spec) => match resolve_url(extension, spec) {
@@ -182,7 +186,12 @@ impl TabsService<'_> {
         let request_id = self.api.next_id();
         rt::spawn(async move {
             let reply = match browser
-                .create_tab_at(&context, active, properties.index)
+                .create_tab_with(NewTabOptions {
+                    user_context,
+                    placement,
+                    active,
+                    index: properties.index,
+                })
                 .await
             {
                 Ok(handle) => create_reply(&api, &registry, extension, handle, url, pinned, opener),
@@ -353,15 +362,21 @@ impl TabsService<'_> {
         format: ImageFormat,
         quality: Option<u8>,
     ) -> ExtensionApiReply {
-        let context = match window_id {
-            Some(window_id) => match self.registry.window_context(window_id) {
-                Some(context) => context,
-                None => return no_window(window_id),
+        let active = match window_id {
+            Some(window_id) => {
+                match self
+                    .registry
+                    .windows()
+                    .selected_tab(WindowId::from_wire(window_id))
+                {
+                    Some(tab) => tab,
+                    None => return no_window(window_id),
+                }
+            }
+            None => match self.caller_active_tab(caller) {
+                Some(tab) => tab,
+                None => return no_active_contents(),
             },
-            None => self.caller_context(caller),
-        };
-        let Some(active) = self.registry.active_tab(&context) else {
-            return no_active_contents();
         };
         // https://developer.chrome.com/docs/extensions/reference/api/action — an action popup is not a tab, so the page the popup covers is the visible tab of its window.
         let tab = self
@@ -398,16 +413,9 @@ impl TabsService<'_> {
         self.registry.snapshot(tab).map(|_| tab)
     }
 
-    fn caller_context(&self, caller: &ExtensionCaller) -> UserContextId {
-        caller.tab.map_or_else(
-            || self.registry.last_focused_context(),
-            |tab| self.registry.user_context(tab),
-        )
-    }
-
     fn caller_active_tab(&self, caller: &ExtensionCaller) -> Option<TabId> {
-        let context = self.caller_context(caller);
-        self.registry.active_tab(&context)
+        let window = caller_window(self.registry, self.browser, caller)?;
+        self.registry.windows().selected_tab(window)
     }
 
     fn view(&self, extension: ExtensionId, snapshot: &TabSnapshot) -> Tab {
@@ -415,12 +423,31 @@ impl TabsService<'_> {
     }
 }
 
+// https://developer.chrome.com/docs/extensions/reference/api/windows#the-current-window — a caller without a window of its own, such as a service worker, acts on the last focused window.
+pub(super) fn caller_window(
+    registry: &TabRegistry,
+    browser: &BrowserServices,
+    caller: &ExtensionCaller,
+) -> Option<WindowId> {
+    let tab = caller
+        .tab
+        .map(|tab| browser.extension_popup_tied_tab(tab).unwrap_or(tab));
+    let windows = registry.windows();
+    tab.and_then(|tab| windows.window_of(tab))
+        .or_else(|| windows.last_focused())
+}
+
 // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-query
-fn matches_query(query: &TabQuery, tab: &Tab, snapshot: &TabSnapshot, caller_window: i64) -> bool {
-    if query.current_window.unwrap_or(false) && snapshot.window_id != caller_window {
+fn matches_query(
+    query: &TabQuery,
+    tab: &Tab,
+    snapshot: &TabSnapshot,
+    caller_window: Option<i64>,
+) -> bool {
+    if query.current_window.unwrap_or(false) && Some(snapshot.window_id) != caller_window {
         return false;
     }
-    if query.last_focused_window.unwrap_or(false) && snapshot.window_id != caller_window {
+    if query.last_focused_window.unwrap_or(false) && Some(snapshot.window_id) != caller_window {
         return false;
     }
     if let Some(window_id) = query.window_id
@@ -644,11 +671,11 @@ fn no_active_contents() -> ExtensionApiReply {
     ExtensionApiReply::error("No active web contents to capture")
 }
 
-fn no_window(window_id: i64) -> ExtensionApiReply {
+pub(super) fn no_window(window_id: i64) -> ExtensionApiReply {
     ExtensionApiReply::error(format!("No window with id: {window_id}."))
 }
 
-fn no_current_window() -> ExtensionApiReply {
+pub(super) fn no_current_window() -> ExtensionApiReply {
     ExtensionApiReply::error("No current window")
 }
 

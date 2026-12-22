@@ -31,6 +31,7 @@ use crate::prompt::PromptBroker;
 use crate::storage::{
     OriginStorage, StorageState, changed_origins, group_origin_rows, origin_storage_rows,
 };
+use crate::window::{TabPlacement, TabSlot, Window, WindowError, WindowId, WindowStateRequest};
 use webstorage::{StorageChange, StorageKey, StorageKind};
 
 const BROWSER_COMMAND_CAPACITY: usize = 256;
@@ -40,6 +41,7 @@ const LIFECYCLE_EVENT_CAPACITY: usize = 256;
 pub enum BrowserLifecycleEvent {
     TabCreated {
         tab: TabId,
+        window: WindowId,
         user_context: UserContextId,
         opener: Option<TabId>,
         // https://w3c.github.io/webdriver-bidi/#original-opener
@@ -55,6 +57,7 @@ pub enum BrowserLifecycleEvent {
     },
     TabClosed {
         tab: TabId,
+        window: WindowId,
         user_context: UserContextId,
         // https://w3c.github.io/webdriver-bidi/#original-opener
         original_opener: Option<(TabId, renderer::FrameId)>,
@@ -142,6 +145,8 @@ pub struct BrowserHandle {
     lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
     next_automation_session: Arc<AtomicU64>,
+    // https://w3c.github.io/webdriver-bidi/#command-browser-setClientWindowState — the viewports of one transition are set before the next one starts.
+    window_transition: Arc<tokio::sync::Mutex<()>>,
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — an inspector names a running extension worker by its script and scope
@@ -151,6 +156,27 @@ pub struct ExtensionServiceWorker {
     pub extension: ::extensions::ExtensionId,
     pub script_url: String,
     pub scope: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewTabOptions {
+    pub user_context: UserContextId,
+    pub placement: TabPlacement,
+    // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-create — an active tab is selected in its window, and the window takes focus.
+    pub active: bool,
+    pub index: Option<i64>,
+}
+
+impl NewTabOptions {
+    #[must_use]
+    pub const fn in_current_window(user_context: UserContextId) -> Self {
+        Self {
+            user_context,
+            placement: TabPlacement::CurrentWindow,
+            active: true,
+            index: None,
+        }
+    }
 }
 
 pub(crate) struct OpenWindowOptions {
@@ -178,8 +204,7 @@ pub(crate) struct OpenedTab {
 pub(super) enum Command {
     CreateTab {
         user_context: UserContextId,
-        active: bool,
-        index: Option<i64>,
+        slot: TabSlot,
         reply: oneshot::Sender<Result<TabHandle, BrowserError>>,
     },
     CloseTab {
@@ -271,6 +296,7 @@ impl Browser {
             lifecycle: lifecycle.clone(),
             network_broker: Arc::clone(&network_broker),
             next_automation_session: Arc::new(AtomicU64::new(1)),
+            window_transition: Arc::new(tokio::sync::Mutex::new(())),
         };
         context.extension_api().attach_tabs(&tabs);
         let task = BrowserTask::new(
@@ -350,19 +376,27 @@ impl BrowserServices {
         &self,
         user_context: &UserContextId,
     ) -> Result<TabHandle, BrowserError> {
-        self.create_tab_at(user_context, true, None).await
+        self.create_tab_with(NewTabOptions::in_current_window(user_context.clone()))
+            .await
     }
 
-    pub(crate) async fn create_tab_at(
+    pub(crate) async fn create_tab_with(
         &self,
-        user_context: &UserContextId,
-        active: bool,
-        index: Option<i64>,
+        options: NewTabOptions,
     ) -> Result<TabHandle, BrowserError> {
-        self.call(|reply| Command::CreateTab {
-            user_context: user_context.clone(),
+        let NewTabOptions {
+            user_context,
+            placement,
             active,
             index,
+        } = options;
+        self.call(|reply| Command::CreateTab {
+            user_context,
+            slot: TabSlot {
+                placement,
+                active,
+                index,
+            },
             reply,
         })
         .await?
@@ -466,7 +500,12 @@ impl BrowserServices {
         };
         // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/extensions/extension_popup.cc — the popup is its own window, so the tab that opened it stays the active tab of the normal window.
         let popup = self
-            .create_tab_at(source.user_context(), false, None)
+            .create_tab_with(NewTabOptions {
+                user_context: source.user_context().clone(),
+                placement: self.tabs.placement_beside(tab),
+                active: false,
+                index: None,
+            })
             .await?;
         self.context.extension_api().actions().tie(popup.id(), tab);
         // https://developer.chrome.com/docs/extensions/reference/api/action#method-setPopup — a popup set from the API is already an absolute extension URL; a manifest one is a relative path.
@@ -821,9 +860,10 @@ impl BrowserHandle {
     ) -> bool {
         let snapshot = tab
             .or_else(|| {
-                self.services
-                    .tabs
-                    .active_tab(&UserContextId::default_context())
+                let windows = self.services.tabs.windows();
+                windows
+                    .current_in(&UserContextId::default_context())
+                    .and_then(|window| windows.selected_tab(window))
             })
             .and_then(|tab| self.services.tabs.snapshot(tab));
         self.services
@@ -863,26 +903,116 @@ impl BrowserHandle {
         &self,
         user_context: &UserContextId,
     ) -> Result<TabHandle, BrowserError> {
-        self.create_tab_active(user_context, true).await
-    }
-
-    pub async fn create_tab_active(
-        &self,
-        user_context: &UserContextId,
-        active: bool,
-    ) -> Result<TabHandle, BrowserError> {
-        self.create_tab_at(user_context, active, None).await
-    }
-
-    pub async fn create_tab_at(
-        &self,
-        user_context: &UserContextId,
-        active: bool,
-        index: Option<i64>,
-    ) -> Result<TabHandle, BrowserError> {
-        self.services
-            .create_tab_at(user_context, active, index)
+        self.create_tab_with(NewTabOptions::in_current_window(user_context.clone()))
             .await
+    }
+
+    pub async fn create_tab_with(&self, options: NewTabOptions) -> Result<TabHandle, BrowserError> {
+        self.services.create_tab_with(options).await
+    }
+
+    #[must_use]
+    pub fn window_of(&self, tab: TabId) -> Option<WindowId> {
+        self.services.tabs.windows().window_of(tab)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-activate
+    pub async fn activate_tab(&self, tab: TabId) -> Result<(), BrowserError> {
+        self.services.tabs.set_active(tab)?;
+        self.sync_page_states().await;
+        Ok(())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#get-the-client-window-info — the window is as large as the viewport of its selected tab.
+    pub async fn window(&self, id: WindowId) -> Result<Window, WindowError> {
+        let size = self.window_size(id).await?;
+        self.services
+            .tabs
+            .windows()
+            .view(id, size)
+            .ok_or(WindowError::UnknownWindow(id))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-getClientWindows
+    pub async fn windows(&self) -> Result<Vec<Window>, BrowserError> {
+        self.ensure_open()?;
+        let ids = self.services.tabs.windows().ids();
+        let mut windows = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.window(id).await {
+                Ok(window) => windows.push(window),
+                Err(error) => {
+                    logging::debug!(target: "browser::window", "window {id} closed while it was listed: {error}");
+                }
+            }
+        }
+        Ok(windows)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-setClientWindowState
+    pub async fn set_window_state(
+        &self,
+        id: WindowId,
+        request: WindowStateRequest,
+    ) -> Result<Window, WindowError> {
+        let transition = self.window_transition.lock().await;
+        let current = self.window_size(id).await?;
+        let size = self
+            .services
+            .tabs
+            .windows()
+            .transition(id, request, current)
+            .ok_or(WindowError::UnknownWindow(id))?;
+        if size != current {
+            self.resize_window(id, size).await?;
+        }
+        drop(transition);
+        self.sync_page_states().await;
+        self.window(id).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state — a client that manages windows tells each page whether its window shows it. Headless Chromium also reports every page as visible until then.
+    pub async fn sync_page_states(&self) {
+        let changes = self.services.tabs.windows().take_page_state_changes();
+        for (tab, page) in changes {
+            let Ok(handle) = self.tab(tab) else {
+                continue;
+            };
+            if let Err(error) = handle.notify_page_state(page).await {
+                logging::debug!(target: "browser::window", "tab {tab} closed before it learned its page state: {error}");
+            }
+        }
+    }
+
+    async fn window_size(&self, id: WindowId) -> Result<(u32, u32), WindowError> {
+        let handle = self
+            .services
+            .tabs
+            .windows()
+            .selected_tab(id)
+            .and_then(|tab| self.tab(tab).ok())
+            .ok_or(WindowError::UnknownWindow(id))?;
+        let viewport = handle.viewport().await.map_err(WindowError::Tab)?;
+        Ok((viewport.width, viewport.height))
+    }
+
+    async fn resize_window(
+        &self,
+        id: WindowId,
+        (width, height): (u32, u32),
+    ) -> Result<(), WindowError> {
+        let tabs = self.services.tabs.windows().tabs(id);
+        for tab in tabs {
+            let Ok(handle) = self.tab(tab) else {
+                continue;
+            };
+            let viewport = handle.viewport().await.map_err(WindowError::Tab)?;
+            handle
+                .set_viewport(viewport.with_size(width, height))
+                .await
+                .map_err(WindowError::Tab)?;
+        }
+        Ok(())
     }
 
     pub fn all_tabs(&self) -> Result<Vec<TabId>, BrowserError> {
@@ -1587,6 +1717,7 @@ impl std::error::Error for TabCloseError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserError {
     UnknownTab,
+    UnknownWindow,
     UnknownUserContext,
     InvalidOrigin,
     InvalidStorageState,
@@ -1605,6 +1736,7 @@ impl fmt::Display for BrowserError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownTab => formatter.write_str("unknown tab"),
+            Self::UnknownWindow => formatter.write_str("unknown window"),
             Self::UnknownUserContext => formatter.write_str("unknown user context"),
             Self::InvalidOrigin => formatter.write_str("invalid storage origin"),
             Self::InvalidStorageState => formatter.write_str("invalid storage state"),
@@ -1742,6 +1874,7 @@ mod tests {
             lifecycle,
             network_broker: Arc::new(NetworkBroker::new()),
             next_automation_session: Arc::new(AtomicU64::new(1)),
+            window_transition: Arc::new(tokio::sync::Mutex::new(())),
         };
         (handle, commands_rx)
     }

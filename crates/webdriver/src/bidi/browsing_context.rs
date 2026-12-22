@@ -4,7 +4,7 @@ use crate::bidi::protocol::encode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bidi_protocol::browser::{ClientWindow, UserContext};
+use bidi_protocol::browser::UserContext;
 use bidi_protocol::browsing_context::{
     ActivateParameters, CaptureScreenshotParameters, CaptureScreenshotParametersOrigin,
     CaptureScreenshotResult, ClipRectangle, CloseParameters, CreateParameters, CreateResult,
@@ -16,9 +16,9 @@ use bidi_protocol::browsing_context::{
 use bidi_protocol::script::NodeRemoteValue;
 use bidi_protocol::{EmptyResult, ErrorCode, NonEmpty, Nullable};
 use browser::{
-    EmulationUpdate, FrameId, FrameInfo, RemoteValue, RenderRequest, ScreenshotClip,
+    EmulationUpdate, FrameId, FrameInfo, NewTabOptions, RemoteValue, RenderRequest, ScreenshotClip,
     ScreenshotFormat, ScreenshotRequest, TabClose, TabCloseError, TabError, TabHandle, TabId,
-    UserContextId,
+    TabPlacement, UserContextId, WindowId,
 };
 use serde_json::{Value, json};
 
@@ -129,25 +129,33 @@ pub(crate) async fn create(
             }
             uc
         }
-        None => ref_tab.map_or_else(UserContextId::default_context, |tab| {
-            tab.user_context().clone()
-        }),
+        None => ref_tab
+            .as_ref()
+            .map_or_else(UserContextId::default_context, |tab| {
+                tab.user_context().clone()
+            }),
+    };
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-create — a "tab" joins the window of the reference context, and a "window" is a new one.
+    let placement = match params.r#type {
+        CreateType::Window => TabPlacement::NewWindow,
+        CreateType::Tab => ref_tab
+            .filter(|tab| *tab.user_context() == user_context)
+            .and_then(|tab| state.browser.window_of(tab.id()))
+            .map_or(TabPlacement::CurrentWindow, TabPlacement::Window),
     };
     let tab = state
         .browser
-        .create_tab(&user_context)
+        .create_tab_with(NewTabOptions {
+            user_context: user_context.clone(),
+            placement,
+            active: !background,
+            index: None,
+        })
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let _ = tab.load_html("<!doctype html><title></title>").await;
     state.attach_tab(tab.id(), crate::bidi::TabAttach::Created);
-    let live = state.browser.all_tabs().unwrap_or_default();
-    state.client_windows.lock().open(
-        tab.id(),
-        matches!(params.r#type, CreateType::Tab),
-        background,
-        &live,
-    );
-    crate::bidi::browser_mod::sync_page_focus(state).await;
+    state.browser.sync_page_states().await;
     Ok(CreateResult {
         context: browsing_context_id(tab.id(), FrameId::MAIN),
         user_context: Some(user_context_id(&user_context)),
@@ -228,18 +236,28 @@ async fn build_tree_info(
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let tab_id = tab.id();
     let opener = state.browser.original_opener(tab_id);
+    let window = state
+        .browser
+        .window_of(tab_id)
+        .ok_or_else(|| BidiError::no_such_frame("the tab closed"))?;
     let uc = tab.user_context();
     let Some(node) = frames.iter().find(|f| f.id == root) else {
         return Err(BidiError::no_such_frame("frame not found"));
     };
     Ok(navigable_info(
-        tab_id, uc, opener, node, &frames, max_depth, depth,
+        (tab_id, window),
+        uc,
+        opener,
+        node,
+        &frames,
+        max_depth,
+        depth,
     ))
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-the-navigable-info — depth 0 is the root, which carries its parent id; max_depth None is no limit.
 pub(crate) fn navigable_info(
-    tab_id: TabId,
+    (tab_id, window): (TabId, WindowId),
     user_context: &UserContextId,
     original_opener: Option<(TabId, FrameId)>,
     frame: &FrameInfo,
@@ -254,7 +272,15 @@ pub(crate) fn navigable_info(
             all.iter()
                 .filter(|f| f.parent == Some(frame.id))
                 .map(|child| {
-                    navigable_info(tab_id, user_context, None, child, all, max_depth, depth + 1)
+                    navigable_info(
+                        (tab_id, window),
+                        user_context,
+                        None,
+                        child,
+                        all,
+                        max_depth,
+                        depth + 1,
+                    )
                 })
                 .collect(),
         )
@@ -272,7 +298,7 @@ pub(crate) fn navigable_info(
     };
     Info {
         children,
-        client_window: ClientWindow(format_context_id(tab_id, FrameId::MAIN)),
+        client_window: crate::bidi::browser_mod::client_window(window),
         context: browsing_context_id(tab_id, frame.id),
         original_opener,
         url: frame.url.clone(),
@@ -442,9 +468,11 @@ pub(crate) async fn activate(
             "activate requires a top-level browsing context",
         ));
     }
-    let _transition = state.client_window_transition.lock().await;
-    state.client_windows.lock().activate(tab.id());
-    crate::bidi::browser_mod::sync_page_focus(state).await;
+    state
+        .browser
+        .activate_tab(tab.id())
+        .await
+        .map_err(|_| BidiError::no_such_frame(format!("unknown context: {ctx}")))?;
     Ok(EmptyResult::default())
 }
 
@@ -934,6 +962,7 @@ mod tests {
     #[test]
     fn navigable_info_reports_original_opener_and_full_tree() {
         let tab = TabId::new(7);
+        let window = WindowId::parse("5").expect("a window id");
         let opener = Some((TabId::new(3), FrameId::MAIN));
         let frames = [
             frame(0, None, "https://a.test/"),
@@ -941,7 +970,15 @@ mod tests {
             frame(4, Some(2), "https://c.test/"),
         ];
         let user_context = UserContextId::default_context();
-        let info = navigable_info(tab, &user_context, opener, &frames[0], &frames, None, 0);
+        let info = navigable_info(
+            (tab, window),
+            &user_context,
+            opener,
+            &frames[0],
+            &frames,
+            None,
+            0,
+        );
         assert_eq!(info.context.0, "t7");
         assert_eq!(
             info.original_opener,
@@ -950,12 +987,13 @@ mod tests {
             ))
         );
         assert_eq!(info.parent, Some(Nullable::Null));
-        assert_eq!(info.client_window.0, "t7");
+        assert_eq!(info.client_window.0, "5");
         let Nullable::Value(children) = &info.children else {
             panic!("the root reports its children");
         };
         let child = &children[0];
         assert_eq!(child.context.0, "t7:f2");
+        assert_eq!(child.client_window.0, "5");
         assert!(child.parent.is_none());
         assert_eq!(child.original_opener, Nullable::Null);
         let Nullable::Value(grandchildren) = &child.children else {
@@ -963,7 +1001,15 @@ mod tests {
         };
         assert_eq!(grandchildren[0].url, "https://c.test/");
 
-        let shallow = navigable_info(tab, &user_context, opener, &frames[1], &frames, Some(0), 0);
+        let shallow = navigable_info(
+            (tab, window),
+            &user_context,
+            opener,
+            &frames[1],
+            &frames,
+            Some(0),
+            0,
+        );
         assert!(matches!(shallow.children, Nullable::Null));
         assert_eq!(
             shallow.parent,
