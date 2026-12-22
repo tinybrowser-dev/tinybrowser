@@ -3555,6 +3555,8 @@ impl Document {
         blitz_dom::DocumentConfig {
             ua_stylesheets,
             scripting_enabled,
+            // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+            allow_declarative_shadow_roots: true,
             net_provider: Some(std::sync::Arc::clone(&self.net_provider)
                 as std::sync::Arc<dyn blitz_traits::net::NetProvider>),
             navigation_provider: Some(std::sync::Arc::new(

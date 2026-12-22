@@ -45,6 +45,8 @@ HTMLLinkElement as LinkAs as - -
 HTMLLinkElement fetchPriority FetchPriority fetchpriority Auto Auto
 HTMLScriptElement referrerPolicy net::ReferrerPolicy referrerpolicy - -
 HTMLScriptElement fetchPriority FetchPriority fetchpriority Auto Auto
+HTMLTemplateElement shadowRootMode ShadowRootMode shadowrootmode - -
+HTMLTemplateElement shadowRootSlotAssignment SlotAssignment shadowrootslotassignment Named Named
 HTMLTrackElement kind TrackKind kind Subtitles Metadata
 HTMLTableCellElement scope TableScope scope - -
 HTMLMediaElement preload Preload preload Auto Auto

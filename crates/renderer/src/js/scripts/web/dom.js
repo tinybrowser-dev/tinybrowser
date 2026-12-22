@@ -287,13 +287,24 @@ globalThis.Document.parseHTMLUnsafe = function parseHTMLUnsafe(html) {
     }
     return host.__tbSetHTMLUnsafe(this, markup, runScripts);
   };
+  // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
+  // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-gethtml
+  const getHTML = function getHTML(options = undefined) {
+    const { serializableShadowRoots, shadowRoots } = __tbIDLDictionary(options, [
+      ['serializableShadowRoots', __tbIDLBoolean, false],
+      ['shadowRoots', value => __tbIDLSequence(value, root => root), false],
+    ]);
+    return host.__tbGetHTML(this, serializableShadowRoots === true, shadowRoots ?? []);
+  };
   for (const prototype of [globalThis.Element.prototype, globalThis.ShadowRoot.prototype]) {
-    Object.defineProperty(prototype, 'setHTMLUnsafe', {
-      value: setHTMLUnsafe,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+    for (const method of [setHTMLUnsafe, getHTML]) {
+      Object.defineProperty(prototype, method.name, {
+        value: method,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
   }
 }
 

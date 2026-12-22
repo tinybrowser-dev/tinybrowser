@@ -4,7 +4,7 @@ use super::super::{
     attr_owner, attr_state, attr_wrapper, attribute_local_name, attribute_value, blur_node,
     deref_weak, document_name_case, dom_string, element_click, fixup_focus_after_removal,
     focus_node, get_element_reference, get_element_reference_list, host, host_node_id,
-    is_focusable, js_string_to_utf8, live_collection, make_weak, rect_object,
+    is_focusable, js_string_to_utf8, live_collection, make_weak, node_is_shadow_root, rect_object,
     remove_attribute_sync, schedule_mutation_delivery, set_attribute_node, set_attribute_sync,
     set_element_reference, set_element_reference_list, string_value, throw_dom, throw_dom_error,
     touch_attr, valid_attribute_local_name, validate_and_extract, with_node_data, world,
@@ -39,7 +39,7 @@ use crate::js::world::{NodeReference, SameObject, World};
 use super::JsNode;
 use super::core::{adopt_node, insert_tree_node, insertion_tree_nodes, upgrade_parsed_tree};
 use super::document::{
-    fragment_base_url, fragment_scripting_enabled, html_fragment_context,
+    DeclarativeShadowRoots, fragment_base_url, fragment_scripting_enabled, html_fragment_context,
     parse_html_fragment_snapshots, place_adjacent_rest, register_inserted_iframes,
 };
 
@@ -97,6 +97,7 @@ pub(super) fn replace_with_markup(
     ctx: &Ctx<'_>,
     target: NodeId,
     markup: &str,
+    declarative_shadow_roots: DeclarativeShadowRoots,
     run_scripts: bool,
 ) -> Result<()> {
     // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -113,7 +114,8 @@ pub(super) fn replace_with_markup(
             &context,
             &base_url,
             font_ctx,
-            fragment_scripting_enabled(ctx),
+            fragment_scripting_enabled(ctx, element),
+            declarative_shadow_roots,
         )
     };
 
@@ -184,7 +186,59 @@ pub(crate) fn set_html_unsafe_host<'js>(
             "setHTMLUnsafe requires an element or shadow root",
         ));
     }
-    replace_with_markup(&ctx, target, &html, run_scripts)
+    replace_with_markup(
+        &ctx,
+        target,
+        &html,
+        DeclarativeShadowRoots::Allow,
+        run_scripts,
+    )
+}
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-gethtml
+pub(crate) fn get_html_host<'js>(
+    ctx: Ctx<'js>,
+    value: Value<'js>,
+    serializable: bool,
+    shadow_roots: Vec<Value<'js>>,
+) -> Result<rquickjs::String<'js>> {
+    let target = host_node_id(&ctx, &value)
+        .ok_or_else(|| Exception::throw_type(&ctx, "Illegal invocation"))?;
+    let is_target = with_node_data(&ctx, target, |data| {
+        matches!(
+            data,
+            Some(NodeData::Element(_) | NodeData::ShadowRoot { .. })
+        )
+    })?;
+    if !is_target {
+        return Err(Exception::throw_type(&ctx, "Illegal invocation"));
+    }
+    let mut listed = Vec::new();
+    for root in shadow_roots {
+        let id = host_node_id(&ctx, &root)
+            .filter(|id| node_is_shadow_root(&ctx, *id).unwrap_or(false))
+            .ok_or_else(|| {
+                Exception::throw_type(&ctx, "shadowRoots must contain ShadowRoot objects")
+            })?;
+        if id.document == target.document {
+            listed.push(id.node);
+        }
+    }
+    let markup = world(&ctx)?
+        .borrow()
+        .with_document(target, |parsed| {
+            serialization::serialize_html_children(
+                &parsed.document,
+                target.node,
+                serialization::SerializedShadowRoots {
+                    serializable,
+                    listed: &listed,
+                },
+            )
+        })
+        .unwrap_or_default();
+    dom_string(&ctx, &markup)
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtmlunsafe
@@ -427,7 +481,8 @@ fn insert_html_unsafe(
             &point.context,
             &base_url,
             font_ctx,
-            fragment_scripting_enabled(ctx),
+            fragment_scripting_enabled(ctx, target),
+            DeclarativeShadowRoots::Allow,
         )
     };
     let owner = world_for_node(ctx, point.container)?;
@@ -2511,7 +2566,11 @@ impl JsNode {
             .borrow()
             .with_document(container, |parsed| {
                 if html {
-                    serialization::serialize_html_children(&parsed.document, container.node)
+                    serialization::serialize_html_children(
+                        &parsed.document,
+                        container.node,
+                        serialization::SerializedShadowRoots::default(),
+                    )
                 } else {
                     serialization::serialize_xml_children(&parsed.document, container.node)
                 }
@@ -2537,7 +2596,13 @@ impl JsNode {
     }
 
     fn replace_with_markup(&self, ctx: &Ctx<'_>, markup: &str, run_scripts: bool) -> Result<()> {
-        replace_with_markup(ctx, self.handle.get().0, markup, run_scripts)
+        replace_with_markup(
+            ctx,
+            self.handle.get().0,
+            markup,
+            DeclarativeShadowRoots::Ignore,
+            run_scripts,
+        )
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-insertadjacenthtml
@@ -2568,7 +2633,8 @@ impl JsNode {
                 &context,
                 &base_url,
                 font_ctx,
-                fragment_scripting_enabled(&ctx),
+                fragment_scripting_enabled(&ctx, element),
+                DeclarativeShadowRoots::Ignore,
             )
         };
         let world = world(&ctx)?;
@@ -2683,7 +2749,8 @@ impl JsNode {
                 &context,
                 &base_url,
                 font_ctx,
-                fragment_scripting_enabled(ctx),
+                fragment_scripting_enabled(ctx, element),
+                DeclarativeShadowRoots::Ignore,
             )
         };
 

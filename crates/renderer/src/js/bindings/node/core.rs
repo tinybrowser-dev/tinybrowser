@@ -8,7 +8,7 @@ use super::super::{
     string_value, throw_dom, throw_dom_error, valid_attribute_local_name, with_node_data, world,
     world_for_node, wrap_node,
 };
-use crate::dom::adoption::{clone_within_document, materialize_import};
+use crate::dom::adoption::{ShadowRoots, clone_within_document, materialize_import};
 
 use blitz_dom::NodeData;
 
@@ -1631,6 +1631,7 @@ impl JsNode {
                         &parsed.document,
                         self.handle.get().0,
                         depth,
+                        ShadowRoots::Clonable,
                     )
                 })
                 .ok_or_else(|| Exception::throw_type(&ctx, "stale node"))?;

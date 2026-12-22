@@ -1881,6 +1881,17 @@ impl World {
         self.doc().sandbox.scripts_disabled() || self.runtime.emulation.borrow().scripting_disabled
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-script — a document without a browsing context never has scripting enabled.
+    pub(crate) fn scripting_enabled_in(&self, document: u32) -> bool {
+        !self.scripting_disabled()
+            && self
+                .runtime
+                .documents
+                .borrow()
+                .get(document)
+                .is_some_and(|parsed| parsed.document.base.scripting_enabled())
+    }
+
     pub(crate) fn doc_mut(&self) -> RefMut<'_, DocumentData> {
         self.doc.borrow_mut()
     }

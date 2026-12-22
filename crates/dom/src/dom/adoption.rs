@@ -6,7 +6,7 @@ use markup5ever::QualName;
 
 use crate::documents::{BlitzDocument, DocumentStore, JournalEntry};
 use crate::dom::TreeError;
-use crate::dom::tree::NodeId;
+use crate::dom::tree::{NodeId, shadow_root};
 
 pub enum ImportSnapshot {
     Element {
@@ -15,6 +15,7 @@ pub enum ImportSnapshot {
         // https://html.spec.whatwg.org/multipage/input.html#input-element-cloning-steps
         form_state: blitz_dom::FormControlState,
         children: Vec<ImportSnapshot>,
+        shadow_root: Option<ShadowRootSnapshot>,
     },
     Text(crate::dom_string::DomString),
     Comment(crate::dom_string::DomString),
@@ -32,10 +33,24 @@ pub enum ImportSnapshot {
     Fragment(Vec<ImportSnapshot>),
 }
 
+pub struct ShadowRootSnapshot {
+    init: blitz_dom::ShadowRootInit,
+    children: Vec<ImportSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowRoots {
+    // https://dom.spec.whatwg.org/#concept-node-clone
+    Clonable,
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    All,
+}
+
 pub fn snapshot_children(
     doc: &BlitzDocument,
     document: u32,
     children: impl IntoIterator<Item = blitz_traits::node_id::NodeId>,
+    shadow_roots: ShadowRoots,
 ) -> Vec<ImportSnapshot> {
     children
         .into_iter()
@@ -47,9 +62,29 @@ pub fn snapshot_children(
                     node: child,
                 },
                 CloneDepth::Deep,
+                shadow_roots,
             )
         })
         .collect()
+}
+
+fn shadow_root_snapshot(
+    doc: &BlitzDocument,
+    document: u32,
+    host: &blitz_dom::ElementData,
+    shadow_roots: ShadowRoots,
+) -> Option<ShadowRootSnapshot> {
+    let shadow = doc.base.get_node(host.shadow_root?)?;
+    let NodeData::ShadowRoot { init, .. } = &shadow.data else {
+        return None;
+    };
+    if shadow_roots == ShadowRoots::Clonable && !init.clonable {
+        return None;
+    }
+    Some(ShadowRootSnapshot {
+        init: *init,
+        children: snapshot_children(doc, document, shadow.children.iter().copied(), shadow_roots),
+    })
 }
 
 // https://dom.spec.whatwg.org/#concept-node-clone
@@ -71,6 +106,7 @@ pub fn import_snapshot(
     doc: &BlitzDocument,
     id: NodeId,
     depth: CloneDepth,
+    shadow_roots: ShadowRoots,
 ) -> Option<ImportSnapshot> {
     let node = doc.base.get_node(id.node)?;
     match &node.data {
@@ -89,9 +125,16 @@ pub fn import_snapshot(
                                 contents.children.iter().copied().collect::<Vec<_>>()
                             })
                         })
-                        .map_or_default(|child_ids| snapshot_children(doc, id.document, child_ids))
+                        .map_or_default(|child_ids| {
+                            snapshot_children(doc, id.document, child_ids, shadow_roots)
+                        })
                 } else {
-                    snapshot_children(doc, id.document, node.children.iter().copied())
+                    snapshot_children(
+                        doc,
+                        id.document,
+                        node.children.iter().copied(),
+                        shadow_roots,
+                    )
                 }
             } else {
                 Vec::new()
@@ -101,6 +144,7 @@ pub fn import_snapshot(
                 attributes,
                 form_state: element.form_state.clone(),
                 children,
+                shadow_root: shadow_root_snapshot(doc, id.document, element, shadow_roots),
             })
         }
         NodeData::Text(_) => Some(ImportSnapshot::Text(doc.character_data(id.node))),
@@ -124,7 +168,12 @@ pub fn import_snapshot(
         NodeData::CDataSection { .. } => Some(ImportSnapshot::CData(doc.character_data(id.node))),
         NodeData::AnonymousBlock(_) | NodeData::Fragment { .. } => {
             let children = if depth == CloneDepth::Deep {
-                snapshot_children(doc, id.document, node.children.iter().copied())
+                snapshot_children(
+                    doc,
+                    id.document,
+                    node.children.iter().copied(),
+                    shadow_roots,
+                )
             } else {
                 Vec::new()
             };
@@ -146,6 +195,7 @@ pub fn materialize_import(
             attributes,
             form_state,
             children,
+            shadow_root,
         } => {
             let blitz_id = doc
                 .base
@@ -168,6 +218,13 @@ pub fn materialize_import(
             for child in children {
                 let child_id = materialize_import(doc, document, child)?;
                 doc.base.mutate().append_children(parent, &[child_id.node]);
+            }
+            if let Some(ShadowRootSnapshot { init, children }) = shadow_root {
+                let shadow = doc.base.mutate().attach_shadow_root(blitz_id, *init);
+                for child in children {
+                    let child_id = materialize_import(doc, document, child)?;
+                    doc.base.mutate().append_children(shadow, &[child_id.node]);
+                }
             }
             Ok(NodeId {
                 document,
@@ -265,14 +322,11 @@ fn children_for_walk(
         .and_then(|node| node.data.downcast_element())
         .filter(|element| crate::dom::tree::is_template_tag(&element.name))
         .and_then(|element| element.template_contents);
-    match template_contents {
-        Some(fragment) => base
-            .get_node(fragment)
-            .map_or_default(|node| node.children.to_vec()),
-        None => base
-            .get_node(id)
-            .map_or_default(|node| node.children.to_vec()),
-    }
+    let mut children = base
+        .get_node(template_contents.unwrap_or(id))
+        .map_or_default(|node| node.children.to_vec());
+    children.extend(shadow_root(base, id));
+    children
 }
 
 pub fn detach_for_adopt(doc: &mut BlitzDocument, id: NodeId) -> std::result::Result<(), TreeError> {
@@ -340,7 +394,8 @@ pub fn clone_within_document(
             node: cloned,
         });
     }
-    let snapshot = import_snapshot(doc, id, CloneDepth::Shallow).ok_or(TreeError::Hierarchy)?;
+    let snapshot = import_snapshot(doc, id, CloneDepth::Shallow, ShadowRoots::Clonable)
+        .ok_or(TreeError::Hierarchy)?;
     let fresh = materialize_import(doc, doc_id, &snapshot)?;
     // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:cloning-steps
     doc.copy_script_started(id.node, fresh.node);
@@ -357,7 +412,9 @@ pub fn adopt_across_store(
     }
     let snapshot = store
         .get(node.document)
-        .and_then(|parsed| import_snapshot(&parsed.document, node, CloneDepth::Deep))
+        .and_then(|parsed| {
+            import_snapshot(&parsed.document, node, CloneDepth::Deep, ShadowRoots::All)
+        })
         .ok_or(TreeError::Hierarchy)?;
     store
         .get_mut(node.document)

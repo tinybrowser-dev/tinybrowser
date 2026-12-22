@@ -30,6 +30,22 @@ enumerated! {
 }
 
 enumerated! {
+    // https://html.spec.whatwg.org/multipage/scripting.html#attr-template-shadowrootmode
+    pub(crate) ShadowRootMode {
+        Open => "open",
+        Closed => "closed",
+    }
+}
+
+enumerated! {
+    // https://html.spec.whatwg.org/multipage/scripting.html#attr-template-shadowrootslotassignment
+    pub(crate) SlotAssignment {
+        Named => "named",
+        Manual => "manual",
+    }
+}
+
+enumerated! {
     // https://html.spec.whatwg.org/multipage/interaction.html#attr-enterkeyhint
     pub(crate) EnterKeyHint {
         Enter => "enter",

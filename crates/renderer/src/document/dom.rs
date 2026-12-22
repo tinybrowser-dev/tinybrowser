@@ -7,8 +7,8 @@ use markup5ever::interface::QuirksMode;
 
 use super::Document;
 use crate::dom::serialization::{
-    HtmlOutput, serialize_html_children, serialize_html_outer, serialize_xml_children,
-    serialize_xml_element, splice_before_close_tag,
+    HtmlOutput, SerializedShadowRoots, serialize_html_children, serialize_html_outer,
+    serialize_xml_children, serialize_xml_element, splice_before_close_tag,
 };
 use crate::dom::tree::{NodeId, qualified_name};
 use crate::dom_string::DomString;
@@ -48,7 +48,11 @@ pub(crate) fn element_outer_html(world: &World, node: NodeId) -> Option<DomStrin
     let children = world
         .with_document(contents_id, |parsed| {
             if html {
-                serialize_html_children(&parsed.document, fragment)
+                serialize_html_children(
+                    &parsed.document,
+                    fragment,
+                    SerializedShadowRoots::default(),
+                )
             } else {
                 serialize_xml_children(&parsed.document, fragment)
             }

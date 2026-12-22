@@ -27,6 +27,13 @@ impl HtmlOutput {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#gethtmloptions
+#[derive(Clone, Copy, Default)]
+pub struct SerializedShadowRoots<'a> {
+    pub serializable: bool,
+    pub listed: &'a [BlitzId],
+}
+
 // https://html.spec.whatwg.org/multipage/parsing.html#serialises-as-void
 fn serializes_as_void(name: &QualName) -> bool {
     name.ns == html_namespace()
@@ -125,9 +132,9 @@ fn serialize_html_element(
     id: BlitzId,
     name: &QualName,
     attributes: &[blitz_dom::Attribute],
+    shadow_roots: SerializedShadowRoots<'_>,
     output: &mut HtmlOutput,
 ) {
-    let base = &doc.base;
     output.push_str("<");
     push_html_element_name(output, name);
     for attribute in attributes {
@@ -141,31 +148,84 @@ fn serialize_html_element(
     if serializes_as_void(name) {
         return;
     }
-    // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
-    let children: Vec<BlitzId> = base.get_node(id).map_or_default(|node| {
-        if crate::dom::tree::is_template_tag(name) {
-            crate::dom::tree::template_contents(base, id)
-                .and_then(|fragment| {
-                    base.get_node(fragment)
-                        .map(|node| node.children.iter().copied().collect())
-                })
-                .unwrap_or_default()
-        } else {
-            node.children.iter().copied().collect()
-        }
-    });
-    for child in &children {
-        serialize_html_node(doc, *child, Some(name), output);
-    }
+    serialize_html_contents(doc, id, shadow_roots, output);
     output.push_str("</");
     push_html_element_name(output, name);
     output.push_str(">");
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
+fn serialize_html_contents(
+    doc: &BlitzDocument,
+    id: BlitzId,
+    shadow_roots: SerializedShadowRoots<'_>,
+    output: &mut HtmlOutput,
+) {
+    let base = &doc.base;
+    let container = crate::dom::tree::template_contents(base, id).unwrap_or(id);
+    if let Some(shadow) = crate::dom::tree::shadow_root(base, id) {
+        serialize_shadow_root(doc, shadow, shadow_roots, output);
+    }
+    let Some(node) = base.get_node(container) else {
+        return;
+    };
+    let parent = node.element_data().map(|element| &element.name);
+    for child in &node.children {
+        serialize_html_node(doc, *child, parent, shadow_roots, output);
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
+fn serialize_shadow_root(
+    doc: &BlitzDocument,
+    shadow: BlitzId,
+    shadow_roots: SerializedShadowRoots<'_>,
+    output: &mut HtmlOutput,
+) {
+    let Some(NodeData::ShadowRoot { init, .. }) = doc.base.get_node(shadow).map(|node| &node.data)
+    else {
+        return;
+    };
+    let serialized =
+        (shadow_roots.serializable && init.serializable) || shadow_roots.listed.contains(&shadow);
+    if !serialized {
+        return;
+    }
+    output.push_str("<template shadowrootmode=\"");
+    output.push_str(if init.closed { "closed" } else { "open" });
+    output.push_str("\"");
+    if init.delegates_focus {
+        output.push_str(" shadowrootdelegatesfocus=\"\"");
+    }
+    if init.serializable {
+        output.push_str(" shadowrootserializable=\"\"");
+    }
+    if init.manual_slot_assignment {
+        output.push_str(" shadowrootslotassignment=\"manual\"");
+    }
+    if init.clonable {
+        output.push_str(" shadowrootclonable=\"\"");
+    }
+    output.push_str(">");
+    serialize_html_contents(doc, shadow, shadow_roots, output);
+    output.push_str("</template>");
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
+fn serializes_as_raw_text(parent: &QualName, scripting_enabled: bool) -> bool {
+    parent.ns == html_namespace()
+        && match parent.local.as_str() {
+            "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true,
+            "noscript" => scripting_enabled,
+            _ => false,
+        }
 }
 
 fn serialize_html_node(
     doc: &BlitzDocument,
     id: BlitzId,
     parent: Option<&QualName>,
+    shadow_roots: SerializedShadowRoots<'_>,
     output: &mut HtmlOutput,
 ) {
     let base = &doc.base;
@@ -176,29 +236,15 @@ fn serialize_html_node(
         NodeData::Element(element) => {
             let name = element.name.clone();
             let attributes = element.attrs.iter().cloned().collect::<Vec<_>>();
-            serialize_html_element(doc, id, &name, &attributes, output);
+            serialize_html_element(doc, id, &name, &attributes, shadow_roots, output);
         }
         NodeData::AnonymousBlock(_) | NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
-            for child in node.children.clone() {
-                serialize_html_node(doc, child, parent, output);
+            for child in &node.children {
+                serialize_html_node(doc, *child, parent, shadow_roots, output);
             }
         }
         NodeData::Text(data) => {
-            let raw_text = parent.is_some_and(|name| {
-                name.ns == html_namespace()
-                    && matches!(
-                        name.local.as_str(),
-                        "style"
-                            | "script"
-                            | "xmp"
-                            | "iframe"
-                            | "noembed"
-                            | "noscript"
-                            | "noframes"
-                            | "plaintext"
-                    )
-            });
-            if raw_text {
+            if parent.is_some_and(|name| serializes_as_raw_text(name, base.scripting_enabled())) {
                 output.push_str(&data.content);
             } else {
                 push_escaped_html_text(output, &data.content);
@@ -211,21 +257,7 @@ fn serialize_html_node(
         }
         // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
         NodeData::CDataSection { contents } => {
-            let raw_text = parent.is_some_and(|name| {
-                name.ns == html_namespace()
-                    && matches!(
-                        name.local.as_str(),
-                        "style"
-                            | "script"
-                            | "xmp"
-                            | "iframe"
-                            | "noembed"
-                            | "noscript"
-                            | "noframes"
-                            | "plaintext"
-                    )
-            });
-            if raw_text {
+            if parent.is_some_and(|name| serializes_as_raw_text(name, base.scripting_enabled())) {
                 output.push_str(contents);
             } else {
                 push_escaped_html_text(output, contents);
@@ -249,13 +281,19 @@ fn serialize_html_node(
     }
 }
 
-pub fn serialize_html_children(doc: &BlitzDocument, parent: BlitzId) -> DomString {
-    let base = &doc.base;
+pub fn serialize_html_children(
+    doc: &BlitzDocument,
+    parent: BlitzId,
+    shadow_roots: SerializedShadowRoots<'_>,
+) -> DomString {
     let mut output = HtmlOutput(Vec::new());
-    if let Some(node) = base.get_node(parent) {
-        for child in &node.children.clone() {
-            serialize_html_node(doc, *child, None, &mut output);
-        }
+    let serializes = doc
+        .base
+        .get_node(parent)
+        .and_then(|node| node.element_data())
+        .is_none_or(|element| !serializes_as_void(&element.name));
+    if serializes {
+        serialize_html_contents(doc, parent, shadow_roots, &mut output);
     }
     output.finish()
 }
@@ -267,7 +305,14 @@ pub fn serialize_html_outer(
     attributes: &[blitz_dom::Attribute],
 ) -> DomString {
     let mut output = HtmlOutput(Vec::new());
-    serialize_html_element(doc, id, name, attributes, &mut output);
+    serialize_html_element(
+        doc,
+        id,
+        name,
+        attributes,
+        SerializedShadowRoots::default(),
+        &mut output,
+    );
     output.finish()
 }
 

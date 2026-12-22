@@ -77,6 +77,8 @@ impl Parsed {
             font_ctx: Some(font_ctx),
             ua_stylesheets: Vec::new(),
             base_url: Some(crate::INVALID_BASE_URL.to_owned()),
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+            scripting_enabled: false,
             ..blitz_dom::DocumentConfig::default()
         };
         Self {

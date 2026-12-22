@@ -120,21 +120,27 @@ const __tbIDLEnum = (value, keywords) => {
   }
   throw new TypeError('value is not a valid enumeration keyword');
 };
-const __tbIDLIteratorNext = Object.getPrototypeOf([][Symbol.iterator]()).next;
 const __tbIDLSequence = (value, convert) => {
   // https://webidl.spec.whatwg.org/#es-sequence
-  if (value === null || value === undefined) return [];
-  if (typeof value !== 'object' && typeof value !== 'function') {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
     throw new TypeError('value is not iterable');
   }
   const iteratorMethod = value[Symbol.iterator];
   if (typeof iteratorMethod !== 'function') throw new TypeError('value is not iterable');
+  // https://tc39.es/ecma262/#sec-getiteratorfrommethod
   const iterator = __tbApply(iteratorMethod, value, []);
+  if (iterator === null || (typeof iterator !== 'object' && typeof iterator !== 'function')) {
+    throw new TypeError('iterator is not an object');
+  }
+  const next = iterator.next;
   const result = [];
   while (true) {
-    const step = __tbApply(__tbIDLIteratorNext, iterator, []);
+    const step = __tbApply(next, iterator, []);
+    if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+      throw new TypeError('iterator result is not an object');
+    }
     if (step.done) return result;
-    result[result.length] = convert(step.value);
+    __tbArray.push(result, convert(step.value));
   }
 };
 const __tbIDLSequenceResult = (value, convert) => {

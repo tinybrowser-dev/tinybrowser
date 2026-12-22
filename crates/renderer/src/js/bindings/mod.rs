@@ -119,7 +119,7 @@ use rquickjs::{
     prelude::This,
 };
 
-use node::element::{insert_html_unsafe_host, set_html_unsafe_host};
+use node::element::{get_html_host, insert_html_unsafe_host, set_html_unsafe_host};
 
 use super::events::{self, JsEvent, JsEventTarget};
 
@@ -1000,6 +1000,7 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::bridge::object(ctx)?,
         ctx,
         [
+            ("__tbGetHTML", 3, wrap_get_html_host),
             ("__tbSetHTMLUnsafe", 3, wrap_set_html_unsafe_host),
             ("__tbInsertHTMLUnsafe", 4, wrap_insert_html_unsafe_host),
         ],
@@ -3574,6 +3575,7 @@ crate::js::host_fn::host_fn!(wrap_get_window_reflecting_handler = get_window_ref
 crate::js::host_fn::host_fn!(wrap_set_window_reflecting_handler = set_window_reflecting_handler(ctx, node: Value<'js>, name: String, value: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_get_window_handler = get_window_handler(ctx, name: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_set_window_handler = set_window_handler(ctx, name: String, value: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_get_html_host = get_html_host(ctx, value: Value<'js>, serializable: bool, shadow_roots: Vec<Value<'js>>) -> try rquickjs::String<'js>);
 crate::js::host_fn::host_fn!(wrap_set_html_unsafe_host = set_html_unsafe_host(ctx, value: Value<'js>, html: String, run_scripts: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_insert_html_unsafe_host = insert_html_unsafe_host(ctx, value: Value<'js>, html: String, position: String, run_scripts: bool) -> try ());
 

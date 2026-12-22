@@ -147,7 +147,7 @@ fn on_parsed_element_created(
 pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
-    let scripting_enabled = !world.borrow().scripting_disabled();
+    let scripting_enabled = world.borrow().scripting_enabled_in(document);
     let handle = DocumentHandle::new(store, document);
     attach_element_created_hook(world, document, &handle);
     let parser = HtmlParser::new(handle, scripting_enabled);
@@ -163,7 +163,7 @@ pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
 fn start_script_created(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
-    let scripting_enabled = !world.borrow().scripting_disabled();
+    let scripting_enabled = world.borrow().scripting_enabled_in(document);
     let handle = DocumentHandle::new(store, document);
     attach_element_created_hook(world, document, &handle);
     let parser = HtmlParser::script_created(handle, scripting_enabled);
