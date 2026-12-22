@@ -8,7 +8,7 @@ use crate::protocol::ExecutionTarget;
 
 use super::world::{
     NodeReference, Observation, ObserverOptions, ObserverState, ReadyObserver, RecordData,
-    match_observation, observes_region,
+    inclusive_ancestors, match_observation, observes_region,
 };
 
 // https://dom.spec.whatwg.org/#mutation-observers
@@ -36,8 +36,8 @@ impl MutationObservers {
                 owner,
                 callback,
                 object: None,
-                observations: Vec::new(),
-                transient: Vec::new(),
+                observations: BTreeMap::new(),
+                transient: BTreeMap::new(),
                 queue: Vec::new(),
             },
         );
@@ -55,24 +55,22 @@ impl MutationObservers {
     ) {
         self.drain(documents);
         if let Some(observer) = self.observers.get_mut(&id) {
-            if let Some(existing) = observer
-                .observations
-                .iter_mut()
-                .find(|item| item.target == target)
-            {
+            if let Some(existing) = observer.observations.get_mut(&target) {
                 let order = existing.order;
                 existing.options = options;
                 // https://dom.spec.whatwg.org/#dom-mutationobserver-observe
                 observer
                     .transient
-                    .retain(|transient| transient.order != order);
+                    .retain(|(_, transient_order), _| *transient_order != order);
             } else {
                 self.next_registration += 1;
-                observer.observations.push(Observation {
+                observer.observations.insert(
                     target,
-                    options,
-                    order: self.next_registration,
-                });
+                    Observation {
+                        options,
+                        order: self.next_registration,
+                    },
+                );
             }
             observer.object = Some(object);
             if let Some(parsed) = documents.get_mut(target.scope().document_id()) {
@@ -120,8 +118,8 @@ impl MutationObservers {
             let watched = self.observers.values().any(|observer| {
                 observer
                     .observations
-                    .iter()
-                    .any(|item| item.target.scope().document_id() == id)
+                    .keys()
+                    .any(|target| target.scope().document_id() == id)
             });
             parsed.document.set_recording(watched);
         }
@@ -198,26 +196,17 @@ impl MutationObservers {
         if removed.is_empty() {
             return;
         }
-        let mut ancestors = Vec::new();
-        let mut current = Some(target.node);
-        while let Some(id) = current {
-            ancestors.push(id);
-            current = base.get_node(id).and_then(|node| node.parent);
+        if target.document != document {
+            return;
         }
         let mut sources: Vec<(u64, ObserverOptions, u64)> = Vec::new();
         for (&id, observer) in &self.observers {
-            for observation in observer.observations.iter().chain(&observer.transient) {
-                if !observation.options.subtree {
-                    continue;
-                }
-                let Some(root) = observation.target.tree() else {
-                    continue;
-                };
-                if root.document != document || !ancestors.contains(&root.node) {
-                    continue;
-                }
-                sources.push((id, observation.options.clone(), observation.order));
-            }
+            sources.extend(
+                inclusive_ancestors(base, *target)
+                    .flat_map(|ancestor| observer.registered_on(ancestor))
+                    .filter(|observation| observation.options.subtree)
+                    .map(|observation| (id, observation.options.clone(), observation.order)),
+            );
         }
         for (id, options, order) in sources {
             let Some(observer) = self.observers.get_mut(&id) else {
@@ -228,18 +217,13 @@ impl MutationObservers {
                     document: removed_id.document,
                     node: removed_id.node,
                 });
-                if observer
+                observer
                     .transient
-                    .iter()
-                    .any(|existing| existing.target == root && existing.order == order)
-                {
-                    continue;
-                }
-                observer.transient.push(Observation {
-                    target: root,
-                    options: options.clone(),
-                    order,
-                });
+                    .entry((root, order))
+                    .or_insert_with(|| Observation {
+                        options: options.clone(),
+                        order,
+                    });
             }
         }
     }

@@ -829,7 +829,6 @@ pub(crate) struct ObserverOptions {
 
 #[derive(Clone)]
 pub(crate) struct Observation {
-    pub target: NodeReference,
     pub options: ObserverOptions,
     pub order: u64,
 }
@@ -890,10 +889,22 @@ pub(crate) struct ObserverState {
     pub callback: Persistent<Function<'static>>,
     // https://dom.spec.whatwg.org/#notify-mutation-observers
     pub object: Option<Persistent<Object<'static>>>,
-    pub observations: Vec<Observation>,
+    pub observations: BTreeMap<NodeReference, Observation>,
     // https://dom.spec.whatwg.org/#mutation-observers
-    pub transient: Vec<Observation>,
+    pub transient: BTreeMap<(NodeReference, u64), Observation>,
     pub queue: Vec<RecordData>,
+}
+
+impl ObserverState {
+    // https://dom.spec.whatwg.org/#registered-observer-list
+    pub(crate) fn registered_on(&self, target: NodeId) -> impl Iterator<Item = &Observation> {
+        let target = NodeReference::Tree(target);
+        self.observations.get(&target).into_iter().chain(
+            self.transient
+                .range((target, u64::MIN)..=(target, u64::MAX))
+                .map(|(_, observation)| observation),
+        )
+    }
 }
 
 pub(crate) struct ReadyObserver {
@@ -4366,16 +4377,12 @@ pub(super) fn match_observation(
     let mut first_registration = None;
     let mut want_attribute_old_value = false;
     let mut want_character_data_old_value = false;
-    for observation in observer.observations.iter().chain(&observer.transient) {
-        let Some(root) = observation.target.tree() else {
-            continue;
-        };
-        if root.document != document {
-            continue;
-        }
-        let Some(depth) = ancestor_distance(base, root.node, target.node) else {
-            continue;
-        };
+    let registrations = inclusive_ancestors(base, target).enumerate();
+    for (depth, observation) in registrations.flat_map(|(depth, ancestor)| {
+        observer
+            .registered_on(ancestor)
+            .map(move |observation| (depth, observation))
+    }) {
         if depth != 0 && !observation.options.subtree {
             continue;
         }
@@ -4477,33 +4484,22 @@ pub(super) fn observes_region(
     if target.document != document {
         return false;
     }
-    observer
-        .observations
-        .iter()
-        .chain(&observer.transient)
-        .any(|observation| {
-            observation.target.tree().is_some_and(|root| {
-                root.document == document
-                    && ancestor_distance(base, root.node, target.node).is_some()
-            })
-        })
+    inclusive_ancestors(base, target)
+        .any(|ancestor| observer.registered_on(ancestor).next().is_some())
 }
 
-fn ancestor_distance(
+// https://dom.spec.whatwg.org/#concept-tree-inclusive-ancestor
+pub(super) fn inclusive_ancestors(
     base: &blitz_dom::BaseDocument,
-    ancestor: BlitzNodeId,
-    node: BlitzNodeId,
-) -> Option<usize> {
-    let mut cursor = Some(node);
-    let mut depth = 0;
-    while let Some(id) = cursor {
-        if id == ancestor {
-            return Some(depth);
-        }
-        cursor = base.get_node(id).and_then(|node| node.parent);
-        depth += 1;
-    }
-    None
+    node: NodeId,
+) -> impl Iterator<Item = NodeId> {
+    std::iter::successors(Some(node), |current| {
+        let parent = base.get_node(current.node)?.parent?;
+        Some(NodeId {
+            document: current.document,
+            node: parent,
+        })
+    })
 }
 
 #[derive(Clone)]
