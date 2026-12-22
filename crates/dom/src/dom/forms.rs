@@ -4,12 +4,14 @@ use blitz_dom::{BaseDocument, Dirtiness, NodeData};
 
 use crate::Parsed;
 use crate::dom::tree::{
-    BlitzId, NodeId, attr, form_owner_of, html_namespace, is_connected, is_html_element,
+    BlitzId, NodeId, attr, form_owner_of, html_namespace, is_connected, is_html_element, root_of,
 };
 
 pub enum PendingEntry {
     Text(String, String),
     Files(String, NodeId),
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#face-entry-construction
+    Custom(String, NodeId),
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
@@ -101,7 +103,8 @@ pub fn collect_pending_entries(
             continue;
         }
         let local = element.name.local.as_str();
-        if !matches!(local, "input" | "textarea" | "select" | "button") {
+        let is_custom = element.is_form_associated_custom();
+        if !is_custom && !matches!(local, "input" | "textarea" | "select" | "button") {
             continue;
         }
         if form_owner_of(base, document, current) != Some(form) {
@@ -118,7 +121,7 @@ pub fn collect_pending_entries(
             && local == "input"
             && crate::dom::input::input_type(base, current)
                 == Some(crate::dom::input::InputType::Image);
-        if (control_name.is_empty() && !is_image_submitter)
+        if (control_name.is_empty() && !is_image_submitter && !is_custom)
             || is_disabled(base, current)
             || has_datalist_ancestor(base, current)
         {
@@ -185,6 +188,9 @@ pub fn pending_entry(
     let id = NodeId { document, node };
     let base = &parsed.document.base;
     let value_attr = || attr(base, node, "value").unwrap_or_default().to_owned();
+    if is_form_associated_custom(base, node) {
+        return vec![PendingEntry::Custom(control_name.to_owned(), id)];
+    }
     let mut entries = match local {
         "textarea" => {
             let mut value = textarea_api_value(base, node);
@@ -416,6 +422,55 @@ pub fn option_select_owner(base: &BaseDocument, node: BlitzId) -> Option<BlitzId
     None
 }
 
+// https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
+#[must_use]
+pub fn is_form_associated_custom(base: &BaseDocument, node: BlitzId) -> bool {
+    base.get_node(node)
+        .and_then(|tree| tree.data.downcast_element())
+        .is_some_and(blitz_dom::ElementData::is_form_associated_custom)
+}
+
+// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
+#[must_use]
+pub fn form_listed_elements(base: &BaseDocument, form: NodeId) -> Vec<NodeId> {
+    let mut elements = listed_elements(base, form.document, root_of(base, form.node));
+    elements.retain(|element| form_owner_of(base, form.document, element.node) == Some(form));
+    elements
+}
+
+// https://html.spec.whatwg.org/multipage/forms.html#category-listed — image inputs are left out, as `form.elements` and `fieldset.elements` ask.
+#[must_use]
+pub fn listed_elements(base: &BaseDocument, document: u32, root: BlitzId) -> Vec<NodeId> {
+    let mut listed = Vec::new();
+    let mut stack: Vec<BlitzId> = base.get_node(root).map_or_else(Vec::new, |tree| {
+        tree.children.iter().rev().copied().collect()
+    });
+    while let Some(node) = stack.pop() {
+        let Some(tree) = base.get_node(node) else {
+            continue;
+        };
+        stack.extend(tree.children.iter().rev().copied());
+        let Some(element) = tree.data.downcast_element() else {
+            continue;
+        };
+        if element.name.ns != html_namespace() {
+            continue;
+        }
+        let is_listed = match element.name.local.as_str() {
+            "button" | "fieldset" | "object" | "output" | "select" | "textarea" => true,
+            "input" => {
+                crate::dom::input::input_type(base, node)
+                    != Some(crate::dom::input::InputType::Image)
+            }
+            _ => element.is_form_associated_custom(),
+        };
+        if is_listed {
+            listed.push(NodeId { document, node });
+        }
+    }
+    listed
+}
+
 // https://html.spec.whatwg.org/multipage/forms.html#category-label
 fn is_labelable(base: &BaseDocument, node: BlitzId) -> bool {
     let Some(element) = base
@@ -433,7 +488,7 @@ fn is_labelable(base: &BaseDocument, node: BlitzId) -> bool {
             !attr(base, node, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
         }
         "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
-        _ => false,
+        _ => element.is_form_associated_custom(),
     }
 }
 

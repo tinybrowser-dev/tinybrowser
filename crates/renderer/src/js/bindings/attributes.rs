@@ -15,7 +15,7 @@ use std::rc::Rc;
 use blitz_dom::Dirtiness;
 use markup5ever::{LocalName, QualName};
 
-use crate::documents::JournalEntry;
+use crate::documents::{JournalEntry, ReferenceKey, ReferenceSource};
 use crate::dom::tree::{NodeId, qualified_name};
 use crate::js::world::{
     AttrAttachError, AttrState, EventTargetKey, FrameNavigation, Handle, NavigationTarget, World,
@@ -2115,7 +2115,11 @@ pub(crate) fn remove_attribute_sync(
             // https://w3c.github.io/aria/#enumerated-attribute-values-html
             // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
             parsed.document.clear_enumerated_null(element.node, local);
-            parsed.document.clear_element_reference(element.node, local);
+            parsed.document.clear_element_reference(&ReferenceKey {
+                element: element.node,
+                source: ReferenceSource::Element,
+                attribute: local.to_owned(),
+            });
             parsed
                 .document
                 .base
@@ -2258,7 +2262,11 @@ pub(crate) fn set_attribute_sync(
     // https://w3c.github.io/aria/#enumerated-attribute-values-html
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
     parsed.document.clear_enumerated_null(element.node, local);
-    parsed.document.clear_element_reference(element.node, local);
+    parsed.document.clear_element_reference(&ReferenceKey {
+        element: element.node,
+        source: ReferenceSource::Element,
+        attribute: local.to_owned(),
+    });
     parsed.document.record(JournalEntry::Attributes {
         target: element,
         // https://dom.spec.whatwg.org/#handle-attribute-changes

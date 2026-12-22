@@ -9,6 +9,7 @@ use rquickjs::{
     },
 };
 
+use crate::dom::forms::form_listed_elements;
 use crate::dom::tree::{self, BlitzId, NodeId};
 
 use super::super::{array_index, atom_name, owning_world, wrap_node};
@@ -60,7 +61,7 @@ pub(super) fn named_property_names<'js>(
             return Ok(Vec::new());
         };
         let base = &parsed.document.base;
-        let count = listed_elements(base, form).len();
+        let count = form_listed_elements(base, form).len();
         let names = supported_names(
             base,
             form,
@@ -163,7 +164,7 @@ fn indexed_element<'js>(ctx: &Ctx<'js>, form: NodeId, index: u32) -> Result<Opti
         let Some(parsed) = world.document(form) else {
             return Ok(None);
         };
-        listed_elements(&parsed.document.base, form)
+        form_listed_elements(&parsed.document.base, form)
             .get(usize::try_from(index).unwrap_or(usize::MAX))
             .copied()
     };
@@ -237,60 +238,32 @@ fn named_matches(base: &blitz_dom::BaseDocument, form: NodeId, name: &str) -> Ve
 }
 
 fn named_candidates(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId> {
-    let mut candidates = listed_elements(base, form);
-    candidates.extend(
-        tree_elements(base, form.document)
-            .into_iter()
-            .filter(|element| {
-                tree::is_html_element(base, element.node, "img")
-                    && tree::form_owner_of(base, form.document, element.node) == Some(form)
-            }),
-    );
+    let mut candidates = form_listed_elements(base, form);
+    candidates.extend(tree_elements(base, form).into_iter().filter(|element| {
+        tree::is_html_element(base, element.node, "img")
+            && tree::form_owner_of(base, form.document, element.node) == Some(form)
+    }));
     candidates.sort_by(|a, b| tree::tree_order(base, form.document, a.node, b.node));
     candidates
 }
 
-// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
-fn listed_elements(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId> {
-    tree_elements(base, form.document)
-        .into_iter()
-        .filter(|element| {
-            let is_input = tree::is_html_element(base, element.node, "input");
-            let listed = is_input
-                || [
-                    "button", "fieldset", "object", "output", "select", "textarea",
-                ]
-                .iter()
-                .any(|local| tree::is_html_element(base, element.node, local));
-            if !listed {
-                return false;
-            }
-            if is_input && is_image_input(base, element.node) {
-                return false;
-            }
-            tree::form_owner_of(base, form.document, element.node) == Some(form)
-        })
-        .collect()
-}
-
-fn tree_elements(base: &blitz_dom::BaseDocument, document: u32) -> Vec<NodeId> {
+fn tree_elements(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId> {
     let mut elements = Vec::new();
     let mut stack: Vec<BlitzId> = base
-        .get_node(base.root_node().id)
+        .get_node(tree::root_of(base, form.node))
         .map_or_default(|node| node.children.iter().rev().copied().collect());
     while let Some(node) = stack.pop() {
         if let Some(tree) = base.get_node(node) {
             if tree.data.downcast_element().is_some() {
-                elements.push(NodeId { document, node });
+                elements.push(NodeId {
+                    document: form.document,
+                    node,
+                });
             }
             stack.extend(tree.children.iter().rev().copied());
         }
     }
     elements
-}
-
-fn is_image_input(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
-    tree::attr(base, node, "type").is_some_and(|value| value.eq_ignore_ascii_case("image"))
 }
 
 fn matches_name(base: &blitz_dom::BaseDocument, node: BlitzId, name: &str) -> bool {

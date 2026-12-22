@@ -14,6 +14,8 @@ pub enum ImportSnapshot {
         attributes: Vec<blitz_dom::Attribute>,
         // https://html.spec.whatwg.org/multipage/input.html#input-element-cloning-steps
         form_state: blitz_dom::FormControlState,
+        // https://dom.spec.whatwg.org/#concept-node-adopt — an adopted element keeps its custom element state, a cloned one does not.
+        custom_element: Option<Box<blitz_dom::CustomElementState>>,
         children: Vec<ImportSnapshot>,
         shadow_root: Option<ShadowRootSnapshot>,
     },
@@ -143,6 +145,9 @@ pub fn import_snapshot(
                 name,
                 attributes,
                 form_state: element.form_state.clone(),
+                custom_element: (shadow_roots == ShadowRoots::All)
+                    .then(|| element.custom_element.clone())
+                    .flatten(),
                 children,
                 shadow_root: shadow_root_snapshot(doc, id.document, element, shadow_roots),
             })
@@ -194,6 +199,7 @@ pub fn materialize_import(
             name,
             attributes,
             form_state,
+            custom_element,
             children,
             shadow_root,
         } => {
@@ -207,6 +213,7 @@ pub fn materialize_import(
                 .and_then(|node| node.element_data_mut())
             {
                 element.adopt_cloned_state(form_state.clone());
+                element.custom_element.clone_from(custom_element);
             }
             // https://html.spec.whatwg.org/multipage/input.html#the-input-element
             crate::dom::input::sync_sanitized_value(doc, blitz_id);

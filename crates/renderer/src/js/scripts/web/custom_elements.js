@@ -2,7 +2,14 @@
 {
   const definitions = new __tbPrivateMap();
   const constructors = new __tbPrivateMap();
-  const upgraded = host.slots();
+  // https://dom.spec.whatwg.org/#concept-element-custom-element-state
+  const elementStates = host.slots();
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
+  const customControls = host.slots('tinybrowser.custom-control');
+  const controlsWithFormAttribute = new __tbPrivateSet();
+  let definesFormAssociated = false;
+  const attachedInternals = host.slots();
+  const shadowsHiddenFromInternals = host.slots();
   const connected = host.slots();
   // https://dom.spec.whatwg.org/#move
   const atomicMoves = host.slots();
@@ -35,6 +42,7 @@
   const nodeTypeGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
   const firstChildGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'firstChild').get;
   const nextSiblingGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'nextSibling').get;
+  const getRootNode = Node.prototype.getRootNode;
   const ownerDocumentGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get;
   const internalShadowRootOf = host.__tbShadowRootOf;
   const listLengthGetter = __tbGetOwnPropertyDescriptor(NodeList.prototype, 'length').get;
@@ -50,6 +58,10 @@
 
   function isConnected(element) {
     return nativeApply(connectedGetter, element, []);
+  }
+
+  function isCustom(element) {
+    return elementStates.get(element) === 'custom';
   }
 
   // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-definition
@@ -82,7 +94,7 @@
 
   function notifyConnected(root) {
     visitElements(root, function(element) {
-      if (!upgraded.has(element) || connected.has(element) || !isConnected(element)) return;
+      if (!isCustom(element) || connected.has(element) || !isConnected(element)) return;
       connected.add(element);
       invoke(element, 'connectedCallback', []);
     });
@@ -94,7 +106,7 @@
     if (definitions.size === 0) return;
     atomicMoves.add(node);
     visitElements(node, function(element) {
-      if (!upgraded.has(element) || !isConnected(element)) return;
+      if (!isCustom(element) || !isConnected(element)) return;
       const callbacks = definitions.get(localNameOf(element))?.callbacks;
       if (!callbacks) return;
       if (typeof callbacks.connectedMoveCallback === 'function') {
@@ -113,7 +125,7 @@
 
   function notifyDisconnected(root) {
     visitElements(root, function(element) {
-      if (!upgraded.has(element) || !connected.has(element)) return;
+      if (!isCustom(element) || !connected.has(element)) return;
       connected.delete(element);
       invoke(element, 'disconnectedCallback', []);
     });
@@ -161,14 +173,25 @@
   }
 
   function enqueueUpgrade(element, definition) {
-    if (upgraded.has(element)) return;
+    if (elementStates.has(element)) return;
     enqueueReaction(element, deliverUpgrade, [definition]);
   }
 
-  function upgradeElement(element, definition) {
-    if (upgraded.has(element) || localNameOf(element) !== definition.name) return;
-    upgraded.add(element);
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
+  function associateWithForms(element, definition) {
+    if (!definition.formAssociated) return;
+    customControls.set(element, { owner: null, disabled: false, flags: null, value: null });
+  }
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#upgrades
+  function constructElement(element, definition) {
+    elementStates.set(element, 'failed');
     nativeApply(observe, observer, [element, observerOptions]);
+    if (definition.disableShadow && anyShadowRootOf(element)) {
+      throw new DOMException('the definition disables shadow roots', 'NotSupportedError');
+    }
+    elementStates.set(element, 'precustomized');
+    associateWithForms(element, definition);
     try {
       host.__tbPushCustomConstruction(element);
       let constructed;
@@ -178,8 +201,85 @@
         host.__tbDiscardCustomConstruction(element);
       }
       if (constructed !== element) throw new TypeError('custom element constructor returned another object');
-      // https://html.spec.whatwg.org/multipage/custom-elements.html#upgrades
       __tbSetPrototypeOf(element, definition.constructor.prototype);
+    } catch (error) {
+      elementStates.set(element, 'failed');
+      customControls.delete(element);
+      throw error;
+    }
+    elementStates.set(element, 'custom');
+    if (definition.formAssociated) host.__tbSetFormAssociated(element);
+  }
+
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions
+  function refreshControl(element) {
+    const control = customControls.get(element);
+    if (control === undefined || !isCustom(element)) return;
+    const inTree = isConnected(element);
+    if (inTree && nativeApply(hasAttribute, element, ['form'])) {
+      controlsWithFormAttribute.add(element);
+    } else {
+      controlsWithFormAttribute.delete(element);
+    }
+    if (!inTree) {
+      nativeApply(observe, observer, [nativeApply(getRootNode, element, []), observerOptions]);
+    }
+    const owner = host.__tbFormOwner(element);
+    if (owner !== (control.owner?.deref() ?? null)) {
+      control.owner = owner === null ? null : new WeakRef(owner);
+      invoke(element, 'formAssociatedCallback', [owner]);
+    }
+    const disabled = host.__tbIsActuallyDisabled(element);
+    if (disabled !== control.disabled) {
+      control.disabled = disabled;
+      invoke(element, 'formDisabledCallback', [disabled]);
+    }
+  }
+
+  function refreshControls(root) {
+    if (definesFormAssociated) visitElements(root, refreshControl);
+  }
+
+  function refreshControlsWithFormAttribute() {
+    for (const element of controlsWithFormAttribute.values()) refreshControl(element);
+  }
+
+  // https://html.spec.whatwg.org/multipage/form-elements.html#concept-fieldset-disabled
+  function containsLegend(nodes) {
+    for (let index = 0, length = nativeApply(listLengthGetter, nodes, []); index < length; ++index) {
+      if (nativeApply(listItem, nodes, [index]) instanceof HTMLLegendElement) return true;
+    }
+    return false;
+  }
+
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
+  function refreshAfterChildListChange(record) {
+    if (!definesFormAssociated) return;
+    refreshControlsWithFormAttribute();
+    if (record.target instanceof HTMLFieldSetElement
+        && (containsLegend(record.removedNodes) || containsLegend(record.addedNodes))) {
+      refreshControls(record.target);
+    }
+  }
+
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
+  function refreshAfterAttributeChange(record) {
+    if (!definesFormAssociated || record.attributeNamespace !== null) return;
+    if (record.attributeName === 'id') {
+      refreshControlsWithFormAttribute();
+    } else if (record.attributeName === 'form') {
+      refreshControl(record.target);
+    } else if (record.attributeName === 'disabled') {
+      if (record.target instanceof HTMLFieldSetElement) refreshControls(record.target);
+      else refreshControl(record.target);
+    }
+  }
+
+  function upgradeElement(element, definition) {
+    if (elementStates.has(element) || localNameOf(element) !== definition.name) return;
+    try {
+      constructElement(element, definition);
       for (const name of definition.observed) {
         if (nativeApply(hasAttribute, element, [name])) {
           invoke(element, 'attributeChangedCallback', [name, null, nativeApply(getAttribute, element, [name]), null]);
@@ -189,6 +289,7 @@
         connected.add(element);
         invoke(element, 'connectedCallback', []);
       }
+      refreshControl(element);
     } catch (error) {
       console.error(error);
     }
@@ -220,6 +321,8 @@
         if (definitionRunning) throw new DOMException('custom element definition is running', 'NotSupportedError');
         let callbacks;
         let observed;
+        let disabledFeatures;
+        let formAssociated;
         definitionRunning = true;
         try {
           callbacks = createObject(null);
@@ -237,8 +340,8 @@
           if (callbacks.attributeChangedCallback !== undefined) {
             observed = toSequence(constructor.observedAttributes);
           }
-          toSequence(constructor.disabledFeatures);
-          const formAssociated = Boolean(constructor.formAssociated);
+          disabledFeatures = toSequence(constructor.disabledFeatures);
+          formAssociated = Boolean(constructor.formAssociated);
           if (formAssociated) {
             for (let index = 0; index < formCallbackNames.length; ++index) {
               const key = formCallbackNames[index];
@@ -252,7 +355,16 @@
         } finally {
           definitionRunning = false;
         }
-        const definition = { name, constructor, observed, callbacks };
+        const definition = {
+          name,
+          constructor,
+          observed,
+          callbacks,
+          formAssociated,
+          disableInternals: nativeApply(arrayIncludes, disabledFeatures, ['internals']),
+          disableShadow: nativeApply(arrayIncludes, disabledFeatures, ['shadow']),
+        };
+        definesFormAssociated ||= formAssociated;
         definitions.set(name, definition);
         constructors.set(constructor, name);
         noteDefined();
@@ -312,7 +424,10 @@
     }
     ensureObserving();
     const element = nativeApply(nativeCreateElement, document, [name]);
-    upgraded.add(element);
+    elementStates.set(element, 'custom');
+    const definition = definitions.get(name);
+    associateWithForms(element, definition);
+    if (definition.formAssociated) host.__tbSetFormAssociated(element);
     nativeApply(observe, observer, [element, observerOptions]);
     const proto = newTarget.prototype;
     if (proto !== null && (typeof proto === 'object' || typeof proto === 'function')) {
@@ -362,20 +477,9 @@
   // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
   host.__tbConstructParsedElement = function(element) {
     const definition = definitionFor(element);
-    if (!definition || upgraded.has(element)) return false;
-    upgraded.add(element);
-    nativeApply(observe, observer, [element, observerOptions]);
+    if (!definition || elementStates.has(element)) return false;
     try {
-      host.__tbPushCustomConstruction(element);
-      let constructed;
-      try {
-        constructed = nativeConstruct(definition.constructor, [], definition.constructor);
-      } finally {
-        host.__tbDiscardCustomConstruction(element);
-      }
-      if (constructed !== element) throw new TypeError('custom element constructor returned another object');
-      // https://html.spec.whatwg.org/multipage/custom-elements.html#upgrades
-      __tbSetPrototypeOf(element, definition.constructor.prototype);
+      constructElement(element, definition);
       pendingParsed.add(element);
       return true;
     } catch (error) {
@@ -399,11 +503,13 @@
     pendingParsed.delete(root);
     if (!isConnected(root) || definitions.size === 0) return;
     pushReactions();
-    try { notifyConnected(root); } finally { popReactions(); }
+    try {
+      refreshControls(root);
+      notifyConnected(root);
+    } finally { popReactions(); }
   };
   host.__tbUpgradeParsedTree = function(root) {
-    if (!isConnected(root)) return;
-    upgradeFromNodeDocument(root);
+    if (isConnected(root)) upgradeFromNodeDocument(root);
     if (definitions.size === 0) return;
     pushReactions();
     try { upgradeTree(root); } finally { popReactions(); }
@@ -473,12 +579,14 @@
         const removed = record.removedNodes;
         for (let childIndex = 0, length = nativeApply(listLengthGetter, removed, []); childIndex < length; ++childIndex) {
           const node = nativeApply(listItem, removed, [childIndex]);
+          refreshControls(node);
           if (atomicMoves.has(node)) continue;
           notifyDisconnected(node);
         }
         const added = record.addedNodes;
         for (let childIndex = 0, length = nativeApply(listLengthGetter, added, []); childIndex < length; ++childIndex) {
           const node = nativeApply(listItem, added, [childIndex]);
+          refreshControls(node);
           if (atomicMoves.has(node)) {
             atomicMoves.delete(node);
             continue;
@@ -486,13 +594,15 @@
           if (isConnected(node)) upgradeTree(node);
           notifyConnected(node);
         }
-      } else if (record.type === 'attributes' && upgraded.has(record.target)) {
-        const definition = definitions.get(localNameOf(record.target));
+        refreshAfterChildListChange(record);
+      } else if (record.type === 'attributes') {
+        const definition = isCustom(record.target) ? definitions.get(localNameOf(record.target)) : undefined;
         if (definition && nativeApply(arrayIncludes, definition.observed, [record.attributeName])) {
           invoke(record.target, 'attributeChangedCallback', [
             record.attributeName, record.oldValue, nativeApply(mapGet, newValues, [record]), record.attributeNamespace,
           ]);
         }
+        refreshAfterAttributeChange(record);
       }
     }
   }
@@ -513,11 +623,45 @@
   const nativeAttachShadow = Element.prototype.attachShadow;
   if (typeof nativeAttachShadow === 'function') {
     Element.prototype.attachShadow = function attachShadow(init) {
+      // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
+      if (definitionFor(this)?.disableShadow) {
+        throw new DOMException('the definition disables shadow roots', 'NotSupportedError');
+      }
+      const hadShadow = anyShadowRootOf(this) !== null;
       const shadow = nativeApply(nativeAttachShadow, this, [init]);
       if (shadow) {
         nativeApply(observe, observer, [shadow, observerOptions]);
+        const state = elementStates.get(this);
+        if (!hadShadow && state !== 'precustomized' && state !== 'custom') {
+          shadowsHiddenFromInternals.add(shadow);
+        }
       }
       return shadow;
     };
   }
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-attachinternals
+  host.__tbClaimInternals = function(element) {
+    const definition = definitionFor(element);
+    const state = elementStates.get(element);
+    if (!definition || definition.disableInternals || attachedInternals.has(element)
+        || (state !== 'precustomized' && state !== 'custom')) {
+      throw new DOMException('the element cannot have internals attached', 'NotSupportedError');
+    }
+    attachedInternals.add(element);
+  };
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-shadowroot
+  host.__tbInternalsShadowRoot = function(element) {
+    const shadow = anyShadowRootOf(element);
+    return shadow !== null && !shadowsHiddenFromInternals.has(shadow) ? shadow : null;
+  };
+
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
+  host.__tbResetCustomControls = function(form) {
+    if (!definesFormAssociated) return;
+    for (const element of host.__tbFormElements(form)) {
+      if (customControls.has(element)) invoke(element, 'formResetCallback', []);
+    }
+  };
 }

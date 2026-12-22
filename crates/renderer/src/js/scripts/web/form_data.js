@@ -40,6 +40,9 @@
     return list;
   };
 
+  // https://xhr.spec.whatwg.org/#concept-formdata-entry-list
+  host.__tbFormDataEntries = value => lists.get(value);
+
   // https://xhr.spec.whatwg.org/#create-an-entry
   const createEntry = (value, filename) => {
     if (globalThis.Blob && value instanceof globalThis.Blob) {

@@ -14,6 +14,7 @@ mod clone;
 mod collections;
 mod cssom_host;
 mod document;
+mod element_internals;
 mod element_reference;
 pub(crate) mod enumerated;
 mod exceptions;
@@ -61,7 +62,7 @@ pub(super) use document::{
     document_name_case, document_url_string, is_main_document,
 };
 pub(super) use element_reference::{
-    get_element_reference, get_element_reference_list, set_element_reference,
+    ReflectedReference, get_element_reference, get_element_reference_list, set_element_reference,
     set_element_reference_list,
 };
 pub(super) use exceptions::JsDomException;
@@ -899,6 +900,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     Class::<JsTokenList>::define(&globals)?;
     Class::<JsNamedNodeMap>::define(&globals)?;
     forms::install(ctx, &crate::js::bridge::object(ctx)?)?;
+    element_internals::install(&crate::js::bridge::object(ctx)?)?;
     Class::<JsDomParser>::define(&globals)?;
     crate::js::bridge::evaluate_shim(ctx, &parsing::DOMPARSER_CTOR_SHIM)?;
     Class::<JsXmlSerializer>::define(&globals)?;

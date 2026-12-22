@@ -36,7 +36,7 @@ impl<'js> html_form_element_generated::HTMLFormElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/forms.html#dom-form-reset
     fn reset(&self, ctx: Ctx<'js>) -> Result<()> {
-        self.reset_form(ctx)
+        reset_form(&ctx, self.handle.get().0)
     }
 }
 
@@ -717,112 +717,6 @@ impl JsNode {
         )
     }
 
-    // https://html.spec.whatwg.org/multipage/forms.html#dom-form-reset
-    pub(super) fn reset_form(&self, ctx: Ctx<'_>) -> Result<()> {
-        let owner = world_for_node(&ctx, self.handle.get().0)?;
-        let is_form = owner
-            .borrow()
-            .document(self.handle.get().0)
-            .is_some_and(|parsed| {
-                crate::dom::tree::is_html_element(
-                    &parsed.document.base,
-                    self.handle.get().0.node,
-                    "form",
-                )
-            });
-        if !is_form {
-            return Err(throw_dom(
-                &ctx,
-                "InvalidStateError",
-                "reset is only available on a form",
-            ));
-        }
-        // https://html.spec.whatwg.org/multipage/forms.html#concept-form-reset
-        if !crate::js::events::fire_trusted_cancelable(
-            &ctx,
-            crate::js::world::EventTargetKey::Node(self.handle.get().0),
-            "reset",
-            true,
-            true,
-        )? {
-            return Ok(());
-        }
-        let world_rc = world(&ctx)?;
-        let (document, controls, outputs) = {
-            let world = world_rc.borrow();
-            let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
-                return Ok(());
-            };
-            let controls =
-                form_controls(&parsed.document.base, parsed.id, self.handle.get().0.node);
-            {
-                let mut mutator = parsed.document.base.mutate();
-                for control in &controls {
-                    mutator.reset_control(*control);
-                }
-            }
-            let mut outputs = Vec::new();
-            for control in &controls {
-                if crate::dom::tree::is_html_element(&parsed.document.base, *control, "input") {
-                    crate::dom::input::sync_sanitized_value(&mut parsed.document, *control);
-                } else if crate::dom::tree::is_html_element(
-                    &parsed.document.base,
-                    *control,
-                    "select",
-                ) {
-                    crate::dom::forms::reset_select_selectedness(&mut parsed, *control);
-                } else if crate::dom::tree::is_html_element(
-                    &parsed.document.base,
-                    *control,
-                    "output",
-                ) {
-                    // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
-                    let id = NodeId {
-                        document: parsed.id,
-                        node: *control,
-                    };
-                    let frozen = world
-                        .with_control_state(id, |state| {
-                            state
-                                .output_value_mode
-                                .then(|| state.output_default_value.clone())
-                                .flatten()
-                        })
-                        .flatten();
-                    let text = frozen.map_or_else(
-                        || parsed.document.descendant_dom_text(*control),
-                        |units| crate::dom_string::DomString::from(units.as_slice()),
-                    );
-                    outputs.push((*control, text));
-                }
-            }
-            (parsed.id, controls, outputs)
-        };
-        // https://html.spec.whatwg.org/multipage/input.html#the-input-element
-        {
-            let mut world = world_rc.borrow_mut();
-            for control in controls {
-                let id = NodeId {
-                    document,
-                    node: control,
-                };
-                world.clear_control_edit_state(id);
-                if outputs.iter().any(|(output, _)| *output == control) {
-                    // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
-                    world.with_control_mut(id, |state| {
-                        state.output_value_mode = false;
-                        state.output_default_value = None;
-                    });
-                }
-            }
-        }
-        if outputs.is_empty() {
-            return Ok(());
-        }
-        // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
-        restore_outputs(&ctx, &world_rc, document, outputs)
-    }
-
     // https://html.spec.whatwg.org/multipage/forms.html#dom-form-action
     pub(super) fn action(&self, ctx: Ctx<'_>) -> Result<String> {
         let world_rc = world(&ctx)?;
@@ -1371,6 +1265,100 @@ fn restore_outputs(
     };
     world_rc.borrow().destroy_child_navigables(&iframes);
     schedule_mutation_delivery(ctx)
+}
+
+// https://html.spec.whatwg.org/multipage/forms.html#dom-form-reset
+pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result<()> {
+    let owner = world_for_node(ctx, form)?;
+    let is_form = owner.borrow().document(form).is_some_and(|parsed| {
+        crate::dom::tree::is_html_element(&parsed.document.base, form.node, "form")
+    });
+    if !is_form {
+        return Err(throw_dom(
+            ctx,
+            "InvalidStateError",
+            "reset is only available on a form",
+        ));
+    }
+    // https://html.spec.whatwg.org/multipage/forms.html#concept-form-reset
+    if !crate::js::events::fire_trusted_cancelable(
+        ctx,
+        crate::js::world::EventTargetKey::Node(form),
+        "reset",
+        true,
+        true,
+    )? {
+        return Ok(());
+    }
+    let world_rc = world(ctx)?;
+    let (document, controls, outputs) = {
+        let world = world_rc.borrow();
+        let Some(mut parsed) = world.document_mut(form) else {
+            return Ok(());
+        };
+        let controls = form_controls(&parsed.document.base, parsed.id, form.node);
+        {
+            let mut mutator = parsed.document.base.mutate();
+            for control in &controls {
+                mutator.reset_control(*control);
+            }
+        }
+        let mut outputs = Vec::new();
+        for control in &controls {
+            if crate::dom::tree::is_html_element(&parsed.document.base, *control, "input") {
+                crate::dom::input::sync_sanitized_value(&mut parsed.document, *control);
+            } else if crate::dom::tree::is_html_element(&parsed.document.base, *control, "select") {
+                crate::dom::forms::reset_select_selectedness(&mut parsed, *control);
+            } else if crate::dom::tree::is_html_element(&parsed.document.base, *control, "output") {
+                // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
+                let id = NodeId {
+                    document: parsed.id,
+                    node: *control,
+                };
+                let frozen = world
+                    .with_control_state(id, |state| {
+                        state
+                            .output_value_mode
+                            .then(|| state.output_default_value.clone())
+                            .flatten()
+                    })
+                    .flatten();
+                let text = frozen.map_or_else(
+                    || parsed.document.descendant_dom_text(*control),
+                    |units| crate::dom_string::DomString::from(units.as_slice()),
+                );
+                outputs.push((*control, text));
+            }
+        }
+        (parsed.id, controls, outputs)
+    };
+    // https://html.spec.whatwg.org/multipage/input.html#the-input-element
+    {
+        let mut world = world_rc.borrow_mut();
+        for control in controls {
+            let id = NodeId {
+                document,
+                node: control,
+            };
+            world.clear_control_edit_state(id);
+            if outputs.iter().any(|(output, _)| *output == control) {
+                // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
+                world.with_control_mut(id, |state| {
+                    state.output_value_mode = false;
+                    state.output_default_value = None;
+                });
+            }
+        }
+    }
+    // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
+    if !outputs.is_empty() {
+        restore_outputs(ctx, &world_rc, document, outputs)?;
+    }
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions
+    let form = wrap_node(ctx, form)?;
+    crate::js::bridge::object(ctx)?
+        .get::<_, rquickjs::Function>("__tbResetCustomControls")?
+        .call((form,))
 }
 
 fn form_controls(

@@ -2256,13 +2256,18 @@ pub(super) fn note_connected_move(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
 }
 
 // https://dom.spec.whatwg.org/#concept-create-element
-pub(super) fn upgrade_parsed_tree(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+pub(super) fn upgrade_parsed_trees(ctx: &Ctx<'_>, roots: &[NodeId]) -> Result<()> {
+    if !crate::js::reactions::any_defined(ctx)? {
+        return Ok(());
+    }
     let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbUpgradeParsedTree")
     else {
         return Ok(());
     };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
+    for root in roots {
+        hook.call::<_, ()>((wrap_node(ctx, *root)?,))?;
+    }
+    Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token

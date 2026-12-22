@@ -9,10 +9,11 @@ use blitz_dom::{BaseDocument, CopyStyleGetters, NodeData};
 use style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
 
 use crate::Parsed;
+use crate::documents::{ElementReference, ReferenceKey, ReferenceSource};
 use crate::dom::forms::{self, collapse_whitespace};
 use crate::dom::input::{self, InputType};
 use crate::dom::text;
-use crate::dom::tree::{BlitzId, NodeId, attr, html_namespace};
+use crate::dom::tree::{BlitzId, NodeId, attr, html_namespace, in_reflection_scope};
 use crate::protocol::{AxNode, AxProperty, AxPropertyValue, AxTreeOptions};
 
 const MAX_AX_NODES: usize = 16_384;
@@ -284,22 +285,11 @@ impl AxBuilder<'_> {
     // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_te
     fn compute_name(&self, node: BlitzId, html: bool, local: &str, role: &str) -> Option<String> {
         let base = self.base();
-        if let Some(ids) = attr(base, node, "aria-labelledby") {
-            let mut visited = HashSet::new();
-            let mut parts = Vec::new();
-            for token in ids.split_ascii_whitespace() {
-                if let Some(&target) = self.id_map.get(token)
-                    && let Some(text) = self.referenced_name(target, &mut visited)
-                    && !text.is_empty()
-                {
-                    parts.push(text);
-                }
-            }
-            if !parts.is_empty() {
-                return Some(parts.join(" "));
-            }
+        let labels = self.referenced_elements(node, "aria-labelledby");
+        if let Some(name) = self.referenced_names(labels, &mut HashSet::new()) {
+            return Some(name);
         }
-        if let Some(label) = attr(base, node, "aria-label") {
+        if let Some(label) = semantic_attr(base, node, "aria-label") {
             let label = collapse_whitespace(label);
             if !label.is_empty() {
                 return Some(label);
@@ -331,27 +321,58 @@ impl AxBuilder<'_> {
         None
     }
 
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-elements — the author's content attribute wins over the default from `ElementInternals`.
+    fn referenced_elements(&self, node: BlitzId, attribute: &str) -> Vec<BlitzId> {
+        let base = self.base();
+        let ids = attr(base, node, attribute);
+        let source = if ids.is_some() {
+            ReferenceSource::Element
+        } else {
+            ReferenceSource::Internals
+        };
+        let reference = self.parsed.document.element_reference(&ReferenceKey {
+            element: node,
+            source,
+            attribute: attribute.to_owned(),
+        });
+        if let Some(ElementReference::Elements(elements)) = reference {
+            return elements
+                .iter()
+                .filter(|element| in_reflection_scope(base, self.node_id(node), **element))
+                .map(|element| element.node)
+                .collect();
+        }
+        ids.unwrap_or_default()
+            .split_ascii_whitespace()
+            .filter_map(|id| self.id_map.get(id).copied())
+            .collect()
+    }
+
+    // https://www.w3.org/TR/accname-1.2/#step-2b
+    fn referenced_names(
+        &self,
+        elements: Vec<BlitzId>,
+        visited: &mut HashSet<BlitzId>,
+    ) -> Option<String> {
+        let names: Vec<String> = elements
+            .into_iter()
+            .filter_map(|element| self.referenced_name(element, visited))
+            .filter(|name| !name.is_empty())
+            .collect();
+        (!names.is_empty()).then(|| names.join(" "))
+    }
+
     // https://www.w3.org/TR/accname-1.2/#step-2b
     fn referenced_name(&self, target: BlitzId, visited: &mut HashSet<BlitzId>) -> Option<String> {
         if !visited.insert(target) {
             return None;
         }
         let base = self.base();
-        if let Some(ids) = attr(base, target, "aria-labelledby") {
-            let mut parts = Vec::new();
-            for token in ids.split_ascii_whitespace() {
-                if let Some(&next) = self.id_map.get(token)
-                    && let Some(text) = self.referenced_name(next, visited)
-                    && !text.is_empty()
-                {
-                    parts.push(text);
-                }
-            }
-            if !parts.is_empty() {
-                return Some(parts.join(" "));
-            }
+        let labels = self.referenced_elements(target, "aria-labelledby");
+        if let Some(name) = self.referenced_names(labels, visited) {
+            return Some(name);
         }
-        if let Some(label) = attr(base, target, "aria-label") {
+        if let Some(label) = semantic_attr(base, target, "aria-label") {
             let label = collapse_whitespace(label);
             if !label.is_empty() {
                 return Some(label);
@@ -372,22 +393,11 @@ impl AxBuilder<'_> {
 
     fn compute_description(&self, node: BlitzId) -> Option<String> {
         let base = self.base();
-        if let Some(ids) = attr(base, node, "aria-describedby") {
-            let mut visited = HashSet::new();
-            let mut parts = Vec::new();
-            for token in ids.split_ascii_whitespace() {
-                if let Some(&target) = self.id_map.get(token)
-                    && let Some(text) = self.referenced_name(target, &mut visited)
-                    && !text.is_empty()
-                {
-                    parts.push(text);
-                }
-            }
-            if !parts.is_empty() {
-                return Some(parts.join(" "));
-            }
+        let descriptions = self.referenced_elements(node, "aria-describedby");
+        if let Some(description) = self.referenced_names(descriptions, &mut HashSet::new()) {
+            return Some(description);
         }
-        attr(base, node, "aria-description")
+        semantic_attr(base, node, "aria-description")
             .map(collapse_whitespace)
             .filter(|description| !description.is_empty())
     }
@@ -398,7 +408,7 @@ impl AxBuilder<'_> {
         if !html {
             return None;
         }
-        if is_labelable(local) {
+        if is_labelable(local) || forms::is_form_associated_custom(base, node) {
             let target = self.node_id(node);
             let mut parts = Vec::new();
             if let Some(id) = attr(base, node, "id")
@@ -622,14 +632,14 @@ impl AxBuilder<'_> {
         local: &str,
         props: &mut Vec<AxProperty>,
     ) {
-        if let Some(autocomplete) = attr(base, node, "aria-autocomplete")
+        if let Some(autocomplete) = semantic_attr(base, node, "aria-autocomplete")
             .map(str::to_owned)
             .or_else(|| attr(base, node, "autocomplete").map(collapse_whitespace))
             && !autocomplete.is_empty()
         {
             push_string(props, "autocomplete", autocomplete);
         }
-        if let Some(popup) = attr(base, node, "aria-haspopup")
+        if let Some(popup) = semantic_attr(base, node, "aria-haspopup")
             .map(collapse_whitespace)
             .filter(|popup| !popup.is_empty())
         {
@@ -642,7 +652,7 @@ impl AxBuilder<'_> {
         {
             push_bool(props, "multiselectable", true);
         }
-        if let Some(orientation) = attr(base, node, "aria-orientation")
+        if let Some(orientation) = semantic_attr(base, node, "aria-orientation")
             .map(collapse_whitespace)
             .filter(|orientation| !orientation.is_empty())
         {
@@ -651,13 +661,13 @@ impl AxBuilder<'_> {
         if aria_true(base, node, "aria-modal") {
             push_bool(props, "modal", true);
         }
-        if let Some(live) = attr(base, node, "aria-live")
+        if let Some(live) = semantic_attr(base, node, "aria-live")
             .map(collapse_whitespace)
             .filter(|live| !live.is_empty())
         {
             push_string(props, "live", live);
         }
-        if let Some(invalid) = attr(base, node, "aria-invalid")
+        if let Some(invalid) = semantic_attr(base, node, "aria-invalid")
             .map(collapse_whitespace)
             .filter(|invalid| !invalid.eq_ignore_ascii_case("false") && !invalid.is_empty())
         {
@@ -705,12 +715,14 @@ fn push_control_properties(
     if let Some(expanded) = expanded_state(base, node, local) {
         push_bool(props, "expanded", expanded);
     }
-    if let Some(value) = attr(base, node, "aria-valuemin").or_else(|| attr(base, node, "min"))
+    if let Some(value) =
+        semantic_attr(base, node, "aria-valuemin").or_else(|| attr(base, node, "min"))
         && let Some(value) = parse_f64(value)
     {
         push_float(props, "valuemin", value);
     }
-    if let Some(value) = attr(base, node, "aria-valuemax").or_else(|| attr(base, node, "max"))
+    if let Some(value) =
+        semantic_attr(base, node, "aria-valuemax").or_else(|| attr(base, node, "max"))
         && let Some(value) = parse_f64(value)
     {
         push_float(props, "valuemax", value);
@@ -733,8 +745,8 @@ pub fn live_value(parsed: &mut Parsed, node: BlitzId) -> Option<String> {
 
 // https://www.w3.org/TR/wai-aria-1.2/#aria-valuetext
 fn live_value_impl(parsed: &mut Parsed, node: BlitzId, html: bool, local: &str) -> Option<String> {
-    if let Some(value) = attr(&parsed.document.base, node, "aria-valuetext")
-        .or_else(|| attr(&parsed.document.base, node, "aria-valuenow"))
+    if let Some(value) = semantic_attr(&parsed.document.base, node, "aria-valuetext")
+        .or_else(|| semantic_attr(&parsed.document.base, node, "aria-valuenow"))
     {
         return Some(value.to_owned());
     }
@@ -916,12 +928,27 @@ fn is_aria_hidden(base: &BaseDocument, node: BlitzId) -> bool {
     aria_true(base, node, "aria-hidden")
 }
 
+// https://html.spec.whatwg.org/multipage/dom.html#internal-content-attribute-map — the author's content attribute wins over the default from `ElementInternals`.
+fn semantic_attr<'a>(base: &'a BaseDocument, node: BlitzId, name: &str) -> Option<&'a str> {
+    attr(base, node, name).or_else(|| {
+        base.get_node(node)?
+            .data
+            .downcast_element()?
+            .custom_element
+            .as_ref()?
+            .semantics
+            .iter()
+            .find(|(semantic, _)| semantic == name)
+            .map(|(_, value)| value.as_str())
+    })
+}
+
 fn aria_true(base: &BaseDocument, node: BlitzId, name: &str) -> bool {
-    attr(base, node, name).is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    semantic_attr(base, node, name).is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
 fn aria_tristate(base: &BaseDocument, node: BlitzId, name: &str) -> Option<String> {
-    let raw = attr(base, node, name)?.trim();
+    let raw = semantic_attr(base, node, name)?.trim();
     if raw.eq_ignore_ascii_case("true") {
         Some("true".to_owned())
     } else if raw.eq_ignore_ascii_case("false") {
@@ -945,10 +972,10 @@ fn compute_role(
     html: bool,
     local: &str,
 ) -> (&'static str, Option<i64>) {
-    let aria_level = attr(base, node, "aria-level")
+    let aria_level = semantic_attr(base, node, "aria-level")
         .and_then(|raw| raw.trim().parse::<i64>().ok())
         .filter(|level| *level >= 1);
-    if let Some(raw) = attr(base, node, "role") {
+    if let Some(raw) = semantic_attr(base, node, "role") {
         for token in raw.split_ascii_whitespace() {
             if let Some(role) = concrete_role(token) {
                 if role == "none" || role == "presentation" {
@@ -1257,12 +1284,16 @@ fn has_global_aria(base: &BaseDocument, node: BlitzId) -> bool {
         "aria-relevant",
         "aria-roledescription",
     ];
-    GLOBAL.iter().any(|name| attr(base, node, name).is_some())
+    GLOBAL
+        .iter()
+        .any(|name| semantic_attr(base, node, name).is_some())
 }
 
 fn named(base: &BaseDocument, node: BlitzId) -> bool {
-    attr(base, node, "aria-label").is_some_and(|value| !collapse_whitespace(value).is_empty())
-        || attr(base, node, "aria-labelledby").is_some_and(|value| !value.trim().is_empty())
+    semantic_attr(base, node, "aria-label")
+        .is_some_and(|value| !collapse_whitespace(value).is_empty())
+        || semantic_attr(base, node, "aria-labelledby")
+            .is_some_and(|value| !value.trim().is_empty())
         || attr(base, node, "title").is_some_and(|value| !collapse_whitespace(value).is_empty())
 }
 
@@ -1341,7 +1372,7 @@ fn checked_state(base: &BaseDocument, node: BlitzId, html: bool, local: &str) ->
 }
 
 fn selected_state(base: &BaseDocument, node: BlitzId) -> Option<bool> {
-    if let Some(raw) = attr(base, node, "aria-selected") {
+    if let Some(raw) = semantic_attr(base, node, "aria-selected") {
         if raw.trim().eq_ignore_ascii_case("true") {
             return Some(true);
         }
@@ -1359,7 +1390,7 @@ fn selected_state(base: &BaseDocument, node: BlitzId) -> Option<bool> {
 }
 
 fn expanded_state(base: &BaseDocument, node: BlitzId, local: &str) -> Option<bool> {
-    if let Some(value) = attr(base, node, "aria-expanded") {
+    if let Some(value) = semantic_attr(base, node, "aria-expanded") {
         if value.trim().eq_ignore_ascii_case("true") {
             return Some(true);
         }

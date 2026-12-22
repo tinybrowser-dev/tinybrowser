@@ -38,7 +38,7 @@ pub struct SideTables {
     // https://w3c.github.io/aria/#enumerated-attribute-values-html
     enumerated_nulls: HashSet<(blitz_traits::node_id::NodeId, String)>,
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    element_references: HashMap<(blitz_traits::node_id::NodeId, String), ElementReference>,
+    element_references: HashMap<ReferenceKey, ElementReference>,
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
     template_host: Option<(u32, blitz_traits::node_id::NodeId)>,
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
@@ -96,6 +96,19 @@ pub struct DocumentSelection {
 }
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReferenceSource {
+    Element,
+    Internals,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReferenceKey {
+    pub element: blitz_traits::node_id::NodeId,
+    pub source: ReferenceSource,
+    pub attribute: String,
+}
+
 pub enum ElementReference {
     Element(NodeId),
     Elements(Vec<NodeId>),
@@ -299,58 +312,23 @@ impl BlitzDocument {
         self.side.enumerated_nulls.contains(&(id, name.to_owned()))
     }
 
-    pub fn set_element_reference(
-        &mut self,
-        id: blitz_traits::node_id::NodeId,
-        name: &str,
-        element: NodeId,
-    ) {
-        self.side
-            .element_references
-            .insert((id, name.to_owned()), ElementReference::Element(element));
+    pub fn set_element_reference(&mut self, key: ReferenceKey, reference: ElementReference) {
+        self.side.element_references.insert(key, reference);
     }
 
-    pub fn set_element_reference_list(
-        &mut self,
-        id: blitz_traits::node_id::NodeId,
-        name: &str,
-        elements: Vec<NodeId>,
-    ) {
-        self.side
-            .element_references
-            .insert((id, name.to_owned()), ElementReference::Elements(elements));
-    }
-
-    pub fn element_reference(
-        &self,
-        id: blitz_traits::node_id::NodeId,
-        name: &str,
-    ) -> Option<&ElementReference> {
-        self.side.element_references.get(&(id, name.to_owned()))
+    pub fn element_reference(&self, key: &ReferenceKey) -> Option<&ElementReference> {
+        self.side.element_references.get(key)
     }
 
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    pub fn clear_element_reference(&mut self, id: blitz_traits::node_id::NodeId, name: &str) {
-        self.side.element_references.remove(&(id, name.to_owned()));
+    pub fn clear_element_reference(&mut self, key: &ReferenceKey) {
+        self.side.element_references.remove(key);
     }
 
-    pub fn take_element_references(
-        &mut self,
-    ) -> Vec<((blitz_traits::node_id::NodeId, String), ElementReference)> {
+    pub fn take_element_references(&mut self) -> Vec<(ReferenceKey, ElementReference)> {
         std::mem::take(&mut self.side.element_references)
             .into_iter()
             .collect()
-    }
-
-    pub fn insert_element_reference(
-        &mut self,
-        element: blitz_traits::node_id::NodeId,
-        name: String,
-        reference: ElementReference,
-    ) {
-        self.side
-            .element_references
-            .insert((element, name), reference);
     }
 
     // https://dom.spec.whatwg.org/#interface-documentfragment
@@ -715,19 +693,23 @@ impl DocumentStore {
                 entries.push((document, key, reference));
             }
         }
-        for (document, (element, name), reference) in entries {
+        for (document, key, reference) in entries {
             let element = retarget_node(
                 NodeId {
                     document,
-                    node: element,
+                    node: key.element,
                 },
                 adopted,
             );
             let reference = reference.retargeted(adopted);
             if let Some(parsed) = self.get_mut(element.document) {
-                parsed
-                    .document
-                    .insert_element_reference(element.node, name, reference);
+                parsed.document.set_element_reference(
+                    ReferenceKey {
+                        element: element.node,
+                        ..key
+                    },
+                    reference,
+                );
             }
         }
     }

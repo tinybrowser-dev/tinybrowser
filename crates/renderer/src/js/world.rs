@@ -16,6 +16,7 @@ use crate::dom::tree::{
     BlitzId, NodeId, attr, is_child_navigable_container, is_connected, is_html_tag,
 };
 use crate::dom_string::DomString;
+use crate::js::bindings::ReflectedReference;
 
 use crate::js::FrameRuntime;
 use crate::js::canvas::{Canvas2D, CanvasId, Gradient, Pattern, SourceImage};
@@ -1055,7 +1056,7 @@ pub(crate) struct IsolatedRealm {
 #[derive(Default)]
 pub(crate) struct RealmCaches {
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    pub(crate) element_reference_cache: HashMap<(NodeId, String), ElementReferenceCache>,
+    pub(crate) element_reference_cache: HashMap<ReflectedReference, ElementReferenceCache>,
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
     pub(crate) document_named: HashMap<(NodeId, String), Persistent<Value<'static>>>,
     pub(crate) implementations: HashMap<u32, Persistent<Value<'static>>>,
@@ -1076,7 +1077,7 @@ impl RealmCaches {
 
     pub(crate) fn forget_document(&mut self, document: u32) {
         self.element_reference_cache
-            .retain(|(node, _), _| node.document != document);
+            .retain(|reference, _| reference.document != document);
         self.document_named
             .retain(|(node, _), _| node.document != document);
         self.implementations.remove(&document);

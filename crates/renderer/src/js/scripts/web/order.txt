@@ -40,6 +40,9 @@ ui_events.js
 errors.js
 forms.js
 form_data.js
+# `element_internals.js` reads the form control steps of `forms.js`, the entry
+# list of `form_data.js`, and the registry of `custom_elements.js`.
+element_internals.js
 input.js
 fonts.js
 canvas_filter.js

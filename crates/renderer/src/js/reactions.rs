@@ -99,6 +99,12 @@ fn collect(ctx: &Ctx<'_>) -> Result<()> {
     result
 }
 
+pub(crate) fn any_defined(ctx: &Ctx<'_>) -> Result<bool> {
+    let registry = world(ctx)?.borrow().registry();
+    let any = !registry.borrow().reactions.defined.is_empty();
+    Ok(any)
+}
+
 fn note_defined(ctx: &Ctx<'_>) -> Result<()> {
     let world = world(ctx)?;
     let owner = world.borrow().target();

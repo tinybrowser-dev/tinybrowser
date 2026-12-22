@@ -178,6 +178,8 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "Origin",
     "customElements",
     "CustomElementRegistry",
+    "ElementInternals",
+    "CustomStateSet",
     "MessageChannel",
     "MessagePort",
     "MessageEvent",

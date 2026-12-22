@@ -17,6 +17,7 @@ indexeddb.js
 crypto.js
 history.js
 form_data.js
+element_internals.js
 input.js
 fonts.js
 canvas_filter.js
