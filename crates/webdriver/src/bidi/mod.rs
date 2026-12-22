@@ -1858,8 +1858,8 @@ async fn forward_tab_event(
         TabEvent::WorkerStarted { frame, start } => {
             realm::on_worker_started(state, tab, frame, start).await;
         }
-        TabEvent::WorkerOwnerAdded { worker, owner, .. } => {
-            realm::on_worker_owner_added(state, tab, worker, owner).await;
+        TabEvent::WorkerOwnerAdded { frame, worker, .. } => {
+            realm::on_worker_owner_added(state, tab, worker, frame).await;
         }
         TabEvent::WorkerStopped { worker, .. } => {
             realm::on_worker_stopped(state, tab, worker).await;

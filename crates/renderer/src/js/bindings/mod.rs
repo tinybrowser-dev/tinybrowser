@@ -618,6 +618,7 @@ fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -
                 let Some(ports) = messaging::accept_worker_transfer(&ctx, &payload, ports) else {
                     return;
                 };
+                let worker = crate::worker::WorkerId::new(id);
                 let world = post_world.borrow();
                 let message = world.take_serialized_message(payload, ports);
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
@@ -627,15 +628,16 @@ fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -
                     for endpoint in &message.ports {
                         shared
                             .ports
-                            .route(*endpoint, crate::protocol::FrameId::worker(id));
+                            .route(*endpoint, crate::protocol::ExecutionTarget::Worker(worker));
                     }
                 }
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
                 let endpoints = message.ports.clone();
-                if !world.runtime.worker_dir.send(
-                    crate::worker::WorkerId::new(id),
-                    crate::worker::WorkerCommand::Post { message },
-                ) {
+                if !world
+                    .runtime
+                    .worker_dir
+                    .send(worker, crate::worker::WorkerCommand::Post { message })
+                {
                     world.shared().lock().forget_endpoints(&endpoints);
                 }
             },
@@ -699,10 +701,10 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                     None => net::SameSiteCookiePolicy::NoneOnly,
                 };
                 let id = current.runtime.next_worker_id();
-                let (frame, shared) = (current.frame(), current.shared());
+                let (target, shared) = (current.target(), current.shared());
                 if worker_script_blocked(&current, id, &parsed) {
                     let (page_endpoint, worker_endpoint) =
-                        shared.lock().ports.new_pair(frame);
+                        shared.lock().ports.new_pair(target);
                     shared.lock().forget_endpoints(&[worker_endpoint]);
                     return Ok(vec![
                         crate::js::js_number(id.get()),
@@ -722,9 +724,9 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                         same_site_cookies,
                     },
                 );
-                let (page_endpoint, worker_endpoint) = shared.lock().ports.new_pair(frame);
+                let (page_endpoint, worker_endpoint) = shared.lock().ports.new_pair(target);
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-                if !shared.lock().ports.detach(worker_endpoint, frame) {
+                if !shared.lock().ports.detach(worker_endpoint, target) {
                     return Err(Exception::throw_type(&ctx, "Cannot transfer MessagePort"));
                 }
                 current.runtime.push_worker_request_waking(

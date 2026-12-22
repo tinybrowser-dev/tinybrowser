@@ -336,7 +336,9 @@ fn number_buffer_state_js(text: String) -> u8 {
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-showpicker
 fn same_origin_with_top(ctx: Ctx<'_>) -> Result<bool> {
     let current = world(&ctx)?;
-    let frame = current.borrow().frame();
+    let Some(frame) = current.borrow().frame() else {
+        return Ok(false);
+    };
     let top = current.borrow().runtime.shared.lock().tree.top_level(frame);
     if top == frame {
         return Ok(true);

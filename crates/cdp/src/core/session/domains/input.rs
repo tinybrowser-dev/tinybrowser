@@ -1,4 +1,4 @@
-use browser::{FrameId, TabHandle};
+use browser::TabHandle;
 use cdp_protocol::input as cdp;
 use serde_json::{Value, json};
 
@@ -251,7 +251,7 @@ async fn run_actions(tab: &TabHandle, sources: &[Value]) -> Result<(), DispatchE
         Value::Array(entries)
     );
     tab.execute_script(browser::ExecuteScriptOptions {
-        frame: FrameId::MAIN,
+        target: browser::ExecutionTarget::MAIN,
         source: browser::ScriptSource::BrowserStrict(&script),
         timeout: None,
     })

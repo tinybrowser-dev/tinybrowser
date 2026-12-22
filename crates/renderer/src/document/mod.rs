@@ -2201,9 +2201,9 @@ impl Document {
         message: crate::messaging::SerializedMessage,
     ) {
         // https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
-        let Some(message) = self
-            .shared
-            .take_port_message_unless_owned(endpoint, self.frame, message)
+        let Some(message) =
+            self.shared
+                .take_port_message_unless_owned(endpoint, self.frame.into(), message)
         else {
             return;
         };
@@ -2241,7 +2241,7 @@ impl Document {
     fn deliver_port_close(&mut self, endpoint: u64) {
         if !self
             .shared
-            .take_port_close_unless_owned(endpoint, self.frame)
+            .take_port_close_unless_owned(endpoint, self.frame.into())
         {
             return;
         }
@@ -3337,7 +3337,7 @@ impl Document {
         // https://html.spec.whatwg.org/multipage/web-messaging.html#disentangle
         {
             let mut shared = self.shared.lock();
-            shared.close_frame_ports(self.frame);
+            shared.close_target_ports(self.frame.into());
             shared.detach_child_frames(self.frame);
         }
         self.load_fired = false;

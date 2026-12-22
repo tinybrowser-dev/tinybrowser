@@ -616,7 +616,7 @@ async fn resolve_element_clip(
     );
     let rect = match tab
         .execute_script(browser::ExecuteScriptOptions {
-            frame,
+            target: browser::ExecutionTarget::Frame(frame),
             source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(10)),
         })
@@ -844,7 +844,7 @@ pub(crate) async fn locate_nodes(
     );
     match tab
         .execute_script(browser::ExecuteScriptOptions {
-            frame,
+            target: browser::ExecutionTarget::Frame(frame),
             source: browser::ScriptSource::BrowserStrict(&script),
             timeout: Some(Duration::from_secs(30)),
         })

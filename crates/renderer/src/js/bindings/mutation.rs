@@ -114,7 +114,7 @@ impl<'js> mutation_observer_generated::MutationObserver<'js> for JsMutationObser
         let world_rc = world(ctx)?;
         let (registry, owner) = {
             let world = world_rc.borrow();
-            (Rc::clone(&world.runtime.registry), world.frame())
+            (Rc::clone(&world.runtime.registry), world.target())
         };
         let id = registry
             .borrow_mut()

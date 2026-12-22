@@ -6,7 +6,7 @@ use crate::dom::tree::NodeId;
 use rquickjs::function::{Args, Params};
 use rquickjs::{Array, Ctx, Exception, FromJs, Function, Object, Persistent, Result, Value};
 
-use crate::protocol::FrameId;
+use crate::protocol::ExecutionTarget;
 
 use super::bindings::{host, host_node_id, world};
 use super::world::RealmRegistry;
@@ -15,7 +15,7 @@ struct Reaction {
     element: Persistent<Object<'static>>,
     callback: Persistent<Function<'static>>,
     arguments: Persistent<Array<'static>>,
-    owner: FrameId,
+    owner: ExecutionTarget,
 }
 
 #[derive(Default)]
@@ -25,16 +25,16 @@ pub(crate) struct CustomElementReactions {
     backup: Vec<NodeId>,
     backup_scheduled: bool,
     collecting: bool,
-    hooks: BTreeMap<FrameId, Persistent<Function<'static>>>,
-    defined: BTreeSet<FrameId>,
+    hooks: BTreeMap<ExecutionTarget, Persistent<Function<'static>>>,
+    defined: BTreeSet<ExecutionTarget>,
 }
 
 impl CustomElementReactions {
-    pub(crate) fn forget_frame(&mut self, frame: FrameId) {
-        self.hooks.remove(&frame);
-        self.defined.remove(&frame);
+    pub(crate) fn forget_owner(&mut self, owner: ExecutionTarget) {
+        self.hooks.remove(&owner);
+        self.defined.remove(&owner);
         self.element_reactions.retain(|_, reactions| {
-            reactions.retain(|reaction| reaction.owner != frame);
+            reactions.retain(|reaction| reaction.owner != owner);
             !reactions.is_empty()
         });
     }
@@ -101,14 +101,14 @@ fn collect(ctx: &Ctx<'_>) -> Result<()> {
 
 fn note_defined(ctx: &Ctx<'_>) -> Result<()> {
     let world = world(ctx)?;
-    let frame = world.borrow().frame();
+    let owner = world.borrow().target();
     world
         .borrow()
         .registry()
         .borrow_mut()
         .reactions
         .defined
-        .insert(frame);
+        .insert(owner);
     Ok(())
 }
 
@@ -250,7 +250,7 @@ impl Bridge {
                     let world = world.borrow();
                     (
                         world.registry(),
-                        world.frame(),
+                        world.target(),
                         world.pristine_queue_microtask.clone(),
                     )
                 };
@@ -331,7 +331,7 @@ pub(crate) fn capture(ctx: &Ctx<'_>) -> Result<()> {
         .borrow_mut()
         .reactions
         .hooks
-        .insert(world.frame(), Persistent::save(ctx, hook));
+        .insert(world.target(), Persistent::save(ctx, hook));
     for name in [
         "__tbCollectCustomReactions",
         "__tbEnqueueCustomReaction",

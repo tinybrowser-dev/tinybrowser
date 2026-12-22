@@ -606,7 +606,7 @@ mod tests {
             body: crate::wire::RendererCall::Command {
                 assignment: crate::wire::RendererAssignmentId::new(1),
                 command: crate::wire::Command::ExecuteScript(crate::wire::command::ExecuteScript {
-                    frame: renderer::FrameId::MAIN,
+                    target: renderer::ExecutionTarget::MAIN,
                     source: renderer::ScriptSource::Page("1+1".into()),
                     timeout_ms: None,
                 }),
@@ -685,7 +685,7 @@ mod tests {
             body: crate::wire::RendererCall::Command {
                 assignment: crate::wire::RendererAssignmentId::new(1),
                 command: crate::wire::Command::ExecuteScript(crate::wire::command::ExecuteScript {
-                    frame: renderer::FrameId::MAIN,
+                    target: renderer::ExecutionTarget::MAIN,
                     source: renderer::ScriptSource::Page("x".repeat(MAX_CONTROL_BYTES)),
                     timeout_ms: None,
                 }),

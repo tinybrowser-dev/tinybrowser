@@ -8,8 +8,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     ActivePromptInfo, AutomationSession, BrowserHandle, BrowserLifecycleEvent, ConsoleLevel,
-    ExecuteScriptOptions, FrameId, FrameInfo, InterceptId, NetworkEvent, NetworkRequestId,
-    PromptEvent, SameDocumentKind, ScreencastFrame, TabEvent, TabHandle, TabId, UserContextId,
+    ExecuteScriptOptions, ExecutionTarget, FrameId, FrameInfo, InterceptId, NetworkEvent,
+    NetworkRequestId, PromptEvent, SameDocumentKind, ScreencastFrame, TabEvent, TabHandle, TabId,
+    UserContextId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -764,7 +765,7 @@ impl Session {
                         let url = page.document_url(FrameId::MAIN).await.unwrap_or_default();
                         let _ = page
                             .execute_script(ExecuteScriptOptions {
-                                frame: FrameId::MAIN,
+                                target: ExecutionTarget::MAIN,
                                 source: browser::ScriptSource::BrowserStrict(RUNTIME_CLEAR_HANDLES),
                                 timeout: None,
                             })
@@ -3316,7 +3317,7 @@ mod tests {
             .await
             .expect("load html");
         tab.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: ExecutionTarget::MAIN,
             source: browser::ScriptSource::BrowserStrict("document.querySelector('input').focus()"),
             timeout: None,
         })
@@ -3803,7 +3804,7 @@ mod tests {
 
     async fn run_script(tab: &TabHandle, source: &str) {
         tab.execute_script(ExecuteScriptOptions {
-            frame: FrameId::MAIN,
+            target: ExecutionTarget::MAIN,
             source: browser::ScriptSource::BrowserStrict(source),
             timeout: None,
         })

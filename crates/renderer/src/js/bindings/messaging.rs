@@ -19,7 +19,10 @@ pub(crate) fn install_messaging(ctx: &Ctx<'_>) -> Result<()> {
     let globals = crate::js::bridge::object(ctx)?;
     let world = world(ctx)?;
     let frame = world.borrow().frame();
-    globals.set("__tb_frameId", crate::js::js_number(frame.get()))?;
+    globals.set(
+        "__tb_frameId",
+        frame.map(|frame| crate::js::js_number(frame.get())),
+    )?;
     if let Some(tab) = world.borrow().runtime.tab.get() {
         globals.set("__tb_tabId", crate::js::js_number(tab.get()))?;
     }
@@ -196,7 +199,9 @@ fn close_frame(ctx: Ctx<'_>, frame: f64) {
     let Ok(world) = world(&ctx) else {
         return;
     };
-    let caller = world.borrow().frame();
+    let Some(caller) = world.borrow().frame() else {
+        return;
+    };
     let frame = FrameId::new(frame);
     {
         let shared = world.borrow().shared();
@@ -357,8 +362,11 @@ fn post_window_message(
     let message = world.borrow().take_serialized_message(payload, ports);
     let (source, origin, origin_identity, shared) = {
         let world = world.borrow();
+        let Some(source) = world.frame() else {
+            return Ok(());
+        };
         (
-            world.frame(),
+            source,
             world.origin_string(),
             world.doc().origin.clone(),
             world.shared(),
@@ -368,7 +376,7 @@ fn post_window_message(
     if !shared
         .lock()
         .ports
-        .all_in_transit_from(&message.ports, source)
+        .all_in_transit_from(&message.ports, source.into())
     {
         return Ok(());
     }
@@ -406,7 +414,7 @@ pub(super) fn accept_worker_transfer(
     let world = world(ctx).ok()?;
     let (frame, shared) = {
         let world = world.borrow();
-        (world.frame(), world.shared())
+        (world.target(), world.shared())
     };
     shared
         .lock()
@@ -419,7 +427,7 @@ fn port_new(ctx: Ctx<'_>) -> Result<Vec<f64>> {
     let world = world(&ctx)?;
     let (frame, shared) = {
         let world = world.borrow();
-        (world.frame(), world.shared())
+        (world.target(), world.shared())
     };
     let (first, second) = shared.lock().ports.new_pair(frame);
     Ok(vec![
@@ -445,7 +453,7 @@ fn port_post(ctx: Ctx<'_>, endpoint: f64, payload: String, ports: Vec<f64>) -> R
     let (frame, shared, message) = {
         let world = world.borrow();
         (
-            world.frame(),
+            world.target(),
             world.shared(),
             world.take_serialized_message(payload, ports),
         )
@@ -530,7 +538,7 @@ fn port_detach(ctx: Ctx<'_>, endpoint: f64) -> Result<bool> {
     let world = world(&ctx)?;
     let (frame, shared) = {
         let world = world.borrow();
-        (world.frame(), world.shared())
+        (world.target(), world.shared())
     };
     Ok(shared.lock().ports.detach(endpoint, frame))
 }
@@ -542,7 +550,7 @@ fn port_adopt(ctx: Ctx<'_>, endpoint: f64) -> Result<Option<bool>> {
     let world = world(&ctx)?;
     let (frame, shared) = {
         let world = world.borrow();
-        (world.frame(), world.shared())
+        (world.target(), world.shared())
     };
     Ok(shared.lock().ports.adopt(endpoint, frame))
 }
@@ -642,7 +650,7 @@ fn frame_global(ctx: Ctx<'_>, frame: f64) -> Result<Option<Object<'_>>> {
     };
     let frame = FrameId::new(frame);
     let current = world(&ctx)?;
-    if current.borrow().frame() == frame {
+    if current.borrow().frame() == Some(frame) {
         return Ok(Some(ctx.globals()));
     }
     let Some((target, same_origin)) = frame_world_with_origin(&ctx, frame.get())? else {
@@ -690,7 +698,9 @@ fn same_origin_with(ctx: &Ctx<'_>, frame: FrameId) -> Result<bool> {
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-frameelement
 fn frame_element(ctx: Ctx<'_>) -> Result<Value<'_>> {
     let world = world(&ctx)?;
-    let frame = world.borrow().frame();
+    let Some(frame) = world.borrow().frame() else {
+        return Ok(Value::new_null(ctx));
+    };
     let shared = world.borrow().shared();
     let (container, parent) = {
         let shared = shared.lock();
@@ -1131,7 +1141,7 @@ fn set_handler_in<'js>(
 fn endpoint_owned(world: &Rc<RefCell<World>>, endpoint: u64) -> bool {
     let (frame, shared) = {
         let world = world.borrow();
-        (world.frame(), world.shared())
+        (world.target(), world.shared())
     };
     shared.lock().ports.owner(endpoint) == Some(frame)
 }

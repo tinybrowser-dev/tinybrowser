@@ -688,7 +688,7 @@ impl BrowserHandle {
             .context
             .partition_services(&UserContextId::default_context())
         else {
-            return Err(renderer::TabError::UnknownFrame { frame: worker });
+            return Err(renderer::TabError::UnknownWorker { worker });
         };
         partition
             .service_workers
@@ -707,7 +707,7 @@ impl BrowserHandle {
             .context
             .partition_services(&UserContextId::default_context())
         else {
-            return Err(renderer::TabError::UnknownFrame { frame: worker });
+            return Err(renderer::TabError::UnknownWorker { worker });
         };
         partition
             .service_workers

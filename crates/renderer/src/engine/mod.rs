@@ -34,8 +34,8 @@ use crate::js::{
 };
 use crate::messaging::{Delivery, SharedHandle};
 use crate::protocol::{
-    BrowserEvent, BrowserServices, EntryId, FrameId, Mount, RendererEvent, ResponseHead, TabError,
-    UnloadCheck, Viewport,
+    BrowserEvent, BrowserServices, EntryId, ExecutionTarget, FrameId, Mount, RendererEvent,
+    ResponseHead, TabError, UnloadCheck, Viewport,
 };
 use crate::storage::PendingStorageEvent;
 use crate::worker::{
@@ -48,7 +48,7 @@ struct SharedRealm {
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
     options: SharedWorkerOptions,
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-    owners: Vec<(FrameId, WorkerId)>,
+    owners: Vec<(ExecutionTarget, WorkerId)>,
 }
 
 struct PendingWorkerScript {
@@ -128,7 +128,9 @@ pub struct Engine {
     pending_events: Vec<(FrameId, BrowserEvent)>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
     deferred_events: Vec<(FrameId, BrowserEvent)>,
-    js_waiters: Vec<JsWaiter>,
+    js_waiters: Vec<FrameJsWaiter>,
+    // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — a worker's event loop polls its own waiters; the engine keeps which worker owns each.
+    worker_js_waiters: HashMap<u64, WorkerId>,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
     shared_workers: HashMap<SharedWorkerKey, SharedRealm>,
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
@@ -153,7 +155,7 @@ pub struct Engine {
     last_rendering: Instant,
 }
 
-struct JsWaiter {
+struct FrameJsWaiter {
     id: u64,
     frame: FrameId,
     source: crate::protocol::ScriptSource,
@@ -223,6 +225,7 @@ impl Engine {
             pending_events: Vec::new(),
             deferred_events: Vec::new(),
             js_waiters: Vec::new(),
+            worker_js_waiters: HashMap::new(),
             shared_workers: HashMap::new(),
             worker_documents: HashMap::new(),
             worker_event_frames: HashMap::new(),
@@ -437,8 +440,9 @@ impl Engine {
                     self.finish_worker_script(id, result);
                 }
                 WorkerRequest::JsWaiterSettled { id } => {
-                    self.js_waiters.retain(|waiter| waiter.id != id);
-                    self.worker_waiters_settled.push(id);
+                    if self.worker_js_waiters.remove(&id).is_some() {
+                        self.worker_waiters_settled.push(id);
+                    }
                 }
                 WorkerRequest::Stopped { worker } => {
                     self.record_worker_stopped(worker);
@@ -501,14 +505,15 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
-    fn record_worker_started(&mut self, worker: WorkerId, owner: FrameId, url: &Url, shared: bool) {
-        // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set — a nested worker inherits its parent worker's documents; a shared worker is owned by the document that constructed it.
-        let (document, owner) = match owner.as_worker() {
-            Some(raw) => match self.worker_documents.get(&WorkerId::new(raw)) {
-                Some(&document) => (document, crate::protocol::WorkerOwner::Worker(raw)),
-                None => return,
-            },
-            None => (owner, crate::protocol::WorkerOwner::Document(owner)),
+    fn record_worker_started(
+        &mut self,
+        worker: WorkerId,
+        owner: ExecutionTarget,
+        url: &Url,
+        shared: bool,
+    ) {
+        let Some((document, owner)) = self.worker_owner(owner) else {
+            return;
         };
         if !self.frames.contains_key(&document) {
             return;
@@ -521,7 +526,7 @@ impl Engine {
         self.pending_events.push((
             document,
             BrowserEvent::WorkerStarted(crate::protocol::WorkerStart {
-                worker: worker.get(),
+                worker,
                 owner,
                 url: url.to_string(),
                 shared,
@@ -530,14 +535,28 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
-    fn record_worker_owner_added(&mut self, worker: WorkerId, owner: FrameId) {
-        self.pending_events.push((
-            owner,
-            BrowserEvent::WorkerOwnerAdded {
-                worker: worker.get(),
-                owner,
-            },
-        ));
+    fn record_worker_owner_added(&mut self, worker: WorkerId, owner: ExecutionTarget) {
+        let Some((document, owner)) = self.worker_owner(owner) else {
+            return;
+        };
+        self.pending_events
+            .push((document, BrowserEvent::WorkerOwnerAdded { worker, owner }));
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set — a nested worker inherits its parent worker's documents.
+    fn worker_owner(
+        &self,
+        owner: ExecutionTarget,
+    ) -> Option<(FrameId, crate::protocol::WorkerOwner)> {
+        match owner {
+            ExecutionTarget::Frame(frame) => {
+                Some((frame, crate::protocol::WorkerOwner::Document(frame)))
+            }
+            ExecutionTarget::Worker(parent) => self
+                .worker_documents
+                .get(&parent)
+                .map(|&document| (document, crate::protocol::WorkerOwner::Worker(parent))),
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
@@ -550,12 +569,8 @@ impl Engine {
         self.worker_documents.remove(&worker);
         self.fail_worker_scripts(worker);
         self.settle_worker_waiters(worker);
-        self.pending_events.push((
-            frame,
-            BrowserEvent::WorkerStopped {
-                worker: worker.get(),
-            },
-        ));
+        self.pending_events
+            .push((frame, BrowserEvent::WorkerStopped { worker }));
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
@@ -597,7 +612,11 @@ impl Engine {
                     self.record_worker_owner_added(id, created.parent);
                 }
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-                Self::route_endpoints(&self.runtime.shared, &[endpoint], FrameId::worker(id.get()));
+                Self::route_endpoints(
+                    &self.runtime.shared,
+                    &[endpoint],
+                    ExecutionTarget::Worker(id),
+                );
                 if !self
                     .runtime
                     .worker_dir
@@ -610,7 +629,11 @@ impl Engine {
                 self.shared_workers.remove(&key);
                 let id = created.id;
                 let parent = created.parent;
-                Self::route_endpoints(&self.runtime.shared, &[endpoint], FrameId::worker(id.get()));
+                Self::route_endpoints(
+                    &self.runtime.shared,
+                    &[endpoint],
+                    ExecutionTarget::Worker(id),
+                );
                 self.shared_workers.insert(
                     key,
                     SharedRealm {
@@ -646,7 +669,7 @@ impl Engine {
         self.runtime
             .shared
             .lock()
-            .close_frame_ports(FrameId::worker(id.get()));
+            .close_target_ports(ExecutionTarget::Worker(id));
         for (owner, worker) in realm.owners {
             self.push_worker_load_failed(owner, worker);
         }
@@ -668,7 +691,7 @@ impl Engine {
             self.runtime
                 .shared
                 .lock()
-                .close_frame_ports(FrameId::worker(id.get()));
+                .close_target_ports(ExecutionTarget::Worker(id));
         }
     }
 
@@ -698,7 +721,9 @@ impl Engine {
     fn release_shared_owners(&mut self, frame: FrameId) {
         let mut doomed = Vec::new();
         for (key, realm) in &mut self.shared_workers {
-            realm.owners.retain(|(owner, _)| *owner != frame);
+            realm
+                .owners
+                .retain(|(owner, _)| *owner != ExecutionTarget::Frame(frame));
             if realm.owners.is_empty() && !realm.options.extended_lifetime {
                 doomed.push((key.clone(), realm.id));
             }
@@ -720,19 +745,18 @@ impl Engine {
             self.pending_worker_scripts.remove(&id);
             self.worker_script_results.push((
                 id,
-                Err(TabError::UnknownFrame {
-                    frame: FrameId::worker(worker.get()).get(),
+                Err(crate::protocol::TabError::UnknownWorker {
+                    worker: worker.get(),
                 }),
             ));
         }
     }
 
     fn settle_worker_waiters(&mut self, worker: WorkerId) {
-        let frame = FrameId::worker(worker.get());
         let mut settled = Vec::new();
-        self.js_waiters.retain(|waiter| {
-            if waiter.frame == frame {
-                settled.push(waiter.id);
+        self.worker_js_waiters.retain(|id, owner| {
+            if *owner == worker {
+                settled.push(*id);
                 false
             } else {
                 true
@@ -783,14 +807,10 @@ impl Engine {
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
     fn queue_worker_port_message(
         &mut self,
-        frame: FrameId,
+        id: WorkerId,
         endpoint: u64,
         message: crate::messaging::SerializedMessage,
     ) -> bool {
-        let Some(raw) = frame.as_worker() else {
-            return false;
-        };
-        let id = WorkerId::new(raw);
         let ports = message.ports.clone();
         let sent = self
             .runtime
@@ -802,86 +822,94 @@ impl Engine {
         sent
     }
 
-    fn queue_worker_port_closed(&mut self, frame: FrameId, endpoint: u64) -> bool {
-        let Some(raw) = frame.as_worker() else {
-            return false;
-        };
+    fn queue_worker_port_closed(&mut self, id: WorkerId, endpoint: u64) -> bool {
         self.runtime
             .worker_dir
-            .send(WorkerId::new(raw), WorkerCommand::PortClosed { endpoint })
+            .send(id, WorkerCommand::PortClosed { endpoint })
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-worker
     fn push_worker_message(
         &mut self,
-        owner: FrameId,
+        owner: ExecutionTarget,
         worker: WorkerId,
         message: crate::messaging::SerializedMessage,
     ) {
-        if self.frames.contains_key(&owner) {
-            Self::route_endpoints(&self.runtime.shared, &message.ports, owner);
-            if let Some(document) = self.frames.get_mut(&owner) {
+        match owner {
+            ExecutionTarget::Frame(frame) => {
+                let Some(document) = self.frames.get_mut(&frame) else {
+                    self.runtime.shared.lock().forget_endpoints(&message.ports);
+                    return;
+                };
+                Self::route_endpoints(&self.runtime.shared, &message.ports, owner);
                 document.push_worker_message(worker, message);
             }
-            return;
-        }
-        if let Some(raw) = owner.as_worker() {
-            Self::route_endpoints(&self.runtime.shared, &message.ports, owner);
-            let ports = message.ports.clone();
-            if self.runtime.worker_dir.send(
-                WorkerId::new(raw),
-                WorkerCommand::NestedMessage {
-                    worker: worker.get(),
-                    message,
-                },
-            ) {
-                return;
+            ExecutionTarget::Worker(parent) => {
+                Self::route_endpoints(&self.runtime.shared, &message.ports, owner);
+                let ports = message.ports.clone();
+                if !self.runtime.worker_dir.send(
+                    parent,
+                    WorkerCommand::NestedMessage {
+                        worker: worker.get(),
+                        message,
+                    },
+                ) {
+                    self.runtime.shared.lock().forget_endpoints(&ports);
+                }
             }
-            self.runtime.shared.lock().forget_endpoints(&ports);
-            return;
         }
-        self.runtime.shared.lock().forget_endpoints(&message.ports);
     }
 
     fn push_worker_error(&mut self, error: WorkerError) {
-        if let Some(document) = self.frames.get_mut(&error.parent) {
-            document.push_worker_error(error);
-            return;
-        }
-        if let Some(raw) = error.parent.as_worker() {
-            self.runtime.worker_dir.send(
-                WorkerId::new(raw),
-                WorkerCommand::NestedError(Box::new(error)),
-            );
+        match error.parent {
+            ExecutionTarget::Frame(frame) => {
+                if let Some(document) = self.frames.get_mut(&frame) {
+                    document.push_worker_error(error);
+                }
+            }
+            ExecutionTarget::Worker(parent) => {
+                self.runtime
+                    .worker_dir
+                    .send(parent, WorkerCommand::NestedError(Box::new(error)));
+            }
         }
     }
 
     // https://w3c.github.io/webappsec-csp/#report-violation
-    fn push_csp_violations(&mut self, owner: FrameId, violations: Vec<net::csp::Violation>) {
-        if let Some(document) = self.frames.get_mut(&owner) {
-            document.push_csp_violations(violations);
-            return;
-        }
-        if let Some(raw) = owner.as_worker() {
-            self.runtime.worker_dir.send(
-                WorkerId::new(raw),
-                WorkerCommand::CspViolation { violations },
-            );
+    fn push_csp_violations(
+        &mut self,
+        owner: ExecutionTarget,
+        violations: Vec<net::csp::Violation>,
+    ) {
+        match owner {
+            ExecutionTarget::Frame(frame) => {
+                if let Some(document) = self.frames.get_mut(&frame) {
+                    document.push_csp_violations(violations);
+                }
+            }
+            ExecutionTarget::Worker(worker) => {
+                self.runtime
+                    .worker_dir
+                    .send(worker, WorkerCommand::CspViolation { violations });
+            }
         }
     }
 
-    fn push_worker_load_failed(&mut self, owner: FrameId, worker: WorkerId) {
-        if let Some(document) = self.frames.get_mut(&owner) {
-            document.push_worker_load_failed(worker);
-            return;
-        }
-        if let Some(raw) = owner.as_worker() {
-            self.runtime.worker_dir.send(
-                WorkerId::new(raw),
-                WorkerCommand::NestedLoadFailure {
-                    worker: worker.get(),
-                },
-            );
+    fn push_worker_load_failed(&mut self, owner: ExecutionTarget, worker: WorkerId) {
+        match owner {
+            ExecutionTarget::Frame(frame) => {
+                if let Some(document) = self.frames.get_mut(&frame) {
+                    document.push_worker_load_failed(worker);
+                }
+            }
+            ExecutionTarget::Worker(parent) => {
+                self.runtime.worker_dir.send(
+                    parent,
+                    WorkerCommand::NestedLoadFailure {
+                        worker: worker.get(),
+                    },
+                );
+            }
         }
     }
 
@@ -1509,29 +1537,28 @@ impl Engine {
         timeout: Option<Duration>,
     ) -> Result<(), TabError> {
         let Some(local) = self.service_workers.get(&worker).copied() else {
-            return Err(TabError::UnknownFrame { frame: worker });
+            return Err(TabError::UnknownWorker { worker });
         };
-        self.start_worker_execute(id, FrameId::worker(local.get()), source, timeout)
+        self.start_worker_execute(id, local, source, timeout)
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     pub fn start_worker_execute(
         &mut self,
         id: u64,
-        frame: FrameId,
+        worker: WorkerId,
         source: crate::ScriptSource<&str>,
         timeout: Option<Duration>,
     ) -> Result<(), TabError> {
-        let raw = frame
-            .as_worker()
-            .ok_or(TabError::UnknownFrame { frame: frame.get() })?;
+        let unknown = TabError::UnknownWorker {
+            worker: worker.get(),
+        };
         if !matches!(
             source,
             crate::ScriptSource::DriverEval(_) | crate::ScriptSource::BrowserStrict(_)
         ) {
-            return Err(TabError::UnknownFrame { frame: frame.get() });
+            return Err(unknown);
         }
-        let worker = WorkerId::new(raw);
         let deadline = timeout.map(crate::document::remote_script_deadline);
         if !self.runtime.worker_dir.send(
             worker,
@@ -1541,7 +1568,7 @@ impl Engine {
                 deadline,
             },
         ) {
-            return Err(TabError::UnknownFrame { frame: frame.get() });
+            return Err(unknown);
         }
         self.pending_worker_scripts
             .insert(id, PendingWorkerScript { worker, deadline });
@@ -1959,47 +1986,52 @@ impl Engine {
     pub fn add_js_waiter(
         &mut self,
         id: u64,
-        frame: FrameId,
+        target: ExecutionTarget,
         source: crate::protocol::ScriptSource,
     ) -> Result<(), TabError> {
-        if let Some(raw) = frame.as_worker() {
-            if !matches!(
-                source,
-                crate::ScriptSource::DriverEval(_) | crate::ScriptSource::BrowserStrict(_)
-            ) {
-                return Err(TabError::UnknownFrame { frame: frame.get() });
+        match target {
+            ExecutionTarget::Frame(frame) => {
+                self.js_waiters.push(FrameJsWaiter { id, frame, source });
             }
-            let worker = self
-                .service_workers
-                .get(&raw)
-                .copied()
-                .unwrap_or_else(|| WorkerId::new(raw));
-            if !self.runtime.worker_dir.send(
-                worker,
-                WorkerCommand::AddJsWaiter {
-                    id,
-                    source: source.clone(),
-                },
-            ) {
-                return Err(TabError::UnknownFrame { frame: frame.get() });
+            ExecutionTarget::Worker(worker) => {
+                if !matches!(
+                    source,
+                    crate::ScriptSource::DriverEval(_) | crate::ScriptSource::BrowserStrict(_)
+                ) {
+                    return Err(TabError::UnknownWorker {
+                        worker: worker.get(),
+                    });
+                }
+                if !self
+                    .runtime
+                    .worker_dir
+                    .send(worker, WorkerCommand::AddJsWaiter { id, source })
+                {
+                    return Err(TabError::UnknownWorker {
+                        worker: worker.get(),
+                    });
+                }
+                self.worker_js_waiters.insert(id, worker);
             }
         }
-        self.js_waiters.push(JsWaiter { id, frame, source });
         Ok(())
     }
 
+    // https://w3c.github.io/ServiceWorker/#service-worker-concept — the browser names a service worker by its registration-wide id, not by the renderer's worker id.
+    pub fn add_service_worker_js_waiter(
+        &mut self,
+        id: u64,
+        worker: u64,
+        source: crate::protocol::ScriptSource,
+    ) -> Result<(), TabError> {
+        let Some(local) = self.service_workers.get(&worker).copied() else {
+            return Err(TabError::UnknownWorker { worker });
+        };
+        self.add_js_waiter(id, ExecutionTarget::Worker(local), source)
+    }
+
     pub fn cancel_js_waiter(&mut self, id: u64) {
-        let frame = self
-            .js_waiters
-            .iter()
-            .find(|waiter| waiter.id == id)
-            .map(|waiter| waiter.frame);
-        if let Some(raw) = frame.and_then(FrameId::as_worker) {
-            let worker = self
-                .service_workers
-                .get(&raw)
-                .copied()
-                .unwrap_or_else(|| WorkerId::new(raw));
+        if let Some(worker) = self.worker_js_waiters.remove(&id) {
             self.runtime
                 .worker_dir
                 .send(worker, WorkerCommand::CancelJsWaiter { id });
@@ -2015,10 +2047,6 @@ impl Engine {
         let waiters = std::mem::take(&mut self.js_waiters);
         let mut pending = Vec::with_capacity(waiters.len());
         for waiter in waiters {
-            if waiter.frame.as_worker().is_some() {
-                pending.push(waiter);
-                continue;
-            }
             let hit = matches!(
                 self.execute_remote_in(waiter.frame, waiter.source.as_ref(), None),
                 Ok(RemoteValue::Bool(true))
@@ -2249,7 +2277,7 @@ impl Engine {
     pub fn receive_service_worker(
         &mut self,
         event: service_workers::ServiceWorkerEvent,
-        frame: Option<FrameId>,
+        client: Option<ExecutionTarget>,
     ) {
         use service_workers::ServiceWorkerEvent;
         match event {
@@ -2282,21 +2310,19 @@ impl Engine {
                 self.queue_service_worker_notice(&event);
             }
             ServiceWorkerEvent::ClientMessage { .. } => {
-                self.queue_service_worker_notice_to(&event, frame);
+                self.queue_service_worker_notice_to(&event, client);
             }
             ServiceWorkerEvent::ControllerChanged { ref worker, .. } => {
                 // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm — update the client's active controller before subsequent activation notices run on parent frames, while still queuing controllerchange as a task on the target frame.
-                let target = frame
-                    .filter(|frame| self.frames.contains_key(frame))
-                    .unwrap_or(FrameId::MAIN);
-                if let Some(document) = self.frames.get_mut(&target)
+                let frame = self.service_worker_notice_frame(client);
+                if let Some(document) = self.frames.get_mut(&frame)
                     && let Ok(json) = serde_json::to_string(&serde_json::json!({
                         "ControllerSet": { "worker": worker }
                     }))
                 {
                     document.run_service_worker_notice(&json);
                 }
-                self.queue_service_worker_notice_to(&event, frame);
+                self.queue_service_worker_notice_to(&event, client);
             }
             // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a relayed port message posts from the transferred endpoint in this renderer, so its peer receives it in its own realm.
             ServiceWorkerEvent::PortMessage { .. } => {
@@ -2324,7 +2350,7 @@ impl Engine {
                             self.runtime.wake.notify_one();
                         }
                     }
-                    None => self.queue_service_worker_notice_to(&event, frame),
+                    None => self.queue_service_worker_notice_to(&event, client),
                 }
             }
         }
@@ -2384,17 +2410,22 @@ impl Engine {
         }
     }
 
+    fn service_worker_notice_frame(&self, client: Option<ExecutionTarget>) -> FrameId {
+        match client {
+            Some(ExecutionTarget::Frame(frame)) if self.frames.contains_key(&frame) => frame,
+            Some(ExecutionTarget::Frame(_) | ExecutionTarget::Worker(_)) | None => FrameId::MAIN,
+        }
+    }
+
     fn queue_service_worker_notice_to(
         &mut self,
         event: &service_workers::ServiceWorkerEvent,
-        frame: Option<FrameId>,
+        client: Option<ExecutionTarget>,
     ) {
         let Ok(json) = serde_json::to_string(event) else {
             return;
         };
-        let frame = frame
-            .filter(|frame| self.frames.contains_key(frame))
-            .unwrap_or(FrameId::MAIN);
+        let frame = self.service_worker_notice_frame(client);
         if let Some(document) = self.frames.get_mut(&frame) {
             document.push_service_worker_notice(json);
         }
@@ -2495,7 +2526,7 @@ impl Engine {
             }
             crate::protocol::WebSocketTarget::Worker { worker } => {
                 self.runtime.worker_dir.with_workers(|workers| {
-                    if let Some(worker) = workers.get_mut(&WorkerId::new(worker)) {
+                    if let Some(worker) = workers.get_mut(&worker) {
                         worker.queue_websocket_event(id, event);
                     }
                 });
@@ -3740,7 +3771,11 @@ impl Engine {
                     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
                     match self.frames.get_mut(&target) {
                         Some(document_now) if document_now.matches_document(document) => {
-                            Self::route_endpoints(&self.runtime.shared, &message.ports, target);
+                            Self::route_endpoints(
+                                &self.runtime.shared,
+                                &message.ports,
+                                target.into(),
+                            );
                             document_now.push_window_message(WindowMessage {
                                 source,
                                 origin,
@@ -3754,19 +3789,26 @@ impl Engine {
                 Delivery::PortMessage { endpoint, message } => {
                     let owner = self.runtime.shared.lock().ports.owner(endpoint);
                     match owner {
-                        Some(frame) if self.frames.contains_key(&frame) => {
-                            Self::route_endpoints(&self.runtime.shared, &message.ports, frame);
-                            if let Some(document) = self.frames.get_mut(&frame) {
-                                document.push_port_message(endpoint, message);
-                            }
+                        Some(ExecutionTarget::Frame(frame)) => {
+                            let Some(document) = self.frames.get_mut(&frame) else {
+                                self.runtime.shared.lock().forget_endpoints(&message.ports);
+                                continue;
+                            };
+                            Self::route_endpoints(
+                                &self.runtime.shared,
+                                &message.ports,
+                                ExecutionTarget::Frame(frame),
+                            );
+                            document.push_port_message(endpoint, message);
                         }
                         // https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
-                        Some(frame) if frame.as_worker().is_some() => {
-                            Self::route_endpoints(&self.runtime.shared, &message.ports, frame);
-                            self.queue_worker_port_message(frame, endpoint, message);
-                        }
-                        Some(_) => {
-                            self.runtime.shared.lock().forget_endpoints(&message.ports);
+                        Some(ExecutionTarget::Worker(worker)) => {
+                            Self::route_endpoints(
+                                &self.runtime.shared,
+                                &message.ports,
+                                ExecutionTarget::Worker(worker),
+                            );
+                            self.queue_worker_port_message(worker, endpoint, message);
                         }
                         None => {
                             // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
@@ -3780,15 +3822,14 @@ impl Engine {
                 Delivery::PortClosed { endpoint } => {
                     let owner = self.runtime.shared.lock().ports.owner(endpoint);
                     match owner {
-                        Some(frame) if self.frames.contains_key(&frame) => {
+                        Some(ExecutionTarget::Frame(frame)) => {
                             if let Some(document) = self.frames.get_mut(&frame) {
                                 document.push_port_closed(endpoint);
                             }
                         }
-                        Some(frame) if frame.as_worker().is_some() => {
-                            self.queue_worker_port_closed(frame, endpoint);
+                        Some(ExecutionTarget::Worker(worker)) => {
+                            self.queue_worker_port_closed(worker, endpoint);
                         }
-                        Some(_) => {}
                         None => self.runtime.shared.lock().requeue_port_close(endpoint),
                     }
                 }
@@ -3797,7 +3838,7 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-    fn route_endpoints(shared: &SharedHandle, endpoints: &[u64], target: FrameId) {
+    fn route_endpoints(shared: &SharedHandle, endpoints: &[u64], target: ExecutionTarget) {
         let mut shared = shared.lock();
         for endpoint in endpoints {
             shared.ports.route(*endpoint, target);
@@ -4382,7 +4423,9 @@ mod data_url_tests {
 
 #[cfg(test)]
 mod messaging_tests {
-    use super::{Engine, EngineGroup, FrameId, Mount, ResponseHead, UnloadCheck};
+    use super::{
+        Engine, EngineGroup, ExecutionTarget, FrameId, Mount, ResponseHead, UnloadCheck, WorkerId,
+    };
     use crate::RemoteValue;
     use crate::test_services::{HeldScripts, ManualClock, NullServices, ServiceWorkerHostEvent};
     use std::sync::Arc;
@@ -5133,14 +5176,14 @@ mod messaging_tests {
 
     fn start_worker_script(
         engine: &mut Engine,
-        worker: u64,
+        worker: WorkerId,
         source: &str,
     ) -> Result<crate::RemoteValue, crate::TabError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         engine.start_worker_execute(
             id,
-            FrameId::worker(worker),
+            worker,
             crate::ScriptSource::DriverEval(crate::DriverScript::new(source)),
             None,
         )?;
@@ -5232,12 +5275,7 @@ mod messaging_tests {
         );
         assert!(
             engine
-                .start_worker_execute(
-                    9_999_999,
-                    FrameId::worker(worker),
-                    crate::ScriptSource::Page("1"),
-                    None
-                )
+                .start_worker_execute(9_999_999, worker, crate::ScriptSource::Page("1"), None)
                 .is_err(),
             "only browser script reaches a worker"
         );
@@ -5339,7 +5377,7 @@ mod messaging_tests {
             engine
                 .add_js_waiter(
                     1,
-                    FrameId::worker(worker),
+                    ExecutionTarget::Worker(worker),
                     crate::ScriptSource::DriverEval(crate::DriverScript::new(
                         "self.ready".to_owned(),
                     ))
@@ -5397,10 +5435,22 @@ mod messaging_tests {
         else {
             panic!("the first worker event is its start");
         };
+        // https://w3c.github.io/ServiceWorker/#service-worker-concept — the browser's service worker ids and this renderer's worker ids are separate, so a number never crosses over.
+        assert_eq!(
+            engine.add_service_worker_js_waiter(
+                8,
+                worker.get(),
+                crate::ScriptSource::DriverEval(crate::DriverScript::new("true".to_owned())),
+            ),
+            Err(crate::protocol::TabError::UnknownWorker {
+                worker: worker.get()
+            }),
+            "a dedicated worker is not a service worker"
+        );
         engine
             .add_js_waiter(
                 7,
-                FrameId::worker(worker),
+                ExecutionTarget::Worker(worker),
                 crate::ScriptSource::DriverEval(crate::DriverScript::new("self.ready".to_owned())),
             )
             .expect("a live worker waiter");
@@ -6845,6 +6895,47 @@ mod messaging_tests {
         drain_until(&mut engine, |engine| {
             evaluate(engine, "String(window.__got)") == "body:body-text"
         });
+    }
+
+    // https://w3c.github.io/IndexedDB/#database-construct
+    #[test]
+    fn a_page_reads_the_records_a_worker_stored() {
+        let mut engine = cooperative_engine();
+        cooperative_page(&mut engine);
+        evaluate(
+            &mut engine,
+            "window.__got = null;\
+             window.__w = new Worker(URL.createObjectURL(new Blob([`\
+               onmessage = () => {\
+                 const open = indexedDB.open('shared', 1);\
+                 open.onupgradeneeded = () => {\
+                   const store = open.result.createObjectStore('records');\
+                   store.put('kept', 'a');\
+                   store.put('dropped', 'b');\
+                 };\
+                 open.onsuccess = () => {\
+                   const change = open.result.transaction('records', 'readwrite');\
+                   change.objectStore('records').delete('b');\
+                   change.oncomplete = () => { open.result.close(); postMessage('stored'); };\
+                 };\
+               };\
+             `], {type: 'text/javascript'})));\
+             window.__w.onmessage = () => {\
+               const open = indexedDB.open('shared', 1);\
+               open.onupgradeneeded = () => { window.__got = 'empty'; };\
+               open.onsuccess = () => {\
+                 if (window.__got !== null) return;\
+                 const all = open.result.transaction('records').objectStore('records').getAll();\
+                 all.onsuccess = () => { window.__got = all.result.join(','); };\
+               };\
+             };\
+             window.__w.postMessage('go');\
+             ''",
+        );
+        drain_until(&mut engine, |engine| {
+            evaluate(engine, "String(window.__got)") != "null"
+        });
+        assert_eq!(evaluate(&mut engine, "String(window.__got)"), "kept");
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-close

@@ -9,9 +9,9 @@ use crate::SHUTDOWN_TIMEOUT;
 use crate::wire::{RendererRequest, command};
 use ::extensions::ExtensionId;
 use renderer::{
-    BrowserEvent, ConsoleLevel, DialFailure, FrameId, HistoryUpdateKind, MAX_RESPONSE_BODY_BYTES,
-    Mount, Override, RemoteValue, RendererEvent, ResourceLimit, ResponseHead, ScriptInstallTiming,
-    StackFrame, TabError, UnloadCheck,
+    BrowserEvent, ConsoleLevel, DialFailure, ExecutionTarget, FrameId, HistoryUpdateKind,
+    MAX_RESPONSE_BODY_BYTES, Mount, Override, RemoteValue, RendererEvent, ResourceLimit,
+    ResponseHead, ScriptInstallTiming, StackFrame, TabError, UnloadCheck,
 };
 use rt::{JoinHandle, sleep_until, timeout};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -257,14 +257,14 @@ pub enum TabEvent {
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
     WorkerOwnerAdded {
         frame: FrameId,
-        worker: u64,
-        owner: FrameId,
+        worker: renderer::WorkerId,
+        owner: renderer::WorkerOwner,
     },
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
     WorkerStopped {
         frame: FrameId,
-        worker: u64,
+        worker: renderer::WorkerId,
     },
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     WindowOpened(u64),
@@ -356,7 +356,7 @@ enum Command {
         reply: ReplySender<GotoOutcome>,
     },
     Execute {
-        frame: FrameId,
+        target: ExecutionTarget,
         source: renderer::ScriptSource,
         timeout: Option<Duration>,
         reply: ReplySender<RemoteValue>,
@@ -440,7 +440,7 @@ enum Command {
         reply: ReplySender<bool>,
     },
     RunUntilJsTrue {
-        frame: FrameId,
+        target: ExecutionTarget,
         source: renderer::ScriptSource,
         timeout: Option<Duration>,
         reply: ReplySender<bool>,
@@ -699,7 +699,10 @@ struct Waiter {
 
 enum WaiterKind {
     Load,
-    Js { renderer_id: u64, frame: FrameId },
+    Js {
+        renderer_id: u64,
+        target: ExecutionTarget,
+    },
 }
 
 impl Waiter {
@@ -738,13 +741,13 @@ pub struct TabTargetInfo {
 }
 
 pub struct ExecuteScriptOptions<'a> {
-    pub frame: FrameId,
+    pub target: ExecutionTarget,
     pub source: renderer::ScriptSource<&'a str>,
     pub timeout: Option<Duration>,
 }
 
 pub struct RunUntilJsTrueOptions<'a> {
-    pub frame: FrameId,
+    pub target: ExecutionTarget,
     pub source: renderer::ScriptSource<&'a str>,
     pub timeout: Option<Duration>,
 }
@@ -889,12 +892,12 @@ impl TabHandle {
         options: ExecuteScriptOptions<'_>,
     ) -> Result<RemoteValue, TabError> {
         let ExecuteScriptOptions {
-            frame,
+            target,
             source,
             timeout,
         } = options;
         self.ask(|reply| Command::Execute {
-            frame,
+            target,
             source: source.into_owned(),
             timeout,
             reply,
@@ -1210,12 +1213,12 @@ impl TabHandle {
         options: RunUntilJsTrueOptions<'_>,
     ) -> Result<bool, TabError> {
         let RunUntilJsTrueOptions {
-            frame,
+            target,
             source,
             timeout,
         } = options;
         self.ask(|reply| Command::RunUntilJsTrue {
-            frame,
+            target,
             source: source.into_owned(),
             timeout,
             reply,
@@ -2122,7 +2125,7 @@ impl Tab {
         }
         match execute_script(
             self,
-            frame,
+            ExecutionTarget::Frame(frame),
             renderer::ScriptSource::BrowserStrict("String(document.title)".to_owned()),
             None,
         )
@@ -4751,13 +4754,13 @@ impl Command {
                 return retained(retain_load_waiter(waiters, id, timeout, reply));
             }
             Command::RunUntilJsTrue {
-                frame,
+                target,
                 source,
                 timeout,
                 reply,
             } => {
                 return retained(
-                    serve_js_waiter(tab, waiters, id, frame, source, timeout, reply).await,
+                    serve_js_waiter(tab, waiters, id, target, source, timeout, reply).await,
                 );
             }
             Command::LoadHtml { html, reply } => answer(reply, tab.load_html(&html).await),
@@ -4773,11 +4776,11 @@ impl Command {
                 let _result = reply.send(tab.goto_command(request).await);
             }
             Command::Execute {
-                frame,
+                target,
                 source,
                 timeout,
                 reply,
-            } => answer(reply, execute_script(tab, frame, source, timeout).await),
+            } => answer(reply, execute_script(tab, target, source, timeout).await),
             Command::Css(css) => css.serve(tab).await,
             Command::Evaluate(evaluate) => evaluate.serve(tab).await,
             Command::AddInitScript {
@@ -4953,12 +4956,12 @@ fn set_extra_headers(tab: &mut Tab, headers: &[(String, String)]) -> Result<(), 
 
 async fn execute_script(
     tab: &mut Tab,
-    frame: FrameId,
+    target: ExecutionTarget,
     source: renderer::ScriptSource,
     timeout: Option<Duration>,
 ) -> Result<RemoteValue, TabError> {
     tab.renderer_request(command::ExecuteScript {
-        frame,
+        target,
         source,
         timeout_ms: timeout.map(millis),
     })
@@ -5319,7 +5322,7 @@ async fn serve_js_waiter(
     tab: &mut Tab,
     waiters: &mut Vec<Waiter>,
     id: RequestId,
-    frame: FrameId,
+    target: ExecutionTarget,
     source: renderer::ScriptSource,
     timeout: Option<Duration>,
     reply: ReplySender<bool>,
@@ -5328,13 +5331,13 @@ async fn serve_js_waiter(
     let registered = tab
         .renderer_request(command::WaitForJs {
             id: renderer_id,
-            frame,
+            target,
             source,
         })
         .await;
     match registered {
         Ok(()) => {
-            if retain_js_waiter(waiters, id, frame, renderer_id, timeout, reply) {
+            if retain_js_waiter(waiters, id, target, renderer_id, timeout, reply) {
                 return true;
             }
             let _result = tab
@@ -5377,7 +5380,7 @@ fn retain_load_waiter(
 fn retain_js_waiter(
     waiters: &mut Vec<Waiter>,
     id: RequestId,
-    frame: FrameId,
+    target: ExecutionTarget,
     renderer_id: u64,
     timeout: Option<Duration>,
     reply: ReplySender<bool>,
@@ -5387,7 +5390,10 @@ fn retain_js_waiter(
         Waiter {
             id,
             deadline: timeout.map(|timeout| Instant::now() + timeout),
-            kind: WaiterKind::Js { renderer_id, frame },
+            kind: WaiterKind::Js {
+                renderer_id,
+                target,
+            },
             reply,
         },
     )
@@ -5436,9 +5442,9 @@ async fn resolve_frame_waiters(
         let navigated = matches!(
             waiter.kind,
             WaiterKind::Js {
-                frame: wait_frame,
+                target,
                 ..
-            } if wait_frame == frame
+            } if target == ExecutionTarget::Frame(frame)
         );
         if navigated {
             cancel_renderer_waiter(tab, &waiter).await;

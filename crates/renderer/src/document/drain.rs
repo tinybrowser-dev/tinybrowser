@@ -154,7 +154,7 @@ impl Document {
         old.terminate();
         self.decoder = None;
         self.pending_frame_install = None;
-        self.shared.lock().close_frame_ports(self.frame);
+        self.shared.lock().close_target_ports(self.frame.into());
         self.world.borrow_mut().forget_owned_documents();
         self.close_js_realms();
     }
