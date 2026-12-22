@@ -85,6 +85,17 @@ pub(crate) enum ContentScriptSource {
     Keep,
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+#[derive(Default)]
+struct ViewportChanges {
+    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+    resize_pending: bool,
+    // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
+    media_environment_changed: bool,
+    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
+    last_scroll: Option<(u32, blitz_dom::Point<f64>)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParserDrive {
     Continue,
@@ -104,8 +115,8 @@ pub(crate) fn blitz_viewport_for_emulation(
 ) -> blitz_traits::shell::Viewport {
     use crate::protocol::{ForcedColorsTheme, MediaFeature, MediaFeatureValue, MediaKeyword};
     use blitz_traits::shell::{
-        ColorScheme, ContrastPreference, MediaOverrides, ReducedMotionPreference,
-        ReducedTransparencyPreference,
+        ColorScheme, ContrastPreference, MediaOverrides, PointerAccuracy, PointerOverrides,
+        ReducedMotionPreference, ReducedTransparencyPreference,
     };
 
     let (physical_width, physical_height) = viewport.physical_size();
@@ -145,10 +156,24 @@ pub(crate) fn blitz_viewport_for_emulation(
         }
         _ => ReducedTransparencyPreference::NoPreference,
     };
+    let pointer_overrides = |pointer: MediaFeature, hover: MediaFeature| PointerOverrides {
+        accuracy: match emulation.media_features.get(&pointer) {
+            Some(MediaFeatureValue::Keyword(MediaKeyword::None)) => Some(PointerAccuracy::None),
+            Some(MediaFeatureValue::Keyword(MediaKeyword::Coarse)) => Some(PointerAccuracy::Coarse),
+            Some(MediaFeatureValue::Keyword(MediaKeyword::Fine)) => Some(PointerAccuracy::Fine),
+            _ => None,
+        },
+        can_hover: emulation
+            .media_features
+            .get(&hover)
+            .map(|value| *value == MediaFeatureValue::Keyword(MediaKeyword::Hover)),
+    };
     let media_overrides = MediaOverrides {
         prefers_contrast,
         prefers_reduced_motion,
         prefers_reduced_transparency,
+        primary_pointer: pointer_overrides(MediaFeature::Pointer, MediaFeature::Hover),
+        all_pointers: pointer_overrides(MediaFeature::AnyPointer, MediaFeature::AnyHover),
     };
     blitz_traits::shell::Viewport::new(physical_width, physical_height, scale, color_scheme)
         .with_layout_size(width, height)
@@ -666,10 +691,7 @@ pub(crate) struct Document {
     url: Url,
     tasks: crate::task_queue::TaskQueue<Task>,
     toggles: crate::task_queue::ToggleCoalescer,
-    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
-    resize_pending: bool,
-    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    last_viewport_scroll: Option<(u32, blitz_dom::Point<f64>)>,
+    viewport_changes: ViewportChanges,
     // https://drafts.csswg.org/resize-observer/#html-event-loop
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
     observations_pending: Rc<Cell<bool>>,
@@ -1107,8 +1129,7 @@ impl Document {
             url: about_blank(),
             tasks,
             toggles,
-            resize_pending: false,
-            last_viewport_scroll: None,
+            viewport_changes: ViewportChanges::default(),
             observations_pending,
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
@@ -3613,7 +3634,8 @@ impl Document {
         }
     }
 
-    fn apply_viewport(&self) {
+    fn apply_viewport(&mut self) {
+        self.viewport_changes.media_environment_changed = true;
         self.world.borrow().win().viewport.set(self.viewport);
         let world = self.world.borrow();
         let Some(mut parsed) = world.main_document_mut() else {
@@ -3645,7 +3667,7 @@ impl Document {
         let scale_changed = self.viewport.device_scale_factor != viewport.device_scale_factor;
         if self.viewport != viewport {
             // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
-            self.resize_pending = true;
+            self.viewport_changes.resize_pending = true;
         }
         self.viewport = viewport;
         self.apply_viewport();

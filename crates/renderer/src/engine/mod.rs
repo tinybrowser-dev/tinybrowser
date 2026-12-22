@@ -4278,6 +4278,107 @@ mod media_emulation_tests {
         assert_eq!(evaluate(&mut engine, "navigator.maxTouchPoints"), "0");
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
+    // https://drafts.csswg.org/mediaqueries-5/#mf-interaction
+    #[test]
+    fn pointer_and_hover_overrides_reach_style_and_combined_queries() {
+        let mut engine = engine(Emulation::default());
+        evaluate(
+            &mut engine,
+            "document.head.insertAdjacentHTML('beforeend', \
+             '<style>@media (pointer: coarse) and (hover: none) { body { width: 123px } }</style>'); \
+             globalThis.width = () => getComputedStyle(document.body).width; ''",
+        );
+        assert_ne!(evaluate(&mut engine, "width()"), "123px");
+        engine.set_emulation(overrides(
+            &[
+                (MediaFeature::Pointer, keyword(MediaKeyword::Coarse)),
+                (MediaFeature::Hover, keyword(MediaKeyword::None)),
+            ],
+            None,
+        ));
+        assert_eq!(evaluate(&mut engine, "width()"), "123px");
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(pointer: coarse) and (min-width: 1px)').matches"
+            ),
+            "true"
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "matchMedia('(any-pointer: coarse) and (min-width: 1px)').matches"
+            ),
+            "false"
+        );
+    }
+
+    // https://drafts.csswg.org/cssom-view/#mediaquerylist
+    #[test]
+    fn only_lists_that_a_script_or_a_change_listener_holds_stay_alive() {
+        let mut engine = engine(Emulation::default());
+        evaluate(
+            &mut engine,
+            "globalThis.seen = []; \
+             const query = '(prefers-reduced-motion: reduce)'; \
+             globalThis.idle = new WeakRef(matchMedia(query)); \
+             globalThis.held = matchMedia(query); \
+             globalThis.heldRef = new WeakRef(held); \
+             matchMedia(query).addEventListener('change', e => seen.push('listener:' + e.isTrusted)); \
+             matchMedia(query).onchange = e => seen.push('handler:' + e.matches); \
+             globalThis.cleared = new WeakRef((() => { \
+               const list = matchMedia(query); \
+               list.onchange = () => seen.push('cleared'); \
+               list.onchange = null; \
+               return list; \
+             })()); ''",
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "[idle.deref() === undefined, heldRef.deref() === held, cleared.deref() === undefined].join()"
+            ),
+            "true,true,true"
+        );
+        engine.set_emulation(overrides(
+            &[(
+                MediaFeature::PrefersReducedMotion,
+                keyword(MediaKeyword::Reduce),
+            )],
+            None,
+        ));
+        assert_eq!(
+            evaluate(&mut engine, "seen.join()"),
+            "listener:true,handler:true"
+        );
+    }
+
+    // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
+    #[test]
+    fn a_viewport_change_reports_media_query_changes_at_the_next_rendering_update() {
+        let mut engine = engine(Emulation::default());
+        evaluate(
+            &mut engine,
+            "globalThis.seen = []; \
+             matchMedia('(max-width: 400px)').addEventListener('change', e => seen.push(e.matches)); ''",
+        );
+        engine
+            .set_viewport(
+                FrameId::MAIN,
+                crate::protocol::Viewport {
+                    width: 300,
+                    ..crate::protocol::Viewport::DEFAULT
+                },
+            )
+            .expect("viewport");
+        assert_eq!(evaluate(&mut engine, "seen.join()"), "");
+        engine.update_rendering();
+        assert_eq!(evaluate(&mut engine, "seen.join()"), "true");
+        engine.update_rendering();
+        assert_eq!(evaluate(&mut engine, "seen.join()"), "true");
+    }
+
     // https://w3c.github.io/webdriver-bidi/#update-emulated-forced-colors-theme
     #[test]
     fn an_explicit_media_feature_override_wins_over_the_forced_colors_theme() {
