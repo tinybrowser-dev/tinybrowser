@@ -3360,6 +3360,15 @@ impl Document {
         self.content_scripts_started = true;
     }
 
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
+    fn reset_modulepreloads(&mut self) {
+        self.modulepreload_links.clear();
+        self.modulepreload_candidates.clear();
+        self.modulepreload_pending_roots.clear();
+        self.modulepreload_generation = 0;
+        self.modulepreload_mutation_generation = 0;
+    }
+
     fn reset_js_realm(&mut self) {
         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
         for task in self.tasks.take_all() {
@@ -3405,6 +3414,8 @@ impl Document {
             shared.close_target_ports(self.frame.into());
             shared.detach_child_frames(self.frame);
         }
+        // https://drafts.csswg.org/cssom-view/#run-the-resize-steps — a resize of the previous document is not a change of the new one
+        self.viewport_changes.resize_pending = false;
         self.load_fired = false;
         self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
@@ -3426,11 +3437,7 @@ impl Document {
         self.csp.clear_pending_events();
         self.image_load_delays.clear();
         self.connected_images.clear();
-        self.modulepreload_links.clear();
-        self.modulepreload_candidates.clear();
-        self.modulepreload_pending_roots.clear();
-        self.modulepreload_generation = 0;
-        self.modulepreload_mutation_generation = 0;
+        self.reset_modulepreloads();
         if let Some(mut parsed) = self.world.borrow().main_document_mut() {
             parsed.document.invalidate_tree_tracking();
         }
