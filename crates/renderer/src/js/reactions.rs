@@ -112,16 +112,22 @@ fn note_defined(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions — changes made inside an outer reaction belong to its queue; the parser's changes have no queue, so the new one takes them.
 fn push(ctx: &Ctx<'_>) -> Result<()> {
-    collect(ctx)?;
-    world(ctx)?
-        .borrow()
-        .registry()
-        .borrow_mut()
-        .reactions
-        .stack
-        .push(Vec::new());
-    Ok(())
+    let registry = world(ctx)?.borrow().registry();
+    let nested = !registry.borrow().reactions.stack.is_empty();
+    if nested {
+        collect(ctx)?;
+    }
+    registry.borrow_mut().reactions.stack.push(Vec::new());
+    if nested {
+        return Ok(());
+    }
+    let collection = collect(ctx);
+    if collection.is_err() {
+        registry.borrow_mut().reactions.stack.pop();
+    }
+    collection
 }
 
 fn pop(ctx: &Ctx<'_>) -> Result<()> {
