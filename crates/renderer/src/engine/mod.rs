@@ -21,6 +21,7 @@ use crate::RemoteValue;
 use crate::document::{CreatedFrame, Document, EventOverflow, WindowMessage, about_blank};
 use crate::js::FrameRuntime;
 use crate::js::Stop;
+use crate::js::node_wrappers::NodeWrappers;
 use crate::js::world::same_document_url;
 
 pub const DEFAULT_VIEWPORT: Viewport = Viewport::DEFAULT;
@@ -78,6 +79,7 @@ pub struct EngineGroup {
     js_runtime: Rc<SharedJsRuntime>,
     documents: Rc<RefCell<DocumentStore>>,
     registry: Rc<RefCell<RealmRegistry>>,
+    wrappers: Rc<NodeWrappers>,
     pending_windows: Rc<RefCell<Vec<(u64, Engine)>>>,
     fonts: crate::Fonts,
     worker_hosting: WorkerHosting,
@@ -86,9 +88,11 @@ pub struct EngineGroup {
 impl EngineGroup {
     #[must_use]
     pub fn new(fonts: &crate::Fonts, worker_hosting: WorkerHosting) -> Self {
+        let documents = Rc::new(RefCell::new(DocumentStore::default()));
         Self {
             js_runtime: Rc::new(SharedJsRuntime::default()),
-            documents: Rc::new(RefCell::new(DocumentStore::default())),
+            wrappers: NodeWrappers::new(&documents),
+            documents,
             registry: Rc::new(RefCell::new(RealmRegistry::default())),
             pending_windows: Rc::new(RefCell::new(Vec::new())),
             fonts: fonts.clone(),
@@ -107,6 +111,7 @@ impl Drop for EngineGroup {
         if Rc::strong_count(&self.registry) == 1 {
             crate::js::forget_registry(&self.registry);
             self.registry.borrow_mut().clear();
+            self.wrappers.clear();
             self.js_runtime.collect();
         }
     }
@@ -263,6 +268,7 @@ impl Engine {
             js_runtime: group.js_runtime.handle(),
             documents: Rc::clone(&group.documents),
             registry: Rc::clone(&group.registry),
+            wrappers: Rc::clone(&group.wrappers),
             pending_windows: Rc::downgrade(&group.pending_windows),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
@@ -298,6 +304,7 @@ impl Engine {
             shared_js,
             documents,
             registry,
+            wrappers,
             pending_windows,
             font_ctx,
         ) = {
@@ -315,6 +322,7 @@ impl Engine {
                 shared_js,
                 Rc::clone(&rt.documents),
                 Rc::clone(&rt.registry),
+                Rc::clone(&rt.wrappers),
                 rt.pending_windows.clone(),
                 rt.font_ctx.clone(),
             )
@@ -342,6 +350,7 @@ impl Engine {
             js_runtime,
             documents,
             registry,
+            wrappers,
             pending_windows,
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),

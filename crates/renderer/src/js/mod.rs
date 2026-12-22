@@ -26,6 +26,7 @@ mod url_parts;
 mod url_pattern;
 pub(crate) mod world;
 
+pub(crate) mod node_wrappers;
 mod observers;
 mod reactions;
 
@@ -4028,7 +4029,11 @@ impl Drop for JsRealm {
         world.forget_realm_registrations();
         let handles = std::mem::take(&mut world.handles);
         let context = world.realm_context.take();
+        let isolated_wrappers = world.isolated.as_ref().map(|_| Rc::clone(&world.wrappers));
         drop(world);
+        if let Some(wrappers) = isolated_wrappers {
+            wrappers.clear();
+        }
         drop(handles);
         drop(context);
     }
