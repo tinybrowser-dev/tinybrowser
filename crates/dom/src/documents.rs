@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::Parsed;
 use crate::dom::tree::NodeId;
@@ -9,6 +11,10 @@ use blitz_dom::NodeData;
 pub struct BlitzDocument {
     pub base: blitz_dom::BaseDocument,
     pub side: SideTables,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    without_browsing_context: bool,
+    // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+    selectedcontent_queued: Rc<Cell<bool>>,
 }
 
 #[derive(Default)]
@@ -28,7 +34,9 @@ pub struct SideTables {
     // https://html.spec.whatwg.org/multipage/scripting.html#already-started
     started_scripts: HashSet<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-    selectedness_normalized: HashSet<blitz_traits::node_id::NodeId>,
+    settled_selects: HashMap<blitz_traits::node_id::NodeId, Selectedness>,
+    // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
+    pending_selectedcontent: Vec<blitz_traits::node_id::NodeId>,
     pub ranges: crate::dom::range::RangeTable,
     // https://infra.spec.whatwg.org/#javascript-string-convert
     exact_text: HashMap<blitz_traits::node_id::NodeId, DomString>,
@@ -38,7 +46,7 @@ pub struct SideTables {
     // https://w3c.github.io/aria/#enumerated-attribute-values-html
     enumerated_nulls: HashSet<(blitz_traits::node_id::NodeId, String)>,
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    element_references: HashMap<(blitz_traits::node_id::NodeId, String), ElementReference>,
+    element_references: HashMap<ReferenceKey, ElementReference>,
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
     template_host: Option<(u32, blitz_traits::node_id::NodeId)>,
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
@@ -47,6 +55,13 @@ pub struct SideTables {
     text_selections: HashMap<blitz_traits::node_id::NodeId, TextSelection>,
     // https://w3c.github.io/selection-api/#selection-interface
     selection: Option<DocumentSelection>,
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selectedness {
+    NoneSelected,
+    SomeSelected,
 }
 
 // https://w3c.github.io/selection-api/#dfn-directionless
@@ -88,13 +103,27 @@ pub struct TextSelection {
 }
 
 // https://w3c.github.io/selection-api/#selection-interface
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DocumentSelection {
     pub range_slot: usize,
     pub direction: SelectionDirection,
+    pub caret: Option<crate::dom::caret::CaretMemory>,
 }
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReferenceSource {
+    Element,
+    Internals,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReferenceKey {
+    pub element: blitz_traits::node_id::NodeId,
+    pub source: ReferenceSource,
+    pub attribute: String,
+}
+
 pub enum ElementReference {
     Element(NodeId),
     Elements(Vec<NodeId>),
@@ -131,19 +160,55 @@ impl BlitzDocument {
         Self {
             base,
             side: SideTables::default(),
+            without_browsing_context: false,
+            selectedcontent_queued: Rc::default(),
         }
     }
 
-    pub fn selectedness_normalized(&self, select: blitz_traits::node_id::NodeId) -> bool {
-        self.side.selectedness_normalized.contains(&select)
+    #[must_use]
+    pub fn settled_selectedness(
+        &self,
+        select: blitz_traits::node_id::NodeId,
+    ) -> Option<Selectedness> {
+        self.side.settled_selects.get(&select).copied()
     }
 
-    pub fn mark_selectedness_normalized(&mut self, select: blitz_traits::node_id::NodeId) {
-        self.side.selectedness_normalized.insert(select);
+    pub fn settle_selectedness(
+        &mut self,
+        select: blitz_traits::node_id::NodeId,
+        selectedness: Selectedness,
+    ) {
+        self.side.settled_selects.insert(select, selectedness);
     }
 
     pub fn invalidate_selectedness(&mut self, select: blitz_traits::node_id::NodeId) {
-        self.side.selectedness_normalized.remove(&select);
+        self.side.settled_selects.remove(&select);
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
+    #[must_use]
+    pub fn selectedcontent_update_pending(&self, select: blitz_traits::node_id::NodeId) -> bool {
+        self.side.pending_selectedcontent.contains(&select)
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
+    pub fn set_selectedcontent_update_pending(
+        &mut self,
+        select: blitz_traits::node_id::NodeId,
+        pending: bool,
+    ) {
+        self.side
+            .pending_selectedcontent
+            .retain(|other| *other != select);
+        if pending {
+            self.side.pending_selectedcontent.push(select);
+            self.selectedcontent_queued.set(true);
+        }
+    }
+
+    #[must_use]
+    pub fn pending_selectedcontent_updates(&self) -> Vec<blitz_traits::node_id::NodeId> {
+        self.side.pending_selectedcontent.clone()
     }
 
     pub fn record(&mut self, entry: JournalEntry) {
@@ -160,11 +225,95 @@ impl BlitzDocument {
                     .extend(removed.iter().map(|node| node.node));
             }
         }
+        self.journal(entry);
+    }
+
+    fn journal(&mut self, entry: JournalEntry) {
         if self.side.recording {
             let position = self.side.next_journal_position;
             self.side.next_journal_position = self.side.next_journal_position.wrapping_add(1);
             self.side.journal.push((position, entry));
         }
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-insert
+    pub fn journal_parser_insertion(&mut self, node: NodeId) {
+        if let Some((target, previous, next)) = self.recorded_position(node) {
+            self.journal(JournalEntry::ChildList {
+                target,
+                added: vec![node],
+                removed: Vec::new(),
+                previous,
+                next,
+            });
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-remove
+    pub fn journal_parser_removal(&mut self, node: NodeId) {
+        if let Some((target, previous, next)) = self.recorded_position(node) {
+            self.journal(JournalEntry::ChildList {
+                target,
+                added: Vec::new(),
+                removed: vec![node],
+                previous,
+                next,
+            });
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#adoption-agency-algorithm
+    pub fn journal_parser_move(
+        &mut self,
+        old_parent: NodeId,
+        new_parent: NodeId,
+        children: &[NodeId],
+    ) {
+        let Some(&first) = children.first() else {
+            return;
+        };
+        let Some((_, mut last, _)) = self.recorded_position(first) else {
+            return;
+        };
+        for (index, &child) in children.iter().enumerate() {
+            self.journal(JournalEntry::ChildList {
+                target: old_parent,
+                added: Vec::new(),
+                removed: vec![child],
+                previous: None,
+                next: children.get(index + 1).copied(),
+            });
+            self.journal(JournalEntry::ChildList {
+                target: new_parent,
+                added: vec![child],
+                removed: Vec::new(),
+                previous: last,
+                next: None,
+            });
+            last = Some(child);
+        }
+    }
+
+    fn recorded_position(&self, node: NodeId) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
+        if !self.side.recording {
+            return None;
+        }
+        let tree = self.base.get_node(node.node)?;
+        let parent = tree.parent?;
+        let siblings = &self.base.get_node(parent)?.children;
+        let index = tree.child_index()?;
+        let id = |id: &blitz_traits::node_id::NodeId| NodeId {
+            document: node.document,
+            node: *id,
+        };
+        Some((
+            id(&parent),
+            index
+                .checked_sub(1)
+                .and_then(|index| siblings.get(index))
+                .map(id),
+            siblings.get(index + 1).map(id),
+        ))
     }
 
     pub fn set_recording(&mut self, recording: bool) {
@@ -214,58 +363,23 @@ impl BlitzDocument {
         self.side.enumerated_nulls.contains(&(id, name.to_owned()))
     }
 
-    pub fn set_element_reference(
-        &mut self,
-        id: blitz_traits::node_id::NodeId,
-        name: &str,
-        element: NodeId,
-    ) {
-        self.side
-            .element_references
-            .insert((id, name.to_owned()), ElementReference::Element(element));
+    pub fn set_element_reference(&mut self, key: ReferenceKey, reference: ElementReference) {
+        self.side.element_references.insert(key, reference);
     }
 
-    pub fn set_element_reference_list(
-        &mut self,
-        id: blitz_traits::node_id::NodeId,
-        name: &str,
-        elements: Vec<NodeId>,
-    ) {
-        self.side
-            .element_references
-            .insert((id, name.to_owned()), ElementReference::Elements(elements));
-    }
-
-    pub fn element_reference(
-        &self,
-        id: blitz_traits::node_id::NodeId,
-        name: &str,
-    ) -> Option<&ElementReference> {
-        self.side.element_references.get(&(id, name.to_owned()))
+    pub fn element_reference(&self, key: &ReferenceKey) -> Option<&ElementReference> {
+        self.side.element_references.get(key)
     }
 
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    pub fn clear_element_reference(&mut self, id: blitz_traits::node_id::NodeId, name: &str) {
-        self.side.element_references.remove(&(id, name.to_owned()));
+    pub fn clear_element_reference(&mut self, key: &ReferenceKey) {
+        self.side.element_references.remove(key);
     }
 
-    pub fn take_element_references(
-        &mut self,
-    ) -> Vec<((blitz_traits::node_id::NodeId, String), ElementReference)> {
+    pub fn take_element_references(&mut self) -> Vec<(ReferenceKey, ElementReference)> {
         std::mem::take(&mut self.side.element_references)
             .into_iter()
             .collect()
-    }
-
-    pub fn insert_element_reference(
-        &mut self,
-        element: blitz_traits::node_id::NodeId,
-        name: String,
-        reference: ElementReference,
-    ) {
-        self.side
-            .element_references
-            .insert((element, name), reference);
     }
 
     // https://dom.spec.whatwg.org/#interface-documentfragment
@@ -397,6 +511,17 @@ impl BlitzDocument {
         self.side.template_host
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    pub fn mark_without_browsing_context(&mut self) {
+        self.without_browsing_context = true;
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    #[must_use]
+    pub fn is_without_browsing_context(&self) -> bool {
+        self.without_browsing_context
+    }
+
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     #[must_use]
     pub fn active_element(&self) -> Option<blitz_traits::node_id::NodeId> {
@@ -452,6 +577,7 @@ impl BlitzDocument {
             self.side.selection = Some(DocumentSelection {
                 range_slot,
                 direction,
+                caret: None,
             });
             return true;
         }
@@ -461,6 +587,7 @@ impl BlitzDocument {
         if let Some(previous) = self.side.selection.replace(DocumentSelection {
             range_slot,
             direction,
+            caret: None,
         }) {
             self.side.ranges.free(previous.range_slot);
         }
@@ -477,10 +604,18 @@ impl BlitzDocument {
         if let Some(previous) = self.side.selection.replace(DocumentSelection {
             range_slot,
             direction,
+            caret: None,
         }) {
             self.side.ranges.free(previous.range_slot);
         }
         range_slot
+    }
+
+    // https://w3c.github.io/selection-api/#dom-selection-modify
+    pub const fn remember_caret(&mut self, caret: crate::dom::caret::CaretMemory) {
+        if let Some(selection) = &mut self.side.selection {
+            selection.caret = Some(caret);
+        }
     }
 
     // https://w3c.github.io/selection-api/#selection-interface
@@ -583,9 +718,30 @@ impl BlitzDocument {
 pub struct DocumentStore {
     documents: Vec<Option<Parsed>>,
     next_id: u32,
+    // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+    selectedcontent_queued: Rc<Cell<bool>>,
+    selectedcontent_microtask: bool,
 }
 
 impl DocumentStore {
+    // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+    pub fn claim_selectedcontent_microtask(&mut self) -> bool {
+        let needed = !self.selectedcontent_microtask && self.selectedcontent_queued.get();
+        self.selectedcontent_microtask |= needed;
+        needed
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-elements.html#perform-a-select's-pending-selectedcontent-update
+    pub fn finish_selectedcontent_microtask(&mut self) {
+        self.selectedcontent_microtask = false;
+        self.selectedcontent_queued.set(false);
+        for parsed in self.values_mut() {
+            for select in parsed.document.pending_selectedcontent_updates() {
+                crate::dom::forms::perform_selectedcontent_update(parsed, select);
+            }
+        }
+    }
+
     fn index(id: u32) -> Option<usize> {
         usize::try_from(id).ok().filter(|index| *index != 0)
     }
@@ -620,19 +776,23 @@ impl DocumentStore {
                 entries.push((document, key, reference));
             }
         }
-        for (document, (element, name), reference) in entries {
+        for (document, key, reference) in entries {
             let element = retarget_node(
                 NodeId {
                     document,
-                    node: element,
+                    node: key.element,
                 },
                 adopted,
             );
             let reference = reference.retargeted(adopted);
             if let Some(parsed) = self.get_mut(element.document) {
-                parsed
-                    .document
-                    .insert_element_reference(element.node, name, reference);
+                parsed.document.set_element_reference(
+                    ReferenceKey {
+                        element: element.node,
+                        ..key
+                    },
+                    reference,
+                );
             }
         }
     }
@@ -648,6 +808,10 @@ impl DocumentStore {
             parsed.id = self.next_id;
         }
         let id = parsed.id;
+        if !parsed.document.side.pending_selectedcontent.is_empty() {
+            self.selectedcontent_queued.set(true);
+        }
+        parsed.document.selectedcontent_queued = Rc::clone(&self.selectedcontent_queued);
         if let Some(slot) = self.slot_mut(id) {
             *slot = Some(parsed);
         }

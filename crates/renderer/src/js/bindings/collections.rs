@@ -1,3 +1,7 @@
+use super::host::NodeReference;
+use super::node::core::{
+    apply_inserted, insert_tree_node, insertion_tree_nodes, remove_tree_node, replace_tree_node,
+};
 use super::{COLLECTIONS_SHIM, live_collection, world, world_for_node, wrap_node};
 
 use rquickjs::{
@@ -6,9 +10,8 @@ use rquickjs::{
     object::Property,
 };
 
-use crate::documents::JournalEntry;
 use crate::dom::forms::{effective_selected_options, select_options};
-use crate::dom::insertion::siblings_around;
+use crate::dom::insertion::place_journaled;
 use crate::dom::tree::{BlitzId, NodeId, attr, html_namespace, is_element};
 use crate::js::world::Handle;
 use crate::names::qualified_name_eq;
@@ -863,115 +866,6 @@ fn table_rows(base: &blitz_dom::BaseDocument, document: u32, table: BlitzId) -> 
     head
 }
 
-fn detach_node(parsed: &mut crate::Parsed, target: NodeId) {
-    let document = target.document;
-    let (parent, previous, next) = {
-        let base = &parsed.document.base;
-        let parent = base.get_node(target.node).and_then(|node| node.parent);
-        let (previous, next) = parent.map_or((None, None), |parent| {
-            siblings_around(base, document, parent, target.node)
-        });
-        (parent, previous, next)
-    };
-    parsed.document.base.mutate().remove_node(target.node);
-    if let Some(parent) = parent {
-        let target_parent = NodeId {
-            document,
-            node: parent,
-        };
-        parsed.document.record(JournalEntry::ChildList {
-            target: target_parent,
-            added: Vec::new(),
-            removed: vec![target],
-            previous,
-            next,
-        });
-    }
-}
-
-fn append_node(parsed: &mut crate::Parsed, parent: NodeId, child: NodeId) {
-    let previous = {
-        let base = &parsed.document.base;
-        base.get_node(parent.node)
-            .and_then(|node| node.children.last().copied())
-            .map(|node| NodeId {
-                document: parent.document,
-                node,
-            })
-    };
-    parsed
-        .document
-        .base
-        .mutate()
-        .append_children(parent.node, &[child.node]);
-    parsed.document.record(JournalEntry::ChildList {
-        target: parent,
-        added: vec![child],
-        removed: Vec::new(),
-        previous,
-        next: None,
-    });
-}
-
-fn insert_node_before(parsed: &mut crate::Parsed, reference: NodeId, child: NodeId) {
-    let document = reference.document;
-    let (parent, previous) = {
-        let base = &parsed.document.base;
-        let parent = base.get_node(reference.node).and_then(|node| node.parent);
-        let previous =
-            parent.and_then(|parent| siblings_around(base, document, parent, reference.node).0);
-        (parent, previous)
-    };
-    let Some(parent) = parent else {
-        return;
-    };
-    parsed
-        .document
-        .base
-        .mutate()
-        .insert_nodes_before(reference.node, &[child.node]);
-    parsed.document.record(JournalEntry::ChildList {
-        target: NodeId {
-            document,
-            node: parent,
-        },
-        added: vec![child],
-        removed: Vec::new(),
-        previous,
-        next: Some(reference),
-    });
-}
-
-fn replace_node(parsed: &mut crate::Parsed, old: NodeId, new: NodeId) {
-    let document = old.document;
-    let (parent, previous, next) = {
-        let base = &parsed.document.base;
-        let parent = base.get_node(old.node).and_then(|node| node.parent);
-        let (previous, next) = parent.map_or((None, None), |parent| {
-            siblings_around(base, document, parent, old.node)
-        });
-        (parent, previous, next)
-    };
-    let Some(parent) = parent else {
-        return;
-    };
-    parsed
-        .document
-        .base
-        .mutate()
-        .replace_node_with(old.node, &[new.node]);
-    parsed.document.record(JournalEntry::ChildList {
-        target: NodeId {
-            document,
-            node: parent,
-        },
-        added: vec![new],
-        removed: vec![old],
-        previous,
-        next,
-    });
-}
-
 fn create_option_element(parsed: &mut crate::Parsed, document: u32) -> NodeId {
     let name = QualName::new(None, html_namespace(), LocalName::from("option"));
     let node = parsed
@@ -980,13 +874,6 @@ fn create_option_element(parsed: &mut crate::Parsed, document: u32) -> NodeId {
         .mutate()
         .create_element(name, Vec::new());
     NodeId { document, node }
-}
-
-fn append_blank_options(parsed: &mut crate::Parsed, select: NodeId, count: usize) {
-    for _ in 0..count {
-        let option = create_option_element(parsed, select.document);
-        append_node(parsed, select, option);
-    }
 }
 
 // https://webidl.spec.whatwg.org/#is-an-array-index
@@ -1125,7 +1012,7 @@ impl JsOptionsCollection {
         };
         let length = value as usize;
         let owner = owner.borrow();
-        let Some(mut parsed) = owner.document_mut(select) else {
+        let Some(parsed) = owner.document(select) else {
             return Ok(());
         };
         let current = {
@@ -1139,22 +1026,19 @@ impl JsOptionsCollection {
             if length > 100_000 {
                 return Ok(());
             }
-            append_blank_options(&mut parsed, select, length - current);
             drop(parsed);
             drop(owner);
-            super::mutation::schedule_mutation_delivery(ctx)?;
-            return Ok(());
+            return append_blank_options(ctx, select, length - current);
         }
         let removed: Vec<NodeId> = {
             let base = &parsed.document.base;
             select_options(base, select.document, select.node)[length..].to_vec()
         };
-        for option in removed {
-            detach_node(&mut parsed, option);
-        }
         drop(parsed);
         drop(owner);
-        super::mutation::schedule_mutation_delivery(ctx)?;
+        for option in removed {
+            remove_tree_node(ctx, option)?;
+        }
         Ok(())
     }
 
@@ -1165,7 +1049,6 @@ impl JsOptionsCollection {
         element: html_options_collection_generated::HTMLOptGroupElementOrHTMLOptionElement,
         before: Option<html_options_collection_generated::HTMLElementOrLong>,
     ) -> Result<()> {
-        use super::host::NodeReference;
         use html_options_collection_generated::{
             HTMLElementOrLong, HTMLOptGroupElementOrHTMLOptionElement,
         };
@@ -1181,7 +1064,7 @@ impl JsOptionsCollection {
             ));
         };
         match before {
-            None => append_add_element(&ctx, select, element),
+            None => insert_select_child(&ctx, select, element, None),
             Some(HTMLElementOrLong::HTMLElement(NodeReference::Tree(before))) => {
                 if before == element {
                     return Ok(());
@@ -1222,22 +1105,7 @@ impl JsOptionsCollection {
                 .get(index)
                 .copied()
         };
-        let Some(target) = target else {
-            return Ok(());
-        };
-        let owner = registry
-            .borrow()
-            .owner_world(select)
-            .ok_or_else(|| Exception::throw_internal(ctx, "missing JS world"))?;
-        let owner = owner.borrow();
-        let Some(mut parsed) = owner.document_mut(select) else {
-            return Ok(());
-        };
-        detach_node(&mut parsed, target);
-        drop(parsed);
-        drop(owner);
-        super::mutation::schedule_mutation_delivery(ctx)?;
-        Ok(())
+        target.map_or(Ok(()), |target| remove_tree_node(ctx, target))
     }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
@@ -1334,9 +1202,9 @@ impl<'js> html_options_collection_generated::HTMLOptionsCollection<'js> for JsOp
             return replace_collection_option(&ctx, select, index_usize, option);
         }
         if index_usize > current {
-            grow_collection_options(&ctx, select, index_usize - current)?;
+            append_blank_options(&ctx, select, index_usize - current)?;
         }
-        append_collection_option(&ctx, select, option)
+        insert_select_child(&ctx, select, option, None)
     }
 
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-remove
@@ -1386,34 +1254,20 @@ fn require_option_element<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Nod
     }
 }
 
-fn append_add_element(ctx: &Ctx<'_>, select: NodeId, element: NodeId) -> Result<()> {
-    let adopted = super::clone::adopt_across_documents(ctx, select, element)?;
-    let registry = super::realm_registry(ctx)?;
-    let Some(owner) = registry.borrow().owner_world(select) else {
-        return Ok(());
-    };
-    let owner = owner.borrow();
-    let Some(mut parsed) = owner.document_mut(select) else {
-        return Ok(());
-    };
-    // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-add
-    let parent = parsed
-        .document
-        .base
-        .get_node(adopted.node)
-        .and_then(|node| node.parent)
-        .map(|parent| NodeId {
-            document: adopted.document,
-            node: parent,
-        });
-    if parent == Some(select) {
-        return Ok(());
-    }
-    append_node(&mut parsed, select, adopted);
-    drop(parsed);
-    drop(owner);
-    super::mutation::schedule_mutation_delivery(ctx)?;
-    Ok(())
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-add
+fn insert_select_child(
+    ctx: &Ctx<'_>,
+    parent: NodeId,
+    element: NodeId,
+    before: Option<NodeId>,
+) -> Result<()> {
+    let (element, before) = insertion_tree_nodes(
+        ctx,
+        parent,
+        NodeReference::Tree(element),
+        before.map(NodeReference::Tree),
+    )?;
+    insert_tree_node(ctx, parent, element, before)
 }
 
 fn insert_before_element(
@@ -1462,25 +1316,13 @@ fn insert_before_element(
             "reference is not a child of this select",
         ));
     };
-    let adopted = super::clone::adopt_across_documents(ctx, parent, element)?;
-    let Some(owner) = registry.borrow().owner_world(select) else {
-        return Ok(());
-    };
-    let owner = owner.borrow();
-    let Some(mut parsed) = owner.document_mut(select) else {
-        return Ok(());
-    };
-    insert_node_before(&mut parsed, before_id, adopted);
-    drop(parsed);
-    drop(owner);
-    super::mutation::schedule_mutation_delivery(ctx)?;
-    Ok(())
+    insert_select_child(ctx, parent, element, Some(before_id))
 }
 
 fn insert_before_index(ctx: &Ctx<'_>, select: NodeId, element: NodeId, index: i32) -> Result<()> {
     let reference = select_option_at(ctx, select, index)?;
     let Some(reference) = reference else {
-        return append_add_element(ctx, select, element);
+        return insert_select_child(ctx, select, element, None);
     };
     let parent = {
         let registry = super::realm_registry(ctx)?;
@@ -1504,20 +1346,7 @@ fn insert_before_index(ctx: &Ctx<'_>, select: NodeId, element: NodeId, index: i3
     let Some(parent) = parent else {
         return Ok(());
     };
-    let adopted = super::clone::adopt_across_documents(ctx, parent, element)?;
-    let registry = super::realm_registry(ctx)?;
-    let Some(owner) = registry.borrow().owner_world(select) else {
-        return Ok(());
-    };
-    let owner = owner.borrow();
-    let Some(mut parsed) = owner.document_mut(select) else {
-        return Ok(());
-    };
-    insert_node_before(&mut parsed, reference, adopted);
-    drop(parsed);
-    drop(owner);
-    super::mutation::schedule_mutation_delivery(ctx)?;
-    Ok(())
+    insert_select_child(ctx, parent, element, Some(reference))
 }
 
 fn select_option_at(ctx: &Ctx<'_>, select: NodeId, before_index: i32) -> Result<Option<NodeId>> {
@@ -1592,52 +1421,32 @@ fn replace_collection_option(
     let Some((existing, parent)) = existing else {
         return Ok(());
     };
-    let adopted = super::clone::adopt_across_documents(ctx, parent, option)?;
-    let Some(owner) = registry.borrow().owner_world(select) else {
-        return Ok(());
-    };
-    let owner = owner.borrow();
-    let Some(mut parsed) = owner.document_mut(select) else {
-        return Ok(());
-    };
-    replace_node(&mut parsed, existing, adopted);
-    drop(parsed);
-    drop(owner);
-    super::mutation::schedule_mutation_delivery(ctx)?;
+    replace_tree_node(
+        ctx,
+        parent,
+        NodeReference::Tree(option),
+        NodeReference::Tree(existing),
+    )?;
     Ok(())
 }
 
-fn grow_collection_options(ctx: &Ctx<'_>, select: NodeId, delta: usize) -> Result<()> {
-    let registry = super::realm_registry(ctx)?;
-    let Some(owner) = registry.borrow().owner_world(select) else {
-        return Ok(());
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-length
+fn append_blank_options(ctx: &Ctx<'_>, select: NodeId, count: usize) -> Result<()> {
+    let options: Vec<NodeId> = {
+        let owner = world_for_node(ctx, select)?;
+        let owner = owner.borrow();
+        let Some(mut parsed) = owner.document_mut(select) else {
+            return Ok(());
+        };
+        (0..count)
+            .map(|_| {
+                let option = create_option_element(&mut parsed, select.document);
+                place_journaled(&mut parsed, select, option, None);
+                option
+            })
+            .collect()
     };
-    let owner = owner.borrow();
-    let Some(mut parsed) = owner.document_mut(select) else {
-        return Ok(());
-    };
-    append_blank_options(&mut parsed, select, delta);
-    drop(parsed);
-    drop(owner);
-    super::mutation::schedule_mutation_delivery(ctx)?;
-    Ok(())
-}
-
-fn append_collection_option(ctx: &Ctx<'_>, select: NodeId, option: NodeId) -> Result<()> {
-    let adopted = super::clone::adopt_across_documents(ctx, select, option)?;
-    let registry = super::realm_registry(ctx)?;
-    let Some(owner) = registry.borrow().owner_world(select) else {
-        return Ok(());
-    };
-    let owner = owner.borrow();
-    let Some(mut parsed) = owner.document_mut(select) else {
-        return Ok(());
-    };
-    append_node(&mut parsed, select, adopted);
-    drop(parsed);
-    drop(owner);
-    super::mutation::schedule_mutation_delivery(ctx)?;
-    Ok(())
+    apply_inserted(ctx, select, &options, true)
 }
 
 // https://webidl.spec.whatwg.org/#legacy-platform-object-getownproperty

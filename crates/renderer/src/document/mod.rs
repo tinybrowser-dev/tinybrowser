@@ -1502,7 +1502,7 @@ impl Document {
             }
             self.modulepreload_pending_roots
                 .extend(added.iter().copied());
-            let ::dom::documents::BlitzDocument { base, side } = &mut parsed.document;
+            let ::dom::documents::BlitzDocument { base, side, .. } = &mut parsed.document;
             for root in &removed {
                 let mut stack = vec![root.node];
                 while let Some(node) = stack.pop() {
@@ -3555,6 +3555,8 @@ impl Document {
         blitz_dom::DocumentConfig {
             ua_stylesheets,
             scripting_enabled,
+            // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+            allow_declarative_shadow_roots: true,
             net_provider: Some(std::sync::Arc::clone(&self.net_provider)
                 as std::sync::Arc<dyn blitz_traits::net::NetProvider>),
             navigation_provider: Some(std::sync::Arc::new(
@@ -3803,7 +3805,7 @@ impl Document {
                     markup5ever::interface::QuirksMode::NoQuirks
                 }
             };
-            crate::dom::forms::initialize_controls(&mut parsed);
+            crate::dom::forms::initialize_control_state(&mut parsed);
         }
         self.stream_guard = None;
         {

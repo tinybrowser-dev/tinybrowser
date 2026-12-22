@@ -1,7 +1,9 @@
 // https://drafts.csswg.org/css-conditional-3/#the-css-namespace
 // https://drafts.csswg.org/cssom/#css-property-to-idl-attribute
 
-use style::properties::{PropertyId, SourcePropertyDeclaration, parse_one_declaration_into};
+use style::properties::{
+    NonCustomPropertyId, PropertyId, SourcePropertyDeclaration, parse_one_declaration_into,
+};
 use style::stylesheets::{CssRuleType, Origin};
 use style::values::Parser;
 
@@ -14,6 +16,15 @@ pub fn property_supported(name: &str) -> bool {
         Ok(id) => id.non_custom_id().is_some(),
         Err(()) => false,
     }
+}
+
+// https://drafts.csswg.org/cssom/#dom-cssstyleproperties-camel-cased-attribute
+#[must_use]
+pub fn supported_property_names() -> Vec<&'static str> {
+    NonCustomPropertyId::iter()
+        .map(NonCustomPropertyId::name)
+        .filter(|name| property_supported(name))
+        .collect()
 }
 
 // https://drafts.csswg.org/css-conditional-3/#dom-css-supports

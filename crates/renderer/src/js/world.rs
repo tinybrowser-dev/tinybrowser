@@ -16,9 +16,11 @@ use crate::dom::tree::{
     BlitzId, NodeId, attr, is_child_navigable_container, is_connected, is_html_tag,
 };
 use crate::dom_string::DomString;
+use crate::js::bindings::ReflectedReference;
 
 use crate::js::FrameRuntime;
 use crate::js::canvas::{Canvas2D, CanvasId, Gradient, Pattern, SourceImage};
+use crate::js::node_wrappers::NodeWrappers;
 use crate::messaging::{MAX_FRAMES, SharedHandle};
 use crate::protocol::{
     ExecutionTarget, FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey,
@@ -43,7 +45,8 @@ pub(crate) struct RealmRegistry {
     frames: HashMap<(u64, FrameId), Weak<RefCell<World>>>,
     windows: HashMap<crate::protocol::WindowId, Weak<RefCell<World>>>,
     next_engine: u64,
-    wrappers: WrapperCache<NodeId>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    navigating_engines: HashSet<u64>,
     same_object: WrapperCache<(NodeId, SameObject)>,
     frame_documents: HashMap<NodeId, NodeId>,
     // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -105,10 +108,6 @@ impl<K: Eq + Hash> WrapperCache<K> {
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -513,6 +512,13 @@ impl RealmRegistry {
         self.next_engine
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a script can navigate a window that another engine runs.
+    pub(crate) fn take_navigations_outside(&mut self, engine: u64) -> bool {
+        std::mem::take(&mut self.navigating_engines)
+            .into_iter()
+            .any(|navigating| navigating != engine)
+    }
+
     pub(crate) fn insert_document(&mut self, id: u32, world: &Rc<RefCell<World>>) {
         self.documents.insert(id, Rc::downgrade(world));
     }
@@ -566,7 +572,6 @@ impl RealmRegistry {
     pub(crate) fn forget_document(&mut self, id: u32) {
         self.attributes.forget_document(id);
         self.documents.remove(&id);
-        self.wrappers.retain(|node| node.document_id() != id);
         self.same_object
             .retain(|(node, _)| node.document_id() != id);
         self.canvas_nodes.retain(|node, _| node.document_id() != id);
@@ -582,19 +587,22 @@ impl RealmRegistry {
             .retain(|from, to| from.document_id() != id && to.document_id() != id);
     }
 
-    pub(crate) fn prune_dead_wrappers(&mut self, documents: &DocumentStore) {
-        if self.wrappers.len() <= 256 {
-            return;
+    pub(crate) fn prune_dead_wrappers(
+        &mut self,
+        documents: &DocumentStore,
+        wrappers: usize,
+    ) -> bool {
+        if wrappers <= 256 {
+            return false;
         }
         let epoch = documents.mutation_epoch();
-        let grown = self.wrappers.len() >= self.last_wrapper_prune_len.saturating_add(256);
+        let grown = wrappers >= self.last_wrapper_prune_len.saturating_add(256);
         let mutated = epoch.wrapping_sub(self.last_wrapper_prune_epoch) >= 64;
         if !grown && !mutated {
-            return;
+            return false;
         }
         self.last_wrapper_prune_epoch = epoch;
-        self.last_wrapper_prune_len = self.wrappers.len();
-        self.wrappers.retain(|node| documents.contains_node(*node));
+        self.last_wrapper_prune_len = wrappers;
         self.same_object
             .retain(|(node, _)| documents.contains_node(*node));
         self.creation_realms
@@ -607,10 +615,7 @@ impl RealmRegistry {
         });
         self.adopted_ids
             .retain(|_, to| documents.contains_node(*to));
-    }
-
-    pub(crate) fn wrapper(&self, id: NodeId) -> Option<Persistent<Value<'static>>> {
-        self.wrappers.get(&id)
+        true
     }
 
     pub(crate) fn same_object(
@@ -630,16 +635,11 @@ impl RealmRegistry {
         self.same_object.insert((id, member), value);
     }
 
-    pub(crate) fn intern_wrapper(&mut self, id: NodeId, value: Persistent<Value<'static>>) {
-        self.wrappers.insert(id, value);
-    }
-
     // https://dom.spec.whatwg.org/#concept-node-adopt
     pub(crate) fn rekey_wrapper(&mut self, from: NodeId, to: NodeId) {
         if from != to {
             self.adopted_ids.insert(from, to);
         }
-        self.wrappers.rekey(&from, to);
         for member in SameObject::ALL {
             self.same_object.rekey(&(from, member), (to, member));
         }
@@ -703,7 +703,6 @@ impl RealmRegistry {
         self.private_slots = None;
         self.documents.clear();
         self.frames.clear();
-        self.wrappers.clear();
         self.same_object.clear();
         self.frame_documents.clear();
         self.creation_realms.clear();
@@ -753,6 +752,8 @@ pub(crate) struct FrameNavigation {
     pub(crate) source: Option<FrameId>,
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
     pub(crate) user_activated: bool,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
+    pub(crate) planned_by: Option<NodeId>,
 }
 
 impl FrameNavigation {
@@ -768,6 +769,7 @@ impl FrameNavigation {
             sandbox: SandboxFlags::default(),
             source: None,
             user_activated: false,
+            planned_by: None,
         }
     }
 
@@ -831,7 +833,6 @@ pub(crate) struct ObserverOptions {
 
 #[derive(Clone)]
 pub(crate) struct Observation {
-    pub target: NodeReference,
     pub options: ObserverOptions,
     pub order: u64,
 }
@@ -892,10 +893,22 @@ pub(crate) struct ObserverState {
     pub callback: Persistent<Function<'static>>,
     // https://dom.spec.whatwg.org/#notify-mutation-observers
     pub object: Option<Persistent<Object<'static>>>,
-    pub observations: Vec<Observation>,
+    pub observations: BTreeMap<NodeReference, Observation>,
     // https://dom.spec.whatwg.org/#mutation-observers
-    pub transient: Vec<Observation>,
+    pub transient: BTreeMap<(NodeReference, u64), Observation>,
     pub queue: Vec<RecordData>,
+}
+
+impl ObserverState {
+    // https://dom.spec.whatwg.org/#registered-observer-list
+    pub(crate) fn registered_on(&self, target: NodeId) -> impl Iterator<Item = &Observation> {
+        let target = NodeReference::Tree(target);
+        self.observations.get(&target).into_iter().chain(
+            self.transient
+                .range((target, u64::MIN)..=(target, u64::MAX))
+                .map(|(_, observation)| observation),
+        )
+    }
 }
 
 pub(crate) struct ReadyObserver {
@@ -1043,7 +1056,7 @@ pub(crate) struct IsolatedRealm {
 #[derive(Default)]
 pub(crate) struct RealmCaches {
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    pub(crate) element_reference_cache: HashMap<(NodeId, String), ElementReferenceCache>,
+    pub(crate) element_reference_cache: HashMap<ReflectedReference, ElementReferenceCache>,
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
     pub(crate) document_named: HashMap<(NodeId, String), Persistent<Value<'static>>>,
     pub(crate) implementations: HashMap<u32, Persistent<Value<'static>>>,
@@ -1064,7 +1077,7 @@ impl RealmCaches {
 
     pub(crate) fn forget_document(&mut self, document: u32) {
         self.element_reference_cache
-            .retain(|(node, _), _| node.document != document);
+            .retain(|reference, _| reference.document != document);
         self.document_named
             .retain(|(node, _), _| node.document != document);
         self.implementations.remove(&document);
@@ -1177,6 +1190,7 @@ pub(crate) struct World {
     pub(crate) driver_timers: RefCell<HashSet<i32>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     pub(crate) isolated: Option<IsolatedRealm>,
+    pub(crate) wrappers: Rc<NodeWrappers>,
     pub(crate) handles: RealmHandles,
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
     pub(crate) timer_string: Cell<bool>,
@@ -1195,10 +1209,16 @@ pub(crate) struct World {
     next_file_picker: u64,
 }
 
+// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface — the prototype a wrapper borrows while the realm of its document is not built yet.
+pub(crate) struct BorrowedPrototype {
+    pub(crate) node: NodeId,
+    pub(crate) brand: String,
+    pub(crate) prototype: Persistent<Object<'static>>,
+}
+
 // https://tc39.es/ecma262/#sec-code-realms
 #[derive(Default)]
 pub(crate) struct RealmHandles {
-    pub(crate) isolated_wrappers: RefCell<HashMap<NodeId, Persistent<Value<'static>>>>,
     pub(crate) window_object: Option<Persistent<Object<'static>>>,
     pub(crate) standalone_targets: HashMap<u64, Persistent<Object<'static>>>,
     pub(crate) standalone_listeners: HashMap<u64, Vec<Rc<Listener>>>,
@@ -1207,6 +1227,7 @@ pub(crate) struct RealmHandles {
     pub(crate) next_standalone_target: u64,
     pub(crate) caches: RealmCaches,
     pub(crate) brands: HashMap<String, Persistent<Object<'static>>>,
+    pub(crate) borrowed_prototypes: Vec<BorrowedPrototype>,
     pub(crate) bridge: Option<Persistent<Object<'static>>>,
     pub(crate) location_object: Option<Persistent<Object<'static>>>,
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
@@ -1221,6 +1242,7 @@ pub(crate) struct RealmHandles {
     pub(crate) event_ctors: HashMap<String, Persistent<Object<'static>>>,
     pub(crate) weak_references: Option<WeakReferences>,
     pub(crate) deliver_mutations_fn: Option<Persistent<Function<'static>>>,
+    pub(crate) update_selectedcontents_fn: Option<Persistent<Function<'static>>>,
 }
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
@@ -1711,6 +1733,8 @@ pub(crate) struct NavigationIntent<'a> {
     pub(crate) opener: crate::protocol::OpenerPolicy,
     pub(crate) payload: &'a crate::protocol::NavigationPayload,
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
+    pub(crate) form: Option<NodeId>,
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
@@ -1728,6 +1752,7 @@ macro_rules! build_world {
         $doc:expr,
         $win:expr,
         $isolated:expr,
+        $wrappers:expr,
         $outbox:expr,
         $observations_pending:expr,
         $task_sink:expr,
@@ -1746,6 +1771,7 @@ macro_rules! build_world {
             browser_eval_depth: Cell::new(0),
             driver_timers: RefCell::new(HashSet::new()),
             isolated: $isolated,
+            wrappers: $wrappers,
             handles: RealmHandles::default(),
             timer_string: Cell::new(false),
             outbox: $outbox,
@@ -1843,6 +1869,7 @@ impl World {
             doc,
             win,
             None,
+            Rc::clone(&runtime.wrappers),
             Rc::new(RefCell::new(VecDeque::new())),
             Rc::new(Cell::new(false)),
             crate::task_queue::TaskSink::noop(),
@@ -1864,6 +1891,7 @@ impl World {
                 csp: None,
                 extension: None,
             }),
+            NodeWrappers::new(&main.runtime.documents),
             Rc::clone(&main.outbox),
             Rc::clone(&main.observations_pending),
             main.task_sink.clone(),
@@ -1879,6 +1907,17 @@ impl World {
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-scripting-is-enabled
     pub(crate) fn scripting_disabled(&self) -> bool {
         self.doc().sandbox.scripts_disabled() || self.runtime.emulation.borrow().scripting_disabled
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-script — a document without a browsing context never has scripting enabled.
+    pub(crate) fn scripting_enabled_in(&self, document: u32) -> bool {
+        !self.scripting_disabled()
+            && self
+                .runtime
+                .documents
+                .borrow()
+                .get(document)
+                .is_some_and(|parsed| parsed.document.base.scripting_enabled())
     }
 
     pub(crate) fn doc_mut(&self) -> RefMut<'_, DocumentData> {
@@ -2123,6 +2162,7 @@ impl World {
         self.runtime.services.unload_object_urls(old_blob_scope);
         self.runtime.documents.borrow_mut().remove(old);
         self.runtime.registry.borrow_mut().forget_document(old);
+        self.wrappers.retain(|node| node.document_id() != old);
     }
 
     pub(crate) fn forget_owned_documents(&mut self) {
@@ -2144,6 +2184,7 @@ impl World {
                 self.handles.caches.forget_document(id);
                 self.runtime.documents.borrow_mut().remove(id);
                 self.runtime.registry.borrow_mut().forget_document(id);
+                self.wrappers.retain(|node| node.document_id() != id);
                 self.win.borrow_mut().events.forget_document(id);
             }
             self.doc.borrow_mut().document = None;
@@ -2155,11 +2196,16 @@ impl World {
     }
 
     pub(crate) fn prune_dead_wrappers(&self) {
-        let documents = self.runtime.documents.borrow();
-        self.runtime
-            .registry
-            .borrow_mut()
-            .prune_dead_wrappers(&documents);
+        let pruned = self.runtime.registry.borrow_mut().prune_dead_wrappers(
+            &self.runtime.documents.borrow(),
+            self.runtime.wrappers.len(),
+        );
+        if pruned {
+            let documents = Rc::clone(&self.runtime.documents);
+            self.runtime
+                .wrappers
+                .retain(|node| documents.borrow().contains_node(node));
+        }
     }
 
     pub(crate) fn registry(&self) -> Rc<RefCell<RealmRegistry>> {
@@ -2172,24 +2218,6 @@ impl World {
 
     pub(crate) fn owner_world(&self, id: NodeId) -> Option<Rc<RefCell<World>>> {
         self.runtime.registry.borrow().owner_world(id)
-    }
-
-    pub(crate) fn shared_wrapper(&self, id: NodeId) -> Option<Persistent<Value<'static>>> {
-        if self.isolated.is_some() {
-            return self.handles.isolated_wrappers.borrow().get(&id).cloned();
-        }
-        self.runtime.registry.borrow().wrapper(id)
-    }
-
-    pub(crate) fn intern_shared_wrapper(&self, id: NodeId, value: Persistent<Value<'static>>) {
-        if self.isolated.is_some() {
-            self.handles
-                .isolated_wrappers
-                .borrow_mut()
-                .insert(id, value);
-            return;
-        }
-        self.runtime.registry.borrow_mut().intern_wrapper(id, value);
     }
 
     pub(crate) fn main_document(&self) -> Option<Ref<'_, Parsed>> {
@@ -2338,7 +2366,8 @@ impl World {
         }
     }
 
-    pub(crate) fn add_document(&mut self, parsed: Parsed) -> NodeId {
+    pub(crate) fn add_document(&mut self, mut parsed: Parsed) -> NodeId {
+        parsed.document.mark_without_browsing_context();
         let node = parsed.document.base.root_node().id;
         let document = self.runtime.documents.borrow_mut().insert(parsed);
         self.doc.borrow_mut().owned.insert(document);
@@ -2753,6 +2782,7 @@ impl World {
             opener,
             payload,
             referrer_policy,
+            form,
         } = intent;
         let (selected, source) = {
             let world = world_rc.borrow();
@@ -2769,7 +2799,7 @@ impl World {
             (selected, source)
         };
         if let Some(frame) = selected {
-            World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy);
+            World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy, form);
             return Some(OpenedNavigable::Frame(frame));
         }
         let services = world_rc.borrow().runtime.services.clone();
@@ -2816,6 +2846,7 @@ impl World {
         opener: crate::protocol::OpenerPolicy,
         payload: &crate::protocol::NavigationPayload,
         referrer_policy: Option<net::ReferrerPolicy>,
+        form: Option<NodeId>,
     ) {
         let Some(url) = url else {
             return;
@@ -2827,6 +2858,7 @@ impl World {
         navigation.method.clone_from(&payload.method);
         navigation.body.clone_from(&payload.body);
         navigation.content_type.clone_from(&payload.content_type);
+        navigation.planned_by = form;
         if opener == crate::protocol::OpenerPolicy::NoReferrer {
             navigation = navigation.without_referrer();
         }
@@ -2876,7 +2908,7 @@ impl World {
             return None;
         };
         (host.auxiliary)(world_rc, frame, opener);
-        World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy);
+        World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy, None);
         Some(frame)
     }
 
@@ -3429,11 +3461,25 @@ impl World {
         {
             world.borrow_mut().await_proxy_sets_replay();
         }
+        self.runtime
+            .registry
+            .borrow_mut()
+            .navigating_engines
+            .insert(self.runtime.engine_id);
         self.doc
             .borrow_mut()
             .state
             .frame_navigations
             .push(navigation);
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
+    pub(crate) fn cancel_planned_navigation(&mut self, form: NodeId) {
+        self.doc
+            .borrow_mut()
+            .state
+            .frame_navigations
+            .retain(|navigation| navigation.planned_by != Some(form));
     }
 
     pub(crate) fn take_frame_navigations(&mut self) -> Vec<FrameNavigation> {
@@ -4351,16 +4397,12 @@ pub(super) fn match_observation(
     let mut first_registration = None;
     let mut want_attribute_old_value = false;
     let mut want_character_data_old_value = false;
-    for observation in observer.observations.iter().chain(&observer.transient) {
-        let Some(root) = observation.target.tree() else {
-            continue;
-        };
-        if root.document != document {
-            continue;
-        }
-        let Some(depth) = ancestor_distance(base, root.node, target.node) else {
-            continue;
-        };
+    let registrations = inclusive_ancestors(base, target).enumerate();
+    for (depth, observation) in registrations.flat_map(|(depth, ancestor)| {
+        observer
+            .registered_on(ancestor)
+            .map(move |observation| (depth, observation))
+    }) {
         if depth != 0 && !observation.options.subtree {
             continue;
         }
@@ -4462,33 +4504,22 @@ pub(super) fn observes_region(
     if target.document != document {
         return false;
     }
-    observer
-        .observations
-        .iter()
-        .chain(&observer.transient)
-        .any(|observation| {
-            observation.target.tree().is_some_and(|root| {
-                root.document == document
-                    && ancestor_distance(base, root.node, target.node).is_some()
-            })
-        })
+    inclusive_ancestors(base, target)
+        .any(|ancestor| observer.registered_on(ancestor).next().is_some())
 }
 
-fn ancestor_distance(
+// https://dom.spec.whatwg.org/#concept-tree-inclusive-ancestor
+pub(super) fn inclusive_ancestors(
     base: &blitz_dom::BaseDocument,
-    ancestor: BlitzNodeId,
-    node: BlitzNodeId,
-) -> Option<usize> {
-    let mut cursor = Some(node);
-    let mut depth = 0;
-    while let Some(id) = cursor {
-        if id == ancestor {
-            return Some(depth);
-        }
-        cursor = base.get_node(id).and_then(|node| node.parent);
-        depth += 1;
-    }
-    None
+    node: NodeId,
+) -> impl Iterator<Item = NodeId> {
+    std::iter::successors(Some(node), |current| {
+        let parent = base.get_node(current.node)?.parent?;
+        Some(NodeId {
+            document: current.document,
+            node: parent,
+        })
+    })
 }
 
 #[derive(Clone)]

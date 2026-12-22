@@ -11,7 +11,7 @@ use rquickjs::{Class, Ctx, Exception, FromJs, Result, Value};
 use super::host::{NodeReference, instance_proto};
 use super::node::core::{adopt_node, insert_tree_node, insertion_tree_nodes, split_text_node};
 use super::node::document::{
-    fragment_base_url, fragment_scripting_enabled, html_fragment_context,
+    DeclarativeShadowRoots, fragment_base_url, fragment_scripting_enabled, html_fragment_context,
     parse_html_fragment_snapshots,
 };
 use super::{
@@ -20,7 +20,9 @@ use super::{
     throw_dom, throw_dom_error, world, world_for_node, wrap_node,
 };
 use crate::dom::adoption::CloneDepth;
-use crate::dom::adoption::{ImportSnapshot, clone_within_document, materialize_children};
+use crate::dom::adoption::{
+    ImportSnapshot, ShadowRoots, clone_within_document, materialize_children,
+};
 use crate::dom::insertion::{
     iframe_containers_in_subtrees, place_journaled, replace_all_journaled, unlink_journaled,
 };
@@ -264,7 +266,8 @@ fn html_contextual_fragment<'js>(
         &context,
         &base_url,
         font_ctx,
-        fragment_scripting_enabled(ctx),
+        fragment_scripting_enabled(ctx, start),
+        DeclarativeShadowRoots::Ignore,
     );
     materialize_fragment_value(ctx, start, &snapshots)
 }
@@ -459,8 +462,13 @@ fn xml_contextual_fragment<'js>(
     let snapshots = children
         .into_iter()
         .map(|child| {
-            crate::dom::adoption::import_snapshot(&scratch, child, CloneDepth::Deep)
-                .ok_or_else(|| throw_dom(ctx, "SyntaxError", "markup is not well-formed XML"))
+            crate::dom::adoption::import_snapshot(
+                &scratch,
+                child,
+                CloneDepth::Deep,
+                ShadowRoots::All,
+            )
+            .ok_or_else(|| throw_dom(ctx, "SyntaxError", "markup is not well-formed XML"))
         })
         .collect::<Result<Vec<ImportSnapshot>>>()?;
     materialize_fragment_value(ctx, start, &snapshots)

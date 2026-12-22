@@ -4,11 +4,12 @@ use rquickjs::{
     Atom, Ctx, Exception, Result, Value,
     class::{
         ExoticDefineResult, ExoticSetResult, PropertyDefinition, PropertyDescriptor, PropertyName,
-        Trace,
+        Trace, Tracer,
     },
 };
 
 use crate::dom::tree::NodeId;
+use crate::js::node_wrappers::WrapperSlot;
 use crate::js::world::Handle;
 
 pub(super) mod core;
@@ -44,13 +45,24 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-#[derive(Trace, rquickjs::JsLifetime)]
+#[derive(rquickjs::JsLifetime)]
 #[rquickjs::class(rename = "Node", exotic)]
 pub(crate) struct JsNode {
-    #[qjs(skip_trace)]
     pub(crate) handle: Cell<Handle>,
-    #[qjs(skip_trace)]
     pub(crate) legacy: Cell<LegacyShape>,
+    pub(crate) slot: WrapperSlot,
+}
+
+impl<'js> Trace<'js> for JsNode {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        self.slot.trace(self.node_id(), tracer);
+    }
+}
+
+impl Drop for JsNode {
+    fn drop(&mut self) {
+        self.slot.release(self.node_id());
+    }
 }
 
 // https://webidl.spec.whatwg.org/#legacy-platform-object

@@ -254,6 +254,12 @@
       }
       setBoundaries(anchor, focus);
     }
+    // https://w3c.github.io/selection-api/#dom-selection-modify
+    modify(alter, direction, granularity) {
+      if (alter === undefined || direction === undefined || granularity === undefined) return;
+      if (this.rangeCount === 0) return;
+      host.__tbSelectionModify(documentOf(), alter, direction, granularity);
+    }
     // https://w3c.github.io/selection-api/#dom-selection-setbaseandextent
     setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
       const anchorIndex = anchorOffset >>> 0;
@@ -281,7 +287,7 @@
       return comparePoints(start, point(node, 0)) <= 0
         && comparePoints(point(node, lengthOf(node)), end) <= 0;
     }
-  }, ['deleteFromDocument', 'getComposedRanges', 'modify']);
+  }, ['deleteFromDocument', 'getComposedRanges']);
 
   // https://w3c.github.io/selection-api/#dom-selection-deletefromdocument
   __tbDefineProperty(Selection.prototype, 'deleteFromDocument', {

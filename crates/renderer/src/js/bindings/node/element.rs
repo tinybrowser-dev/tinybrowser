@@ -1,14 +1,15 @@
 use super::super::{
     AttrArgument, CollectionKind, JsNamedNodeMap, JsTokenList, LegacyNullString, NodeContext,
-    NodeOrString, OptString, WebIdlString, active_world, after_attribute_change, attached_attr_id,
-    attr_owner, attr_state, attr_wrapper, attribute_local_name, attribute_value, blur_node,
-    deref_weak, document_name_case, dom_string, element_click, fixup_focus_after_removal,
-    focus_node, get_element_reference, get_element_reference_list, host, host_node_id,
-    is_focusable, js_string_to_utf8, live_collection, make_weak, rect_object,
-    remove_attribute_sync, schedule_mutation_delivery, set_attribute_node, set_attribute_sync,
-    set_element_reference, set_element_reference_list, string_value, throw_dom, throw_dom_error,
-    touch_attr, valid_attribute_local_name, validate_and_extract, with_node_data, world,
-    world_for_node, wrap_node,
+    NodeOrString, OptString, ReflectedReference, WebIdlString, active_world,
+    after_attribute_change, attached_attr_id, attr_owner, attr_state, attr_wrapper,
+    attribute_local_name, attribute_value, blur_node, deref_weak, document_name_case, dom_string,
+    element_click, fixup_focus_after_removal, focus_node, get_element_reference,
+    get_element_reference_list, host, host_node_id, is_focusable, js_string_to_utf8,
+    live_collection, make_weak, node_is_shadow_root, rect_object, remove_attribute_sync,
+    schedule_mutation_delivery, set_attribute_node, set_attribute_sync, set_element_reference,
+    set_element_reference_list, string_value, throw_dom, throw_dom_error, touch_attr,
+    valid_attribute_local_name, validate_and_extract, with_node_data, world, world_for_node,
+    wrap_node,
 };
 use super::forms::fixup_controls_on_insert;
 use super::offset::cssom_round;
@@ -37,9 +38,9 @@ use crate::documents::JournalEntry;
 use crate::js::world::{NodeReference, SameObject, World};
 
 use super::JsNode;
-use super::core::{adopt_node, insert_tree_node, insertion_tree_nodes, upgrade_parsed_tree};
+use super::core::{adopt_node, insert_tree_node, insertion_tree_nodes, upgrade_parsed_trees};
 use super::document::{
-    fragment_base_url, fragment_scripting_enabled, html_fragment_context,
+    DeclarativeShadowRoots, fragment_base_url, fragment_scripting_enabled, html_fragment_context,
     parse_html_fragment_snapshots, place_adjacent_rest, register_inserted_iframes,
 };
 
@@ -97,6 +98,7 @@ pub(super) fn replace_with_markup(
     ctx: &Ctx<'_>,
     target: NodeId,
     markup: &str,
+    declarative_shadow_roots: DeclarativeShadowRoots,
     run_scripts: bool,
 ) -> Result<()> {
     // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -113,7 +115,8 @@ pub(super) fn replace_with_markup(
             &context,
             &base_url,
             font_ctx,
-            fragment_scripting_enabled(ctx),
+            fragment_scripting_enabled(ctx, element),
+            declarative_shadow_roots,
         )
     };
 
@@ -134,15 +137,10 @@ pub(super) fn replace_with_markup(
         .map_err(|err| throw_dom_error(ctx, err))?;
     let added = fragment_children(&parsed.document, replacement);
     let iframes = replace_all_journaled(&mut parsed, container, added.clone());
-    let controls = crate::dom::forms::descendant_controls(
-        &parsed.document.base,
-        container.document,
-        container.node,
-    );
     drop(parsed);
     world.destroy_child_navigables(&iframes);
     drop(world);
-    fixup_controls_on_insert(ctx, container.document, &controls)?;
+    fixup_controls_on_insert(ctx, container.document, &added)?;
     register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
@@ -152,7 +150,7 @@ pub(super) fn replace_with_markup(
     if run_scripts {
         run_inserted_scripts(ctx, &added)?;
     }
-    upgrade_parsed_tree(ctx, container)?;
+    upgrade_parsed_trees(ctx, &added)?;
     schedule_mutation_delivery(ctx)
 }
 
@@ -184,7 +182,59 @@ pub(crate) fn set_html_unsafe_host<'js>(
             "setHTMLUnsafe requires an element or shadow root",
         ));
     }
-    replace_with_markup(&ctx, target, &html, run_scripts)
+    replace_with_markup(
+        &ctx,
+        target,
+        &html,
+        DeclarativeShadowRoots::Allow,
+        run_scripts,
+    )
+}
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-gethtml
+pub(crate) fn get_html_host<'js>(
+    ctx: Ctx<'js>,
+    value: Value<'js>,
+    serializable: bool,
+    shadow_roots: Vec<Value<'js>>,
+) -> Result<rquickjs::String<'js>> {
+    let target = host_node_id(&ctx, &value)
+        .ok_or_else(|| Exception::throw_type(&ctx, "Illegal invocation"))?;
+    let is_target = with_node_data(&ctx, target, |data| {
+        matches!(
+            data,
+            Some(NodeData::Element(_) | NodeData::ShadowRoot { .. })
+        )
+    })?;
+    if !is_target {
+        return Err(Exception::throw_type(&ctx, "Illegal invocation"));
+    }
+    let mut listed = Vec::new();
+    for root in shadow_roots {
+        let id = host_node_id(&ctx, &root)
+            .filter(|id| node_is_shadow_root(&ctx, *id).unwrap_or(false))
+            .ok_or_else(|| {
+                Exception::throw_type(&ctx, "shadowRoots must contain ShadowRoot objects")
+            })?;
+        if id.document == target.document {
+            listed.push(id.node);
+        }
+    }
+    let markup = world(&ctx)?
+        .borrow()
+        .with_document(target, |parsed| {
+            serialization::serialize_html_children(
+                &parsed.document,
+                target.node,
+                serialization::SerializedShadowRoots {
+                    serializable,
+                    listed: &listed,
+                },
+            )
+        })
+        .unwrap_or_default();
+    dom_string(&ctx, &markup)
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtmlunsafe
@@ -214,7 +264,6 @@ struct InsertionPoint {
     container: NodeId,
     reference: Option<NodeId>,
     context: String,
-    upgrade_root: NodeId,
     replaced: Option<NodeId>,
 }
 
@@ -273,7 +322,6 @@ fn insertion_point(
                 container,
                 reference,
                 context,
-                upgrade_root: container,
                 replaced: None,
             }))
         }
@@ -313,7 +361,6 @@ fn insertion_point(
                 container: parent,
                 reference,
                 context,
-                upgrade_root: parent,
                 replaced,
             }))
         }
@@ -427,7 +474,8 @@ fn insert_html_unsafe(
             &point.context,
             &base_url,
             font_ctx,
-            fragment_scripting_enabled(ctx),
+            fragment_scripting_enabled(ctx, target),
+            DeclarativeShadowRoots::Allow,
         )
     };
     let owner = world_for_node(ctx, point.container)?;
@@ -454,16 +502,10 @@ fn insert_html_unsafe(
     for child in &added {
         place_journaled(&mut parsed, point.container, *child, reference);
     }
-    let controls: Vec<_> = added
-        .iter()
-        .flat_map(|root| {
-            crate::dom::forms::descendant_controls(&parsed.document.base, root.document, root.node)
-        })
-        .collect();
     drop(parsed);
     world.destroy_child_navigables(&iframes);
     drop(world);
-    fixup_controls_on_insert(ctx, point.container.document, &controls)?;
+    fixup_controls_on_insert(ctx, point.container.document, &added)?;
     register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
@@ -473,7 +515,7 @@ fn insert_html_unsafe(
     if run_scripts {
         run_inserted_scripts(ctx, &added)?;
     }
-    upgrade_parsed_tree(ctx, point.upgrade_root)?;
+    upgrade_parsed_trees(ctx, &added)?;
     schedule_mutation_delivery(ctx)
 }
 
@@ -1202,82 +1244,138 @@ impl<'js> math_ml_element_generated::MathMLElement<'js> for JsNode {
 impl<'js> aria_mixin_generated::ARIAMixin<'js> for JsNode {
     // https://w3c.github.io/aria/#aria-activedescendant
     fn get_aria_active_descendant_element(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        get_element_reference(ctx, self.handle.get().0, "aria-activedescendant")
+        get_element_reference(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-activedescendant"),
+        )
     }
 
     // https://w3c.github.io/aria/#aria-activedescendant
     fn set_aria_active_descendant_element(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        set_element_reference(ctx, self.handle.get().0, "aria-activedescendant", value)
+        set_element_reference(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-activedescendant"),
+            value,
+        )
     }
 
     // https://w3c.github.io/aria/#aria-controls
     fn get_aria_controls_elements(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        get_element_reference_list(ctx, self.handle.get().0, "aria-controls")
+        get_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-controls"),
+        )
     }
 
     // https://w3c.github.io/aria/#aria-controls
     fn set_aria_controls_elements(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        set_element_reference_list(ctx, self.handle.get().0, "aria-controls", value)
+        set_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-controls"),
+            value,
+        )
     }
 
     // https://w3c.github.io/aria/#aria-describedby
     fn get_aria_described_by_elements(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        get_element_reference_list(ctx, self.handle.get().0, "aria-describedby")
+        get_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-describedby"),
+        )
     }
 
     // https://w3c.github.io/aria/#aria-describedby
     fn set_aria_described_by_elements(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        set_element_reference_list(ctx, self.handle.get().0, "aria-describedby", value)
+        set_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-describedby"),
+            value,
+        )
     }
 
     // https://w3c.github.io/aria/#aria-details
     fn get_aria_details_elements(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        get_element_reference_list(ctx, self.handle.get().0, "aria-details")
+        get_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-details"),
+        )
     }
 
     // https://w3c.github.io/aria/#aria-details
     fn set_aria_details_elements(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        set_element_reference_list(ctx, self.handle.get().0, "aria-details", value)
+        set_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-details"),
+            value,
+        )
     }
 
     // https://w3c.github.io/aria/#aria-errormessage
     fn get_aria_error_message_elements(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        get_element_reference_list(ctx, self.handle.get().0, "aria-errormessage")
+        get_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-errormessage"),
+        )
     }
 
     // https://w3c.github.io/aria/#aria-errormessage
     fn set_aria_error_message_elements(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        set_element_reference_list(ctx, self.handle.get().0, "aria-errormessage", value)
+        set_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-errormessage"),
+            value,
+        )
     }
 
     // https://w3c.github.io/aria/#aria-flowto
     fn get_aria_flow_to_elements(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        get_element_reference_list(ctx, self.handle.get().0, "aria-flowto")
+        get_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-flowto"),
+        )
     }
 
     // https://w3c.github.io/aria/#aria-flowto
     fn set_aria_flow_to_elements(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        set_element_reference_list(ctx, self.handle.get().0, "aria-flowto", value)
+        set_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-flowto"),
+            value,
+        )
     }
 
     // https://w3c.github.io/aria/#aria-labelledby
     fn get_aria_labelled_by_elements(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        get_element_reference_list(ctx, self.handle.get().0, "aria-labelledby")
+        get_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-labelledby"),
+        )
     }
 
     // https://w3c.github.io/aria/#aria-labelledby
     fn set_aria_labelled_by_elements(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        set_element_reference_list(ctx, self.handle.get().0, "aria-labelledby", value)
+        set_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-labelledby"),
+            value,
+        )
     }
 
     // https://w3c.github.io/aria/#aria-owns
     fn get_aria_owns_elements(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        get_element_reference_list(ctx, self.handle.get().0, "aria-owns")
+        get_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-owns"),
+        )
     }
 
     // https://w3c.github.io/aria/#aria-owns
     fn set_aria_owns_elements(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        set_element_reference_list(ctx, self.handle.get().0, "aria-owns", value)
+        set_element_reference_list(
+            ctx,
+            &ReflectedReference::on_element(self.handle.get().0, "aria-owns"),
+            value,
+        )
     }
 
     // https://w3c.github.io/aria/#role
@@ -2511,7 +2609,11 @@ impl JsNode {
             .borrow()
             .with_document(container, |parsed| {
                 if html {
-                    serialization::serialize_html_children(&parsed.document, container.node)
+                    serialization::serialize_html_children(
+                        &parsed.document,
+                        container.node,
+                        serialization::SerializedShadowRoots::default(),
+                    )
                 } else {
                     serialization::serialize_xml_children(&parsed.document, container.node)
                 }
@@ -2537,7 +2639,13 @@ impl JsNode {
     }
 
     fn replace_with_markup(&self, ctx: &Ctx<'_>, markup: &str, run_scripts: bool) -> Result<()> {
-        replace_with_markup(ctx, self.handle.get().0, markup, run_scripts)
+        replace_with_markup(
+            ctx,
+            self.handle.get().0,
+            markup,
+            DeclarativeShadowRoots::Ignore,
+            run_scripts,
+        )
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-insertadjacenthtml
@@ -2568,7 +2676,8 @@ impl JsNode {
                 &context,
                 &base_url,
                 font_ctx,
-                fragment_scripting_enabled(&ctx),
+                fragment_scripting_enabled(&ctx, element),
+                DeclarativeShadowRoots::Ignore,
             )
         };
         let world = world(&ctx)?;
@@ -2607,34 +2716,15 @@ impl JsNode {
             }
             _ => place_adjacent_rest(&ctx, &mut parsed, position.as_str(), element, moved.clone())?,
         }
-        let controls: Vec<_> = moved
-            .iter()
-            .flat_map(|root| {
-                crate::dom::forms::descendant_controls(
-                    &parsed.document.base,
-                    root.document,
-                    root.node,
-                )
-            })
-            .collect();
         drop(parsed);
         drop(world);
-        fixup_controls_on_insert(&ctx, element.document, &controls)?;
+        fixup_controls_on_insert(&ctx, element.document, &moved)?;
         register_inserted_iframes(&ctx, &moved)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &moved {
             super::super::install_parsed_handlers(&ctx, *root)?;
         }
-        upgrade_parsed_tree(
-            &ctx,
-            if needs_parent {
-                parent.ok_or_else(|| {
-                    throw_dom(&ctx, "NoModificationAllowedError", "element has no parent")
-                })?
-            } else {
-                element
-            },
-        )?;
+        upgrade_parsed_trees(&ctx, &moved)?;
         schedule_mutation_delivery(&ctx)
     }
 
@@ -2683,7 +2773,8 @@ impl JsNode {
                 &context,
                 &base_url,
                 font_ctx,
-                fragment_scripting_enabled(ctx),
+                fragment_scripting_enabled(ctx, element),
+                DeclarativeShadowRoots::Ignore,
             )
         };
 
@@ -2704,12 +2795,13 @@ impl JsNode {
         let added = replace_parsed(&mut parsed, parent, target, replacement);
         drop(parsed);
         drop(world);
+        fixup_controls_on_insert(ctx, parent.document, &added)?;
         register_inserted_iframes(ctx, &added)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &added {
             super::super::install_parsed_handlers(ctx, *root)?;
         }
-        upgrade_parsed_tree(ctx, parent)?;
+        upgrade_parsed_trees(ctx, &added)?;
         schedule_mutation_delivery(ctx)
     }
 

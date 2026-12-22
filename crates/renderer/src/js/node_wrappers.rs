@@ -1,0 +1,296 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+use blitz_dom::NodeData;
+use rquickjs::class::{Trace, Tracer};
+use rquickjs::{Persistent, Value};
+
+use crate::documents::DocumentStore;
+use crate::dom::tree::{NodeId, shadow_including_root, shadow_root, template_contents};
+
+type SavedWrapper = Persistent<Value<'static>>;
+
+struct Entry {
+    serial: u64,
+    wrapper: SavedWrapper,
+}
+
+// https://webidl.spec.whatwg.org/#js-platform-objects — a platform object keeps its identity while its node can be reached, so the cache owns every wrapper.
+pub(crate) struct NodeWrappers {
+    documents: Rc<RefCell<DocumentStore>>,
+    entries: RefCell<HashMap<NodeId, Entry>>,
+    next_serial: Cell<u64>,
+}
+
+impl NodeWrappers {
+    pub(crate) fn new(documents: &Rc<RefCell<DocumentStore>>) -> Rc<Self> {
+        Rc::new(Self {
+            documents: Rc::clone(documents),
+            entries: RefCell::new(HashMap::new()),
+            next_serial: Cell::new(0),
+        })
+    }
+
+    pub(crate) fn issue_slot(self: &Rc<Self>) -> WrapperSlot {
+        let serial = self.next_serial.get();
+        self.next_serial.set(serial.wrapping_add(1));
+        WrapperSlot {
+            cache: Rc::downgrade(self),
+            serial,
+        }
+    }
+
+    pub(crate) fn get(&self, node: NodeId) -> Option<SavedWrapper> {
+        self.entries
+            .borrow()
+            .get(&node)
+            .map(|entry| entry.wrapper.clone())
+    }
+
+    pub(crate) fn insert(&self, node: NodeId, serial: u64, wrapper: SavedWrapper) {
+        let replaced = self
+            .entries
+            .borrow_mut()
+            .insert(node, Entry { serial, wrapper });
+        drop(replaced);
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn rekey(&self, from: NodeId, to: NodeId) {
+        let replaced = {
+            let mut entries = self.entries.borrow_mut();
+            entries
+                .remove(&from)
+                .and_then(|entry| entries.insert(to, entry))
+        };
+        drop(replaced);
+    }
+
+    pub(crate) fn retain(&self, mut keep: impl FnMut(NodeId) -> bool) {
+        let released: Vec<Entry> = self
+            .entries
+            .borrow_mut()
+            .extract_if(|&node, _| !keep(node))
+            .map(|(_, entry)| entry)
+            .collect();
+        drop(released);
+    }
+
+    pub(crate) fn clear(&self) {
+        let released = std::mem::take(&mut *self.entries.borrow_mut());
+        drop(released);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.borrow().len()
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection — each wrapper of a tree outside a browsing context owns the cache's reference to the next one, so a reference to any of them keeps all of them, and without one the collector frees the whole ring.
+    fn trace(&self, node: NodeId, serial: u64, tracer: Tracer<'_, '_>) {
+        let (Ok(documents), Ok(entries)) =
+            (self.documents.try_borrow(), self.entries.try_borrow_mut())
+        else {
+            return;
+        };
+        if entries
+            .get(&node)
+            .is_none_or(|entry| entry.serial != serial)
+        {
+            return;
+        }
+        let trees = HostingTrees {
+            documents: &documents,
+        };
+        if let Some(next) = trees.next_wrapped(&entries, node)
+            && let Some(entry) = entries.get(&next)
+        {
+            entry.wrapper.trace(tracer);
+        }
+    }
+
+    fn release(&self, node: NodeId, serial: u64) {
+        let released = self.entries.try_borrow_mut().ok().and_then(|mut entries| {
+            entries
+                .get(&node)
+                .is_some_and(|entry| entry.serial == serial)
+                .then(|| entries.remove(&node))
+                .flatten()
+        });
+        drop(released);
+    }
+}
+
+#[derive(rquickjs::JsLifetime)]
+pub(crate) struct WrapperSlot {
+    cache: Weak<NodeWrappers>,
+    serial: u64,
+}
+
+impl WrapperSlot {
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    pub(crate) fn trace(&self, node: NodeId, tracer: Tracer<'_, '_>) {
+        if let Some(cache) = self.cache.upgrade() {
+            cache.trace(node, self.serial, tracer);
+        }
+    }
+
+    pub(crate) fn release(&self, node: NodeId) {
+        if let Some(cache) = self.cache.upgrade() {
+            cache.release(node, self.serial);
+        }
+    }
+}
+
+// https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
+struct HostingTrees<'a> {
+    documents: &'a DocumentStore,
+}
+
+impl HostingTrees<'_> {
+    fn base(&self, id: NodeId) -> Option<&blitz_dom::BaseDocument> {
+        let parsed = self.documents.get(id.document)?;
+        Some(&parsed.document.base)
+    }
+
+    fn node(&self, id: NodeId) -> Option<&blitz_dom::Node> {
+        self.base(id)?.get_node(id.node)
+    }
+
+    fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id)?
+            .children
+            .first()
+            .map(|&child| same_document(id, child))
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
+    fn linked_contents(&self, template: NodeId) -> Option<NodeId> {
+        let parsed = self.documents.get(template.document)?;
+        parsed.document.template_owner(template.node).map_or_else(
+            || {
+                template_contents(&parsed.document.base, template.node)
+                    .map(|contents| same_document(template, contents))
+            },
+            |(document, node)| Some(NodeId { document, node }),
+        )
+    }
+
+    // https://dom.spec.whatwg.org/#concept-documentfragment-host
+    fn linked_host(&self, fragment: NodeId) -> Option<NodeId> {
+        let NodeData::Fragment { host } = self.node(fragment)?.data else {
+            return None;
+        };
+        if let Some(host) = host {
+            return Some(same_document(fragment, host));
+        }
+        let parsed = self.documents.get(fragment.document)?;
+        let (document, node) = parsed.document.template_host()?;
+        Some(NodeId { document, node })
+    }
+
+    fn contents(&self, template: NodeId) -> Option<NodeId> {
+        self.linked_contents(template)
+            .filter(|&contents| self.linked_host(contents) == Some(template))
+    }
+
+    fn host(&self, fragment: NodeId) -> Option<NodeId> {
+        self.linked_host(fragment)
+            .filter(|&host| self.linked_contents(host) == Some(fragment))
+    }
+
+    fn root(&self, node: NodeId) -> NodeId {
+        let mut root = node;
+        while let Some(base) = self.base(root) {
+            root = same_document(root, shadow_including_root(base, root.node));
+            let Some(host) = self.host(root) else {
+                break;
+            };
+            root = host;
+        }
+        root
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    fn has_browsing_context(&self, root: NodeId) -> bool {
+        matches!(
+            self.node(root),
+            Some(blitz_dom::Node {
+                data: NodeData::Document(_),
+                ..
+            })
+        ) && self
+            .documents
+            .get(root.document)
+            .is_some_and(|parsed| !parsed.document.is_without_browsing_context())
+    }
+
+    // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order — shadow root, then template contents, then children; the last node leads back to the root.
+    fn next(&self, root: NodeId, node: NodeId) -> NodeId {
+        if let Some(next) = self
+            .base(node)
+            .and_then(|base| shadow_root(base, node.node))
+            .map(|shadow| same_document(node, shadow))
+            .or_else(|| self.contents(node))
+            .or_else(|| self.first_child(node))
+        {
+            return next;
+        }
+        let mut current = node;
+        while current != root {
+            let Some(tree) = self.node(current) else {
+                break;
+            };
+            let (parent, inside) = if let NodeData::ShadowRoot { host, .. } = tree.data {
+                let host = same_document(current, host);
+                (host, self.contents(host).or_else(|| self.first_child(host)))
+            } else if let Some(host) = self.host(current) {
+                (host, self.first_child(host))
+            } else if let Some(parent) = tree.parent {
+                (
+                    same_document(current, parent),
+                    tree.forward(1)
+                        .map(|sibling| same_document(current, sibling.id)),
+                )
+            } else {
+                break;
+            };
+            if let Some(next) = inside {
+                return next;
+            }
+            current = parent;
+        }
+        root
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn next_wrapped(&self, entries: &HashMap<NodeId, Entry>, node: NodeId) -> Option<NodeId> {
+        if self.node(node).is_none() {
+            return Some(node);
+        }
+        let root = self.root(node);
+        if self.has_browsing_context(root) {
+            return None;
+        }
+        let mut current = node;
+        loop {
+            current = self.next(root, current);
+            if entries.contains_key(&current) {
+                return Some(current);
+            }
+            if current == node {
+                return None;
+            }
+        }
+    }
+}
+
+fn same_document(id: NodeId, node: blitz_traits::node_id::NodeId) -> NodeId {
+    NodeId {
+        document: id.document,
+        node,
+    }
+}

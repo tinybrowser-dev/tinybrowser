@@ -196,10 +196,7 @@ pub fn unlink_journaled(parsed: &mut crate::Parsed, target: NodeId) {
     let Some(parent) = parent else {
         return;
     };
-    if let Some(select) = crate::dom::forms::option_select_owner(&parsed.document.base, target.node)
-    {
-        parsed.document.invalidate_selectedness(select);
-    }
+    crate::dom::forms::select_descendants_leaving(&mut parsed.document, target.node);
     parsed.document.base.mutate().remove_node(target.node);
     if let Some((parent, index)) = index {
         let base = &parsed.document.base;
@@ -483,6 +480,7 @@ pub fn replace_all_journaled(
         crate::dom::range::adjust_for_replace_all(base, ranges, parent);
     }
     for kid in &removed {
+        crate::dom::forms::select_descendants_leaving(&mut parsed.document, kid.node);
         parsed.document.base.mutate().remove_node(kid.node);
     }
     for child in &added {
@@ -540,6 +538,9 @@ pub enum InsertionStep {
     Script(NodeId),
     Meta(NodeId),
     Base(NodeId),
+    // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
+    // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
+    SelectDescendant(NodeId),
 }
 
 pub fn collect_html_insertion_steps(
@@ -555,6 +556,10 @@ pub fn collect_html_insertion_steps(
         out.push(InsertionStep::Meta(id));
     } else if is_html_element(base, id.node, "base") {
         out.push(InsertionStep::Base(id));
+    } else if is_html_element(base, id.node, "option")
+        || is_html_element(base, id.node, "selectedcontent")
+    {
+        out.push(InsertionStep::SelectDescendant(id));
     }
     let children: Vec<BlitzId> = base
         .get_node(id.node)
@@ -771,6 +776,7 @@ pub fn move_parsed(parsed: &mut crate::Parsed, parent: NodeId, node: NodeId, tar
         };
         (old_parent, previous, next, index)
     };
+    let select = crate::dom::forms::SelectBeforeMove::of(&parsed.document, node.node);
     parsed
         .document
         .base
@@ -831,6 +837,7 @@ pub fn move_parsed(parsed: &mut crate::Parsed, parent: NodeId, node: NodeId, tar
             crate::dom::range::adjust_for_insert(ranges, parent, index, 1);
         }
     }
+    select.finish(parsed, node.node);
 }
 
 fn child_index(parsed: &crate::Parsed, parent: NodeId, child: Option<NodeId>) -> Option<u32> {
@@ -933,6 +940,7 @@ pub fn replace_parsed(
         unlink_journaled(parsed, node);
     }
     adjust_replace_removal(parsed, parent, old);
+    crate::dom::forms::select_descendants_leaving(&mut parsed.document, old.node);
     parsed.document.base.mutate().remove_node(old.node);
     let reference_index = child_index(parsed, parent, reference);
     for child in &added {

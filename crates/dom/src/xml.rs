@@ -24,6 +24,8 @@ pub fn parse_document(
             base_url: Some(base_url),
             font_ctx: Some(font_ctx),
             ua_stylesheets: Vec::new(),
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+            scripting_enabled: false,
             ..blitz_dom::DocumentConfig::default()
         },
     )

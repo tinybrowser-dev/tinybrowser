@@ -36,10 +36,24 @@ base64 = "0.23"
 # an sfnt, so both loaders decode through the same crate Blitz uses.
 wuff = { workspace = true }
 sha2 = "0.11"
+# Compression Streams. Already in the graph through `net`'s
+# `async-compression`, so this adds no new crate.
+compression-codecs = { version = "0.4", features = ["brotli", "deflate", "gzip", "zlib"] }
 # Web Crypto SHA-1 digests (`crypto.subtle.digest('SHA-1', data)`).
 sha1 = "0.11"
-# Web Crypto HMAC-SHA-256 keys (`crypto.subtle.sign('HMAC', ...)`).
+# Web Crypto HMAC keys (`crypto.subtle.sign('HMAC', ...)`).
 hmac = "0.13"
+# Web Crypto key derivation (`crypto.subtle.deriveBits`).
+hkdf = "0.13"
+pbkdf2 = { version = "0.13", features = ["hmac"] }
+# Web Crypto AES modes. The RustCrypto mode crates own the padding, counter,
+# authentication and key wrap logic; `js/crypto.rs` only picks the key size.
+# `hazmat` is the 32-bit and 64-bit authentication tags Web Crypto allows.
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "hazmat"] }
+aes-kw = "0.3"
+cbc = { version = "0.2", features = ["alloc"] }
+ctr = "0.10"
 # Web Crypto ECDSA P-256 verification and ECDH P-256 key agreement.
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "pkcs8"] }
 # Web Crypto entropy must come from the operating system, never the JS PRNG.
@@ -56,6 +70,8 @@ icu_list = { version = "2.4.0", default-features = false, features = ["serde"] }
 icu_locale = { version = "2.4.0", default-features = false, features = ["serde"] }
 icu_locale_core = "2.4.0"
 icu_plurals = { version = "2.4.0", default-features = false, features = ["serde", "unstable"] }
+# ID_Start and ID_Continue for `URLPattern` group names; already linked by Blitz.
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 icu_provider = { version = "2.4.0", default-features = false }
 icu_provider_adapters = { version = "2.4.0", features = ["serde"] }
 icu_provider_blob = { version = "2.4.0", features = ["alloc"] }

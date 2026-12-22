@@ -285,7 +285,42 @@ pub(crate) fn drain_mutation_journal(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+fn schedule_selectedcontent_updates(ctx: &Ctx<'_>) -> Result<()> {
+    let (documents, handles) = {
+        let world = world(ctx)?;
+        let world = world.borrow();
+        (
+            Rc::clone(&world.runtime.documents),
+            world
+                .handles
+                .update_selectedcontents_fn
+                .clone()
+                .zip(world.handles.pristine_queue_microtask.clone()),
+        )
+    };
+    if !documents.borrow_mut().claim_selectedcontent_microtask() {
+        return Ok(());
+    }
+    let Some((update, queue)) = handles else {
+        return Err(Exception::throw_internal(ctx, "queueMicrotask is missing"));
+    };
+    queue.restore(ctx)?.call::<_, ()>((update.restore(ctx)?,))
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#perform-a-select's-pending-selectedcontent-update
+pub(crate) fn update_selectedcontents(ctx: Ctx<'_>) -> Result<()> {
+    let documents = {
+        let world = world(&ctx)?;
+        let world = world.borrow();
+        Rc::clone(&world.runtime.documents)
+    };
+    documents.borrow_mut().finish_selectedcontent_microtask();
+    schedule_mutation_delivery(&ctx)
+}
+
 pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
+    schedule_selectedcontent_updates(ctx)?;
     // https://dom.spec.whatwg.org/#queue-a-mutation-observer-microtask
     let (registry, documents, pristine) = {
         let world = world(ctx)?;

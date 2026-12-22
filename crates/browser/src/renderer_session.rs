@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -853,7 +854,9 @@ impl ServiceWorkerHost for HostServices {
 pub(crate) struct Session {
     group: EngineGroup,
     fonts: renderer::Fonts,
-    engines: HashMap<RendererAssignmentId, Engine>,
+    engines: BTreeMap<RendererAssignmentId, Engine>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a slice that ran out of time continues with the page it did not reach, so a busy page cannot starve the pages after it.
+    resume_at: Option<RendererAssignmentId>,
     responses: ResponseStreams,
     identity: net::ValidIdentity,
     generations: HashMap<RendererAssignmentId, u64>,
@@ -875,7 +878,8 @@ impl Session {
         Self {
             group: EngineGroup::new(&fonts, worker_hosting),
             fonts,
-            engines: HashMap::new(),
+            engines: BTreeMap::new(),
+            resume_at: None,
             responses: ResponseStreams::default(),
             identity: net::ValidIdentity::default(),
             generations: HashMap::new(),
@@ -1051,13 +1055,22 @@ impl Session {
         self.drain_pending_windows();
         let yield_deadline = now + DRAIN_SLICE;
         let script_deadline = now + self.turn_budget;
-        let mut ran = false;
+        let mut ran = self.resume_at.is_some();
         let mut failed = false;
-        for (assignment, engine) in &mut self.engines {
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — pages take their turn in creation order, so a window opened first also runs first.
+        let mut next = self
+            .resume_at
+            .take()
+            .map_or(Bound::Unbounded, Bound::Included);
+        while let Some((&assignment, engine)) =
+            self.engines.range_mut((next, Bound::Unbounded)).next()
+        {
             if Instant::now() >= yield_deadline {
+                self.resume_at = Some(assignment);
                 ran = true;
                 break;
             }
+            next = Bound::Excluded(assignment);
             if engine.drain_ready_slice(yield_deadline, script_deadline) {
                 ran = true;
             }
@@ -1065,7 +1078,7 @@ impl Session {
                 if !out(Frame::Reply {
                     id: RequestId::new(id),
                     body: RendererReply {
-                        assignment: *assignment,
+                        assignment,
                         reply: ReplyPayload::reply::<command::ExecuteScript>(&result),
                     },
                 }) {
@@ -1076,14 +1089,16 @@ impl Session {
             if failed {
                 break;
             }
-            let generation = self.generations.get(assignment).copied().unwrap_or(0);
-            if !publish(*assignment, generation, engine, out) {
+            let generation = self.generations.get(&assignment).copied().unwrap_or(0);
+            if !publish(assignment, generation, engine, out) {
                 failed = true;
                 break;
             }
             if engine.has_ready_work() {
                 ran = true;
             }
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a window this page just opened starts its navigation in the same pump.
+            self.drain_pending_windows();
         }
         let next_deadline = self
             .engines
@@ -1098,7 +1113,7 @@ impl Session {
     }
 
     pub(crate) fn shutdown(&mut self) {
-        for (_, mut engine) in self.engines.drain() {
+        for mut engine in std::mem::take(&mut self.engines).into_values() {
             engine.shutdown();
         }
     }
@@ -1331,7 +1346,7 @@ impl ResponseStreams {
         &mut self,
         id: RequestId,
         bytes: &[u8],
-        engines: &mut HashMap<RendererAssignmentId, Engine>,
+        engines: &mut BTreeMap<RendererAssignmentId, Engine>,
     ) -> Result<(), (RendererAssignmentId, TabError)> {
         if self.cancelled.contains(&id) {
             return Ok(());
@@ -1374,7 +1389,7 @@ impl ResponseStreams {
     fn finish(
         &mut self,
         id: RequestId,
-        engines: &mut HashMap<RendererAssignmentId, Engine>,
+        engines: &mut BTreeMap<RendererAssignmentId, Engine>,
     ) -> (RendererAssignmentId, Result<(), TabError>) {
         let response = match self.take(id, "response end without start") {
             Ok(response) => response,
@@ -1390,7 +1405,7 @@ impl ResponseStreams {
         &mut self,
         id: RequestId,
         failure: &str,
-        engines: &mut HashMap<RendererAssignmentId, Engine>,
+        engines: &mut BTreeMap<RendererAssignmentId, Engine>,
     ) -> (RendererAssignmentId, Result<(), TabError>) {
         let response = match self.take(id, "response error without start") {
             Ok(response) => response,
@@ -1407,7 +1422,7 @@ impl ResponseStreams {
         )
     }
 
-    fn cancel(&mut self, id: RequestId, engines: &mut HashMap<RendererAssignmentId, Engine>) {
+    fn cancel(&mut self, id: RequestId, engines: &mut BTreeMap<RendererAssignmentId, Engine>) {
         if let Some(response) = self.active.remove(&id)
             && let Some(engine) = engines.get_mut(&response.assignment)
         {
@@ -1429,7 +1444,7 @@ impl ResponseStreams {
     fn release(
         &mut self,
         assignment: RendererAssignmentId,
-        engines: &mut HashMap<RendererAssignmentId, Engine>,
+        engines: &mut BTreeMap<RendererAssignmentId, Engine>,
     ) {
         let stale: Vec<_> = self
             .active
@@ -1448,7 +1463,7 @@ impl ResponseStreams {
 }
 
 fn engine_mut(
-    engines: &mut HashMap<RendererAssignmentId, Engine>,
+    engines: &mut BTreeMap<RendererAssignmentId, Engine>,
     assignment: RendererAssignmentId,
 ) -> Result<&mut Engine, TabError> {
     engines

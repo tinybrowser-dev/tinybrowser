@@ -163,6 +163,7 @@ pub(crate) struct FrameRuntime {
     pub(crate) js_runtime: JsRuntimeHandle,
     pub(crate) documents: Rc<RefCell<DocumentStore>>,
     pub(crate) registry: Rc<RefCell<RealmRegistry>>,
+    pub(crate) wrappers: Rc<super::node_wrappers::NodeWrappers>,
     pub(crate) pending_windows: Weak<RefCell<Vec<(u64, crate::Engine)>>>,
     pub(crate) pending_storage: Rc<RefCell<Vec<crate::storage::PendingStorageEvent>>>,
     pub(crate) turn_deadline: Rc<Cell<Option<Instant>>>,

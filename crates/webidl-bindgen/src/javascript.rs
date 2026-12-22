@@ -604,6 +604,11 @@ fn arguments(
                 let literal = input(database, &lowered, &literal, allow_shared)?;
                 format!("{present} && args[{index}] !== undefined ? {converted} : {literal}")
             }
+            // https://webidl.spec.whatwg.org/#dfn-overload-resolution-algorithm
+            (Some(_), None) => {
+                optional = true;
+                format!("{present} && args[{index}] !== undefined ? {converted} : undefined")
+            }
             _ => return Err(Error("JS argument optionality is not supported yet".into())),
         };
         conversions.push(converted);

@@ -2,7 +2,7 @@
 // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness
 
-use super::{focus, host_node_id, owning_world, world, world_for_node};
+use super::{focus, host_node_id, owning_world, world, world_for_node, wrap_node};
 use crate::dom::forms::{self, PendingEntry, encode_form_bytes, urlencode_form};
 use crate::dom::input::{
     InputType, NumberBufferState, format_value_as_date, format_value_as_number,
@@ -12,7 +12,9 @@ use crate::dom::input::{
 use crate::dom::tree::{NodeId, is_html_element};
 use crate::js::World;
 use rquickjs::prelude::Opt;
-use rquickjs::{Array, Ctx, Exception, IntoJs, Object, Persistent, Result, TypedArray, Value};
+use rquickjs::{
+    Array, Ctx, Exception, Function, IntoJs, Object, Persistent, Result, TypedArray, Value,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -30,6 +32,11 @@ pub(super) fn install(_ctx: &Ctx<'_>, globals: &Object<'_>) -> Result<()> {
         [
             ("__tbFormEntries", 1, wrap_form_entries),
             ("__tbFormNavigate", 6, wrap_form_navigate),
+            (
+                "__tbCancelPlannedNavigation",
+                1,
+                wrap_cancel_planned_navigation
+            ),
             ("__tbFormPlan", 1, wrap_form_plan),
             ("__tbSetInputFiles", 2, wrap_set_input_files),
             ("__tbInputFileList", 1, wrap_input_file_list),
@@ -42,6 +49,7 @@ pub(super) fn install(_ctx: &Ctx<'_>, globals: &Object<'_>) -> Result<()> {
                 wrap_store_option_selectedness
             ),
             ("__tbFormCanSubmit", 1, wrap_form_can_submit),
+            ("__tbResetForm", 1, wrap_reset_form_js),
             ("__tbFireSubmitEvent", 2, wrap_fire_submit_event_js),
             ("__tbSameOriginWithTop", 0, wrap_same_origin_with_top),
             ("__tbParseFloat", 1, wrap_parse_float),
@@ -361,6 +369,14 @@ fn form_can_submit<'js>(ctx: Ctx<'js>, form: Value<'js>) -> bool {
     !focus::cannot_navigate(&owner.borrow(), node)
 }
 
+// https://html.spec.whatwg.org/multipage/input.html#reset-button-state-(type=reset)
+fn reset_form_js<'js>(ctx: Ctx<'js>, form: Value<'js>) -> Result<()> {
+    match host_node_id(&ctx, &form) {
+        Some(form) => super::node::forms::reset_form(&ctx, form),
+        None => Ok(()),
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
 fn fire_submit_event_js<'js>(ctx: Ctx<'js>, form: Value<'js>, event: Value<'js>) -> Result<bool> {
     let Some(form) = host_node_id(&ctx, &form) else {
@@ -428,6 +444,9 @@ pub(super) fn form_entries<'js>(
             PendingEntry::Files(name, node) => {
                 push_file_entries(&ctx, &entries, &world_rc, node, &name)?;
             }
+            PendingEntry::Custom(name, node) => {
+                push_custom_entries(&ctx, &entries, node, &name)?;
+            }
         }
     }
     Ok(entries)
@@ -467,6 +486,21 @@ pub(super) fn form_plan<'js>(
     array.set(2, plan.enctype.as_str())?;
     array.set(3, target)?;
     Ok(array.into_value())
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#face-entry-construction
+fn push_custom_entries<'js>(
+    ctx: &Ctx<'js>,
+    entries: &Array<'js>,
+    node: NodeId,
+    name: &str,
+) -> Result<()> {
+    let submission: Function = crate::js::bridge::object(ctx)?.get("__tbCustomFormEntries")?;
+    let values: Array = submission.call((wrap_node(ctx, node)?, name))?;
+    for value in values.iter::<Value>() {
+        entries.set(entries.len(), value?)?;
+    }
+    Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
@@ -573,6 +607,14 @@ pub(super) fn set_input_files<'js>(
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation — `form.submit()` keeps the earlier navigation, matching Chromium and WPT
+fn cancel_planned_navigation<'js>(ctx: Ctx<'js>, form: Value<'js>) -> Result<()> {
+    if let Some(form) = host_node_id(&ctx, &form) {
+        world(&ctx)?.borrow_mut().cancel_planned_navigation(form);
+    }
+    Ok(())
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
 // https://html.spec.whatwg.org/multipage/links.html#cannot-navigate
 pub(super) fn form_navigate<'js>(
@@ -656,12 +698,14 @@ pub(super) fn form_navigate<'js>(
             opener,
             payload: &payload,
             referrer_policy,
+            form: Some(node),
         },
     );
     Ok(())
 }
 
 crate::js::host_fn::host_fn!(wrap_form_entries = form_entries(ctx, form: Value<'js>, submitter: Opt<Value<'js>>) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_cancel_planned_navigation = cancel_planned_navigation(ctx, form: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_form_navigate = form_navigate(ctx, url: String, target: String, method: String, body: TypedArray<'js, u8>, content_type: Option<String>, form: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_form_plan = form_plan(ctx, form: Value<'js>, submitter: Opt<Value<'js>>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_set_input_files = set_input_files(ctx, element: Value<'js>, files: Value<'js>) -> try ());
@@ -670,6 +714,7 @@ crate::js::host_fn::host_fn!(wrap_input_file_objects = input_file_objects(ctx, e
 crate::js::host_fn::host_fn!(wrap_encode_form_bytes_js = encode_form_bytes_js(ctx, text: String, label: String) -> try TypedArray<'_, u8>);
 crate::js::host_fn::host_fn!(wrap_store_option_selectedness = store_option_selectedness(ctx, element: Value<'js>, selected: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_form_can_submit = form_can_submit(ctx, form: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_reset_form_js = reset_form_js(ctx, form: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_fire_submit_event_js = fire_submit_event_js(ctx, form: Value<'js>, event: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_same_origin_with_top = same_origin_with_top(ctx, ) -> try bool);
 crate::js::host_fn::host_fn!(wrap_parse_float = parse_float(ctx, value: String) -> try Value<'_>);

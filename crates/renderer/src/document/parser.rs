@@ -147,7 +147,7 @@ fn on_parsed_element_created(
 pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
-    let scripting_enabled = !world.borrow().scripting_disabled();
+    let scripting_enabled = world.borrow().scripting_enabled_in(document);
     let handle = DocumentHandle::new(store, document);
     attach_element_created_hook(world, document, &handle);
     let parser = HtmlParser::new(handle, scripting_enabled);
@@ -163,7 +163,7 @@ pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
 fn start_script_created(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
-    let scripting_enabled = !world.borrow().scripting_disabled();
+    let scripting_enabled = world.borrow().scripting_enabled_in(document);
     let handle = DocumentHandle::new(store, document);
     attach_element_created_hook(world, document, &handle);
     let parser = HtmlParser::script_created(handle, scripting_enabled);
@@ -450,6 +450,7 @@ fn drive_input(
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — handlers, base, meta and option selectedness must exist before a parser-inserted script runs.
         drain_inserted(world, document);
         if let Some((pending, started)) = take_pending_parser_script(world, document) {
+            deliver_parser_mutations(world, document);
             if !prepare(world, document, pending, started) {
                 return Drive::Blocked;
             }
@@ -498,6 +499,7 @@ fn drive_input(
                         Some((document, node, false));
                     return Drive::DocumentElement;
                 }
+                deliver_parser_mutations(world, document);
                 if !prepare(world, document, node, false) {
                     return Drive::Blocked;
                 }
@@ -510,6 +512,23 @@ fn drive_input(
                 return Drive::Idle;
             }
         }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#scriptEndTag — when no script is running, a microtask checkpoint comes before the script is prepared, so observers see what the parser inserted.
+fn deliver_parser_mutations(world: &Rc<RefCell<World>>, document: u32) {
+    let context = {
+        let world_ref = world.borrow();
+        let recorded = world_ref
+            .document(NodeId::from_raw((document, 0)))
+            .is_some_and(|parsed| !parsed.document.side.journal.is_empty());
+        if !recorded || world_ref.doc().state.script_nesting_level > 0 {
+            return;
+        }
+        world_ref.realm_context.clone()
+    };
+    if let Some(context) = context {
+        context.with(|ctx| crate::js::deliver_parser_mutations(&ctx));
     }
 }
 
@@ -753,7 +772,6 @@ pub(crate) fn drain_inserted(world: &Rc<RefCell<World>>, document: u32) {
 
 enum InsertedKind {
     Other,
-    Option,
     Input,
     Base,
     Meta,
@@ -810,8 +828,6 @@ fn collect_inserted(
         });
         let kind = if !crate::dom::tree::is_connected(base, node) {
             InsertedKind::Other
-        } else if crate::dom::tree::is_html_element(base, node, "option") {
-            InsertedKind::Option
         } else if crate::dom::tree::is_html_element(base, node, "input") {
             InsertedKind::Input
         } else if crate::dom::tree::is_html_element(base, node, "base") {
@@ -868,18 +884,6 @@ fn process_inserted(
             });
         }
     }
-    // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
-    let options: Vec<blitz_traits::node_id::NodeId> = inserted
-        .iter()
-        .filter(|node| matches!(node.kind, InsertedKind::Option))
-        .map(|node| node.id.node)
-        .collect();
-    if !options.is_empty() {
-        let world_ref = world.borrow();
-        if let Some(mut parsed) = world_ref.document_mut_by_id(document) {
-            crate::dom::forms::options_inserted(&mut parsed, options);
-        }
-    }
     // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
     let inputs: Vec<blitz_traits::node_id::NodeId> = inserted
         .iter()
@@ -914,10 +918,7 @@ fn process_inserted(
                 world_ref.apply_meta_referrer(node.id);
                 world_ref.apply_meta_policy(node.id);
             }
-            InsertedKind::Iframe
-            | InsertedKind::Other
-            | InsertedKind::Option
-            | InsertedKind::Input => {}
+            InsertedKind::Iframe | InsertedKind::Other | InsertedKind::Input => {}
         }
     }
 }

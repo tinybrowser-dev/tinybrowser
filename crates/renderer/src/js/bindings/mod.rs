@@ -14,6 +14,7 @@ mod clone;
 mod collections;
 mod cssom_host;
 mod document;
+mod element_internals;
 mod element_reference;
 pub(crate) mod enumerated;
 mod exceptions;
@@ -61,7 +62,7 @@ pub(super) use document::{
     document_name_case, document_url_string, is_main_document,
 };
 pub(super) use element_reference::{
-    get_element_reference, get_element_reference_list, set_element_reference,
+    ReflectedReference, get_element_reference, get_element_reference_list, set_element_reference,
     set_element_reference_list,
 };
 pub(super) use exceptions::JsDomException;
@@ -77,7 +78,7 @@ pub(super) use messaging::{
 };
 pub(super) use mutation::{
     JsMutationObserver, JsMutationRecord, deliver_mutations, drain_mutation_journal,
-    schedule_mutation_delivery,
+    schedule_mutation_delivery, update_selectedcontents,
 };
 pub(super) use node::JsNode;
 use node::{compare_node_position, create_node};
@@ -119,11 +120,12 @@ use rquickjs::{
     prelude::This,
 };
 
-use node::element::{insert_html_unsafe_host, set_html_unsafe_host};
+use node::element::{get_html_host, insert_html_unsafe_host, set_html_unsafe_host};
 
 use super::events::{self, JsEvent, JsEventTarget};
+use super::node_wrappers::{NodeWrappers, WrapperSlot};
 
-use super::world::{Handle, RealmRegistry, WeakReferences, World};
+use super::world::{BorrowedPrototype, Handle, RealmRegistry, WeakReferences, World};
 
 thread_local! {
     static REALM_WORLDS: RefCell<HashMap<usize, Weak<RefCell<World>>>> =
@@ -898,6 +900,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     Class::<JsTokenList>::define(&globals)?;
     Class::<JsNamedNodeMap>::define(&globals)?;
     forms::install(ctx, &crate::js::bridge::object(ctx)?)?;
+    element_internals::install(&crate::js::bridge::object(ctx)?)?;
     Class::<JsDomParser>::define(&globals)?;
     crate::js::bridge::evaluate_shim(ctx, &parsing::DOMPARSER_CTOR_SHIM)?;
     Class::<JsXmlSerializer>::define(&globals)?;
@@ -937,6 +940,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
         ],
     );
     install_brands(ctx)?;
+    return_borrowed_prototypes(ctx)?;
     node::install(ctx)?;
     range::install(ctx)?;
     Class::<JsAttr>::define(&globals)?;
@@ -984,6 +988,11 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbMatchMedia", 1, wrap_match_media),
             ("__tbMaxTouchPoints", 0, wrap_max_touch_points),
             ("__tb_deliver_mutations", 0, wrap_deliver_mutations),
+            (
+                "__tb_update_selectedcontents",
+                0,
+                wrap_update_selectedcontents
+            ),
             ("__tb_viewport_size", 0, wrap_viewport_size),
             ("__tb_device_pixel_ratio", 0, wrap_device_pixel_ratio),
             ("__tb_construct", 1, wrap_construct_node),
@@ -1000,6 +1009,7 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
         crate::js::bridge::object(ctx)?,
         ctx,
         [
+            ("__tbGetHTML", 3, wrap_get_html_host),
             ("__tbSetHTMLUnsafe", 3, wrap_set_html_unsafe_host),
             ("__tbInsertHTMLUnsafe", 4, wrap_insert_html_unsafe_host),
         ],
@@ -1364,6 +1374,8 @@ fn capture_host_primitives<'js>(
     let reflect: Object = globals.get("Reflect")?;
     let reflect_set: Function = reflect.get("set")?;
     let deliver: Function = crate::js::bridge::object(ctx)?.get("__tb_deliver_mutations")?;
+    let update_selectedcontents: Function =
+        crate::js::bridge::object(ctx)?.get("__tb_update_selectedcontents")?;
     let weak_ref: Constructor = globals.get("WeakRef")?;
     let weak_ref_prototype: Object = weak_ref.get("prototype")?;
     let weak_ref_deref: Function = weak_ref_prototype.get("deref")?;
@@ -1381,6 +1393,7 @@ fn capture_host_primitives<'js>(
         .ok()
         .map(|queue| Persistent::save(ctx, queue));
     world.handles.deliver_mutations_fn = Some(Persistent::save(ctx, deliver));
+    world.handles.update_selectedcontents_fn = Some(Persistent::save(ctx, update_selectedcontents));
     Ok(())
 }
 
@@ -1543,31 +1556,45 @@ pub(super) fn retarget_wrapper(ctx: &Ctx<'_>, from: NodeId, to: NodeId) -> Resul
         .borrow_mut()
         .rekey_wrapper(from, to);
     world_rc.borrow_mut().rekey_input_files(from, to);
-    let Some(saved) = world(ctx)?.borrow().shared_wrapper(to) else {
+    let (shared, own) = {
+        let world = world_rc.borrow();
+        (
+            Rc::clone(&world.runtime.wrappers),
+            Rc::clone(&world.wrappers),
+        )
+    };
+    retarget_cached_wrapper(ctx, &shared, from, to)?;
+    if !Rc::ptr_eq(&shared, &own) {
+        retarget_cached_wrapper(ctx, &own, from, to)?;
+    }
+    Ok(())
+}
+
+// https://dom.spec.whatwg.org/#concept-node-adopt
+fn retarget_cached_wrapper(
+    ctx: &Ctx<'_>,
+    wrappers: &NodeWrappers,
+    from: NodeId,
+    to: NodeId,
+) -> Result<()> {
+    wrappers.rekey(from, to);
+    let Some(saved) = wrappers.get(to) else {
         return Ok(());
     };
-    let Ok(Some(value)) = deref_weak(ctx, saved) else {
-        return Ok(());
-    };
-    let Ok(class) = Class::<JsNode>::from_js(ctx, value) else {
-        return Ok(());
-    };
+    let class = Class::<JsNode>::from_js(ctx, saved.restore(ctx)?)?;
     class.borrow().handle.set(Handle(to));
     Ok(())
 }
 
 pub(crate) fn wrap_node<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js>> {
-    let world_rc = world(ctx)?;
-    if let Some(saved) = world_rc.borrow().shared_wrapper(id)
-        && let Some(value) = deref_weak(ctx, saved)?
-    {
-        return Ok(value);
+    let wrappers = Rc::clone(&world(ctx)?.borrow().wrappers);
+    if let Some(saved) = wrappers.get(id) {
+        return saved.restore(ctx);
     }
-    let value = instantiate_node(ctx, id)?;
-    let weak = make_weak(ctx, value.clone())?;
-    world_rc
-        .borrow()
-        .intern_shared_wrapper(id, Persistent::save(ctx, weak));
+    let slot = wrappers.issue_slot();
+    let serial = slot.serial();
+    let value = instantiate_node(ctx, id, slot)?;
+    wrappers.insert(id, serial, Persistent::save(ctx, value.clone()));
     Ok(value)
 }
 
@@ -1589,7 +1616,7 @@ pub(super) fn wrap_new_document_in_world<'js>(
     wrap_node(ctx, root)
 }
 
-fn instantiate_node<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js>> {
+fn instantiate_node<'js>(ctx: &Ctx<'js>, id: NodeId, slot: WrapperSlot) -> Result<Value<'js>> {
     let brand = with_node_data(ctx, id, |data| match data {
         Some(NodeData::Document(_)) => Some(if document_is_xml_document(ctx, id) {
             "XMLDocument"
@@ -1611,13 +1638,19 @@ fn instantiate_node<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js>> {
     let Some(brand) = brand else {
         return Err(Exception::throw_type(ctx, "stale node"));
     };
-    wrap_with_brand(ctx, id, brand)
+    wrap_with_brand(ctx, id, brand, slot)
 }
 
-fn wrap_with_brand<'js>(ctx: &Ctx<'js>, id: NodeId, brand: &str) -> Result<Value<'js>> {
+fn wrap_with_brand<'js>(
+    ctx: &Ctx<'js>,
+    id: NodeId,
+    brand: &str,
+    slot: WrapperSlot,
+) -> Result<Value<'js>> {
     let value = JsNode {
         handle: std::cell::Cell::new(Handle(id)),
         legacy: std::cell::Cell::new(node::LegacyShape::of_brand(brand)),
+        slot,
     };
     let prototype = match node_wrapper_prototype(ctx, id, brand)? {
         Some(prototype) => prototype,
@@ -1653,12 +1686,55 @@ fn node_wrapper_prototype<'js>(
             .stamp_creation_realm(id, owner);
     }
     let creator = world_rc.borrow().registry().borrow().creation_realm(id);
-    let proto = creator
+    let creator = creator.or(owner);
+    if let Some(proto) = creator
         .as_ref()
         .and_then(|creator| creator.borrow().brand(brand))
-        .or_else(|| owner.as_ref().and_then(|owner| owner.borrow().brand(brand)))
-        .or_else(|| world_rc.borrow().brand(brand));
-    proto.map(|proto| proto.restore(ctx)).transpose()
+    {
+        return proto.restore(ctx).map(Some);
+    }
+    let Some(prototype) = world_rc.borrow().brand(brand) else {
+        return Ok(None);
+    };
+    if let Some(creator) = creator {
+        creator
+            .borrow_mut()
+            .handles
+            .borrowed_prototypes
+            .push(BorrowedPrototype {
+                node: id,
+                brand: brand.to_owned(),
+                prototype: prototype.clone(),
+            });
+    }
+    prototype.restore(ctx).map(Some)
+}
+
+// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
+fn return_borrowed_prototypes(ctx: &Ctx<'_>) -> Result<()> {
+    let world_rc = world(ctx)?;
+    let borrowed = std::mem::take(&mut world_rc.borrow_mut().handles.borrowed_prototypes);
+    let wrappers = Rc::clone(&world_rc.borrow().wrappers);
+    for BorrowedPrototype {
+        node,
+        brand,
+        prototype,
+    } in borrowed
+    {
+        let node = world_rc.borrow().registry().borrow_mut().live_node_id(node);
+        let Some(saved) = wrappers.get(node) else {
+            continue;
+        };
+        let wrapper = Object::from_js(ctx, saved.restore(ctx)?)?;
+        if wrapper.get_prototype() != Some(prototype.restore(ctx)?) {
+            continue;
+        }
+        let own = world_rc.borrow().brand(&brand);
+        if let Some(own) = own {
+            wrapper.set_prototype(Some(&own.restore(ctx)?))?;
+        }
+    }
+    Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom:html-element
@@ -2455,6 +2531,7 @@ mod realm_tests {
     use super::{world, wrap_node};
     use crate::dom::tree::NodeId;
     use crate::js::Stop;
+    use crate::js::node_wrappers::NodeWrappers;
     use crate::js::{JsRealm, SharedJsRuntime, World};
     use crate::protocol::{BrowserServices, FrameId};
     use crate::test_services::{ManualClock, NullServices};
@@ -2464,6 +2541,7 @@ mod realm_tests {
         services: &Arc<dyn BrowserServices>,
         documents: &Rc<RefCell<crate::documents::DocumentStore>>,
         registry: &Rc<RefCell<crate::js::RealmRegistry>>,
+        wrappers: &Rc<NodeWrappers>,
         url: &str,
         html: &str,
     ) -> Rc<RefCell<World>> {
@@ -2488,6 +2566,7 @@ mod realm_tests {
             js_runtime: js_runtime.handle(),
             documents: Rc::clone(documents),
             registry: Rc::clone(registry),
+            wrappers: Rc::clone(wrappers),
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
@@ -2525,7 +2604,10 @@ mod realm_tests {
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
-        let world = world_with_document(&shared, &services, &documents, &registry, url, html);
+        let wrappers = NodeWrappers::new(&documents);
+        let world = world_with_document(
+            &shared, &services, &documents, &registry, &wrappers, url, html,
+        );
         let realm =
             JsRealm::new(&shared.handle(), Rc::clone(&world), Arc::clone(&stop)).expect("realm");
         (shared, stop, world, realm)
@@ -2671,11 +2753,13 @@ mod realm_tests {
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let wrappers = NodeWrappers::new(&documents);
         let main = world_with_document(
             &shared,
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://a.test/",
             "<!doctype html><p>page</p>",
         );
@@ -2713,11 +2797,13 @@ mod realm_tests {
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let wrappers = NodeWrappers::new(&documents);
         let world_a = world_with_document(
             &shared,
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://a.test/",
             "<!doctype html><p id=a></p>",
         );
@@ -2726,6 +2812,7 @@ mod realm_tests {
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://b.test/",
             "<!doctype html><p id=b></p>",
         );
@@ -2773,11 +2860,13 @@ mod realm_tests {
         let stop = Arc::new(Stop::new());
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let wrappers = NodeWrappers::new(&documents);
         let world_a = world_with_document(
             &shared,
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://a.test/",
             "<!doctype html><p id=a></p>",
         );
@@ -2786,6 +2875,7 @@ mod realm_tests {
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://b.test/",
             "<!doctype html><p id=b></p>",
         );
@@ -3073,11 +3163,13 @@ mod realm_tests {
         let shared = SharedJsRuntime::default();
         let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let wrappers = NodeWrappers::new(&documents);
         let world = world_with_document(
             &shared,
             &services,
             &documents,
             &registry,
+            &wrappers,
             "https://a.test/",
             "<!doctype html><p></p>",
         );
@@ -3548,6 +3640,7 @@ mod realm_tests {
 }
 
 crate::js::host_fn::host_fn!(wrap_deliver_mutations = deliver_mutations(ctx) -> try ());
+crate::js::host_fn::host_fn!(wrap_update_selectedcontents = update_selectedcontents(ctx) -> try ());
 crate::js::host_fn::host_fn!(wrap_is_proxy = is_proxy(value: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_identity = identity(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_languages = languages(ctx) -> try Vec<String>);
@@ -3574,6 +3667,7 @@ crate::js::host_fn::host_fn!(wrap_get_window_reflecting_handler = get_window_ref
 crate::js::host_fn::host_fn!(wrap_set_window_reflecting_handler = set_window_reflecting_handler(ctx, node: Value<'js>, name: String, value: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_get_window_handler = get_window_handler(ctx, name: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_set_window_handler = set_window_handler(ctx, name: String, value: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_get_html_host = get_html_host(ctx, value: Value<'js>, serializable: bool, shadow_roots: Vec<Value<'js>>) -> try rquickjs::String<'js>);
 crate::js::host_fn::host_fn!(wrap_set_html_unsafe_host = set_html_unsafe_host(ctx, value: Value<'js>, html: String, run_scripts: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_insert_html_unsafe_host = insert_html_unsafe_host(ctx, value: Value<'js>, html: String, position: String, run_scripts: bool) -> try ());
 

@@ -191,7 +191,7 @@ fn set_host(url: &mut url::Url, value: &str, with_port: bool) -> bool {
 }
 
 // https://url.spec.whatwg.org/#concept-basic-url-parser
-fn strip_ascii_tab_newline(value: &str) -> Cow<'_, str> {
+pub(super) fn strip_ascii_tab_newline(value: &str) -> Cow<'_, str> {
     if !value.contains(['\t', '\n', '\r']) {
         return Cow::Borrowed(value);
     }

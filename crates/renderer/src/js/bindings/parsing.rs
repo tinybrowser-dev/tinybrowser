@@ -3,7 +3,8 @@ use super::{
     world, world_for_node, wrap_new_document, wrap_new_document_in_world, wrap_node,
 };
 
-use crate::dom::adoption::{detach_for_adopt, import_snapshot, materialize_import};
+use super::node::document::DeclarativeShadowRoots;
+use crate::dom::adoption::{ShadowRoots, detach_for_adopt, import_snapshot, materialize_import};
 
 use crate::dom::tree::NodeId;
 use crate::js::world::Handle;
@@ -183,8 +184,13 @@ fn append_adopted_doctype(ctx: &Ctx<'_>, document: NodeId, doctype: NodeId) -> R
         let Some(parsed) = source.document(doctype) else {
             return Err(rquickjs::Exception::throw_type(ctx, "no document"));
         };
-        import_snapshot(&parsed.document, doctype, CloneDepth::Deep)
-            .ok_or_else(|| throw_dom(ctx, "HierarchyRequestError", "node cannot be adopted"))?
+        import_snapshot(
+            &parsed.document,
+            doctype,
+            CloneDepth::Deep,
+            ShadowRoots::All,
+        )
+        .ok_or_else(|| throw_dom(ctx, "HierarchyRequestError", "node cannot be adopted"))?
     };
     {
         let source = source_world.borrow();
@@ -250,7 +256,13 @@ impl<'js> dom_parser_generated::DOMParser<'js> for JsDomParser {
         source: rquickjs::String<'js>,
         type_: dom_parser_generated::DOMParserSupportedType,
     ) -> Result<Value<'js>> {
-        parse_string_document(&ctx, &source, type_.as_str(), &self.url)
+        parse_string_document(
+            &ctx,
+            &source,
+            type_.as_str(),
+            &self.url,
+            DeclarativeShadowRoots::Ignore,
+        )
     }
 }
 
@@ -261,6 +273,7 @@ fn parse_string_document<'js>(
     source: &rquickjs::String<'js>,
     content_type: &'static str,
     url: &str,
+    declarative_shadow_roots: DeclarativeShadowRoots,
 ) -> Result<Value<'js>> {
     // https://crbug.com/40814739
     let source = String::from_utf16_lossy(&source.to_utf16()?);
@@ -276,6 +289,10 @@ fn parse_string_document<'js>(
                 base_url: Some(base),
                 font_ctx: Some(font_ctx),
                 ua_stylesheets: Vec::new(),
+                allow_declarative_shadow_roots: declarative_shadow_roots
+                    == DeclarativeShadowRoots::Allow,
+                // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+                scripting_enabled: false,
                 ..blitz_dom::DocumentConfig::default()
             },
         );
@@ -313,7 +330,13 @@ pub(super) fn install_document_parse(ctx: &Ctx<'_>) -> Result<()> {
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsehtmlunsafe
 fn parse_html_document<'js>(ctx: Ctx<'js>, source: Value<'js>) -> Result<Value<'js>> {
     let source = source.get::<rquickjs::String>()?;
-    parse_string_document(&ctx, &source, "text/html", "about:blank")
+    parse_string_document(
+        &ctx,
+        &source,
+        "text/html",
+        "about:blank",
+        DeclarativeShadowRoots::Allow,
+    )
 }
 
 fn xhr_parse_document<'js>(
@@ -335,7 +358,13 @@ fn xhr_parse_document<'js>(
             ));
         }
     };
-    parse_string_document(&ctx, &source, content_type, &url)
+    parse_string_document(
+        &ctx,
+        &source,
+        content_type,
+        &url,
+        DeclarativeShadowRoots::Ignore,
+    )
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring

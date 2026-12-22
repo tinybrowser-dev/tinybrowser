@@ -157,7 +157,6 @@ const __tbIsDate = value => __tbProbe(candidate => Date.prototype.getTime.call(c
 const __tbIsRegExp = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(candidate), value);
 const __tbIsMap = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(candidate), value);
 const __tbIsSet = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(Set.prototype, 'size').get.call(candidate), value);
-const __tbIsArrayBuffer = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call(candidate), value);
 const __tbIsDataView = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get.call(candidate), value);
 const __tbTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const __tbIsTypedArray = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'length').get.call(candidate), value);
@@ -446,6 +445,13 @@ const __tbSerialize = (value, transfer, sourcePort) => {
         descriptor = ['blob', blob.type, bytes];
       }
       const index = slot(descriptor);
+      seen.set(input, index);
+      return index;
+    }
+    // https://w3c.github.io/webcrypto/#cryptokey-interface-clone
+    const cryptoKey = host.__tbSerializeCryptoKey?.(input);
+    if (cryptoKey !== undefined) {
+      const index = slot(cryptoKey);
       seen.set(input, index);
       return index;
     }
@@ -747,6 +753,14 @@ const __tbDecode = (payload, ports, local) => {
         });
         break;
       case 'filelist': {
+        break;
+      }
+      // https://w3c.github.io/webcrypto/#cryptokey-interface-clone
+      case 'cryptokey': {
+        const key = host.__tbDeserializeCryptoKey(
+          descriptor[1], descriptor[2], descriptor[3], descriptor[4], descriptor[5]);
+        if (key === undefined) throw __tbCloneFailure();
+        values[index] = key;
         break;
       }
       case 'imagedata': {

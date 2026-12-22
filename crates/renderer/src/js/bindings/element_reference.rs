@@ -2,26 +2,68 @@
 
 use rquickjs::{Array, Ctx, Exception, Function, Object, Result, Symbol, Value};
 
-use crate::documents::ElementReference;
-use crate::dom::tree::{BlitzId, NodeId, attr, shadow_including_parent};
+use crate::documents::{ElementReference, ReferenceKey, ReferenceSource};
+use crate::dom::tree::{BlitzId, NodeId, attr, in_reflection_scope};
 use crate::js::bindings::{
     find_element_by_id, host_node_id, remove_attribute_sync, set_attribute_sync, world_for_node,
     wrap_node,
 };
 use crate::js::world::ElementReferenceCache;
 
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflected-target
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ReflectedReference {
+    pub(crate) document: u32,
+    pub(crate) key: ReferenceKey,
+}
+
+impl ReflectedReference {
+    pub(crate) fn on_element(element: NodeId, content: &str) -> Self {
+        Self::new(element, ReferenceSource::Element, content)
+    }
+
+    pub(crate) fn on_internals(element: NodeId, content: &str) -> Self {
+        Self::new(element, ReferenceSource::Internals, content)
+    }
+
+    fn new(element: NodeId, source: ReferenceSource, content: &str) -> Self {
+        Self {
+            document: element.document,
+            key: ReferenceKey {
+                element: element.node,
+                source,
+                attribute: content.to_owned(),
+            },
+        }
+    }
+
+    fn element(&self) -> NodeId {
+        NodeId {
+            document: self.document,
+            node: self.key.element,
+        }
+    }
+
+    fn content<'a>(&self, base: &'a blitz_dom::BaseDocument) -> Option<&'a str> {
+        match self.key.source {
+            ReferenceSource::Element => attr(base, self.key.element, &self.key.attribute),
+            ReferenceSource::Internals => None,
+        }
+    }
+}
+
 pub(crate) fn get_element_reference<'js>(
     ctx: &Ctx<'js>,
-    element: NodeId,
-    content: &str,
+    reference: &ReflectedReference,
 ) -> Result<Value<'js>> {
+    let element = reference.element();
     let world = world_for_node(ctx, element)?;
     let found = {
         let world = world.borrow();
         let Some(parsed) = world.document(element) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        attr_associated_element(&parsed, element, content)
+        attr_associated_element(&parsed, reference)
     };
     match found {
         Some(node) => wrap_node(ctx, node),
@@ -32,16 +74,16 @@ pub(crate) fn get_element_reference<'js>(
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
 pub(crate) fn get_element_reference_list<'js>(
     ctx: &Ctx<'js>,
-    element: NodeId,
-    content: &str,
+    reference: &ReflectedReference,
 ) -> Result<Value<'js>> {
+    let element = reference.element();
     let world = world_for_node(ctx, element)?;
     let nodes = {
         let world = world.borrow();
         let Some(parsed) = world.document(element) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        attr_associated_elements(&parsed, element, content)
+        attr_associated_elements(&parsed, reference)
     };
     let Some(nodes) = nodes else {
         return Ok(Value::new_null(ctx.clone()));
@@ -52,7 +94,7 @@ pub(crate) fn get_element_reference_list<'js>(
         .handles
         .caches
         .element_reference_cache
-        .get(&(element, content.to_owned()))
+        .get(reference)
         .map(|entry| (entry.nodes.clone(), entry.object.clone()));
     if let Some((contents, object)) = cached
         && contents == nodes
@@ -70,7 +112,7 @@ pub(crate) fn get_element_reference_list<'js>(
         .caches
         .element_reference_cache
         .insert(
-            (element, content.to_owned()),
+            reference.clone(),
             ElementReferenceCache {
                 nodes,
                 object: rquickjs::Persistent::save(ctx, value.clone()),
@@ -81,41 +123,57 @@ pub(crate) fn get_element_reference_list<'js>(
 
 pub(crate) fn set_element_reference<'js>(
     ctx: &Ctx<'js>,
-    element: NodeId,
-    content: &str,
+    reference: &ReflectedReference,
     value: Value<'js>,
 ) -> Result<()> {
     if value.is_null() || value.is_undefined() {
-        return remove_attribute_sync(ctx, element, "", content, false);
+        return remove_reference(ctx, reference);
     }
     let target = element_argument(ctx, &value)?;
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    set_attribute_sync(ctx, element, content, "")?;
-    let world = world_for_node(ctx, element)?;
-    if let Some(mut parsed) = world.borrow().document_mut(element) {
-        parsed
-            .document
-            .set_element_reference(element.node, content, target);
-    }
-    Ok(())
+    store_reference(ctx, reference, ElementReference::Element(target))
 }
 
 pub(crate) fn set_element_reference_list<'js>(
     ctx: &Ctx<'js>,
-    element: NodeId,
-    content: &str,
+    reference: &ReflectedReference,
     value: Value<'js>,
 ) -> Result<()> {
     if value.is_null() || value.is_undefined() {
-        return remove_attribute_sync(ctx, element, "", content, false);
+        return remove_reference(ctx, reference);
     }
     let elements = element_list_argument(ctx, &value)?;
-    set_attribute_sync(ctx, element, content, "")?;
+    store_reference(ctx, reference, ElementReference::Elements(elements))
+}
+
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#set-the-content-attribute
+fn store_reference(
+    ctx: &Ctx<'_>,
+    reference: &ReflectedReference,
+    value: ElementReference,
+) -> Result<()> {
+    let element = reference.element();
+    if reference.key.source == ReferenceSource::Element {
+        set_attribute_sync(ctx, element, &reference.key.attribute, "")?;
+    }
     let world = world_for_node(ctx, element)?;
     if let Some(mut parsed) = world.borrow().document_mut(element) {
         parsed
             .document
-            .set_element_reference_list(element.node, content, elements);
+            .set_element_reference(reference.key.clone(), value);
+    }
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#delete-the-content-attribute
+fn remove_reference(ctx: &Ctx<'_>, reference: &ReflectedReference) -> Result<()> {
+    let element = reference.element();
+    if reference.key.source == ReferenceSource::Element {
+        return remove_attribute_sync(ctx, element, "", &reference.key.attribute, false);
+    }
+    let world = world_for_node(ctx, element)?;
+    if let Some(mut parsed) = world.borrow().document_mut(element) {
+        parsed.document.clear_element_reference(&reference.key);
     }
     Ok(())
 }
@@ -123,75 +181,45 @@ pub(crate) fn set_element_reference_list<'js>(
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
 fn attr_associated_element(
     parsed: &crate::Parsed,
-    element: NodeId,
-    content: &str,
+    reference: &ReflectedReference,
 ) -> Option<NodeId> {
     let base = &parsed.document.base;
+    let element = reference.key.element;
     if let Some(ElementReference::Element(target)) =
-        parsed.document.element_reference(element.node, content)
+        parsed.document.element_reference(&reference.key)
     {
-        return in_reflection_scope(base, element, *target).then_some(*target);
+        return in_reflection_scope(base, reference.element(), *target).then_some(*target);
     }
-    let value = attr(base, element.node, content)?;
-    element_with_id(base, parsed.id, element.node, value)
+    let value = reference.content(base)?;
+    element_with_id(base, parsed.id, element, value)
 }
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
 fn attr_associated_elements(
     parsed: &crate::Parsed,
-    element: NodeId,
-    content: &str,
+    reference: &ReflectedReference,
 ) -> Option<Vec<NodeId>> {
     let base = &parsed.document.base;
+    let element = reference.key.element;
     if let Some(ElementReference::Elements(elements)) =
-        parsed.document.element_reference(element.node, content)
+        parsed.document.element_reference(&reference.key)
     {
         return Some(
             elements
                 .iter()
                 .copied()
-                .filter(|target| in_reflection_scope(base, element, *target))
+                .filter(|target| in_reflection_scope(base, reference.element(), *target))
                 .collect(),
         );
     }
-    let value = attr(base, element.node, content)?;
+    let value = reference.content(base)?;
     Some(
         value
             .split([' ', '\t', '\n', '\u{c}', '\r'])
             .filter(|token| !token.is_empty())
-            .filter_map(|id| element_with_id(base, parsed.id, element.node, id))
+            .filter_map(|id| element_with_id(base, parsed.id, element, id))
             .collect(),
     )
-}
-
-// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-fn in_reflection_scope(base: &blitz_dom::BaseDocument, element: NodeId, candidate: NodeId) -> bool {
-    if element.document != candidate.document {
-        return false;
-    }
-    let mut ancestor = shadow_including_parent(base, element.node);
-    while let Some(id) = ancestor {
-        if is_inclusive_descendant(base, id, candidate.node) {
-            return true;
-        }
-        ancestor = shadow_including_parent(base, id);
-    }
-    false
-}
-
-fn is_inclusive_descendant(
-    base: &blitz_dom::BaseDocument,
-    ancestor: BlitzId,
-    node: BlitzId,
-) -> bool {
-    let mut current = Some(node);
-    while let Some(id) = current {
-        if id == ancestor {
-            return true;
-        }
-        current = base.get_node(id).and_then(|node| node.parent);
-    }
-    false
 }
 
 // https://dom.spec.whatwg.org/#concept-id

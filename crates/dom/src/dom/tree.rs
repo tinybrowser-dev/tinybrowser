@@ -58,6 +58,46 @@ pub fn shadow_including_parent(
     shadow_root_host(base, id)
 }
 
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
+#[must_use]
+pub fn in_reflection_scope(
+    base: &blitz_dom::BaseDocument,
+    element: NodeId,
+    candidate: NodeId,
+) -> bool {
+    if element.document != candidate.document {
+        return false;
+    }
+    let mut ancestor = shadow_including_parent(base, element.node);
+    while let Some(id) = ancestor {
+        if is_inclusive_descendant(base, id, candidate.node) {
+            return true;
+        }
+        ancestor = shadow_including_parent(base, id);
+    }
+    false
+}
+
+fn is_inclusive_descendant(
+    base: &blitz_dom::BaseDocument,
+    ancestor: BlitzId,
+    node: BlitzId,
+) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if id == ancestor {
+            return true;
+        }
+        current = base.get_node(id).and_then(|node| node.parent);
+    }
+    false
+}
+
+// https://dom.spec.whatwg.org/#concept-element-shadow-root
+pub fn shadow_root(base: &blitz_dom::BaseDocument, host: BlitzNodeId) -> Option<BlitzNodeId> {
+    base.get_node(host)?.element_data()?.shadow_root
+}
+
 // https://dom.spec.whatwg.org/#concept-shadow-root
 pub fn shadow_root_host(base: &blitz_dom::BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId> {
     match &base.get_node(id)?.data {

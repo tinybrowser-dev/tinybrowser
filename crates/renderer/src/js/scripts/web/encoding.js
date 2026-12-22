@@ -12,6 +12,44 @@ const __tbToLatin1 = bytes => {
   }
   return __tbArray.join(parts, '');
 };
+const __tbBufferDetached = __tbGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
+const __tbDataViewByteOffset = __tbGetOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
+const __tbDataViewByteLength = __tbGetOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
+// https://webidl.spec.whatwg.org/#es-buffer-source-types
+const __tbIsArrayBuffer = value => {
+  try {
+    __tbApply(__tbIDLBufferLength, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const __tbIsBufferSource = value => __tbIsArrayBufferView(value) || __tbIsArrayBuffer(value);
+const __tbBufferSource = value => {
+  if (__tbIsArrayBufferView(value)) return __tbIDLBufferSource(value, false);
+  __tbApply(__tbIDLBufferLength, value, []);
+  if (__tbApply(__tbIDLResizable, value, [])) {
+    throw new TypeError('resizable buffers are not allowed');
+  }
+  return value;
+};
+// https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy
+const __tbBufferSourceBytes = source => {
+  let buffer = source;
+  let read;
+  if (__tbIsArrayBufferView(source)) {
+    const typed = __tbApply(__tbIDLTypedArrayTag, source, []) !== undefined;
+    buffer = __tbApply(typed ? __tbIDLTypedArrayBuffer : __tbIDLDataViewBuffer, source, []);
+    read = typed
+      ? [__tbIDLTypedArrayByteOffset, __tbIDLTypedArrayByteLength]
+      : [__tbDataViewByteOffset, __tbDataViewByteLength];
+  }
+  if (__tbApply(__tbBufferDetached, buffer, [])) return new __tbUint8Array(0);
+  if (read === undefined) return new __tbUint8Array(new __tbUint8Array(buffer));
+  return new __tbUint8Array(new __tbUint8Array(
+    buffer, __tbApply(read[0], source, []), __tbApply(read[1], source, []),
+  ));
+};
 const __tbUtf8Encode = value => host.__tbUtf8Encode(__tbIDLString(value));
 const __tbEncoding = label => {
   const name = host.__tbEncodingName(String(label));

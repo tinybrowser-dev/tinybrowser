@@ -1,6 +1,6 @@
 use super::{throw_dom, throw_dom_error, world, world_for_node, wrap_new_document};
 
-use crate::dom::adoption::{adopt_across_store, import_snapshot, materialize_import};
+use crate::dom::adoption::{ShadowRoots, adopt_across_store, import_snapshot, materialize_import};
 use crate::dom::tree::NodeId;
 
 use crate::dom::adoption::CloneDepth;
@@ -157,21 +157,17 @@ fn adopted_children(ctx: &Ctx<'_>, id: NodeId) -> Result<Vec<NodeId>> {
     let Some(node) = parsed.document.base.get_node(id.node) else {
         return Ok(Vec::new());
     };
-    if let Some(element) = node.data.downcast_element()
-        && crate::dom::tree::is_template_tag(&element.name)
-        && let Some(fragment) = element.template_contents
-    {
-        return Ok(crate::dom::tree::child_ids(
-            &parsed.document.base,
-            id.document,
-            fragment,
-        ));
-    }
-    Ok(crate::dom::tree::child_ids(
-        &parsed.document.base,
-        id.document,
-        id.node,
-    ))
+    let base = &parsed.document.base;
+    let container = crate::dom::tree::template_contents(base, id.node).unwrap_or(node.id);
+    let mut children = crate::dom::tree::child_ids(base, id.document, container);
+    // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
+    children.extend(
+        crate::dom::tree::shadow_root(base, id.node).map(|shadow| NodeId {
+            document: id.document,
+            node: shadow,
+        }),
+    );
+    Ok(children)
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes
@@ -249,6 +245,7 @@ pub(crate) fn clone_document<'js>(
                                 node: *kid,
                             },
                             CloneDepth::Deep,
+                            ShadowRoots::Clonable,
                         )
                     })
                     .collect::<Vec<_>>()

@@ -756,7 +756,13 @@ fn activation_behavior(world: &World, node: NodeId) -> Option<(Activation, Optio
                 }
             }
         }
-        "a" | "area" if attr(base, node.node, "href").is_some() => Activation::Link,
+        // https://html.spec.whatwg.org/multipage/links.html#links-created-by-a-and-area-elements — editable links are unspecified; Chromium's IsLiveLink does not follow them.
+        "a" | "area"
+            if attr(base, node.node, "href").is_some()
+                && !crate::dom::accessibility::is_editing_host(base, node.node) =>
+        {
+            Activation::Link
+        }
         // https://html.spec.whatwg.org/multipage/forms.html#the-label-element:activation-behavior
         "label" => Activation::Label,
         "summary" => Activation::Summary,
@@ -931,6 +937,7 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
             opener,
             payload: &payload,
             referrer_policy,
+            form: None,
         },
     );
     Ok(())

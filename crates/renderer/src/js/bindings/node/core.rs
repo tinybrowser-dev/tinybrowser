@@ -8,7 +8,7 @@ use super::super::{
     string_value, throw_dom, throw_dom_error, valid_attribute_local_name, with_node_data, world,
     world_for_node, wrap_node,
 };
-use crate::dom::adoption::{clone_within_document, materialize_import};
+use crate::dom::adoption::{ShadowRoots, clone_within_document, materialize_import};
 
 use blitz_dom::NodeData;
 
@@ -650,16 +650,11 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
         let iframes = replace_all_with_node(&mut parsed, parent, node);
-        let controls = crate::dom::forms::descendant_controls(
-            &parsed.document.base,
-            parent.document,
-            parent.node,
-        );
+        let added = child_ids(&parsed.document.base, parent.document, parent.node);
         drop(parsed);
         world.destroy_child_navigables(&iframes);
         drop(world);
-        fixup_controls_on_insert(&ctx, parent.document, &controls)?;
-        schedule_mutation_delivery(&ctx)
+        apply_inserted(&ctx, parent, &added, true)
     }
 
     // https://dom.spec.whatwg.org/#dom-parentnode-movebefore
@@ -864,8 +859,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
             let moved = replace_parsed(&mut parsed, parent, target, replacement);
             drop(parsed);
             drop(world);
-            fixup_controls_on_insert(&ctx, target.document, &moved)?;
-            return schedule_mutation_delivery(&ctx);
+            return apply_inserted(&ctx, parent, &moved, true);
         }
         let reference = viable_next.map(|node| NodeId {
             document: parent.document,
@@ -901,7 +895,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
 }
 
 // https://dom.spec.whatwg.org/#concept-node-remove
-pub(super) fn remove_tree_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+pub(in crate::js::bindings) fn remove_tree_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     notify_node_iterator_pre_remove(ctx, node)?;
     let owner = world_for_node(ctx, node)?;
     let world = owner.borrow();
@@ -1631,6 +1625,7 @@ impl JsNode {
                         &parsed.document,
                         self.handle.get().0,
                         depth,
+                        ShadowRoots::Clonable,
                     )
                 })
                 .ok_or_else(|| Exception::throw_type(&ctx, "stale node"))?;
@@ -1728,32 +1723,7 @@ impl JsNode {
         node: NodeReference,
         child: NodeReference,
     ) -> Result<Value<'js>> {
-        // https://dom.spec.whatwg.org/#concept-node-adopt
-        let parent = self.handle.get().0;
-        // https://dom.spec.whatwg.org/#concept-node-replace
-        let exclude = child.tree().map(|id| id.node);
-        let (node, _) = insertion_excluding(&ctx, parent, node, Some(child), exclude)?;
-        let Some(child) = child.tree() else {
-            return Err(throw_dom(
-                &ctx,
-                "NotFoundError",
-                "attributes have no parent",
-            ));
-        };
-        let replacement = replace_target(&ctx, parent, node)?;
-        notify_node_iterator_pre_remove(&ctx, child)?;
-        let moved = {
-            let world = world(&ctx)?;
-            let world = world.borrow();
-            let Some(mut parsed) = world.document_mut(parent) else {
-                return Err(Exception::throw_type(&ctx, "no document"));
-            };
-            replace_parsed(&mut parsed, parent, child, replacement)
-        };
-        fixup_focus_after_removal(&ctx, child)?;
-        fixup_controls_on_insert(&ctx, parent.document, &moved)?;
-        run_html_insertion_steps(&ctx, parent, &moved)?;
-        schedule_mutation_delivery(&ctx)?;
+        let child = replace_tree_node(&ctx, self.handle.get().0, node, child)?;
         wrap_node(&ctx, child)
     }
 
@@ -2255,13 +2225,18 @@ pub(super) fn note_connected_move(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
 }
 
 // https://dom.spec.whatwg.org/#concept-create-element
-pub(super) fn upgrade_parsed_tree(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+pub(super) fn upgrade_parsed_trees(ctx: &Ctx<'_>, roots: &[NodeId]) -> Result<()> {
+    if !crate::js::reactions::any_defined(ctx)? {
+        return Ok(());
+    }
     let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbUpgradeParsedTree")
     else {
         return Ok(());
     };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
+    for root in roots {
+        hook.call::<_, ()>((wrap_node(ctx, *root)?,))?;
+    }
+    Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
@@ -2319,7 +2294,35 @@ pub(in crate::js::bindings) fn insert_tree_node(
     insert_tree_node_inner(ctx, parent, node, reference, true)
 }
 
-pub(super) fn apply_inserted(
+// https://dom.spec.whatwg.org/#concept-node-replace
+pub(in crate::js::bindings) fn replace_tree_node(
+    ctx: &Ctx<'_>,
+    parent: NodeId,
+    node: NodeReference,
+    child: NodeReference,
+) -> Result<NodeId> {
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    let exclude = child.tree().map(|id| id.node);
+    let (node, _) = insertion_excluding(ctx, parent, node, Some(child), exclude)?;
+    let Some(child) = child.tree() else {
+        return Err(throw_dom(ctx, "NotFoundError", "attributes have no parent"));
+    };
+    let replacement = replace_target(ctx, parent, node)?;
+    notify_node_iterator_pre_remove(ctx, child)?;
+    let moved = {
+        let world = world(ctx)?;
+        let world = world.borrow();
+        let Some(mut parsed) = world.document_mut(parent) else {
+            return Err(Exception::throw_type(ctx, "no document"));
+        };
+        replace_parsed(&mut parsed, parent, child, replacement)
+    };
+    fixup_focus_after_removal(ctx, child)?;
+    apply_inserted(ctx, parent, &moved, true)?;
+    Ok(child)
+}
+
+pub(in crate::js::bindings) fn apply_inserted(
     ctx: &Ctx<'_>,
     parent: NodeId,
     moved: &[NodeId],
@@ -2433,6 +2436,17 @@ fn note_inserted_creators(ctx: &Ctx<'_>, inserted: &[NodeId]) {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
+// https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
+pub(super) fn perform_select_update(ctx: &Ctx<'_>, connected: NodeId) -> Result<()> {
+    let owner = world_for_node(ctx, connected)?;
+    let world = owner.borrow();
+    if let Some(mut parsed) = world.document_mut(connected) {
+        crate::dom::forms::select_descendant_connected(&mut parsed, connected.node);
+    }
+    Ok(())
+}
+
 // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:html-element-insertion-steps
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
 // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:css-element-children-changed-steps
@@ -2480,6 +2494,7 @@ pub(super) fn run_html_insertion_steps(
             InsertionStep::Base(id) => {
                 world(ctx)?.borrow_mut().apply_base_element(id);
             }
+            InsertionStep::SelectDescendant(id) => perform_select_update(ctx, id)?,
         }
     }
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes — clears nonce content attribute on browsing-context connection regardless of CSP header, matching Chromium and WPT

@@ -557,13 +557,15 @@ impl WorkerDirectory {
 
     // https://bellard.org/quickjs/quickjs.html
     fn thread_runtime(self: &Arc<Self>, js_runtime: JsRuntimeHandle) -> FrameRuntime {
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
         FrameRuntime {
             common: Arc::clone(&self.runtime),
             engine_id: 0,
             emulation: Rc::default(),
             page_state: Rc::default(),
             js_runtime,
-            documents: Rc::new(RefCell::new(crate::documents::DocumentStore::default())),
+            wrappers: crate::js::node_wrappers::NodeWrappers::new(&documents),
+            documents,
             registry: Rc::new(RefCell::new(crate::js::RealmRegistry::default())),
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),

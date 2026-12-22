@@ -2,6 +2,7 @@ fetch.js
 encoding.js
 webassembly.js
 streams.js
+compression.js
 file.js
 offscreen_canvas.js
 xhr.js
@@ -16,6 +17,7 @@ indexeddb.js
 crypto.js
 history.js
 form_data.js
+element_internals.js
 input.js
 fonts.js
 canvas_filter.js

@@ -1,7 +1,9 @@
 timers.js
 animation_frames.js
 url.js
+url_pattern.js
 dom.js
+style_declaration.js
 cssom.js
 svg.js
 tree_walker.js

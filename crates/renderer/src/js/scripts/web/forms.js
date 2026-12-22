@@ -62,6 +62,7 @@
   });
 
   const validityStates = host.slots();
+  const customControls = host.slots('tinybrowser.custom-control');
 
   const VALUE_MODE_TYPES = new Set([
     'text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month',
@@ -92,7 +93,8 @@
       case 'BUTTON':
         return element.type !== 'submit';
       default:
-        return true;
+        // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#barred-from-constraint-validation
+        return !host.__tbIsFormAssociated(element) || element.hasAttribute('readonly');
     }
   };
 
@@ -295,7 +297,12 @@
     customError: element => host.__tbCustomValidity(element) !== '',
   };
 
-  const isValid = element => !Object.values(FLAGS).some(check => check(element));
+  const suffersFrom = (element, flag) => {
+    const control = customControls.get(element);
+    return control === undefined ? FLAGS[flag](element) : control.flags !== null && control.flags.has(flag);
+  };
+
+  const isValid = element => !Object.keys(FLAGS).some(flag => suffersFrom(element, flag));
 
   class ValidityState {
     constructor() {
@@ -309,9 +316,7 @@
     value: ValidityState, writable: true, enumerable: false, configurable: true,
   });
 
-  const validityOf = element => {
-    let state = validityStates.get(element);
-    if (state !== undefined) return state;
+  const createValidity = element => {
     const descriptors = {};
     const names = [
       'valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
@@ -322,15 +327,17 @@
       descriptors[name] = {
         get() {
           if (name === 'valid') return isValid(element);
-          const check = FLAGS[name];
-          return check === undefined ? false : check(element);
+          return suffersFrom(element, name);
         },
         enumerable: true,
         configurable: true,
       };
     }
-    state = Object.create(ValidityState.prototype, descriptors);
-    validityStates.set(element, state);
+    return Object.create(ValidityState.prototype, descriptors);
+  };
+  const validityOf = element => {
+    let state = validityStates.get(element);
+    if (state === undefined) validityStates.set(element, state = createValidity(element));
     return state;
   };
 
@@ -343,6 +350,13 @@
 
   const fireInvalid = element => {
     element.dispatchEvent(new Event('invalid', { bubbles: false, cancelable: true }));
+  };
+
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#check-validity-steps
+  const checkValidity = element => {
+    if (barredFromValidation(element) || isValid(element)) return true;
+    fireInvalid(element);
+    return false;
   };
 
   const validationMember = {
@@ -362,21 +376,13 @@
       configurable: true,
     },
     checkValidity: {
-      value: function() {
-        if (barredFromValidation(this) || isValid(this)) return true;
-        fireInvalid(this);
-        return false;
-      },
+      value: function() { return checkValidity(this); },
       writable: true,
       enumerable: true,
       configurable: true,
     },
     reportValidity: {
-      value: function() {
-        if (barredFromValidation(this) || isValid(this)) return true;
-        fireInvalid(this);
-        return false;
-      },
+      value: function() { return checkValidity(this); },
       writable: true,
       enumerable: true,
       configurable: true,
@@ -826,8 +832,7 @@
   const formValidation = form => {
     let valid = true;
     for (const control of listedElements(form)) {
-      if (typeof control.checkValidity !== 'function') continue;
-      if (!control.checkValidity()) valid = false;
+      if (!checkValidity(control)) valid = false;
     }
     return valid;
   };
@@ -874,6 +879,7 @@
         cancelable: true,
       });
       if (!host.__tbFireSubmitEvent(form, event)) return;
+      host.__tbCancelPlannedNavigation(form);
       runSubmission(form, submitter);
     } finally {
       formsFiringSubmission.delete(form);
@@ -1274,12 +1280,6 @@
       },
     });
   }
-  const nativeFormReset = globalThis.HTMLFormElement.prototype.reset;
-  // https://html.spec.whatwg.org/multipage/input.html#reset-button-state-(type=reset
-  Object.defineProperty(host, '__tbResetForm', {
-    value: form => nativeFormReset.call(form),
-    writable: false, enumerable: false, configurable: false,
-  });
 
   // https://html.spec.whatwg.org/multipage/form-elements.html#dom-progress-position
   if (globalThis.HTMLProgressElement) {
@@ -1320,8 +1320,7 @@
           let collection = fieldSetElements.get(this);
           if (collection === undefined) {
             collection = collectionOf(
-              () => Array.from(this.querySelectorAll(LISTED))
-                .filter(element => !(element.tagName === 'INPUT' && element.type === 'image')),
+              () => host.__tbFieldSetElements(this),
               HTMLCollectionInterface.prototype, false,
             );
             fieldSetElements.set(this, collection);
@@ -1337,7 +1336,7 @@
   const isLabelable = element => {
     const tag = element.tagName;
     if (tag === 'INPUT') return element.type !== 'hidden';
-    return LABELABLE.has(tag);
+    return LABELABLE.has(tag) || host.__tbIsFormAssociated(element);
   };
 
   // https://html.spec.whatwg.org/multipage/forms.html#dom-label-htmlfor
@@ -1361,7 +1360,7 @@
         }
         return element !== null && isLabelable(element) ? element : null;
       }
-      for (const descendant of this.querySelectorAll('button, input, meter, output, progress, select, textarea')) {
+      for (const descendant of this.querySelectorAll('*')) {
         if (isLabelable(descendant)) return descendant;
       }
       return null;
@@ -1373,26 +1372,24 @@
   Object.defineProperty(globalThis.HTMLLabelElement.prototype, 'form', {
     get() {
       const control = this.control;
-      return control ? control.form : null;
+      return control ? host.__tbFormOwner(control) : null;
     },
     configurable: true,
   });
 
   // https://html.spec.whatwg.org/multipage/forms.html#dom-labels
   const labelLists = new WeakMap();
+  const createLabels = element => collectionOf(() => {
+    if (!isLabelable(element)) return [];
+    const root = element.getRootNode ? element.getRootNode() : element.ownerDocument;
+    const labels = Array.from(root.querySelectorAll('label'));
+    if (root.nodeType === 1 && root.tagName === 'LABEL') labels.unshift(root);
+    return labels.filter(label => label.control === element);
+  }, collectionInterface('NodeList').prototype, false);
   const labelsOf = element => {
     if (!isLabelable(element)) return null;
     let list = labelLists.get(element);
-    if (list === undefined) {
-      list = collectionOf(() => {
-        if (!isLabelable(element)) return [];
-        const root = element.getRootNode ? element.getRootNode() : element.ownerDocument;
-        const labels = Array.from(root.querySelectorAll('label'));
-        if (root.nodeType === 1 && root.tagName === 'LABEL') labels.unshift(root);
-        return labels.filter(label => label.control === element);
-      }, collectionInterface('NodeList').prototype, false);
-      labelLists.set(element, list);
-    }
+    if (list === undefined) labelLists.set(element, list = createLabels(element));
     return list;
   };
   for (const name of [
@@ -1407,14 +1404,8 @@
     });
   }
 
-  const LISTED = 'button, fieldset, input, object, output, select, textarea';
-
-  // https://html.spec.whatwg.org/multipage/forms.html#category-listed
-  const listedElements = form =>
-    Array.from(form.ownerDocument.querySelectorAll(LISTED))
-      .filter(element => element.form === form)
-      // https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
-      .filter(element => !(element.tagName === 'INPUT' && element.type === 'image'));
+  // https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
+  const listedElements = form => host.__tbFormElements(form);
 
   // https://html.spec.whatwg.org/multipage/forms.html#htmlformcontrolscollection
   const collectionInterface = name => {
@@ -1524,6 +1515,10 @@
   host.__tbFormRadioNodeList = (form, name) => collectionOf(
     () => formNamedMatches(form, name), RadioNodeListInterface.prototype, true,
   );
+
+  host.__tbFormControls = {
+    willValidate: element => !barredFromValidation(element), checkValidity, createValidity, createLabels,
+  };
 
   // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-forms
 

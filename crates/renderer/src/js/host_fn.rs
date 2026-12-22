@@ -21,6 +21,11 @@ pub(crate) fn finish<'js, T: IntoJs<'js>>(value: T, ctx: &Ctx<'js>) -> Result<Va
 }
 
 macro_rules! host_fn {
+    ($wrapper:ident = $handler:ident () -> $ret:ty) => {
+        fn $wrapper<'js>(params: rquickjs::function::Params<'_, 'js>) -> rquickjs::Result<rquickjs::Value<'js>> {
+            crate::js::host_fn::finish($handler(), params.ctx())
+        }
+    };
     ($wrapper:ident = $handler:ident (ctx $(,)?) -> try $ret:ty) => {
         fn $wrapper<'js>(params: rquickjs::function::Params<'_, 'js>) -> rquickjs::Result<rquickjs::Value<'js>> {
             let ctx = params.ctx().clone();

@@ -8,7 +8,7 @@ use super::super::{
     throw_dom_error, valid_attribute_local_name, valid_element_local_name, validate_and_extract,
     with_node_data, world, world_for_node, wrap_new_document_in_world, wrap_node,
 };
-use crate::dom::adoption::{ImportSnapshot, import_snapshot, materialize_import};
+use crate::dom::adoption::{ImportSnapshot, ShadowRoots, import_snapshot, materialize_import};
 use rquickjs::function::Rest;
 
 use std::cell::RefCell;
@@ -24,7 +24,7 @@ use crate::js::world::World;
 
 use crate::dom::insertion::{
     InsertionStep, collect_html_insertion_steps, collect_nonce_elements, insert_parsed,
-    place_journaled, replace_parsed,
+    place_journaled, replace_all_journaled, replace_parsed,
 };
 use crate::dom::tree::{
     BlitzId, NodeId, Sibling, html_namespace, is_connected, is_html_element, qualified_name,
@@ -595,10 +595,38 @@ impl<'js> shadow_root_generated::ShadowRoot<'js> for JsNode {
 
     // https://dom.spec.whatwg.org/#dom-shadowroot-mode
     fn get_mode(&self, ctx: &Ctx<'js>) -> Result<shadow_root_generated::ShadowRootMode> {
-        Ok(match self.mode(ctx)?.as_str() {
-            "closed" => shadow_root_generated::ShadowRootMode::Closed,
-            _ => shadow_root_generated::ShadowRootMode::Open,
+        Ok(if self.shadow_root_init(ctx)?.closed {
+            shadow_root_generated::ShadowRootMode::Closed
+        } else {
+            shadow_root_generated::ShadowRootMode::Open
         })
+    }
+
+    // https://dom.spec.whatwg.org/#dom-shadowroot-delegatesfocus
+    fn get_delegates_focus(&self, ctx: &Ctx<'js>) -> Result<bool> {
+        Ok(self.shadow_root_init(ctx)?.delegates_focus)
+    }
+
+    // https://dom.spec.whatwg.org/#dom-shadowroot-serializable
+    fn get_serializable(&self, ctx: &Ctx<'js>) -> Result<bool> {
+        Ok(self.shadow_root_init(ctx)?.serializable)
+    }
+
+    // https://dom.spec.whatwg.org/#dom-shadowroot-slotassignment
+    fn get_slot_assignment(
+        &self,
+        ctx: &Ctx<'js>,
+    ) -> Result<shadow_root_generated::SlotAssignmentMode> {
+        Ok(if self.shadow_root_init(ctx)?.manual_slot_assignment {
+            shadow_root_generated::SlotAssignmentMode::Manual
+        } else {
+            shadow_root_generated::SlotAssignmentMode::Named
+        })
+    }
+
+    // https://dom.spec.whatwg.org/#dom-shadowroot-clonable
+    fn get_clonable(&self, ctx: &Ctx<'js>) -> Result<bool> {
+        Ok(self.shadow_root_init(ctx)?.clonable)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-innerhtml
@@ -656,6 +684,7 @@ impl<'js> html_template_element_generated::HTMLTemplateElement<'js> for JsNode {
                 &parsed.document,
                 self.handle.get().0.document,
                 children.iter().copied(),
+                ShadowRoots::All,
             );
             (snapshots, children)
         };
@@ -1088,7 +1117,12 @@ impl JsNode {
             .store()
             .get(source_id.document)
             .and_then(|parsed| {
-                crate::dom::adoption::import_snapshot(&parsed.document, source_id, depth)
+                crate::dom::adoption::import_snapshot(
+                    &parsed.document,
+                    source_id,
+                    depth,
+                    ShadowRoots::Clonable,
+                )
             })
             .ok_or_else(|| Exception::throw_type(&ctx, "stale node"))?;
         let world = world_rc.borrow();
@@ -1176,7 +1210,8 @@ impl JsNode {
                     "document.write buffered more markup than the parser can hold",
                 ),
             }
-        })
+        })?;
+        schedule_mutation_delivery(&ctx)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-writeln
@@ -1215,7 +1250,8 @@ impl JsNode {
                     "document.write buffered more markup than the parser can hold",
                 ),
             }
-        })
+        })?;
+        schedule_mutation_delivery(&ctx)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-close
@@ -1527,41 +1563,55 @@ impl JsNode {
         ctx: Ctx<'js>,
         init: super::element::element_generated::ShadowRootInit,
     ) -> Result<Value<'js>> {
-        let closed = matches!(
-            init.mode,
-            super::element::element_generated::ShadowRootMode::Closed
-        );
+        let init = blitz_dom::ShadowRootInit {
+            closed: matches!(
+                init.mode,
+                super::element::element_generated::ShadowRootMode::Closed
+            ),
+            delegates_focus: init.delegates_focus,
+            serializable: init.serializable,
+            clonable: init.clonable,
+            manual_slot_assignment: matches!(
+                init.slot_assignment,
+                super::element::element_generated::SlotAssignmentMode::Manual
+            ),
+            declarative: false,
+        };
         let id = self.handle.get().0;
-        let world_rc = world(&ctx)?;
+        let owner = world(&ctx)?;
+        let world = owner.borrow();
         let shadow = {
-            let world = world_rc.borrow();
             let Some(mut parsed) = world.document_mut(id) else {
                 return Err(Exception::throw_type(&ctx, "stale node"));
             };
-            let eligible = parsed
-                .document
-                .base
-                .get_node(id.node)
-                .and_then(|node| node.element_data())
-                .is_some_and(|element| {
-                    element.name.ns == html_namespace()
-                        && valid_shadow_host(element.name.local.as_ref())
-                        && element.shadow_root.is_none()
-                });
-            if !eligible {
-                // https://dom.spec.whatwg.org/#dom-element-attachshadow
+            let base = &mut parsed.document.base;
+            let element = base.get_node(id.node).and_then(|node| node.element_data());
+            let valid_host =
+                element.is_some_and(|element| blitz_dom::is_valid_shadow_host(&element.name));
+            let current = element.and_then(|element| element.shadow_root);
+            // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
+            if !valid_host || !current.is_none_or(|shadow| claim_declarative(base, shadow, init)) {
                 return Err(throw_dom(
                     &ctx,
                     "NotSupportedError",
                     "element cannot host a shadow root",
                 ));
             }
-            parsed
-                .document
-                .base
-                .mutate()
-                .attach_shadow_root(id.node, closed)
+            match current {
+                Some(shadow) => {
+                    let shadow_id = NodeId {
+                        document: id.document,
+                        node: shadow,
+                    };
+                    let iframes = replace_all_journaled(&mut parsed, shadow_id, Vec::new());
+                    drop(parsed);
+                    world.destroy_child_navigables(&iframes);
+                    shadow
+                }
+                None => base.mutate().attach_shadow_root(id.node, init),
+            }
         };
+        drop(world);
         wrap_node(
             &ctx,
             NodeId {
@@ -1582,7 +1632,7 @@ impl JsNode {
             let shadow = element.shadow_root?;
             let closed = matches!(
                 parsed.document.base.get_node(shadow).map(|node| &node.data),
-                Some(NodeData::ShadowRoot { closed: true, .. })
+                Some(NodeData::ShadowRoot { init, .. }) if init.closed
             );
             if closed { None } else { Some(shadow) }
         });
@@ -1617,17 +1667,12 @@ impl JsNode {
         )
     }
 
-    // https://dom.spec.whatwg.org/#dom-shadowroot-mode
-    pub(super) fn mode(&self, ctx: &Ctx<'_>) -> Result<String> {
-        let id = self.handle.get().0;
-        let mode = with_node_data(ctx, id, |data| match data {
-            Some(NodeData::ShadowRoot { closed, .. }) => {
-                Some(if *closed { "closed" } else { "open" })
-            }
+    fn shadow_root_init(&self, ctx: &Ctx<'_>) -> Result<blitz_dom::ShadowRootInit> {
+        with_node_data(ctx, self.handle.get().0, |data| match data {
+            Some(NodeData::ShadowRoot { init, .. }) => Some(*init),
             _ => None,
-        })?;
-        mode.map(str::to_owned)
-            .ok_or_else(|| Exception::throw_type(ctx, "not a shadow root"))
+        })?
+        .ok_or_else(|| Exception::throw_type(ctx, "not a shadow root"))
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
@@ -2028,8 +2073,15 @@ pub(in crate::js::bindings) fn fragment_base_url(
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#scripting-flag
-pub(in crate::js::bindings) fn fragment_scripting_enabled(ctx: &Ctx<'_>) -> bool {
-    world(ctx).is_ok_and(|world| !world.borrow().scripting_disabled())
+pub(in crate::js::bindings) fn fragment_scripting_enabled(ctx: &Ctx<'_>, context: NodeId) -> bool {
+    world(ctx).is_ok_and(|world| world.borrow().scripting_enabled_in(context.document_id()))
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-parsing-algorithm
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::js::bindings) enum DeclarativeShadowRoots {
+    Allow,
+    Ignore,
 }
 
 pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
@@ -2038,6 +2090,7 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
     base_url: &str,
     font_ctx: parley::FontContext,
     scripting_enabled: bool,
+    declarative_shadow_roots: DeclarativeShadowRoots,
 ) -> Vec<ImportSnapshot> {
     // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-parsing-algorithm
     let context_name = fragment_context_name(context);
@@ -2046,6 +2099,7 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
         font_ctx: Some(font_ctx),
         ua_stylesheets: Vec::new(),
         scripting_enabled,
+        allow_declarative_shadow_roots: declarative_shadow_roots == DeclarativeShadowRoots::Allow,
         ..blitz_dom::DocumentConfig::default()
     });
     let context_id = {
@@ -2089,6 +2143,7 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
                     node: child,
                 },
                 CloneDepth::Deep,
+                ShadowRoots::All,
             )
         })
         .collect()
@@ -2251,6 +2306,7 @@ pub(super) fn register_inserted_iframes(ctx: &Ctx<'_>, inserted: &[NodeId]) -> R
             InsertionStep::Base(id) => {
                 world(ctx)?.borrow_mut().apply_base_element(id);
             }
+            InsertionStep::SelectDescendant(id) => super::core::perform_select_update(ctx, id)?,
             InsertionStep::Script(_) | InsertionStep::Meta(_) => {}
         }
     }
@@ -2687,82 +2743,22 @@ impl JsNode {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#valid-shadow-host-name
-// https://html.spec.whatwg.org/multipage/custom-elements.html#valid-custom-element-name
-fn valid_shadow_host(local: &str) -> bool {
-    matches!(
-        local,
-        "article"
-            | "aside"
-            | "blockquote"
-            | "body"
-            | "div"
-            | "footer"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "header"
-            | "main"
-            | "nav"
-            | "p"
-            | "section"
-            | "span"
-            | "search"
-    ) || valid_custom_element_name(local)
-}
-
-// https://html.spec.whatwg.org/multipage/custom-elements.html#prod-pcenchar
-fn is_pcen_char(ch: char) -> bool {
-    matches!(ch, '-' | '.' | '0'..='9' | '_' | 'a'..='z' | '\u{00B7}')
-        || ('\u{00C0}'..='\u{00D6}').contains(&ch)
-        || ('\u{00D8}'..='\u{00F6}').contains(&ch)
-        || ('\u{00F8}'..='\u{037D}').contains(&ch)
-        || ('\u{037F}'..='\u{1FFF}').contains(&ch)
-        || ('\u{200C}'..='\u{200D}').contains(&ch)
-        || ('\u{203F}'..='\u{2040}').contains(&ch)
-        || ('\u{2070}'..='\u{218F}').contains(&ch)
-        || ('\u{2C00}'..='\u{2FEF}').contains(&ch)
-        || ('\u{3001}'..='\u{D7FF}').contains(&ch)
-        || ('\u{F900}'..='\u{FDCF}').contains(&ch)
-        || ('\u{FDF0}'..='\u{FFFD}').contains(&ch)
-        || ('\u{10000}'..='\u{EFFFF}').contains(&ch)
-}
-
-fn valid_custom_element_name(local: &str) -> bool {
-    const FORBIDDEN: &[&str] = &[
-        "annotation-xml",
-        "color-profile",
-        "font-face",
-        "font-face-src",
-        "font-face-uri",
-        "font-face-format",
-        "font-face-name",
-        "missing-glyph",
-    ];
-    if FORBIDDEN.contains(&local) {
-        return false;
-    }
-    // https://html.spec.whatwg.org/multipage/custom-elements.html#valid-custom-element-name
-    let mut chars = local.chars();
-    let Some(first) = chars.next() else {
+// https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
+fn claim_declarative(
+    base: &mut blitz_dom::BaseDocument,
+    shadow: BlitzId,
+    requested: blitz_dom::ShadowRootInit,
+) -> bool {
+    let Some(NodeData::ShadowRoot { init, .. }) =
+        base.get_node_mut(shadow).map(|node| &mut node.data)
+    else {
         return false;
     };
-    if !first.is_ascii_lowercase() {
+    if !init.declarative || init.closed != requested.closed {
         return false;
     }
-    let mut hyphen = false;
-    for ch in chars {
-        if ch == '-' {
-            hyphen = true;
-        }
-        if !is_pcen_char(ch) {
-            return false;
-        }
-    }
-    hyphen
+    init.declarative = false;
+    true
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-innerhtml

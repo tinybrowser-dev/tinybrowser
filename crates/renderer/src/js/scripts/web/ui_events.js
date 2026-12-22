@@ -306,6 +306,11 @@ globalThis.KeyboardEvent = class KeyboardEvent extends UIEvent {
 Object.defineProperty(globalThis.KeyboardEvent.prototype, Symbol.toStringTag, { value: 'KeyboardEvent', writable: false, enumerable: false, configurable: true });
 
 const __tbInputEventData = host.slots('tinybrowser.inputevent.data');
+const __tbStaticRange = globalThis.StaticRange;
+const __tbStaticRangeArgument = value => {
+  if (!(value instanceof __tbStaticRange)) throw new TypeError("value is not of type 'StaticRange'");
+  return value;
+};
 globalThis.InputEvent = class InputEvent extends UIEvent {
   constructor(type, init) {
     if (arguments.length < 1) {
@@ -318,6 +323,9 @@ globalThis.InputEvent = class InputEvent extends UIEvent {
         inputType: init.inputType === undefined ? '' : __tbStringCtor(init.inputType),
         isComposing: !!init.isComposing,
         dataTransfer: init.dataTransfer || null,
+        // https://w3c.github.io/input-events/#dom-inputeventinit-targetranges
+        targetRanges: init.targetRanges === undefined
+          ? [] : __tbIDLSequence(init.targetRanges, __tbStaticRangeArgument),
     });
     return event;
   }
@@ -325,6 +333,25 @@ globalThis.InputEvent = class InputEvent extends UIEvent {
   get inputType() { return __tbBrand(this, __tbInputEventData).inputType; }
   get isComposing() { return __tbBrand(this, __tbInputEventData).isComposing; }
   get dataTransfer() { return __tbBrand(this, __tbInputEventData).dataTransfer; }
+  // https://w3c.github.io/input-events/#dom-inputevent-gettargetranges — leaving out ranges in a shadow tree the current target cannot see is unspecified; it matches Chromium and WPT.
+  getTargetRanges() {
+    const ranges = __tbBrand(this, __tbInputEventData).targetRanges;
+    const current = this.currentTarget;
+    const visible = [];
+    for (let index = 0; index < ranges.length; index += 1) {
+      const range = ranges[index];
+      const { startContainer, endContainer } = range;
+      if (__tbRetarget(startContainer, current) === startContainer
+          && __tbRetarget(endContainer, current) === endContainer) {
+        __tbArray.push(visible, range);
+      }
+    }
+    return visible;
+  }
+};
+// https://w3c.github.io/input-events/#dom-inputevent-gettargetranges — clearing the ranges after dispatch is unspecified; it matches Chromium and WPT.
+host.__tbClearTargetRanges = event => {
+  __tbInputEventData.get(event).targetRanges = [];
 };
 Object.defineProperty(globalThis.InputEvent.prototype, Symbol.toStringTag, { value: 'InputEvent', writable: false, enumerable: false, configurable: true });
 
@@ -398,15 +425,22 @@ __tbExposeEvent('ToggleEvent', __tbEventConstructor, __tbToggleEventData,
 // https://html.spec.whatwg.org/multipage/popover.html#dom-toggleevent-source
 // https://dom.spec.whatwg.org/#retarget
 const __tbGetRootNode = Node.prototype.getRootNode;
+const __tbIsNode = value => value !== null && typeof value === 'object' && typeof value.nodeType === 'number';
+// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
+function __tbRootHolds(root, node) {
+  let current = node;
+  while (__tbIsNode(current)) {
+    const currentRoot = __tbGetRootNode.call(current);
+    if (currentRoot === root) return true;
+    current = currentRoot.host;
+  }
+  return false;
+}
 function __tbRetarget(a, b) {
-  while (a !== null && typeof a === 'object' && typeof a.nodeType === 'number') {
+  while (__tbIsNode(a)) {
     const root = __tbGetRootNode.call(a);
-    const host = root === null ? undefined : root.host;
-    if (host === undefined || host === null) return a;
-    if (b === null || typeof b !== 'object' || typeof b.nodeType !== 'number') return a;
-    const bRoot = __tbGetRootNode.call(b);
-    const bHost = bRoot === null ? undefined : bRoot.host;
-    if (bHost === undefined || bHost === null) return a;
+    const host = root.host;
+    if (host === undefined || host === null || __tbRootHolds(root, b)) return a;
     a = host;
   }
   return a;
