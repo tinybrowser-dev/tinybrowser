@@ -20,6 +20,18 @@ tinybrowser is experimental:
 
 Full documentation: <https://tinybrowser.ericc.ch/#documentation>
 
+## Sponsors
+
+Sponsored by:
+
+<a href="https://neon.com">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/neon-logo-dark-color-safe-area.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/neon-logo-light-color-safe-area.svg">
+    <img alt="Sponsored by Neon" src="docs/assets/neon-logo-light-color-safe-area.svg" height="44">
+  </picture>
+</a>
+
 ## Install
 
 WebAssembly SDK:

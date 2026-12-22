@@ -1452,3 +1452,48 @@ button:disabled {
 .sponsor-link .icon {
   color: var(--fg-1);
 }
+
+.sponsors-section {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.sponsors-label {
+  color: var(--fg-1);
+  font-size: var(--text-sm);
+}
+
+.sponsor-logo {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.sponsor-logo img {
+  height: 2.25rem;
+  width: auto;
+}
+
+.sponsor-logo-dark {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) .sponsor-logo-light {
+    display: none;
+  }
+
+  html:not([data-theme="light"]) .sponsor-logo-dark {
+    display: block;
+  }
+}
+
+html[data-theme="dark"] .sponsor-logo-light {
+  display: none;
+}
+
+html[data-theme="dark"] .sponsor-logo-dark {
+  display: block;
+}
