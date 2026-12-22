@@ -341,7 +341,15 @@ enum NavigationPurpose {
     OpenNewTab { source: (TabId, FrameId) },
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationStarter {
+    Client,
+    Page,
+}
+
 struct GotoRequest {
+    starter: NavigationStarter,
     purpose: NavigationPurpose,
     // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation
     id: NavigationId,
@@ -920,6 +928,7 @@ impl TabHandle {
         self.ask(|reply| {
             Command::Navigate(NavigationCommand::Goto {
                 request: GotoRequest {
+                    starter: NavigationStarter::Client,
                     purpose: NavigationPurpose::Navigate,
                     id: NavigationId::mint(),
                     url: url.to_owned(),
@@ -970,6 +979,7 @@ impl TabHandle {
         self.ask(|reply| {
             Command::Navigate(NavigationCommand::Goto {
                 request: GotoRequest {
+                    starter: NavigationStarter::Page,
                     purpose,
                     id: NavigationId::mint(),
                     url: url.to_owned(),
@@ -1463,6 +1473,7 @@ impl TabHandle {
                 .ask(|reply| {
                     Command::Navigate(NavigationCommand::Goto {
                         request: GotoRequest {
+                            starter: NavigationStarter::Client,
                             purpose: NavigationPurpose::Navigate,
                             id: navigation,
                             url: url.to_owned(),
@@ -1701,6 +1712,7 @@ pub(crate) struct NavigationInitiator {
 
 struct NavigationRequest {
     id: NavigationId,
+    starter: NavigationStarter,
     purpose: NavigationPurpose,
     url: NavigableUrl,
     navigation: renderer::NavigationPayload,
@@ -1711,6 +1723,7 @@ impl NavigationRequest {
     fn get(id: NavigationId, url: NavigableUrl) -> Self {
         Self {
             id,
+            starter: NavigationStarter::Client,
             purpose: NavigationPurpose::Navigate,
             url,
             navigation: renderer::NavigationPayload::get(),
@@ -2356,6 +2369,12 @@ impl Tab {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
     async fn goto_command(&mut self, request: GotoRequest) -> Result<GotoOutcome, TabError> {
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — the navigation a tab was opened for is its first one, so any other that already began replaced it.
+        if matches!(request.purpose, NavigationPurpose::OpenNewTab { .. })
+            && self.began_navigations.contains_key(&FrameId::MAIN)
+        {
+            return Err(TabError::NavigationCanceled);
+        }
         let url = match self.resolve_url(&request.url) {
             Ok(url) => url,
             Err(ResolveUrlError::Invalid) => {
@@ -2386,6 +2405,7 @@ impl Tab {
         }
         let navigation = NavigationRequest {
             id: request.id,
+            starter: request.starter,
             purpose: request.purpose,
             url,
             navigation: request.navigation,
@@ -3736,8 +3756,22 @@ impl Tab {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     async fn handle_main_navigation_started(&mut self, frame: FrameId, url: &str) {
         if let Some(url) = main_navigation_claim(self.binding.site(), frame, url) {
+            self.end_replaced_navigation();
             self.record_navigation_began(NavigationId::mint(), FrameId::MAIN, url.to_string())
                 .await;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/navigator.cc — `ShouldIgnoreIncomingRendererRequest`: a page cannot replace a navigation the client started.
+    fn end_replaced_navigation(&mut self) {
+        let replaced = self
+            .navigation
+            .active()
+            .is_some_and(|active| active.request.starter == NavigationStarter::Page);
+        if replaced {
+            self.cancel_dial();
+            self.navigation.cancel();
         }
     }
 

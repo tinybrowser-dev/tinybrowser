@@ -125,6 +125,90 @@ window.__first = window.open('http://localhost:{port}/first', "shared");
     );
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
+fn retarget_popup(hold: Option<&'static str>) -> (TestServer, Fixture, cdp::Client, String) {
+    let report = |name: &str| {
+        format!(
+            "<!doctype html><script>
+fetch('/state').finally(() => opener.postMessage({name:?}, '*'));
+</script>"
+        )
+    };
+    let page = "<!doctype html><script>
+window.__heard = [];
+window.addEventListener('message', (event) => window.__heard.push(event.data));
+fetch('/state').then(() => {
+    window.__popup = window.open('/first');
+    window.__popup.location = '/second';
+});
+</script>";
+    let server = TestServer::start(
+        vec![
+            ("/start", ok("text/html", page.as_bytes())),
+            (
+                "/state",
+                ok("text/html", b"").header("Clear-Site-Data", "\"clientHints\""),
+            ),
+            ("/first", ok("text/html", report("first").as_bytes())),
+            ("/second", ok("text/html", report("second").as_bytes())),
+        ],
+        hold,
+    );
+    let (fixture, client, session) = open_page(
+        "tinybrowser-window-retarget",
+        &format!("http://{}/start", server.address()),
+    );
+    (server, fixture, client, session)
+}
+
+fn wait_for_the_second_document(client: &mut cdp::Client, session: &str) {
+    poll_until("the second document reports to its opener", || {
+        (evaluate(client, session, "window.__heard.join()") == json!("second")).then_some(())
+    });
+    assert_eq!(
+        evaluate(client, session, "window.__popup.location.pathname"),
+        json!("/second")
+    );
+}
+
+#[test]
+fn a_popup_navigated_while_it_loads_shows_only_the_second_url() {
+    let (_server, _fixture, mut client, session) = retarget_popup(None);
+    wait_for_the_second_document(&mut client, &session);
+}
+
+#[test]
+fn a_late_response_does_not_replace_the_navigation_that_followed_it() {
+    let (server, _fixture, mut client, session) = retarget_popup(Some("/first"));
+    wait_for_the_second_document(&mut client, &session);
+    server.release();
+    evaluate(
+        &mut client,
+        &session,
+        "window.__popup.fetch('/state').then(() => window.__heard.push('settled'))",
+    );
+    poll_until("the popup still runs scripts", || {
+        (evaluate(&mut client, &session, "window.__heard.join()") == json!("second,settled"))
+            .then_some(())
+    });
+    assert_eq!(
+        evaluate(&mut client, &session, "window.__popup.location.pathname"),
+        json!("/second")
+    );
+}
+
+#[test]
+fn a_replaced_navigation_never_shows_its_document() {
+    let (server, _fixture, mut client, session) = retarget_popup(Some("/second"));
+    server.wait("/second");
+    assert_eq!(
+        evaluate(&mut client, &session, "window.__heard.length"),
+        json!(0)
+    );
+    server.release();
+    wait_for_the_second_document(&mut client, &session);
+}
+
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
 #[test]
 fn opening_the_current_context_with_no_url_keeps_its_document() {
