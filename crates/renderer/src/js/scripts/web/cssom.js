@@ -288,7 +288,6 @@ let __tbCssomRuleAddress;
   function CSSNestedDeclarations() { __tbIllegal(); }
   function CSSMozDocumentRule() { __tbIllegal(); }
   function CSSAppearanceBaseRule() { __tbIllegal(); }
-  function CSSStyleDeclaration() { __tbIllegal(); }
   CSSStyleRule.prototype = Object.create(CSSRule.prototype);
   CSSGroupingRule.prototype = Object.create(CSSRule.prototype);
   CSSConditionRule.prototype = Object.create(CSSGroupingRule.prototype);
@@ -608,47 +607,7 @@ let __tbCssomRuleAddress;
     __tbDefineProperty(globalThis, name, {
       value: __tbRulePrototype[name], writable: true, configurable: true,
     });
-    __tbDefineProperty(globalThis, 'CSSStyleDeclaration', {
-      value: CSSStyleDeclaration, writable: true, configurable: true,
-    });
   }
-  // https://webidl.spec.whatwg.org/#idl-iterable
-  const __tbDeclarationIterator = (style, kind) => {
-    let index = 0;
-    const iterator = {
-      next() {
-        if (index >= style.length) return { value: undefined, done: true };
-        const current = index++;
-        if (kind === 'keys') return { value: current, done: false };
-        const value = style.item(current);
-        return kind === 'entries'
-          ? { value: [current, value], done: false }
-          : { value, done: false };
-      },
-    };
-    iterator[Symbol.iterator] = function () { return iterator; };
-    return iterator;
-  };
-  for (const [name, kind] of [['keys', 'keys'], ['values', 'values'], ['entries', 'entries']]) {
-    __tbDefineProperty(CSSStyleDeclaration.prototype, name, {
-      value: function () { return __tbDeclarationIterator(this, kind); },
-      writable: true, enumerable: true, configurable: true,
-    });
-  }
-  __tbDefineProperty(CSSStyleDeclaration.prototype, 'forEach', {
-    value: function forEach(callback) {
-      const thisArg = arguments.length > 1 ? arguments[1] : undefined;
-      const length = this.length;
-      for (let index = 0; index < length; index++) {
-        __tbApply(callback, thisArg, [this.item(index), index, this]);
-      }
-    },
-    writable: true, enumerable: true, configurable: true,
-  });
-  __tbDefineProperty(CSSStyleDeclaration.prototype, Symbol.iterator, {
-    value: CSSStyleDeclaration.prototype.values,
-    writable: true, enumerable: false, configurable: true,
-  });
   function __tbSamePath(left, right) {
     if (left.length !== right.length) return false;
     for (let index = 0; index < left.length; index++) {
@@ -680,94 +639,36 @@ let __tbCssomRuleAddress;
     }
     return true;
   }
+  // https://drafts.csswg.org/cssom/#dom-cssstylerule-style
+  // https://drafts.csswg.org/css-fonts-4/#dom-cssfontfacerule-style
   function __tbStyle(sheet, entry) {
-    const style = Object.create(CSSStyleDeclaration.prototype);
     const pathKey = () => __tbRulePath(entry.path);
-    __tbDefineProperty(style, 'cssText', {
-      get() {
-        if (entry.detached) return '';
-        return host.__tb_sheet_style_css_text(__tbSheetAddress(sheet), sheet.__tbId, pathKey());
-      },
-      // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext
-      set(value) {
-        if (entry.detached) return;
-        host.__tb_sheet_style_set_css_text(
-          __tbSheetAddress(sheet), sheet.__tbId, pathKey(), value == null ? '' : String(value),
-        );
-      },
-      enumerable: true, configurable: true,
-    });
-    __tbDefineProperty(style, 'length', {
-      get() {
-        if (entry.detached) return 0;
-        const names = host.__tb_sheet_style_names(__tbSheetAddress(sheet), sheet.__tbId, pathKey());
-        return names ? names.length : 0;
-      },
-      enumerable: true, configurable: true,
-    });
-    style.getPropertyValue = function(name) {
-      if (entry.detached) return '';
-      const found = host.__tb_sheet_style_get_property(__tbSheetAddress(sheet), sheet.__tbId, pathKey(), String(name));
-      return found ? found.value : '';
-    };
-    style.getPropertyPriority = function(name) {
-      if (entry.detached) return '';
-      const found = host.__tb_sheet_style_get_property(__tbSheetAddress(sheet), sheet.__tbId, pathKey(), String(name));
-      return found && found.important ? 'important' : '';
-    };
-    style.setProperty = function(name, value, priority) {
+    const found = property => entry.detached
+      ? null
+      : host.__tb_sheet_style_get_property(__tbSheetAddress(sheet), sheet.__tbId, pathKey(), property);
+    const set = (property, value, important) => {
       if (entry.detached) return;
       host.__tb_sheet_style_set_property(
-        __tbSheetAddress(sheet), sheet.__tbId, pathKey(), String(name),
-        value == null ? '' : String(value), String(priority) === 'important',
+        __tbSheetAddress(sheet), sheet.__tbId, pathKey(), property, value, important,
       );
     };
-    // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
-    style.removeProperty = function(name) {
-      if (entry.detached) return '';
-      const property = String(name);
-      const previous = style.getPropertyValue(property);
-      host.__tb_sheet_style_set_property(
-        __tbSheetAddress(sheet), sheet.__tbId, pathKey(), property, '', false,
-      );
-      return previous;
-    };
-    style.item = function(index) {
-      if (arguments.length < 1) throw new TypeError('item requires 1 argument');
-      if (entry.detached) return '';
-      const names = host.__tb_sheet_style_names(__tbSheetAddress(sheet), sheet.__tbId, pathKey()) || [];
-      index = index >>> 0;
-      return index < names.length ? names[index] : '';
-    };
-    // https://drafts.csswg.org/cssom/#the-cssstyledeclaration-interface
-    style.toString = function() { return this.cssText; };
-    // https://drafts.csswg.org/cssom/#css-property-to-idl-attribute
-    const idlName = property => property === 'cssFloat'
-      ? 'float'
-      : property.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase());
-    const boundMethods = new Map();
-    return new Proxy(style, {
-      get(target, property, receiver) {
-        if (typeof property !== 'string') return Reflect.get(target, property, receiver);
-        if (__tbCanonicalIndex(property)) return target.item(property >>> 0);
-        if (property in target) {
-          const value = Reflect.get(target, property, receiver);
-          if (typeof value !== 'function') return value;
-          const cached = boundMethods.get(property);
-          if (cached !== undefined && cached.source === value) return cached.bound;
-          const bound = value.bind(target);
-          boundMethods.set(property, { source: value, bound });
-          return bound;
-        }
-        return target.getPropertyValue(idlName(property));
+    const isFontFace = entry.rule instanceof CSSFontFaceRule;
+    return __tbCreateDeclaration(isFontFace ? 'CSSFontFaceDescriptors' : 'CSSStyleProperties', {
+      text: () => entry.detached
+        ? ''
+        : host.__tb_sheet_style_css_text(__tbSheetAddress(sheet), sheet.__tbId, pathKey()),
+      setText(value) {
+        if (entry.detached) return;
+        host.__tb_sheet_style_set_css_text(__tbSheetAddress(sheet), sheet.__tbId, pathKey(), value);
       },
-      set(target, property, value) {
-        if (typeof property !== 'string' || property in target) {
-          return Reflect.set(target, property, value);
-        }
-        target.setProperty(idlName(property), value);
-        return true;
-      },
+      names: () => entry.detached
+        ? []
+        : host.__tb_sheet_style_names(__tbSheetAddress(sheet), sheet.__tbId, pathKey()) ?? [],
+      value: property => found(property)?.value ?? '',
+      isImportant: property => found(property)?.important === true,
+      set,
+      remove: property => set(property, '', false),
+      parentRule: () => entry.rule,
     });
   }
   // https://webidl.spec.whatwg.org/#interface-prototype-object
@@ -1504,31 +1405,17 @@ let __tbCssomRuleAddress;
     'white-space': 'normal',
   };
   // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
-  const __tbReadOnlyDeclaration = () => {
-    throw new __tbDomException('The declaration is read-only', 'NoModificationAllowedError');
-  };
-  const __tbEmptyComputedStyle = () => new Proxy({}, {
-    get(target, property) {
-      switch (property) {
-        case 'length': return 0;
-        case 'parentRule': return null;
-        case 'cssText': return '';
-        case 'getPropertyValue':
-        case 'getPropertyPriority':
-        case 'item':
-        case 'toString':
-          return () => '';
-        case 'setProperty':
-        case 'removeProperty':
-          return __tbReadOnlyDeclaration;
-        default:
-          return typeof property === 'string' ? '' : undefined;
-      }
-    },
-    set() { __tbReadOnlyDeclaration(); },
-    defineProperty() { __tbReadOnlyDeclaration(); },
-    deleteProperty() { __tbReadOnlyDeclaration(); },
+  const __tbComputedDeclaration = (names, value) => __tbCreateDeclaration('CSSStyleProperties', {
+    text: () => '',
+    setText: null,
+    names,
+    value,
+    isImportant: () => false,
+    set: null,
+    remove: null,
+    parentRule: () => null,
   });
+  const __tbEmptyComputedStyle = () => __tbComputedDeclaration(() => [], () => '');
   Object.defineProperty(globalThis, 'getComputedStyle', {
     value: function(element, pseudoElt) {
       // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
@@ -1545,71 +1432,17 @@ let __tbCssomRuleAddress;
           || !host.__tb_has_computed_style(element)) {
         return __tbEmptyComputedStyle();
       }
-      const inline = element?.style ?? {};
-      if (typeof inline.getPropertyValue !== 'function') {
-        inline.getPropertyValue = function(name) { return this[name] ?? ''; };
-      }
-      const resolved = name => {
-        if (!element || typeof element.nodeType !== 'number') return '';
-        return host.__tb_resolved_style(element, name, pseudo);
-      };
-      // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
-      const names = () => host.__tb_computed_style_names(element, pseudo);
-      const read = name => {
-        // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
-        const engine = resolved(name);
-        if (engine !== '') return engine;
-        if (pseudo === 0) {
-          const value = inline.getPropertyValue(name);
-          if (value !== '') return value;
-        }
-        return __tbInitialValues[String(name).toLowerCase()] ?? '';
-      };
-      const item = index => names()[index >>> 0] ?? '';
-      const emptyValue = () => '';
-      return new Proxy(inline, {
-        get(target, property, receiver) {
-          if (typeof property !== 'string') {
-            // https://webidl.spec.whatwg.org/#idl-iterable
-            const member = Reflect.get(CSSStyleDeclaration.prototype, property);
-            return typeof member === 'function' ? member.bind(receiver) : member;
-          }
-          if (property === 'getPropertyValue') return read;
-          if (property === 'length') return names().length;
-          if (property === 'item') return item;
-          if (property === 'values' || property === 'keys' || property === 'entries'
-              || property === 'forEach') {
-            return Reflect.get(CSSStyleDeclaration.prototype, property).bind(receiver);
-          }
-          if (property === 'cssText') return '';
-          if (__tbCanonicalIndex(property)) {
-            const list = names();
-            const index = property >>> 0;
-            return index < list.length ? list[index] : undefined;
-          }
-          if (property === 'toString') return emptyValue;
-          // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertypriority
-          if (property === 'getPropertyPriority') return emptyValue;
-          if (property === 'setProperty' || property === 'removeProperty') {
-            return __tbReadOnlyDeclaration;
-          }
-          // https://drafts.csswg.org/cssom/#dom-cssstyleproperties-cssfloat
-          const kebab = property === 'cssFloat'
-            ? 'float'
-            : property.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase());
-          const engine = resolved(kebab);
-          if (engine !== '') return engine;
-          if (pseudo !== 0) return kebab in __tbInitialValues ? __tbInitialValues[kebab] : undefined;
-          const value = Reflect.get(target, property, receiver);
-          if (value !== undefined && value !== null && value !== '') return value;
-          if (kebab in __tbInitialValues) return __tbInitialValues[kebab];
-          return value;
+      return __tbComputedDeclaration(
+        () => host.__tb_computed_style_names(element, pseudo),
+        property => {
+          const resolved = host.__tb_resolved_style(element, property, pseudo);
+          if (resolved !== '') return resolved;
+          const inline = pseudo === 0
+            ? host.__tb_inline_style_get_property(element, property)?.value ?? ''
+            : '';
+          return inline !== '' ? inline : __tbInitialValues[__tbAsciiLower(property)] ?? '';
         },
-        // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
-        set() { __tbReadOnlyDeclaration(); },
-        defineProperty() { __tbReadOnlyDeclaration(); },
-        deleteProperty() { __tbReadOnlyDeclaration(); },
-      });
+      );
     },
     writable: true, configurable: true,
   });

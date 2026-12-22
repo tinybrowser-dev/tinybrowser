@@ -11,6 +11,7 @@ xhr.js
 url.js
 url_pattern.js
 dom.js
+style_declaration.js
 cssom.js
 # `svg.js` installs SVGAnimatedString and the SVG/MathML href, which read the
 # element bindings and the attribute API.

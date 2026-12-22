@@ -26,6 +26,7 @@
     "__tbCheckWindowReceiver": "readonly",
     "__tbClampRound": "readonly",
     "__tbConstruct": "readonly",
+    "__tbCreateDeclaration": "readonly",
     "__tbCssomRuleAddress": "readonly",
     "__tbDecode": "readonly",
     "__tbDecodeBytes": "readonly",

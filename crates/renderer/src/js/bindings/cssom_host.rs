@@ -33,6 +33,7 @@ fn install_style_functions(bridge: &Object<'_>) -> Result<()> {
                 1,
                 wrap_style_property_supported
             ),
+            ("__tb_style_property_names", 0, wrap_style_property_names),
             ("__tb_inline_style_css_text", 1, wrap_inline_style_css_text),
             (
                 "__tb_inline_style_property_names",
@@ -1174,6 +1175,12 @@ fn style_property_supported(name: String) -> bool {
     crate::css::supports::property_supported(&name)
 }
 
+// https://drafts.csswg.org/cssom/#dom-cssstyleproperties-camel-cased-attribute
+fn style_property_names() -> Vec<&'static str> {
+    crate::css::supports::supported_property_names()
+}
+
+crate::js::host_fn::host_fn!(wrap_style_property_names = style_property_names() -> Vec<&'static str>);
 crate::js::host_fn::host_fn!(wrap_css_supports_declaration = css_supports_declaration(property: String, value: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_css_supports_condition = css_supports_condition(text: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_style_property_supported = style_property_supported(name: String) -> bool);
