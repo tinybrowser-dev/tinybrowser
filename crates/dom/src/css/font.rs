@@ -174,10 +174,7 @@ fn quoted_families(font: &str) -> Vec<bool> {
         .parse_comma_separated(|entry| {
             let mut quoted = false;
             loop {
-                if entry
-                    .try_parse(|entry| entry.expect_string_cloned())
-                    .is_ok()
-                {
+                if entry.try_parse(Parser::expect_string_cloned).is_ok() {
                     quoted = true;
                 } else if entry.next().is_err() {
                     return Ok::<_, style_traits::ParseError>(quoted);
@@ -201,10 +198,8 @@ fn keep_generic_quotes(font: &str, block: &mut PropertyDeclarationBlock) {
     let Some(families) = families else {
         return;
     };
-    let families: Vec<_> = families
-        .iter()
-        .zip(quoted_families(font))
-        .map(|(family, quoted)| match family {
+    let list = style::ArcSlice::from_iter(families.list.iter().zip(quoted_families(font)).map(
+        |(family, quoted)| match family {
             SingleFontFamily::FamilyName(name) if quoted && is_generic_keyword(name) => {
                 SingleFontFamily::FamilyName(FamilyName {
                     name: name.name.clone(),
@@ -212,12 +207,10 @@ fn keep_generic_quotes(font: &str, block: &mut PropertyDeclarationBlock) {
                 })
             }
             family => family.clone(),
-        })
-        .collect();
+        },
+    ));
     block.push(
-        PropertyDeclaration::FontFamily(SpecifiedFontFamily::Values(FontFamilyList {
-            list: style::ArcSlice::from_iter(families.into_iter()),
-        })),
+        PropertyDeclaration::FontFamily(SpecifiedFontFamily::Values(FontFamilyList { list })),
         Importance::Normal,
     );
 }
