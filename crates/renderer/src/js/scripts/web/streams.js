@@ -2,8 +2,9 @@ import { __tbBrand, __tbIDLString, __tbIDLUnsignedLongLong } from '../bindings.j
 import {
   ArrayBuffer, Boolean, Number, Object, Promise, RangeError, Symbol, TypeError, Uint8Array,
   __tbApply, __tbArray, __tbDefineProperty, __tbGetOwnPropertyDescriptor, __tbGetOwnPropertyNames,
-  __tbIsArray, __tbIsArrayBufferView, __tbObjectCreate, __tbUint8Array,
+  __tbIsArray,  __tbIsArrayBufferView, __tbObjectCreate, __tbUint8Array,
 } from '../primordials.js';
+import { __tbIsArrayBuffer } from './encoding.js';
 
 // https://streams.spec.whatwg.org/#queue-with-sizes
 const __tbEnqueueWithSize = (queue, sizes, chunk, size) => {
@@ -154,7 +155,7 @@ export const __tbStreamFromPort = port => {
   return stream;
 };
 
-const __tbReadableData = host.slots('tinybrowser.readablestream.data');
+export const __tbReadableData = host.slots('tinybrowser.readablestream.data');
 const __tbReadableReaderData = host.slots('tinybrowser.readablestream.reader.data');
 const __tbReadableControllerData = host.slots('tinybrowser.readablestream.controller.data');
 const __tbByteControllerData = host.slots('tinybrowser.bytestream.controller.data');
@@ -394,7 +395,7 @@ const __tbReadableControllerError = (data, error) => {
 const __tbByteLength = value => {
   if (value === null || value === undefined) throw new TypeError('A byte stream chunk must be a BufferSource');
   if (__tbIsArrayBufferView(value)) return value.byteLength;
-  if (value instanceof ArrayBuffer) return value.byteLength;
+  if (__tbIsArrayBuffer(value)) return value.byteLength;
   throw new TypeError('A byte stream chunk must be a BufferSource');
 };
 const __tbReaderRelease = data => {
@@ -840,6 +841,11 @@ class ReadableStreamBYOBReader {
   }
 }
 
+// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface — a stream makes its readers in its own realm, also for a getReader of another one
+const __tbRealmReaders = {
+  __proto__: null, Default: ReadableStreamDefaultReader, BYOB: ReadableStreamBYOBReader,
+};
+
 export class ReadableStream {
   constructor(source, strategy) {
     // https://streams.spec.whatwg.org/#readable-stream-initialize
@@ -867,7 +873,7 @@ export class ReadableStream {
       state: 'readable', storedError: undefined, disturbed: false, reader: null,
       chunks: [], sizes: [], queueTotalSize: 0, highWaterMark, sizeAlgorithm, type,
       started: false, closeRequested: false, pulling: false, pullAgain: false,
-      source: sourceObject, controller: null, byobRequest: null,
+      source: sourceObject, controller: null, byobRequest: null, readers: __tbRealmReaders,
     };
     __tbReadableData.set(this, data);
     data.controller = type === 'bytes'
@@ -946,13 +952,13 @@ export class ReadableStream {
     // https://streams.spec.whatwg.org/#dom-readablestream-getreader
     const data = __tbReadableBrand(this);
     if (data.reader !== null) throw new TypeError('The stream is locked to a reader');
-    if (options === undefined || options === null) return new ReadableStreamDefaultReader(this);
+    if (options === undefined || options === null) return new data.readers.Default(this);
     const object = __tbStreamDictionary(options);
     const mode = object.mode;
-    if (mode === undefined) return new ReadableStreamDefaultReader(this);
+    if (mode === undefined) return new data.readers.Default(this);
     const name = __tbIDLString(mode);
     if (name !== 'byob') throw new TypeError('Invalid reader mode');
-    return new ReadableStreamBYOBReader(this);
+    return new data.readers.BYOB(this);
   }
   cancel(reason) {
     let data;
@@ -1432,7 +1438,7 @@ const __tbReadableFillIntoRequest = (data, request) => {
     ? chunk
     : ArrayBuffer.isView(chunk)
       ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-      : chunk instanceof ArrayBuffer
+      : __tbIsArrayBuffer(chunk)
         ? new Uint8Array(chunk)
         : null;
   if (bytes === null) {

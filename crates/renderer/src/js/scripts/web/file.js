@@ -1,12 +1,12 @@
 import { __tbBrand, __tbIDLString } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply,
-  __tbArray, __tbAsciiLower, __tbBytesCopy, __tbDefineProperty, __tbFreeze, __tbObjectCreate,
+  __tbArray, __tbAsciiLower, __tbBytesCopy, __tbDefineProperty, __tbFreeze,  __tbObjectCreate,
   __tbPrivateMap, __tbStringCtor, __tbToDOMString, __tbUint8Array,
 } from '../primordials.js';
 import {
-  __tbBase64Encode, __tbClampRound, __tbDecodeBytes, __tbEncoding, __tbNativeEndings, __tbToLatin1,
-  __tbUtf8Encode,
+  __tbBase64Encode, __tbClampRound, __tbDecodeBytes, __tbEncoding, __tbIsArrayBuffer,
+  __tbNativeEndings, __tbToLatin1, __tbUtf8Encode,
 } from './encoding.js';
 import {
   __tbBlobData, __tbFileData, __tbFileListData, __tbProgressData, __tbReaderData,
@@ -41,7 +41,7 @@ const __tbConvertBlobParts = blobParts => {
     const fromBlob = part !== null && typeof part === 'object' ? __tbBlobData.get(part) : undefined;
     if (fromBlob !== undefined) {
       __tbArray.push(converted, fromBlob.bytes);
-    } else if (part instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && part instanceof SharedArrayBuffer)) {
+    } else if (__tbIsArrayBuffer(part) || (typeof SharedArrayBuffer !== 'undefined' && part instanceof SharedArrayBuffer)) {
       __tbArray.push(converted, __tbBytesCopy(new __tbUint8Array(part)));
     } else if (ArrayBuffer.isView(part)) {
       __tbArray.push(converted, __tbBytesCopy(new __tbUint8Array(part.buffer, part.byteOffset, part.byteLength)));

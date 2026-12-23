@@ -1,13 +1,13 @@
 import {
-  __tbBrand, __tbIDLUSVString, __tbInstallGlobal, __tbInstallInterface,
+  __tbBrand, __tbHasBrand, __tbIDLUSVString, __tbInstallGlobal, __tbInstallInterface,
 } from '../bindings.js';
 import {
-  ArrayBuffer, Map, Object, Promise, Set, String, Symbol, TypeError, __tbDefineProperty,
+  Map, Object, Promise, Set, String, Symbol, TypeError, __tbDefineProperty,
   __tbUint8Array,
 } from '../primordials.js';
 import { __tbEventConstructor } from './event_constructors.js';
-import { __tbExtractBody, __tbQueuePageRequest } from './fetch.js';
-import { ReadableStream } from './streams.js';
+import { __tbExtractBody, __tbIsBodyObject, __tbQueuePageRequest } from './fetch.js';
+import { __tbReadableData } from './streams.js';
 
 // https://html.spec.whatwg.org/multipage/system-state.html#the-navigator-object
 {
@@ -312,9 +312,7 @@ import { ReadableStream } from './streams.js';
       // https://webidl.spec.whatwg.org/#es-union
       // https://fetch.spec.whatwg.org/#concept-bodyinit-extract
       const isObject = data !== null && (typeof data === 'object' || typeof data === 'function');
-      if (isObject && !(data instanceof ReadableStream) && !(data instanceof Blob)
-          && !(data instanceof FormData) && !(data instanceof URLSearchParams)
-          && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) {
+      if (isObject && !__tbIsBodyObject(data)) {
         throw new TypeError('The provided value is not a valid BodyInit.');
       }
       // https://w3c.github.io/beacon/#sec-sendBeacon-method
@@ -324,7 +322,7 @@ import { ReadableStream } from './streams.js';
         throw new TypeError('The URL scheme is not http or https.');
       }
       // https://fetch.spec.whatwg.org/#concept-bodyinit-extract
-      if (data instanceof ReadableStream) {
+      if (__tbHasBrand(data, __tbReadableData)) {
         throw new TypeError('The provided body is a ReadableStream, which keepalive cannot send.');
       }
       const extracted = __tbExtractBody(data === undefined ? null : data);

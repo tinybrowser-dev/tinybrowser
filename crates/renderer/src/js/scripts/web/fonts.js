@@ -1,12 +1,13 @@
 import { __tbBrand, __tbIDLTypedArrayTag } from '../bindings.js';
 import {
   ArrayBuffer, Map, Object, Promise, Symbol, TypeError, Uint8Array, WeakMap, __tbApply, __tbArray,
-  __tbArrayFrom, __tbConstruct, __tbDefineProperty, __tbIteratorSymbol, __tbObjectCreate,
+  __tbArrayFrom, __tbConstruct, __tbDefineProperty,  __tbIteratorSymbol, __tbObjectCreate,
   __tbStringCtor, __tbStringToLowerCase,
 } from '../primordials.js';
+import { __tbIsArrayBuffer } from './encoding.js';
 
 // https://drafts.csswg.org/css-font-loading/#fontfaceset
-const __tbFontFaceSlots = new WeakMap();
+const __tbFontFaceSlots = host.slots('tinybrowser.fontface');
 const __tbFontSetSlots = new WeakMap();
 const __tbCssFontFaces = new WeakMap();
 const __tbCssFontFacesById = new Map();
@@ -58,7 +59,7 @@ function __tbFontSetDescriptor(face, key, name, value) {
 
 // https://webidl.spec.whatwg.org/#BufferSource
 function __tbFontSourceBytes(source) {
-  if (source instanceof ArrayBuffer) {
+  if (__tbIsArrayBuffer(source)) {
     return source.byteLength === 0 ? new Uint8Array(0) : new Uint8Array(source);
   }
   if (!ArrayBuffer.isView(source)) return null;

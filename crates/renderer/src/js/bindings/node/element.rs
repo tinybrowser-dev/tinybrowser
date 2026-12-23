@@ -2,14 +2,14 @@ use super::super::{
     AttrArgument, CollectionKind, JsNamedNodeMap, JsTokenList, LegacyNullString, NodeContext,
     NodeOrString, OptString, ReflectedReference, WebIdlString, active_world,
     after_attribute_change, attached_attr_id, attr_owner, attr_state, attr_wrapper,
-    attribute_local_name, attribute_value, blur_node, deref_weak, document_name_case, dom_string,
-    element_click, fixup_focus_after_removal, focus_node, get_element_reference,
-    get_element_reference_list, host, host_node_id, is_focusable, js_string_to_utf8,
-    live_collection, make_weak, node_is_shadow_root, rect_object, remove_attribute_sync,
-    schedule_mutation_delivery, set_attribute_node, set_attribute_sync, set_element_reference,
-    set_element_reference_list, string_value, throw_dom, throw_dom_error, touch_attr,
-    valid_attribute_local_name, validate_and_extract, with_node_data, world, world_for_node,
-    wrap_node,
+    attribute_local_name, attribute_value, blur_node, deref_weak, destroy_child_navigables,
+    document_name_case, dom_string, element_click, fixup_focus_after_removal, focus_node,
+    get_element_reference, get_element_reference_list, host, host_node_id, is_focusable,
+    js_string_to_utf8, live_collection, make_weak, node_is_shadow_root, rect_object,
+    remove_attribute_sync, schedule_mutation_delivery, set_attribute_node, set_attribute_sync,
+    set_element_reference, set_element_reference_list, string_value, throw_dom, throw_dom_error,
+    touch_attr, valid_attribute_local_name, validate_and_extract, with_node_data, world,
+    world_for_node, wrap_node,
 };
 use super::forms::fixup_controls_on_insert;
 use super::offset::cssom_round;
@@ -138,13 +138,13 @@ pub(super) fn replace_with_markup(
     let added = fragment_children(&parsed.document, replacement);
     let iframes = replace_all_journaled(&mut parsed, container, added.clone());
     drop(parsed);
-    world.destroy_child_navigables(&iframes);
     drop(world);
+    destroy_child_navigables(ctx, &iframes)?;
     fixup_controls_on_insert(ctx, container.document, &added)?;
     register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
-        super::super::install_parsed_handlers(ctx, *root)?;
+        super::super::install_parsed_handlers(ctx, *root, super::super::HandlerUpdate::IfAbsent)?;
     }
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-sethtmlunsafe
     if run_scripts {
@@ -503,13 +503,13 @@ fn insert_html_unsafe(
         place_journaled(&mut parsed, point.container, *child, reference);
     }
     drop(parsed);
-    world.destroy_child_navigables(&iframes);
     drop(world);
+    destroy_child_navigables(ctx, &iframes)?;
     fixup_controls_on_insert(ctx, point.container.document, &added)?;
     register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
-        super::super::install_parsed_handlers(ctx, *root)?;
+        super::super::install_parsed_handlers(ctx, *root, super::super::HandlerUpdate::IfAbsent)?;
     }
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtmlunsafe
     if run_scripts {
@@ -2722,7 +2722,11 @@ impl JsNode {
         register_inserted_iframes(&ctx, &moved)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &moved {
-            super::super::install_parsed_handlers(&ctx, *root)?;
+            super::super::install_parsed_handlers(
+                &ctx,
+                *root,
+                super::super::HandlerUpdate::IfAbsent,
+            )?;
         }
         upgrade_parsed_trees(&ctx, &moved)?;
         schedule_mutation_delivery(&ctx)
@@ -2799,7 +2803,11 @@ impl JsNode {
         register_inserted_iframes(ctx, &added)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &added {
-            super::super::install_parsed_handlers(ctx, *root)?;
+            super::super::install_parsed_handlers(
+                ctx,
+                *root,
+                super::super::HandlerUpdate::IfAbsent,
+            )?;
         }
         upgrade_parsed_trees(ctx, &added)?;
         schedule_mutation_delivery(ctx)
@@ -3437,9 +3445,7 @@ impl JsNode {
         }
         drop(parsed);
         drop(world);
-        world_for_node(ctx, self.handle.get().0)?
-            .borrow()
-            .destroy_child_navigables(&iframes);
+        destroy_child_navigables(ctx, &iframes)?;
         fixup_focus_after_removal(ctx, self.handle.get().0)?;
         schedule_mutation_delivery(ctx)
     }
@@ -3472,8 +3478,8 @@ impl JsNode {
         let added = crate::dom::text::rendered_text_fragment(&mut parsed, &value, false);
         let iframes = replace_all_journaled(&mut parsed, self.handle.get().0, added);
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(ctx, &iframes)?;
         schedule_mutation_delivery(ctx)
     }
 }

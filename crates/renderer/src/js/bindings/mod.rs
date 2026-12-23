@@ -9,7 +9,7 @@ pub(crate) use bindings_strings::{INTERFACE_COUNT, STRINGS};
 const _: () = assert!(INTERFACE_COUNT > 0);
 
 mod attributes;
-pub(crate) use attributes::install_parsed_handlers;
+pub(crate) use attributes::{HandlerUpdate, install_parsed_handlers};
 mod clone;
 mod collections;
 mod cssom_host;
@@ -956,7 +956,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     if let Some(id) = document_id {
         globals.set("document", wrap_node(ctx, id)?)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-        attributes::install_parsed_handlers(ctx, id)?;
+        attributes::install_parsed_handlers(ctx, id, HandlerUpdate::IfAbsent)?;
     }
 
     install_location(ctx, &globals, world)?;
@@ -1606,6 +1606,42 @@ pub(crate) fn build_realm(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(
     World::realm(world)
         .map(drop)
         .map_err(|error| Exception::throw_internal(ctx, &error.to_string()))
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-removing-steps
+// https://github.com/whatwg/html/issues/10194
+pub(crate) fn destroy_child_navigables(ctx: &Ctx<'_>, containers: &[NodeId]) -> Result<()> {
+    if containers.is_empty() {
+        return Ok(());
+    }
+    let world = world(ctx)?;
+    for container in containers {
+        let Some(frame) = world.borrow().frame_for_container(*container) else {
+            continue;
+        };
+        let child = world.borrow().frame_world(frame);
+        if let Some(child) = child {
+            fire_frame_unload(&child);
+        }
+        let shared = world.borrow().shared();
+        let mut shared = shared.lock();
+        if shared.tree.frame_for_container(*container) == Some(frame) {
+            shared.remove_child_navigable(frame, *container);
+        }
+    }
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
+fn fire_frame_unload(world: &Rc<RefCell<World>>) {
+    let Some(context) = world.borrow().realm_context.clone() else {
+        return;
+    };
+    context.with(|realm_ctx| {
+        if let Err(error) = crate::js::events::fire_document_unload(&realm_ctx) {
+            host::report_callback_error(&realm_ctx, &error);
+        }
+    });
 }
 
 // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
@@ -2275,9 +2311,12 @@ pub(crate) fn refresh_document_global(ctx: &Ctx<'_>) -> Result<()> {
     if let Some(id) = document_id {
         ctx.globals().set("document", wrap_node(ctx, id)?)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-        attributes::install_parsed_handlers(ctx, id)?;
+        attributes::install_parsed_handlers(ctx, id, HandlerUpdate::IfAbsent)?;
     }
-    Ok(())
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    let adopt_client: Option<Function> =
+        crate::js::bridge::object(ctx)?.get("__tbServiceWorkerAdoptClient")?;
+    adopt_client.map_or(Ok(()), |adopt_client| adopt_client.call(()))
 }
 
 pub(crate) fn dom_string<'js>(

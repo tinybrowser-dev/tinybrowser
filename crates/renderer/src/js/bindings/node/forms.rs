@@ -1,7 +1,8 @@
 use super::super::{
     CollectionKind, LegacyNullString, WebIdlCodeUnits, WebIdlString, WebIdlUnsignedLong,
-    document_base_url_string, handler_target, host, live_collection, schedule_mutation_delivery,
-    set_attribute_sync, throw_dom, with_node_data, world, world_for_node, wrap_node,
+    destroy_child_navigables, document_base_url_string, handler_target, host, live_collection,
+    schedule_mutation_delivery, set_attribute_sync, throw_dom, with_node_data, world,
+    world_for_node, wrap_node,
 };
 
 use blitz_dom::Dirtiness;
@@ -624,8 +625,8 @@ impl JsNode {
         };
         let iframes = replace_all_journaled(&mut parsed, self.handle.get().0, added);
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(ctx, &iframes)?;
         schedule_mutation_delivery(ctx)
     }
 
@@ -988,8 +989,8 @@ impl JsNode {
         };
         let iframes = replace_all_journaled(&mut parsed, self.handle.get().0, added);
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(&ctx, &iframes)?;
         schedule_mutation_delivery(&ctx)
     }
 
@@ -1290,7 +1291,7 @@ fn restore_outputs(
         }
         iframes
     };
-    world_rc.borrow().destroy_child_navigables(&iframes);
+    destroy_child_navigables(ctx, &iframes)?;
     schedule_mutation_delivery(ctx)
 }
 

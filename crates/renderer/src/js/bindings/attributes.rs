@@ -1476,7 +1476,7 @@ pub(crate) fn touch_attr(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HandlerUpdate {
+pub(crate) enum HandlerUpdate {
     Set,
     IfAbsent,
 }
@@ -1540,7 +1540,11 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
 
 // https://dom.spec.whatwg.org/#concept-node-clone
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-pub(crate) fn install_parsed_handlers(ctx: &Ctx<'_>, root: NodeId) -> Result<()> {
+pub(crate) fn install_parsed_handlers(
+    ctx: &Ctx<'_>,
+    root: NodeId,
+    update: HandlerUpdate,
+) -> Result<()> {
     let mut found: Vec<(NodeId, String)> = Vec::new();
     {
         let world = world_for_node(ctx, root)?;
@@ -1580,7 +1584,7 @@ pub(crate) fn install_parsed_handlers(ctx: &Ctx<'_>, root: NodeId) -> Result<()>
         }
     }
     for (element, name) in found {
-        update_handler_attribute(ctx, element, &name, HandlerUpdate::IfAbsent);
+        update_handler_attribute(ctx, element, &name, update);
     }
     Ok(())
 }

@@ -364,21 +364,20 @@ import {
       onmessageerror: null,
       controllerWorker: null,
     });
-    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — this document is a client from its first script, and its controller is the active worker whose scope matched at creation.
-    if (typeof host.__tbServiceWorkerClient === 'function') {
-      try {
-        const created = JSON.parse(
-          host.__tbServiceWorkerClient(document.hasFocus(), document.visibilityState) || 'null',
-        );
-        if (created !== null && created.controller !== null && created.controller !== undefined) {
-          const worker = workerFor(created.controller);
-          if (created.scope) {
-            state(worker).scope = created.scope;
-          }
-          state(container).controllerWorker = worker;
-        }
-      } catch (error) {}
-    }
+    // https://w3c.github.io/ServiceWorker/#service-worker-container-controller — runs again when a new document takes over the window
+    host.__tbServiceWorkerAdoptClient = () => {
+      const created = JSON.parse(host.__tbServiceWorkerClient() || 'null');
+      if (created === null || created.controller === null || created.controller === undefined) {
+        state(container).controllerWorker = null;
+        return;
+      }
+      const worker = workerFor(created.controller);
+      if (created.scope) {
+        state(worker).scope = created.scope;
+      }
+      state(container).controllerWorker = worker;
+    };
+    host.__tbServiceWorkerAdoptClient();
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready — `ready` resolves with the registration whose scope most specifically matches the client.
     const readyMatches = (registration) => {
       const slot = state(registration);

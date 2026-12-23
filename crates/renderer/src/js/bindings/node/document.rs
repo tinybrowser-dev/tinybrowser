@@ -1,13 +1,13 @@
 use super::super::{
     CollectionKind, JsImplementation, LegacyNullString, NodeContext, OptString, WebIdlCodeUnits,
-    WebIdlString, attr_wrapper, child_value, deref_weak, document_base_url_string,
-    document_is_html, document_is_html_content, document_url_string, element_at_point_ctx,
-    elements_at_point, elements_by_tag, find_element_by_id, fixup_focus_after_removal, host,
-    host_node_id, import_attr, is_main_document, live_collection, make_weak, new_detached_attr,
-    node_is_shadow_root, realm_window, required_node, schedule_mutation_delivery,
-    set_attribute_sync, throw_dom, throw_dom_error, valid_attribute_local_name,
-    valid_element_local_name, validate_and_extract, with_node_data, world, world_for_node,
-    wrap_new_document_in_world, wrap_node,
+    WebIdlString, attr_wrapper, child_value, deref_weak, destroy_child_navigables,
+    document_base_url_string, document_is_html, document_is_html_content, document_url_string,
+    element_at_point_ctx, elements_at_point, elements_by_tag, find_element_by_id,
+    fixup_focus_after_removal, host, host_node_id, import_attr, is_main_document, live_collection,
+    make_weak, new_detached_attr, node_is_shadow_root, realm_window, required_node,
+    schedule_mutation_delivery, set_attribute_sync, throw_dom, throw_dom_error,
+    valid_attribute_local_name, valid_element_local_name, validate_and_extract, with_node_data,
+    world, world_for_node, wrap_new_document_in_world, wrap_node,
 };
 use crate::dom::adoption::{ImportSnapshot, ShadowRoots, import_snapshot, materialize_import};
 use rquickjs::function::Rest;
@@ -871,12 +871,7 @@ impl JsNode {
     pub(super) fn has_focus(&self, ctx: &Ctx<'_>) -> bool {
         world_for_node(ctx, self.handle.get().0).is_ok_and(|world| {
             let world = world.borrow();
-            let focused_frame = world.runtime.shared.lock().focused_frame;
-            world.is_main_document(self.handle.get().0)
-                && world.frame().is_some_and(|frame| {
-                    frame == crate::protocol::FrameId::MAIN || frame == focused_frame
-                })
-                && !world.runtime.page_state.borrow().unfocused
+            world.is_main_document(self.handle.get().0) && world.has_focus()
         })
     }
 
@@ -1135,7 +1130,7 @@ impl JsNode {
         drop(world);
         schedule_mutation_delivery(&ctx)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-        super::super::install_parsed_handlers(&ctx, id)?;
+        super::super::install_parsed_handlers(&ctx, id, super::super::HandlerUpdate::IfAbsent)?;
         wrap_node(&ctx, id)
     }
 
@@ -1581,6 +1576,7 @@ impl JsNode {
         let id = self.handle.get().0;
         let owner = world(&ctx)?;
         let world = owner.borrow();
+        let mut iframes = Vec::new();
         let shadow = {
             let Some(mut parsed) = world.document_mut(id) else {
                 return Err(Exception::throw_type(&ctx, "stale node"));
@@ -1604,15 +1600,14 @@ impl JsNode {
                         document: id.document,
                         node: shadow,
                     };
-                    let iframes = replace_all_journaled(&mut parsed, shadow_id, Vec::new());
-                    drop(parsed);
-                    world.destroy_child_navigables(&iframes);
+                    iframes = replace_all_journaled(&mut parsed, shadow_id, Vec::new());
                     shadow
                 }
                 None => base.mutate().attach_shadow_root(id.node, init),
             }
         };
         drop(world);
+        destroy_child_navigables(&ctx, &iframes)?;
         wrap_node(
             &ctx,
             NodeId {

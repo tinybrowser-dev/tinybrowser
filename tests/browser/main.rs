@@ -15,6 +15,7 @@ mod extensions_dark_reader;
 mod fixture;
 mod fonts;
 mod forms;
+mod frames;
 mod history;
 mod images;
 mod inline_rects;

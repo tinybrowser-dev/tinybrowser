@@ -930,9 +930,10 @@ impl Engine {
                 let CreatedFrame {
                     frame,
                     container,
-                    document,
+                    mut document,
                 } = created;
                 if !self.runtime.shared.lock().tree.is_alive(frame) {
+                    document.flush_keepalive_fetches();
                     continue;
                 }
                 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
@@ -2816,6 +2817,10 @@ impl Engine {
         }
         if !self.load_frame_url(child, &url, initiator, navigation, required_csp) {
             return NavOutcome::KeptDocument;
+        }
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps — a local document can finish parsing here, and its load is the load of this navigation.
+        if let Some(document) = self.frames.get_mut(&child) {
+            document.take_stream_publish();
         }
         if let (Some(embedder), Some(container)) = (embedder, container) {
             self.mark_frame_load_pending(container, embedder);

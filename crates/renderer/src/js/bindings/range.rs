@@ -15,9 +15,9 @@ use super::node::document::{
     parse_html_fragment_snapshots,
 };
 use super::{
-    attr_wrapper, character_data, fixup_focus_after_removal, realm_registry,
-    replace_character_data, required_node, schedule_mutation_delivery, set_character_data,
-    throw_dom, throw_dom_error, world, world_for_node, wrap_node,
+    attr_wrapper, character_data, destroy_child_navigables, fixup_focus_after_removal,
+    realm_registry, replace_character_data, required_node, schedule_mutation_delivery,
+    set_character_data, throw_dom, throw_dom_error, world, world_for_node, wrap_node,
 };
 use crate::dom::adoption::CloneDepth;
 use crate::dom::adoption::{
@@ -889,7 +889,7 @@ fn move_nodes_out(ctx: &Ctx<'_>, nodes: &[NodeId], fragment: Option<NodeId>) -> 
             fixup_focus_after_removal(ctx, *node)?;
         }
     }
-    world_rc.borrow().destroy_child_navigables(&iframes);
+    destroy_child_navigables(ctx, &iframes)?;
     Ok(())
 }
 
@@ -1789,8 +1789,8 @@ impl<'js> range_generated::Range<'js> for JsRange {
             };
             let iframes = replace_all_journaled(&mut parsed, new_parent, Vec::new());
             drop(parsed);
-            world.destroy_child_navigables(&iframes);
             drop(world);
+            destroy_child_navigables(&ctx, &iframes)?;
         }
         self.insert_node(ctx.clone(), NodeReference::Tree(new_parent))?;
         // https://dom.spec.whatwg.org/#concept-node-adopt

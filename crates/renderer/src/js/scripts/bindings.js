@@ -280,6 +280,9 @@ export const __tbBrand = (value, slots, message) => {
   if (data === undefined) throw new TypeError(message === undefined ? 'Illegal invocation' : message);
   return data;
 };
+// https://webidl.spec.whatwg.org/#implements — slots are shared between realms, so this also recognizes an object of another window
+export const __tbHasBrand = (value, slots) =>
+  value !== null && (typeof value === 'object' || typeof value === 'function') && slots.has(value);
 export const __tbWindowData = host.slots('tinybrowser.window.data');
 export const __tbIsWindow = value =>
   value === globalThis ||

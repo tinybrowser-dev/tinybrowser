@@ -1,0 +1,155 @@
+// https://html.spec.whatwg.org/multipage/document-sequences.html#child-navigable
+
+use serde_json::{Value, json};
+
+use crate::fixture::{Fixture, TestServer, evaluate, ok, open_page, poll_until};
+
+const CHILD: &[u8] = b"<!doctype html><p id=child title=kept>child</p>";
+
+fn open_blank(name: &str) -> (TestServer, Fixture, cdp::Client, String) {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><body></body>")),
+            ("/child", ok("text/html", CHILD)),
+        ],
+        Some("/beacon"),
+    );
+    let (fixture, client, session) = open_page(name, &format!("http://{}/", server.address()));
+    (server, fixture, client, session)
+}
+
+fn in_frame(client: &mut cdp::Client, session: &str, source: &str) -> Value {
+    evaluate(
+        client,
+        session,
+        &format!(
+            "(async () => {{
+                const frame = document.createElement('iframe');
+                const loaded = () => new Promise(resolve => {{ frame.onload = resolve; }});
+                document.body.append(frame);
+                {source}
+            }})()"
+        ),
+    )
+}
+
+// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
+#[test]
+fn nodes_of_an_untouched_iframe_belong_to_its_own_window() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-realm");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "frame.src = '/child';
+             await loaded();
+             const child = frame.contentDocument.getElementById('child');
+             const title = child.getAttributeNode('title');
+             const inner = frame.contentWindow;
+             return [title.value, title instanceof inner.Attr, title instanceof Attr,
+                 child instanceof inner.HTMLParagraphElement, frame.contentDocument.location.pathname,
+                 inner instanceof inner.Window, inner.constructor === inner.Window];"
+        ),
+        json!(["kept", true, false, true, "/child", true, true])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
+#[test]
+fn removing_an_iframe_runs_the_unload_listeners_of_the_page_that_removes_it() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-unload");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const seen = [];
+             frame.contentWindow.addEventListener('pagehide', () => {
+                 seen.push('pagehide');
+                 document.body.append('changed');
+             });
+             frame.contentWindow.onunload = () => seen.push('unload');
+             frame.remove();
+             return [seen, document.body.textContent];"
+        ),
+        json!([["pagehide", "unload"], "changed"])
+    );
+}
+
+// https://w3c.github.io/beacon/#sec-sendBeacon-method
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+#[test]
+fn many_short_lived_iframes_fit_in_one_task_and_send_their_beacons() {
+    let (server, _fixture, mut client, session) = open_blank("tinybrowser-frame-reuse");
+    server.release();
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "(() => {
+                let sent = 0;
+                for (let index = 0; index < 200; index++) {
+                    const frame = document.body.appendChild(document.createElement('iframe'));
+                    const body = index < 20 ? new ArrayBuffer(4) : null;
+                    if (body !== null) sent += frame.contentWindow.navigator.sendBeacon('/beacon', body);
+                    frame.contentDocument.body.append(String(index));
+                    frame.remove();
+                }
+                return sent;
+            })()",
+        ),
+        json!(20)
+    );
+    poll_until("every beacon of a removed iframe", || {
+        (server.history("/beacon").len() == 20).then_some(())
+    });
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
+#[test]
+fn a_blob_document_fires_one_load() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-blob");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "let loads = 0;
+             frame.onload = () => { loads++; };
+             frame.src = URL.createObjectURL(new Blob(['<p>blob'], { type: 'text/html' }));
+             await new Promise(resolve => setTimeout(resolve, 200));
+             return [loads, frame.contentDocument.body.textContent];"
+        ),
+        json!([1, "blob"])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/browsers.html#crossoriginset-(-o,-p,-v,-receiver-)
+#[test]
+fn a_cross_origin_window_takes_a_new_location_and_nothing_else() {
+    let (server, _fixture, mut client, session) = open_blank("tinybrowser-frame-location");
+    let other = format!("http://localhost:{}", server.address().port());
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            &format!(
+                "frame.src = '{other}/child';
+                 await loaded();
+                 const refused = [];
+                 for (const attempt of [
+                     () => {{ frame.contentWindow.other = 1; }},
+                     () => frame.contentWindow.location.reload(),
+                     () => frame.contentWindow.location.href,
+                 ]) {{
+                     try {{ attempt(); }} catch (error) {{ refused.push(error.name); }}
+                 }}
+                 frame.contentWindow.location = location.origin + '/child';
+                 await loaded();
+                 return [refused, frame.contentDocument.location.pathname];"
+            )
+        ),
+        json!([
+            ["SecurityError", "SecurityError", "SecurityError"],
+            "/child"
+        ])
+    );
+}

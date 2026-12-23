@@ -423,6 +423,31 @@ fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::
     })
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document — a script can still use the document of an iframe it just removed, so the latest ones stay until its task ends.
+const REMOVED_FRAMES_KEPT: usize = 16;
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+fn destroy_removed_frames(
+    shared: &crate::messaging::SharedHandle,
+    new_frames: &Rc<RefCell<Vec<CreatedFrame>>>,
+) {
+    let destroyed: Vec<CreatedFrame> = {
+        let mut new_frames = new_frames.borrow_mut();
+        let shared = shared.lock();
+        let removed = new_frames
+            .iter()
+            .filter(|created| !shared.tree.is_alive(created.frame))
+            .count();
+        new_frames
+            .extract_if(.., |created| !shared.tree.is_alive(created.frame))
+            .take(removed.saturating_sub(REMOVED_FRAMES_KEPT))
+            .collect()
+    };
+    for mut created in destroyed {
+        created.document.flush_keepalive_fetches();
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
 fn materialize_iframe_document(
     world_rc: &Rc<RefCell<World>>,
@@ -430,6 +455,7 @@ fn materialize_iframe_document(
     container: crate::dom::tree::NodeId,
     new_frames: &Rc<RefCell<Vec<CreatedFrame>>>,
 ) {
+    destroy_removed_frames(&world_rc.borrow().shared(), new_frames);
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-browsing-contexts
     let base_url = world_rc.borrow().main_base_url();
     let (runtime, referrer_url, init_scripts, bindings, viewport) = {
@@ -2716,6 +2742,7 @@ impl Document {
         self.stream_guard = Some(self.load_delay.guard());
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
         self.inject_content_script_styles();
+        self.register_service_worker_client();
         if !self.enter_reused_window() && !self.builds_realm_on_demand() {
             self.ensure_js_ok();
         }
@@ -3486,6 +3513,18 @@ impl Document {
         self.shared.lock().tree.parent(self.frame).is_some()
     }
 
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — only a document of a fetched URL can match a registration.
+    fn register_service_worker_client(&self) {
+        let fetched = {
+            let world = self.world.borrow();
+            world.is_secure_context()
+                && matches!(world.doc().document_url.scheme(), "http" | "https")
+        };
+        if fetched {
+            World::service_worker_client(&self.world);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — init scripts run once per document, also when the window stays.
     fn enter_reused_window(&mut self) -> bool {
         if self.js.get().is_none() {
@@ -3510,6 +3549,7 @@ impl Document {
             self.mark_parser_scripts();
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
             self.inject_content_script_styles();
+            self.register_service_worker_client();
             if self.enter_reused_window() {
                 return true;
             }

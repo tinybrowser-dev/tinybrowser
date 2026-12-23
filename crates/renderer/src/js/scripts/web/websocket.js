@@ -1,9 +1,9 @@
-import { __tbBrand } from '../bindings.js';
+import { __tbBrand, __tbHasBrand } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Number, Object, String, Symbol, TypeError, __tbArray, __tbArrayFrom,
-  __tbBytesCopy, __tbConstruct, __tbDefineProperty, __tbEventEntry, __tbUint8Array,
+  __tbBytesCopy, __tbConstruct, __tbDefineProperty, __tbEventEntry,  __tbUint8Array,
 } from '../primordials.js';
-import { __tbUtf8Encode } from './encoding.js';
+import { __tbIsArrayBuffer, __tbUtf8Encode } from './encoding.js';
 import { __tbEventConstructor } from './event_constructors.js';
 import { __tbBlobData } from './file_data.js';
 import { __tbMakeBlob } from './file.js';
@@ -184,9 +184,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // https://websockets.spec.whatwg.org/#websocket-constructor-usvstring
     let text = null;
     let bytes = null;
-    if (typeof Blob === 'function' && data instanceof Blob) {
+    if (__tbHasBrand(data, __tbBlobData)) {
       bytes = __tbBytesCopy(__tbBlobData.get(data).bytes);
-    } else if (data instanceof ArrayBuffer) {
+    } else if (__tbIsArrayBuffer(data)) {
       bytes = __tbBytesCopy(new __tbUint8Array(data));
     } else if (ArrayBuffer.isView(data)) {
       bytes = __tbBytesCopy(new __tbUint8Array(data.buffer, data.byteOffset, data.byteLength));

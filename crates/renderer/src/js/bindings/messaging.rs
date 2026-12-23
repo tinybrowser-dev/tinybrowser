@@ -88,6 +88,7 @@ fn install_frame_functions(globals: &Object<'_>) -> Result<()> {
             ("__tbFrameRegistered", 1, wrap_frame_registered),
             ("__tbFrameName", 1, wrap_frame_name),
             ("__tbFrameSameOrigin", 1, wrap_frame_same_origin),
+            ("__tbFrameSetLocation", 2, wrap_frame_set_location),
             ("__tbSetFrameName", 2, wrap_set_frame_name),
             ("__tbBroadcastChannelId", 0, wrap_broadcast_channel_id),
             ("__tbBroadcastPost", 3, wrap_broadcast_post),
@@ -602,6 +603,18 @@ fn frame_world_with_origin(
     Ok(Some((target, same_origin)))
 }
 
+// https://html.spec.whatwg.org/multipage/browsers.html#crossoriginset-(-o,-p,-v,-receiver-)
+fn frame_set_location(ctx: Ctx<'_>, frame: f64, value: Value<'_>) -> Result<()> {
+    let Some(frame) = protocol_id(frame) else {
+        return Ok(());
+    };
+    let target = world(&ctx)?.borrow().frame_world(FrameId::new(frame));
+    match target {
+        Some(target) => super::window::set_cross_origin_location(&ctx, &target, value),
+        None => Ok(()),
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
 fn frame_global(ctx: Ctx<'_>, frame: f64) -> Result<Option<Object<'_>>> {
     let Some(frame) = protocol_id(frame) else {
@@ -1052,6 +1065,7 @@ crate::js::host_fn::host_fn!(wrap_frame_global = frame_global(ctx, frame: f64) -
 crate::js::host_fn::host_fn!(wrap_frame_document = frame_document(ctx, frame: f64) -> try Value<'_>);
 crate::js::host_fn::host_fn!(wrap_frame_registered = frame_registered(ctx, frame: f64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_frame_name = frame_name(ctx, frame: f64) -> try String);
+crate::js::host_fn::host_fn!(wrap_frame_set_location = frame_set_location(ctx, frame: f64, value: Value<'_>) -> try ());
 crate::js::host_fn::host_fn!(wrap_frame_same_origin = frame_same_origin(ctx, frame: f64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_set_frame_name = set_frame_name(ctx, frame: f64, name: String) -> try ());
 crate::js::host_fn::host_fn!(wrap_broadcast_channel_id = broadcast_channel_id(ctx, ) -> try f64);

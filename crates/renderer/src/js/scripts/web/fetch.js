@@ -1,15 +1,15 @@
-import { __tbBrand, __tbIDLUSVString } from '../bindings.js';
+import { __tbBrand, __tbHasBrand, __tbIDLUSVString } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, JSON, Number, Object, Promise, RangeError, Reflect, RegExp, String, Symbol,
   TypeError, Uint8Array, __tbApply, __tbArray, __tbArrayFrom, __tbBytesCopy,
-  __tbGetOwnPropertyDescriptor, __tbObjectCreate, __tbToDOMString, __tbUint8Array,
+  __tbGetOwnPropertyDescriptor,  __tbObjectCreate, __tbToDOMString, __tbUint8Array,
 } from '../primordials.js';
-import { __tbDecodeBytes, __tbUtf8Encode } from './encoding.js';
-import { __tbBlobData } from './file_data.js';
+import { __tbDecodeBytes, __tbIsArrayBuffer, __tbUtf8Encode } from './encoding.js';
+import { __tbBlobData, __tbFormDataLists, __tbParamsSlots } from './file_data.js';
 import { __tbMakeBlob } from './file.js';
 import { __tbMultipartFormData } from './multipart.js';
 import {
-  ReadableStream, __tbDrainClosedStream, __tbReadableBrand, __tbStreamDisturbed,
+  ReadableStream, __tbDrainClosedStream, __tbReadableBrand, __tbReadableData, __tbStreamDisturbed,
 } from './streams.js';
 
 // https://fetch.spec.whatwg.org/#headers-class
@@ -261,23 +261,28 @@ const __tbNewHeaders = (init, guard) => {
 };
 // https://fetch.spec.whatwg.org/#bodyinit
 const __tbFormDataBody = formData => __tbMultipartFormData(formData, __tbUtf8Encode);
+// https://fetch.spec.whatwg.org/#bodyinit
+export const __tbIsBodyObject = value =>
+  __tbHasBrand(value, __tbReadableData) || __tbHasBrand(value, __tbBlobData)
+  || __tbHasBrand(value, __tbFormDataLists) || __tbHasBrand(value, __tbParamsSlots)
+  || __tbIsArrayBuffer(value) || ArrayBuffer.isView(value);
 export const __tbExtractBody = body => {
   if (body === null || body === undefined) return { bytes: null, type: null, stream: null };
-  if (body instanceof ReadableStream) {
+  if (__tbHasBrand(body, __tbReadableData)) {
     if (body.locked || __tbStreamDisturbed(body)) throw new TypeError('Stream is locked or disturbed');
     return { bytes: null, type: null, stream: body };
   }
-  if (body instanceof Blob) {
+  if (__tbHasBrand(body, __tbBlobData)) {
     return { bytes: __tbBytesCopy(__tbBlobData.get(body).bytes), type: body.type === '' ? null : body.type, stream: null };
   }
-  if (body instanceof URLSearchParams) {
+  if (__tbHasBrand(body, __tbParamsSlots)) {
     return { bytes: __tbUtf8Encode(String(body)), type: 'application/x-www-form-urlencoded;charset=UTF-8', stream: null };
   }
-  if (body instanceof FormData) {
+  if (__tbHasBrand(body, __tbFormDataLists)) {
     const encoded = __tbFormDataBody(body);
     return { bytes: encoded.bytes, type: encoded.type, stream: null };
   }
-  if (body instanceof ArrayBuffer) return { bytes: __tbBytesCopy(new __tbUint8Array(body)), type: null, stream: null };
+  if (__tbIsArrayBuffer(body)) return { bytes: __tbBytesCopy(new __tbUint8Array(body)), type: null, stream: null };
   if (ArrayBuffer.isView(body)) {
     return { bytes: __tbBytesCopy(new __tbUint8Array(body.buffer, body.byteOffset, body.byteLength)), type: null, stream: null };
   }
@@ -659,7 +664,7 @@ globalThis.Response = class Response {
 const __tbChunkBytes = chunk => {
   if (chunk instanceof Uint8Array) return chunk;
   if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (__tbIsArrayBuffer(chunk)) return new Uint8Array(chunk);
   throw new TypeError('A body stream chunk must be a BufferSource');
 };
 const __tbReadAllBytes = async stream => {
@@ -796,7 +801,7 @@ globalThis.Request = class Request {
     if (inheritedBody && source.stream !== null && (__tbBodyUsed(source) || source.stream.locked)) {
       throw new TypeError('Body already used');
     }
-    if (options.body !== undefined && options.body !== null && options.body instanceof ReadableStream && options.duplex === undefined) {
+    if (options.body !== undefined && options.body !== null && __tbHasBrand(options.body, __tbReadableData) && options.duplex === undefined) {
       throw new TypeError('A stream body requires duplex');
     }
     if ((method === 'GET' || method === 'HEAD') && (inheritedBody ? source.stream !== null : options.body !== undefined && options.body !== null)) {
@@ -827,13 +832,13 @@ globalThis.Request = class Request {
         bodySize = source.bodySize === undefined ? 0 : source.bodySize;
       }
     } else {
-      bodySourceIsStream = options.body instanceof ReadableStream;
+      bodySourceIsStream = __tbHasBrand(options.body, __tbReadableData);
       if (source !== null && source.stream !== null && !__tbBodyUsed(source) && !source.stream.locked) {
         source.stream.getReader();
         source.bodyUsed = true;
       }
       const extracted = __tbExtractBody(options.body === undefined ? null : options.body);
-      if (options.body instanceof FormData) {
+      if (__tbHasBrand(options.body, __tbFormDataLists)) {
         let empty = true;
         for (const _entry of options.body) {
           empty = false;
@@ -981,12 +986,7 @@ const __tbMakeStreamingResponse = (outcome, signal) => {
 };
 
 // https://fetch.spec.whatwg.org/#bodyinit-safely-extract
-const __tbPageRequestBody = async body => {
-  if (body === null || body === undefined) return { bytes: new __tbUint8Array(0), type: null };
-  if (body instanceof ReadableStream) {
-    const result = await __tbReadAllBytes(body);
-    return { bytes: result.bytes, type: null };
-  }
+const __tbPageRequestPayload = body => {
   const extracted = __tbExtractBody(body);
   return { bytes: extracted.bytes === null ? new __tbUint8Array(0) : extracted.bytes, type: extracted.type };
 };
@@ -1026,7 +1026,7 @@ export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer,
     reportResource(outcome);
     callback(outcome);
   };
-  __tbPageRequestBody(body).then(payload => {
+  const send = payload => {
     if (!host.__tb_fetchCbs[id]) return;
     const type = __tbApply(__tbHeadersGet, headers, ['content-type']) === null ? payload.type : null;
     const fields = __tbArray.map(__tbSortedHeaders(headers), entry => [entry[0], entry[1]]);
@@ -1045,10 +1045,21 @@ export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer,
       initiator: queuedInitiator,
       hasBody: body !== null && body !== undefined,
     });
-  }).catch(() => {
+  };
+  const fail = () => {
     const done = host.__tb_fetchCbs[id];
     if (done) done({ status: 0, statusText: '', body: __tbBodyBytes(new __tbUint8Array(0)), url: '', contentType: '', headers: [], responseType: 'error' });
-  });
+  };
+  if (__tbHasBrand(body, __tbReadableData)) {
+    __tbReadAllBytes(body).then(result => send({ bytes: result.bytes, type: null })).catch(fail);
+    return id;
+  }
+  // https://w3c.github.io/beacon/#sec-sendBeacon-method — the request is queued before the call returns, so it outlives a frame removed right after it
+  try {
+    send(__tbPageRequestPayload(body));
+  } catch {
+    Promise.resolve().then(fail);
+  }
   return id;
 };
 // https://fetch.spec.whatwg.org/#fetch-controller

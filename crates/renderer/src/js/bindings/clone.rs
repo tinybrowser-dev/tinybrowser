@@ -21,7 +21,7 @@ pub(crate) fn adopt_across_documents(
         .map_err(|err| throw_dom_error(ctx, err))?;
     retarget_adopted_subtree(ctx, node, fresh)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-    super::install_parsed_handlers(ctx, fresh)?;
+    super::install_parsed_handlers(ctx, fresh, super::HandlerUpdate::IfAbsent)?;
     Ok(fresh)
 }
 

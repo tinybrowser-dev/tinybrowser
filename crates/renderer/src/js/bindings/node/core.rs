@@ -1,12 +1,12 @@
 use super::super::{
     CollectionKind, NodeOrString, WebIdlString, adopt_across_documents, attr_owner, attr_state,
     character_data, character_data_offset, child_value, clone_document,
-    convert_union_nodes_into_node, copy_nonce_subtree, deref_weak, document_name_case, dom_string,
-    drain_mutation_journal, element_sibling_value, fixup_focus_after_removal, live_collection,
-    make_weak, node_is_shadow_root, replace_character_data, schedule_mutation_delivery,
-    select_error, selector_matching_elements, set_character_data, set_pi_attributes, sibling_value,
-    string_value, throw_dom, throw_dom_error, valid_attribute_local_name, with_node_data, world,
-    world_for_node, wrap_node,
+    convert_union_nodes_into_node, copy_nonce_subtree, deref_weak, destroy_child_navigables,
+    document_name_case, dom_string, drain_mutation_journal, element_sibling_value,
+    fixup_focus_after_removal, live_collection, make_weak, node_is_shadow_root,
+    replace_character_data, schedule_mutation_delivery, select_error, selector_matching_elements,
+    set_character_data, set_pi_attributes, sibling_value, string_value, throw_dom, throw_dom_error,
+    valid_attribute_local_name, with_node_data, world, world_for_node, wrap_node,
 };
 use crate::dom::adoption::{ShadowRoots, clone_within_document, materialize_import};
 
@@ -653,8 +653,8 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let iframes = replace_all_with_node(&mut parsed, parent, node);
         let added = child_ids(&parsed.document.base, parent.document, parent.node);
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(&ctx, &iframes)?;
         apply_inserted(&ctx, parent, &added, true)
     }
 
@@ -906,8 +906,8 @@ pub(in crate::js::bindings) fn remove_tree_node(ctx: &Ctx<'_>, node: NodeId) -> 
     let iframes = iframe_containers_in_subtrees(&parsed, &[node]);
     unlink_journaled(&mut parsed, node);
     drop(parsed);
-    world.destroy_child_navigables(&iframes);
     drop(world);
+    destroy_child_navigables(ctx, &iframes)?;
     fixup_focus_after_removal(ctx, node)?;
     schedule_mutation_delivery(ctx)
 }
@@ -1296,8 +1296,8 @@ impl JsNode {
             "script",
         );
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(ctx, &iframes)?;
         // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model
         if is_script {
             prepare_classic_script(ctx, self.handle.get().0)?;
@@ -1690,7 +1690,7 @@ impl JsNode {
             clone
         };
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-        super::super::install_parsed_handlers(&ctx, clone)?;
+        super::super::install_parsed_handlers(&ctx, clone, super::super::HandlerUpdate::IfAbsent)?;
         wrap_node(&ctx, clone)
     }
 

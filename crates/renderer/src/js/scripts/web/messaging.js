@@ -947,19 +947,45 @@ const __tbFrameProxy = frame => {
     throw new globalThis.DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');
   };
   const crossOriginNoop = function() {};
-  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
+  // https://html.spec.whatwg.org/multipage/browsers.html#crossoriginproperties-(-o-) — only `replace` and the `href` setter of a cross-origin Location can be reached
   const crossOriginLocation = () => cachedMember('crossOriginLocation', 'frame', () => {
-    const location = __tbObjectCreate(null);
-    for (const name of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname',
-                        'search', 'hash', 'origin', 'toString']) {
-      __tbDefineProperty(location, name, {
-        get: crossOrigin,
-        set: crossOriginNoop,
-        configurable: false,
-        enumerable: true,
-      });
-    }
-    return location;
+    const replace = function replace(url) {
+      if (arguments.length === 0) {
+        throw new TypeError("Failed to execute 'replace' on 'Location': 1 argument required, but only 0 present.");
+      }
+      host.__tbFrameSetLocation(frame, url);
+    };
+    const read = property => {
+      switch (property) {
+        case 'replace': return replace;
+        case 'then': case Symbol.toStringTag: case Symbol.hasInstance: case Symbol.isConcatSpreadable:
+          return undefined;
+      }
+      return crossOrigin();
+    };
+    return new Proxy(__tbObjectCreate(null), {
+      get(target, property) { return read(property); },
+      set(target, property, value) {
+        if (property !== 'href') crossOrigin();
+        host.__tbFrameSetLocation(frame, value);
+        return true;
+      },
+      has(target, property) {
+        if (property === 'href') return true;
+        read(property);
+        return property === 'replace';
+      },
+      getOwnPropertyDescriptor(target, property) {
+        if (property !== 'href') read(property);
+        return undefined;
+      },
+      defineProperty: crossOrigin,
+      deleteProperty: crossOrigin,
+      getPrototypeOf() { return null; },
+      setPrototypeOf(target, prototype) { return prototype === null; },
+      preventExtensions() { return false; },
+      ownKeys() { return []; },
+    });
   });
   const postMessage = function(message, targetOrigin, transfer) {
     try {
@@ -1060,6 +1086,7 @@ const __tbFrameProxy = frame => {
       if (sameOrigin == null) {
         // https://html.spec.whatwg.org/multipage/browsers.html#crossoriginset-(-o,-p,-v,-receiver-)
         if (property !== 'location') crossOrigin();
+        host.__tbFrameSetLocation(frame, value);
         return true;
       }
       if (property === 'name') {
@@ -1364,10 +1391,11 @@ Object.defineProperty(globalThis, 'name', {
     function Window() {
       throw new TypeError('Illegal constructor');
     }
-    Object.defineProperty(Window, Symbol.hasInstance, {
-      value(instance) { return instance === globalThis; },
-      configurable: true,
-    });
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object — the named properties object sits between Window.prototype and EventTarget.prototype
+    __tbSetPrototypeOf(Window.prototype, Object.getPrototypeOf(globalThis));
+    Object.defineProperty(Window, 'prototype', { writable: false });
+    __tbSetPrototypeOf(Window, globalThis.EventTarget);
+    __tbSetPrototypeOf(globalThis, Window.prototype);
     Object.defineProperty(globalThis, 'Window', {
       value: Window,
       writable: true,
@@ -1375,7 +1403,7 @@ Object.defineProperty(globalThis, 'name', {
       configurable: true,
     });
     if (typeof Symbol !== 'undefined' && Symbol.toStringTag) {
-      Object.defineProperty(globalThis, Symbol.toStringTag, {
+      Object.defineProperty(Window.prototype, Symbol.toStringTag, {
         value: 'Window',
         configurable: true,
       });

@@ -1,11 +1,10 @@
 import {
   Object, String, Symbol, TypeError, WeakSet, __tbApply, __tbArray,
 } from '../primordials.js';
+import { __tbFormDataLists } from './file_data.js';
 
 // https://xhr.spec.whatwg.org/#interface-formdata
 (function() {
-  const lists = host.slots();
-
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-the-form-data-set
   const constructingEntryList = new WeakSet();
 
@@ -14,7 +13,7 @@ import {
       throw new TypeError('Class constructor FormData cannot be invoked without new');
     }
     const list = [];
-    lists.set(this, list);
+    __tbFormDataLists.set(this, list);
     if (form !== undefined && form !== null) {
       if (constructingEntryList.has(form)) return;
       constructingEntryList.add(form);
@@ -37,7 +36,7 @@ import {
   }
 
   const entryList = receiver => {
-    const list = lists.get(receiver);
+    const list = __tbFormDataLists.get(receiver);
     if (list === undefined) {
       throw new TypeError('Illegal invocation');
     }
@@ -45,7 +44,7 @@ import {
   };
 
   // https://xhr.spec.whatwg.org/#concept-formdata-entry-list
-  host.__tbFormDataEntries = value => lists.get(value);
+  host.__tbFormDataEntries = value => __tbFormDataLists.get(value);
 
   // https://xhr.spec.whatwg.org/#create-an-entry
   const createEntry = (value, filename) => {

@@ -1450,8 +1450,19 @@ pub(crate) struct PendingStylesheet {
     pub(crate) blocks: bool,
 }
 
+// https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+#[derive(Default)]
+enum ServiceWorkerClient {
+    #[default]
+    Unregistered,
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — the browser refuses a document that cannot have a service worker.
+    Refused,
+    Registered(Box<service_workers::RegisteredClient>),
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentState {
+    service_worker_client: ServiceWorkerClient,
     pub(crate) applied_csp_metas: HashSet<NodeId>,
     // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
     pub(crate) blocked_bases: HashSet<NodeId>,
@@ -1591,6 +1602,7 @@ impl ControlState {
 
 impl DocumentState {
     fn reset(&mut self) {
+        self.service_worker_client = ServiceWorkerClient::Unregistered;
         self.applied_csp_metas.clear();
         self.blocked_bases.clear();
         self.base_href_seen.clear();
@@ -2461,6 +2473,52 @@ impl World {
         net::site_for_origin(&self.top_level_origin()).map(|site| site.to_string())
     }
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hasfocus
+    pub(crate) fn has_focus(&self) -> bool {
+        let focused_frame = self.runtime.shared.lock().focused_frame;
+        self.frame()
+            .is_some_and(|frame| frame == FrameId::MAIN || frame == focused_frame)
+            && !self.runtime.page_state.borrow().unfocused
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a document is a client from its creation, so its controller is the worker that is active then and not the one that is active when script first asks.
+    pub(crate) fn service_worker_client(
+        world: &Rc<RefCell<Self>>,
+    ) -> Option<service_workers::RegisteredClient> {
+        match &world.borrow().doc().state.service_worker_client {
+            ServiceWorkerClient::Unregistered => {}
+            ServiceWorkerClient::Refused => return None,
+            ServiceWorkerClient::Registered(client) => return Some((**client).clone()),
+        }
+        let client = {
+            let world = world.borrow();
+            let frame = world.frame()?;
+            let client_url = world.doc().document_url.to_string();
+            let visibility_state = if world.runtime.page_state.borrow().hidden {
+                "hidden"
+            } else {
+                "visible"
+            };
+            world.runtime.services.service_worker_client(
+                frame,
+                &client_url,
+                if frame == FrameId::MAIN {
+                    "top-level"
+                } else {
+                    "nested"
+                },
+                world.has_focus(),
+                visibility_state,
+            )
+        };
+        world.borrow().doc_mut().state.service_worker_client = client
+            .clone()
+            .map_or(ServiceWorkerClient::Refused, |client| {
+                ServiceWorkerClient::Registered(Box::new(client))
+            });
+        client
+    }
+
     pub(crate) fn is_secure_context(&self) -> bool {
         self.doc.borrow().policy.secure_context
     }
@@ -2917,36 +2975,6 @@ impl World {
             .lock()
             .tree
             .frame_for_container(container)
-    }
-
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-removing-steps
-    // https://github.com/whatwg/html/issues/10194
-    pub(crate) fn destroy_child_navigables(&self, containers: &[NodeId]) {
-        for container in containers {
-            let Some(frame) = self.frame_for_container(*container) else {
-                continue;
-            };
-            self.fire_frame_unload(frame);
-            let mut shared = self.runtime.shared.lock();
-            if shared.tree.frame_for_container(*container) == Some(frame) {
-                shared.remove_child_navigable(frame, *container);
-            }
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
-    pub(crate) fn fire_frame_unload(&self, frame: FrameId) {
-        let Some(world) = self.frame_world(frame) else {
-            return;
-        };
-        let Some(context) = world.borrow().realm_context.clone() else {
-            return;
-        };
-        context.with(|realm_ctx| {
-            if let Err(error) = crate::js::events::fire_document_unload(&realm_ctx) {
-                crate::js::bindings::host::report_callback_error(&realm_ctx, &error);
-            }
-        });
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
@@ -3584,12 +3612,19 @@ impl World {
         });
     }
 
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — the window stays, with its timers and sockets.
     pub(crate) fn clear_outbox_for_open(&self) {
         let mut outbox = self.outbox.borrow_mut();
         outbox.retain(|request| {
             matches!(
                 request,
-                RealmRequest::ClearTimer(_)
+                RealmRequest::Timer(_)
+                    | RealmRequest::ClearTimer(_)
+                    | RealmRequest::WebSocketOpen(_)
+                    | RealmRequest::WebSocketFail { .. }
+                    | RealmRequest::WebSocketSend { .. }
+                    | RealmRequest::WebSocketClose { .. }
+                    | RealmRequest::WebSocketCancel(_)
                     | RealmRequest::AbortFetch(_)
                     | RealmRequest::HistoryPush { .. }
                     | RealmRequest::HistoryTraverse { .. }

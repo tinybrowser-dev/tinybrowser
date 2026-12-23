@@ -149,27 +149,42 @@ fn protocol_scheme(value: &str) -> Option<String> {
     Some(normalized)
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#ancestor-navigables
+fn is_ancestor_frame(world: &World, ancestor: FrameId, frame: FrameId) -> bool {
+    let shared = world.shared();
+    let shared = shared.lock();
+    std::iter::successors(shared.tree.parent(frame), |frame| {
+        shared.tree.parent(*frame)
+    })
+    .any(|frame| frame == ancestor)
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#allowed-to-navigate
-fn sandbox_allows_cross_window_navigation(
-    caller: &Rc<RefCell<World>>,
-    owner: &Rc<RefCell<World>>,
-) -> bool {
+fn sandbox_allows_navigation(caller: &Rc<RefCell<World>>, owner: &Rc<RefCell<World>>) -> bool {
+    if Rc::ptr_eq(caller, owner) {
+        return true;
+    }
     let caller = caller.borrow();
     let owner = owner.borrow();
-    if caller.runtime.engine_id == owner.runtime.engine_id {
+    let same_page = caller.runtime.engine_id == owner.runtime.engine_id;
+    let frames = caller.frame().zip(owner.frame()).filter(|_| same_page);
+    if frames.is_some_and(|(caller_frame, owner_frame)| {
+        is_ancestor_frame(&caller, caller_frame, owner_frame)
+    }) {
         return true;
     }
     let flags = caller.doc().sandbox;
-    if flags.is_empty() {
+    let owner_is_popup_of_caller = !same_page
+        && caller
+            .win()
+            .own_window
+            .is_some_and(|window| owner.runtime.services.window_opener() == Some(window));
+    if flags.is_empty() || owner_is_popup_of_caller {
         return true;
     }
-    let owner_is_popup_of_caller = caller
-        .win()
-        .own_window
-        .is_some_and(|caller_win| owner.runtime.services.window_opener() == Some(caller_win));
-    if owner_is_popup_of_caller {
-        return true;
-    }
+    let owner_is_ancestor = frames.is_some_and(|(caller_frame, owner_frame)| {
+        is_ancestor_frame(&caller, owner_frame, caller_frame)
+    });
     if owner.frame() == Some(FrameId::MAIN) {
         let top_flag = if caller.user_activation_active() {
             crate::protocol::SandboxFlag::TopLevelNavigationWithUserActivation
@@ -180,7 +195,38 @@ fn sandbox_allows_cross_window_navigation(
             return false;
         }
     }
-    !flags.contains(crate::protocol::SandboxFlag::Navigation)
+    owner_is_ancestor || !flags.contains(crate::protocol::SandboxFlag::Navigation)
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href — Blink, WebKit, and Gecko also refuse a page's frame that shares an origin with neither the target nor one of its ancestors, unless the target is the top frame.
+fn may_reach_frame(caller: &Rc<RefCell<World>>, owner: &Rc<RefCell<World>>) -> bool {
+    let caller = caller.borrow();
+    let Some(target) = owner.borrow().frame() else {
+        return true;
+    };
+    if target == FrameId::MAIN {
+        return true;
+    }
+    let shared = caller.shared();
+    std::iter::successors(Some(target), |frame| shared.lock().tree.parent(*frame))
+        .filter_map(|frame| caller.frame_world(frame))
+        .any(|world| world.borrow().same_origin_domain_with(&caller))
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
+pub(crate) fn set_cross_origin_location(
+    ctx: &Ctx<'_>,
+    owner: &Rc<RefCell<World>>,
+    value: Value<'_>,
+) -> Result<()> {
+    if !may_reach_frame(&world(ctx)?, owner) {
+        return Err(super::throw_dom(
+            ctx,
+            "SecurityError",
+            "The frame is not allowed to navigate the target frame.",
+        ));
+    }
+    set_component(owner, Component::Href, value)
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
@@ -190,7 +236,7 @@ fn navigate_location_from(
     owner: &Rc<RefCell<World>>,
     spec: String,
 ) -> Result<()> {
-    if !sandbox_allows_cross_window_navigation(caller, owner) {
+    if !sandbox_allows_navigation(caller, owner) {
         return Err(super::throw_dom(
             ctx,
             "SecurityError",
@@ -237,8 +283,25 @@ fn parse_location(ctx: &Ctx<'_>, caller: &Rc<RefCell<World>>, value: &str) -> Re
         .map_err(|_| super::throw_dom(ctx, "SyntaxError", "invalid URL"))
 }
 
+// https://webidl.spec.whatwg.org/#dfn-throw — a Location setter throws in the realm of its window, unless that window is cross-origin to the caller.
+fn location_realm<'js>(ctx: &Ctx<'js>, owner: &Rc<RefCell<World>>) -> Result<Ctx<'js>> {
+    let caller = world(ctx)?;
+    if Rc::ptr_eq(&caller, owner) || !owner.borrow().same_origin_domain_with(&caller.borrow()) {
+        return Ok(ctx.clone());
+    }
+    let assign = owner.borrow().handles.location_object.clone();
+    match assign {
+        Some(location) => location
+            .restore(ctx)?
+            .get::<_, rquickjs::Function>("assign")?
+            .realm(),
+        None => Ok(ctx.clone()),
+    }
+}
+
 fn set_component(owner: &Rc<RefCell<World>>, component: Component, value: Value<'_>) -> Result<()> {
     let ctx = value.ctx().clone();
+    let errors = location_realm(&ctx, owner)?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
     let value = super::webidl::webidl_to_string(&ctx, value)?;
     if !owner.borrow().has_browsing_context() {
@@ -247,23 +310,23 @@ fn set_component(owner: &Rc<RefCell<World>>, component: Component, value: Value<
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
     let caller = world(&ctx)?;
     if matches!(component, Component::Href) {
-        let url = parse_location(&ctx, &caller, &value)?;
+        let url = parse_location(&errors, &caller, &value)?;
         if only_fragment_changed(owner, &url) {
             navigate_to_fragment(&ctx, &caller, owner, &url, false);
         } else {
-            navigate_location_from(&ctx, &caller, owner, url.as_str().to_owned())?;
+            navigate_location_from(&errors, &caller, owner, url.as_str().to_owned())?;
         }
         return Ok(());
     }
     let mut url = owner.borrow().doc().document_url.clone();
     let changed = component
         .replace(&mut url, &value)
-        .map_err(|()| super::throw_dom(&ctx, "SyntaxError", "invalid scheme"))?;
+        .map_err(|()| super::throw_dom(&errors, "SyntaxError", "invalid scheme"))?;
     if changed {
         if only_fragment_changed(owner, &url) {
             navigate_to_fragment(&ctx, &caller, owner, &url, false);
         } else {
-            navigate_location_from(&ctx, &caller, owner, url.as_str().to_owned())?;
+            navigate_location_from(&errors, &caller, owner, url.as_str().to_owned())?;
         }
     }
     Ok(())

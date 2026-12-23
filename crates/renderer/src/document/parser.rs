@@ -886,7 +886,7 @@ fn process_inserted(
             world_ref.mark_parser_inserted(node.id);
         }
     }
-    // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes — an inserted body element sets its handlers also on a window that a script already gave some.
     let context = if inserted.iter().any(|node| node.handler)
         && !world.borrow().scripting_disabled()
     {
@@ -900,7 +900,11 @@ fn process_inserted(
     if let Some(context) = context {
         for node in inserted.iter().filter(|node| node.handler) {
             context.with(|ctx| {
-                let _ = crate::js::install_parsed_handlers(&ctx, node.id);
+                let _ = crate::js::install_parsed_handlers(
+                    &ctx,
+                    node.id,
+                    crate::js::HandlerUpdate::Set,
+                );
             });
         }
         for node in inserted.iter().filter(|node| node.custom) {

@@ -135,7 +135,7 @@ globalThis.TextDecoder = class TextDecoder {
           const length = input.byteLength;
           bytes = new __tbUint8Array(buffer, offset, length);
         }
-      } else if (input instanceof ArrayBuffer) {
+      } else if (__tbIsArrayBuffer(input)) {
         if (input.byteLength !== 0) bytes = new __tbUint8Array(input);
       } else throw new TypeError('The input argument must be an ArrayBuffer or ArrayBufferView');
     }
@@ -153,7 +153,7 @@ const __tbStreamBytes = value => {
     if (__tbApply(__tbIDLTypedArrayTag, value, []) === 'Uint8Array') return value;
     return new __tbUint8Array(value.buffer, value.byteOffset, value.byteLength);
   }
-  if (value instanceof ArrayBuffer) {
+  if (__tbIsArrayBuffer(value)) {
     if (value.byteLength === 0) return new __tbUint8Array(0);
     return new __tbUint8Array(value);
   }

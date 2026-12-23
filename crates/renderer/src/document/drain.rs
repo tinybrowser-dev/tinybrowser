@@ -347,6 +347,10 @@ impl Document {
 
     // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
     pub(crate) fn run_service_worker_notice(&mut self, notice: &str) {
+        // https://w3c.github.io/ServiceWorker/#service-worker-container-interface — the container of a client without a realm would miss the change.
+        if self.js.get().is_none() && !self.ensure_js_ok() {
+            return;
+        }
         self.fire_js(|js| js.deliver_service_worker_notice(notice));
         self.adopt_js_work();
         if !notice.starts_with("{\"FlushUpdateFound\"") && !notice.starts_with("{\"ControllerSet\"")

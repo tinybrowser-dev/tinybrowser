@@ -1,6 +1,6 @@
 use super::super::{
-    WebIdlCodeUnits, document_base_url_string, dom_string, host, schedule_mutation_delivery,
-    set_attribute_sync, world, world_for_node, wrap_node,
+    WebIdlCodeUnits, destroy_child_navigables, document_base_url_string, dom_string, host,
+    schedule_mutation_delivery, set_attribute_sync, world, world_for_node, wrap_node,
 };
 
 use markup5ever::{LocalName, QualName};
@@ -497,8 +497,8 @@ impl JsNode {
         };
         let iframes = replace_all_journaled(&mut parsed, title, added);
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(ctx, &iframes)?;
         schedule_mutation_delivery(ctx)
     }
 }

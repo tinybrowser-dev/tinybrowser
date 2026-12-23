@@ -1,16 +1,16 @@
-import { __tbBrand, __tbIDLString } from '../bindings.js';
+import { __tbBrand, __tbHasBrand, __tbIDLString } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Date, JSON, Number, Object, String, Symbol, __tbApply, __tbArray,
-  __tbBytesCopy, __tbStringEndsWith, __tbStringSplit, __tbStringToLowerCase, __tbStringTrim,
+  __tbBytesCopy,  __tbStringEndsWith, __tbStringSplit, __tbStringToLowerCase, __tbStringTrim,
   __tbUint8Array,
 } from '../primordials.js';
-import { __tbDecodeBytes, __tbUtf8Encode } from './encoding.js';
+import { __tbDecodeBytes, __tbIsArrayBuffer, __tbUtf8Encode } from './encoding.js';
 import {
   __tbByteString, __tbCancelPageRequest, __tbHeadersAppendRaw, __tbHeadersConstructor,
   __tbHeadersGet, __tbHeadersList, __tbHeadersLookupRaw, __tbIsHeaderName, __tbIsHeaderValue,
   __tbLookupObjectUrl, __tbQueuePageRequest,
 } from './fetch.js';
-import { __tbBlobData } from './file_data.js';
+import { __tbBlobData, __tbParamsSlots } from './file_data.js';
 import { __tbMakeBlob } from './file.js';
 
 // https://xhr.spec.whatwg.org/#the-xmlhttprequest-interface
@@ -61,19 +61,18 @@ const __tbXhrTimeout = (xhr, data) => {
 // https://fetch.spec.whatwg.org/#bodyinit-safely-extract
 const __tbSyncRequestBody = body => {
   if (body === null || body === undefined) return { bytes: new __tbUint8Array(0), type: null };
-  if (typeof Blob === 'function' && body instanceof Blob) {
+  if (__tbHasBrand(body, __tbBlobData)) {
     const stored = __tbBlobData.get(body);
-    if (stored === undefined) return null;
     return { bytes: stored.bytes, type: body.type || null };
   }
-  if (body instanceof ArrayBuffer) return { bytes: new __tbUint8Array(body), type: null };
+  if (__tbIsArrayBuffer(body)) return { bytes: new __tbUint8Array(body), type: null };
   if (ArrayBuffer.isView(body)) {
     return {
       bytes: new __tbUint8Array(body.buffer, body.byteOffset, body.byteLength),
       type: null,
     };
   }
-  if (body instanceof URLSearchParams) {
+  if (__tbHasBrand(body, __tbParamsSlots)) {
     return {
       bytes: __tbUtf8Encode(String(body)),
       type: 'application/x-www-form-urlencoded;charset=UTF-8',
