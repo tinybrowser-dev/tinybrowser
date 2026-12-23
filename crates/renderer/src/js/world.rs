@@ -1020,6 +1020,7 @@ pub(crate) enum GlobalKind {
         id: crate::worker::WorkerId,
         worker: u64,
         scope: String,
+        script_fetch: service_workers::ScriptFetch,
         module: bool,
     },
 }
@@ -2009,6 +2010,7 @@ impl World {
             id,
             worker: service_worker.worker,
             scope: service_worker.scope,
+            script_fetch: service_worker.script_fetch,
             module,
         };
         world
@@ -2046,6 +2048,28 @@ impl World {
         match &self.kind {
             GlobalKind::ServiceWorker { worker, scope, .. } => Some((*worker, scope)),
             _ => None,
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
+    pub(crate) fn worker_script_cache(&self) -> net::RequestCache {
+        match &self.kind {
+            GlobalKind::ServiceWorker { script_fetch, .. } if script_fetch.revalidates_script() => {
+                net::RequestCache::NoCache
+            }
+            _ => net::RequestCache::Default,
+        }
+    }
+
+    // https://w3c.github.io/ServiceWorker/#importscripts-method
+    pub(crate) fn imported_script_cache(&self) -> net::RequestCache {
+        match &self.kind {
+            GlobalKind::ServiceWorker { script_fetch, .. }
+                if script_fetch.revalidates_imports() =>
+            {
+                net::RequestCache::NoCache
+            }
+            _ => net::RequestCache::Default,
         }
     }
 

@@ -962,6 +962,9 @@ pub(crate) struct ModuleFetchInputs {
     cookie_policy: net::SameSiteCookiePolicy,
     // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
     user_prompts: bool,
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8.6
+    root_cache: net::RequestCache,
+    imports_cache: net::RequestCache,
 }
 
 impl ModuleFetchInputs {
@@ -1002,17 +1005,20 @@ impl ModuleFetchInputs {
             self.destination_for(module_type),
         )));
         request.referrer_policy = referrer_policy;
+        request.cache = self.imports_cache;
         request
     }
 
     pub(crate) fn root_request(&self, url: &Url, module_type: ModuleType) -> DialRequest {
-        self.request(
+        let mut request = self.request(
             self.request_policy,
             url,
             &self.referrer,
             self.referrer_policy,
             module_type,
-        )
+        );
+        request.cache = self.root_cache;
+        request
     }
 
     pub(crate) fn child_request(
@@ -1126,6 +1132,12 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
         cookie_policy: world.doc().same_site_cookie_policy,
         // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
         user_prompts: !worker || worker_root,
+        root_cache: if worker_root {
+            world.worker_script_cache()
+        } else {
+            world.imported_script_cache()
+        },
+        imports_cache: world.imported_script_cache(),
     }
 }
 

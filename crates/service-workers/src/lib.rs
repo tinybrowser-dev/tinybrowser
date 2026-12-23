@@ -46,6 +46,31 @@ pub enum UpdateViaCache {
     None,
 }
 
+// https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptFetch {
+    Update(UpdateViaCache),
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
+    Restart,
+}
+
+impl ScriptFetch {
+    #[must_use]
+    pub const fn revalidates_script(self) -> bool {
+        matches!(
+            self,
+            Self::Update(UpdateViaCache::Imports | UpdateViaCache::None)
+        )
+    }
+
+    // https://w3c.github.io/ServiceWorker/#importscripts-method
+    #[must_use]
+    pub const fn revalidates_imports(self) -> bool {
+        matches!(self, Self::Update(UpdateViaCache::None))
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/workers.html#worker-type
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1077,6 +1102,7 @@ pub enum ServiceWorkerEvent {
         script_url: String,
         scope: String,
         worker_type: WorkerType,
+        script_fetch: ScriptFetch,
     },
     // https://w3c.github.io/ServiceWorker/#installation-algorithm — step 10
     Install {
