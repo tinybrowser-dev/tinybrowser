@@ -2716,8 +2716,7 @@ impl Document {
         self.stream_guard = Some(self.load_delay.guard());
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
         self.inject_content_script_styles();
-        // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — parser-inserted scripts need the realm before the first token.
-        if !self.enter_reused_window() {
+        if !self.enter_reused_window() && !self.builds_realm_on_demand() {
             self.ensure_js_ok();
         }
     }
@@ -2928,10 +2927,13 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_parser_in_turn(&self, document: u32, drive: ParserDrive) -> self::parser::Drive {
         let world = &self.world;
-        let start_pending = !self.content_scripts_started;
+        let stops = self::parser::ParserStops {
+            document_element: !self.content_scripts_started,
+            script: self.js.get().is_none(),
+        };
         let run = || match drive {
-            ParserDrive::Continue => self::parser::drive(world, document, start_pending),
-            ParserDrive::FinishInput => self::parser::close_input(world, document, start_pending),
+            ParserDrive::Continue => self::parser::drive(world, document, stops),
+            ParserDrive::FinishInput => self::parser::close_input(world, document, stops),
         };
         match self.js.get() {
             Some(js) => js.with_parser_turn(run),
@@ -2948,6 +2950,12 @@ impl Document {
             {
                 continue;
             }
+            if outcome == self::parser::Drive::Script {
+                if self.ensure_js_ok() {
+                    continue;
+                }
+                return;
+            }
             if outcome == self::parser::Drive::Finished {
                 // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the input can end without the parser reporting the document element, and document_start still runs before document_end.
                 self.run_document_start_content_scripts();
@@ -2963,9 +2971,6 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_streaming_parser(&mut self, document: u32) {
-        if self.js.get().is_none() && !self.ensure_js_ok() {
-            return;
-        }
         self.drive_parser(document, ParserDrive::Continue);
     }
 
@@ -3462,9 +3467,11 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
     fn skip_nested_html_realm(&self, parsed: &crate::Parsed) -> bool {
-        if parsed.xml_document || html_needs_realm(parsed) {
-            return false;
-        }
+        !parsed.xml_document && !html_needs_realm(parsed) && self.builds_realm_on_demand()
+    }
+
+    // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object — the browser reads the realm of a top-level document, so only a child frame waits for its first use.
+    fn builds_realm_on_demand(&self) -> bool {
         if !self.world.borrow().win().init_scripts.borrow().is_empty() {
             return false;
         }
