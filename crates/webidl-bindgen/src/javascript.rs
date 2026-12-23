@@ -352,6 +352,7 @@ impl Discovery<'_, '_, '_> {
                 name: name.into(),
                 enumerable: false,
                 secure_context: secure_only,
+                window_only: false,
             });
         }
         let implementation = class.span.source_text(self.source);

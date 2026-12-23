@@ -156,11 +156,14 @@ impl Inspection<'_> {
             Some(Argument::StringLiteral(name)) => Some(name.value.to_string()),
             _ => None,
         };
-        let (enumerable, secure_context) = match helper {
-            "__tbDefineInterface" => (false, false),
-            "__tbDefineSecureInterface" => (false, true),
-            "__tbDefineGlobalAttribute" => (true, false),
-            "__tbDefineSecureGlobalAttribute" => (true, true),
+        let (enumerable, secure_context, window_only) = match helper {
+            "__tbDefineInterface" => (false, false, false),
+            "__tbDefineSecureInterface" => (false, true, false),
+            "__tbDefineWindowInterface" => (false, false, true),
+            "__tbDefineGlobalAttribute" | "__tbDefineReplaceableGlobalAttribute" => {
+                (true, false, false)
+            }
+            "__tbDefineSecureGlobalAttribute" => (true, true, false),
             "__tbDefineMember" => {
                 let interface = match arguments.first() {
                     Some(Argument::Identifier(interface)) => Some(interface.name.to_string()),
@@ -184,6 +187,7 @@ impl Inspection<'_> {
                 name,
                 enumerable,
                 secure_context,
+                window_only,
             }),
             None => self.error(
                 call.span,

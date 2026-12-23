@@ -1,5 +1,5 @@
 import {
-  Date, Map, Number, Object, String, __tbApply, __tbArray, __tbPrivateArray, __tbSetPrototypeOf,
+  Map, Number, Object, String, __tbApply, __tbArray, __tbPrivateArray, __tbSetPrototypeOf,
 } from '../primordials.js';
 
 host.array = __tbPrivateArray;
@@ -84,9 +84,7 @@ globalThis.clearInterval = globalThis.clearTimeout;
 if (typeof globalThis.console === 'undefined') {
   // https://console.spec.whatwg.org/#console-namespace
   // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
-  const now = () => (globalThis.performance && typeof globalThis.performance.now === 'function')
-    ? globalThis.performance.now()
-    : Date.now();
+  const now = () => host.__tbPerformanceNow();
   // https://console.spec.whatwg.org/#logger
   const emit = (type, parts) => {
     const args = [];

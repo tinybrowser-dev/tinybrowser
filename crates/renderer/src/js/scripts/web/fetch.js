@@ -992,11 +992,9 @@ const __tbPageRequestPayload = body => {
 export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callback, initiator) => {
   const id = ++host.__tb_fetchSeq;
   // https://w3c.github.io/resource-timing/#sec-resource-timing
-  const started = performance.now();
+  const started = host.__tbPerformanceNow();
   const queuedInitiator = initiator === undefined ? 'fetch' : initiator;
   const reportResource = outcome => {
-    const queue = host.__tbQueueResourceTiming;
-    if (typeof queue !== 'function') return;
     const name = outcome && outcome.url ? String(outcome.url) : String(url);
     const status = outcome && outcome.status ? outcome.status : 0;
     const bytes = outcome && outcome.body && outcome.body.bytes ? outcome.body.bytes.length : 0;
@@ -1018,7 +1016,10 @@ export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer,
         if (tao) break;
       }
     }
-    queue(name, queuedInitiator, started, performance.now(), status, bytes, bytes, tao);
+    host.__tbAddResourceTiming({
+      name, initiatorType: queuedInitiator, startTime: started, endTime: host.__tbPerformanceNow(),
+      responseStatus: status, bodySize: bytes, taoPassed: tao !== false,
+    });
   };
   host.__tb_fetchCbs[id] = function(outcome) {
     delete host.__tb_fetchCbs[id];

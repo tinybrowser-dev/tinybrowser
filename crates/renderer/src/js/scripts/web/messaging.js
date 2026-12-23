@@ -773,7 +773,7 @@ export const __tbDecode = (payload, ports, local) => {
   return values[wire.root];
 };
 // https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
-globalThis.structuredClone = function(value, options) {
+export const __tbStructuredClone = globalThis.structuredClone = function(value, options) {
   if (options != null && typeof options !== 'object') {
     throw new TypeError('The provided value is not of type StructuredSerializeOptions');
   }

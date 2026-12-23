@@ -14,7 +14,7 @@ messaging.js
 window_proxy.js
 web_storage.js
 defer websocket.js
-performance.js
+defer performance.js
 defer indexeddb.js
 defer crypto.js
 history.js

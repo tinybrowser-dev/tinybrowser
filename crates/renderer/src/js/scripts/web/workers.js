@@ -1,5 +1,5 @@
 import {
-  Boolean, Date, Map, Object, Promise, String, Symbol, TypeError, WeakMap, __tbArray,
+  Boolean, Map, Object, Promise, String, Symbol, TypeError, WeakMap, __tbArray,
 } from '../primordials.js';
 import {
   __tbDecode, __tbDiscardPorts, __tbEncode, __tbFirePortCloses, __tbMaterializePort,
@@ -179,19 +179,6 @@ import {
       enumerable: true,
       configurable: true,
     });
-
-    // https://w3c.github.io/hr-time/#the-performance-interface
-    if (globalThis.performance === undefined) {
-      const origin = Date.now();
-      Object.defineProperty(globalThis, 'performance', {
-        value: {
-          now() { return Date.now() - origin; },
-          timeOrigin: origin,
-        },
-        writable: false,
-        configurable: true,
-      });
-    }
 
     host.__tbWorkerDeliverMessage = function(payload, portIds) {
       const materialized = __tbMaterializePorts(portIds);

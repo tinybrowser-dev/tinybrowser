@@ -84,7 +84,8 @@ pub(super) use node::JsNode;
 use node::{compare_node_position, create_node};
 pub(super) use parsing::{JsDomParser, JsImplementation, JsXmlSerializer};
 pub(crate) use performance::{
-    ResourceTiming, queue_navigation_timing_entry, queue_resource_timing,
+    PendingTimings, ResourceTiming, install as install_timings, queue_navigation_timing_entry,
+    queue_resource_timing,
 };
 pub(super) use range::{JsRange, JsStaticRange};
 pub(crate) use webidl::selector_matching_elements;

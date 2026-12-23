@@ -174,8 +174,8 @@ fn deferred_static(name: &str, module: &webidl_bindgen::Javascript) -> String {
         .iter()
         .map(|global| {
             format!(
-                "DeferredGlobal {{ name: {:?}, enumerable: {}, secure_context: {} }}",
-                global.name, global.enumerable, global.secure_context
+                "DeferredGlobal {{ name: {:?}, enumerable: {}, secure_context: {}, window_only: {} }}",
+                global.name, global.enumerable, global.secure_context, global.window_only
             )
         })
         .collect();

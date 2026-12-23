@@ -177,3 +177,53 @@ fn a_worker_exposes_no_window_members() {
     })";
     assert_eq!(evaluate(&mut client, &session, script), json!([]));
 }
+
+// https://w3c.github.io/performance-timeline/#performance-entry-buffer-map
+#[test]
+fn the_timeline_holds_what_ended_before_script_first_reads_it() {
+    let (listener, address) = server();
+    TestServer::serve_on(
+        listener,
+        vec![
+            (
+                "/",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script src='/first.js'></script><iframe src='/frame'></iframe>",
+                ),
+            ),
+            ("/first.js", ok("text/javascript", b"")),
+            (
+                "/frame",
+                ok("text/html", b"<!doctype html><link rel=stylesheet href='/frame.css'>"),
+            ),
+            ("/frame.css", ok("text/css", b"p { color: red }")),
+        ],
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-deferred-timeline",
+        &format!("http://localhost:{}/", address.port()),
+    );
+    let script = r"new Promise(resolve => {
+      const read = ({ performance, document }) => {
+        const [navigation] = performance.getEntriesByType('navigation');
+        return [
+          performance.getEntriesByType('resource').filter(entry => entry.initiatorType !== 'other').map(entry =>
+            [new URL(entry.name).pathname, entry.initiatorType, entry.duration > 0]),
+          new URL(navigation.name).pathname,
+          navigation.loadEventEnd > 0 && navigation.loadEventEnd <= performance.now(),
+          Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 1000,
+        ];
+      };
+      const report = () => setTimeout(() => resolve([read(window), read(frames[0])]));
+      if (document.readyState === 'complete') report();
+      else addEventListener('load', report);
+    })";
+    assert_eq!(
+        evaluate(&mut client, &session, script),
+        json!([
+            [[["/first.js", "script", true]], "/", true, true],
+            [[["/frame.css", "link", true]], "/frame", true, true],
+        ])
+    );
+}

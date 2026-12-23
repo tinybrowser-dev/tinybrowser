@@ -56,6 +56,7 @@ pub struct Global {
     pub name: String,
     pub enumerable: bool,
     pub secure_context: bool,
+    pub window_only: bool,
 }
 
 // https://webidl.spec.whatwg.org/#interface-prototype-object

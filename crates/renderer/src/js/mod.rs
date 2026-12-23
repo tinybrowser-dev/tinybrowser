@@ -1731,7 +1731,7 @@ impl JsRealm {
     // https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
     pub(crate) fn queue_resource_timing(
         &self,
-        entry: bindings::ResourceTiming<'_>,
+        entry: bindings::ResourceTiming,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
@@ -2378,8 +2378,6 @@ impl JsRealm {
             Self::capture_event_ctors(&ctx, &extra_world);
             Ok(())
         })?;
-        // https://w3c.github.io/hr-time/#the-performance-attribute — QuickJS defines its own `performance`.
-        ctx.globals().remove("performance")?;
         let document: Object = ctx.globals().get("Document")?;
         let prototype: Object = document.get("prototype")?;
         let names = ISOLATED_DEFERRED_GLOBALS.iter().copied();

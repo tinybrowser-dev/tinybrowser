@@ -215,10 +215,28 @@ export const __tbDefineInterface = (name, value) => {
 export const __tbDefineSecureInterface = (name, value) => {
   if (host.__tbSecureContext === true) __tbDefineInterface(name, value);
 };
+// https://webidl.spec.whatwg.org/#Exposed
+export const __tbDefineWindowInterface = (name, value) => {
+  if (host.__tbIsWorker !== true) __tbDefineInterface(name, value);
+};
 // https://webidl.spec.whatwg.org/#define-the-attributes
 export const __tbDefineGlobalAttribute = (name, get) => {
   __tbDefineProperty(globalThis, name, {
     __proto__: null, get, set: undefined, enumerable: true, configurable: true,
+  });
+};
+// https://webidl.spec.whatwg.org/#Replaceable
+export const __tbDefineReplaceableGlobalAttribute = (name, get) => {
+  __tbDefineProperty(globalThis, name, {
+    __proto__: null,
+    get,
+    set(value) {
+      __tbDefineProperty(globalThis, name, {
+        __proto__: null, value, writable: true, enumerable: true, configurable: true,
+      });
+    },
+    enumerable: true,
+    configurable: true,
   });
 };
 // https://webidl.spec.whatwg.org/#SecureContext

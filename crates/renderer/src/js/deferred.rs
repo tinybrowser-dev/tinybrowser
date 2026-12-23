@@ -7,6 +7,7 @@ use rquickjs::{
 
 use super::bindings::world;
 use super::bridge;
+use super::world::GlobalKind;
 
 // https://tc39.es/proposal-defer-import-eval/ — a module evaluated when something first reads one of these names.
 pub(crate) struct DeferredModule {
@@ -23,6 +24,7 @@ pub(crate) struct DeferredGlobal {
     pub(crate) name: &'static str,
     pub(crate) enumerable: bool,
     pub(crate) secure_context: bool,
+    pub(crate) window_only: bool,
 }
 
 // https://webidl.spec.whatwg.org/#interface-prototype-object
@@ -157,9 +159,16 @@ pub(crate) fn install_module(ctx: &Ctx<'_>, module: &'static DeferredModule) -> 
         exports.defer_prop(*name, key, true)?;
     }
     let globals = ctx.globals();
-    let secure_context = world(ctx)?.borrow().is_secure_context();
+    let (secure_context, window) = {
+        let world = world(ctx)?;
+        let world = world.borrow();
+        (
+            world.is_secure_context(),
+            world.kind == GlobalKind::Document,
+        )
+    };
     for global in module.globals {
-        if secure_context || !global.secure_context {
+        if (secure_context || !global.secure_context) && (window || !global.window_only) {
             globals.defer_prop(global.name, key, global.enumerable)?;
         }
     }

@@ -76,6 +76,9 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let opaque_origin = matches!(world.borrow().doc().origin, url::Origin::Opaque(_));
     bridge.set("__tbOpaqueOrigin", opaque_origin)?;
     super::deferred::install(ctx, &bridge)?;
+    // https://w3c.github.io/hr-time/#the-performance-attribute — QuickJS defines its own `performance`.
+    ctx.globals().remove("performance")?;
+    super::bindings::install_timings(ctx, &bridge)?;
     let exports = Object::new(ctx.clone())?;
     exports.set_prototype(None)?;
     bridge.set("__tb_exports", exports)?;

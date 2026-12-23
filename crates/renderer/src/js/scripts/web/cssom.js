@@ -1,4 +1,6 @@
-import { __tbBrand, __tbIDLString } from '../bindings.js';
+import {
+  __tbBrand, __tbDefineReplaceableGlobalAttribute, __tbIDLString,
+} from '../bindings.js';
 import {
   Boolean, Function, Map, Number, Object, Promise, Proxy, Reflect, Set, String, Symbol, TypeError,
   WeakMap, __tbApply, __tbArray, __tbArrayFrom, __tbAsciiLower, __tbConstruct, __tbDefineProperty,
@@ -9,23 +11,11 @@ import { __tbCreateDeclaration } from './style_declaration.js';
 
   // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
   const __tbViewportSize = () => host.__tb_viewport_size();
-  // https://webidl.spec.whatwg.org/#dfn-replaceable
-  const __tbReplaceable = (name, get) => {
-    Object.defineProperty(globalThis, name, {
-      get,
-      set(value) {
-        Object.defineProperty(globalThis, name, {
-          value, writable: true, enumerable: true, configurable: true,
-        });
-      },
-      enumerable: true, configurable: true,
-    });
-  };
-  __tbReplaceable('innerWidth', () => __tbViewportSize()[0]);
-  __tbReplaceable('innerHeight', () => __tbViewportSize()[1]);
+  __tbDefineReplaceableGlobalAttribute('innerWidth', () => __tbViewportSize()[0]);
+  __tbDefineReplaceableGlobalAttribute('innerHeight', () => __tbViewportSize()[1]);
   // https://drafts.csswg.org/cssom-view/#dom-window-outerwidth
-  __tbReplaceable('outerWidth', () => __tbViewportSize()[0]);
-  __tbReplaceable('outerHeight', () => __tbViewportSize()[1]);
+  __tbDefineReplaceableGlobalAttribute('outerWidth', () => __tbViewportSize()[0]);
+  __tbDefineReplaceableGlobalAttribute('outerHeight', () => __tbViewportSize()[1]);
 
   // https://drafts.csswg.org/cssom-view/#the-screen-interface
   const __tbScreen = (() => {
@@ -143,15 +133,14 @@ import { __tbCreateDeclaration } from './style_declaration.js';
     };
     return screen;
   })();
-  // https://webidl.spec.whatwg.org/#dfn-replaceable
-  __tbReplaceable('screen', () => __tbScreen);
+  __tbDefineReplaceableGlobalAttribute('screen', () => __tbScreen);
 
   // https://drafts.csswg.org/cssom-view/#dom-window-scrollx
   const __tbViewportScroll = () => host.__tb_viewport_scroll();
-  __tbReplaceable('scrollX', () => __tbViewportScroll()[0]);
-  __tbReplaceable('pageXOffset', () => __tbViewportScroll()[0]);
-  __tbReplaceable('scrollY', () => __tbViewportScroll()[1]);
-  __tbReplaceable('pageYOffset', () => __tbViewportScroll()[1]);
+  __tbDefineReplaceableGlobalAttribute('scrollX', () => __tbViewportScroll()[0]);
+  __tbDefineReplaceableGlobalAttribute('pageXOffset', () => __tbViewportScroll()[0]);
+  __tbDefineReplaceableGlobalAttribute('scrollY', () => __tbViewportScroll()[1]);
+  __tbDefineReplaceableGlobalAttribute('pageYOffset', () => __tbViewportScroll()[1]);
 
   // https://webidl.spec.whatwg.org/#es-unrestricted-double
   // https://drafts.csswg.org/cssom-view/#normalize-non-finite-values
@@ -1675,7 +1664,7 @@ let __tbCssomRuleAddress;
     });
     return viewport;
   })();
-  __tbReplaceable('visualViewport', () => __tbVisualViewport);
+  __tbDefineReplaceableGlobalAttribute('visualViewport', () => __tbVisualViewport);
   // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
   function __tbReportVisualViewportChanges() {
     const slot = __tbVisualViewportSlots.get(__tbVisualViewport);

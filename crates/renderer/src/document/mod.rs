@@ -4371,21 +4371,21 @@ impl Document {
         timing: DialTiming,
         encoded_body_size: u64,
     ) {
-        let name = outcome.final_url.to_string();
-        let response_status = outcome.status;
-        let tao_passed = self.timing_allow_origin_passed(outcome);
-        self.fire_js(|js| {
-            js.queue_resource_timing(crate::js::ResourceTiming {
-                name: &name,
-                initiator_type,
-                start_time: timing.start,
-                end_time: timing.end,
-                response_status,
-                encoded_body_size,
-                decoded_body_size: encoded_body_size,
-                tao_passed,
-            })
-        });
+        let entry = crate::js::ResourceTiming {
+            name: outcome.final_url.to_string(),
+            initiator_type: initiator_type.to_owned(),
+            start_time: timing.start,
+            end_time: timing.end,
+            response_status: outcome.status,
+            encoded_body_size,
+            decoded_body_size: encoded_body_size,
+            tao_passed: self.timing_allow_origin_passed(outcome),
+        };
+        if self.js.get().is_some() {
+            self.fire_js(|js| js.queue_resource_timing(entry));
+        } else {
+            self.world.borrow_mut().handles.pending_timings.add(entry);
+        }
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
@@ -5978,7 +5978,13 @@ impl Document {
         }));
         self.fire_js(crate::js::JsRealm::fire_load);
         // https://w3c.github.io/navigation-timing/#marking-navigation-timing
-        self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
+        if self.js.get().is_some() {
+            self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
+        } else {
+            let mut world = self.world.borrow_mut();
+            let now = world.hr_now();
+            world.handles.pending_timings.end_load_event(now);
+        }
         self.adopt_js_work();
         true
     }

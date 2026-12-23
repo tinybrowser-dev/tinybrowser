@@ -1216,6 +1216,7 @@ pub(crate) struct RealmHandles {
     pub(crate) brands: HashMap<String, Persistent<Object<'static>>>,
     pub(crate) bridge: Option<Persistent<Object<'static>>>,
     pub(crate) deferred: crate::js::deferred::Definitions,
+    pub(crate) pending_timings: crate::js::bindings::PendingTimings,
     pub(crate) location_object: Option<Persistent<Object<'static>>>,
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
     pub(crate) current_event: Option<Persistent<Value<'static>>>,
@@ -2142,6 +2143,7 @@ impl World {
             WindowObject::New => {
                 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
                 self.win.borrow_mut().events.reset_for_navigation();
+                self.handles.pending_timings = crate::js::bindings::PendingTimings::default();
                 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
                 crate::js::events::reactivate_window_handlers(self);
             }
