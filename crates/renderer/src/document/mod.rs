@@ -1663,7 +1663,9 @@ impl Document {
         self.world.borrow().doc_mut().document_referrer = inherited_url.cloned();
         self.csp.http_status = 0;
         self.load_html("", ContentScriptSource::Match);
-        self.ensure_js_ok();
+        if !self.builds_realm_on_demand() {
+            self.ensure_js_ok();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows an inline document of an opaque origin, so the embedder's contentDocument is null.
