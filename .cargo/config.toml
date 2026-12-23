@@ -11,6 +11,23 @@ CFLAGS_aarch64_apple_darwin = "-fno-unwind-tables -fno-asynchronous-unwind-table
 CFLAGS_x86_64_apple_darwin = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 CFLAGS_aarch64_linux_android = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 
+# libsqlite3-sys turns these on for every bundled build. The profile databases
+# are plain tables: no full-text search, R-Tree, JSON or loadable extension.
+# Dropping them removed 311,488 B from the static Linux release binary, with
+# page load, layout and cookie writes unchanged within noise (9 runs each).
+LIBSQLITE3_FLAGS = """
+-USQLITE_ENABLE_DBSTAT_VTAB
+-USQLITE_ENABLE_FTS3
+-USQLITE_ENABLE_FTS3_PARENTHESIS
+-USQLITE_ENABLE_FTS5
+-USQLITE_ENABLE_LOAD_EXTENSION
+-USQLITE_ENABLE_RTREE
+-USQLITE_ENABLE_STAT4
+-USQLITE_SOUNDEX
+-DSQLITE_OMIT_JSON
+-DSQLITE_OMIT_LOAD_EXTENSION
+"""
+
 # Wasm SIMD (https://webassembly.github.io/spec/core/syntax/instructions.html#vector-instructions)
 # is not in wasm32's default features, so tiny-skia's `wide` types fell back
 # to scalar lanes. With it, a 1200x630 shadow card rendered in 172 ms instead
