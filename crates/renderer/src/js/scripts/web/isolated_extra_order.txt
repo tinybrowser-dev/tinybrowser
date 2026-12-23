@@ -11,6 +11,8 @@ geolocation.js
 origin.js
 custom_elements.js
 messaging.js
+window_proxy.js
+web_storage.js
 defer websocket.js
 performance.js
 defer indexeddb.js

@@ -27,6 +27,8 @@ tree_walker.js
 custom_elements.js
 observers.js
 messaging.js
+window_proxy.js
+web_storage.js
 event_handlers.js
 # `websocket.js` reads `URL`, `Blob`, `MessageEvent`, and `EventTarget`, which
 # the earlier shims install.

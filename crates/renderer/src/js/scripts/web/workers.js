@@ -21,12 +21,6 @@ import {
   };
 
   if (__tbWorkerIsGlobal) {
-    for (const name of ['window', 'localStorage', 'sessionStorage', 'frameElement', 'length', 'parent', 'top', 'open', 'opener']) {
-      try {
-        delete globalThis[name];
-      } catch (error) {}
-    }
-
     const __tbWorkerLocationURLs = new WeakMap();
     class WorkerLocation {
       constructor(href) {

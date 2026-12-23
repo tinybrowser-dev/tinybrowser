@@ -162,3 +162,18 @@ fn event_handler_attributes_work_before_anything_else_touches_them() {
         .expect("evaluate in the isolated world");
     assert_eq!(isolated["result"]["value"], expected, "{isolated}");
 }
+
+// https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
+#[test]
+fn a_worker_exposes_no_window_members() {
+    let (_fixture, mut client, session) = blank_page();
+    let script = r"new Promise(resolve => {
+      const names = ['0', 'length', 'parent', 'top', 'open', 'opener', 'window', 'frameElement',
+        'localStorage', 'sessionStorage', 'Storage', 'StorageEvent'];
+      const source = `postMessage(${JSON.stringify(names)}.filter(name => name in globalThis))`;
+      const worker = new Worker(URL.createObjectURL(new Blob([source])));
+      worker.onmessage = event => resolve(event.data);
+      worker.onerror = event => resolve(event.message);
+    })";
+    assert_eq!(evaluate(&mut client, &session, script), json!([]));
+}
