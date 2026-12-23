@@ -436,7 +436,6 @@ impl Registry {
             .is_some_and(|registration| registration.newest().is_some());
         if let Some(registration) = self.registrations.get_mut(&key) {
             registration.script_url = script_url.clone();
-            registration.update_via_cache = input.update_via_cache;
         }
         let job = self.enqueue(Job {
             id: JobId(self.next_job),
@@ -876,6 +875,7 @@ impl Registry {
             } => {
                 let worker =
                     self.allocate_worker(script_url.clone(), *worker_type, WorkerState::Parsed);
+                // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 reads the mode of the registration, but the WPT for updateViaCache expects the mode of the job.
                 let action = Action::FetchScript {
                     job: id,
                     worker,
