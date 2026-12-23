@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::fixture::{
     Fixture, TestServer, attach, attach_target, base64_decode, create_target, evaluate, load_page,
-    ok, open_page, png_dimensions, poll_until, renderer_children,
+    ok, open_page, png_dimensions, poll_until, renderer_children, request_header,
 };
 use serde_json::{Value, json};
 
