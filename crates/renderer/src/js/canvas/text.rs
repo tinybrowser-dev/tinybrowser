@@ -176,8 +176,8 @@ pub(crate) fn shape(
     let mut layout_ctx = LayoutContext::<[u8; 4]>::new();
     let mut builder = layout_ctx.ranged_builder(font_ctx, shaped_text, 1.0, true);
     builder.push_default(StyleProperty::FontSize(font.size));
-    builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-        font.families.as_str().into(),
+    builder.push_default(StyleProperty::FontFamily(FontFamily::List(
+        font.families.as_slice().into(),
     )));
     builder.push_default(StyleProperty::FontWeight(font.weight));
     builder.push_default(StyleProperty::FontStyle(font.style));

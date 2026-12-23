@@ -201,6 +201,11 @@ class FontFace {
       state.loadPromise = state.loadedPromise;
       return state.loadPromise;
     }
+    // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
+    if (state.ruleId !== 0 && host.__tbFontFaceLoad(state.ruleId)) {
+      state.loadPromise = state.loadedPromise;
+      return state.loadPromise;
+    }
     // https://drafts.csswg.org/css-fonts-4/#src-desc
     let chain = Promise.resolve(false);
     for (let index = 0; index < state.sources.length; index++) {

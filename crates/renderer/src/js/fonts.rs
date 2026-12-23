@@ -26,6 +26,7 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbValidateFont", 1, wrap_validate_font),
             ("__tbFontFamilyAvailable", 1, wrap_family_available),
             ("__tbFontFaceStatus", 1, wrap_font_face_status),
+            ("__tbFontFaceLoad", 1, wrap_font_face_load),
             ("__tbFontFaceRuleId", 2, wrap_font_face_rule_id),
             ("__tbFontFaceLayout", 0, wrap_font_face_layout),
             ("__tbFontFacePending", 0, wrap_font_face_pending),
@@ -92,6 +93,19 @@ fn font_face_status(ctx: Ctx<'_>, id: u64) -> Result<&'static str> {
         blitz_dom::font_face_events::FontFaceRuleStatus::Error => "error",
     };
     Ok(status)
+}
+
+// https://drafts.csswg.org/css-font-loading/#dom-fontface-load
+fn font_face_load(ctx: Ctx<'_>, id: u64) -> Result<bool> {
+    let world = world(&ctx)?;
+    let world = world.borrow();
+    let Some(mut parsed) = world.main_document_mut() else {
+        return Ok(false);
+    };
+    Ok(parsed
+        .document
+        .base
+        .load_font_face(blitz_dom::font_face_events::FontFaceId(id)))
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-constructor
@@ -325,6 +339,7 @@ crate::js::host_fn::host_fn!(wrap_unregister_font = unregister_font(ctx, token: 
 crate::js::host_fn::host_fn!(wrap_validate_font = validate_font(data: TypedArray<'_, u8>) -> bool);
 crate::js::host_fn::host_fn!(wrap_family_available = family_available(ctx, family: String) -> try bool);
 crate::js::host_fn::host_fn!(wrap_font_face_status = font_face_status(ctx, id: u64) -> try &'static str);
+crate::js::host_fn::host_fn!(wrap_font_face_load = font_face_load(ctx, id: u64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_font_face_rule_id = font_face_rule_id(ctx, sheet: u64, path: Vec<usize>) -> try u64);
 crate::js::host_fn::host_fn!(wrap_font_face_layout = font_face_layout(ctx) -> try ());
 crate::js::host_fn::host_fn!(wrap_font_face_pending = font_face_pending(ctx) -> try bool);
