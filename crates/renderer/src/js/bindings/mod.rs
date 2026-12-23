@@ -126,7 +126,7 @@ use node::element::{get_html_host, insert_html_unsafe_host, set_html_unsafe_host
 use super::events::{self, JsEvent, JsEventTarget};
 use super::node_wrappers::{NodeWrappers, WrapperSlot};
 
-use super::world::{BorrowedPrototype, Handle, RealmRegistry, WeakReferences, World};
+use super::world::{Handle, RealmRegistry, WeakReferences, World};
 
 thread_local! {
     static REALM_WORLDS: RefCell<HashMap<usize, Weak<RefCell<World>>>> =
@@ -944,7 +944,6 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
         ],
     );
     install_brands(ctx)?;
-    return_borrowed_prototypes(ctx)?;
     node::install(ctx)?;
     range::install(ctx)?;
     Class::<JsAttr>::define(&globals)?;
@@ -1602,12 +1601,19 @@ pub(crate) fn wrap_node<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js>> {
     Ok(value)
 }
 
+// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface — an object of a document belongs to the realm of its window, so making one is a use of that window.
+pub(crate) fn build_realm(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
+    World::realm(world)
+        .map(drop)
+        .map_err(|error| Exception::throw_internal(ctx, &error.to_string()))
+}
+
 // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
 pub(crate) fn realm_window<'js>(
     ctx: &Ctx<'js>,
     world: &Rc<RefCell<World>>,
 ) -> Result<Option<Object<'js>>> {
-    World::realm(world).map_err(|error| Exception::throw_internal(ctx, &error.to_string()))?;
+    build_realm(ctx, world)?;
     let window = world.borrow().window_object();
     window.map(|window| window.restore(ctx)).transpose()
 }
@@ -1700,55 +1706,20 @@ fn node_wrapper_prototype<'js>(
             .stamp_creation_realm(id, owner);
     }
     let creator = world_rc.borrow().registry().borrow().creation_realm(id);
-    let creator = creator.or(owner);
-    if let Some(proto) = creator
-        .as_ref()
-        .and_then(|creator| creator.borrow().brand(brand))
-    {
-        return proto.restore(ctx).map(Some);
-    }
-    let Some(prototype) = world_rc.borrow().brand(brand) else {
-        return Ok(None);
-    };
+    let creator = creator
+        .or(owner)
+        .filter(|creator| !Rc::ptr_eq(creator, &world_rc));
     if let Some(creator) = creator {
-        creator
-            .borrow_mut()
-            .handles
-            .borrowed_prototypes
-            .push(BorrowedPrototype {
-                node: id,
-                brand: brand.to_owned(),
-                prototype: prototype.clone(),
-            });
-    }
-    prototype.restore(ctx).map(Some)
-}
-
-// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-fn return_borrowed_prototypes(ctx: &Ctx<'_>) -> Result<()> {
-    let world_rc = world(ctx)?;
-    let borrowed = std::mem::take(&mut world_rc.borrow_mut().handles.borrowed_prototypes);
-    let wrappers = Rc::clone(&world_rc.borrow().wrappers);
-    for BorrowedPrototype {
-        node,
-        brand,
-        prototype,
-    } in borrowed
-    {
-        let node = world_rc.borrow().registry().borrow_mut().live_node_id(node);
-        let Some(saved) = wrappers.get(node) else {
-            continue;
-        };
-        let wrapper = Object::from_js(ctx, saved.restore(ctx)?)?;
-        if wrapper.get_prototype() != Some(prototype.restore(ctx)?) {
-            continue;
-        }
-        let own = world_rc.borrow().brand(&brand);
-        if let Some(own) = own {
-            wrapper.set_prototype(Some(&own.restore(ctx)?))?;
+        build_realm(ctx, &creator)?;
+        if let Some(prototype) = creator.borrow().brand(brand) {
+            return prototype.restore(ctx).map(Some);
         }
     }
-    Ok(())
+    world_rc
+        .borrow()
+        .brand(brand)
+        .map(|prototype| prototype.restore(ctx))
+        .transpose()
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom:html-element

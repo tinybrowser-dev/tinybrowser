@@ -1203,13 +1203,6 @@ pub(crate) struct World {
     next_file_picker: u64,
 }
 
-// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface — the prototype a wrapper borrows while the realm of its document is not built yet.
-pub(crate) struct BorrowedPrototype {
-    pub(crate) node: NodeId,
-    pub(crate) brand: String,
-    pub(crate) prototype: Persistent<Object<'static>>,
-}
-
 // https://tc39.es/ecma262/#sec-code-realms
 #[derive(Default)]
 pub(crate) struct RealmHandles {
@@ -1221,7 +1214,6 @@ pub(crate) struct RealmHandles {
     pub(crate) next_standalone_target: u64,
     pub(crate) caches: RealmCaches,
     pub(crate) brands: HashMap<String, Persistent<Object<'static>>>,
-    pub(crate) borrowed_prototypes: Vec<BorrowedPrototype>,
     pub(crate) bridge: Option<Persistent<Object<'static>>>,
     pub(crate) location_object: Option<Persistent<Object<'static>>>,
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke

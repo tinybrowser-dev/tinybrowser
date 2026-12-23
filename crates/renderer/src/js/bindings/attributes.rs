@@ -1,6 +1,6 @@
 use super::{
-    FromJs, HANDLER_ATTRIBUTES, OptString, WINDOW_HANDLER_NAMES, WebIdlString, child_value,
-    deref_weak, is_window_reflecting_handler, make_weak, realm_registry,
+    FromJs, HANDLER_ATTRIBUTES, OptString, WINDOW_HANDLER_NAMES, WebIdlString, build_realm,
+    child_value, deref_weak, is_window_reflecting_handler, make_weak, realm_registry,
     schedule_mutation_delivery, string_value, throw_dom, with_node_data, world, world_for_node,
     wrap_node,
 };
@@ -1216,12 +1216,19 @@ pub(crate) fn attr_state(ctx: &Ctx<'_>, scope: NodeId, id: u64) -> Result<AttrSt
 
 fn attr_context<'js>(ctx: &Ctx<'js>, scope: NodeId, id: u64) -> Result<Ctx<'js>> {
     let state = attr_state(ctx, scope, id)?;
-    let owner = world_for_node(ctx, state.document)?;
+    Ok(attr_prototype(ctx, state.document)?.ctx().clone())
+}
+
+// https://dom.spec.whatwg.org/#concept-node-document
+// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
+fn attr_prototype<'js>(ctx: &Ctx<'js>, document: NodeId) -> Result<Object<'js>> {
+    let owner = world_for_node(ctx, document)?;
+    build_realm(ctx, &owner)?;
     let prototype = owner
         .borrow()
         .brand("Attr")
         .ok_or_else(|| Exception::throw_internal(ctx, "missing Attr prototype"))?;
-    Ok(prototype.restore(ctx)?.ctx().clone())
+    prototype.restore(ctx)
 }
 
 pub(crate) fn attr_owner(ctx: &Ctx<'_>, scope: NodeId, id: u64) -> Option<NodeId> {
@@ -1378,12 +1385,7 @@ pub(crate) fn attr_wrapper<'js>(ctx: &Ctx<'js>, id: u64) -> Result<Value<'js>> {
         return Ok(value);
     }
     // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-    let owner = world_for_node(&home, state.document)?;
-    let proto = owner
-        .borrow()
-        .brand("Attr")
-        .ok_or_else(|| Exception::throw_internal(ctx, "missing Attr prototype"))?;
-    let proto = proto.restore(ctx)?;
+    let proto = attr_prototype(&home, state.document)?;
     let class = super::host::instance_proto(
         JsAttr {
             id,
