@@ -317,8 +317,12 @@ impl Document {
                 self.adopt_js_work();
             }
             Task::CspViolation(violations) => self.deliver_csp_violations(&violations),
-            Task::SelectionChanged(node) => {
-                self.fire_js(|js| js.fire_selection_changed(node));
+            Task::TextControlSelect(node) => {
+                self.fire_js(|js| js.fire_text_control_select(node));
+                self.adopt_js_work();
+            }
+            Task::SelectionChange(node) => {
+                self.fire_js(|js| js.fire_selectionchange(node));
                 self.adopt_js_work();
             }
             Task::ToggleEvent(node) => self.run_toggle_task(node),
@@ -383,6 +387,7 @@ impl Document {
     }
 
     pub(crate) fn adopt_js_work(&mut self) {
+        self.world.borrow().queue_selectionchange_events();
         for _ in 0..MAX_REALM_REQUESTS_PER_TURN {
             let Some(request) = self.world.borrow().pop_outbox() else {
                 break;

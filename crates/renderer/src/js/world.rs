@@ -976,15 +976,6 @@ pub(crate) struct WeakReferences {
 
 pub(crate) type ChildFrameHost = Rc<dyn Fn(&Rc<RefCell<World>>, FrameId, NodeId)>;
 
-pub(crate) type AuxiliaryFrameHost =
-    Rc<dyn Fn(&Rc<RefCell<World>>, FrameId, crate::protocol::OpenerPolicy)>;
-
-#[derive(Clone)]
-pub(crate) struct FrameHost {
-    pub(crate) child: ChildFrameHost,
-    pub(crate) auxiliary: AuxiliaryFrameHost,
-}
-
 pub(crate) type FontFaceKey = (
     parley::fontique::FontWidth,
     parley::fontique::FontStyle,
@@ -1162,7 +1153,7 @@ pub(crate) struct WindowData {
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     pub(crate) bindings: Rc<RefCell<Vec<String>>>,
     pub(crate) viewport: Cell<crate::protocol::Viewport>,
-    pub(crate) frame_host: Option<FrameHost>,
+    pub(crate) frame_host: Option<ChildFrameHost>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — replies live outside the realm: a document.open() step replaces it mid-evaluation.
     pub(crate) evaluation_replies: Rc<RefCell<HashMap<String, EvaluationSlot>>>,
     pub(crate) events: EventTargetState,
@@ -2708,11 +2699,11 @@ impl World {
                 .push((frame, container));
             return false;
         };
-        (host.child)(world_rc, frame, container);
+        host(world_rc, frame, container);
         true
     }
 
-    pub(crate) fn set_frame_host(&mut self, host: FrameHost) {
+    pub(crate) fn set_frame_host(&mut self, host: ChildFrameHost) {
         self.win.borrow_mut().frame_host = Some(host);
     }
 
@@ -2817,19 +2808,6 @@ impl World {
         }
         // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
         world_rc.borrow_mut().consume_user_activation();
-        if !services.opens_window_as_tab()
-            && let Some(frame) = World::create_auxiliary(
-                world_rc,
-                url,
-                target,
-                opener,
-                true,
-                payload,
-                referrer_policy,
-            )
-        {
-            return Some(OpenedNavigable::Frame(frame));
-        }
         let opened = services.window_open(url, target, opener, &source, payload)?;
         if let Some(local) = opened.local
             && let Some(popup_services) = services.for_assignment(local.assignment)
@@ -2866,69 +2844,6 @@ impl World {
             navigation = navigation.without_referrer();
         }
         world_rc.borrow_mut().queue_frame_navigation(navigation);
-    }
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
-    pub(crate) fn create_auxiliary(
-        world_rc: &Rc<RefCell<World>>,
-        url: Option<&Url>,
-        target: &TargetName,
-        opener: crate::protocol::OpenerPolicy,
-        allow_cross_origin: bool,
-        payload: &crate::protocol::NavigationPayload,
-        referrer_policy: Option<net::ReferrerPolicy>,
-    ) -> Option<FrameId> {
-        let current = world_rc.borrow().frame()?;
-        if !world_rc.borrow().allows_auxiliary_navigation()
-            || !world_rc
-                .borrow()
-                .may_host_auxiliary(url, allow_cross_origin)
-        {
-            return None;
-        }
-        let (frame, host) = {
-            let world = world_rc.borrow();
-            let shared = world.runtime.shared.clone();
-            let mut shared = shared.lock();
-            if shared.tree.len() >= MAX_FRAMES {
-                return None;
-            }
-            let frame = shared.allocate_frame();
-            let sandbox = world.doc.borrow().sandbox.auxiliary_flags();
-            shared.tree.add_auxiliary(
-                current,
-                frame,
-                opener == crate::protocol::OpenerPolicy::Keep,
-                sandbox,
-            );
-            if let Some(name) = target.new_context_name() {
-                shared.tree.set_name(frame, name.as_str().to_owned());
-            }
-            (frame, world.win.borrow().frame_host.clone())
-        };
-        let Some(host) = host else {
-            world_rc.borrow().runtime.shared.lock().tree.remove(frame);
-            return None;
-        };
-        (host.auxiliary)(world_rc, frame, opener);
-        World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy, None);
-        Some(frame)
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
-    fn may_host_auxiliary(&self, url: Option<&Url>, allow_cross_origin: bool) -> bool {
-        if allow_cross_origin {
-            return true;
-        }
-        url.is_none_or(|url| {
-            if url.scheme() == "about" {
-                return true;
-            }
-            if url.scheme() == "blob" {
-                return self.object_url_origin(url.as_str()).is_some();
-            }
-            web_origin::from_url(url) == self.doc.borrow().origin
-        })
     }
 
     pub(crate) fn queue_deferred_script(&mut self, id: NodeId) {
@@ -3004,27 +2919,6 @@ impl World {
                 shared.remove_child_navigable(frame, *container);
             }
         }
-    }
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
-    pub(crate) fn close_auxiliary(&self, frame: FrameId) {
-        let victims = {
-            let shared = self.runtime.shared.lock();
-            if shared.tree.opener(frame).is_none() {
-                return;
-            }
-            let mut victims = vec![frame];
-            let mut pending: Vec<FrameId> = shared.tree.children(frame).to_vec();
-            while let Some(child) = pending.pop() {
-                pending.extend(shared.tree.children(child).iter().copied());
-                victims.push(child);
-            }
-            victims
-        };
-        for frame in victims {
-            self.fire_frame_unload(frame);
-        }
-        self.runtime.shared.lock().close_auxiliary(frame);
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
@@ -3557,11 +3451,24 @@ impl World {
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-    pub(crate) fn queue_selection_changed(&mut self, id: NodeId) {
+    pub(crate) fn queue_text_control_select(&mut self, id: NodeId) {
         self.task_sink.push(
             crate::task_queue::TaskSource::UserInteraction,
-            crate::task_queue::RealmTask::SelectionChanged(id),
+            crate::task_queue::RealmTask::TextControlSelect(id),
         );
+    }
+
+    // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
+    pub(crate) fn queue_selectionchange_events(&self) {
+        for parsed in self.runtime.documents.borrow_mut().values_mut() {
+            let document = parsed.id;
+            for node in parsed.document.take_selectionchange_targets() {
+                self.task_sink.push(
+                    crate::task_queue::TaskSource::UserInteraction,
+                    crate::task_queue::RealmTask::SelectionChange(NodeId { document, node }),
+                );
+            }
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
@@ -4083,6 +3990,21 @@ impl World {
         if let Some(mut parsed) = self.main_document_mut() {
             parsed.ready_state = state;
         }
+    }
+
+    // https://dom.spec.whatwg.org/#slotable-assigned
+    pub(crate) fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
+        self.document(id).and_then(|parsed| {
+            parsed
+                .document
+                .base
+                .get_node(id.node)
+                .and_then(blitz_dom::Node::assigned_slot_id)
+                .map(|node| NodeId {
+                    document: id.document,
+                    node,
+                })
+        })
     }
 
     pub(crate) fn node_parent(&self, id: NodeId) -> Option<NodeId> {

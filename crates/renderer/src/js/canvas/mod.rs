@@ -3329,7 +3329,7 @@ fn draw_text_with(
     let (font, align, baseline, letter_spacing, word_spacing, lang, kerning, stretch) =
         with_canvas(ctx, &this.0, |canvas| {
             (
-                canvas.font().to_owned(),
+                canvas.font().clone(),
                 canvas.text_align(),
                 canvas.text_baseline(),
                 canvas.letter_spacing().to_owned(),
@@ -3340,11 +3340,10 @@ fn draw_text_with(
             )
         })?;
     let language = resolved_language(ctx, &this.0, &lang);
-    let font_size = text::font_size(&font);
     let style = text::TextStyle {
         font: &font,
-        letter_spacing: text::length_px(&letter_spacing, font_size),
-        word_spacing: text::length_px(&word_spacing, font_size),
+        letter_spacing: text::length_px(&letter_spacing, font.size),
+        word_spacing: text::length_px(&word_spacing, font.size),
         language: language.as_deref(),
         kerning: &kerning,
         stretch,
@@ -3682,7 +3681,7 @@ fn measure_text(this: This<Object<'_>>, text: CanvasString) -> Result<Value<'_>>
     let (font, align, baseline, direction, letter_spacing, word_spacing, lang, kerning, stretch) =
         with_canvas(ctx, &this.0, |canvas| {
             (
-                canvas.font().to_owned(),
+                canvas.font().clone(),
                 canvas.text_align(),
                 canvas.text_baseline(),
                 canvas.direction(),
@@ -3694,11 +3693,10 @@ fn measure_text(this: This<Object<'_>>, text: CanvasString) -> Result<Value<'_>>
             )
         })?;
     let language = resolved_language(ctx, &this.0, &lang);
-    let font_size = text::font_size(&font);
     let style = text::TextStyle {
         font: &font,
-        letter_spacing: text::length_px(&letter_spacing, font_size),
-        word_spacing: text::length_px(&word_spacing, font_size),
+        letter_spacing: text::length_px(&letter_spacing, font.size),
+        word_spacing: text::length_px(&word_spacing, font.size),
         language: language.as_deref(),
         kerning: &kerning,
         stretch,
@@ -4224,52 +4222,51 @@ fn color_object(object: &Object<'_>) -> Option<[u8; 4]> {
 }
 
 fn get_font(this: This<Object<'_>>) -> Result<Value<'_>> {
-    let font = with_canvas(this.0.ctx(), &this.0, |canvas| canvas.font().to_owned())?;
+    let font = with_canvas(this.0.ctx(), &this.0, |canvas| {
+        canvas.font().as_str().to_owned()
+    })?;
     Ok(rquickjs::String::from_str(this.0.ctx().clone(), &font)?.into_value())
 }
 
+// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
 fn set_font_binding(this: This<Object<'_>>, value: CanvasString) -> Result<()> {
     let ctx = this.0.ctx();
-    let style = context_canvas_node(ctx, &this.0)?
-        .and_then(|id| attribute_value(ctx, id, "style").ok())
-        .unwrap_or_default();
-    let (base_size, line_height) = canvas_style_metrics(&style);
-    let Some(font) = text::canonical_font(&value, base_size, line_height) else {
+    let Some(style) = computed_font(ctx, context_canvas_node(ctx, &this.0)?, &value)? else {
         return Ok(());
     };
-    with_canvas(ctx, &this.0, |canvas| canvas.set_font(font))
+    with_canvas(ctx, &this.0, |canvas| {
+        canvas.set_font(state::CanvasFont::new(&style));
+    })
 }
 
-// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
-fn canvas_style_metrics(style: &str) -> (f32, f32) {
-    let mut size = 10.0;
-    let mut line_height = None;
-    for declaration in style.split(';') {
-        let Some((name, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "font-size" => {
-                if let Some(px) = value
-                    .strip_suffix("px")
-                    .and_then(|value| value.trim().parse::<f32>().ok())
-                {
-                    size = px;
-                }
-            }
-            "line-height" => line_height = Some(value),
-            _ => {}
-        }
-    }
-    let line_height = line_height.map_or(size * 1.2, |value| {
-        value
-            .strip_suffix("px")
-            .and_then(|value| value.trim().parse::<f32>().ok())
-            .or_else(|| value.trim().parse::<f32>().ok().map(|value| value * size))
-            .unwrap_or(size * 1.2)
-    });
-    (size, line_height)
+// https://html.spec.whatwg.org/multipage/canvas.html#font-style-source-object
+fn computed_font(
+    ctx: &Ctx<'_>,
+    source: Option<NodeId>,
+    value: &str,
+) -> Result<Option<style::servo_arc::Arc<style::properties::ComputedValues>>> {
+    let world = world(ctx)?;
+    let world = world.borrow();
+    let seconds = world.runtime.animation_seconds();
+    let parsed = match source {
+        Some(id) => world.document_mut(id),
+        None => world.main_document_mut(),
+    };
+    let Some(mut parsed) = parsed else {
+        let base = blitz_dom::BaseDocument::new(blitz_dom::DocumentConfig {
+            font_ctx: Some(world.runtime.font_ctx.clone()),
+            ua_stylesheets: Vec::new(),
+            ..blitz_dom::DocumentConfig::default()
+        });
+        return Ok(dom::css::font::computed_font(&base, None, value));
+    };
+    let base = &mut parsed.document.base;
+    base.resolve_if_needed(seconds);
+    Ok(dom::css::font::computed_font(
+        base,
+        source.map(|id| id.node),
+        value,
+    ))
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-lang

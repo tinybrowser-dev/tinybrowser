@@ -1133,6 +1133,7 @@ impl JsNode {
             .map_err(|err| throw_dom_error(&ctx, err))?;
         drop(target);
         drop(world);
+        schedule_mutation_delivery(&ctx)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         super::super::install_parsed_handlers(&ctx, id)?;
         wrap_node(&ctx, id)

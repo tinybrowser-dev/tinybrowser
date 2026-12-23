@@ -521,7 +521,8 @@ fn deliver_parser_mutations(world: &Rc<RefCell<World>>, document: u32) {
         let world_ref = world.borrow();
         let recorded = world_ref
             .document(NodeId::from_raw((document, 0)))
-            .is_some_and(|parsed| !parsed.document.side.journal.is_empty());
+            .is_some_and(|parsed| !parsed.document.side.journal.is_empty())
+            || world_ref.runtime.documents.borrow().has_slot_signals();
         if !recorded || world_ref.doc().state.script_nesting_level > 0 {
             return;
         }

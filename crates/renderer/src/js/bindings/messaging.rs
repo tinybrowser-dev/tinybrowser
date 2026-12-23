@@ -94,7 +94,6 @@ fn install_frame_functions(globals: &Object<'_>) -> Result<()> {
             ("__tbBroadcastChannelId", 0, wrap_broadcast_channel_id),
             ("__tbBroadcastPost", 3, wrap_broadcast_post),
             ("__tbIsOutOfBoundsView", 1, wrap_is_out_of_bounds_view),
-            ("__tbCloseFrame", 1, wrap_close_frame),
             ("__tbFrameAwaitingReplay", 1, wrap_frame_awaiting_replay),
             (
                 "__tbFrameAddEventListener",
@@ -188,29 +187,6 @@ fn create_shared_buffer(
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
 fn is_out_of_bounds_view(value: rquickjs::Value<'_>) -> bool {
     rquickjs::is_out_of_bounds_view(&value)
-}
-
-// https://html.spec.whatwg.org/multipage/browsers.html#crossoriginproperties-(-o-
-// https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-fn close_frame(ctx: Ctx<'_>, frame: f64) {
-    let Some(frame) = protocol_id(frame) else {
-        return;
-    };
-    let Ok(world) = world(&ctx) else {
-        return;
-    };
-    let Some(caller) = world.borrow().frame() else {
-        return;
-    };
-    let frame = FrameId::new(frame);
-    {
-        let shared = world.borrow().shared();
-        if shared.lock().tree.opener(frame) != Some(caller) {
-            return;
-        }
-    }
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
-    world.borrow().close_auxiliary(frame);
 }
 
 // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
@@ -1184,7 +1160,6 @@ crate::js::host_fn::host_fn!(wrap_set_frame_name = set_frame_name(ctx, frame: f6
 crate::js::host_fn::host_fn!(wrap_broadcast_channel_id = broadcast_channel_id(ctx, ) -> try f64);
 crate::js::host_fn::host_fn!(wrap_broadcast_post = broadcast_post(ctx, name: String, payload: String, channel: u64) -> ());
 crate::js::host_fn::host_fn!(wrap_is_out_of_bounds_view = is_out_of_bounds_view(value: rquickjs::Value<'_>) -> bool);
-crate::js::host_fn::host_fn!(wrap_close_frame = close_frame(ctx, frame: f64) -> ());
 crate::js::host_fn::host_fn!(wrap_frame_awaiting_replay = frame_awaiting_replay(ctx, frame: f64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_frame_add_event_listener = frame_add_event_listener(ctx, frame: f64, typ: Value<'js>, callback: Value<'js>, options: rquickjs::function::Opt<Value<'js>>) -> try ());
 crate::js::host_fn::host_fn!(wrap_frame_remove_event_listener = frame_remove_event_listener(ctx, frame: f64, typ: Value<'js>, callback: Value<'js>, options: rquickjs::function::Opt<Value<'js>>) -> try ());

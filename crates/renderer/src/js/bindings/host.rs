@@ -1120,6 +1120,10 @@ fn node_interface_matches(
         "NonDocumentTypeChildNode" => {
             is_character_data || matches!(data, Some(NodeData::Element(_)))
         }
+        "Slottable" => matches!(
+            data,
+            Some(NodeData::Element(_) | NodeData::Text(_) | NodeData::CDataSection { .. })
+        ),
         "HTMLHyperlinkElementUtils" => {
             crate::dom::tree::is_html_tag(data, "a") || crate::dom::tree::is_html_tag(data, "area")
         }

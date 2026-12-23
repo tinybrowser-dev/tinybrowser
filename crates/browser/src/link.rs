@@ -1727,10 +1727,9 @@ async fn route_window_call(
         BrowsingContextCall::FrameCreated(browsing::FrameCreated {
             frame,
             parent,
-            kind,
             sandbox,
         }) => {
-            route_frame_created(context, assignment, id, frame, parent, kind, sandbox).await?;
+            route_frame_created(context, assignment, id, frame, parent, sandbox).await?;
         }
         BrowsingContextCall::FrameDestroyed(browsing::FrameDestroyed { frame }) => {
             route_frame_destroyed(context, assignment, id, frame).await?;
@@ -1826,7 +1825,6 @@ async fn route_frame_created(
     id: RequestId,
     frame: FrameId,
     parent: FrameId,
-    kind: renderer::FrameKind,
     sandbox: renderer::SandboxFlags,
 ) -> Result<(), RendererViolation> {
     let Some(tab) = assignment.tab() else {
@@ -1834,7 +1832,7 @@ async fn route_frame_created(
     };
     match context
         .tabs
-        .register_frame(tab, frame, parent, kind, sandbox, assignment.id())
+        .register_frame(tab, frame, parent, sandbox, assignment.id())
     {
         Ok(false) => return Err(RendererViolation),
         Ok(true)
@@ -2367,14 +2365,13 @@ impl ServiceContext {
         assignment: &Assignment,
         frame: FrameId,
         parent: FrameId,
-        kind: renderer::FrameKind,
         sandbox: renderer::SandboxFlags,
     ) -> Option<ServicePayload> {
         // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context.
         let tab = assignment.tab()?;
         match self
             .tabs
-            .register_frame(tab, frame, parent, kind, sandbox, assignment.id())
+            .register_frame(tab, frame, parent, sandbox, assignment.id())
         {
             Ok(true)
             | Err(
@@ -3237,9 +3234,8 @@ impl ServiceContext {
             BrowsingContextCall::FrameCreated(browsing::FrameCreated {
                 frame,
                 parent,
-                kind,
                 sandbox,
-            }) => self.sync_frame_created(assignment, frame, parent, kind, sandbox),
+            }) => self.sync_frame_created(assignment, frame, parent, sandbox),
             BrowsingContextCall::FrameDestroyed(browsing::FrameDestroyed { frame }) => {
                 self.sync_frame_destroyed(assignment, frame)
             }

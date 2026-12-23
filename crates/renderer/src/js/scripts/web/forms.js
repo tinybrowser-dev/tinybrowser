@@ -460,6 +460,9 @@
     }
   };
 
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#selectionmode
+  const SELECTION_MODES = new Set(['select', 'start', 'end', 'preserve']);
+
   const selectionMethods = {
     setSelectionRange: {
       value: function(start, end, direction) {
@@ -479,11 +482,15 @@
     setRangeText: {
       value: function(replacement, start, end, selectionMode) {
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
-        if (arguments.length === 0) {
-          throw new TypeError('setRangeText: at least 1 argument required');
+        if (arguments.length === 0 || arguments.length === 2) {
+          throw new TypeError('setRangeText: 1, 3 or 4 arguments required');
+        }
+        replacement = String(replacement);
+        const mode = selectionMode === undefined ? 'preserve' : String(selectionMode);
+        if (!SELECTION_MODES.has(mode)) {
+          throw new TypeError('setRangeText: invalid selection mode');
         }
         requireSelection(this);
-        replacement = String(replacement);
         let rangeStart;
         let rangeEnd;
         if (arguments.length === 1) {
@@ -501,9 +508,8 @@
         rangeEnd = Math.min(rangeEnd, length);
         const selectionStart = this.selectionStart;
         const selectionEnd = this.selectionEnd;
-        const mode = selectionMode === undefined ? 'preserve' : String(selectionMode);
-        this.value =
-          this.value.slice(0, rangeStart) + replacement + this.value.slice(rangeEnd);
+        host.__tbSetRelevantValue(
+          this, this.value.slice(0, rangeStart) + replacement + this.value.slice(rangeEnd));
         const newEnd = rangeStart + replacement.length;
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
         if (mode === 'select') {

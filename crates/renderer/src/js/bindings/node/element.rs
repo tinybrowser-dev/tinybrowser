@@ -3510,24 +3510,10 @@ pub(crate) fn element_client_rects(world: &World, id: NodeId) -> Vec<(f64, f64, 
     if !node.has_boxes() {
         return Vec::new();
     }
-    let mut rects: Vec<(f64, f64, f64, f64)> = base
-        .node_client_rects(id.node)
+    base.node_client_rects(id.node)
         .into_iter()
         .map(|rect| (rect.x, rect.y, rect.width, rect.height))
-        .collect();
-    // https://drafts.csswg.org/css-inline-3/#invisible-line-boxes
-    if rects.is_empty() {
-        let position = node.absolute_position(0.0, 0.0);
-        let size = node.final_layout().size;
-        let scroll = base.viewport_scroll();
-        rects.push((
-            f64::from(position.x) - scroll.x,
-            f64::from(position.y) - scroll.y,
-            f64::from(size.width),
-            f64::from(size.height),
-        ));
-    }
-    rects
+        .collect()
 }
 
 pub(crate) fn bounding_rect(rects: &[(f64, f64, f64, f64)]) -> Option<(f64, f64, f64, f64)> {

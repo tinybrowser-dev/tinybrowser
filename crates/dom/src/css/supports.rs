@@ -60,7 +60,7 @@ pub fn supports_condition(text: &str) -> bool {
 
 fn parse_condition(text: &str) -> bool {
     let url_data = url_data();
-    let mut context = parser_context(&url_data);
+    let mut context = parser_context(&url_data, CssRuleType::Style);
     let mut parser = Parser::new(text);
     let Ok(condition) = style::stylesheets::supports_rule::SupportsCondition::parse(&mut parser)
     else {

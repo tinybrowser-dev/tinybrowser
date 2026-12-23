@@ -928,28 +928,11 @@ impl Engine {
             }
             adopted = true;
             for (parent, created) in batch.drain(..) {
-                let (frame, container, document) = match created {
-                    CreatedFrame::Child {
-                        frame,
-                        container,
-                        document,
-                    } => (frame, container, document),
-                    CreatedFrame::Auxiliary { frame, document } => {
-                        // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-                        self.runtime.services.frame_created(
-                            frame,
-                            parent,
-                            crate::FrameKind::Auxiliary,
-                            document.world().borrow().doc().sandbox,
-                        );
-                        self.frames.insert(frame, document);
-                        if let Some(document) = self.frames.get_mut(&frame) {
-                            document.ensure_js_ok();
-                        }
-                        self.seed_frame_history(frame);
-                        continue;
-                    }
-                };
+                let CreatedFrame {
+                    frame,
+                    container,
+                    document,
+                } = created;
                 if !self.runtime.shared.lock().tree.is_alive(frame) {
                     continue;
                 }
@@ -960,12 +943,7 @@ impl Engine {
                     .map_or_else(crate::protocol::SandboxFlags::default, |document| {
                         crate::document::sandboxing_flags(&document.world(), container)
                     });
-                self.runtime.services.frame_created(
-                    frame,
-                    parent,
-                    crate::FrameKind::Child,
-                    sandbox,
-                );
+                self.runtime.services.frame_created(frame, parent, sandbox);
                 self.frames.insert(frame, document);
                 self.seed_frame_history(frame);
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
@@ -2896,9 +2874,7 @@ impl Engine {
         };
         let shared = self.runtime.shared.lock();
         let tree = &shared.tree;
-        if tree.is_inclusive_descendant(initiator, chosen)
-            || tree.auxiliary_opener(chosen) == Some(initiator)
-        {
+        if tree.is_inclusive_descendant(initiator, chosen) {
             return true;
         }
         if tree.top_level(initiator) == chosen {

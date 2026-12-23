@@ -17,6 +17,7 @@ mod fonts;
 mod forms;
 mod history;
 mod images;
+mod inline_rects;
 mod modes;
 mod network;
 mod private_network;

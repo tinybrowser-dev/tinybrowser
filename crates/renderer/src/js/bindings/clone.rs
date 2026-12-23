@@ -143,6 +143,8 @@ fn retarget_adopted_subtree(ctx: &Ctx<'_>, from: NodeId, to: NodeId) -> Result<(
         let store = owner.borrow().runtime.documents.clone();
         if let Ok(mut documents) = store.try_borrow_mut() {
             documents.retarget_element_references(&adopted);
+            // https://dom.spec.whatwg.org/#shadow-tree-slots
+            documents.retarget_slots(&adopted);
         }
     }
     Ok(())

@@ -310,22 +310,6 @@
     enumerable: true,
     configurable: true,
   });
-  Object.defineProperties(table.HTMLSlotElement, {
-    assignedNodes: {
-      value: function() {
-        const host = this.getRootNode()?.host;
-        if (!host) return [];
-        const name = this.getAttribute('name') || '';
-        return Array.from(host.childNodes).filter(node =>
-          node.nodeType !== 1 ? name === '' : (node.getAttribute('slot') || '') === name);
-      },
-      writable: true, configurable: true, enumerable: true,
-    },
-    assignedElements: {
-      value: function() { return this.assignedNodes().filter(node => node.nodeType === 1); },
-      writable: true, configurable: true, enumerable: true,
-    },
-  });
   Object.defineProperty(host, '__tb_brandTable', {
     enumerable: false,
     configurable: true,

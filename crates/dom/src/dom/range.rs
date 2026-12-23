@@ -52,6 +52,11 @@ impl RangeState {
     }
 
     #[must_use]
+    pub fn same_boundaries(&self, other: &Self) -> bool {
+        self.start == other.start && self.end == other.end
+    }
+
+    #[must_use]
     pub fn document(&self) -> u32 {
         match self.attr {
             Some(attr) => attr.scope.document,
@@ -73,6 +78,9 @@ pub struct RangeTable {
     slots: Vec<Option<RangeSlot>>,
     free: Vec<usize>,
     live: usize,
+    // https://w3c.github.io/selection-api/#selectionchange-event
+    watched: Option<usize>,
+    watched_moved: bool,
 }
 
 impl RangeTable {
@@ -106,13 +114,27 @@ impl RangeTable {
     }
 
     pub fn set(&mut self, slot: usize, state: RangeState) -> bool {
+        let watched = self.watched == Some(slot);
         match self.slots.get_mut(slot) {
             Some(Some(entry)) => {
+                self.watched_moved |= watched && !entry.state.same_boundaries(&state);
                 entry.state = state;
                 true
             }
             _ => false,
         }
+    }
+
+    // https://w3c.github.io/selection-api/#selectionchange-event
+    pub const fn watch(&mut self, slot: Option<usize>) {
+        self.watched = slot;
+        self.watched_moved = false;
+    }
+
+    // https://w3c.github.io/selection-api/#selectionchange-event
+    #[must_use]
+    pub const fn take_watched_move(&mut self) -> bool {
+        std::mem::replace(&mut self.watched_moved, false)
     }
 
     pub fn free(&mut self, slot: usize) {
@@ -133,11 +155,15 @@ impl RangeTable {
         self.live == 0
     }
 
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut RangeState> {
-        self.slots
-            .iter_mut()
-            .flatten()
-            .map(|entry| &mut entry.state)
+    pub fn adjust(&mut self, mut change: impl FnMut(&mut RangeState)) {
+        let before = self.watched.and_then(|slot| self.get(slot));
+        for entry in self.slots.iter_mut().flatten() {
+            change(&mut entry.state);
+        }
+        let after = self.watched.and_then(|slot| self.get(slot));
+        if let (Some(before), Some(after)) = (before, after) {
+            self.watched_moved |= !before.same_boundaries(&after);
+        }
     }
 }
 
@@ -402,13 +428,13 @@ pub fn ancestor_span(
 
 // https://dom.spec.whatwg.org/#concept-node-insert
 pub fn adjust_for_insert(ranges: &mut RangeTable, parent: NodeId, index: u32, count: u32) {
-    for range in ranges.iter_mut() {
+    ranges.adjust(|range| {
         for point in [&mut range.start, &mut range.end] {
             if point.node == parent && point.offset > index {
                 point.offset = point.offset.saturating_add(count);
             }
         }
-    }
+    });
 }
 
 // https://dom.spec.whatwg.org/#concept-node-remove
@@ -419,7 +445,7 @@ pub fn adjust_for_remove(
     index: u32,
     removed: NodeId,
 ) {
-    for range in ranges.iter_mut() {
+    ranges.adjust(|range| {
         for point in [&mut range.start, &mut range.end] {
             if is_inclusive_descendant(base, point.node, removed) {
                 *point = BoundaryPoint {
@@ -430,7 +456,7 @@ pub fn adjust_for_remove(
                 point.offset = point.offset.saturating_sub(1);
             }
         }
-    }
+    });
 }
 
 // https://dom.spec.whatwg.org/#concept-cd-replace
@@ -441,7 +467,7 @@ pub fn adjust_for_replace_data(
     count: u32,
     length: u32,
 ) {
-    for range in ranges.iter_mut() {
+    ranges.adjust(|range| {
         for point in [&mut range.start, &mut range.end] {
             if point.node != node {
                 continue;
@@ -455,7 +481,7 @@ pub fn adjust_for_replace_data(
                     .saturating_sub(count.min(point.offset.saturating_sub(offset)));
             }
         }
-    }
+    });
 }
 
 // https://dom.spec.whatwg.org/#dom-node-normalize
@@ -467,7 +493,7 @@ pub fn adjust_for_normalize(
     index: u32,
     length: u32,
 ) {
-    for range in ranges.iter_mut() {
+    ranges.adjust(|range| {
         for point in [&mut range.start, &mut range.end] {
             if point.node == sibling {
                 point.node = node;
@@ -477,7 +503,7 @@ pub fn adjust_for_normalize(
                 point.offset = length;
             }
         }
-    }
+    });
 }
 
 // https://dom.spec.whatwg.org/#concept-text-split
@@ -489,7 +515,7 @@ pub fn adjust_for_split(
     index: u32,
     offset: u32,
 ) {
-    for range in ranges.iter_mut() {
+    ranges.adjust(|range| {
         for point in [&mut range.start, &mut range.end] {
             if point.node == node && point.offset > offset {
                 point.node = new_node;
@@ -499,7 +525,7 @@ pub fn adjust_for_split(
                 point.offset += 1;
             }
         }
-    }
+    });
 }
 
 // https://dom.spec.whatwg.org/#concept-node-replace-all
@@ -508,7 +534,7 @@ pub fn adjust_for_replace_all(
     ranges: &mut RangeTable,
     parent: NodeId,
 ) {
-    for range in ranges.iter_mut() {
+    ranges.adjust(|range| {
         for point in [&mut range.start, &mut range.end] {
             if point.node == parent {
                 if point.offset > 0 {
@@ -521,5 +547,5 @@ pub fn adjust_for_replace_all(
                 };
             }
         }
-    }
+    });
 }

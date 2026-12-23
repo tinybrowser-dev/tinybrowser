@@ -5783,7 +5783,7 @@ mod tests {
     use crate::history::SessionHistory;
     use crate::navigable::NavigableUrl;
     use crate::site::Site;
-    use renderer::{EntryId, FrameId, FrameKind, SandboxFlags};
+    use renderer::{EntryId, FrameId, SandboxFlags};
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
@@ -5931,7 +5931,6 @@ mod tests {
                     tab,
                     frame,
                     FrameId::MAIN,
-                    FrameKind::Child,
                     SandboxFlags::parse(sandbox),
                     host,
                 )
@@ -6003,15 +6002,8 @@ mod tests {
         let host = crate::wire::RendererAssignmentId::new(1);
         let child = FrameId::new(2);
         assert!(
-            tabs.register_frame(
-                tab,
-                child,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::empty(),
-                host,
-            )
-            .expect("a fixture tab registers frames")
+            tabs.register_frame(tab, child, FrameId::MAIN, SandboxFlags::empty(), host,)
+                .expect("a fixture tab registers frames")
         );
         let committed = Url::parse("http://127.0.0.1/frame.html").expect("frame url");
         tabs.commit_child_frame(
