@@ -3181,7 +3181,7 @@ impl ServiceContext {
         for tab in tabs {
             if let Ok(handle) = self.browser.tab(tab) {
                 rt::spawn(async move {
-                    let _result = handle.reload().await;
+                    let _result = handle.reload(crate::ReloadCache::Revalidate).await;
                 });
             }
         }

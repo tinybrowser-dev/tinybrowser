@@ -1298,7 +1298,7 @@ impl Engine {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
         same_document: bool,
-        reload: bool,
+        reload: Option<net::RequestCache>,
     ) {
         if frame == FrameId::MAIN {
             return;
@@ -1307,13 +1307,16 @@ impl Engine {
         if let Some(document) = self.frames.get_mut(&frame) {
             document.cancel_frame_navigation();
         }
-        if same_document && !reload {
+        if same_document && reload.is_none() {
             let Some(document) = self.frames.get_mut(&frame) else {
                 return;
             };
             let _ = document.traverse_history(url, history);
             return;
         }
+        // https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag
+        // https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag
+        let cache = reload.unwrap_or(net::RequestCache::ForceCache);
         let cached = self
             .entry_cache
             .get(&entry)
@@ -1327,7 +1330,9 @@ impl Engine {
                 && let Ok(parsed) = Url::parse(url)
                 && matches!(parsed.scheme(), "http" | "https" | "about")
             {
-                let navigation = FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
+                let mut navigation =
+                    FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
+                navigation.cache = cache;
                 self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
                 return;
             }
@@ -1356,6 +1361,7 @@ impl Engine {
             if let NavigationReferrer::Client { policy } = &mut navigation.referrer {
                 *policy = None;
             }
+            navigation.cache = cache;
             self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
         } else if let Some(document) = self.frames.get_mut(&frame) {
             document.set_history(history);
@@ -2263,7 +2269,7 @@ impl Engine {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
         same_document: bool,
-        reload: bool,
+        reload: Option<net::RequestCache>,
     ) -> Result<(), TabError> {
         if !self.frames.contains_key(&frame) {
             return Err(TabError::UnknownFrame { frame: frame.get() });
@@ -3338,6 +3344,7 @@ impl Engine {
         request.method.clone_from(&navigation.method);
         request.body.clone_from(&navigation.body);
         request.content_type.clone_from(&navigation.content_type);
+        request.cache = navigation.cache;
         request.csp = gate.map(Box::new);
         request.referrer_policy = referrer_policy;
         request.required_csp = required_csp;
@@ -5032,7 +5039,7 @@ mod messaging_tests {
             state: None,
         };
         engine
-            .traverse_frame_history(child, child_entries[2], "about:blank", &blank, false, false)
+            .traverse_frame_history(child, child_entries[2], "about:blank", &blank, false, None)
             .expect("traverse");
         let _ready = engine.drain_ready();
         assert_eq!(

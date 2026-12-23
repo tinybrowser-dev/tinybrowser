@@ -320,7 +320,6 @@ pub(crate) struct QueuedDial {
     pub(crate) started: std::time::Instant,
     // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
     pub(crate) ancestors: Vec<Url>,
-    pub(crate) integrity: Option<String>,
 }
 
 impl QueuedDial {
@@ -335,7 +334,6 @@ impl QueuedDial {
             context,
             started: std::time::Instant::now(),
             ancestors: Vec::new(),
-            integrity: None,
         }
     }
 }
@@ -368,7 +366,6 @@ pub(crate) struct CompletedDial {
     pub(crate) req: DialRequest,
     pub(crate) started: std::time::Instant,
     pub(crate) ancestors: Vec<Url>,
-    pub(crate) integrity: Option<String>,
 }
 
 struct ActiveParse {
@@ -1669,7 +1666,6 @@ impl Document {
             req,
             started: std::time::Instant::now(),
             ancestors,
-            integrity: None,
         });
     }
 
@@ -4339,7 +4335,7 @@ impl Document {
             .or(self.world.borrow().doc().policy.referrer_policy)
             .unwrap_or_default();
         dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.integrity = self.script_integrity(id);
+        dial.req.integrity = self.script_integrity(id);
         self.queue_dial(dial);
         blocking
     }
@@ -4541,7 +4537,6 @@ impl Document {
             req,
             started,
             ancestors,
-            integrity,
         } = done;
         // https://w3c.github.io/resource-timing/#sec-resource-timing
         let timing = DialTiming::new(started, self.performance_now());
@@ -4557,17 +4552,10 @@ impl Document {
                 self.finish_js_fetch_dial(id, realm, redirected, &req.url, outcome);
             }
             DialContext::ModuleScript { job, key, .. } => {
-                self.finish_module_fetch(job, &key, outcome, integrity.as_deref());
+                self.finish_module_fetch(job, &key, outcome);
             }
             DialContext::ClassicScript { element, run } => {
-                self.finish_classic_script_dial(
-                    element,
-                    run,
-                    &req.url,
-                    &outcome,
-                    timing,
-                    integrity.as_deref(),
-                );
+                self.finish_classic_script_dial(element, run, &req.url, &outcome, timing);
             }
             DialContext::FrameLoad { embedder, sandbox } => {
                 // https://w3c.github.io/webappsec-csp/#should-block-response
@@ -4612,7 +4600,6 @@ impl Document {
         request_url: &Url,
         outcome: &DialOutcome,
         timing: DialTiming,
-        integrity: Option<&str>,
     ) {
         self.record_event(RendererEvent::Fetch {
             status: outcome.status,
@@ -4634,15 +4621,11 @@ impl Document {
                 net::csp::Destination::Script,
                 Some(element),
             );
-        // https://www.w3.org/TR/SRI/#verify-integrity
         let body = match &outcome.body {
             crate::protocol::ResponseBody::Bytes(body) => Some(body.as_slice()),
             crate::protocol::ResponseBody::Undecodable
             | crate::protocol::ResponseBody::Streamed(_) => None,
         };
-        let integrity_ok = integrity.is_none_or(|metadata| {
-            body.is_some_and(|body| net::csp::integrity_verifies(metadata, body))
-        });
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
         let mime_ok = crate::js::classic_script_mime(outcome.content_type.as_deref());
         // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface
@@ -4650,7 +4633,6 @@ impl Document {
             self.queue_classic_script_timing(outcome, timing);
         }
         let ready = if !blocked
-            && integrity_ok
             && mime_ok
             && let Some(body) = body
             && (200..300).contains(&outcome.status)

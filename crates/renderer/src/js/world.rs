@@ -754,6 +754,8 @@ pub(crate) struct FrameNavigation {
     pub(crate) user_activated: bool,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
     pub(crate) planned_by: Option<NodeId>,
+    // https://fetch.spec.whatwg.org/#concept-request-cache-mode
+    pub(crate) cache: net::RequestCache,
 }
 
 impl FrameNavigation {
@@ -770,6 +772,7 @@ impl FrameNavigation {
             source: None,
             user_activated: false,
             planned_by: None,
+            cache: net::RequestCache::Default,
         }
     }
 

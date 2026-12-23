@@ -2,11 +2,11 @@ use rt::SyncMutex;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use dial::body::{BodyEvent, BodyMode, BodyReader};
-use dial::{Admission, BodyStream, DialDelivery, DialHead, Dialer, HttpCache, StreamInput};
+use dial::{Admission, BodyStream, DialDelivery, DialHead, Dialer, StreamInput};
 use net::{Agent, AgentOptions, Method, Request, Transport};
 use renderer::{DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId};
 use tokio::sync::Semaphore;
@@ -107,8 +107,6 @@ struct TabBodySink<'a> {
 
 struct StreamStart<'a> {
     request: &'a DialRequest,
-    sent: &'a [(String, String)],
-    initiator: &'a url::Origin,
     owner: RendererAssignmentId,
     response: net::Response,
     permits: DialPermits,
@@ -119,7 +117,6 @@ struct StreamStart<'a> {
 struct HeldBody {
     id: StreamId,
     response: net::Response,
-    store: Option<PendingStore>,
     completion: Option<ResponseMeta>,
     _permits: DialPermits,
 }
@@ -174,23 +171,15 @@ impl BodyStream<DialPermits> for HeldBodySink<'_> {
     fn start(&self, input: StreamInput<'_, DialPermits>) -> DialOutcome {
         let StreamInput {
             request,
-            sent,
-            initiator,
-            partition,
             response,
             permit,
-            cache,
         } = input;
         let mut outcome = DialHead::for_policy(request.policy, &response)
             .into_outcome(ResponseBody::Bytes(Vec::new()));
-        // https://www.rfc-editor.org/rfc/rfc9111#section-4.4
-        cache.invalidate_unsafe(request, partition, &outcome);
-        let store = PendingStore::new(cache, request, sent, initiator, partition, &outcome);
         let id = self.handle.mint_stream();
         *self.slot.body.lock() = Some(HeldBody {
             id,
             response: *response,
-            store,
             completion: None,
             _permits: permit,
         });
@@ -217,7 +206,6 @@ impl NavigationResponse {
         } = self;
         let Some(HeldBody {
             response,
-            store,
             completion,
             _permits,
             ..
@@ -233,9 +221,6 @@ impl NavigationResponse {
         pending.settle();
         match body {
             Ok(body) => {
-                if let Some(store) = store {
-                    store.remember(body.clone());
-                }
                 if let Some((meta, response)) = request_meta.zip(completion) {
                     let length = match &body {
                         ResponseBody::Bytes(bytes) => {
@@ -325,8 +310,6 @@ impl BodyStream<DialPermits> for TabBodySink<'_> {
     fn start(&self, input: StreamInput<'_, DialPermits>) -> DialOutcome {
         self.handle.start_stream(StreamStart {
             request: input.request,
-            sent: input.sent,
-            initiator: input.initiator,
             owner: self.owner,
             response: *input.response,
             permits: input.permit,
@@ -447,7 +430,6 @@ impl TransportConfig {
 pub(crate) struct NetworkContext {
     agent: Agent,
     permits: NetworkPermits,
-    cache: Arc<HttpCache>,
     streams: StreamMap,
     next_stream: Arc<AtomicU64>,
     broker: Arc<NetworkBroker>,
@@ -471,10 +453,8 @@ impl NetworkContext {
         if options.timeout_per_call.is_none() {
             options.timeout_per_call = Some(dial::PAGE_FETCH_TIMEOUT);
         }
-        let clock = options.clock.clone();
         Self {
             agent: Agent::with_transport(options, transport),
-            cache: Arc::new(HttpCache::new(clock)),
             permits: NetworkPermits::new(),
             streams: Arc::new(SyncMutex::new(HashMap::new())),
             next_stream: Arc::new(AtomicU64::new(1)),
@@ -490,7 +470,7 @@ impl NetworkContext {
     #[must_use]
     pub(crate) fn tab_handle(&self) -> TabNetworkHandle {
         TabNetworkHandle {
-            dialer: Dialer::new(self.agent.clone(), Arc::clone(&self.cache)),
+            dialer: Dialer::new(self.agent.clone()),
             permits: self.permits.clone(),
             tab: Arc::new(Semaphore::new(MAX_TAB_DIALS)),
             keepalive: Arc::new(AtomicUsize::new(0)),
@@ -500,6 +480,7 @@ impl NetworkContext {
             user_context: self.user_context.clone(),
             tab_id: None,
             overrides: Arc::new(SyncMutex::new(net::RequestOverrides::default())),
+            subresources_bypass_cache: Arc::default(),
             emulation: Arc::clone(&self.emulation),
             extensions: Arc::clone(&self.extensions),
             dnr_frames: Arc::clone(&self.dnr_frames),
@@ -516,11 +497,11 @@ impl NetworkContext {
     }
 
     pub(crate) fn clear_cache(&self) {
-        self.cache.clear();
+        self.agent.cache().clear();
     }
 
     pub(crate) fn set_cache_disabled(&self, disabled: bool) {
-        self.cache.set_disabled(disabled);
+        self.agent.cache().set_disabled(disabled);
     }
 }
 
@@ -578,6 +559,7 @@ pub(crate) struct TabNetworkHandle {
     user_context: crate::context::UserContextId,
     tab_id: Option<TabId>,
     overrides: Arc<SyncMutex<net::RequestOverrides>>,
+    subresources_bypass_cache: Arc<AtomicBool>,
     emulation: Arc<crate::context::ContextEmulation>,
     extensions: Arc<crate::extension::ExtensionRegistry>,
     dnr_frames: Arc<SyncMutex<HashMap<TabId, dnr::FrameState>>>,
@@ -604,6 +586,11 @@ impl TabNetworkHandle {
 
     fn tab_id(&self) -> Option<TabId> {
         self.tab_id
+    }
+
+    pub(crate) fn set_subresources_bypass_cache(&self, bypass: bool) {
+        self.subresources_bypass_cache
+            .store(bypass, Ordering::Relaxed);
     }
 
     fn dnr_engine(&self) -> Result<Arc<dnr::Engine>, crate::extension::DnrApiError> {
@@ -1002,9 +989,7 @@ impl TabNetworkHandle {
     pub(crate) fn dial_navigation(
         &self,
         epoch: u64,
-        url: Url,
-        initiator: Option<NavigationInitiator>,
-        navigation: renderer::NavigationPayload,
+        fetch: NavigationFetch,
         reply: UnboundedSender<(u64, Result<NavOutcome, DialFailure>)>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> rt::JoinHandle<()> {
@@ -1013,7 +998,12 @@ impl TabNetworkHandle {
             let result = tokio::select! {
                 biased;
                 _ = cancel.changed() => Err(DialFailure::Cancelled),
-                result = network.navigate(&url, initiator.as_ref(), &navigation) => result,
+                result = network.navigate(
+                    &fetch.url,
+                    fetch.initiator.as_ref(),
+                    &fetch.payload,
+                    fetch.cache,
+                ) => result,
             };
             let _send_result = reply.send((epoch, result));
         })
@@ -1025,6 +1015,7 @@ impl TabNetworkHandle {
         url: &Url,
         source: Option<&NavigationInitiator>,
         navigation: &renderer::NavigationPayload,
+        cache: net::RequestCache,
         deadline: Instant,
     ) -> Option<RequestMeta> {
         let body_size = (!navigation.body.is_empty())
@@ -1052,6 +1043,7 @@ impl TabNetworkHandle {
                 header_modifications: Vec::new(),
                 body: (!navigation.body.is_empty()).then(|| navigation.body.clone()),
                 content_type: navigation.content_type.clone(),
+                cache,
                 credentials: None,
                 cookie_header: None,
             },
@@ -1072,6 +1064,7 @@ impl TabNetworkHandle {
         url: &Url,
         source: Option<&NavigationInitiator>,
         navigation: &renderer::NavigationPayload,
+        cache: net::RequestCache,
     ) -> Result<NavOutcome, DialFailure> {
         let started = Instant::now();
         let redacted = crate::actor::log_url(url);
@@ -1080,7 +1073,7 @@ impl TabNetworkHandle {
         let permits =
             Self::acquire(&self.permits.navigation, started + dial::PAGE_FETCH_TIMEOUT).await?;
         let tab = self.tab_id();
-        let mut request_meta = self.begin_navigation(url, source, navigation, deadline);
+        let mut request_meta = self.begin_navigation(url, source, navigation, cache, deadline);
         if self.broker.is_blocked_url(tab, url.as_str()) {
             if let Some(ref meta) = request_meta {
                 self.broker.emit_before_request_unblocked(meta);
@@ -1112,6 +1105,7 @@ impl TabNetworkHandle {
             header_modifications: preflight.header_modifications,
             body: (!navigation.body.is_empty()).then(|| navigation.body.clone()),
             content_type: navigation.content_type.clone(),
+            cache,
             credentials: None,
             cookie_header: preflight.cookie_header,
         };
@@ -1308,6 +1302,7 @@ impl TabNetworkHandle {
             navigation,
         );
         request.method = prepared.method;
+        request.cache = prepared.cache;
         request.credentials = prepared
             .credentials
             .map(|credentials| net::BasicCredentials {
@@ -1921,7 +1916,13 @@ impl TabNetworkHandle {
                 DialIntercept::Synthetic(outcome) => return Ok(*outcome),
                 DialIntercept::Continue(modified) => modified,
             };
-            let effective = modified_request.map_or(*current, |next| *next);
+            let mut effective = modified_request.map_or(*current, |next| *next);
+            // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/loader/frame_fetch_context.cc — `ResourceRequestCachePolicy`: a reload that bypasses the cache does so for every request until load
+            if effective.cache == net::RequestCache::Default
+                && self.subresources_bypass_cache.load(Ordering::Relaxed)
+            {
+                effective.cache = net::RequestCache::Reload;
+            }
             if let Some(meta) = request_meta.as_mut() {
                 meta.body_size = effective
                     .has_body()
@@ -1997,14 +1998,7 @@ impl TabNetworkHandle {
             };
             let result = self
                 .dialer
-                .dial(
-                    current,
-                    initiator,
-                    owner.get(),
-                    options,
-                    &admission,
-                    delivery,
-                )
+                .dial(current, initiator, options, &admission, delivery)
                 .await;
             let result = match result {
                 Ok(dial::Dialed {
@@ -2487,29 +2481,22 @@ impl TabNetworkHandle {
     fn start_stream(&self, start: StreamStart<'_>) -> DialOutcome {
         let StreamStart {
             request,
-            sent,
-            initiator,
             owner,
             response,
             permits,
             request_id,
         } = start;
-        let cache = self.dialer.cache();
         let head = DialHead::for_policy(request.policy, &response);
         let opaque = head.null_body();
         let mut outcome = head.into_outcome(ResponseBody::Bytes(Vec::new()));
-        // https://www.rfc-editor.org/rfc/rfc9111#section-4.4
-        cache.invalidate_unsafe(request, owner.get(), &outcome);
         // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
         if opaque {
             return outcome;
         }
         let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHUNK_DEPTH);
-        let store = PendingStore::new(cache, request, sent, initiator, owner.get(), &outcome);
         let task = spawn_stream_body(StreamJob {
             response,
             integrity: request.integrity.clone(),
-            store,
             permits,
             kind: request.policy.kind(),
             url: crate::actor::log_url(&request.url),
@@ -2604,52 +2591,9 @@ impl TabNetworkHandle {
     }
 }
 
-struct PendingStore {
-    outcome: DialOutcome,
-    cache: Arc<HttpCache>,
-    request: DialRequest,
-    sent: Vec<(String, String)>,
-    initiator: url::Origin,
-    partition: u64,
-}
-
-// https://www.rfc-editor.org/rfc/rfc9111#section-3
-impl PendingStore {
-    fn new(
-        cache: &Arc<HttpCache>,
-        request: &DialRequest,
-        sent: &[(String, String)],
-        initiator: &url::Origin,
-        partition: u64,
-        outcome: &DialOutcome,
-    ) -> Option<Self> {
-        cache.may_store(request, sent, outcome).then(|| Self {
-            outcome: outcome.clone(),
-            cache: Arc::clone(cache),
-            request: request.clone(),
-            sent: sent.to_vec(),
-            initiator: initiator.clone(),
-            partition,
-        })
-    }
-
-    fn remember(self, body: ResponseBody) {
-        let mut outcome = self.outcome;
-        outcome.body = body;
-        self.cache.remember(
-            &self.request,
-            &self.sent,
-            &self.initiator,
-            self.partition,
-            &outcome,
-        );
-    }
-}
-
 struct StreamJob {
     response: net::Response,
     integrity: Option<String>,
-    store: Option<PendingStore>,
     permits: DialPermits,
     kind: DialKind,
     url: String,
@@ -2662,7 +2606,6 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
     let StreamJob {
         response,
         integrity,
-        store,
         permits,
         kind,
         url,
@@ -2672,8 +2615,7 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
     } = job;
     rt::spawn(async move {
         let _permits = permits;
-        let collect = store.is_some() || integrity.is_some();
-        let mode = if collect {
+        let mode = if integrity.is_some() {
             BodyMode::Buffer { integrity }
         } else {
             BodyMode::Stream
@@ -2694,12 +2636,9 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
                         return;
                     }
                 }
-                BodyEvent::Done(body) => {
+                BodyEvent::Done(_) => {
                     if let (Some(bytes), Some((request_id, tab))) = (recorded, record) {
                         broker.record_body(request_id, tab, &bytes);
-                    }
-                    if let Some(store) = store {
-                        store.remember(ResponseBody::Bytes(body));
                     }
                     let _ = tx.send(StreamMessage::End).await;
                     logging::trace!(target: "browser::net", "stream done {kind:?} {url}");
@@ -2786,6 +2725,7 @@ struct PreparedNavRequest {
     body: Option<Vec<u8>>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
     content_type: Option<String>,
+    cache: net::RequestCache,
     credentials: Option<AuthCredentials>,
     cookie_header: Option<String>,
 }
@@ -2879,6 +2819,8 @@ struct NavResponse {
     head: renderer::ResponseHead,
     final_url: Url,
     address_space: net::AddressSpace,
+    // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
+    from_cache: bool,
 }
 
 impl NavResponse {
@@ -2904,6 +2846,7 @@ impl NavResponse {
             head,
             final_url,
             address_space,
+            from_cache: response.from_cache(),
         }
     }
 
@@ -2914,7 +2857,7 @@ impl NavResponse {
             status_text: self.status_text.clone(),
             headers: self.headers.clone(),
             mime_type: mime_from_headers(&self.headers),
-            from_cache: false,
+            from_cache: self.from_cache,
         }
     }
 
@@ -2983,6 +2926,13 @@ struct NavPreflight {
     url: Url,
     header_modifications: Vec<net::HeaderModification>,
     cookie_header: Option<String>,
+}
+
+pub(crate) struct NavigationFetch {
+    pub(crate) url: Url,
+    pub(crate) initiator: Option<NavigationInitiator>,
+    pub(crate) payload: renderer::NavigationPayload,
+    pub(crate) cache: net::RequestCache,
 }
 
 struct NavAttempt<'a> {

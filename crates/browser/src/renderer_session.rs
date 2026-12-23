@@ -1746,7 +1746,7 @@ impl Apply for command::HistoryTraverseFrame {
             &self.url,
             &self.history,
             self.same_document,
-            self.reload,
+            self.cache,
         )
     }
 }

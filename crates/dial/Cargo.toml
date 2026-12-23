@@ -14,4 +14,3 @@ net = { workspace = true }
 rt = { workspace = true }
 secure-context = { workspace = true }
 url = "2"
-httpdate = "1"

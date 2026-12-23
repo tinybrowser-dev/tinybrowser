@@ -387,12 +387,12 @@ impl Document {
         if !allowed {
             return Err(());
         }
-        let request = if root {
+        let mut request = if root {
             inputs.root_request(url, key.module_type)
         } else {
             inputs.child_request(url, referrer, referrer_policy, key.module_type)
         };
-        let integrity = {
+        request.integrity = {
             let world = self.world.borrow();
             world.doc().import_map.integrity(url)
         };
@@ -405,7 +405,6 @@ impl Document {
             req: request,
             started: Instant::now(),
             ancestors: Vec::new(),
-            integrity,
         };
         self.queue_dial(dial);
         self.module_fetches
@@ -527,7 +526,6 @@ impl Document {
         id: ModuleJobId,
         key: &ModuleKey,
         outcome: DialOutcome,
-        integrity: Option<&str>,
     ) {
         let request_url = &key.url;
         let Some(jobs) = self.module_fetches.flights.remove(key) else {
@@ -555,13 +553,9 @@ impl Document {
             self.fail_module_jobs(&jobs, &ModuleError::Fetch);
             return;
         };
-        // https://www.w3.org/TR/SRI/#verify-integrity
-        let integrity_ok =
-            integrity.is_none_or(|metadata| net::csp::integrity_verifies(metadata, &source));
         if blocked
             || !(200..300).contains(&outcome.status)
             || !Self::module_mime_allowed(key, outcome.content_type.as_deref())
-            || !integrity_ok
         {
             self.fail_module_jobs(&jobs, &ModuleError::Fetch);
             return;
