@@ -57,6 +57,9 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
     fn next_task(&mut self) -> Option<Task> {
+        if let Some((container, delay)) = self.frame_loads.next_event() {
+            return Some(Task::FrameLoad(container, delay));
+        }
         if self.next_scheduler_task(Urgency::Urgent).is_some() {
             return Some(Task::SchedulerTurn);
         }
@@ -92,7 +95,7 @@ impl Document {
         if self.blitz_response_pending {
             return true;
         }
-        if !self.tasks.is_empty() || self.dials.has_queued() {
+        if !self.tasks.is_empty() || self.frame_loads.has_event() || self.dials.has_queued() {
             return true;
         }
         if !self.frame_traversals.is_empty() || self.world.borrow().has_frame_navigations() {
@@ -357,27 +360,20 @@ impl Document {
             Task::NodeLoad(element) => {
                 self.fire_node_load(element);
             }
-            Task::NodeError(element) => {
-                self.fire_js(|js| js.fire_node_error(element));
-                self.adopt_js_work();
+            Task::FrameLoad(container, delay) => {
+                self.run_frame_load(container);
+                drop(delay);
             }
+            Task::NodeError(element) => self.fire_js_task(|js| js.fire_node_error(element)),
             Task::CspViolation(violations) => self.deliver_csp_violations(&violations),
             Task::TextControlSelect(node) => {
-                self.fire_js(|js| js.fire_text_control_select(node));
-                self.adopt_js_work();
+                self.fire_js_task(|js| js.fire_text_control_select(node));
             }
-            Task::SelectionChange(node) => {
-                self.fire_js(|js| js.fire_selectionchange(node));
-                self.adopt_js_work();
-            }
+            Task::SelectionChange(node) => self.fire_js_task(|js| js.fire_selectionchange(node)),
             Task::ToggleEvent(node) => self.run_toggle_task(node),
-            Task::DialogClose(node) => {
-                self.fire_js(|js| js.fire_dialog_close(node));
-                self.adopt_js_work();
-            }
+            Task::DialogClose(node) => self.fire_js_task(|js| js.fire_dialog_close(node)),
             Task::FilePickerCancel(node) => {
-                self.fire_js(|js| js.fire_file_picker_cancel(node));
-                self.adopt_js_work();
+                self.fire_js_task(|js| js.fire_file_picker_cancel(node));
             }
             Task::RejectionTasks(realm) => {
                 self.fire_realm(realm, |js| {
@@ -392,6 +388,14 @@ impl Document {
                 self.run_websocket_event(realm, id, &event);
             }
         }
+    }
+
+    fn fire_js_task(
+        &mut self,
+        fire: impl FnOnce(&crate::js::JsRealm) -> Result<(), crate::js::JsError>,
+    ) {
+        self.fire_js(fire);
+        self.adopt_js_work();
     }
 
     // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface

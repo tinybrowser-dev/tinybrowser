@@ -24,7 +24,7 @@ use crate::protocol::{
 };
 
 use self::dials::DialLedger;
-use self::load::{LoadDelay, LoadDelayGuard};
+use self::load::{FrameLoads, LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
 use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
 
@@ -248,6 +248,8 @@ enum Task {
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     NodeLoad(crate::dom::tree::NodeId),
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps — the guard delays the load event of the container's document until the task has run.
+    FrameLoad(crate::dom::tree::NodeId, LoadDelayGuard),
     NodeError(crate::dom::tree::NodeId),
     // https://w3c.github.io/webappsec-csp/#report-violation
     CspViolation(Vec<net::csp::Violation>),
@@ -693,7 +695,7 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
     initial_blank: InitialBlank,
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
-    pending_frame_loads: HashMap<crate::dom::tree::NodeId, LoadDelayGuard>,
+    frame_loads: FrameLoads,
     frame_traversals: Vec<i32>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
@@ -1132,7 +1134,7 @@ impl Document {
             modulepreload_generation: 0,
             modulepreload_mutation_generation: 0,
             initial_blank: InitialBlank::new(),
-            pending_frame_loads: HashMap::new(),
+            frame_loads: FrameLoads::default(),
             frame_traversals: Vec::new(),
             new_frames,
             load_fired: false,
@@ -3252,7 +3254,7 @@ impl Document {
         self.parser_end_waiting = false;
         self.load_delay = LoadDelay::default();
         self.stream_guard = Some(self.load_delay.guard());
-        self.pending_frame_loads.clear();
+        self.frame_loads = FrameLoads::default();
         if let Some(id) = self.refresh.reset() {
             self.timers.remove(id);
         }
@@ -3361,7 +3363,7 @@ impl Document {
         if let Some(id) = self.refresh.reset() {
             self.timers.remove(id);
         }
-        self.pending_frame_loads.clear();
+        self.frame_loads = FrameLoads::default();
         for (_, request) in self.blitz_requests.drain() {
             request
                 .handler
@@ -6457,18 +6459,18 @@ impl Document {
     }
 
     pub(crate) fn mark_frame_load_pending(&mut self, container: crate::dom::tree::NodeId) {
-        self.pending_frame_loads
-            .insert(container, self.load_delay.guard());
+        self.frame_loads.start(container, self.load_delay.guard());
     }
 
     pub(crate) fn pending_frame_loads(&self) -> Vec<crate::dom::tree::NodeId> {
-        self.pending_frame_loads.keys().copied().collect()
+        self.frame_loads.pending()
     }
 
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — "If container is an iframe element, then queue an element task on the DOM manipulation task source given container to run the iframe load event steps given container."
     pub(crate) fn finish_frame_load(&mut self, container: crate::dom::tree::NodeId) -> bool {
-        if self.pending_frame_loads.remove(&container).is_none() {
+        let Some(delay) = self.frame_loads.take_pending(container) else {
             return false;
-        }
+        };
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
         let already_fired = self
             .world
@@ -6477,9 +6479,16 @@ impl Document {
             .insertion_load_fired
             .remove(&container);
         if !already_fired {
-            self.fire_node_load(container);
+            self.frame_loads.queue_event(container, delay);
         }
         true
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
+    fn run_frame_load(&mut self, container: crate::dom::tree::NodeId) {
+        if self.world.borrow().frame_for_container(container).is_some() {
+            self.fire_node_load(container);
+        }
     }
 
     pub(crate) fn cancel_frame_load(&mut self, container: crate::dom::tree::NodeId) {
@@ -6489,7 +6498,7 @@ impl Document {
             .doc_mut()
             .insertion_load_fired
             .remove(&container);
-        self.pending_frame_loads.remove(&container);
+        let _ = self.frame_loads.take_pending(container);
     }
 
     pub(in crate::document) fn record_event(&mut self, event: RendererEvent) {

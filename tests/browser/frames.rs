@@ -9,12 +9,21 @@ use crate::fixture::{
 };
 
 const CHILD: &[u8] = b"<!doctype html><p id=child title=kept>child</p>";
+const BUSY_CHILD: &[u8] = b"<!doctype html><script>
+const end = performance.now() + 50;
+while (performance.now() < end);
+parent.seen_by_child = parent.frames_seen;
+</script>";
+const POSTING_CHILD: &[u8] =
+    b"<!doctype html><script>onload = () => parent.postMessage('loaded', '*');</script>";
 
 fn blank_server() -> TestServer {
     TestServer::start(
         vec![
             ("/", ok("text/html", b"<!doctype html><body></body>")),
             ("/child", ok("text/html", CHILD)),
+            ("/busy", ok("text/html", BUSY_CHILD)),
+            ("/posting", ok("text/html", POSTING_CHILD)),
         ],
         Some("/beacon"),
     )
@@ -163,5 +172,50 @@ fn a_cross_origin_window_takes_a_new_location_and_nothing_else() {
             ["SecurityError", "SecurityError", "SecurityError"],
             "/child"
         ])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the load of an iframe is a task of its own, so a rendering update that is already due runs before it.
+#[test]
+fn a_due_frame_runs_before_the_load_of_an_iframe() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-load-task");
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "(async () => {
+              window.frames_seen = 0;
+              const count = () => { frames_seen++; requestAnimationFrame(count); };
+              requestAnimationFrame(count);
+              const iframe = document.createElement('iframe');
+              iframe.src = '/busy';
+              const loaded = new Promise(resolve => { iframe.onload = () => resolve(frames_seen); });
+              document.body.append(iframe);
+              return await loaded > seen_by_child;
+            })()",
+        ),
+        json!(true),
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
+#[test]
+fn the_load_of_an_iframe_comes_before_a_message_its_document_posted() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-load-message");
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "new Promise(resolve => {
+              const order = [];
+              const seen = name => { order.push(name); if (order.length === 2) resolve(order); };
+              const iframe = document.createElement('iframe');
+              iframe.src = '/posting';
+              iframe.onload = () => seen('load');
+              onmessage = () => seen('message');
+              document.body.append(iframe);
+            })",
+        ),
+        json!(["load", "message"]),
     );
 }
