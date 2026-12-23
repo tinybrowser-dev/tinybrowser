@@ -219,3 +219,37 @@ fn the_load_of_an_iframe_comes_before_a_message_its_document_posted() {
         json!(["load", "message"]),
     );
 }
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+#[test]
+fn a_page_cannot_run_scripts_in_an_iframe_sandboxed_without_allow_scripts() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-sandbox-scripts");
+    let mut ran_in = |sandbox: &str| {
+        in_frame(
+            &mut client,
+            &session,
+            &format!(
+                "frame.sandbox = '{sandbox}';
+                 frame.remove();
+                 document.body.append(frame);
+                 const inner = frame.contentWindow, page = frame.contentDocument;
+                 inner.ran = [];
+                 const script = page.createElement('script');
+                 script.textContent = 'ran.push(\"element\")';
+                 page.body.append(script);
+                 page.body.append(page.createRange()
+                     .createContextualFragment('<script>ran.push(\"fragment\")</' + 'script>'));
+                 inner.setTimeout('ran.push(\"timeout\")', 0);
+                 const interval = inner.setInterval('ran.push(\"interval\")', 1);
+                 await new Promise(resolve => inner.setTimeout(resolve, 50));
+                 inner.clearInterval(interval);
+                 return [...new Set(inner.ran)];"
+            ),
+        )
+    };
+    assert_eq!(ran_in("allow-same-origin"), json!([]));
+    assert_eq!(
+        ran_in("allow-same-origin allow-scripts"),
+        json!(["element", "fragment", "timeout", "interval"])
+    );
+}

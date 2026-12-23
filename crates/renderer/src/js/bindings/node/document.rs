@@ -2424,10 +2424,20 @@ fn prepare_classic_script_inner(
     };
     // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
     world(ctx)?.borrow_mut().clear_parser_inserted(id);
+    if matches!(&kind, Kind::Inline(source, _) if source.is_empty()) {
+        return Ok(());
+    }
+    let owner = world_for_node(ctx, id)?;
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+    if !owner.borrow().scripting_enabled_in(id.document) {
+        if let Some(mut parsed) = owner.borrow().document_mut(id) {
+            parsed.document.mark_script_started(id.node);
+        }
+        return Ok(());
+    }
     let (source, base_line) = match kind {
         Kind::Inline(source, line) => {
             let caller = world(ctx)?;
-            let owner = world_for_node(ctx, id)?;
             if !Rc::ptr_eq(&caller, &owner) {
                 let owner_context = World::realm(&owner)
                     .map_err(|error| Exception::throw_internal(ctx, &error.to_string()))?;
@@ -2445,9 +2455,6 @@ fn prepare_classic_script_inner(
             return Ok(());
         }
     };
-    if source.is_empty() {
-        return Ok(());
-    }
     {
         let world = world(ctx)?;
         let world = world.borrow();
@@ -2462,6 +2469,11 @@ fn prepare_classic_script_inner(
     if net::csp::blocks(&violations) {
         return Ok(());
     }
+    execute_inline_script(ctx, id, source, base_line)
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+fn execute_inline_script(ctx: &Ctx<'_>, id: NodeId, source: String, base_line: u32) -> Result<()> {
     let previous = {
         let world = world(ctx)?;
         let world_ref = world.borrow();

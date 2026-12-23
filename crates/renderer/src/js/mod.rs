@@ -3071,6 +3071,10 @@ impl JsRealm {
                     let Some(eval_world) = eval_world.upgrade() else {
                         return Ok(());
                     };
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+                    if eval_world.borrow().scripting_disabled() {
+                        return Ok(());
+                    }
                     let timer = crate::js::world::ScriptFetchOptions {
                         credentials: net::cors::CredentialsMode::from_idl(&credentials)
                             .unwrap_or_default(),
