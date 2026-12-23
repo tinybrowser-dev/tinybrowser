@@ -116,196 +116,159 @@ static INTL_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(include_byt
 )));
 
 struct IntlData {
-    canonicalizer: Rc<LocaleCanonicalizer>,
-    expander: Rc<LocaleExpander>,
-    provider: Rc<IntlProvider>,
+    canonicalizer: LocaleCanonicalizer,
+    expander: LocaleExpander,
+    provider: IntlProvider,
 }
 
 thread_local! {
-    static INTL_DATA: RefCell<Option<IntlData>> = const { RefCell::new(None) };
+    static INTL_DATA: RefCell<Option<Rc<IntlData>>> = const { RefCell::new(None) };
 }
 
-type IntlHandles = (
-    Rc<LocaleCanonicalizer>,
-    Rc<LocaleExpander>,
-    Rc<IntlProvider>,
-);
-
-fn intl_data(ctx: &Ctx<'_>) -> Result<IntlHandles> {
+fn intl_data(ctx: &Ctx<'_>) -> Result<Rc<IntlData>> {
     INTL_DATA.with(|cell| {
         let mut slot = cell.borrow_mut();
         if let Some(data) = slot.as_ref() {
-            return Ok((
-                Rc::clone(&data.canonicalizer),
-                Rc::clone(&data.expander),
-                Rc::clone(&data.provider),
-            ));
+            return Ok(Rc::clone(data));
         }
         let icu = icu_data().map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
         let blob = BlobDataProvider::try_new_from_static_blob(icu)
             .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
-        let canonicalizer = Rc::new(
-            LocaleCanonicalizer::try_new_common_with_buffer_provider(&blob)
-                .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?,
-        );
-        let expander = Rc::new(
-            LocaleExpander::try_new_common_with_buffer_provider(&blob)
-                .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?,
-        );
+        let canonicalizer = LocaleCanonicalizer::try_new_common_with_buffer_provider(&blob)
+            .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+        let expander = LocaleExpander::try_new_common_with_buffer_provider(&blob)
+            .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
         let fallbacker = LocaleFallbacker::try_new_with_buffer_provider(&blob)
             .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
-        let data = IntlData {
+        let data = Rc::new(IntlData {
             canonicalizer,
             expander,
-            provider: Rc::new(LocaleFallbackProvider::new(blob, fallbacker)),
-        };
-        let handles = (
-            Rc::clone(&data.canonicalizer),
-            Rc::clone(&data.expander),
-            Rc::clone(&data.provider),
-        );
-        *slot = Some(data);
-        Ok(handles)
+            provider: LocaleFallbackProvider::new(blob, fallbacker),
+        });
+        *slot = Some(Rc::clone(&data));
+        Ok(data)
     })
 }
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
-    let (canonicalizer, expander, provider) = intl_data(ctx)?;
     let zone = super::bindings::world(ctx)?
         .borrow()
         .runtime
         .js_runtime
         .time_zone();
     let globals = super::bridge::object(ctx)?;
-    install_locale_functions(&globals, canonicalizer, expander)?;
-    install_number_functions(&globals, &provider)?;
-    install_collation_functions(&globals, &provider)?;
-    install_plural_functions(&globals, &provider)?;
-    install_relative_time_function(&globals, &provider)?;
-    install_list_function(&globals, &provider)?;
-    install_segmenter_function(&globals, &provider)?;
+    install_locale_functions(&globals)?;
+    install_number_functions(&globals)?;
+    install_collation_functions(&globals)?;
+    install_plural_functions(&globals)?;
+    install_relative_time_function(&globals)?;
+    install_list_function(&globals)?;
+    install_segmenter_function(&globals)?;
     install_time_zone_functions(&globals, zone)?;
     super::bridge::evaluate_shim(ctx, &INTL_SHIM)
 }
 
-fn install_locale_functions(
-    globals: &Object<'_>,
-    canonicalizer: Rc<LocaleCanonicalizer>,
-    expander: Rc<LocaleExpander>,
-) -> Result<()> {
-    let canonical = Rc::clone(&canonicalizer);
-    let default_canonicalizer = canonicalizer;
-    let resolve_expander = expander;
+fn install_locale_functions(globals: &Object<'_>) -> Result<()> {
     globals.set(
         "__tbIntlCanonicalLocale",
-        Func::from(move |tag: String| canonicalize_locale(&canonical, &tag)),
+        Func::from(|ctx: Ctx<'_>, tag: String| {
+            intl_data(&ctx).map(|data| canonicalize_locale(&data.canonicalizer, &tag))
+        }),
     )?;
     globals.set(
         "__tbIntlResolveLocale",
-        Func::from(move |tag: String| resolve_locale(&resolve_expander, &tag)),
+        Func::from(|ctx: Ctx<'_>, tag: String| {
+            intl_data(&ctx).map(|data| resolve_locale(&data.expander, &tag))
+        }),
     )?;
     globals.set(
         "__tbIntlDefaultLocale",
-        Func::from(move |tag: String| default_locale(&default_canonicalizer, &tag)),
+        Func::from(|ctx: Ctx<'_>, tag: String| {
+            intl_data(&ctx).map(|data| default_locale(&data.canonicalizer, &tag))
+        }),
     )?;
     Ok(())
 }
 
-fn install_number_functions(globals: &Object<'_>, provider: &Rc<IntlProvider>) -> Result<()> {
-    let number_provider = Rc::clone(provider);
-    let date_provider = Rc::clone(provider);
-    let currency_provider = Rc::clone(provider);
+fn install_number_functions(globals: &Object<'_>) -> Result<()> {
     globals.set(
         "__tbIntlCurrencyDigits",
-        Func::from(move |ctx: Ctx<'_>, currency: String| {
-            currency_digits(&ctx, &currency_provider, &currency)
+        Func::from(|ctx: Ctx<'_>, currency: String| {
+            currency_digits(&ctx, &intl_data(&ctx)?.provider, &currency)
         }),
     )?;
     globals.set(
         "__tbIntlFormatNumber",
-        Func::from(move |ctx: Ctx<'_>, args: Array<'_>| {
-            format_number_args(&ctx, &number_provider, &args)
+        Func::from(|ctx: Ctx<'_>, args: Array<'_>| {
+            format_number_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     globals.set(
         "__tbIntlFormatDateTime",
-        Func::from(move |ctx: Ctx<'_>, args: Array<'_>| {
-            format_date_time_args(&ctx, &date_provider, &args)
+        Func::from(|ctx: Ctx<'_>, args: Array<'_>| {
+            format_date_time_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     Ok(())
 }
 
-fn install_collation_functions(globals: &Object<'_>, provider: &Rc<IntlProvider>) -> Result<()> {
-    let collator_provider = Rc::clone(provider);
+fn install_collation_functions(globals: &Object<'_>) -> Result<()> {
     globals.set(
         "__tbIntlCompare",
-        Func::from(move |ctx: Ctx<'_>, args: Array<'_>| {
-            compare_args(&ctx, &collator_provider, &args)
+        Func::from(|ctx: Ctx<'_>, args: Array<'_>| {
+            compare_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     Ok(())
 }
 
-fn install_plural_functions<'js>(globals: &Object<'js>, provider: &Rc<IntlProvider>) -> Result<()> {
-    let select_provider = Rc::clone(provider);
-    let select_range_provider = Rc::clone(provider);
-    let categories_provider = Rc::clone(provider);
+fn install_plural_functions<'js>(globals: &Object<'js>) -> Result<()> {
     globals.set(
         "__tbIntlPluralSelect",
-        Func::from(move |ctx: Ctx<'js>, args: Array<'js>| {
-            plural_select_args(&ctx, &select_provider, &args)
+        Func::from(|ctx: Ctx<'js>, args: Array<'js>| {
+            plural_select_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     globals.set(
         "__tbIntlPluralSelectRange",
-        Func::from(move |ctx: Ctx<'js>, args: Array<'js>| {
-            plural_select_range_args(&ctx, &select_range_provider, &args)
+        Func::from(|ctx: Ctx<'js>, args: Array<'js>| {
+            plural_select_range_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     globals.set(
         "__tbIntlPluralCategories",
-        Func::from(move |ctx: Ctx<'js>, locale: String, rule_type: String| {
-            plural_categories(&ctx, &categories_provider, &locale, &rule_type)
+        Func::from(|ctx: Ctx<'js>, locale: String, rule_type: String| {
+            plural_categories(&ctx, &intl_data(&ctx)?.provider, &locale, &rule_type)
         }),
     )?;
     Ok(())
 }
 
-fn install_relative_time_function<'js>(
-    globals: &Object<'js>,
-    provider: &Rc<IntlProvider>,
-) -> Result<()> {
-    let relative_time_provider = Rc::clone(provider);
+fn install_relative_time_function<'js>(globals: &Object<'js>) -> Result<()> {
     globals.set(
         "__tbIntlFormatRelativeTime",
-        Func::from(move |ctx: Ctx<'js>, args: Array<'js>| {
-            format_relative_time_args(&ctx, &relative_time_provider, &args)
+        Func::from(|ctx: Ctx<'js>, args: Array<'js>| {
+            format_relative_time_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     Ok(())
 }
 
-fn install_list_function<'js>(globals: &Object<'js>, provider: &Rc<IntlProvider>) -> Result<()> {
-    let list_provider = Rc::clone(provider);
+fn install_list_function<'js>(globals: &Object<'js>) -> Result<()> {
     globals.set(
         "__tbIntlFormatList",
-        Func::from(move |ctx: Ctx<'js>, args: Array<'js>| {
-            format_list_args(&ctx, &list_provider, &args)
+        Func::from(|ctx: Ctx<'js>, args: Array<'js>| {
+            format_list_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     Ok(())
 }
 
-fn install_segmenter_function<'js>(
-    globals: &Object<'js>,
-    provider: &Rc<IntlProvider>,
-) -> Result<()> {
-    let segmenter_provider = Rc::clone(provider);
+fn install_segmenter_function<'js>(globals: &Object<'js>) -> Result<()> {
     globals.set(
         "__tbIntlSegment",
-        Func::from(move |ctx: Ctx<'js>, args: Array<'js>| {
-            segment_args(&ctx, &segmenter_provider, &args)
+        Func::from(|ctx: Ctx<'js>, args: Array<'js>| {
+            segment_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     Ok(())
@@ -375,8 +338,8 @@ fn resolve_supported_locale(expander: &LocaleExpander, tag: &str) -> Option<&'st
 // https://tc39.es/ecma402/#sec-lookupmatchinglocalebyprefix
 // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
 fn data_locale(ctx: &Ctx<'_>, tag: &str) -> Result<Locale> {
-    let (_, expander, _) = intl_data(ctx)?;
-    resolve_supported_locale(&expander, tag)
+    let data = intl_data(ctx)?;
+    resolve_supported_locale(&data.expander, tag)
         .unwrap_or(DEFAULT_LOCALE)
         .parse::<Locale>()
         .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))
@@ -1530,8 +1493,8 @@ fn format_list_args<'js>(
 
 // https://unicode.org/reports/tr29/#Sentence_Boundaries
 pub(super) fn sentence_segmenter(ctx: &Ctx<'_>) -> Result<SentenceSegmenter> {
-    let (_, _, provider) = intl_data(ctx)?;
-    SentenceSegmenter::try_new_with_buffer_provider(&*provider, SentenceBreakOptions::default())
+    let data = intl_data(ctx)?;
+    SentenceSegmenter::try_new_with_buffer_provider(&data.provider, SentenceBreakOptions::default())
         .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))
 }
 
