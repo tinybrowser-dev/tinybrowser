@@ -81,6 +81,37 @@ fn blank_page() -> (Fixture, cdp::Client, String) {
     )
 }
 
+fn evaluate_in_new_world(
+    client: &mut cdp::Client,
+    session: &str,
+    name: &str,
+    script: &str,
+) -> Value {
+    let tree = client
+        .call("Page.getFrameTree", &json!({}), Some(session))
+        .expect("frame tree");
+    let world = client
+        .call(
+            "Page.createIsolatedWorld",
+            &json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": name}),
+            Some(session),
+        )
+        .expect("isolated world");
+    let answer = client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "contextId": world["executionContextId"],
+                "expression": script,
+                "returnByValue": true,
+            }),
+            Some(session),
+        )
+        .expect("evaluate in the isolated world");
+    assert!(answer["exceptionDetails"].is_null(), "{script}: {answer}");
+    answer["result"]["value"].clone()
+}
+
 fn used() -> Value {
     json!(["packed", 32, "deferred", "value", 0, 65536, 0])
 }
@@ -139,28 +170,61 @@ fn event_handler_attributes_work_before_anything_else_touches_them() {
     ]);
     assert_eq!(evaluate(&mut client, &session, script), expected);
 
-    let tree = client
-        .call("Page.getFrameTree", &json!({}), Some(&session))
-        .expect("frame tree");
-    let world = client
-        .call(
-            "Page.createIsolatedWorld",
-            &json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": "utility"}),
-            Some(&session),
-        )
-        .expect("isolated world");
-    let isolated = client
-        .call(
-            "Runtime.evaluate",
-            &json!({
-                "contextId": world["executionContextId"],
-                "expression": script,
-                "returnByValue": true,
-            }),
-            Some(&session),
-        )
-        .expect("evaluate in the isolated world");
-    assert_eq!(isolated["result"]["value"], expected, "{isolated}");
+    assert_eq!(
+        evaluate_in_new_world(&mut client, &session, "utility", script),
+        expected
+    );
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
+#[test]
+fn an_isolated_world_defines_every_global_before_its_first_use() {
+    let (_fixture, mut client, session) = blank_page();
+    let names = r"(() => {
+      const names = () => Object.getOwnPropertyNames(globalThis);
+      const before = names();
+      globalThis.fetch;
+      const after = names();
+      return [
+        after.filter(name => !before.includes(name)),
+        before.filter(name => !after.includes(name)),
+      ];
+    })()";
+    assert_eq!(
+        evaluate_in_new_world(&mut client, &session, "names", names),
+        json!([[], []])
+    );
+    let first_uses = [
+        ("performance.now() >= 0", json!(true)),
+        ("typeof crypto.subtle", json!("object")),
+        ("typeof indexedDB.open", json!("function")),
+        ("typeof cookieStore.get", json!("function")),
+        ("new WebSocket('ws://localhost:1/').readyState", json!(0)),
+        ("new XMLHttpRequest().readyState", json!(0)),
+        ("typeof new ReadableStream().getReader", json!("function")),
+        ("typeof navigator.geolocation", json!("object")),
+        ("window.top === window && parent === self", json!(true)),
+        (
+            "localStorage.setItem('entry', 'value'); localStorage.entry",
+            json!("value"),
+        ),
+        ("name = 'renamed'; window.name", json!("renamed")),
+        (
+            "window.length === 0 && window[0] === undefined",
+            json!(true),
+        ),
+        (
+            "delete window.performance; 'performance' in window",
+            json!(false),
+        ),
+    ];
+    for (index, (script, expected)) in first_uses.into_iter().enumerate() {
+        assert_eq!(
+            evaluate_in_new_world(&mut client, &session, &format!("world {index}"), script),
+            expected,
+            "{script}"
+        );
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface

@@ -131,9 +131,34 @@ enum MicrotaskCheckpoint {
 
 const BUILT_REALM_GC_THRESHOLD: usize = 4 * 1024 * 1024;
 
-const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
-    "Intl",
+// https://webidl.spec.whatwg.org/#define-the-attributes
+// https://webidl.spec.whatwg.org/#define-the-operations
+const ISOLATED_DEFERRED_MEMBERS: &[&str] = &[
     "fetch",
+    "navigator",
+    "customElements",
+    "structuredClone",
+    "performance",
+    "indexedDB",
+    "crypto",
+    "history",
+    "cookieStore",
+    "createImageBitmap",
+    "postMessage",
+    "origin",
+    "parent",
+    "top",
+    "name",
+    "open",
+    "close",
+    "length",
+    "localStorage",
+    "sessionStorage",
+];
+
+// https://webidl.spec.whatwg.org/#define-the-global-property-references
+const ISOLATED_DEFERRED_INTERFACES: &[&str] = &[
+    "Intl",
     "Request",
     "Response",
     "Headers",
@@ -153,15 +178,12 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "FileReader",
     "FileList",
     "XMLHttpRequest",
-    "XMLHttpRequestEventTarget",
     "XMLHttpRequestUpload",
     "ProgressEvent",
     "WebSocket",
     "CloseEvent",
-    "navigator",
     "Navigator",
     "Origin",
-    "customElements",
     "CustomElementRegistry",
     "ElementInternals",
     "CustomStateSet",
@@ -169,15 +191,12 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "MessagePort",
     "MessageEvent",
     "BroadcastChannel",
-    "structuredClone",
-    "performance",
     "Performance",
     "PerformanceEntry",
     "PerformanceMark",
     "PerformanceMeasure",
     "PerformanceObserver",
     "PerformanceResourceTiming",
-    "indexedDB",
     "IDBFactory",
     "IDBDatabase",
     "IDBTransaction",
@@ -187,25 +206,58 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "IDBKeyRange",
     "IDBRequest",
     "IDBOpenDBRequest",
-    "crypto",
     "Crypto",
     "SubtleCrypto",
     "CryptoKey",
-    "history",
     "PopStateEvent",
     "FormData",
     "Worker",
     "SharedWorker",
-    "cookieStore",
     "CookieStore",
     "CookieChangeEvent",
     "WebAssembly",
     "OffscreenCanvas",
     "FontFace",
     "FontFaceSet",
-    "CSSColorValue",
     "CanvasFilter",
+    "DataTransfer",
+    "OffscreenCanvasRenderingContext2D",
+    "Storage",
+    "StorageEvent",
+    "FontFaceSetLoadEvent",
+    "CSSRGB",
+    "CSSHSL",
+    "PluginArray",
+    "MimeTypeArray",
+    "WindowControlsOverlay",
+    "NavigatorUAData",
+    "UserActivation",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamDefaultController",
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBRequest",
+    "WritableStreamDefaultWriter",
+    "WritableStreamDefaultController",
+    "TransformStreamDefaultController",
+    "Geolocation",
+    "GeolocationPositionError",
+    "GeolocationPosition",
+    "GeolocationCoordinates",
+    "PerformanceObserverEntryList",
+    "PerformanceTiming",
+    "PerformanceNavigation",
+    "PerformanceNavigationTiming",
+    "DOMStringList",
+    "IDBVersionChangeEvent",
+    "IDBRecord",
+    "IDBCursorWithValue",
 ];
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-item
+fn frame_indexes() -> impl Iterator<Item = String> {
+    (0..crate::messaging::MAX_FRAMES).map(|index| index.to_string())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptValue {
@@ -2354,8 +2406,14 @@ impl JsRealm {
                 return Ok(());
             };
             let globals = ctx.globals();
-            for name in ISOLATED_DEFERRED_GLOBALS {
-                let _ = globals.remove(*name);
+            for name in ISOLATED_DEFERRED_MEMBERS
+                .iter()
+                .chain(ISOLATED_DEFERRED_INTERFACES)
+            {
+                globals.remove(*name)?;
+            }
+            for index in frame_indexes() {
+                globals.remove(index)?;
             }
             fonts::install(&ctx)?;
             intl::install(&ctx)?;
@@ -2380,8 +2438,12 @@ impl JsRealm {
         })?;
         let document: Object = ctx.globals().get("Document")?;
         let prototype: Object = document.get("prototype")?;
-        let names = ISOLATED_DEFERRED_GLOBALS.iter().copied();
-        deferred::install_names(&ctx.globals(), names, false, load.clone())?;
+        let globals = ctx.globals();
+        let members = ISOLATED_DEFERRED_MEMBERS.iter().copied();
+        deferred::install_names(&globals, members, true, load.clone())?;
+        let interfaces = ISOLATED_DEFERRED_INTERFACES.iter().copied();
+        deferred::install_names(&globals, interfaces, false, load.clone())?;
+        deferred::install_names(&globals, frame_indexes(), false, load.clone())?;
         deferred::install_names(&prototype, ["fonts"], true, load)
     }
 
