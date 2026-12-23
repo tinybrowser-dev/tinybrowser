@@ -26,6 +26,7 @@ use crate::protocol::{
     ExecutionTarget, FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey,
     StorageKind, TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
 };
+use crate::scheduler::{EffectivePriority, SchedulerTaskId, Urgency};
 
 pub(crate) use crate::protocol::PolicyContainer;
 use crate::storage::PendingStorageEvent;
@@ -3568,6 +3569,40 @@ impl World {
         );
     }
 
+    // https://wicg.github.io/scheduling-apis/#queue-a-scheduler-task
+    pub(crate) fn queue_scheduler_task(&self, priority: EffectivePriority) -> SchedulerTaskId {
+        let id = self
+            .runtime
+            .scheduler_tasks
+            .borrow_mut()
+            .queue(self.realm, priority);
+        self.request_scheduler_turn(priority);
+        id
+    }
+
+    // https://wicg.github.io/scheduling-apis/#tasksignal-priority-change-algorithms
+    pub(crate) fn prioritize_scheduler_task(
+        &self,
+        id: SchedulerTaskId,
+        priority: EffectivePriority,
+    ) {
+        self.runtime
+            .scheduler_tasks
+            .borrow_mut()
+            .prioritize(id, priority);
+        self.request_scheduler_turn(priority);
+    }
+
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    fn request_scheduler_turn(&self, priority: EffectivePriority) {
+        if Urgency::from(priority) == Urgency::Normal {
+            self.task_sink.push(
+                crate::task_queue::TaskSource::PostedMessage,
+                crate::task_queue::RealmTask::SchedulerTurn,
+            );
+        }
+    }
+
     pub(crate) fn queue_csp_violations(
         &mut self,
         target: Option<NodeId>,
@@ -4108,6 +4143,10 @@ impl World {
     }
 
     pub(crate) fn forget_realm_registrations(&mut self) {
+        self.runtime
+            .scheduler_tasks
+            .borrow_mut()
+            .forget_realm(self.realm);
         if self.isolated.is_some() {
             self.win.borrow_mut().events.forget_realm(self.realm);
             return;

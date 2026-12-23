@@ -34,6 +34,7 @@ pub(crate) use node::{
 };
 mod parsing;
 mod range;
+mod scheduler;
 mod selection;
 mod service_worker;
 mod webidl;
@@ -88,6 +89,7 @@ pub(crate) use performance::{
     queue_resource_timing,
 };
 pub(super) use range::{JsRange, JsStaticRange};
+pub(crate) use scheduler::install as install_scheduler;
 pub(crate) use webidl::selector_matching_elements;
 pub(super) use webidl::{
     LegacyNullString, NodeOrString, OptString, Optional, WebIdlCodeUnits, WebIdlString,
@@ -2583,6 +2585,7 @@ mod realm_tests {
             wrappers: Rc::clone(wrappers),
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
+            scheduler_tasks: Rc::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,

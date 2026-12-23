@@ -61,6 +61,7 @@ pub(crate) use runtime::{FrameRuntime, SharedRuntime};
 pub(crate) use world::{FrameNavigation, NavigationTarget, RealmRegistry};
 
 use crate::protocol::TimeZone;
+use crate::scheduler::SchedulerTaskId;
 use crate::time_zone::{self, TimeZoneCell};
 
 use enumerated::Enumerated;
@@ -143,6 +144,7 @@ const ISOLATED_DEFERRED_MEMBERS: &[&str] = &[
     "crypto",
     "history",
     "cookieStore",
+    "scheduler",
     "createImageBitmap",
     "postMessage",
     "origin",
@@ -158,6 +160,10 @@ const ISOLATED_DEFERRED_MEMBERS: &[&str] = &[
 
 // https://webidl.spec.whatwg.org/#define-the-global-property-references
 const ISOLATED_DEFERRED_INTERFACES: &[&str] = &[
+    "Scheduler",
+    "TaskController",
+    "TaskPriorityChangeEvent",
+    "TaskSignal",
     "Intl",
     "Request",
     "Response",
@@ -1308,6 +1314,19 @@ impl JsRealm {
                 })
             })
             .map_err(JsError::engine)
+    }
+
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    pub(crate) fn run_scheduler_task(&self, id: SchedulerTaskId) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let run: Function = bridge::object(&ctx)?.get("__tbRunSchedulerTask")?;
+                let ran = run.call::<_, ()>((js_number(id.0),));
+                // https://wicg.github.io/scheduling-apis/#set-the-continuation-state-value
+                ctx.set_job_state(Value::new_undefined(ctx.clone()));
+                Ok(ran?)
+            })
+        })
     }
 
     pub(crate) fn fire_timer(&self, js_id: PageTimerId) -> Result<(), JsError> {

@@ -70,6 +70,8 @@ pub(crate) enum RealmTask {
     FilePickerCancel(NodeId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(RealmId),
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    SchedulerTurn,
 }
 
 struct TaskQueueInner<T> {

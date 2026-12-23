@@ -15,6 +15,7 @@ window_proxy.js
 web_storage.js
 defer websocket.js
 defer performance.js
+defer scheduler.js
 defer indexeddb.js
 defer crypto.js
 history.js

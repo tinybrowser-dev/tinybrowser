@@ -10,6 +10,7 @@ use crate::document::dials::AdoptedDials;
 use crate::dom::tree::NodeId;
 use crate::js::{JsFetchId, RealmRequest};
 use crate::protocol::{BrowserEvent, RendererEvent, TimerId, WebSocketEvent, WebSocketId};
+use crate::scheduler::{SchedulerTaskId, Urgency};
 use crate::task_queue::{RealmId, TaskSource};
 
 const MAX_REALM_REQUESTS_PER_TURN: usize = 1024;
@@ -28,7 +29,7 @@ impl Document {
         self.drain_blitz_fetches();
         self.launch_queued_dials();
         self.adopt_dial_completions();
-        let Some(task) = self.tasks.pop_front() else {
+        let Some(task) = self.next_task() else {
             let fired = self.check_load();
             // https://fetch.spec.whatwg.org/#concept-fetch — a frame load or proxy replay that waits on the host is not runnable work: the host replies with a new turn, so reporting it as ready only spins the event loop.
             return !self.stop.is_set() && (fired || !self.tasks.is_empty());
@@ -45,6 +46,40 @@ impl Document {
         self.world.borrow().prune_dead_wrappers();
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
         !self.stop.is_set()
+    }
+
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    fn next_scheduler_task(&self, least: Urgency) -> Option<(RealmId, SchedulerTaskId)> {
+        let next = self.world.borrow().runtime.scheduler_tasks.borrow().next();
+        next.filter(|(_, realm, urgency)| *urgency >= least && self.realm_js(*realm).is_some())
+            .map(|(id, realm, _)| (realm, id))
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    fn next_task(&mut self) -> Option<Task> {
+        if self.next_scheduler_task(Urgency::Urgent).is_some() {
+            return Some(Task::SchedulerTurn);
+        }
+        if let Some(task) = self.tasks.pop_front() {
+            return Some(task);
+        }
+        (!self.load_ready() && self.next_scheduler_task(Urgency::Deferred).is_some())
+            .then_some(Task::DeferredSchedulerTurn)
+    }
+
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    fn run_scheduler_task(&mut self, least: Urgency) {
+        let Some((realm, id)) = self.next_scheduler_task(least) else {
+            return;
+        };
+        self.world
+            .borrow()
+            .runtime
+            .scheduler_tasks
+            .borrow_mut()
+            .remove(id);
+        self.fire_realm(realm, |js| js.run_scheduler_task(id));
+        self.adopt_js_work();
     }
 
     pub(crate) fn has_ready_work(&self) -> bool {
@@ -67,6 +102,9 @@ impl Document {
             return true;
         }
         if self.load_ready() {
+            return true;
+        }
+        if self.next_scheduler_task(Urgency::Deferred).is_some() {
             return true;
         }
         self.timers.has_due(self.world.borrow().runtime.now())
@@ -348,6 +386,8 @@ impl Document {
                 });
                 self.adopt_js_work();
             }
+            Task::SchedulerTurn => self.run_scheduler_task(Urgency::Normal),
+            Task::DeferredSchedulerTurn => self.run_scheduler_task(Urgency::Deferred),
             Task::WebSocketEvent { realm, id, event } => {
                 self.run_websocket_event(realm, id, &event);
             }

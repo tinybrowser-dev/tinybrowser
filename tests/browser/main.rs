@@ -25,6 +25,7 @@ mod network;
 mod private_network;
 mod pseudo_attributes;
 mod renderer_process;
+mod scheduler;
 mod secure_context;
 mod webdriver;
 mod websocket;

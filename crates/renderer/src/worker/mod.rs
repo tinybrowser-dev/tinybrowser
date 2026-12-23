@@ -26,6 +26,7 @@ use crate::protocol::{
     DialCancellation, DialOutcome, DialRequest, ExecutionTarget, PolicyContainer, ReferrerRequest,
     RequestPolicy, SandboxFlags, ScriptFailure, TabError, TimerId,
 };
+use crate::scheduler::Urgency;
 use crate::time_zone::TimeZoneCell;
 use crate::timers::TimerQueue;
 
@@ -569,6 +570,7 @@ impl WorkerDirectory {
             registry: Rc::new(RefCell::new(crate::js::RealmRegistry::default())),
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
+            scheduler_tasks: Rc::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir: Arc::clone(self),
@@ -911,6 +913,7 @@ impl InlineWorker {
                 worker.script.is_some()
                     || !self.deferred.is_empty()
                     || !worker.tasks.is_empty()
+                    || worker.has_scheduler_tasks()
                     || self.state.active.load(Ordering::Acquire) > 0
                     || worker.timers.next_deadline().is_some_and(|due| due <= now)
             }
@@ -1199,6 +1202,8 @@ enum WorkerTask {
     Timer(TimerId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks,
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    SchedulerTurn,
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
     WebSocketEvent {
         id: crate::protocol::WebSocketId,
@@ -1284,6 +1289,9 @@ fn worker_task_sink(
     crate::task_queue::TaskSink::new(move |source, task| match task {
         crate::task_queue::RealmTask::RejectionTasks(_) => {
             tasks.push(source, WorkerTask::RejectionTasks);
+        }
+        crate::task_queue::RealmTask::SchedulerTurn => {
+            tasks.push(source, WorkerTask::SchedulerTurn);
         }
         crate::task_queue::RealmTask::TextControlSelect(_)
         | crate::task_queue::RealmTask::SelectionChange(_)
@@ -1643,10 +1651,13 @@ impl Worker {
             self.tasks
                 .push(crate::task_queue::TaskSource::Timer, WorkerTask::Timer(id));
         }
-        let Some(task) = self.tasks.pop_front() else {
-            return false;
-        };
         let _turn = self.js.enter_turn();
+        if self.run_scheduler_task(Urgency::Urgent) {
+            return !self.closed;
+        }
+        let Some(task) = self.tasks.pop_front() else {
+            return self.run_scheduler_task(Urgency::Deferred) && !self.closed;
+        };
         match task {
             WorkerTask::Message { message } => {
                 let delivered = with_message_buffers(&self.world, &message, || {
@@ -1694,6 +1705,9 @@ impl Worker {
             WorkerTask::RejectionTasks => {
                 self.js.fire_rejection_tasks();
             }
+            WorkerTask::SchedulerTurn => {
+                self.run_scheduler_task(Urgency::Normal);
+            }
             WorkerTask::WebSocketEvent { id, event } => {
                 if let Err(error) = self.js.fire_websocket_event(id, &event) {
                     self.report_error(&error);
@@ -1718,6 +1732,26 @@ impl Worker {
             }
         }
         !self.closed
+    }
+
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    fn run_scheduler_task(&mut self, least: Urgency) -> bool {
+        let tasks = Rc::clone(&self.world.borrow().runtime.scheduler_tasks);
+        let next = tasks.borrow().next();
+        let Some((id, ..)) = next.filter(|(.., urgency)| *urgency >= least) else {
+            return false;
+        };
+        tasks.borrow_mut().remove(id);
+        if let Err(error) = self.js.run_scheduler_task(id) {
+            self.report_error(&error);
+        }
+        true
+    }
+
+    fn has_scheduler_tasks(&self) -> bool {
+        let world = self.world.borrow();
+        let next = world.runtime.scheduler_tasks.borrow().next();
+        next.is_some()
     }
 
     const fn is_closed(&self) -> bool {
@@ -1774,6 +1808,7 @@ impl Worker {
                 | WorkerTask::Extension(_)
                 | WorkerTask::Timer(_)
                 | WorkerTask::RejectionTasks
+                | WorkerTask::SchedulerTurn
                 | WorkerTask::WebSocketEvent { .. } => {}
             }
         }

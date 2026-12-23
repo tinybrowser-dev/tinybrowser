@@ -211,6 +211,9 @@ impl DialTiming {
 
 enum Task {
     Timer(TimerId),
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    SchedulerTurn,
+    DeferredSchedulerTurn,
     DialFinished(DialId, Box<CompletedDial>),
     DialFailed(DialId, Box<FailedDial>),
     WindowMessage(WindowMessage),
@@ -1016,6 +1019,9 @@ fn document_task_sink(
         }
         crate::task_queue::RealmTask::RejectionTasks(realm) => {
             tasks.push(source, Task::RejectionTasks(realm));
+        }
+        crate::task_queue::RealmTask::SchedulerTurn => {
+            tasks.push(source, Task::SchedulerTurn);
         }
     })
 }

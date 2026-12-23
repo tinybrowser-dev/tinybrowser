@@ -39,6 +39,7 @@ defer service_worker_container.js
 # `performance.js` reads `structuredClone`, `EventTarget`, and `setTimeout`,
 # which the earlier shims install.
 defer performance.js
+defer scheduler.js
 defer indexeddb.js
 # `crypto.js` reads `QuotaExceededError`, which `messaging.js` defines.
 defer crypto.js

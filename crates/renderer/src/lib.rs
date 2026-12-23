@@ -15,6 +15,7 @@ mod locale;
 mod messaging;
 mod remote;
 mod render;
+mod scheduler;
 mod storage;
 pub(crate) mod task_queue;
 #[cfg(test)]
