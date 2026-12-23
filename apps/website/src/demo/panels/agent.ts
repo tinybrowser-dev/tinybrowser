@@ -11,7 +11,6 @@ import type { WorkerTab } from "../worker/client"
 import { nodeHandleKey } from "./elements"
 
 const AX_TREE_OPTIONS: AxTreeOptions = {
-  root: undefined,
   includeIgnored: false,
   includeText: true,
   maxNodes: 2000,

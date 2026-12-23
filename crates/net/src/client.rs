@@ -7,7 +7,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::Destination;
+use crate::cache::{CacheRequest, HttpCache, Lookup, Received, SharedRecording};
 use crate::error::{NetError, TimeoutKind, TransportError};
+use crate::fetch::RequestCache;
 use crate::protocol::{HeaderMap, Method, basic_authorization};
 use crate::referrer::{Referrer, ReferrerPolicy, determine_referrer};
 use crate::transport::{CallBudget, HopBudget, Transport, WireBody, WireRequest, WireResponse};
@@ -96,6 +98,8 @@ pub struct Agent {
     preflight_cache: Arc<SyncMutex<crate::cors::PreflightCache>>,
     max_redirects: u32,
     jar: Arc<SyncMutex<CookieJar>>,
+    // https://fetch.spec.whatwg.org/#http-cache-partitions
+    cache: Arc<HttpCache>,
     clock: Clock,
     timeout_global: Option<Duration>,
     timeout_per_call: Option<Duration>,
@@ -125,6 +129,7 @@ impl Agent {
             jar: options
                 .cookie_jar
                 .unwrap_or_else(|| Arc::new(SyncMutex::new(CookieJar::default()))),
+            cache: Arc::new(HttpCache::new(clock.clone())),
             clock,
             timeout_global: options.timeout_global,
             timeout_per_call: options.timeout_per_call,
@@ -142,6 +147,11 @@ impl Agent {
     #[must_use]
     pub fn identity(&self) -> &crate::ValidIdentity {
         &self.identity
+    }
+
+    #[must_use]
+    pub fn cache(&self) -> &HttpCache {
+        &self.cache
     }
 
     // https://w3c.github.io/hr-time/#dfn-monotonic-clock
@@ -269,14 +279,6 @@ impl Agent {
         self.jar().clear();
     }
 
-    // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
-    #[must_use]
-    pub fn outbound_cookie_header(&self, request: &Request) -> Option<String> {
-        let operation = self.request_cookie_operation(request, &request.url)?;
-        let cookie = self.jar().cookie_header_and_touch(&operation);
-        (!cookie.is_empty()).then_some(cookie)
-    }
-
     // https://w3c.github.io/webdriver-bidi/#get-the-request-data
     #[must_use]
     pub fn outbound_cookies(&self, request: &Request) -> Option<(String, Vec<crate::Cookie>)> {
@@ -402,7 +404,7 @@ impl Agent {
                 RedirectContext::FirstParty
             },
             same_site_policy: context.same_site_policy,
-            partition_key: context.partition_key.and_then(Site::parse),
+            partition_key: context.partition(),
         }
     }
 
@@ -434,6 +436,7 @@ impl Agent {
         operation: &CookieOp<'_>,
     ) -> Result<(), NetError> {
         self.prepare_outbound(dial.identity, headers, operation)?;
+        layer_cache_headers(dial.cache, headers);
         apply_cookie_override(headers, cookie_override)?;
         let cross_origin = dial.cors.origin != url.origin();
         prepare_credentials(dial, url, cross_origin, credentials, headers)
@@ -552,6 +555,7 @@ impl Agent {
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
             owner: request.owner,
+            cache: request.cache,
             cors_exempt: request.cors_exempt,
         };
         apply_tainting(&dial, &request.url, &mut hop).ok()?;
@@ -680,6 +684,7 @@ impl Agent {
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
             owner: request.owner,
+            cache: request.cache,
             cors_exempt: request.cors_exempt,
         };
         let mut url = request.url;
@@ -803,6 +808,44 @@ impl Agent {
         }
     }
 
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    async fn network_or_cache(
+        &self,
+        dial: &Dial<'_>,
+        hop: &Hop,
+        request: &CacheRequest<'_>,
+        operation: &CookieOp<'_>,
+        budget: &HopBudget,
+    ) -> Result<(Received, bool), NetError> {
+        let mut revalidation = match self.cache.lookup(request) {
+            Lookup::Stored(response) => return Ok((Received::stored(response), false)),
+            Lookup::NetworkError => return Err(NetError::RejectedRequest),
+            Lookup::Fetch(revalidation) => revalidation,
+        };
+        let mut cookies_stored = false;
+        loop {
+            let mut headers = request.headers.clone();
+            if let Some(revalidation) = &revalidation {
+                revalidation.apply(&mut headers);
+            }
+            let response = self
+                .send_with_retry(dial, hop, request.url.clone(), headers, budget)
+                .await?;
+            if request.credentialed {
+                cookies_stored |= self.store_set_cookie_lines(
+                    operation,
+                    response
+                        .headers
+                        .get_all("set-cookie")
+                        .filter_map(|value| std::str::from_utf8(value).ok()),
+                );
+            }
+            if let Some(received) = self.cache.receive(request, revalidation.take(), response) {
+                return Ok((received, cookies_stored));
+            }
+        }
+    }
+
     // https://fetch.spec.whatwg.org/#http-fetch
     async fn exchange(
         &self,
@@ -822,7 +865,7 @@ impl Agent {
         let budget = budget.start_hop();
         let wire = wire_url(url);
         let cross_origin = dial.cors.origin != wire.origin();
-        let operation = self.cookie_operation(&CookieContext {
+        let context = CookieContext {
             url,
             method: &hop.method,
             destination: dial.destination,
@@ -830,7 +873,8 @@ impl Agent {
             same_site_policy: dial.same_site_cookie_policy,
             partition_key: dial.partition_key,
             cross_site_redirect,
-        });
+        };
+        let operation = self.cookie_operation(&context);
         let mut hop_headers = hop.headers.clone();
         self.apply_cors_request(dial, hop, &wire, &mut hop_headers, budget.clone())
             .await?;
@@ -843,19 +887,47 @@ impl Agent {
             &operation,
         )?;
         hop.apply_extension_changes(&mut hop_headers)?;
-        let send_credentials =
-            crate::cors::credentials_admitted(dial.cors.credentials, cross_origin);
+        let (
+            Received {
+                response,
+                recording,
+                from_cache,
+            },
+            cookies_stored,
+        ) = self
+            .network_or_cache(
+                dial,
+                hop,
+                &CacheRequest {
+                    method: &hop.method,
+                    url: &wire,
+                    headers: &hop_headers,
+                    partition: context.partition(),
+                    credentialed: crate::cors::credentials_admitted(
+                        dial.cors.credentials,
+                        cross_origin,
+                    ),
+                    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — an authentication fetch answers a challenge, so the stored challenge cannot answer it
+                    mode: if credentials.is_some() {
+                        RequestCache::Reload
+                    } else {
+                        dial.cache
+                    },
+                    required_space: dial.destination.required_space(dial.initiator_space),
+                },
+                &operation,
+                &budget,
+            )
+            .await?;
         let WireResponse {
             status,
             headers: response_headers,
             body: reader,
             http2,
             address_space,
-        } = self
-            .send_with_retry(dial, hop, wire, hop_headers, &budget)
-            .await?;
+        } = response;
         let content_encoding = parse_content_encoding(&response_headers)?;
-        let mut response = Response {
+        Ok(Response {
             status,
             status_text: reason_phrase(status, http2),
             headers: response_headers,
@@ -872,31 +944,15 @@ impl Agent {
             },
             content_encoding,
             redirect_count: 0,
-            // https://fetch.spec.whatwg.org/#concept-filtered-response
-            filtering: match hop.response_type {
-                crate::cors::ResponseType::Basic => crate::cors::Filtering::Basic,
-                crate::cors::ResponseType::Cors => crate::cors::Filtering::Cors {
-                    credentials_include: dial.credentials_include(),
-                },
-                crate::cors::ResponseType::Opaque => crate::cors::Filtering::Opaque,
-                crate::cors::ResponseType::OpaqueRedirect => crate::cors::Filtering::OpaqueRedirect,
-            },
+            filtering: hop.response_type.filtering(dial.credentials_include()),
             referrer: None,
             crossed_origin: hop.crossed_origin,
-            cookies_stored: false,
+            cookies_stored,
             address_space,
             upgraded_redirect: None,
-        };
-        if send_credentials {
-            response.cookies_stored = self.store_set_cookie_lines(
-                &operation,
-                response
-                    .internal_headers()
-                    .get_all("set-cookie")
-                    .filter_map(|v| std::str::from_utf8(v).ok()),
-            );
-        }
-        Ok(response)
+            recording,
+            from_cache,
+        })
     }
 }
 
@@ -931,6 +987,23 @@ fn layer_initial_headers(
         &request.referrer,
         request.referrer_policy,
     )
+}
+
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+fn layer_cache_headers(mode: RequestCache, headers: &mut HeaderMap) {
+    let mut add = |name: HeaderName, value: &'static str| {
+        if headers.value(name.as_str()).is_none() {
+            headers.append_header(name, HeaderValue::from_static(value));
+        }
+    };
+    match mode {
+        RequestCache::NoCache => add(header::CACHE_CONTROL, "max-age=0"),
+        RequestCache::NoStore | RequestCache::Reload => {
+            add(header::PRAGMA, "no-cache");
+            add(header::CACHE_CONTROL, "no-cache");
+        }
+        RequestCache::Default | RequestCache::ForceCache | RequestCache::OnlyIfCached => {}
+    }
 }
 
 fn wire_url(url: &Url) -> Url {
@@ -1060,6 +1133,8 @@ pub struct Request {
     pub initiator: Option<url::Origin>,
     pub body: Option<Vec<u8>>,
     pub deadline: Option<Instant>,
+    // https://fetch.spec.whatwg.org/#concept-request-cache-mode
+    pub cache: RequestCache,
     pub cors: crate::cors::CorsSettings,
     pub on_redirect: Option<RedirectGate>,
     // https://fetch.spec.whatwg.org/#concept-request-referrer
@@ -1092,6 +1167,7 @@ impl std::fmt::Debug for Request {
             .field("initiator", &self.initiator)
             .field("body", &self.body)
             .field("deadline", &self.deadline)
+            .field("cache", &self.cache)
             .field("cors", &self.cors)
             .field("on_redirect", &self.on_redirect.is_some())
             .field("referrer", &self.referrer)
@@ -1126,6 +1202,7 @@ impl Request {
             initiator: None,
             body: None,
             deadline: None,
+            cache: RequestCache::Default,
             cors,
             on_redirect: None,
             referrer: Referrer::NoReferrer,
@@ -1348,6 +1425,7 @@ struct Dial<'a> {
     same_site_cookie_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
     owner: Option<u64>,
+    cache: RequestCache,
     // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension request with host permission is not a CORS request at all
     cors_exempt: bool,
 }
@@ -1368,6 +1446,18 @@ struct CookieContext<'a> {
     same_site_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
     cross_site_redirect: bool,
+}
+
+impl CookieContext<'_> {
+    // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+    // https://fetch.spec.whatwg.org/#determine-the-network-partition-key — a top-level navigation is partitioned by the site it is loading, at every redirect
+    fn partition(&self) -> Option<Site> {
+        if self.destination.is_top_level_navigation() {
+            Site::for_url(self.url)
+        } else {
+            self.partition_key.and_then(Site::parse)
+        }
+    }
 }
 
 // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.1 — a safe request is retransmitted once; a non-safe method might already have been applied.
@@ -1677,6 +1767,7 @@ pub struct Body {
     shared_error: Arc<SyncMutex<Option<NetError>>>,
     shared_input: Arc<AtomicBool>,
     lifted: Arc<AtomicBool>,
+    recording: Option<SharedRecording>,
 }
 
 impl std::fmt::Debug for Body {
@@ -1686,11 +1777,24 @@ impl std::fmt::Debug for Body {
 }
 
 impl Body {
-    async fn decoded(raw: RawBody, codings: &[String]) -> Self {
+    async fn decoded(raw: RawBody, codings: &[String], recording: Option<SharedRecording>) -> Self {
         let shared_error = Arc::clone(&raw.shared_error);
         let shared_input = Arc::clone(&raw.shared_input);
         let lifted = Arc::clone(&raw.lifted);
-        Self::wrap(Box::new(raw), codings, shared_error, shared_input, lifted).await
+        let mut body = Self::wrap(Box::new(raw), codings, shared_error, shared_input, lifted).await;
+        body.recording = recording;
+        body
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc9111#section-3.3
+    fn finish_recording(&mut self) {
+        if let Some(recording) = self
+            .recording
+            .take()
+            .and_then(|recording| recording.lock().take())
+        {
+            recording.commit();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — a download reads its body for as long as the user lets it run, so the page fetch deadline no longer applies.
@@ -1759,13 +1863,17 @@ impl Body {
             shared_error,
             shared_input,
             lifted,
+            recording: None,
         }
     }
 
     pub async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, NetError> {
         let mut buffer = vec![0; 16 * 1024];
         match self.reader.read(&mut buffer).await {
-            Ok(0) => Ok(None),
+            Ok(0) => {
+                self.finish_recording();
+                Ok(None)
+            }
             Ok(read) => {
                 buffer.truncate(read);
                 Ok(Some(buffer))
@@ -1776,6 +1884,7 @@ impl Body {
                     && error.kind() == std::io::ErrorKind::UnexpectedEof
                     && !self.shared_input.load(Ordering::Relaxed)
                 {
+                    self.finish_recording();
                     return Ok(None);
                 }
                 Err(shared.unwrap_or_else(|| NetError::Decode(error.to_string().into())))
@@ -1862,9 +1971,17 @@ pub struct Response {
     address_space: crate::AddressSpace,
     // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request — pre-upgrade URL of an insecure redirect hop for Report-Only CSP.
     upgraded_redirect: Option<Url>,
+    recording: Option<SharedRecording>,
+    from_cache: bool,
 }
 
 impl Response {
+    // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
+    #[must_use]
+    pub fn from_cache(&self) -> bool {
+        self.from_cache
+    }
+
     #[must_use]
     pub fn upgraded_redirect(&self) -> Option<&Url> {
         self.upgraded_redirect.as_ref()
@@ -1944,6 +2061,6 @@ impl Response {
 
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
     pub async fn into_body(self) -> Body {
-        Body::decoded(self.body, &self.content_encoding).await
+        Body::decoded(self.body, &self.content_encoding, self.recording).await
     }
 }

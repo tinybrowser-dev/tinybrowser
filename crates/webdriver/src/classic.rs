@@ -582,7 +582,7 @@ async fn refresh(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
     let events = snapshot.tab.subscribe().ok();
     let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
     let tab_id = snapshot.tab.id();
-    match snapshot.tab.reload().await {
+    match snapshot.tab.reload(browser::ReloadCache::Revalidate).await {
         Ok(()) => {
             tokio::select! {
                 res = wait_for_navigation_strategy(

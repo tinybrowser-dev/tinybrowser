@@ -42,17 +42,11 @@ mod state;
 
 pub(crate) use crate::js::ScriptValue;
 
-// https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-pub(crate) enum CreatedFrame {
-    Child {
-        frame: FrameId,
-        container: crate::dom::tree::NodeId,
-        document: Document,
-    },
-    Auxiliary {
-        frame: FrameId,
-        document: Document,
-    },
+// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
+pub(crate) struct CreatedFrame {
+    pub(crate) frame: FrameId,
+    pub(crate) container: crate::dom::tree::NodeId,
+    pub(crate) document: Document,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +240,9 @@ enum Task {
     // https://w3c.github.io/webappsec-csp/#report-violation
     CspViolation(Vec<net::csp::Violation>),
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-    SelectionChanged(crate::dom::tree::NodeId),
+    TextControlSelect(crate::dom::tree::NodeId),
+    // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
+    SelectionChange(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
     ToggleEvent(crate::dom::tree::NodeId),
@@ -320,7 +316,6 @@ pub(crate) struct QueuedDial {
     pub(crate) started: std::time::Instant,
     // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
     pub(crate) ancestors: Vec<Url>,
-    pub(crate) integrity: Option<String>,
 }
 
 impl QueuedDial {
@@ -335,7 +330,6 @@ impl QueuedDial {
             context,
             started: std::time::Instant::now(),
             ancestors: Vec::new(),
-            integrity: None,
         }
     }
 }
@@ -368,7 +362,6 @@ pub(crate) struct CompletedDial {
     pub(crate) req: DialRequest,
     pub(crate) started: std::time::Instant,
     pub(crate) ancestors: Vec<Url>,
-    pub(crate) integrity: Option<String>,
 }
 
 struct ActiveParse {
@@ -422,21 +415,11 @@ fn subresource_request(
     }
 }
 
-fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::FrameHost {
-    crate::js::world::FrameHost {
-        child: Rc::new({
-            let new_frames = Rc::clone(new_frames);
-            move |world_rc: &Rc<RefCell<World>>, frame, container| {
-                materialize_iframe_document(world_rc, frame, container, &new_frames);
-            }
-        }),
-        auxiliary: Rc::new({
-            let new_frames = Rc::clone(new_frames);
-            move |world_rc: &Rc<RefCell<World>>, frame, opener: crate::protocol::OpenerPolicy| {
-                materialize_auxiliary_document(world_rc, frame, opener, &new_frames);
-            }
-        }),
-    }
+fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::ChildFrameHost {
+    let new_frames = Rc::clone(new_frames);
+    Rc::new(move |world_rc: &Rc<RefCell<World>>, frame, container| {
+        materialize_iframe_document(world_rc, frame, container, &new_frames);
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
@@ -497,63 +480,11 @@ fn materialize_iframe_document(
             .borrow_mut()
             .set_frame_document(container, root);
     }
-    new_frames.borrow_mut().push(CreatedFrame::Child {
+    new_frames.borrow_mut().push(CreatedFrame {
         frame,
         container,
         document,
     });
-}
-
-// https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-fn materialize_auxiliary_document(
-    world_rc: &Rc<RefCell<World>>,
-    frame: FrameId,
-    opener: crate::protocol::OpenerPolicy,
-    new_frames: &Rc<RefCell<Vec<CreatedFrame>>>,
-) {
-    let (runtime, url, origin, policy, sandbox, init_scripts, bindings, viewport) = {
-        let world = world_rc.borrow();
-        let doc = world.doc();
-        let win = world.win();
-        (
-            world.runtime.clone(),
-            doc.document_url.clone(),
-            doc.origin.clone(),
-            doc.policy.clone(),
-            doc.sandbox.auxiliary_flags(),
-            Rc::clone(&win.init_scripts),
-            Rc::clone(&win.bindings),
-            win.viewport.get(),
-        )
-    };
-    let mut document = Document::with_shared(frame, &runtime, &init_scripts, &bindings);
-    document.set_viewport_without_relayout(viewport);
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-    {
-        let world_handle = document.world();
-        let mut world = world_handle.borrow_mut();
-        world.doc_mut().policy = policy;
-        world.install_sandbox(sandbox);
-    }
-    let origin = if sandbox.origin_is_opaque() {
-        url::Origin::new_opaque()
-    } else {
-        origin
-    };
-    document.load_about_blank_tree(
-        Some(&url),
-        &world_rc.borrow().cookie_url(),
-        Some(InheritedOrigin {
-            origin,
-            domain: Rc::clone(&world_rc.borrow().doc().domain),
-        }),
-    );
-    if opener == crate::protocol::OpenerPolicy::NoReferrer {
-        document.set_document_referrer(None);
-    }
-    new_frames
-        .borrow_mut()
-        .push(CreatedFrame::Auxiliary { frame, document });
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
@@ -1025,8 +956,11 @@ fn document_task_sink(
     toggles: crate::task_queue::ToggleCoalescer,
 ) -> crate::task_queue::TaskSink {
     crate::task_queue::TaskSink::new(move |source, task| match task {
-        crate::task_queue::RealmTask::SelectionChanged(id) => {
-            tasks.push(source, Task::SelectionChanged(id));
+        crate::task_queue::RealmTask::TextControlSelect(id) => {
+            tasks.push(source, Task::TextControlSelect(id));
+        }
+        crate::task_queue::RealmTask::SelectionChange(id) => {
+            tasks.push(source, Task::SelectionChange(id));
         }
         crate::task_queue::RealmTask::ToggleEvent {
             id,
@@ -1366,7 +1300,7 @@ impl Document {
                     .borrow_mut()
                     .set_frame_document(container, root);
             }
-            loaded.push(CreatedFrame::Child {
+            loaded.push(CreatedFrame {
                 frame,
                 container,
                 document,
@@ -1669,7 +1603,6 @@ impl Document {
             req,
             started: std::time::Instant::now(),
             ancestors,
-            integrity: None,
         });
     }
 
@@ -4339,7 +4272,7 @@ impl Document {
             .or(self.world.borrow().doc().policy.referrer_policy)
             .unwrap_or_default();
         dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.integrity = self.script_integrity(id);
+        dial.req.integrity = self.script_integrity(id);
         self.queue_dial(dial);
         blocking
     }
@@ -4541,7 +4474,6 @@ impl Document {
             req,
             started,
             ancestors,
-            integrity,
         } = done;
         // https://w3c.github.io/resource-timing/#sec-resource-timing
         let timing = DialTiming::new(started, self.performance_now());
@@ -4557,17 +4489,10 @@ impl Document {
                 self.finish_js_fetch_dial(id, realm, redirected, &req.url, outcome);
             }
             DialContext::ModuleScript { job, key, .. } => {
-                self.finish_module_fetch(job, &key, outcome, integrity.as_deref());
+                self.finish_module_fetch(job, &key, outcome);
             }
             DialContext::ClassicScript { element, run } => {
-                self.finish_classic_script_dial(
-                    element,
-                    run,
-                    &req.url,
-                    &outcome,
-                    timing,
-                    integrity.as_deref(),
-                );
+                self.finish_classic_script_dial(element, run, &req.url, &outcome, timing);
             }
             DialContext::FrameLoad { embedder, sandbox } => {
                 // https://w3c.github.io/webappsec-csp/#should-block-response
@@ -4612,7 +4537,6 @@ impl Document {
         request_url: &Url,
         outcome: &DialOutcome,
         timing: DialTiming,
-        integrity: Option<&str>,
     ) {
         self.record_event(RendererEvent::Fetch {
             status: outcome.status,
@@ -4634,15 +4558,11 @@ impl Document {
                 net::csp::Destination::Script,
                 Some(element),
             );
-        // https://www.w3.org/TR/SRI/#verify-integrity
         let body = match &outcome.body {
             crate::protocol::ResponseBody::Bytes(body) => Some(body.as_slice()),
             crate::protocol::ResponseBody::Undecodable
             | crate::protocol::ResponseBody::Streamed(_) => None,
         };
-        let integrity_ok = integrity.is_none_or(|metadata| {
-            body.is_some_and(|body| net::csp::integrity_verifies(metadata, body))
-        });
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
         let mime_ok = crate::js::classic_script_mime(outcome.content_type.as_deref());
         // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface
@@ -4650,7 +4570,6 @@ impl Document {
             self.queue_classic_script_timing(outcome, timing);
         }
         let ready = if !blocked
-            && integrity_ok
             && mime_ok
             && let Some(body) = body
             && (200..300).contains(&outcome.status)

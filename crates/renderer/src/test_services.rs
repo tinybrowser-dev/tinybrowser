@@ -479,18 +479,13 @@ impl BrowsingContextHost for NullServices {
         Some(std::sync::Arc::new(Self::default()))
     }
 
-    fn opens_window_as_tab(&self) -> bool {
-        crate::protocol::NoBrowsingContextHost.opens_window_as_tab()
-    }
-
     fn frame_created(
         &self,
         frame: FrameId,
         parent: FrameId,
-        kind: crate::protocol::FrameKind,
         sandbox: crate::protocol::SandboxFlags,
     ) {
-        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, kind, sandbox);
+        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, sandbox);
     }
 
     fn frame_destroyed(&self, frame: FrameId) {

@@ -358,8 +358,19 @@ fn navigate_to_history_entry_takes_the_entry_id() {
             Some(&session),
         )
         .expect("traverse to the first entry");
-    server.wait_count("/one", 2);
-    crate::fixture::wait_for_load(&mut client, &session, Duration::from_secs(10));
+    crate::fixture::poll_until("the first document", || {
+        (evaluate(
+            &mut client,
+            &session,
+            "[document.body?.textContent, document.readyState]",
+        ) == json!(["one", "complete"]))
+        .then_some(())
+    });
+    assert_eq!(
+        server.history("/one").len(),
+        1,
+        "a traversal shows the stored response"
+    );
     let after = client
         .call("Page.getNavigationHistory", &json!({}), Some(&session))
         .expect("history after");

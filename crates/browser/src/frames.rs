@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::extensions::ExtensionId;
-use renderer::{ContextName, FrameId, FrameKind, SandboxFlags, SerializedOrigin};
+use renderer::{ContextName, FrameId, SandboxFlags, SerializedOrigin};
 use url::Url;
 
 use crate::site::Site;
@@ -333,7 +333,6 @@ impl FrameTree {
         &mut self,
         frame: FrameId,
         parent: FrameId,
-        kind: FrameKind,
         reported: SandboxFlags,
         host: RendererAssignmentId,
     ) -> bool {
@@ -345,10 +344,7 @@ impl FrameTree {
             None if parent == FrameId::MAIN => self.popup_sandbox.union(self.main_csp),
             None => return false,
         };
-        let creation = match kind {
-            FrameKind::Child => parent_active.union(reported),
-            FrameKind::Auxiliary => parent_active.auxiliary_flags(),
-        };
+        let creation = parent_active.union(reported);
         let order = self.next_order;
         self.next_order = self.next_order.saturating_add(1);
         self.children.insert(
@@ -547,7 +543,7 @@ impl FrameTree {
 mod tests {
     use super::{FrameId, FrameTree, MainSpace};
     use crate::wire::RendererAssignmentId;
-    use renderer::{FrameKind, SandboxFlags};
+    use renderer::SandboxFlags;
     use url::Url;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -623,13 +619,7 @@ mod tests {
         );
 
         let child = FrameId::new(4);
-        assert!(tree.register(
-            child,
-            FrameId::MAIN,
-            FrameKind::Child,
-            SandboxFlags::empty(),
-            first,
-        ));
+        assert!(tree.register(child, FrameId::MAIN, SandboxFlags::empty(), first,));
         assert!(tree.hosts_frame(first, child));
         assert!(
             !tree.hosts_frame(second, child),

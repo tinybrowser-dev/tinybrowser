@@ -186,6 +186,19 @@ pub enum ResponseType {
 }
 
 impl ResponseType {
+    // https://fetch.spec.whatwg.org/#concept-filtered-response
+    #[must_use]
+    pub fn filtering(self, credentials_include: bool) -> Filtering {
+        match self {
+            Self::Basic => Filtering::Basic,
+            Self::Cors => Filtering::Cors {
+                credentials_include,
+            },
+            Self::Opaque => Filtering::Opaque,
+            Self::OpaqueRedirect => Filtering::OpaqueRedirect,
+        }
+    }
+
     // https://fetch.spec.whatwg.org/#dom-response-type
     #[must_use]
     pub fn as_str(self) -> &'static str {

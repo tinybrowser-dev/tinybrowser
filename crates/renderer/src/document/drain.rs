@@ -175,7 +175,15 @@ impl Document {
                 if dial.req.url.scheme() == "data" {
                     completed_data = true;
                     if let Some((content_type, body)) =
-                        crate::engine::decode_data_url_bounded(dial.req.url.as_str())
+                        crate::engine::decode_data_url_bounded(dial.req.url.as_str()).filter(
+                            // https://www.w3.org/TR/SRI/#verify-integrity
+                            |(_, body)| {
+                                dial.req
+                                    .integrity
+                                    .as_deref()
+                                    .is_none_or(|metadata| net::integrity_verifies(metadata, body))
+                            },
+                        )
                     {
                         drop(delay);
                         let final_url = dial.req.url.clone();
@@ -184,7 +192,6 @@ impl Document {
                             req: dial.req,
                             started: dial.started,
                             ancestors: dial.ancestors,
-                            integrity: dial.integrity,
                             outcome: crate::protocol::DialOutcome {
                                 status: 200,
                                 status_text: "OK".to_owned(),
@@ -310,8 +317,12 @@ impl Document {
                 self.adopt_js_work();
             }
             Task::CspViolation(violations) => self.deliver_csp_violations(&violations),
-            Task::SelectionChanged(node) => {
-                self.fire_js(|js| js.fire_selection_changed(node));
+            Task::TextControlSelect(node) => {
+                self.fire_js(|js| js.fire_text_control_select(node));
+                self.adopt_js_work();
+            }
+            Task::SelectionChange(node) => {
+                self.fire_js(|js| js.fire_selectionchange(node));
                 self.adopt_js_work();
             }
             Task::ToggleEvent(node) => self.run_toggle_task(node),
@@ -376,6 +387,7 @@ impl Document {
     }
 
     pub(crate) fn adopt_js_work(&mut self) {
+        self.world.borrow().queue_selectionchange_events();
         for _ in 0..MAX_REALM_REQUESTS_PER_TURN {
             let Some(request) = self.world.borrow().pop_outbox() else {
                 break;
@@ -701,7 +713,7 @@ impl Document {
             .or(self.world.borrow().doc().policy.referrer_policy)
             .unwrap_or_default();
         dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.integrity = self.script_integrity(element);
+        dial.req.integrity = self.script_integrity(element);
         // https://html.spec.whatwg.org/multipage/parsing.html#the-end
         self.queue_dial(dial);
     }

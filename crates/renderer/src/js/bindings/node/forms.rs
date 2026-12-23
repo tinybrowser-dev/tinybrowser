@@ -1207,7 +1207,7 @@ fn set_selection_range(
     }
     let mut world = world_rc.borrow_mut();
     world.set_selection(node, start, end, direction);
-    world.queue_selection_changed(node);
+    world.queue_text_control_select(node);
     Ok(())
 }
 
@@ -1231,6 +1231,31 @@ pub(crate) fn set_selection_range_host<'js>(
             crate::documents::SelectionDirection::parse,
         ),
     )
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
+pub(crate) fn set_relevant_value_host<'js>(
+    ctx: Ctx<'js>,
+    node: Value<'js>,
+    value: String,
+) -> Result<()> {
+    let id = handler_target(&ctx, &node)?;
+    let world_rc = world(&ctx)?;
+    let world = world_rc.borrow();
+    let Some(mut parsed) = world.document_mut(id) else {
+        return Ok(());
+    };
+    let base = &mut parsed.document.base;
+    let value = match crate::dom::input::input_type(base, id.node) {
+        Some(kind) => crate::dom::input::sanitize_with_device(base, id.node, kind, &value),
+        None => crate::dom::text::normalize_newlines(&value),
+    };
+    base.mutate().set_value(id.node, value, Dirtiness::Set);
+    drop(parsed);
+    drop(world);
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-long
+    world_rc.borrow_mut().clear_control_edit_state(id);
+    Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
@@ -1408,7 +1433,10 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     crate::js::host_fn::register_host_fns!(
         crate::js::bridge::object(ctx)?,
         ctx,
-        [("__tbSetSelectionRange", 4, wrap_set_selection_range_host)]
+        [
+            ("__tbSetRelevantValue", 2, wrap_set_relevant_value_host),
+            ("__tbSetSelectionRange", 4, wrap_set_selection_range_host),
+        ]
     );
     html_form_element_generated::install(ctx)?;
     html_input_element_generated::install(ctx)?;
@@ -1424,4 +1452,5 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     html_legend_element_generated::install(ctx)?;
     Ok(())
 }
+crate::js::host_fn::host_fn!(wrap_set_relevant_value_host = set_relevant_value_host(ctx, node: Value<'js>, value: String) -> try ());
 crate::js::host_fn::host_fn!(wrap_set_selection_range_host = set_selection_range_host(ctx, node: Value<'js>, start: u32, end: u32, direction: Option<String>) -> try ());

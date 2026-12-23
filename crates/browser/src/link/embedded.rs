@@ -1191,7 +1191,9 @@ mod tests {
                     .await
                     .expect("first generation");
 
-                tab.reload().await.expect("reload");
+                tab.reload(crate::ReloadCache::Revalidate)
+                    .await
+                    .expect("reload");
                 assert!(
                     tab.run_until_load_timeout(Duration::from_secs(10))
                         .await
@@ -1288,7 +1290,9 @@ mod tests {
                 .await
                 .expect("the fragment navigation is reported");
 
-                tab.reload().await.expect("reload");
+                tab.reload(crate::ReloadCache::Revalidate)
+                    .await
+                    .expect("reload");
                 assert!(
                     tab.run_until_load_timeout(Duration::from_secs(10))
                         .await

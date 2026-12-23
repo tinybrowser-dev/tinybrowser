@@ -232,6 +232,7 @@ pub fn materialize_import(
                     let child_id = materialize_import(doc, document, child)?;
                     doc.base.mutate().append_children(shadow, &[child_id.node]);
                 }
+                doc.assign_slottables_for_tree(shadow);
             }
             Ok(NodeId {
                 document,

@@ -42,6 +42,19 @@ pub(crate) struct EventTargetRef {
     pub(crate) world: Rc<RefCell<World>>,
 }
 
+impl EventTargetRef {
+    fn is_same_target(&self, other: &Self) -> bool {
+        self.key == other.key && Rc::ptr_eq(&self.world, &other.world)
+    }
+}
+
+// https://dom.spec.whatwg.org/#event-path
+pub(crate) struct ComposedPathItem {
+    invocation_target: EventTargetRef,
+    root_of_closed_tree: bool,
+    slot_in_closed_tree: bool,
+}
+
 // https://dom.spec.whatwg.org/#concept-event
 #[expect(
     clippy::struct_excessive_bools,
@@ -64,7 +77,7 @@ pub(crate) struct EventState {
     pub(crate) canceled: bool,
     pub(crate) in_passive: bool,
     pub(crate) dispatching: bool,
-    pub(crate) path: Vec<EventTargetRef>,
+    pub(crate) path: Vec<ComposedPathItem>,
 }
 
 pub(crate) struct EventStateCell(RefCell<EventState>);
@@ -270,9 +283,51 @@ impl<'js> event_generated::Event<'js> for JsEvent {
 
     // https://dom.spec.whatwg.org/#dom-event-composedpath
     fn composed_path(&self, ctx: Ctx<'js>) -> Result<Vec<Value<'js>>> {
-        let state = self.state();
-        state
-            .path
+        let targets = {
+            let state = self.state();
+            let path = &state.path;
+            // https://dom.spec.whatwg.org/#dom-event-composedpath
+            let mut hidden_level = 0_usize;
+            let mut current_index = 0;
+            for (index, item) in path.iter().enumerate().rev() {
+                hidden_level += usize::from(item.root_of_closed_tree);
+                if state
+                    .current_target
+                    .as_ref()
+                    .is_some_and(|current| item.invocation_target.is_same_target(current))
+                {
+                    current_index = index;
+                    break;
+                }
+                hidden_level = hidden_level.saturating_sub(usize::from(item.slot_in_closed_tree));
+            }
+            let mut targets = Vec::with_capacity(path.len());
+            let (mut current_level, mut max_level) = (hidden_level, hidden_level);
+            for item in path.iter().take(current_index).rev() {
+                current_level += usize::from(item.root_of_closed_tree);
+                if current_level <= max_level {
+                    targets.push(item.invocation_target.clone());
+                }
+                current_level = current_level.saturating_sub(usize::from(item.slot_in_closed_tree));
+                max_level = max_level.min(current_level);
+            }
+            targets.reverse();
+            targets.extend(
+                path.get(current_index)
+                    .map(|item| item.invocation_target.clone()),
+            );
+            (current_level, max_level) = (hidden_level, hidden_level);
+            for item in path.iter().skip(current_index + 1) {
+                current_level += usize::from(item.slot_in_closed_tree);
+                if current_level <= max_level {
+                    targets.push(item.invocation_target.clone());
+                }
+                current_level = current_level.saturating_sub(usize::from(item.root_of_closed_tree));
+                max_level = max_level.min(current_level);
+            }
+            targets
+        };
+        targets
             .iter()
             .map(|reference| resolve_target(&ctx, reference))
             .collect()
@@ -573,6 +628,7 @@ pub(crate) fn realm_event<'js>(ctx: &Ctx<'js>, event: JsEvent) -> Result<Class<'
 pub(crate) fn synthetic_click_event<'js>(ctx: &Ctx<'js>) -> Result<Class<'js, JsEvent>> {
     let event = realm_event(ctx, JsEvent::uninitialized())?;
     event.borrow().initialize("click".to_owned(), true, true);
+    event.borrow().state_mut().composed = true;
     set_synthetic_click_interface(ctx, &event)?;
     Ok(event)
 }
@@ -1278,7 +1334,14 @@ fn dispatch<'js>(
         state.current_target = None;
         state.phase = NONE;
         // https://dom.spec.whatwg.org/#concept-event-dispatch
-        state.path = path.iter().map(|item| item.reference.clone()).collect();
+        state.path = path
+            .iter()
+            .map(|item| ComposedPathItem {
+                invocation_target: item.reference.clone(),
+                root_of_closed_tree: item.root_of_closed_tree,
+                slot_in_closed_tree: item.slot_in_closed_tree,
+            })
+            .collect();
     }
     let bubbles = event.borrow().state().bubbles;
     // https://dom.spec.whatwg.org/#concept-event-dispatch
@@ -1305,7 +1368,7 @@ fn dispatch<'js>(
     };
     // https://dom.spec.whatwg.org/#concept-event-dispatch
     let clear_targets = clears_targets(ctx, &path);
-    let result = run_invocations(ctx, event, &path, target, bubbles, &typ);
+    let result = run_invocations(ctx, event, &path, bubbles, &typ);
     let stopped = {
         let class = event.borrow();
         let state = class.state();
@@ -1333,12 +1396,11 @@ fn run_invocations<'js>(
     ctx: &Ctx<'js>,
     event: &Class<'js, JsEvent>,
     path: &[PathItem<'js>],
-    target: EventTargetKey,
     bubbles: bool,
     typ: &str,
 ) -> Result<()> {
     for item in path.iter().rev() {
-        let phase = if item.reference.key == target {
+        let phase = if item.shadow_adjusted_target.is_some() {
             AT_TARGET
         } else {
             CAPTURING_PHASE
@@ -1349,7 +1411,7 @@ fn run_invocations<'js>(
         }
     }
     for item in path {
-        let phase = if item.reference.key == target {
+        let phase = if item.shadow_adjusted_target.is_some() {
             AT_TARGET
         } else if bubbles {
             BUBBLING_PHASE
@@ -1440,6 +1502,10 @@ struct PathItem<'js> {
     related_target: Option<Value<'js>>,
     // https://dom.spec.whatwg.org/#concept-event-path-append
     invocation_target_in_shadow_tree: bool,
+    // https://dom.spec.whatwg.org/#event-path-root-of-closed-tree
+    root_of_closed_tree: bool,
+    // https://dom.spec.whatwg.org/#event-path-slot-in-closed-tree
+    slot_in_closed_tree: bool,
 }
 
 // https://dom.spec.whatwg.org/#concept-event-relatedtarget
@@ -1605,6 +1671,8 @@ fn single_target_path<'js>(
         reference,
         related_target: related,
         invocation_target_in_shadow_tree: false,
+        root_of_closed_tree: false,
+        slot_in_closed_tree: false,
     }])
 }
 
@@ -1616,6 +1684,7 @@ fn ancestor_path_item<'js>(
     current_root: &mut NodeId,
     event_target: &mut EventTargetRef,
     related: Option<&Value<'js>>,
+    slot_in_closed_tree: bool,
 ) -> Result<Option<PathItem<'js>>> {
     let reference = EventTargetRef {
         key: EventTargetKey::Node(node),
@@ -1626,8 +1695,10 @@ fn ancestor_path_item<'js>(
         Some(original) => Some(retarget_related(ctx, original, &reference)?),
         None => None,
     };
+    let root = plain_root(world, node);
+    let invocation_target_in_shadow_tree = bindings::node_is_shadow_root(ctx, root)?;
+    let root_of_closed_tree = node_is_closed_shadow_root(world, node);
     if is_shadow_including_inclusive_ancestor(world, *current_root, node) {
-        let invocation_target_in_shadow_tree = bindings::node_is_shadow_root(ctx, *current_root)?;
         return Ok(Some(PathItem {
             reference,
             target: value,
@@ -1635,6 +1706,8 @@ fn ancestor_path_item<'js>(
             event_target: event_target.clone(),
             related_target: related_here,
             invocation_target_in_shadow_tree,
+            root_of_closed_tree,
+            slot_in_closed_tree,
         }));
     }
     if related_here
@@ -1643,9 +1716,8 @@ fn ancestor_path_item<'js>(
     {
         return Ok(None);
     }
-    *current_root = plain_root(world, node);
+    *current_root = root;
     *event_target = reference.clone();
-    let invocation_target_in_shadow_tree = bindings::node_is_shadow_root(ctx, *current_root)?;
     Ok(Some(PathItem {
         reference,
         target: value,
@@ -1653,7 +1725,18 @@ fn ancestor_path_item<'js>(
         event_target: event_target.clone(),
         related_target: related_here,
         invocation_target_in_shadow_tree,
+        root_of_closed_tree,
+        slot_in_closed_tree,
     }))
+}
+
+// https://dom.spec.whatwg.org/#concept-event-path-append
+fn node_is_closed_shadow_root(world: &Rc<RefCell<World>>, id: NodeId) -> bool {
+    world.borrow().document(id).is_some_and(|parsed| {
+        parsed.document.base.get_node(id.node).is_some_and(|node| {
+            matches!(&node.data, blitz_dom::NodeData::ShadowRoot { init, .. } if init.closed)
+        })
+    })
 }
 
 // https://dom.spec.whatwg.org/#concept-event-path-append
@@ -1703,8 +1786,23 @@ fn build_path<'js>(
                 event_target: event_target.clone(),
                 related_target: related_against_target,
                 invocation_target_in_shadow_tree: origin_in_shadow_tree,
+                root_of_closed_tree: node_is_closed_shadow_root(&world, id),
+                slot_in_closed_tree: false,
             }];
-            let mut cursor = world.borrow().node_parent(id);
+            let origin_root = current_root;
+            // https://dom.spec.whatwg.org/#get-the-parent
+            let parent_of = |node: NodeId| {
+                let world = world.borrow();
+                let slot = world.assigned_slot(node);
+                let assigned = slot.is_some();
+                let parent = slot.or_else(|| world.node_parent(node)).or_else(|| {
+                    (composed || node != origin_root)
+                        .then(|| world.shadow_root_host(node))
+                        .flatten()
+                });
+                (parent, assigned)
+            };
+            let (mut cursor, mut assigned) = parent_of(id);
             // https://dom.spec.whatwg.org/#get-the-parent
             let mut reached_document = world.borrow().node_is_document(id);
             while let Some(node) = cursor {
@@ -1715,25 +1813,15 @@ fn build_path<'js>(
                     &mut current_root,
                     &mut event_target,
                     related,
+                    assigned && node_is_closed_shadow_root(&world, plain_root(&world, node)),
                 )?
                 else {
                     // https://dom.spec.whatwg.org/#concept-event-dispatch
                     break;
                 };
-                let invocation_target_in_shadow_tree = item.invocation_target_in_shadow_tree;
                 path.push(item);
-                let parent = world.borrow().node_parent(node);
-                if let Some(parent) = parent {
-                    cursor = Some(parent);
-                } else {
-                    reached_document = world.borrow().node_is_document(node);
-                    // https://dom.spec.whatwg.org/#get-the-parent
-                    cursor = if composed && invocation_target_in_shadow_tree {
-                        world.borrow().shadow_root_host(node)
-                    } else {
-                        None
-                    };
-                }
+                reached_document = world.borrow().node_is_document(node);
+                (cursor, assigned) = parent_of(node);
             }
             // https://dom.spec.whatwg.org/#get-the-parent
             if reached_document && typ != "load" && world.borrow().has_browsing_context() {
@@ -1752,6 +1840,8 @@ fn build_path<'js>(
                     event_target,
                     related_target: related_here,
                     invocation_target_in_shadow_tree: false,
+                    root_of_closed_tree: false,
+                    slot_in_closed_tree: false,
                 });
             }
             Ok(path)

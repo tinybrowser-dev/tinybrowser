@@ -928,28 +928,11 @@ impl Engine {
             }
             adopted = true;
             for (parent, created) in batch.drain(..) {
-                let (frame, container, document) = match created {
-                    CreatedFrame::Child {
-                        frame,
-                        container,
-                        document,
-                    } => (frame, container, document),
-                    CreatedFrame::Auxiliary { frame, document } => {
-                        // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-                        self.runtime.services.frame_created(
-                            frame,
-                            parent,
-                            crate::FrameKind::Auxiliary,
-                            document.world().borrow().doc().sandbox,
-                        );
-                        self.frames.insert(frame, document);
-                        if let Some(document) = self.frames.get_mut(&frame) {
-                            document.ensure_js_ok();
-                        }
-                        self.seed_frame_history(frame);
-                        continue;
-                    }
-                };
+                let CreatedFrame {
+                    frame,
+                    container,
+                    document,
+                } = created;
                 if !self.runtime.shared.lock().tree.is_alive(frame) {
                     continue;
                 }
@@ -960,12 +943,7 @@ impl Engine {
                     .map_or_else(crate::protocol::SandboxFlags::default, |document| {
                         crate::document::sandboxing_flags(&document.world(), container)
                     });
-                self.runtime.services.frame_created(
-                    frame,
-                    parent,
-                    crate::FrameKind::Child,
-                    sandbox,
-                );
+                self.runtime.services.frame_created(frame, parent, sandbox);
                 self.frames.insert(frame, document);
                 self.seed_frame_history(frame);
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
@@ -1298,7 +1276,7 @@ impl Engine {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
         same_document: bool,
-        reload: bool,
+        reload: Option<net::RequestCache>,
     ) {
         if frame == FrameId::MAIN {
             return;
@@ -1307,13 +1285,16 @@ impl Engine {
         if let Some(document) = self.frames.get_mut(&frame) {
             document.cancel_frame_navigation();
         }
-        if same_document && !reload {
+        if same_document && reload.is_none() {
             let Some(document) = self.frames.get_mut(&frame) else {
                 return;
             };
             let _ = document.traverse_history(url, history);
             return;
         }
+        // https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag
+        // https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag
+        let cache = reload.unwrap_or(net::RequestCache::ForceCache);
         let cached = self
             .entry_cache
             .get(&entry)
@@ -1327,7 +1308,9 @@ impl Engine {
                 && let Ok(parsed) = Url::parse(url)
                 && matches!(parsed.scheme(), "http" | "https" | "about")
             {
-                let navigation = FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
+                let mut navigation =
+                    FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
+                navigation.cache = cache;
                 self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
                 return;
             }
@@ -1356,6 +1339,7 @@ impl Engine {
             if let NavigationReferrer::Client { policy } = &mut navigation.referrer {
                 *policy = None;
             }
+            navigation.cache = cache;
             self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
         } else if let Some(document) = self.frames.get_mut(&frame) {
             document.set_history(history);
@@ -2263,7 +2247,7 @@ impl Engine {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
         same_document: bool,
-        reload: bool,
+        reload: Option<net::RequestCache>,
     ) -> Result<(), TabError> {
         if !self.frames.contains_key(&frame) {
             return Err(TabError::UnknownFrame { frame: frame.get() });
@@ -2890,9 +2874,7 @@ impl Engine {
         };
         let shared = self.runtime.shared.lock();
         let tree = &shared.tree;
-        if tree.is_inclusive_descendant(initiator, chosen)
-            || tree.auxiliary_opener(chosen) == Some(initiator)
-        {
+        if tree.is_inclusive_descendant(initiator, chosen) {
             return true;
         }
         if tree.top_level(initiator) == chosen {
@@ -3338,6 +3320,7 @@ impl Engine {
         request.method.clone_from(&navigation.method);
         request.body.clone_from(&navigation.body);
         request.content_type.clone_from(&navigation.content_type);
+        request.cache = navigation.cache;
         request.csp = gate.map(Box::new);
         request.referrer_policy = referrer_policy;
         request.required_csp = required_csp;
@@ -5032,7 +5015,7 @@ mod messaging_tests {
             state: None,
         };
         engine
-            .traverse_frame_history(child, child_entries[2], "about:blank", &blank, false, false)
+            .traverse_frame_history(child, child_entries[2], "about:blank", &blank, false, None)
             .expect("traverse");
         let _ready = engine.drain_ready();
         assert_eq!(

@@ -12,6 +12,7 @@ pub mod namespaces;
 pub mod parse;
 pub mod range;
 pub mod serialization;
+pub mod slots;
 pub mod text;
 pub mod tree;
 

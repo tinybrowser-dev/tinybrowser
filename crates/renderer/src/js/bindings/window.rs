@@ -633,8 +633,32 @@ pub(crate) fn font_face_recheck(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-pub(crate) fn fire_selection_changed(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
+pub(crate) fn fire_text_control_select(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     events::fire_trusted(ctx, EventTargetKey::Node(id), "select", true, false)
+}
+
+// https://w3c.github.io/selection-api/#dfn-fire-a-selectionchange-event
+pub(crate) fn fire_selectionchange(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
+    let bubbles = {
+        let world = world(ctx)?;
+        let world = world.borrow();
+        let Some(mut parsed) = world.document_mut(id) else {
+            return Ok(());
+        };
+        parsed.document.unschedule_selectionchange(id.node);
+        parsed
+            .document
+            .base
+            .get_node(id.node)
+            .is_some_and(blitz_dom::Node::is_element)
+    };
+    events::fire_trusted(
+        ctx,
+        EventTargetKey::Node(id),
+        "selectionchange",
+        bubbles,
+        false,
+    )
 }
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task

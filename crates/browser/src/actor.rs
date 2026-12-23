@@ -680,6 +680,7 @@ enum InspectionCommand {
     Reload {
         navigation: NavigationId,
         frame: FrameId,
+        cache: ReloadCache,
         reply: ReplySender<()>,
     },
     StopLoading {
@@ -1427,13 +1428,13 @@ impl TabHandle {
             .await
     }
 
-    pub async fn reload(&self) -> Result<(), TabError> {
-        self.reload_frame(FrameId::MAIN).await
+    pub async fn reload(&self, cache: ReloadCache) -> Result<(), TabError> {
+        self.reload_frame(FrameId::MAIN, cache).await
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#dom-location-reload
-    pub async fn reload_frame(&self, frame: FrameId) -> Result<(), TabError> {
-        self.reload_as(NavigationId::mint(), frame).await
+    pub async fn reload_frame(&self, frame: FrameId, cache: ReloadCache) -> Result<(), TabError> {
+        self.reload_as(NavigationId::mint(), frame, cache).await
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-browsingContext-reload — the reload's events carry `navigation`.
@@ -1441,11 +1442,13 @@ impl TabHandle {
         &self,
         navigation: NavigationId,
         frame: FrameId,
+        cache: ReloadCache,
     ) -> Result<(), TabError> {
         self.ask(|reply| {
             Command::Inspect(InspectionCommand::Reload {
                 navigation,
                 frame,
+                cache,
                 reply,
             })
         })
@@ -1711,23 +1714,54 @@ pub(crate) struct NavigationInitiator {
     pub(crate) download: bool,
 }
 
+// https://fetch.spec.whatwg.org/#concept-request-cache-mode
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadCache {
+    Revalidate,
+    Bypass,
+}
+
+impl ReloadCache {
+    #[must_use]
+    pub fn from_bypass(bypass: bool) -> Self {
+        if bypass {
+            Self::Bypass
+        } else {
+            Self::Revalidate
+        }
+    }
+
+    fn mode(self) -> net::RequestCache {
+        match self {
+            Self::Revalidate => net::RequestCache::NoCache,
+            Self::Bypass => net::RequestCache::Reload,
+        }
+    }
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/loader/navigation_url_loader_impl.cc — a history traversal shows the stored response without validating it
+const TRAVERSAL_CACHE: net::RequestCache = net::RequestCache::ForceCache;
+
 struct NavigationRequest {
     id: NavigationId,
     starter: NavigationStarter,
     purpose: NavigationPurpose,
     url: NavigableUrl,
     navigation: renderer::NavigationPayload,
+    // https://fetch.spec.whatwg.org/#concept-request-cache-mode
+    cache: net::RequestCache,
     initiator: Option<NavigationInitiator>,
 }
 
 impl NavigationRequest {
-    fn get(id: NavigationId, url: NavigableUrl) -> Self {
+    fn get(id: NavigationId, url: NavigableUrl, cache: net::RequestCache) -> Self {
         Self {
             id,
             starter: NavigationStarter::Client,
             purpose: NavigationPurpose::Navigate,
             url,
             navigation: renderer::NavigationPayload::get(),
+            cache,
             initiator: None,
         }
     }
@@ -2252,7 +2286,7 @@ impl Tab {
         }
         if self.document_url != *url.as_url() {
             self.begin_navigation(
-                NavigationRequest::get(NavigationId::mint(), url),
+                NavigationRequest::get(NavigationId::mint(), url, TRAVERSAL_CACHE),
                 NavigationPhase::Accepted,
                 UnloadPermit::set_by_client(),
             );
@@ -2404,12 +2438,20 @@ impl Tab {
             self.document_url = url.into_url();
             return Ok(GotoOutcome::Fragment);
         }
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/navigation_controller_impl.cc — `ShouldTreatNavigationAsReload`: opening the URL already shown revalidates it
+        let cache =
+            if request.starter == NavigationStarter::Client && *url.as_url() == self.document_url {
+                net::RequestCache::NoCache
+            } else {
+                net::RequestCache::Default
+            };
         let navigation = NavigationRequest {
             id: request.id,
             starter: request.starter,
             purpose: request.purpose,
             url,
             navigation: request.navigation,
+            cache,
             initiator: request.initiator,
         };
         let announced = self.has_live_document();
@@ -3225,18 +3267,17 @@ impl Tab {
         }
         let epoch = nav.epoch;
         let url = nav.request.url.as_url().clone();
-        let initiator = nav.request.initiator.clone();
-        let navigation = nav.request.navigation.clone();
+        let fetch = crate::network::NavigationFetch {
+            url: url.clone(),
+            initiator: nav.request.initiator.clone(),
+            payload: nav.request.navigation.clone(),
+            cache: nav.request.cache,
+        };
         self.cancel_dial();
         let (cancel, cancel_rx) = watch::channel(false);
-        let guard = self.network.dial_navigation(
-            epoch,
-            url.clone(),
-            initiator,
-            navigation,
-            self.dial_tx.clone(),
-            cancel_rx,
-        );
+        let guard = self
+            .network
+            .dial_navigation(epoch, fetch, self.dial_tx.clone(), cancel_rx);
         self.dial_cancel = Some(cancel);
         self.dial_guard = Some(guard);
         if let Some(nav) = self.navigation.active_mut() {
@@ -3294,7 +3335,7 @@ impl Tab {
             .unwrap_or_else(NavigationId::mint);
         self.record_navigation_requested(id, &url).await;
         self.begin_navigation(
-            NavigationRequest::get(id, navigable),
+            NavigationRequest::get(id, navigable, net::RequestCache::Default),
             NavigationPhase::Announced,
             UnloadPermit::checked_by_page(),
         );
@@ -3366,6 +3407,8 @@ impl Tab {
             other => other,
         };
         self.document = DocumentLoad::Loading;
+        self.network
+            .set_subresources_bypass_cache(request.cache == net::RequestCache::Reload);
         match result {
             Ok(outcome) => {
                 self.handle_navigation_ok(request.id, outcome).await;
@@ -4067,6 +4110,7 @@ impl Tab {
             return;
         }
         self.document = DocumentLoad::Loaded;
+        self.network.set_subresources_bypass_cache(false);
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the initial about:blank document of a top-level traversable has no container, so nothing fires load.
         if self.history.main_document_is_initial_about_blank() {
             return;
@@ -4266,7 +4310,9 @@ impl Tab {
         }
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-go
         if step == HistoryStep::Delta(0) {
-            return self.reload_frame(NavigationId::mint(), caller).await;
+            return self
+                .reload_frame(NavigationId::mint(), caller, ReloadCache::Revalidate)
+                .await;
         }
         let Some(target_step) = self.history.target_step(step, caller) else {
             return match step {
@@ -4359,7 +4405,7 @@ impl Tab {
             } else {
                 main_reloads = true;
                 self.begin_navigation(
-                    NavigationRequest::get(NavigationId::mint(), url),
+                    NavigationRequest::get(NavigationId::mint(), url, TRAVERSAL_CACHE),
                     NavigationPhase::Accepted,
                     permit,
                 );
@@ -4381,7 +4427,7 @@ impl Tab {
                     url: url.to_string(),
                     history,
                     same_document,
-                    reload: false,
+                    cache: None,
                 })
                 .await;
         }
@@ -4420,6 +4466,7 @@ impl Tab {
         &mut self,
         navigation: NavigationId,
         frame: FrameId,
+        cache: ReloadCache,
     ) -> Result<(), TabError> {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
         let permit = self
@@ -4442,7 +4489,7 @@ impl Tab {
                 return self.mount_local(None, url, html, tab, permit).await;
             }
             self.begin_navigation(
-                NavigationRequest::get(navigation, url),
+                NavigationRequest::get(navigation, url, cache.mode()),
                 NavigationPhase::Accepted,
                 permit,
             );
@@ -4469,7 +4516,7 @@ impl Tab {
                 url: url.to_string(),
                 history,
                 same_document: false,
-                reload: true,
+                cache: Some(cache.mode()),
             })
             .await;
         Ok(())
@@ -4997,9 +5044,10 @@ impl InspectionCommand {
             Self::Reload {
                 navigation,
                 frame,
+                cache,
                 reply,
             } => {
-                let result = tab.reload_frame(navigation, frame).await;
+                let result = tab.reload_frame(navigation, frame, cache).await;
                 let _result = reply.send(result);
             }
             Self::PromptToUnload { frame, reply } => {
@@ -5735,7 +5783,7 @@ mod tests {
     use crate::history::SessionHistory;
     use crate::navigable::NavigableUrl;
     use crate::site::Site;
-    use renderer::{EntryId, FrameId, FrameKind, SandboxFlags};
+    use renderer::{EntryId, FrameId, SandboxFlags};
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
@@ -5883,7 +5931,6 @@ mod tests {
                     tab,
                     frame,
                     FrameId::MAIN,
-                    FrameKind::Child,
                     SandboxFlags::parse(sandbox),
                     host,
                 )
@@ -5955,15 +6002,8 @@ mod tests {
         let host = crate::wire::RendererAssignmentId::new(1);
         let child = FrameId::new(2);
         assert!(
-            tabs.register_frame(
-                tab,
-                child,
-                FrameId::MAIN,
-                FrameKind::Child,
-                SandboxFlags::empty(),
-                host,
-            )
-            .expect("a fixture tab registers frames")
+            tabs.register_frame(tab, child, FrameId::MAIN, SandboxFlags::empty(), host,)
+                .expect("a fixture tab registers frames")
         );
         let committed = Url::parse("http://127.0.0.1/frame.html").expect("frame url");
         tabs.commit_child_frame(

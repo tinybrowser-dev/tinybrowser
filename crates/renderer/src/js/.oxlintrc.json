@@ -20,6 +20,12 @@
     "no-eval": "off",
     "no-loss-of-precision": "error",
     "no-new": "off",
+    "no-restricted-globals": [
+      "error",
+      "Array", "ArrayBuffer", "Boolean", "Date", "Error", "Function", "JSON", "Map", "Number", "Object",
+      "Promise", "Proxy", "RangeError", "Reflect", "RegExp", "Set", "String", "Symbol", "TypeError",
+      "Uint8Array", "WeakMap", "WeakSet"
+    ],
     "no-self-assign": "error",
     "no-undef": "error",
     "no-underscore-dangle": "off",
@@ -30,7 +36,7 @@
       {
         "argsIgnorePattern": "^_",
         "caughtErrors": "none",
-        "varsIgnorePattern": "^(__tb|_)"
+        "varsIgnorePattern": "^_($|[^_])"
       }
     ],
     "no-useless-constructor": "off",
@@ -42,6 +48,12 @@
     "unicorn/prefer-add-event-listener": "off"
   },
   "overrides": [
+    {
+      "files": ["scripts/private_state.js"],
+      "rules": {
+        "no-restricted-globals": "off"
+      }
+    },
     {
       "files": ["scripts/primordials.js"],
       "rules": {

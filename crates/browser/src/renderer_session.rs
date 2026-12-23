@@ -471,10 +471,6 @@ impl BrowsingContextHost for HostServices {
         )))
     }
 
-    fn opens_window_as_tab(&self) -> bool {
-        renderer::protocol::NoBrowsingContextHost.opens_window_as_tab()
-    }
-
     fn navigate_named(
         &self,
         name: &renderer::ContextName,
@@ -495,17 +491,10 @@ impl BrowsingContextHost for HostServices {
         )
     }
 
-    fn frame_created(
-        &self,
-        frame: FrameId,
-        parent: FrameId,
-        kind: renderer::FrameKind,
-        sandbox: renderer::SandboxFlags,
-    ) {
+    fn frame_created(&self, frame: FrameId, parent: FrameId, sandbox: renderer::SandboxFlags) {
         self.send(browsing::FrameCreated {
             frame,
             parent,
-            kind,
             sandbox,
         });
     }
@@ -1746,7 +1735,7 @@ impl Apply for command::HistoryTraverseFrame {
             &self.url,
             &self.history,
             self.same_document,
-            self.reload,
+            self.cache,
         )
     }
 }

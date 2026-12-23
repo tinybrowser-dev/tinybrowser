@@ -5,6 +5,10 @@ use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
 
 use num_traits::ToPrimitive;
+use style::properties::ComputedValues;
+use style::values::computed::font::{FontStyle, FontWeight};
+use style::values::specified::font::FontVariantCaps;
+use style_traits::ToCss as _;
 
 const MAX_SHADOW_SIDE: u32 = 4096;
 
@@ -396,6 +400,23 @@ impl FontStretch {
     }
 
     // https://drafts.csswg.org/css-fonts/#font-stretch-prop
+    fn from_percentage(value: f32) -> Self {
+        [
+            Self::UltraCondensed,
+            Self::ExtraCondensed,
+            Self::Condensed,
+            Self::SemiCondensed,
+            Self::Normal,
+            Self::SemiExpanded,
+            Self::Expanded,
+            Self::ExtraExpanded,
+        ]
+        .into_iter()
+        .find(|stretch| value <= stretch.percentage())
+        .unwrap_or(Self::UltraExpanded)
+    }
+
+    // https://drafts.csswg.org/css-fonts/#font-stretch-prop
     pub(crate) fn percentage(self) -> f32 {
         match self {
             Self::UltraCondensed => 50.0,
@@ -414,17 +435,55 @@ impl FontStretch {
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
 #[derive(Clone)]
 pub(crate) struct CanvasFont {
-    text: String,
+    pub(crate) size: f32,
+    pub(crate) weight: parley::FontWeight,
+    pub(crate) style: parley::FontStyle,
+    pub(crate) small_caps: bool,
+    pub(crate) families: String,
+    css: String,
     stretch: FontStretch,
 }
 
 impl CanvasFont {
-    pub(crate) fn new(text: String, stretch: FontStretch) -> Self {
-        Self { text, stretch }
+    pub(crate) fn new(style: &ComputedValues) -> Self {
+        let font = style.get_font();
+        let size = font.font_size.computed_size();
+        let families = font.font_family.to_css_string();
+        let small_caps = font.font_variant_caps == FontVariantCaps::SmallCaps;
+        let stretch = FontStretch::from_percentage(font.font_width.to_percentage().0 * 100.0);
+        // https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
+        let mut parts = Vec::new();
+        if font.font_style != FontStyle::NORMAL {
+            parts.push(font.font_style.to_css_string());
+        }
+        if small_caps {
+            parts.push(font.font_variant_caps.to_css_string());
+        }
+        if font.font_weight != FontWeight::NORMAL {
+            parts.push(font.font_weight.to_css_string());
+        }
+        if stretch != FontStretch::Normal {
+            parts.push(stretch.as_str().to_owned());
+        }
+        parts.push(size.to_css_string());
+        parts.push(families.clone());
+        Self {
+            size: size.px(),
+            weight: parley::FontWeight::new(font.font_weight.value()),
+            style: match font.font_style {
+                FontStyle::NORMAL => parley::FontStyle::Normal,
+                FontStyle::ITALIC => parley::FontStyle::Italic,
+                oblique => parley::FontStyle::Oblique(Some(oblique.oblique_degrees())),
+            },
+            small_caps,
+            families,
+            css: parts.join(" "),
+            stretch,
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.text
+        &self.css
     }
 }
 
@@ -1113,8 +1172,8 @@ impl Canvas2D {
         }
     }
 
-    pub(crate) fn font(&self) -> &str {
-        self.state.font.as_str()
+    pub(crate) fn font(&self) -> &CanvasFont {
+        &self.state.font
     }
 
     // https://github.com/whatwg/html/issues/8103 — Blink, WebKit, and Gecko let the font shorthand set fontStretch.
@@ -3202,7 +3261,7 @@ impl Default for State {
             shadow_blur: 0.0,
             shadow_x: 0.0,
             shadow_y: 0.0,
-            font: CanvasFont::new("10px sans-serif".to_owned(), FontStretch::Normal),
+            font: CanvasFont::new(&dom::css::font::default_style()),
             text_align: TextAlign::Start,
             text_baseline: TextBaseline::Alphabetic,
             direction: Direction::Inherit,

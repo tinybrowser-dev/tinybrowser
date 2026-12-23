@@ -38,7 +38,6 @@ pub struct NavigateNamed {
 pub struct FrameCreated {
     pub frame: FrameId,
     pub parent: FrameId,
-    pub kind: renderer::FrameKind,
     pub sandbox: renderer::SandboxFlags,
 }
 

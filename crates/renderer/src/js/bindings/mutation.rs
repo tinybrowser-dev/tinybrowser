@@ -234,11 +234,23 @@ pub(crate) fn deliver_mutations(ctx: Ctx<'_>) -> Result<()> {
         .borrow_mut()
         .observers
         .begin_notification(&mut documents.borrow_mut());
+    let signaled = documents.borrow_mut().take_slot_signals();
     for id in pending {
         let ready = registry.borrow_mut().observers.delivery(id);
         if let Some(observer) = ready {
             deliver_observer(&ctx, observer);
         }
+    }
+    // https://html.spec.whatwg.org/multipage/scripting.html#shadow-tree-slots
+    for slot in signaled {
+        let realm = registry.borrow_mut().live_node_id(slot);
+        crate::js::events::fire_trusted(
+            &ctx,
+            crate::js::world::EventTargetKey::Node(realm),
+            "slotchange",
+            true,
+            false,
+        )?;
     }
     Ok(())
 }
@@ -338,7 +350,10 @@ pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
     {
         let mut registry = registry.borrow_mut();
         let (_, observed) = registry.observers.drain(&mut documents.borrow_mut());
-        if !registry.observers.needs_notification() && !observed {
+        if !registry.observers.needs_notification()
+            && !observed
+            && !documents.borrow().has_slot_signals()
+        {
             return Ok(());
         }
         if registry.observers.scheduled {

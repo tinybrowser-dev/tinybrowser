@@ -1,37 +1,44 @@
 ---
-import { counter, type Counters } from "@/lib/record"
+import type { Counters } from "@/lib/record"
 
 interface Props {
   counters: Counters
   compact?: boolean
 }
 
+type SubtestCounter = Extract<keyof Counters, `subtest_${string}`>
+type Segment = "pass" | "fail" | "not run"
+
 const { counters, compact = false } = Astro.props
-const subtests = counter(counters, "subtests")
-const total = Math.max(subtests, 1)
+const total = Math.max(counters.subtests, 1)
 
 // Monochrome, by ink intensity: a pass gets the strongest ink, everything that
-// is not a pass gets the second ink. A timeout is a failure here, so it shares
-// the fail segment rather than reading as a separate status. Skips and
-// unreported subtests use the surface colour, which is what the empty track is.
-const parts = [
-  { label: "pass", count: counter(counters, "subtest_pass"), className: "bar-pass" },
-  {
-    label: "fail",
-    count:
-      counter(counters, "subtest_fail") +
-      counter(counters, "subtest_error") +
-      counter(counters, "subtest_timeout") +
-      counter(counters, "subtest_notrun"),
-    className: "bar-fail",
-  },
-].filter((part) => part.count > 0)
-
-const known = parts.reduce((sum, part) => sum + part.count, 0)
-const other = subtests - known
-if (other > 0) {
-  parts.push({ label: "not run", count: other, className: "bar-rest" })
+// is not a pass gets the second ink. A timeout is a failure here, and so is a
+// NOTRUN: its file ran and stopped before reaching it. Skips and unreported
+// subtests use the surface colour, which is what the empty track is.
+const segmentOf: Record<SubtestCounter, Segment> = {
+  subtest_pass: "pass",
+  subtest_fail: "fail",
+  subtest_error: "fail",
+  subtest_timeout: "fail",
+  subtest_notrun: "fail",
+  subtest_precondition_failed: "not run",
+  subtest_skip: "not run",
+  subtest_unreported: "not run",
 }
+const classOf: Record<Segment, string> = {
+  pass: "bar-pass",
+  fail: "bar-fail",
+  "not run": "bar-rest",
+}
+
+const counts: Record<Segment, number> = { pass: 0, fail: 0, "not run": 0 }
+for (const [key, segment] of Object.entries(segmentOf) as Array<[SubtestCounter, Segment]>) {
+  counts[segment] += counters[key]
+}
+const parts = (["pass", "fail", "not run"] as const)
+  .map((label) => ({ label, count: counts[label], className: classOf[label] }))
+  .filter((part) => part.count > 0)
 ---
 
 <div

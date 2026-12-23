@@ -1110,7 +1110,8 @@ const __tbFrameProxy = frame => {
         }
         case 'window': case 'self': case 'frames': return proxy;
         case 'length': return host.__tbFrameChildCount(frame);
-        case 'close': return () => host.__tbCloseFrame(frame);
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close
+        case 'close': return () => {};
         case 'closed': return !host.__tbFrameRegistered(frame);
       }
       const sameOrigin = host.__tbFrameGlobal(frame);
@@ -1648,6 +1649,12 @@ Object.defineProperty(globalThis, 'name', {
       enumerable: true, configurable: true,
     });
   }
+  // https://dom.spec.whatwg.org/#handler-shadowroot-onslotchange
+  Object.defineProperty(globalThis.ShadowRoot.prototype, 'onslotchange', {
+    get() { return host.__tbGetNodeHandler(this, 'onslotchange'); },
+    set(value) { host.__tbSetNodeHandler(this, 'onslotchange', value); },
+    enumerable: true, configurable: true,
+  });
   // https://html.spec.whatwg.org/multipage/webappapis.html#window-reflecting-body-element-event-handler-set
   // https://html.spec.whatwg.org/multipage/dom.html#body-element-event-handlers
   const windowReflecting = [
@@ -1846,8 +1853,6 @@ Object.defineProperty(globalThis, 'name', {
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
   Object.defineProperty(globalThis, 'opener', {
     get() {
-      const frame = host.__tbWindowOpenerFrame();
-      if (frame !== null && frame !== undefined) return __tbFrameProxy(frame);
       const tab = host.__tbWindowOpener();
       return tab === null || tab === undefined ? null : remoteWindow(tab);
     },

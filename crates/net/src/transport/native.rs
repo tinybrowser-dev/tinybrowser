@@ -631,10 +631,10 @@ impl Transport for HttpEngine {
             let host = wire_url.host_str().unwrap_or_default().to_owned();
             let proxied = self.proxied.route(&wire_url);
             // https://wicg.github.io/private-network-access/#integration-with-fetch
-            let required = if proxied.is_some() || destination.is_top_level_navigation() {
+            let required = if proxied.is_some() {
                 AddressSpace::Local
             } else {
-                initiator_space
+                destination.required_space(initiator_space)
             };
             // https://url.spec.whatwg.org/#host-parsing — an IP-literal host skips the DNS resolver, so the connector never sees it
             if let Some(ip) = literal_host(&wire_url)

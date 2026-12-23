@@ -126,14 +126,6 @@ impl EntryId {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-// https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FrameKind {
-    Child,
-    Auxiliary,
-}
-
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WindowId(u64);
 
@@ -2012,17 +2004,8 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
 
     fn for_assignment(&self, assignment: u64) -> Option<std::sync::Arc<dyn BrowserServices>>;
 
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-    fn opens_window_as_tab(&self) -> bool;
-
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-    fn frame_created(
-        &self,
-        frame: FrameId,
-        parent: FrameId,
-        kind: crate::FrameKind,
-        sandbox: SandboxFlags,
-    );
+    fn frame_created(&self, frame: FrameId, parent: FrameId, sandbox: SandboxFlags);
 
     fn frame_destroyed(&self, frame: FrameId);
 
@@ -2079,20 +2062,8 @@ impl BrowsingContextHost for NoBrowsingContextHost {
         None
     }
 
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-    fn opens_window_as_tab(&self) -> bool {
-        true
-    }
-
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-    fn frame_created(
-        &self,
-        _frame: FrameId,
-        _parent: FrameId,
-        _kind: crate::FrameKind,
-        _sandbox: SandboxFlags,
-    ) {
-    }
+    fn frame_created(&self, _frame: FrameId, _parent: FrameId, _sandbox: SandboxFlags) {}
 
     fn frame_destroyed(&self, _frame: FrameId) {}
 

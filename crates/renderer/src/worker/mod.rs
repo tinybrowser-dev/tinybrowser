@@ -1285,7 +1285,8 @@ fn worker_task_sink(
         crate::task_queue::RealmTask::RejectionTasks(_) => {
             tasks.push(source, WorkerTask::RejectionTasks);
         }
-        crate::task_queue::RealmTask::SelectionChanged(_)
+        crate::task_queue::RealmTask::TextControlSelect(_)
+        | crate::task_queue::RealmTask::SelectionChange(_)
         | crate::task_queue::RealmTask::ToggleEvent { .. }
         | crate::task_queue::RealmTask::DialogClose(_)
         | crate::task_queue::RealmTask::FilePickerCancel(_) => {}

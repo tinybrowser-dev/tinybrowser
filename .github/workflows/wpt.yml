@@ -267,7 +267,7 @@ jobs:
           first=$(( (${{ matrix.chunk }} - 1) * WPT_SHARDS_PER_CHUNK + 1 ))
           last=$(( ${{ matrix.chunk }} * WPT_SHARDS_PER_CHUNK ))
           python3 tools/wpt/cli.py run in-process / \
-            --fast-binary "$PWD/wpt-harness" \
+            --runner-binary "$PWD/wpt-harness" \
             --history "$PWD/wpt-history/history.jsonl.gz" \
             --sha "$GITHUB_SHA" \
             --wpt-revision "${{ steps.wpt.outputs.rev }}" \
@@ -431,7 +431,7 @@ jobs:
           set -euo pipefail
           chmod +x wpt-fast
           python3 tools/wpt/cli.py run test262 \
-            --fast-binary "$PWD/wpt-fast" \
+            --runner-binary "$PWD/wpt-fast" \
             --jobs 4 \
             --report "$REPORT"
       - uses: actions/upload-artifact@v7

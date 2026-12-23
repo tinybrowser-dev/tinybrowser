@@ -882,7 +882,6 @@ dependencies = [
 name = "dial"
 version = "0.0.26"
 dependencies = [
- "httpdate",
  "net",
  "rt",
  "secure-context",
@@ -2408,6 +2407,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-tls",
  "hyper-util",

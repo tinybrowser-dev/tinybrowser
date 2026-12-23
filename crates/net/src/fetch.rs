@@ -476,6 +476,16 @@ impl Destination {
         matches!(self, Self::Document { .. })
     }
 
+    // https://wicg.github.io/private-network-access/#integration-with-fetch — a top-level navigation may load any address space
+    #[must_use]
+    pub(crate) fn required_space(self, initiator: AddressSpace) -> AddressSpace {
+        if self.is_top_level_navigation() {
+            AddressSpace::Local
+        } else {
+            initiator
+        }
+    }
+
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
     #[must_use]
     pub fn user_activated(self) -> bool {

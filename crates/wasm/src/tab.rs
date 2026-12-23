@@ -266,7 +266,8 @@ impl GuestTab for TabBinding {
 
     fn reload(&self) -> Result<(), String> {
         self.ensure_open()?;
-        runtime::drive_sync(self.handle.reload())?.map_err(|error| error.to_string())
+        runtime::drive_sync(self.handle.reload(browser::ReloadCache::Revalidate))?
+            .map_err(|error| error.to_string())
     }
 
     fn can_go_back(&self) -> bool {

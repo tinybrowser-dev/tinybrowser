@@ -50,6 +50,7 @@ include!(concat!(env!("OUT_DIR"), "/DocumentType.rs"));
 include!(concat!(env!("OUT_DIR"), "/ParentNode.rs"));
 include!(concat!(env!("OUT_DIR"), "/ChildNode.rs"));
 include!(concat!(env!("OUT_DIR"), "/NonDocumentTypeChildNode.rs"));
+include!(concat!(env!("OUT_DIR"), "/Slottable.rs"));
 
 impl<'js> node_generated::Node<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-node-nodetype
@@ -922,6 +923,29 @@ fn notify_node_iterator_pre_remove(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     Ok(())
 }
 
+impl<'js> slottable_generated::Slottable<'js> for JsNode {
+    // https://dom.spec.whatwg.org/#dom-slotable-assignedslot
+    fn get_assigned_slot(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        let id = self.handle.get().0;
+        let slot = world_for_node(ctx, id)?
+            .borrow()
+            .document(id)
+            .and_then(|parsed| {
+                crate::dom::slots::open_assigned_slot(&parsed.document.base, id.node)
+            });
+        match slot {
+            Some(node) => wrap_node(
+                ctx,
+                NodeId {
+                    document: id.document,
+                    node,
+                },
+            ),
+            None => Ok(Value::new_null(ctx.clone())),
+        }
+    }
+}
+
 impl<'js> non_document_type_child_node_generated::NonDocumentTypeChildNode<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling
     fn get_previous_element_sibling(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
@@ -1648,6 +1672,7 @@ impl JsNode {
             drop(world);
             // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes — clears nonce content attribute on browsing-context connection regardless of CSP header, matching Chromium and WPT
             copy_nonce_subtree(&owner, self.handle.get().0, clone);
+            schedule_mutation_delivery(&ctx)?;
             clone
         } else {
             let world = world_rc.borrow();
@@ -2779,5 +2804,6 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     parent_node_generated::install(ctx)?;
     child_node_generated::install(ctx)?;
     non_document_type_child_node_generated::install(ctx)?;
+    slottable_generated::install(ctx)?;
     Ok(())
 }

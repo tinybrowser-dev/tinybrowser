@@ -1749,13 +1749,23 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-    pub(crate) fn fire_selection_changed(
+    pub(crate) fn fire_text_control_select(
         &self,
         id: crate::dom::tree::NodeId,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
-                bindings::fire_selection_changed(&ctx, id)?;
+                bindings::fire_text_control_select(&ctx, id)?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://w3c.github.io/selection-api/#dfn-fire-a-selectionchange-event
+    pub(crate) fn fire_selectionchange(&self, id: crate::dom::tree::NodeId) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::fire_selectionchange(&ctx, id)?;
                 Ok(())
             })
         })
@@ -3554,7 +3564,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
     );
 
     install_user_prompt_host_function(ctx, world)?;
-    install_auxiliary_host_functions(ctx, world)?;
+    install_window_close_host_function(ctx, world)?;
     Ok(())
 }
 
@@ -3841,26 +3851,10 @@ fn set_window_name(ctx: Ctx<'_>, window: u64, name: String) -> rquickjs::Result<
     Ok(())
 }
 
-fn install_auxiliary_host_functions(
+fn install_window_close_host_function(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
 ) -> Result<(), JsError> {
-    let opener = Rc::downgrade(world);
-    bridge::object(ctx)?.set(
-        "__tbWindowOpenerFrame",
-        Func::from(move || {
-            let opener = opener.upgrade()?;
-            let world = opener.borrow();
-            let frame = world.frame()?;
-            let shared = world.runtime.shared.lock();
-            shared
-                .tree
-                .opener(frame)
-                .filter(|opener| shared.tree.is_alive(*opener))
-                .map(|opener| crate::js::js_number(opener.get()))
-        }),
-    )?;
-
     let close = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbCloseWindow",
@@ -3868,22 +3862,22 @@ fn install_auxiliary_host_functions(
             let Some(close) = close.upgrade() else {
                 return;
             };
+            // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close
+            let window = {
+                let world = close.borrow();
+                if world.frame() != Some(FrameId::MAIN) {
+                    return;
+                }
+                world.win().own_window
+            };
+            let Some(window) = window else {
+                return;
+            };
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
             if let Err(error) = crate::js::events::fire_document_unload(&ctx) {
                 crate::js::bindings::host::report_callback_error(&ctx, &error);
             }
-            let world = close.borrow();
-            let Some(frame) = world.frame() else {
-                return;
-            };
-            // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-            if frame == FrameId::MAIN
-                && let Some(window) = world.win().own_window
-            {
-                world.runtime.services.window_close(window);
-                return;
-            }
-            world.close_auxiliary(frame);
+            close.borrow().runtime.services.window_close(window);
         }),
     )?;
     Ok(())

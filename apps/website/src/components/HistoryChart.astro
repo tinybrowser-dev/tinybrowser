@@ -1,14 +1,8 @@
 ---
-import {
-  counter,
-  formatCount,
-  formatShortDate,
-  subtestPercent,
-  type IndexEntry,
-} from "@/lib/record"
+import { formatCount, formatShortDate, subtestPercent, type IndexEntry } from "@/lib/record"
 
 interface Props {
-  index: Array<IndexEntry>
+  index: ReadonlyArray<IndexEntry>
 }
 
 const { index } = Astro.props
@@ -19,8 +13,8 @@ const points = [...index].reverse().flatMap((entry) => {
   return [
     {
       pct,
-      pass: counter(entry.totals, "subtest_pass"),
-      total: counter(entry.totals, "subtests"),
+      pass: entry.totals.subtest_pass,
+      total: entry.totals.subtests,
       date: entry.date,
       sha: entry.sha ?? "",
     },
@@ -53,8 +47,10 @@ const chartPoints = points.map((point, i) => ({
 
 const line = chartPoints.map((point) => `${point.cx},${point.cy}`).join(" ")
 const grid = [low, low + span / 2, high]
-const first = points[0] ? formatShortDate(points[0].date) : ""
-const last = points.length > 0 ? formatShortDate(points[points.length - 1].date) : ""
+const [firstPoint] = points
+const lastPoint = points.at(-1)
+const first = firstPoint ? formatShortDate(firstPoint.date) : ""
+const last = lastPoint ? formatShortDate(lastPoint.date) : ""
 ---
 
 <div>
@@ -63,9 +59,9 @@ const last = points.length > 0 ? formatShortDate(points[points.length - 1].date)
   </div>
   {points.length < 2 ? (
     <p class="chart-empty">
-      {points.length === 0
-        ? "No runs yet."
-        : `One run recorded (${points[0].pct.toFixed(1)}%). Chart appears after two runs.`}
+      {firstPoint
+        ? `One run recorded (${firstPoint.pct.toFixed(1)}%). Chart appears after two runs.`
+        : "No runs yet."}
     </p>
   ) : (
     <div
@@ -136,7 +132,8 @@ const last = points.length > 0 ? formatShortDate(points[points.length - 1].date)
     }
 
     const points = JSON.parse(raw) as Array<ChartPoint>
-    if (points.length === 0 || !Number.isFinite(viewW) || !Number.isFinite(viewH)) continue
+    const [firstPoint] = points
+    if (!firstPoint || !Number.isFinite(viewW) || !Number.isFinite(viewH)) continue
 
     const showPoint = (point: ChartPoint) => {
       crosshair.setAttribute("x1", String(point.cx))
@@ -168,12 +165,12 @@ const last = points.length > 0 ? formatShortDate(points[points.length - 1].date)
     const findNearest = (clientX: number): ChartPoint => {
       const rect = svg.getBoundingClientRect()
       const svgX = ((clientX - rect.left) / rect.width) * viewW
-      let best = points[0]
+      let best = firstPoint
       let bestDist = Math.abs(best.cx - svgX)
-      for (let i = 1; i < points.length; i++) {
-        const dist = Math.abs(points[i].cx - svgX)
+      for (const point of points) {
+        const dist = Math.abs(point.cx - svgX)
         if (dist < bestDist) {
-          best = points[i]
+          best = point
           bestDist = dist
         }
       }

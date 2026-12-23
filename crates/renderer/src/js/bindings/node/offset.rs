@@ -1,9 +1,8 @@
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-htmlelement-interface
 
 use rquickjs::{Ctx, Result, Value};
-use stylo_taffy::WritingModeExt;
 
-use crate::dom::tree::{BlitzId, NodeId, is_html_tag};
+use crate::dom::tree::{NodeId, is_html_tag};
 
 use super::super::{active_world, child_value};
 
@@ -100,7 +99,6 @@ fn offset_origin(ctx: &Ctx<'_>, id: NodeId) -> Option<(f64, f64)> {
             return None;
         }
         base.offset_rect(node.id)
-            .or_else(|| empty_inline_rect(base, node))
             .map(|rect| unscaled(node, rect))
             .map(|rect| (rect.x, rect.y))
     })
@@ -118,65 +116,6 @@ fn measure<T>(
     base.resolve_if_needed(world.runtime.animation_seconds());
     let node = base.get_node(id.node)?;
     read(base, node)
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop — static body offset stays relative to the initial containing block, matching Blink
-fn empty_inline_rect(
-    base: &blitz_dom::BaseDocument,
-    node: &blitz_dom::Node,
-) -> Option<blitz_dom::BoundingRect> {
-    if !node.is_non_atomic_inline() {
-        return None;
-    }
-    if let Some(rect) = sibling_offset(base, node.id, true) {
-        return Some(blitz_dom::BoundingRect {
-            width: 0.0,
-            height: 0.0,
-            ..rect
-        });
-    }
-    let rect = sibling_offset(base, node.id, false)?;
-    // https://drafts.csswg.org/css-writing-modes-4/#logical-to-physical
-    let writing_mode = node.primary_styles()?.writing_mode;
-    let (x, y) = if writing_mode.swaps_axes() {
-        (rect.x, rect.y + rect.height)
-    } else if writing_mode.direction().is_rtl() {
-        (rect.x, rect.y)
-    } else {
-        (rect.x + rect.width, rect.y)
-    };
-    Some(blitz_dom::BoundingRect {
-        x,
-        y,
-        width: 0.0,
-        height: 0.0,
-    })
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop — static body offset stays relative to the initial containing block, matching Blink
-fn sibling_offset(
-    base: &blitz_dom::BaseDocument,
-    id: BlitzId,
-    forward: bool,
-) -> Option<blitz_dom::BoundingRect> {
-    let node = base.get_node(id)?;
-    let parent = base.get_node(node.parent?)?;
-    let mut index = parent.children.iter().position(|child| *child == id)?;
-    loop {
-        index = if forward {
-            index + 1
-        } else {
-            index.checked_sub(1)?
-        };
-        let sibling = *parent.children.get(index)?;
-        let sibling = base.get_node(sibling)?;
-        if sibling.data.downcast_element().is_none() || !sibling.has_boxes() {
-            continue;
-        }
-        if let Some(rect) = base.offset_rect(sibling.id) {
-            return Some(rect);
-        }
-    }
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop

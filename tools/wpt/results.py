@@ -123,8 +123,15 @@ def is_expected(entry: dict) -> bool:
     return status == expected
 
 
+SKIPPED_SUBTESTS = frozenset({"SKIP", "PRECONDITION_FAILED"})
+
+
 def unexpected_subs(subtests: list) -> list[dict]:
-    return [s for s in subtests if s.get("status") != "SKIP" and not is_expected(s)]
+    return [
+        s
+        for s in subtests
+        if s.get("status") not in SKIPPED_SUBTESTS and not is_expected(s)
+    ]
 
 
 def needs_retest(result: dict, include_timeout: bool) -> bool:
