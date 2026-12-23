@@ -45,7 +45,7 @@ use crate::worker::{
 };
 
 struct SharedRealm {
-    id: WorkerId,
+    key: SharedWorkerKey,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
     options: SharedWorkerOptions,
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
@@ -140,7 +140,7 @@ pub struct Engine {
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — a worker's event loop polls its own waiters; the engine keeps which worker owns each.
     worker_js_waiters: HashMap<u64, WorkerId>,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
-    shared_workers: HashMap<SharedWorkerKey, SharedRealm>,
+    shared_workers: HashMap<WorkerId, SharedRealm>,
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     worker_documents: HashMap<WorkerId, FrameId>,
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
@@ -390,10 +390,8 @@ impl Engine {
     }
 
     fn adopt_worker_requests(&mut self) -> bool {
-        if !self.runtime.has_worker_requests() {
-            self.prune_shared_workers();
-            return false;
-        }
+        // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model — a worker reports its load failure before it ends, so the report of a worker that is seen to have ended here is in the requests read next.
+        let ended = self.ended_shared_workers();
         let requests = self.runtime.take_worker_requests();
         let mut applied = false;
         for request in requests {
@@ -456,7 +454,9 @@ impl Engine {
                 }
             }
         }
-        self.prune_shared_workers();
+        for worker in ended {
+            self.forget_shared_worker(worker);
+        }
         applied
     }
 
@@ -591,80 +591,67 @@ impl Engine {
         };
         let existing = self
             .shared_workers
-            .get(&key)
-            .map(|realm| (realm.id, realm.options));
-        match existing {
-            Some((id, existing)) if self.runtime.worker_dir.is_live(id) => {
-                if existing != options {
-                    self.runtime.shared.lock().forget_endpoints(&[endpoint]);
-                    self.push_worker_load_failed(created.parent, created.id);
-                    return;
-                }
-                let mut newly_owned = false;
-                if let Some(realm) = self.shared_workers.get_mut(&key) {
-                    newly_owned = !realm
-                        .owners
-                        .iter()
-                        .any(|(frame, _)| *frame == created.parent);
-                    realm.owners.push((created.parent, created.id));
-                }
-                if newly_owned {
-                    // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
-                    self.record_worker_owner_added(id, created.parent);
-                }
-                // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-                Self::route_endpoints(
-                    &self.runtime.shared,
-                    &[endpoint],
-                    ExecutionTarget::Worker(id),
-                );
-                if !self
-                    .runtime
-                    .worker_dir
-                    .send(id, WorkerCommand::Connect { endpoint })
-                {
-                    self.runtime.shared.lock().forget_endpoints(&[endpoint]);
-                }
+            .iter_mut()
+            .find(|(id, realm)| realm.key == key && self.runtime.worker_dir.is_live(**id))
+            .map(|(id, realm)| (*id, realm));
+        if let Some((id, realm)) = existing {
+            if realm.options != options {
+                self.runtime.shared.lock().forget_endpoints(&[endpoint]);
+                self.push_worker_load_failed(created.parent, created.id);
+                return;
             }
-            Some(_) | None => {
-                self.shared_workers.remove(&key);
-                let id = created.id;
-                let parent = created.parent;
-                Self::route_endpoints(
-                    &self.runtime.shared,
-                    &[endpoint],
-                    ExecutionTarget::Worker(id),
-                );
-                self.shared_workers.insert(
-                    key,
-                    SharedRealm {
-                        id,
-                        options,
-                        owners: vec![(parent, id)],
-                    },
-                );
-                self.runtime.worker_dir.spawn_worker(created);
-                if !self
-                    .runtime
-                    .worker_dir
-                    .send(id, WorkerCommand::Connect { endpoint })
-                {
-                    self.runtime.shared.lock().forget_endpoints(&[endpoint]);
-                }
+            let newly_owned = !realm
+                .owners
+                .iter()
+                .any(|(frame, _)| *frame == created.parent);
+            realm.owners.push((created.parent, created.id));
+            if newly_owned {
+                // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
+                self.record_worker_owner_added(id, created.parent);
             }
+            // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
+            Self::route_endpoints(
+                &self.runtime.shared,
+                &[endpoint],
+                ExecutionTarget::Worker(id),
+            );
+            if !self
+                .runtime
+                .worker_dir
+                .send(id, WorkerCommand::Connect { endpoint })
+            {
+                self.runtime.shared.lock().forget_endpoints(&[endpoint]);
+            }
+            return;
+        }
+        let id = created.id;
+        let parent = created.parent;
+        Self::route_endpoints(
+            &self.runtime.shared,
+            &[endpoint],
+            ExecutionTarget::Worker(id),
+        );
+        self.shared_workers.insert(
+            id,
+            SharedRealm {
+                key,
+                options,
+                owners: vec![(parent, id)],
+            },
+        );
+        self.runtime.worker_dir.spawn_worker(created);
+        if !self
+            .runtime
+            .worker_dir
+            .send(id, WorkerCommand::Connect { endpoint })
+        {
+            self.runtime.shared.lock().forget_endpoints(&[endpoint]);
         }
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     fn fail_shared_realm(&mut self, id: WorkerId) {
-        let Some(key) = self
-            .shared_workers
-            .iter()
-            .find_map(|(key, realm)| (realm.id == id).then(|| key.clone()))
-        else {
-            return;
-        };
-        let Some(realm) = self.shared_workers.remove(&key) else {
+        let Some(realm) = self.shared_workers.remove(&id) else {
             return;
         };
         self.runtime
@@ -676,23 +663,21 @@ impl Engine {
         }
     }
 
-    fn prune_shared_workers(&mut self) {
-        if self.shared_workers.is_empty() {
-            return;
-        }
-        let dead: Vec<WorkerId> = self
-            .shared_workers
-            .values()
-            .filter(|realm| !self.runtime.worker_dir.is_live(realm.id))
-            .map(|realm| realm.id)
-            .collect();
-        for id in dead {
-            self.shared_workers.retain(|_, realm| realm.id != id);
-            // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworkerglobalscope-close
+    fn ended_shared_workers(&self) -> Vec<WorkerId> {
+        self.shared_workers
+            .keys()
+            .copied()
+            .filter(|worker| !self.runtime.worker_dir.is_live(*worker))
+            .collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworkerglobalscope-close
+    fn forget_shared_worker(&mut self, worker: WorkerId) {
+        if self.shared_workers.remove(&worker).is_some() {
             self.runtime
                 .shared
                 .lock()
-                .close_target_ports(ExecutionTarget::Worker(id));
+                .close_target_ports(ExecutionTarget::Worker(worker));
         }
     }
 
@@ -721,17 +706,17 @@ impl Engine {
     // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworkerglobalscope-close
     fn release_shared_owners(&mut self, frame: FrameId) {
         let mut doomed = Vec::new();
-        for (key, realm) in &mut self.shared_workers {
+        for (worker, realm) in &mut self.shared_workers {
             realm
                 .owners
                 .retain(|(owner, _)| *owner != ExecutionTarget::Frame(frame));
             if realm.owners.is_empty() && !realm.options.extended_lifetime {
-                doomed.push((key.clone(), realm.id));
+                doomed.push(*worker);
             }
         }
-        for (key, id) in doomed {
-            self.shared_workers.remove(&key);
-            self.runtime.worker_dir.terminate(id);
+        for worker in doomed {
+            self.shared_workers.remove(&worker);
+            self.runtime.worker_dir.terminate(worker);
         }
     }
 

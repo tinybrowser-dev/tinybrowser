@@ -29,3 +29,4 @@ mod secure_context;
 mod webdriver;
 mod websocket;
 mod window;
+mod workers;

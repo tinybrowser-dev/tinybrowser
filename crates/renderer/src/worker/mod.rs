@@ -231,7 +231,7 @@ impl CreatedWorker {
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
 // https://storage.spec.whatwg.org/#obtain-a-storage-key-for-non-storage-purposes
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct SharedWorkerKey {
     pub(crate) origin: url::Origin,
     pub(crate) top_level_site: Option<String>,
