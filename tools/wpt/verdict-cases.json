@@ -1,5 +1,144 @@
 {
-  "why": "Self-test cases for how tools/wpt/regression_issue.py sorts a retried failure: infrastructure, navigation cause, or flaky.",
+  "why": "Self-test cases. `cases` runs the verdict rule of tools/wpt-report through a merge. `regression_cases` runs how tools/wpt/regression_issue.py sorts a retried failure.",
+  "cases": [
+    {
+      "why": "a file timeout outranks the subtests it managed to report",
+      "result": {
+        "test": "/dom/a.html",
+        "status": "TIMEOUT",
+        "subtests": [{ "name": "early", "status": "PASS" }]
+      },
+      "verdict": "TIMEOUT"
+    },
+    {
+      "why": "an error outranks its subtests the same way",
+      "result": {
+        "test": "/dom/b.html",
+        "status": "ERROR",
+        "subtests": [{ "name": "early", "status": "PASS" }]
+      },
+      "verdict": "ERROR"
+    },
+    {
+      "why": "a crash has no subtests to read",
+      "result": { "test": "/css/crash.html", "status": "CRASH", "subtests": [] },
+      "verdict": "CRASH"
+    },
+    {
+      "why": "a testharness file keeps OK and reports its verdict in the subtests",
+      "result": {
+        "test": "/dom/c.html",
+        "status": "OK",
+        "subtests": [
+          { "name": "one", "status": "PASS" },
+          { "name": "two", "status": "PASS" }
+        ]
+      },
+      "verdict": "PASS"
+    },
+    {
+      "why": "any subtest that is neither PASS nor SKIP fails the file",
+      "result": {
+        "test": "/dom/d.html",
+        "status": "OK",
+        "subtests": [
+          { "name": "one", "status": "PASS" },
+          { "name": "two", "status": "FAIL" }
+        ]
+      },
+      "verdict": "FAIL"
+    },
+    {
+      "why": "a skipped subtest does not fail the file",
+      "result": {
+        "test": "/dom/e.html",
+        "status": "OK",
+        "subtests": [
+          { "name": "one", "status": "PASS" },
+          { "name": "two", "status": "SKIP" }
+        ]
+      },
+      "verdict": "PASS"
+    },
+    {
+      "why": "a subtest that did not run fails the file",
+      "result": {
+        "test": "/dom/notrun.html",
+        "status": "OK",
+        "subtests": [
+          { "name": "one", "status": "PASS" },
+          { "name": "two", "status": "NOTRUN" }
+        ]
+      },
+      "verdict": "FAIL"
+    },
+    {
+      "why": "a subtest whose precondition failed did not run either",
+      "result": {
+        "test": "/dom/precondition.html",
+        "status": "OK",
+        "subtests": [
+          { "name": "one", "status": "PASS" },
+          { "name": "two", "status": "PRECONDITION_FAILED" }
+        ]
+      },
+      "verdict": "FAIL"
+    },
+    {
+      "why": "a failing reftest reports FAIL with no subtests",
+      "result": { "test": "/css/f.html", "status": "FAIL", "subtests": [] },
+      "verdict": "FAIL"
+    },
+    {
+      "why": "a passing crashtest reports PASS with no subtests",
+      "result": { "test": "/css/g.html", "status": "PASS", "subtests": [] },
+      "verdict": "PASS"
+    },
+    {
+      "why": "a file-level FAIL wins over subtests that happen to pass",
+      "result": {
+        "test": "/dom/h.html",
+        "status": "FAIL",
+        "subtests": [{ "name": "one", "status": "PASS" }]
+      },
+      "verdict": "FAIL"
+    },
+    {
+      "why": "a skipped file stays skipped",
+      "result": { "test": "/dom/i.html", "status": "SKIP", "subtests": [] },
+      "verdict": "SKIP"
+    },
+    {
+      "why": "a writer that recorded only the subtests keeps the verdict there",
+      "result": { "test": "/dom/j.html", "subtests": [{ "status": "PASS" }] },
+      "verdict": "PASS"
+    },
+    {
+      "why": "no file status and no passing subtest is a skip, not a pass",
+      "result": { "test": "/dom/k.html", "subtests": [{ "status": "SKIP" }] },
+      "verdict": "SKIP"
+    },
+    {
+      "why": "an infrastructure failure is its own verdict, not ERROR",
+      "result": {
+        "test": "/dom/infra.html",
+        "status": "INFRA",
+        "message": "renderer unavailable: renderer process budget exhausted",
+        "subtests": []
+      },
+      "verdict": "INFRA"
+    },
+    {
+      "why": "a file whose retries disagree is flaky, not a regression",
+      "result": {
+        "test": "/dom/flaky.html",
+        "status": "FLAKY",
+        "message": "assert_equals: expected 1 got 2",
+        "subtests": []
+      },
+      "verdict": "FLAKY"
+    }
+  ],
   "regression_cases": [
     {
       "why": "the renderer budget is infrastructure, not a test result",

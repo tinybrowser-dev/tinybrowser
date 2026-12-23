@@ -48,6 +48,7 @@
     "unicorn/prefer-add-event-listener": "off"
   },
   "overrides": [
+    // It saves the built-ins before primordials.js exists, so it reads the globals themselves.
     {
       "files": ["scripts/private_state.js"],
       "rules": {

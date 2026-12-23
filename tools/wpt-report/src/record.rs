@@ -351,12 +351,7 @@ pub fn is_expected(entry: &Value) -> bool {
 pub fn unexpected_subs(subtests: &[Value]) -> Vec<&Value> {
     subtests
         .iter()
-        .filter(|sub| {
-            !matches!(
-                SubtestStatus::of(sub),
-                Ok(SubtestStatus::Skip | SubtestStatus::PreconditionFailed)
-            ) && !is_expected(sub)
-        })
+        .filter(|sub| SubtestStatus::of(sub) != Ok(SubtestStatus::Skip) && !is_expected(sub))
         .collect()
 }
 

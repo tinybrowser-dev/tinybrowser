@@ -3225,6 +3225,7 @@ def _selftest() -> None:
     _selftest_failures()
     _selftest_baseline()
     _selftest_corpus()
+    _selftest_verdicts()
     _selftest_merge()
     _selftest_publish()
     _selftest_retry()
@@ -3496,6 +3497,46 @@ def _selftest_corpus() -> None:
             assert (
                 corpus_main(["--summary", str(tmp / "missing"), "--out", str(out)]) == 2
             )
+
+
+VERDICT_COUNTERS: dict[str, tuple[str, ...]] = {
+    "PASS": ("pass",),
+    "FAIL": ("unexpected", "expected_fail"),
+    "TIMEOUT": ("timeout",),
+    "ERROR": ("error",),
+    "CRASH": ("crash",),
+    "SKIP": ("skip",),
+    "INFRA": ("infra",),
+    "FLAKY": ("flaky",),
+}
+
+
+def _selftest_verdicts() -> None:
+    """The record counts each verdict case under the verdict the case names."""
+    cases = json.loads(
+        Path(__file__).with_name("verdict-cases.json").read_text(encoding="utf-8")
+    )["cases"]
+    areas = [f"verdict-{index}" for index in range(len(cases))]
+    results = [
+        case["result"] | {"test": f"/{area}/a.html"}
+        for area, case in zip(areas, cases, strict=True)
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        report, record = Path(tmp) / "report.json", Path(tmp) / "run.json"
+        report.write_text(json.dumps({"results": results}))
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            assert merge_main([str(report), "--summary-out", str(record)]) == 0
+        counted = json.loads(record.read_text())["areas"]
+    for area, case in zip(areas, cases, strict=True):
+        verdicts = [
+            verdict
+            for verdict, counters in VERDICT_COUNTERS.items()
+            if any(counted[area][counter] for counter in counters)
+        ]
+        assert verdicts == [case["verdict"]], f"{case['why']}: {verdicts}"
 
 
 def _selftest_merge() -> None:

@@ -246,8 +246,9 @@ approval. Timeout policy (DEFAULT, LONG, and EXTRA seconds) lives in
 per-area counters, per-subtest outcome tallies, and the failure list with the
 diagnostic message dropped. It comes from the same classifier as the printed
 table, so the two cannot disagree. The 335 MB merged wptreport is a debug
-artifact. The record is the hand-off. `tools/wpt/verdict-cases.json` pins how
-`regression_issue.py` sorts a retried failure.
+artifact. The record is the hand-off. `tools/wpt/verdict-cases.json` pins the
+verdict rule of `tools/wpt-report` and how `regression_issue.py` sorts a retried
+failure, and `cli.py selftest` runs both.
 
 **A subtest that did not run is a failure.** `NOTRUN` and `PRECONDITION_FAILED`
 count as not passing in the verdict, the failure list, and the "fail" colour of

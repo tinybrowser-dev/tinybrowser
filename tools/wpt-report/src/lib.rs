@@ -77,8 +77,10 @@ impl SubtestStatus {
     #[must_use]
     pub fn is_failure(self) -> bool {
         match self {
-            Self::Fail | Self::Timeout | Self::NotRun | Self::Error => true,
-            Self::Pass | Self::PreconditionFailed | Self::Skip => false,
+            Self::Fail | Self::Timeout | Self::NotRun | Self::Error | Self::PreconditionFailed => {
+                true
+            }
+            Self::Pass | Self::Skip => false,
         }
     }
 
