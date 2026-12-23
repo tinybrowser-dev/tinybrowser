@@ -4,6 +4,7 @@
 use blitz_dom::text::{FaceDescriptors, FontFaceOverrides};
 use blitz_traits::node_id::NodeId;
 use style::Atom;
+use style::computed_value_flags::ComputedValueFlags;
 use style::font_face::Source;
 use style::properties::font_face::{DescriptorId, Descriptors};
 use style::properties::style_structs::Font;
@@ -15,7 +16,7 @@ use style::servo_arc::Arc;
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::Parser;
 use style::values::computed::font::{
-    FamilyName, FontFamilyNameSyntax, GenericFontFamily, SingleFontFamily,
+    FamilyName, FontFamilyList, FontFamilyNameSyntax, GenericFontFamily, SingleFontFamily,
 };
 use style::values::computed::{FontFamily, FontSize, NonNegativeLength};
 use style::values::specified::font::{FontFamily as SpecifiedFontFamily, KeywordInfo};
@@ -152,9 +153,103 @@ pub fn registration(face: &FaceRegistration<'_>) -> FontFaceOverrides {
     }
 }
 
+// https://drafts.csswg.org/css-fonts-4/#generic-font-families — the generic families Stylo's servo build parses as names
+#[must_use]
+pub fn is_generic_keyword(family: &FamilyName) -> bool {
+    family.syntax == FontFamilyNameSyntax::Identifiers
+        && [
+            "math",
+            "ui-serif",
+            "ui-sans-serif",
+            "ui-monospace",
+            "ui-rounded",
+        ]
+        .iter()
+        .any(|keyword| str::eq_ignore_ascii_case(&family.name, keyword))
+}
+
+// https://drafts.csswg.org/css-fonts-4/#family-name-syntax
+fn quoted_families(font: &str) -> Vec<bool> {
+    Parser::new(font)
+        .parse_comma_separated(|entry| {
+            let mut quoted = false;
+            loop {
+                if entry
+                    .try_parse(|entry| entry.expect_string_cloned())
+                    .is_ok()
+                {
+                    quoted = true;
+                } else if entry.next().is_err() {
+                    return Ok::<_, style_traits::ParseError>(quoted);
+                }
+            }
+        })
+        .unwrap_or_default()
+}
+
+// https://drafts.csswg.org/css-fonts-4/#family-name-syntax — a quoted generic keyword names a family, so it keeps its quotes
+fn keep_generic_quotes(font: &str, block: &mut PropertyDeclarationBlock) {
+    let families = block
+        .declarations()
+        .iter()
+        .find_map(|declaration| match declaration {
+            PropertyDeclaration::FontFamily(SpecifiedFontFamily::Values(families)) => {
+                Some(families)
+            }
+            _ => None,
+        });
+    let Some(families) = families else {
+        return;
+    };
+    let families: Vec<_> = families
+        .iter()
+        .zip(quoted_families(font))
+        .map(|(family, quoted)| match family {
+            SingleFontFamily::FamilyName(name) if quoted && is_generic_keyword(name) => {
+                SingleFontFamily::FamilyName(FamilyName {
+                    name: name.name.clone(),
+                    syntax: FontFamilyNameSyntax::Quoted,
+                })
+            }
+            family => family.clone(),
+        })
+        .collect();
+    block.push(
+        PropertyDeclaration::FontFamily(SpecifiedFontFamily::Values(FontFamilyList {
+            list: style::ArcSlice::from_iter(families.into_iter()),
+        })),
+        Importance::Normal,
+    );
+}
+
+// https://drafts.csswg.org/css-fonts-4/#valdef-font-size-math — Stylo's servo build has no `math` size
+fn replace_math_size(font: &str, size: &str) -> Option<String> {
+    let mut input = Parser::new(font);
+    let start = input.position();
+    loop {
+        input.skip_whitespace();
+        let before = input.slice_from(start);
+        if input
+            .try_parse(|input| input.expect_ident_matching("math"))
+            .is_ok()
+        {
+            let rest = &font[input.slice_from(start).len()..];
+            return Some(format!("{before}{size}{rest}"));
+        }
+        input.next().ok()?;
+    }
+}
+
 // https://drafts.csswg.org/css-font-loading/#find-the-matching-font-faces
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
-fn font_declarations(value: &str) -> Option<PropertyDeclarationBlock> {
+fn font_declarations(font: &str, math_size: &str) -> Option<PropertyDeclarationBlock> {
+    let mut block =
+        parse_font(font).or_else(|| parse_font(&replace_math_size(font, math_size)?))?;
+    keep_generic_quotes(font, &mut block);
+    Some(block)
+}
+
+fn parse_font(value: &str) -> Option<PropertyDeclarationBlock> {
     let mut source = SourcePropertyDeclaration::default();
     parse_one_declaration_into(
         &mut source,
@@ -199,7 +294,7 @@ pub fn requested_families(font: &str) -> Option<Vec<RequestedFamily>> {
     if is_system_font(font) {
         return Some(Vec::new());
     }
-    let block = font_declarations(font)?;
+    let block = font_declarations(font, "medium")?;
     let families = block
         .declarations()
         .iter()
@@ -213,7 +308,7 @@ pub fn requested_families(font: &str) -> Option<Vec<RequestedFamily>> {
             .map(|family| match family {
                 SingleFontFamily::FamilyName(family) => RequestedFamily {
                     name: family.name.to_string(),
-                    generic: false,
+                    generic: is_generic_keyword(family),
                 },
                 SingleFontFamily::Generic(generic) => RequestedFamily {
                     name: generic.to_css_string(),
@@ -247,7 +342,6 @@ pub fn computed_font(
     if is_system_font(value) {
         return Some(default_style());
     }
-    let declarations = font_declarations(value)?;
     // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font — relative units use the 10px default when the canvas is disconnected
     let parent = source
         .filter(|&node| crate::dom::tree::is_connected(base, node))
@@ -256,7 +350,15 @@ pub fn computed_font(
                 .primary_styles()
                 .map(|styles| styles.clone())
                 .or_else(|| base.resolve_undisplayed_style(node))
-        })
-        .unwrap_or_else(default_style);
-    Some(base.compute_declarations(&parent, declarations))
+        });
+    // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font — `math` is `medium` when the canvas is disconnected
+    let math_size = if parent.is_some() { "1em" } else { "medium" };
+    let declarations = font_declarations(value, math_size)?;
+    let parent = parent.unwrap_or_else(default_style);
+    let style = base.compute_declarations(&parent, declarations);
+    // https://drafts.csswg.org/css-values-5/#tree-counting — an OffscreenCanvas has no element to count from
+    let needs_element = style
+        .flags
+        .intersects(ComputedValueFlags::tree_counting_function_flags());
+    (source.is_some() || !needs_element).then_some(style)
 }

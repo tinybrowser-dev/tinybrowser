@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use num_traits::ToPrimitive;
 use style::properties::ComputedValues;
-use style::values::computed::font::{FontStyle, FontWeight};
+use style::values::computed::font::{FontStyle, FontWeight, SingleFontFamily};
 use style::values::specified::font::FontVariantCaps;
 use style_traits::ToCss as _;
 
@@ -439,16 +439,31 @@ pub(crate) struct CanvasFont {
     pub(crate) weight: parley::FontWeight,
     pub(crate) style: parley::FontStyle,
     pub(crate) small_caps: bool,
-    pub(crate) families: String,
+    pub(crate) families: Vec<parley::FontFamilyName<'static>>,
     css: String,
     stretch: FontStretch,
+}
+
+// https://drafts.csswg.org/css-fonts-4/#generic-font-families
+fn canvas_family(family: &SingleFontFamily) -> parley::FontFamilyName<'static> {
+    let generic = match family {
+        SingleFontFamily::Generic(generic) => {
+            parley::GenericFamily::parse(&generic.to_css_string())
+        }
+        SingleFontFamily::FamilyName(name) if dom::css::font::is_generic_keyword(name) => {
+            parley::GenericFamily::parse(&name.name)
+        }
+        SingleFontFamily::FamilyName(name) => {
+            return parley::FontFamilyName::Named(name.name.to_string().into());
+        }
+    };
+    parley::FontFamilyName::Generic(generic.unwrap_or(parley::GenericFamily::SansSerif))
 }
 
 impl CanvasFont {
     pub(crate) fn new(style: &ComputedValues) -> Self {
         let font = style.get_font();
         let size = font.font_size.computed_size();
-        let families = font.font_family.to_css_string();
         let small_caps = font.font_variant_caps == FontVariantCaps::SmallCaps;
         let stretch = FontStretch::from_percentage(font.font_width.to_percentage().0 * 100.0);
         // https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
@@ -466,7 +481,7 @@ impl CanvasFont {
             parts.push(stretch.as_str().to_owned());
         }
         parts.push(size.to_css_string());
-        parts.push(families.clone());
+        parts.push(font.font_family.to_css_string());
         Self {
             size: size.px(),
             weight: parley::FontWeight::new(font.font_weight.value()),
@@ -476,7 +491,12 @@ impl CanvasFont {
                 oblique => parley::FontStyle::Oblique(Some(oblique.oblique_degrees())),
             },
             small_caps,
-            families,
+            families: font
+                .font_family
+                .families
+                .iter()
+                .map(canvas_family)
+                .collect(),
             css: parts.join(" "),
             stretch,
         }

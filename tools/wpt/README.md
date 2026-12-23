@@ -270,7 +270,10 @@ file that failed in any of the ten is flaky rather than a new regression, and a
 commit did not fall only because the previous run was unlucky. A failure in a
 file no run of the window measured is newly measured, not a regression. A
 different WPT revision starts a fresh window, and publish says the diff is
-incomparable instead of reporting phantom fixes. `latest.json` is the record
+incomparable instead of reporting phantom fixes. The history lists failures, so
+a subtest it does not name passed or did not exist. Its first failure is a
+regression when fewer subtests of the file pass than in the last run that
+measured it, and newly measured otherwise. `latest.json` is the record
 without its failure and infrastructure lists, `index.json` is the history chart,
 and `failures.jsonl.gz` holds the failure list because a full run has ~100k rows
 and a JSON member that size would make every commit huge. Publish also gives

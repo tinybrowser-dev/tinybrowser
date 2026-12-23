@@ -3757,7 +3757,10 @@ def _selftest_publish() -> None:
             "/dom/d.html",
             "/dom/e.html",
             "/dom/f.html",
+            "/dom/g.html",
+            "/dom/h.html",
         ],
+        "passes": {"/dom/g.html": 2, "/dom/h.html": 1},
         "failures": [
             {"test": "/dom/a.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/b.html", "subtest": "", "status": "FAIL"},
@@ -3827,7 +3830,10 @@ def _selftest_publish() -> None:
             "/dom/d.html",
             "/dom/e.html",
             "/dom/f.html",
+            "/dom/g.html",
+            "/dom/h.html",
         ]
+        updated["passes"] = {"/dom/h.html": 1}
         updated["failures"] = [
             {"test": "/dom/b.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/c.html", "subtest": "s", "status": "FAIL"},
@@ -3835,6 +3841,9 @@ def _selftest_publish() -> None:
             {"test": "/dom/d.html", "subtest": "y", "status": "FAIL"},
             {"test": "/dom/e.html", "subtest": "", "status": "FAIL"},
             {"test": "/dom/f.html", "subtest": "", "status": "TIMEOUT"},
+            {"test": "/dom/g.html", "subtest": "s", "status": "FAIL"},
+            {"test": "/dom/g.html", "subtest": "t", "status": "TIMEOUT"},
+            {"test": "/dom/h.html", "subtest": "new", "status": "FAIL"},
         ]
         second.write_text(json.dumps(updated))
         with (
@@ -3845,14 +3854,19 @@ def _selftest_publish() -> None:
         diff = json.loads((data / "regressions.json").read_text())
         assert diff["previous_sha"] == "aaa" and diff["comparable"]
         assert [(e["test"], e["status"]) for e in diff["regressions"]] == [
-            ("/dom/e.html", "FAIL")
+            ("/dom/e.html", "FAIL"),
+            ("/dom/g.html", "FAIL"),
         ]
-        assert [e["test"] for e in diff["new_timeouts"]] == ["/dom/f.html"]
+        assert [(e["test"], e.get("subtest")) for e in diff["new_timeouts"]] == [
+            ("/dom/f.html", ""),
+            ("/dom/g.html", "t"),
+        ]
         assert [(e["test"], e.get("subtest")) for e in diff["newly_measured"]] == [
             ("/dom/b.html", ""),
             ("/dom/c.html", "s"),
             ("/dom/d.html", "x"),
             ("/dom/d.html", "y"),
+            ("/dom/h.html", "new"),
         ]
         assert [e["test"] for e in diff["fixes"]] == ["/dom/a.html"]
         assert not (data / "previous.json").exists()

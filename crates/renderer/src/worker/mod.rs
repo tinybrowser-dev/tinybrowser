@@ -68,6 +68,7 @@ impl WorkerCreator {
 pub(crate) struct ServiceWorkerContext {
     pub(crate) worker: u64,
     pub(crate) scope: String,
+    pub(crate) script_fetch: service_workers::ScriptFetch,
 }
 
 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
@@ -134,10 +135,9 @@ impl CreatedWorker {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a service worker has no creator document, so the browser starts it from its script URL alone.
     pub(crate) fn service_worker(
         id: WorkerId,
-        worker: u64,
         url: &Url,
-        scope: String,
         module: bool,
+        context: ServiceWorkerContext,
     ) -> Self {
         let origin = if matches!(url.scheme(), "data" | "blob") {
             url::Origin::new_opaque()
@@ -172,7 +172,7 @@ impl CreatedWorker {
             local_script: None,
             creator: WorkerCreator::ServiceWorker,
             csp: CspEnforcement::Enforced,
-            service_worker: Some(ServiceWorkerContext { worker, scope }),
+            service_worker: Some(context),
         }
     }
 
@@ -2153,6 +2153,14 @@ fn script_dial_request(created: &CreatedWorker, policy: RequestPolicy) -> DialRe
     dial.cookie_policy = created.same_site_cookies;
     dial.partition_key.clone_from(&created.partition_key);
     dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8.6
+    if created
+        .service_worker
+        .as_ref()
+        .is_some_and(|service_worker| service_worker.script_fetch.revalidates_script())
+    {
+        dial.cache = net::RequestCache::NoCache;
+    }
     dial
 }
 

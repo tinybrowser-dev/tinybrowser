@@ -2266,7 +2266,16 @@ impl Engine {
                 script_url,
                 scope,
                 worker_type,
-            } => self.start_service_worker(worker, &script_url, &scope, worker_type),
+                script_fetch,
+            } => self.start_service_worker(
+                &script_url,
+                worker_type,
+                crate::worker::ServiceWorkerContext {
+                    worker,
+                    scope,
+                    script_fetch,
+                },
+            ),
             ServiceWorkerEvent::Install { worker, .. }
             | ServiceWorkerEvent::Activate { worker, .. }
             | ServiceWorkerEvent::Message { worker, .. } => {
@@ -2339,11 +2348,11 @@ impl Engine {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser starts a worker with no document, so the script URL alone builds its global.
     fn start_service_worker(
         &mut self,
-        worker: u64,
         script_url: &str,
-        scope: &str,
         worker_type: service_workers::WorkerType,
+        context: crate::worker::ServiceWorkerContext,
     ) {
+        let worker = context.worker;
         if self.service_workers.contains_key(&worker) {
             return;
         }
@@ -2356,10 +2365,9 @@ impl Engine {
         let id = self.runtime.next_worker_id();
         let created = crate::worker::CreatedWorker::service_worker(
             id,
-            worker,
             &url,
-            scope.to_owned(),
             worker_type == service_workers::WorkerType::Module,
+            context,
         );
         self.service_workers.insert(worker, id);
         self.runtime.worker_dir.spawn_worker(created);
@@ -7013,6 +7021,7 @@ mod messaging_tests {
                 script_url: script_url.clone(),
                 scope: scope.to_owned(),
                 worker_type: service_workers::WorkerType::Classic,
+                script_fetch: service_workers::ScriptFetch::Restart,
             },
             None,
         );

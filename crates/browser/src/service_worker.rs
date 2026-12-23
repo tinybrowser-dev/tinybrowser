@@ -13,8 +13,8 @@ use ::extensions::{ExtensionApiEvent, ExtensionId};
 use renderer::{ExecutionTarget, RemoteValue, ScriptSource, TabError};
 use service_workers::{
     ClientId, ClientInfo, JobError, JobId, RegisterError, RegisterInput, RegisterOutcome,
-    RegisteredClient, RegistrationSnapshot, Registry, ServiceWorkerClient, ServiceWorkerEvent,
-    StorageKey, UpdateViaCache, WorkerType,
+    RegisteredClient, RegistrationSnapshot, Registry, ScriptFetch, ServiceWorkerClient,
+    ServiceWorkerEvent, StorageKey, UpdateViaCache, WorkerType,
 };
 use url::Url;
 
@@ -195,6 +195,7 @@ struct PendingStart {
     script_url: Url,
     scope: String,
     worker_type: WorkerType,
+    script_fetch: ScriptFetch,
     space: net::AddressSpace,
 }
 
@@ -601,7 +602,14 @@ impl State {
         let worker_type = registration
             .active
             .map_or(WorkerType::Classic, |active| active.worker_type);
-        self.request_start(worker, script_url, registration.scope, worker_type, None);
+        self.request_start(
+            worker,
+            script_url,
+            registration.scope,
+            worker_type,
+            ScriptFetch::Restart,
+            None,
+        );
     }
 
     fn request_start(
@@ -610,6 +618,7 @@ impl State {
         script_url: Url,
         scope: String,
         worker_type: WorkerType,
+        script_fetch: ScriptFetch,
         space: Option<net::AddressSpace>,
     ) {
         if self.closed || self.hosts.contains_key(&worker) || !self.starting_ids.insert(worker) {
@@ -633,6 +642,7 @@ impl State {
             script_url,
             scope,
             worker_type,
+            script_fetch,
             space,
         });
     }
@@ -665,11 +675,18 @@ impl State {
                 script_url,
                 scope,
                 worker_type,
-                ..
+                update_via_cache,
             } => {
                 self.job_workers.insert(job.get(), worker);
                 let space = self.jobs.get(&job.get()).map(|client| client.space);
-                self.request_start(worker, script_url, scope, worker_type, space);
+                self.request_start(
+                    worker,
+                    script_url,
+                    scope,
+                    worker_type,
+                    ScriptFetch::Update(update_via_cache),
+                    space,
+                );
             }
             service_workers::Action::Install {
                 worker,
@@ -701,6 +718,7 @@ impl State {
                         script_url,
                         registration.scope.clone(),
                         worker_type,
+                        ScriptFetch::Restart,
                         None,
                     );
                 }
@@ -1525,6 +1543,7 @@ impl ServiceWorkerBroker {
                             script_url: start.script_url.to_string(),
                             scope: start.scope,
                             worker_type: start.worker_type,
+                            script_fetch: start.script_fetch,
                         },
                     );
                     state.flush_held(start.worker);
@@ -2036,6 +2055,7 @@ impl ServiceWorkerBroker {
                         script_url,
                         registration.scope.clone(),
                         worker.worker_type,
+                        ScriptFetch::Restart,
                         None,
                     );
                 }

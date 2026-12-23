@@ -4381,6 +4381,7 @@ fn resolve_imported_script(
         );
         // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
         dial.user_prompts = false;
+        dial.cache = world.imported_script_cache();
         dial.partition_key = partition_key;
         dial.referrer = ReferrerRequest::Client {
             url: doc.referrer_url.clone(),
