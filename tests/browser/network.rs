@@ -201,6 +201,55 @@ fn the_http_cache_is_split_by_site_and_context_and_ends_with_the_browser() {
     expect(&mut client, &restarted, 6, "a new browser process");
 }
 
+// https://w3c.github.io/webappsec-clear-site-data/#clear-cache
+#[test]
+fn clear_site_data_empties_the_cache_of_its_origin() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/page",
+                ok("text/html", b"<!doctype html><title>page</title>"),
+            ),
+            (
+                "/cached",
+                ok("text/plain", b"cached").header("Cache-Control", "max-age=3600"),
+            ),
+            (
+                "/cookies",
+                ok("text/plain", b"").header("Clear-Site-Data", "\"cookies\""),
+            ),
+            (
+                "/cache",
+                ok("text/plain", b"").header("Clear-Site-Data", "\"cookies\", \"cache\""),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (_fixture, mut client) = start_daemon("tinybrowser-clear-site-data", &[]);
+    let session = load_page(&mut client, &format!("{origin}/page"), LOAD);
+    let mut request = |path: &str, init: Value| {
+        assert_ne!(
+            fetch_outcome(&mut client, &session, &format!("{origin}{path}"), &init),
+            json!("failed"),
+            "{path}"
+        );
+        server.history("/cached").len()
+    };
+    request("/cached", json!({}));
+    assert_eq!(request("/cached", json!({})), 1, "a fresh stored response");
+    request("/cookies", json!({}));
+    assert_eq!(request("/cached", json!({})), 1, "another data type");
+    request("/cache", json!({"credentials": "omit"}));
+    assert_eq!(
+        request("/cached", json!({})),
+        1,
+        "a request without credentials"
+    );
+    request("/cache", json!({}));
+    assert_eq!(request("/cached", json!({})), 2, "a cleared cache");
+}
+
 // https://wicg.github.io/private-network-access/#integration-with-fetch
 #[test]
 fn a_public_document_reaches_no_loopback_server() {

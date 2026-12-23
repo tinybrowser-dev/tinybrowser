@@ -64,6 +64,17 @@ impl CacheRequest<'_> {
             .any(|name| self.headers.get(name).is_some())
     }
 
+    // https://w3c.github.io/webappsec-clear-site-data/#clear-response
+    fn clears_cache(&self, response: &HeaderMap) -> bool {
+        self.credentialed
+            && secure_context::is_potentially_trustworthy(self.url)
+            && get_decode_split(response, "clear-site-data").is_some_and(|types| {
+                types
+                    .iter()
+                    .any(|kind| matches!(kind.as_str(), "\"cache\"" | "\"*\""))
+            })
+    }
+
     // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
     fn effective_mode(&self) -> RequestCache {
         match self.mode {
@@ -228,9 +239,18 @@ struct Entries {
 
 impl Entries {
     fn remove_url(&mut self, url: &Url, partition: &Site) {
+        self.remove_where(|key| key.url == *url && key.partition == *partition);
+    }
+
+    // https://w3c.github.io/webappsec-clear-site-data/#clear-cache — Chrome and Firefox clear only the partition the response was fetched in
+    fn remove_host(&mut self, url: &Url, partition: &Site) {
+        self.remove_where(|key| key.url.host() == url.host() && key.partition == *partition);
+    }
+
+    fn remove_where(&mut self, matches: impl Fn(&CacheKey) -> bool) {
         let (mut count, mut bytes) = (0, 0);
         self.variants.retain(|key, variants| {
-            let keep = key.url != *url || key.partition != *partition;
+            let keep = !matches(key);
             if !keep {
                 count += variants.len();
                 bytes += variants.iter().map(|entry| entry.weight()).sum::<usize>();
@@ -555,6 +575,12 @@ impl HttpCache {
         revalidation: Option<Revalidation>,
         response: WireResponse,
     ) -> Option<Received> {
+        // https://w3c.github.io/webappsec-clear-site-data/#fetch-integration
+        if request.clears_cache(&response.headers)
+            && let Some(partition) = &request.partition
+        {
+            self.entries.lock().remove_host(request.url, partition);
+        }
         if !request.method.is_safe() {
             self.invalidate(request, &response);
             return Some(self.record(request, None, response));
@@ -605,6 +631,7 @@ impl HttpCache {
         let answer = answer(&fresh, request.headers)?;
         let wire = answer.into_wire(&fresh.head);
         if !fresh.head.control.has("no-store")
+            && !request.clears_cache(&response.headers)
             && let Some(key) = request.key(request.url)
         {
             self.insert(key, fresh.head, fresh.body);
@@ -651,28 +678,29 @@ impl HttpCache {
         prefix: Option<Bytes>,
         response: WireResponse,
     ) -> Received {
-        let Some((key, head)) = self.storable(request, &response) else {
-            return Received::passed(response);
-        };
+        let storable = self.storable(request, &response);
         // https://fetch.spec.whatwg.org/#http-redirect-fetch — the body of a redirect is never read
         if matches!(response.status, 301 | 302 | 303 | 307 | 308)
             && response.headers.get("location").is_some()
         {
-            self.insert(key, head, Bytes::new());
+            if let Some((key, head)) = storable {
+                self.insert(key, head, Bytes::new());
+            }
             return Received::passed(response);
         }
-        if field(&response.headers, "content-length")
+        let too_long = field(&response.headers, "content-length")
             .and_then(|length| length.parse::<usize>().ok())
-            .is_some_and(|length| length > MAX_ENTRY_BYTES)
-        {
-            return Received::passed(response);
-        }
-        let recording = Arc::new(SyncMutex::new(Some(Recording {
+            .is_some_and(|length| length > MAX_ENTRY_BYTES);
+        let recording = storable.filter(|_| !too_long).map(|(key, head)| Recording {
             cache: Arc::clone(self),
             key,
             head,
             body: Vec::new(),
-        })));
+        });
+        if recording.is_none() && prefix.is_none() {
+            return Received::passed(response);
+        }
+        let recording = Arc::new(SyncMutex::new(recording));
         let body = RecordedBody {
             prefix,
             inner: response.body,
@@ -704,6 +732,7 @@ impl HttpCache {
         if self.is_disabled()
             || request.effective_mode() == RequestCache::NoStore
             || RequestDirectives::parse(request.headers).no_store
+            || request.clears_cache(&response.headers)
             || !storable_response(response.status, &response.headers, &control)
         {
             return None;
