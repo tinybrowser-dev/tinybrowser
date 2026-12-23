@@ -99,6 +99,10 @@ impl EngineGroup {
         }
     }
 
+    pub fn set_js_heap_limit(&self, limit: crate::protocol::JsHeapLimit) {
+        self.js_runtime.set_window_heap_limit(limit);
+    }
+
     #[must_use]
     pub fn take_pending_windows(&self) -> Vec<(u64, Engine)> {
         std::mem::take(&mut *self.pending_windows.borrow_mut())
@@ -3324,10 +3328,12 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
     fn load_javascript_frame_url(&mut self, child: FrameId, initiator: FrameId, url: &Url) {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
         let same_origin = match (self.frames.get(&initiator), self.frames.get(&child)) {
-            (Some(source), Some(target)) => {
-                source.world().borrow().doc().origin == target.world().borrow().doc().origin
-            }
+            (Some(source), Some(target)) => source
+                .world()
+                .borrow()
+                .same_origin_domain_with(&target.world().borrow()),
             _ => false,
         };
         if !same_origin {

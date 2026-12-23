@@ -57,7 +57,11 @@ const __tbSafeStringify = (value, depth = 0) => {
 };
 host.stringify = value => __tbSafeStringify(value, 0);
 
+// https://html.spec.whatwg.org/multipage/browsers.html#crossoriginpropertyfallback-(-p-) — reading an unknown property of these throws when they are cross-origin
+const __tbWindows = host.slots('tinybrowser.window.data');
+const __tbCrossOriginLocations = host.slots('tinybrowser.location.cross-origin');
 const __tbIsNode = value => typeof value === 'object' && value !== null &&
+  !__tbWindows.has(value) && !__tbCrossOriginLocations.has(value) &&
   typeof value.nodeType === 'number' && typeof value.nodeName === 'string';
 
 const __tbClassName = value => {

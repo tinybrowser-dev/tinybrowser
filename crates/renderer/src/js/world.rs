@@ -3612,7 +3612,7 @@ impl World {
         });
     }
 
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — the window stays, with its timers and sockets.
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — the window stays, with its timers, fetches and sockets.
     pub(crate) fn clear_outbox_for_open(&self) {
         let mut outbox = self.outbox.borrow_mut();
         outbox.retain(|request| {
@@ -3620,6 +3620,7 @@ impl World {
                 request,
                 RealmRequest::Timer(_)
                     | RealmRequest::ClearTimer(_)
+                    | RealmRequest::Fetch(_)
                     | RealmRequest::WebSocketOpen(_)
                     | RealmRequest::WebSocketFail { .. }
                     | RealmRequest::WebSocketSend { .. }

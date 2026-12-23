@@ -3,6 +3,7 @@ import { Object, Symbol, TypeError } from '../primordials.js';
 // https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
 {
   const slots = host.slots('Origin');
+  const crossOriginLocations = host.slots('tinybrowser.location.cross-origin');
   const HTML_NS = 'http://www.w3.org/1999/xhtml';
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -31,7 +32,7 @@ import { Object, Symbol, TypeError } from '../primordials.js';
     // https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
     const proxy = host.__tbWindowProxyAccess(value);
     if (proxy === 'same') return fromGlobal();
-    if (proxy === 'cross') return null;
+    if (proxy === 'cross' || crossOriginLocations.has(value)) return null;
     if (value instanceof globalThis.URL) {
       const parsed = fromString(value.href);
       if (parsed !== null) return parsed;

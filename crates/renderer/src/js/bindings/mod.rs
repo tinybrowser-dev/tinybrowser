@@ -1590,9 +1590,17 @@ fn retarget_cached_wrapper(
 }
 
 pub(crate) fn wrap_node<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js>> {
-    let wrappers = Rc::clone(&world(ctx)?.borrow().wrappers);
+    let world = world(ctx)?;
+    let wrappers = Rc::clone(&world.borrow().wrappers);
     if let Some(saved) = wrappers.get(id) {
         return saved.restore(ctx);
+    }
+    // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface — building the realm of the document wraps its nodes, so it comes before the wrapper is made.
+    if let Some(creator) = node_creator(&world, id) {
+        build_realm(ctx, &creator)?;
+        if let Some(saved) = wrappers.get(id) {
+            return saved.restore(ctx);
+        }
     }
     let slot = wrappers.issue_slot();
     let serial = slot.serial();
@@ -1720,40 +1728,31 @@ fn wrap_with_brand<'js>(
 // https://dom.spec.whatwg.org/#concept-node-adopt
 // https://github.com/whatwg/dom/issues/977
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
+fn node_creator(world: &Rc<RefCell<World>>, id: NodeId) -> Option<Rc<RefCell<World>>> {
+    if world.borrow().is_isolated() {
+        return None;
+    }
+    let owner = world.borrow().owner_world(id);
+    let registry = world.borrow().registry();
+    if let Some(owner) = owner.as_ref() {
+        registry.borrow_mut().stamp_creation_realm(id, owner);
+    }
+    let creator = registry.borrow().creation_realm(id);
+    creator
+        .or(owner)
+        .filter(|creator| !Rc::ptr_eq(creator, world))
+}
+
 fn node_wrapper_prototype<'js>(
     ctx: &Ctx<'js>,
     id: NodeId,
     brand: &str,
 ) -> Result<Option<Object<'js>>> {
-    let world_rc = world(ctx)?;
-    if world_rc.borrow().is_isolated() {
-        return world_rc
-            .borrow()
-            .brand(brand)
-            .map(|proto| proto.restore(ctx))
-            .transpose();
-    }
-    let owner = world_rc.borrow().owner_world(id);
-    if let Some(owner) = owner.as_ref() {
-        world_rc
-            .borrow()
-            .registry()
-            .borrow_mut()
-            .stamp_creation_realm(id, owner);
-    }
-    let creator = world_rc.borrow().registry().borrow().creation_realm(id);
-    let creator = creator
-        .or(owner)
-        .filter(|creator| !Rc::ptr_eq(creator, &world_rc));
-    if let Some(creator) = creator {
-        build_realm(ctx, &creator)?;
-        if let Some(prototype) = creator.borrow().brand(brand) {
-            return prototype.restore(ctx).map(Some);
-        }
-    }
-    world_rc
-        .borrow()
-        .brand(brand)
+    let world = world(ctx)?;
+    let prototype = node_creator(&world, id)
+        .and_then(|creator| creator.borrow().brand(brand))
+        .or_else(|| world.borrow().brand(brand));
+    prototype
         .map(|prototype| prototype.restore(ctx))
         .transpose()
 }

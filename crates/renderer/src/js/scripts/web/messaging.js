@@ -938,6 +938,7 @@ const __tbFrameNamedChild = (frame, name) => {
   }
   return null;
 };
+const __tbCrossOriginLocations = host.slots('tinybrowser.location.cross-origin');
 const __tbFrameProxy = frame => {
   if (frame == null) return undefined;
   if (frame === __tbFrameId) return globalThis;
@@ -955,37 +956,45 @@ const __tbFrameProxy = frame => {
       }
       host.__tbFrameSetLocation(frame, url);
     };
-    const read = property => {
+    const setHref = value => { host.__tbFrameSetLocation(frame, value); };
+    const symbols = [Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
+    // https://html.spec.whatwg.org/multipage/browsers.html#crossorigingetownpropertyhelper-(-o,-p-)
+    // https://html.spec.whatwg.org/multipage/browsers.html#crossoriginpropertyfallback-(-p-)
+    const describe = property => {
       switch (property) {
-        case 'replace': return replace;
+        case 'href':
+          return { get: undefined, set: setHref, enumerable: false, configurable: true };
+        case 'replace':
+          return { value: replace, writable: false, enumerable: false, configurable: true };
         case 'then': case Symbol.toStringTag: case Symbol.hasInstance: case Symbol.isConcatSpreadable:
-          return undefined;
+          return { value: undefined, writable: false, enumerable: false, configurable: true };
       }
       return crossOrigin();
     };
-    return new Proxy(__tbObjectCreate(null), {
-      get(target, property) { return read(property); },
+    const location = new Proxy(__tbObjectCreate(null), {
+      get(target, property) {
+        if (property === 'href') crossOrigin();
+        return describe(property).value;
+      },
       set(target, property, value) {
         if (property !== 'href') crossOrigin();
-        host.__tbFrameSetLocation(frame, value);
+        setHref(value);
         return true;
       },
       has(target, property) {
-        if (property === 'href') return true;
-        read(property);
-        return property === 'replace';
+        describe(property);
+        return true;
       },
-      getOwnPropertyDescriptor(target, property) {
-        if (property !== 'href') read(property);
-        return undefined;
-      },
+      getOwnPropertyDescriptor(target, property) { return describe(property); },
       defineProperty: crossOrigin,
       deleteProperty: crossOrigin,
       getPrototypeOf() { return null; },
       setPrototypeOf(target, prototype) { return prototype === null; },
       preventExtensions() { return false; },
-      ownKeys() { return []; },
+      ownKeys() { return ['href', 'replace', 'then', ...symbols]; },
     });
+    __tbCrossOriginLocations.set(location, true);
+    return location;
   });
   const postMessage = function(message, targetOrigin, transfer) {
     try {
@@ -1403,6 +1412,7 @@ Object.defineProperty(globalThis, 'name', {
       configurable: true,
     });
     if (typeof Symbol !== 'undefined' && Symbol.toStringTag) {
+      delete globalThis[Symbol.toStringTag];
       Object.defineProperty(Window.prototype, Symbol.toStringTag, {
         value: 'Window',
         configurable: true,
