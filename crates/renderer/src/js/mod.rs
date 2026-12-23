@@ -956,18 +956,6 @@ impl JsRealm {
         }
     }
 
-    pub(crate) fn run_deferred_inline_script(
-        &self,
-        id: crate::dom::tree::NodeId,
-    ) -> Result<(), JsError> {
-        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
-            self.context.with(|ctx| {
-                bindings::prepare_classic_script(&ctx, id)?;
-                Ok(())
-            })
-        })
-    }
-
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     pub(crate) fn declare_module(
         &self,
@@ -2160,17 +2148,6 @@ impl JsRealm {
             self.context.with(|ctx| {
                 let deliver: Function = bridge::object(&ctx)?.get("__tbDeliverPortMessageError")?;
                 deliver.call::<_, ()>((endpoint,))?;
-                Ok(())
-            })
-        })
-    }
-
-    pub(crate) fn flush_frame_sets(&self, frame: u64) -> Result<(), JsError> {
-        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
-            let frame = js_number(frame);
-            self.context.with(|ctx| {
-                let flush: Function = bridge::object(&ctx)?.get("__tbFlushFrameSets")?;
-                flush.call::<_, ()>((frame,))?;
                 Ok(())
             })
         })
@@ -3783,10 +3760,7 @@ fn window_global(ctx: Ctx<'_>, window: u64) -> rquickjs::Result<Option<rquickjs:
     let Some(target) = same_origin_window(&ctx, window)? else {
         return Ok(None);
     };
-    let Some(global) = target.borrow().window_object() else {
-        return Ok(None);
-    };
-    Ok(Some(global.restore(&ctx)?))
+    bindings::realm_window(&ctx, &target)
 }
 
 fn window_document(ctx: Ctx<'_>, window: u64) -> rquickjs::Result<rquickjs::Value<'_>> {

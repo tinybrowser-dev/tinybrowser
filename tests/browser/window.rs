@@ -1567,3 +1567,85 @@ fn a_message_from_a_cross_site_popup_names_its_source_window() {
         "`event.source` is the popup's `WindowProxy`"
     );
 }
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+#[test]
+fn a_script_written_into_a_new_iframe_runs_during_the_write() {
+    let page = TestServer::start(
+        vec![("/", ok("text/html", b"<!doctype html><body></body>"))],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-iframe-write",
+        &format!("http://{}/", page.address()),
+    );
+    let seen = evaluate(
+        &mut client,
+        &session,
+        "(() => {
+            const frame = document.body.appendChild(document.createElement('iframe'));
+            const inner = frame.contentDocument;
+            inner.open();
+            inner.write('<script>var a = 1<\\/script><script>var b = a + 1<\\/script>');
+            const during = [frame.contentWindow.a, frame.contentWindow.b];
+            inner.close();
+            return during;
+        })()",
+    );
+    assert_eq!(seen, json!([1, 2]));
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+#[test]
+fn a_same_origin_document_takes_over_the_window_of_the_initial_blank_document() {
+    let page = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><body></body>")),
+            (
+                "/child",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>window.atParse = window.early</script>",
+                ),
+            ),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-iframe-window",
+        &format!("http://{}/", page.address()),
+    );
+    let seen = evaluate(
+        &mut client,
+        &session,
+        "new Promise(resolve => {
+            const frame = document.createElement('iframe');
+            frame.src = '/child';
+            document.body.append(frame);
+            const array = frame.contentWindow.Array;
+            const calls = [];
+            frame.contentWindow.early = 'set before the load';
+            frame.contentWindow.addEventListener('load', () => calls.push('window load'));
+            frame.onload = () => {
+                calls.push('frame load');
+                resolve([
+                    frame.contentWindow.atParse,
+                    frame.contentWindow.Array === array,
+                    array !== Array,
+                    frame.contentWindow.location.pathname,
+                    calls,
+                ]);
+            };
+        })",
+    );
+    assert_eq!(
+        seen,
+        json!([
+            "set before the load",
+            true,
+            true,
+            "/child",
+            ["window load", "frame load"]
+        ])
+    );
+}

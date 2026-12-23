@@ -63,7 +63,6 @@ struct PendingWork {
     navigations: Vec<(FrameId, FrameNavigation)>,
     traversals: Vec<(FrameId, i32)>,
     streams: Vec<(FrameId, bool)>,
-    ran_scripts: bool,
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
@@ -975,7 +974,6 @@ impl Engine {
                 }
                 if let Some(document) = self.frames.get_mut(&parent) {
                     document.mark_frame_load_pending(container);
-                    document.flush_frame_proxy_sets(frame);
                 }
                 self.publish_frame_document(container, frame);
             }
@@ -1743,7 +1741,6 @@ impl Engine {
         let now = self.runtime.now();
         let epoch = self.runtime.animation_epoch;
         self.frames.values().any(Document::has_ready_work)
-            || self.frames.values().any(Document::flushable_proxy_replay)
             || self.runtime.worker_dir.has_pending_inline()
             || self
                 .inline_workers
@@ -2636,13 +2633,11 @@ impl Engine {
                 navigations,
                 traversals,
                 streams,
-                ran_scripts,
             } = self.take_pending_work();
             let deliveries = self.runtime.shared.lock().take_deliveries();
             let had_work = workers
                 || inline
                 || adopted
-                || ran_scripts
                 || !removed_containers.is_empty()
                 || !navigations.is_empty()
                 || !traversals.is_empty()
@@ -2652,8 +2647,6 @@ impl Engine {
                 self.remove_subtree(container);
             }
             self.apply_navigations(navigations);
-            // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-            let replayed = self.flush_pending_proxy_sets();
             self.deferred_events.extend(
                 traversals
                     .into_iter()
@@ -2663,7 +2656,7 @@ impl Engine {
             self.apply_deliveries(deliveries);
             self.flush_embedder_csp();
             let fired_load = self.fire_ready_frame_loads();
-            if !had_work && !fired_load && !replayed {
+            if !had_work && !fired_load {
                 break;
             }
             applied = true;
@@ -2674,8 +2667,6 @@ impl Engine {
     fn take_pending_work(&mut self) -> PendingWork {
         let mut work = PendingWork::default();
         for (&frame, document) in &mut self.frames {
-            work.ran_scripts |= document.run_deferred_scripts();
-            work.ran_scripts |= document.resume_parser_awaiting_realm();
             work.removed_containers
                 .extend(document.take_removed_containers());
             work.navigations.extend(
@@ -2695,41 +2686,6 @@ impl Engine {
             }
         }
         work
-    }
-
-    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-    fn flush_pending_proxy_sets(&mut self) -> bool {
-        if !self.frames.values().any(Document::needs_proxy_sets_replay) {
-            return false;
-        }
-        let pending: Vec<FrameId> = self
-            .frames
-            .iter()
-            .filter(|(_, document)| document.needs_proxy_sets_replay())
-            .map(|(&frame, _)| frame)
-            .collect();
-        let mut replayed = false;
-        for frame in pending {
-            if !self.frames.get(&frame).is_some_and(Document::has_realm) {
-                continue;
-            }
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-            if self
-                .frames
-                .get(&frame)
-                .is_some_and(Document::has_pending_frame_load)
-            {
-                continue;
-            }
-            for document in self.frames.values_mut() {
-                document.flush_frame_proxy_sets(frame);
-            }
-            if let Some(document) = self.frames.get_mut(&frame) {
-                document.mark_proxy_sets_replayed();
-            }
-            replayed = true;
-        }
-        replayed
     }
 
     // https://fetch.spec.whatwg.org/#keepalive-flag
@@ -3796,18 +3752,7 @@ impl Engine {
     }
 
     fn fire_ready_frame_loads(&mut self) -> bool {
-        // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
-        const EAGER_FRAME_REALM_CAP: usize = 8;
-        let total_pending: usize = self
-            .frames
-            .values()
-            .map(Document::pending_frame_load_count)
-            .sum();
-        if total_pending == 0 {
-            return false;
-        }
         let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
-        let eager_realm = total_pending <= EAGER_FRAME_REALM_CAP;
         let mut fired = false;
         for parent in frame_ids {
             let Some(document) = self.frames.get(&parent) else {
@@ -3832,23 +3777,7 @@ impl Engine {
                     .get(&child)
                     .is_none_or(Document::waiting_for_load);
                 if waiting {
-                    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-                    let awaiting_replay = self.frames.get(&child).is_some_and(|document| {
-                        document.awaits_proxy_replay() && !document.has_pending_frame_load()
-                    });
-                    if awaiting_replay && let Some(document) = self.frames.get_mut(&child) {
-                        document.ensure_js_ok();
-                    }
                     continue;
-                }
-                let navigated = self
-                    .frames
-                    .get(&child)
-                    .is_some_and(|document| !document.is_initial_blank());
-                if (eager_realm || navigated)
-                    && let Some(document) = self.frames.get_mut(&child)
-                {
-                    document.ensure_js_ok();
                 }
                 self.publish_frame_document(container, child);
                 if let Some(document) = self.frames.get_mut(&parent) {

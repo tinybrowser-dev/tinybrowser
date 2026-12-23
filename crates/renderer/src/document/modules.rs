@@ -515,7 +515,7 @@ impl Document {
 
     pub(super) fn realm_js(&self, realm: RealmId) -> Option<&crate::js::JsRealm> {
         if self.world.borrow().realm_id() == realm {
-            self.js.as_ref()
+            self.js.get()
         } else {
             self.isolated_js.get(&realm).map(|(_, js)| js)
         }

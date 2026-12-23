@@ -1,5 +1,5 @@
 use enumerated::Enumerated;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use url::Url;
 
 use crate::Parsed;
 use crate::ReadyState;
+use crate::js::world::WindowObject;
 use crate::js::{
     FrameNavigation, FrameRuntime, JsFetchId, JsRuntimeHandle, PageTimerId, PolicyContainer, World,
 };
@@ -25,7 +26,7 @@ use crate::protocol::{
 use self::dials::DialLedger;
 use self::load::{LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
-use self::state::{CspState, RefreshState, ResponseStage};
+use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
 
 mod csp;
 pub(crate) mod dial;
@@ -651,7 +652,7 @@ pub(crate) struct Document {
     modulepreload_generation: u64,
     modulepreload_mutation_generation: u64,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
-    initial_blank: bool,
+    initial_blank: InitialBlank,
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
     pending_frame_loads: HashMap<crate::dom::tree::NodeId, LoadDelayGuard>,
     frame_traversals: Vec<i32>,
@@ -668,7 +669,7 @@ pub(crate) struct Document {
     event_seq: Rc<std::cell::Cell<u64>>,
     events: VecDeque<(u64, RendererEvent)>,
     events_dropped: usize,
-    js: Option<crate::js::JsRealm>,
+    js: Rc<OnceCell<crate::js::JsRealm>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     isolated_js: HashMap<crate::task_queue::RealmId, (Rc<RefCell<World>>, crate::js::JsRealm)>,
     isolated_names: HashMap<String, crate::task_queue::RealmId>,
@@ -985,6 +986,7 @@ fn document_task_sink(
 
 struct NewWorld {
     world: Rc<RefCell<World>>,
+    js: Rc<OnceCell<crate::js::JsRealm>>,
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     tasks: crate::task_queue::TaskQueue<Task>,
     toggles: crate::task_queue::ToggleCoalescer,
@@ -1014,8 +1016,11 @@ fn new_world(
         .set_task_sink(document_task_sink(tasks.clone(), toggles.clone()));
     let new_frames: Rc<RefCell<Vec<CreatedFrame>>> = Rc::new(RefCell::new(Vec::new()));
     world.borrow_mut().set_frame_host(frame_host(&new_frames));
+    let js = Rc::new(OnceCell::new());
+    world.borrow_mut().set_realm_slot(&js);
     NewWorld {
         world,
+        js,
         new_frames,
         tasks,
         toggles,
@@ -1032,6 +1037,7 @@ impl Document {
         runtime.shared.lock().begin_document(frame);
         let NewWorld {
             world,
+            js,
             new_frames,
             tasks,
             toggles,
@@ -1083,7 +1089,7 @@ impl Document {
             stylesheet_generation: 0,
             modulepreload_generation: 0,
             modulepreload_mutation_generation: 0,
-            initial_blank: true,
+            initial_blank: InitialBlank::new(),
             pending_frame_loads: HashMap::new(),
             frame_traversals: Vec::new(),
             new_frames,
@@ -1095,7 +1101,7 @@ impl Document {
             event_seq: Rc::clone(&runtime.event_seq),
             events: VecDeque::new(),
             events_dropped: 0,
-            js: None,
+            js,
             isolated_js: HashMap::new(),
             isolated_names: HashMap::new(),
             extension_worlds: HashMap::new(),
@@ -1309,42 +1315,6 @@ impl Document {
         self.new_frames.borrow_mut().extend(loaded);
     }
 
-    pub(crate) fn flush_frame_proxy_sets(&mut self, child: FrameId) {
-        self.fire_js(|js| js.flush_frame_sets(child.get()));
-        self.adopt_js_work();
-    }
-
-    #[must_use]
-    pub(crate) const fn has_realm(&self) -> bool {
-        self.js.is_some()
-    }
-
-    #[must_use]
-    pub(crate) fn needs_proxy_sets_replay(&self) -> bool {
-        self.world.borrow().needs_proxy_sets_replay()
-    }
-
-    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-    #[must_use]
-    pub(crate) fn awaits_proxy_replay(&self) -> bool {
-        self.frame.get() != FrameId::MAIN.get() && self.needs_proxy_sets_replay()
-    }
-
-    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-    #[must_use]
-    pub(crate) fn flushable_proxy_replay(&self) -> bool {
-        self.needs_proxy_sets_replay() && self.has_realm() && !self.has_pending_frame_load()
-    }
-
-    #[must_use]
-    pub(crate) fn has_pending_frame_load(&self) -> bool {
-        self.dials.has_pending_frame_load() || self.pending_frame_install.is_some()
-    }
-
-    pub(crate) fn mark_proxy_sets_replayed(&mut self) {
-        self.world.borrow_mut().mark_proxy_sets_replayed();
-    }
-
     #[must_use]
     pub(crate) fn has_new_frames(&self) -> bool {
         !self.new_frames.borrow().is_empty()
@@ -1386,7 +1356,7 @@ impl Document {
         state: &LocalDocumentState,
         srcdoc: Option<&str>,
     ) {
-        self.initial_blank = false;
+        self.initial_blank.active = false;
         self.world.borrow_mut().install_sandbox(state.sandbox);
         if let Some(markup) = srcdoc {
             let base = state.base_url.as_ref().unwrap_or(&state.url);
@@ -1597,7 +1567,7 @@ impl Document {
         self.begin_navigation();
         req.delivery = crate::protocol::BodyDelivery::Buffer;
         self.dials.cancel_frame_loads();
-        self.initial_blank = false;
+        self.initial_blank.active = false;
         self.queue_dial(QueuedDial {
             context: DialContext::FrameLoad { embedder, sandbox },
             req,
@@ -1716,7 +1686,7 @@ impl Document {
             doc.document_referrer = Some(referrer_url.clone());
         }
         self.response.inherited_policy = Some(policy.clone());
-        self.initial_blank = false;
+        self.initial_blank.active = false;
         self.load_html(markup, ContentScriptSource::Match);
     }
 
@@ -1733,17 +1703,23 @@ impl Document {
         self.defer_js = true;
         self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
-        self.initial_blank = true;
+        self.initial_blank.active = true;
+        let world = self.world.borrow();
+        let doc = world.doc();
+        self.initial_blank.origin = Some(InheritedOrigin {
+            origin: doc.origin.clone(),
+            domain: Rc::clone(&doc.domain),
+        });
     }
 
     #[must_use]
     pub(crate) fn is_initial_blank(&self) -> bool {
-        self.initial_blank
+        self.initial_blank.active
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
     pub(crate) fn load_javascript_frame(&mut self, script: &str, blocked: bool) {
-        if self.js.is_none() {
+        if self.js.get().is_none() {
             self.ensure_js_ok();
         }
         self.eval_frame_script(script, blocked);
@@ -1882,7 +1858,7 @@ impl Document {
             return;
         }
         self.set_history(history);
-        if let Some(js) = self.js.as_ref() {
+        if let Some(js) = self.js.get() {
             let _ = js.restore_history(history.state.as_deref(), history.length);
         }
     }
@@ -1905,7 +1881,7 @@ impl Document {
         self.world.borrow().doc_mut().history = history.clone();
         let restored_state = self
             .js
-            .as_ref()
+            .get()
             .map(|js| js.restore_history(history.state.as_deref(), history.length))
             .transpose();
         match restored_state {
@@ -2094,7 +2070,7 @@ impl Document {
         }
         let delivered = self.with_message_buffers(message, || {
             self.js
-                .as_ref()
+                .get()
                 .map(|js| js.deliver_broadcast_message(origin, name, &message.data, source))
         });
         if matches!(delivered, Some(Err(_))) {
@@ -2128,7 +2104,7 @@ impl Document {
         if page_context
             && self
                 .js
-                .as_ref()
+                .get()
                 .is_some_and(|js| js.deliver_extension_event(event).is_err())
         {
             self.record_event(RendererEvent::ScriptFailed);
@@ -2158,7 +2134,7 @@ impl Document {
             return;
         }
         let delivered = self.with_message_buffers(&message.message, || {
-            self.js.as_ref().map(|js| {
+            self.js.get().map(|js| {
                 js.deliver_window_message(
                     message.source.get(),
                     &message.origin,
@@ -2195,7 +2171,7 @@ impl Document {
         }
         let delivered = self.with_message_buffers(&message, || {
             self.js
-                .as_ref()
+                .get()
                 .map(|js| js.deliver_port_message(endpoint, &message.data, &message.ports))
         });
         match delivered {
@@ -2246,7 +2222,7 @@ impl Document {
             self.adopt_pending_frames();
         }
         self.ensure_js()?;
-        let Some(js) = self.js.as_ref() else {
+        let Some(js) = self.js.get() else {
             return Err(TabError::Script(ScriptFailure::HostMissing));
         };
         let out = js.eval(source).map_err(TabError::from);
@@ -2501,7 +2477,7 @@ impl Document {
                     return;
                 }
                 for source in &injection.js {
-                    if self.js.as_ref().is_none_or(|js| js.eval(source).is_err()) {
+                    if self.js.get().is_none_or(|js| js.eval(source).is_err()) {
                         self.record_event(RendererEvent::ScriptFailed);
                     }
                 }
@@ -2592,7 +2568,7 @@ impl Document {
             | crate::ScriptSource::DriverEval(_)
             | crate::ScriptSource::BrowserStrict(_) => {}
         }
-        let Some(js) = self.js.as_ref() else {
+        let Some(js) = self.js.get() else {
             return Err(TabError::Script(ScriptFailure::HostMissing));
         };
         let out = js
@@ -2730,7 +2706,8 @@ impl Document {
         if let Some(header) = self.response.content_type.as_deref() {
             parsed.content_type = crate::xml::document_content_type(header);
         }
-        let document = self.world.borrow_mut().replace_document(parsed);
+        let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
+        let document = self.world.borrow_mut().replace_document(parsed, window);
         self.register_document(document);
         self.apply_viewport();
         self.install_policy();
@@ -2740,7 +2717,9 @@ impl Document {
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
         self.inject_content_script_styles();
         // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — parser-inserted scripts need the realm before the first token.
-        self.ensure_js_ok();
+        if !self.enter_reused_window() {
+            self.ensure_js_ok();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
@@ -2793,6 +2772,14 @@ impl Document {
             .take()
             .unwrap_or_else(|| self.world.borrow().runtime.clock.monotonic());
         self.world.borrow_mut().set_time_origin(time_origin);
+        let policy = head.source.policy();
+        // https://w3c.github.io/webappsec-csp/#sandbox
+        if !policy.sandbox.is_empty() {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.sandbox = doc.sandbox.union(policy.sandbox);
+        }
+        self.install_response_url(head, origin);
         self.reset_js_realm();
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the injections are fixed at document commit.
         self.load_content_scripts(&head.url);
@@ -2802,14 +2789,6 @@ impl Document {
         if let Some(viewport) = head.viewport {
             self.viewport = viewport;
         }
-        let policy = head.source.policy();
-        // https://w3c.github.io/webappsec-csp/#sandbox
-        if !policy.sandbox.is_empty() {
-            let world = self.world.borrow();
-            let mut doc = world.doc_mut();
-            doc.sandbox = doc.sandbox.union(policy.sandbox);
-        }
-        self.install_response_url(head, origin);
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
@@ -2844,7 +2823,7 @@ impl Document {
     // https://w3c.github.io/FileAPI/#blob-url-entry
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     fn install_response_url(&mut self, head: &ResponseHead, origin: Option<url::Origin>) {
-        self.initial_blank = false;
+        self.initial_blank.active = false;
         let origin = self.sandboxed_origin(origin);
         self.commit_document_url(head.url.clone(), origin);
     }
@@ -2877,7 +2856,7 @@ impl Document {
     ) {
         self.install_response(head, body, origin);
         // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
-        if self.js.is_none() && self.shared.lock().tree.parent(self.frame).is_none() {
+        if self.js.get().is_none() && self.shared.lock().tree.parent(self.frame).is_none() {
             self.ensure_js_ok();
         }
     }
@@ -2954,7 +2933,7 @@ impl Document {
             ParserDrive::Continue => self::parser::drive(world, document, start_pending),
             ParserDrive::FinishInput => self::parser::close_input(world, document, start_pending),
         };
-        match self.js.as_ref() {
+        match self.js.get() {
             Some(js) => js.with_parser_turn(run),
             None => run(),
         }
@@ -2984,7 +2963,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_streaming_parser(&mut self, document: u32) {
-        if self.js.is_none() && !self.ensure_js_ok() {
+        if self.js.get().is_none() && !self.ensure_js_ok() {
             return;
         }
         self.drive_parser(document, ParserDrive::Continue);
@@ -3088,7 +3067,7 @@ impl Document {
         &mut self,
         operation: impl FnOnce(&crate::js::JsRealm) -> Result<(), crate::js::JsError>,
     ) {
-        let failed = self.js.as_ref().is_some_and(|js| operation(js).is_err());
+        let failed = self.js.get().is_some_and(|js| operation(js).is_err());
         if failed {
             self.record_event(RendererEvent::ScriptFailed);
         }
@@ -3099,7 +3078,7 @@ impl Document {
         &mut self,
         operation: impl FnOnce(&crate::js::JsRealm) -> Result<bool, crate::js::JsError>,
     ) -> bool {
-        match self.js.as_ref().map(operation) {
+        match self.js.get().map(operation) {
             Some(Ok(delivered)) => delivered,
             Some(Err(_)) => {
                 self.record_event(RendererEvent::ScriptFailed);
@@ -3117,7 +3096,7 @@ impl Document {
     ) {
         let main_realm = self.world.borrow().realm_id();
         let failed = if main_realm == realm {
-            self.js.as_ref().is_some_and(|js| operation(js).is_err())
+            self.js.get().is_some_and(|js| operation(js).is_err())
         } else {
             self.isolated_js
                 .get(&realm)
@@ -3136,59 +3115,9 @@ impl Document {
         true
     }
 
-    pub(crate) fn run_deferred_scripts(&mut self) -> bool {
-        let scripts = self.world.borrow_mut().take_deferred_scripts();
-        if scripts.is_empty() {
-            return false;
-        }
-        if !self.ensure_js_ok() {
-            return true;
-        }
-        for id in scripts {
-            let failed = self
-                .js
-                .as_ref()
-                .is_none_or(|js| js.run_deferred_inline_script(id).is_err());
-            if failed {
-                self.record_event(RendererEvent::ScriptFailed);
-            }
-        }
-        self.adopt_js_work();
-        true
-    }
-
-    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script-created parser met an inline script before this document had a realm, so the script and the rest of the input wait for the realm.
-    pub(crate) fn resume_parser_awaiting_realm(&mut self) -> bool {
-        if self.js.is_some() {
-            return false;
-        }
-        let Some(document) = self.streaming_document() else {
-            return false;
-        };
-        let parked = self
-            .world
-            .borrow()
-            .doc()
-            .state
-            .pending_parser_script
-            .is_some_and(|(pending, _, _)| pending == document);
-        if !parked {
-            return false;
-        }
-        self.drive_streaming_parser(document);
-        true
-    }
-
     fn ensure_js(&mut self) -> Result<(), TabError> {
-        if self.js.is_none() {
-            self.js = Some(
-                crate::js::JsRealm::new(
-                    &self.js_runtime,
-                    self.world.clone(),
-                    Arc::clone(&self.stop),
-                )
-                .map_err(TabError::from)?,
-            );
+        if self.js.get().is_none() {
+            World::realm(&self.world).map_err(TabError::from)?;
             if self.decoder.is_some() && self.active_parse.is_some() {
                 self.init_scripts_deferred = true;
             } else {
@@ -3199,7 +3128,7 @@ impl Document {
     }
 
     fn run_init_scripts(&mut self) {
-        let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
+        let _turn = self.js.get().map(crate::js::JsRealm::enter_turn);
         let scripts: Vec<std::sync::Arc<crate::ScriptSource>> = self
             .world
             .borrow()
@@ -3210,7 +3139,7 @@ impl Document {
             .map(|(_, source)| std::sync::Arc::clone(source))
             .collect();
         for source in scripts {
-            if self.js.is_none() {
+            if self.js.get().is_none() {
                 return;
             }
             if !self.eval_init_script(&source) {
@@ -3225,7 +3154,7 @@ impl Document {
     fn eval_init_script(&mut self, source: &crate::ScriptSource) -> bool {
         match source {
             crate::ScriptSource::Page(source) => {
-                self.js.as_ref().is_some_and(|js| js.eval(source).is_ok())
+                self.js.get().is_some_and(|js| js.eval(source).is_ok())
             }
             source => self.execute_script_deadline(source.as_ref(), None).is_ok(),
         }
@@ -3245,7 +3174,7 @@ impl Document {
         if !self.ensure_js_ok() {
             return;
         }
-        let failed = match self.js.as_ref() {
+        let failed = match self.js.get() {
             Some(js) => js.add_binding(name).is_err(),
             None => true,
         };
@@ -3283,7 +3212,12 @@ impl Document {
     }
 
     fn close_js_realms(&mut self) {
-        self.js = None;
+        self.js = Rc::new(OnceCell::new());
+        self.world.borrow_mut().set_realm_slot(&self.js);
+        self.close_isolated_realms();
+    }
+
+    fn close_isolated_realms(&mut self) {
         self.isolated_js.clear();
         self.isolated_names.clear();
         self.extension_worlds.clear();
@@ -3300,6 +3234,20 @@ impl Document {
         self.modulepreload_pending_roots.clear();
         self.modulepreload_generation = 0;
         self.modulepreload_mutation_generation = 0;
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    fn next_window_object(&mut self) -> WindowObject {
+        let world = self.world.borrow();
+        let doc = world.doc();
+        let reused = self.initial_blank.origin.take().is_some_and(|blank| {
+            blank.origin == doc.origin && *blank.domain.borrow() == *doc.domain.borrow()
+        });
+        if reused {
+            WindowObject::Reused
+        } else {
+            WindowObject::New
+        }
     }
 
     fn reset_js_realm(&mut self) {
@@ -3377,9 +3325,11 @@ impl Document {
         self.timers.retain(|_, handle| handle.is_none());
         self.js_timers.clear();
         self.toggles.clear();
-        self.close_js_realms();
-        // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-        self.world.borrow_mut().await_proxy_sets_replay();
+        self.initial_blank.window = self.next_window_object();
+        match self.initial_blank.window {
+            WindowObject::New => self.close_js_realms(),
+            WindowObject::Reused => self.close_isolated_realms(),
+        }
         self.init_scripts_deferred = false;
         self.active_parse = None;
         self.stream_guard = None;
@@ -3529,19 +3479,33 @@ impl Document {
         self.shared.lock().tree.parent(self.frame).is_some()
     }
 
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — init scripts run once per document, also when the window stays.
+    fn enter_reused_window(&mut self) -> bool {
+        if self.js.get().is_none() {
+            return false;
+        }
+        self.init_scripts_deferred = true;
+        self.bind_realm_document();
+        true
+    }
+
     fn install_parsed(&mut self, parsed: Parsed) -> bool {
-        if self.js.is_none() {
+        let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
+        if self.js.get().is_none() || window == WindowObject::Reused {
             // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — init scripts take the realm even for an iframe's initial about:blank.
             let has_init_scripts = !self.world.borrow().win().init_scripts.borrow().is_empty();
             let skip_js =
                 (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(&parsed);
-            let document = self.world.borrow_mut().replace_document(parsed);
+            let document = self.world.borrow_mut().replace_document(parsed, window);
             self.register_document(document);
             self.apply_viewport();
             self.install_policy();
             self.mark_parser_scripts();
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
             self.inject_content_script_styles();
+            if self.enter_reused_window() {
+                return true;
+            }
             if skip_js {
                 return true;
             }
@@ -3610,7 +3574,7 @@ impl Document {
     }
 
     fn bind_realm_document(&mut self) {
-        if let Some(js) = self.js.as_ref()
+        if let Some(js) = self.js.get()
             && js.refresh_document().is_err()
         {
             self.record_event(RendererEvent::ScriptFailed);
@@ -3884,7 +3848,7 @@ impl Document {
     }
 
     fn resume_scripts(&mut self) {
-        let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
+        let _turn = self.js.get().map(crate::js::JsRealm::enter_turn);
         if self.run_scripts() {
             return;
         }
@@ -4110,7 +4074,7 @@ impl Document {
     fn run_scripts_inner(&mut self) -> bool {
         let mut parse_base = self.fallback_base_url();
         let mut base_seen = false;
-        let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
+        let _turn = self.js.get().map(crate::js::JsRealm::enter_turn);
         while let Some(step) = self.next_parse_step() {
             let id = match step {
                 ParseStep::Base(id) => {
@@ -5957,10 +5921,6 @@ impl Document {
         {
             return false;
         }
-        // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-        if self.awaits_proxy_replay() {
-            return false;
-        }
         self.complete_ready_state();
         self.load_fired = true;
         self.arm_refresh();
@@ -6358,11 +6318,6 @@ impl Document {
 
     pub(crate) fn pending_frame_loads(&self) -> Vec<crate::dom::tree::NodeId> {
         self.pending_frame_loads.keys().copied().collect()
-    }
-
-    #[must_use]
-    pub(crate) fn pending_frame_load_count(&self) -> usize {
-        self.pending_frame_loads.len()
     }
 
     pub(crate) fn finish_frame_load(&mut self, container: crate::dom::tree::NodeId) -> bool {

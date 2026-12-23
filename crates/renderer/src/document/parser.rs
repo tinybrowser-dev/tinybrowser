@@ -302,7 +302,6 @@ pub(crate) fn open(
             doc.base_url = None;
             doc.parser_active = true;
             doc.stream_closed = false;
-            doc.deferred_scripts.clear();
             doc.import_map.clear();
         }
     }
@@ -585,10 +584,13 @@ fn prepare_inline_classic_script(
         world_ref.doc_mut().state.pending_parser_script = Some((document, node.node, true));
         return false;
     }
-    let Some(realm_context) = world.borrow().realm_context.clone() else {
-        world.borrow().doc_mut().state.pending_parser_script =
-            Some((document, node.node, already_started_by_parser));
-        return false;
+    let realm_context = match World::realm(world) {
+        Ok(Some(realm_context)) => realm_context,
+        Ok(None) => return true,
+        Err(error) => {
+            logging::error!(target: "renderer::realm", "could not build the realm of a parsed script: {error}");
+            return true;
+        }
     };
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
     realm_context.with(|ctx| {

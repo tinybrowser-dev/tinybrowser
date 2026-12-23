@@ -33,7 +33,7 @@ impl Document {
             // https://fetch.spec.whatwg.org/#concept-fetch — a frame load or proxy replay that waits on the host is not runnable work: the host replies with a new turn, so reporting it as ready only spins the event loop.
             return !self.stop.is_set() && (fired || !self.tasks.is_empty());
         };
-        let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
+        let _turn = self.js.get().map(crate::js::JsRealm::enter_turn);
         self.run_task(task);
         self.retry_pending_module_evals();
         let parser_active = self.world.borrow().doc().parser_active;
@@ -94,9 +94,7 @@ impl Document {
             return false;
         }
         drop(world);
-        !self.timers.has_due(now)
-            && !self.tasks.has_source(TaskSource::Timer)
-            && !self.awaits_proxy_replay()
+        !self.timers.has_due(now) && !self.tasks.has_source(TaskSource::Timer)
     }
 
     pub(crate) fn has_pending_dials(&self) -> bool {
@@ -288,7 +286,7 @@ impl Document {
             Task::PortClosed { endpoint } => self.deliver_port_close(endpoint),
             Task::WorkerMessage { worker, message } => {
                 if let Some(Err(_)) = self.with_message_buffers(&message, || {
-                    self.js.as_ref().map(|js| {
+                    self.js.get().map(|js| {
                         js.deliver_worker_event(worker.get(), &message.data, &message.ports)
                     })
                 }) {
@@ -846,7 +844,7 @@ impl Document {
         let name = key.name();
         self.with_module_root(Some(element), |this| {
             this.js
-                .as_ref()
+                .get()
                 .map_or(Ok(()), |js| js.eval_cached_module(&name))
         })
     }

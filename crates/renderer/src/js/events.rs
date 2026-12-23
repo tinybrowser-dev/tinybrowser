@@ -2213,10 +2213,8 @@ fn stored_target<'js>(ctx: &Ctx<'js>, reference: Option<&EventTargetRef>) -> Res
 // https://dom.spec.whatwg.org/#concept-event-target
 fn resolve_target<'js>(ctx: &Ctx<'js>, reference: &EventTargetRef) -> Result<Value<'js>> {
     match reference.key {
-        EventTargetKey::Window => match reference.world.borrow().window_object() {
-            Some(window) => Ok(window.restore(ctx)?.into_value()),
-            None => Ok(ctx.globals().into_value()),
-        },
+        EventTargetKey::Window => Ok(bindings::realm_window(ctx, &reference.world)?
+            .map_or_else(|| Value::new_null(ctx.clone()), Object::into_value)),
         EventTargetKey::Node(id) => bindings::wrap_node(ctx, id),
         EventTargetKey::Attribute { id, .. } => bindings::attr_wrapper(ctx, id),
         EventTargetKey::Standalone(id) => match reference.world.borrow().standalone_target(id) {
@@ -2464,7 +2462,9 @@ pub(crate) fn current_handler_value<'js>(
             if !has_context {
                 return Ok(Value::new_null(ctx.clone()));
             }
-            let Some(realm) = world.borrow().realm_context.clone() else {
+            let realm = World::realm(world)
+                .map_err(|error| Exception::throw_internal(ctx, &error.to_string()))?;
+            let Some(realm) = realm else {
                 return Ok(Value::new_null(ctx.clone()));
             };
             let compiled: Result<Persistent<Value<'static>>> = realm.with(|realm_ctx| {

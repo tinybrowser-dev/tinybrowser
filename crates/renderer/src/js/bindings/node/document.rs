@@ -4,9 +4,10 @@ use super::super::{
     document_is_html, document_is_html_content, document_url_string, element_at_point_ctx,
     elements_at_point, elements_by_tag, find_element_by_id, fixup_focus_after_removal, host,
     host_node_id, import_attr, is_main_document, live_collection, make_weak, new_detached_attr,
-    node_is_shadow_root, required_node, schedule_mutation_delivery, set_attribute_sync, throw_dom,
-    throw_dom_error, valid_attribute_local_name, valid_element_local_name, validate_and_extract,
-    with_node_data, world, world_for_node, wrap_new_document_in_world, wrap_node,
+    node_is_shadow_root, realm_window, required_node, schedule_mutation_delivery,
+    set_attribute_sync, throw_dom, throw_dom_error, valid_attribute_local_name,
+    valid_element_local_name, validate_and_extract, with_node_data, world, world_for_node,
+    wrap_new_document_in_world, wrap_node,
 };
 use crate::dom::adoption::{ImportSnapshot, ShadowRoots, import_snapshot, materialize_import};
 use rquickjs::function::Rest;
@@ -857,14 +858,13 @@ impl JsNode {
         let Ok(owner) = world_for_node(ctx, self.handle.get().0) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        let owner = owner.borrow();
-        if !owner.is_main_document(self.handle.get().0) {
+        if !owner.borrow().is_main_document(self.handle.get().0) {
             return Ok(Value::new_null(ctx.clone()));
         }
-        match owner.window_object() {
-            Some(window) => Ok(window.restore(ctx)?.into_value()),
-            None => Ok(ctx.globals().into_value()),
-        }
+        Ok(realm_window(ctx, &owner)?.map_or_else(
+            || Value::new_null(ctx.clone()),
+            rquickjs::Object::into_value,
+        ))
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hasfocus
@@ -2434,12 +2434,11 @@ fn prepare_classic_script_inner(
             let caller = world(ctx)?;
             let owner = world_for_node(ctx, id)?;
             if !Rc::ptr_eq(&caller, &owner) {
-                let owner_context = owner.borrow().realm_context.clone();
-                if let Some(owner_context) = owner_context {
-                    return owner_context.with(|owner_ctx| prepare_classic_script(&owner_ctx, id));
-                }
-                owner.borrow_mut().queue_deferred_script(id);
-                return Ok(());
+                let owner_context = World::realm(&owner)
+                    .map_err(|error| Exception::throw_internal(ctx, &error.to_string()))?;
+                return owner_context.map_or(Ok(()), |owner_context| {
+                    owner_context.with(|owner_ctx| prepare_classic_script(&owner_ctx, id))
+                });
             }
             (source, line)
         }

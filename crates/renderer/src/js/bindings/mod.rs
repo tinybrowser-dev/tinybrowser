@@ -1602,6 +1602,16 @@ pub(crate) fn wrap_node<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js>> {
     Ok(value)
 }
 
+// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
+pub(crate) fn realm_window<'js>(
+    ctx: &Ctx<'js>,
+    world: &Rc<RefCell<World>>,
+) -> Result<Option<Object<'js>>> {
+    World::realm(world).map_err(|error| Exception::throw_internal(ctx, &error.to_string()))?;
+    let window = world.borrow().window_object();
+    window.map(|window| window.restore(ctx)).transpose()
+}
+
 pub(super) fn wrap_new_document<'js>(ctx: &Ctx<'js>, parsed: crate::Parsed) -> Result<Value<'js>> {
     wrap_new_document_in_world(ctx, parsed, &world(ctx)?)
 }
@@ -2577,13 +2587,16 @@ mod realm_tests {
             Rc::new(RefCell::new(Vec::new())),
             Rc::new(RefCell::new(Vec::new())),
         );
-        let id = world.replace_document(crate::parse_html(
-            html,
-            blitz_dom::DocumentConfig {
-                font_ctx: Some(crate::Fonts::system().into_font_context()),
-                ..blitz_dom::DocumentConfig::default()
-            },
-        ));
+        let id = world.replace_document(
+            crate::parse_html(
+                html,
+                blitz_dom::DocumentConfig {
+                    font_ctx: Some(crate::Fonts::system().into_font_context()),
+                    ..blitz_dom::DocumentConfig::default()
+                },
+            ),
+            crate::js::world::WindowObject::New,
+        );
         let world = Rc::new(RefCell::new(world));
         registry.borrow_mut().insert_document(id, &world);
         registry.borrow_mut().insert_frame(0, FrameId::MAIN, &world);
@@ -3178,10 +3191,13 @@ mod realm_tests {
                     realm: crate::task_queue::RealmId(1),
                 },
             ));
-        world.borrow_mut().replace_document(crate::parse_html(
-            "<!doctype html><p>new</p>",
-            blitz_dom::DocumentConfig::default(),
-        ));
+        world.borrow_mut().replace_document(
+            crate::parse_html(
+                "<!doctype html><p>new</p>",
+                blitz_dom::DocumentConfig::default(),
+            ),
+            crate::js::world::WindowObject::New,
+        );
         assert!(matches!(
             world.borrow().pop_outbox(),
             Some(crate::js::RealmRequest::ClearTimer(

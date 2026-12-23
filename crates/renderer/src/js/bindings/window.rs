@@ -374,10 +374,7 @@ fn require_same_origin_location(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Re
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
-pub(crate) fn build_location<'js>(
-    ctx: &Ctx<'js>,
-    world: &Rc<RefCell<World>>,
-) -> Result<Object<'js>> {
+fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Object<'js>> {
     let components = [
         ("pathname", Component::Pathname),
         ("href", Component::Href),
@@ -502,10 +499,6 @@ fn navigate_scripted_reload(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Result
     let current = owner.borrow().doc().document_url.as_str().to_owned();
     navigate_location(owner, current, source, user_activated);
     Ok(())
-}
-
-pub(crate) fn set_location_href(owner: &Rc<RefCell<World>>, value: Value<'_>) -> Result<()> {
-    set_component(owner, Component::Href, value)
 }
 
 // https://webidl.spec.whatwg.org/#es-operations

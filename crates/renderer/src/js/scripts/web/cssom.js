@@ -2,7 +2,7 @@ import { __tbBrand, __tbIDLString } from '../bindings.js';
 import {
   Boolean, Function, Map, Number, Object, Promise, Proxy, Reflect, Set, String, Symbol, TypeError,
   WeakMap, __tbApply, __tbArray, __tbArrayFrom, __tbAsciiLower, __tbConstruct, __tbDefineProperty,
-  __tbPrivateMap, __tbPrivateSet, __tbSetPrototypeOf, __tbStringSplit, __tbStringToLowerCase,
+  __tbPrivateSet, __tbSetPrototypeOf, __tbStringSplit, __tbStringToLowerCase,
   __tbToDOMString,
 } from '../primordials.js';
 import { __tbCreateDeclaration } from './style_declaration.js';
@@ -1637,23 +1637,20 @@ let __tbCssomRuleAddress;
     if (!slot) throw new TypeError('Illegal invocation');
     return slot;
   }
-  const __tbVisualViewportSize = (slot) => slot.frame === undefined
-    ? __tbViewportSize()
-    : host.__tbFrameViewportSize(slot.frame);
-  const __tbVisualViewportScroll = (slot) => slot.frame === undefined
-    ? __tbViewportScroll()
-    : host.__tbFrameViewportScroll(slot.frame);
   for (const [name, read] of [
     ['offsetLeft', () => 0],
     ['offsetTop', () => 0],
-    ['pageLeft', slot => __tbVisualViewportScroll(slot)[0]],
-    ['pageTop', slot => __tbVisualViewportScroll(slot)[1]],
-    ['width', slot => __tbVisualViewportSize(slot)[0]],
-    ['height', slot => __tbVisualViewportSize(slot)[1]],
+    ['pageLeft', () => __tbViewportScroll()[0]],
+    ['pageTop', () => __tbViewportScroll()[1]],
+    ['width', () => __tbViewportSize()[0]],
+    ['height', () => __tbViewportSize()[1]],
     ['scale', () => 1],
   ]) {
     __tbDefineProperty(VisualViewport.prototype, name, {
-      get() { return read(__tbVisualViewportBrand(this)); },
+      get() {
+        __tbVisualViewportBrand(this);
+        return read();
+      },
       enumerable: true, configurable: true,
     });
   }
@@ -1679,32 +1676,6 @@ let __tbCssomRuleAddress;
     return viewport;
   })();
   __tbReplaceable('visualViewport', () => __tbVisualViewport);
-  // https://drafts.csswg.org/cssom-view/#dom-window-visualviewport
-  const __tbFrameVisualViewports = new __tbPrivateMap();
-  host.__tbFrameVisualViewport = function __tbFrameVisualViewport(frame) {
-    const cached = __tbFrameVisualViewports.get(frame);
-    if (cached !== undefined) return cached;
-    const viewport = __tbConstruct(__tbEventTarget, [], VisualViewport);
-    __tbVisualViewportSlots.set(viewport, {
-      frame,
-      width: 0,
-      height: 0,
-      onresize: null,
-      onscroll: null,
-      onscrollend: null,
-    });
-    __tbFrameVisualViewports.set(frame, viewport);
-    return viewport;
-  };
-  // https://drafts.csswg.org/cssom-view/#dom-window-scrollto
-  host.__tbFrameScrollMethod = (frame, relative) => function(...args) {
-    return __tbScroll({
-      current: (_receiver, vertical) =>
-        host.__tbFrameViewportScroll(frame)[vertical ? 1 : 0],
-      scrollTo: (_receiver, x, y, behavior) =>
-        host.__tbFrameScrollViewport(frame, x, y, behavior),
-    }, this, args, relative, () => true);
-  };
   // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
   function __tbReportVisualViewportChanges() {
     const slot = __tbVisualViewportSlots.get(__tbVisualViewport);
