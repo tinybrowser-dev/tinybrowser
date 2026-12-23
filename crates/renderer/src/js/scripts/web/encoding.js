@@ -1,10 +1,16 @@
-const __tbBlobData = host.slots('tinybrowser.blob.data');
-const __tbFileData = host.slots('tinybrowser.file.data');
-const __tbFileListData = host.slots('tinybrowser.filelist.data');
-const __tbReaderData = host.slots('tinybrowser.filereader.data');
-const __tbProgressData = host.slots('tinybrowser.progress.data');
+import {
+  __tbBrand, __tbIDLBufferLength, __tbIDLBufferSource, __tbIDLDataViewBuffer, __tbIDLFromCharCode,
+  __tbIDLResizable, __tbIDLString, __tbIDLTypedArrayBuffer, __tbIDLTypedArrayByteLength,
+  __tbIDLTypedArrayByteOffset, __tbIDLTypedArrayLength, __tbIDLTypedArrayTag, __tbInstallInterface,
+} from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, Number, Object, RangeError, String, Symbol, TypeError, __tbApply, __tbArray,
+  __tbBytesCopy, __tbGetOwnPropertyDescriptor, __tbIsArrayBufferView, __tbPrivateArray,
+  __tbStringToLowerCase, __tbUint8Array,
+} from '../primordials.js';
+
 const __tbDecoderData = host.slots('tinybrowser.textdecoder.data');
-const __tbToLatin1 = bytes => {
+export const __tbToLatin1 = bytes => {
   // https://tc39.es/ecma262/#sec-apply
   const parts = __tbPrivateArray();
   for (let start = 0; start < bytes.length; start += 4096) {
@@ -16,7 +22,7 @@ const __tbBufferDetached = __tbGetOwnPropertyDescriptor(ArrayBuffer.prototype, '
 const __tbDataViewByteOffset = __tbGetOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
 const __tbDataViewByteLength = __tbGetOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
 // https://webidl.spec.whatwg.org/#es-buffer-source-types
-const __tbIsArrayBuffer = value => {
+export const __tbIsArrayBuffer = value => {
   try {
     __tbApply(__tbIDLBufferLength, value, []);
     return true;
@@ -24,8 +30,8 @@ const __tbIsArrayBuffer = value => {
     return false;
   }
 };
-const __tbIsBufferSource = value => __tbIsArrayBufferView(value) || __tbIsArrayBuffer(value);
-const __tbBufferSource = value => {
+export const __tbIsBufferSource = value => __tbIsArrayBufferView(value) || __tbIsArrayBuffer(value);
+export const __tbBufferSource = value => {
   if (__tbIsArrayBufferView(value)) return __tbIDLBufferSource(value, false);
   __tbApply(__tbIDLBufferLength, value, []);
   if (__tbApply(__tbIDLResizable, value, [])) {
@@ -34,7 +40,7 @@ const __tbBufferSource = value => {
   return value;
 };
 // https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy
-const __tbBufferSourceBytes = source => {
+export const __tbBufferSourceBytes = source => {
   let buffer = source;
   let read;
   if (__tbIsArrayBufferView(source)) {
@@ -50,19 +56,19 @@ const __tbBufferSourceBytes = source => {
     buffer, __tbApply(read[0], source, []), __tbApply(read[1], source, []),
   ));
 };
-const __tbUtf8Encode = value => host.__tbUtf8Encode(__tbIDLString(value));
-const __tbEncoding = label => {
+export const __tbUtf8Encode = value => host.__tbUtf8Encode(__tbIDLString(value));
+export const __tbEncoding = label => {
   const name = host.__tbEncodingName(String(label));
   return name === null || name === undefined
     ? null
     : String(__tbApply(__tbStringToLowerCase, name, []));
 };
-const __tbDecodeBytes = (bytes, encoding, fatal, ignoreBOM) =>
+export const __tbDecodeBytes = (bytes, encoding, fatal, ignoreBOM) =>
   host.__tbDecode(bytes, encoding, fatal, ignoreBOM);
 // https://w3c.github.io/FileAPI/#convert-line-endings-to-native
-const __tbNativeEndings = value => String(value).replace(/\r\n?|\n/g, '\n');
+export const __tbNativeEndings = value => String(value).replace(/\r\n?|\n/g, '\n');
 // https://webidl.spec.whatwg.org/#Clamp
-const __tbClampRound = value => {
+export const __tbClampRound = value => {
   value = Number(value);
   if (Number.isNaN(value) || value === 0) return 0;
   if (value === Infinity) return Number.MAX_SAFE_INTEGER;
@@ -254,7 +260,7 @@ globalThis.TextEncoderStream = class TextEncoderStream {
 Object.defineProperty(globalThis.TextEncoderStream.prototype, Symbol.toStringTag, { value: 'TextEncoderStream', writable: false, enumerable: false, configurable: true });
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#atob
-const __tbBase64Encode = bytes => host.__tbBase64Encode(__tbToLatin1(bytes));
+export const __tbBase64Encode = bytes => host.__tbBase64Encode(__tbToLatin1(bytes));
 globalThis.btoa = function(input) {
   const encoded = host.__tbBtoa(__tbIDLString(input));
   if (encoded === null || encoded === undefined) {

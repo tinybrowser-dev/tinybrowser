@@ -1,3 +1,7 @@
+import {
+  Array, Boolean, JSON, Map, Object, Promise, Reflect, Set, String, Symbol, TypeError,
+} from '../primordials.js';
+
 // https://w3c.github.io/ServiceWorker/
 
 (function() {

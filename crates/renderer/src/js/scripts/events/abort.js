@@ -1,3 +1,7 @@
+import {
+  Map, Number, Object, Set, TypeError, __tbApply, __tbConstruct, __tbDefineProperty,
+} from '../primordials.js';
+
 (function() {
   const STATE = host.slots('abort-state');
   const DEPENDENTS = new Map();

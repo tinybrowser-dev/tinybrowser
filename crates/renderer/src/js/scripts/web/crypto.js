@@ -1,3 +1,15 @@
+import {
+  __tbBrand, __tbIDLBoolean, __tbIDLDictionary, __tbIDLEnum, __tbIDLResultDictionary,
+  __tbIDLSequence, __tbIDLString, __tbIDLTypedArrayBuffer, __tbIDLTypedArrayByteLength,
+  __tbIDLTypedArrayByteOffset, __tbIDLTypedArraySet, __tbIDLTypedArrayTag, __tbInstallInterface,
+} from '../bindings.js';
+import {
+  Number, Symbol, TypeError, __tbApply, __tbArray, __tbAsciiLower, __tbBytesCopy,
+  __tbDefineProperty, __tbJsonParse, __tbJsonStringify, __tbNumberIsFinite, __tbObjectKeys,
+  __tbSetPrototypeOf, __tbStringSplit, __tbUint8Array,
+} from '../primordials.js';
+import { __tbBufferSource, __tbBufferSourceBytes, __tbIsBufferSource } from './encoding.js';
+
 // https://w3c.github.io/webcrypto/#Crypto-interface
 {
   const Exception = DOMException;

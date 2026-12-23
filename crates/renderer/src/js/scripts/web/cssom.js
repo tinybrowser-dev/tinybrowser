@@ -1,3 +1,12 @@
+import { __tbBrand, __tbIDLString } from '../bindings.js';
+import {
+  Boolean, Function, Map, Number, Object, Promise, Proxy, Reflect, Set, String, Symbol, TypeError,
+  WeakMap, __tbApply, __tbArray, __tbArrayFrom, __tbAsciiLower, __tbConstruct, __tbDefineProperty,
+  __tbPrivateMap, __tbPrivateSet, __tbSetPrototypeOf, __tbStringSplit, __tbStringToLowerCase,
+  __tbToDOMString,
+} from '../primordials.js';
+import { __tbCreateDeclaration } from './style_declaration.js';
+
   // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
   const __tbViewportSize = () => host.__tb_viewport_size();
   // https://webidl.spec.whatwg.org/#dfn-replaceable

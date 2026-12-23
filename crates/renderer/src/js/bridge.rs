@@ -75,8 +75,12 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
     let opaque_origin = matches!(world.borrow().doc().origin, url::Origin::Opaque(_));
     bridge.set("__tbOpaqueOrigin", opaque_origin)?;
-    let install: Function = ctx.eval_compiled(&super::shims::BRIDGE_SHIM)?;
-    install.call::<_, ()>((bridge.clone(),))?;
+    let exports = Object::new(ctx.clone())?;
+    exports.set_prototype(None)?;
+    bridge.set("__tb_exports", exports)?;
+    for shim in super::shims::CORE {
+        evaluate_with_host(ctx, &bridge, shim)?;
+    }
     if let Some(slots) = &mut registry.borrow_mut().private_slots {
         slots.realms.insert(ctx.as_raw().as_ptr() as usize);
     }
@@ -196,11 +200,34 @@ pub(crate) fn frame_id(value: f64) -> Option<crate::protocol::FrameId> {
 }
 
 pub(crate) fn evaluate_shim(ctx: &Ctx<'_>, shim: &CompiledScript) -> Result<()> {
+    evaluate_with_host(ctx, &object(ctx)?, shim)
+}
+
+pub(crate) fn evaluate_shims(ctx: &Ctx<'_>, shims: &[&CompiledScript]) -> Result<()> {
+    let host = object(ctx)?;
+    for shim in shims {
+        evaluate_with_host(ctx, &host, shim)?;
+    }
+    Ok(())
+}
+
+fn evaluate_with_host<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    shim: &CompiledScript,
+) -> Result<()> {
+    let exports: Object = host.get("__tb_exports")?;
     let initializer: Function = ctx.eval_compiled(shim)?;
-    initializer.call((object(ctx)?,))
+    initializer.call((host.clone(), exports))
 }
 
 pub(crate) const ENGINE_FILENAME: &str = env!("TINYBROWSER_ENGINE_FILENAME");
+
+pub(crate) fn is_engine_script(filename: &str) -> bool {
+    filename
+        .strip_prefix(ENGINE_FILENAME)
+        .is_some_and(|module| module.is_empty() || module.starts_with('/'))
+}
 
 pub(crate) fn evaluate_page(ctx: Ctx<'_>, source: String) -> Result<Value<'_>> {
     let mut options = EvalOptions::default();

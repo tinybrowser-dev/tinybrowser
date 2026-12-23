@@ -1,9 +1,9 @@
-fetch.js
 encoding.js
 webassembly.js
 streams.js
 compression.js
 file.js
+fetch.js
 offscreen_canvas.js
 xhr.js
 navigator.js

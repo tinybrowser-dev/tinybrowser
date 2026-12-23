@@ -1,3 +1,7 @@
+import {
+  Boolean, Number, Object, Set, String, Symbol, TypeError, __tbPrivateMap,
+} from '../primordials.js';
+
 // https://html.spec.whatwg.org/multipage/canvas.html#the-offscreencanvas-interface
 (function () {
   if (typeof globalThis.OffscreenCanvas === 'function') {

@@ -1,3 +1,10 @@
+import { __tbBrand, __tbIDLString, __tbIDLUnsignedLongLong } from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, Number, Object, Promise, RangeError, Symbol, TypeError, Uint8Array,
+  __tbApply, __tbArray, __tbDefineProperty, __tbGetOwnPropertyDescriptor, __tbGetOwnPropertyNames,
+  __tbIsArray, __tbIsArrayBufferView, __tbObjectCreate, __tbUint8Array,
+} from '../primordials.js';
+
 // https://streams.spec.whatwg.org/#queue-with-sizes
 const __tbEnqueueWithSize = (queue, sizes, chunk, size) => {
   const numeric = Number(size);
@@ -99,7 +106,7 @@ const __tbCallback = (object, name) => {
 };
 
 // https://streams.spec.whatwg.org/#readable-stream-transfer
-const __tbStreamFromPort = port => {
+export const __tbStreamFromPort = port => {
   const pulls = [];
   let controller = null;
   let finished = false;
@@ -155,10 +162,10 @@ const __tbBYOBRequestData = host.slots('tinybrowser.byobrequest.data');
 const __tbWritableData = host.slots('tinybrowser.writable.data');
 const __tbWritableWriterData = host.slots('tinybrowser.writable.writer.data');
 const __tbWritableControllerData = host.slots('tinybrowser.writable.controller.data');
-const __tbTransformData = host.slots('tinybrowser.transformstream.data');
+export const __tbTransformData = host.slots('tinybrowser.transformstream.data');
 const __tbTransformControllerData = host.slots('tinybrowser.transformcontroller.data');
 const __tbReadableAsyncIteratorData = host.slots('tinybrowser.readablestream.asynciterator.data');
-const __tbReadableBrand = value => __tbBrand(value, __tbReadableData);
+export const __tbReadableBrand = value => __tbBrand(value, __tbReadableData);
 const __tbWritableBrand = value => __tbBrand(value, __tbWritableData);
 const __tbTransformBrand = value => __tbBrand(value, __tbTransformData);
 const __tbTransformControllerBrand = value => __tbBrand(value, __tbTransformControllerData);
@@ -186,7 +193,7 @@ const __tbDefineEnumerableMembers = prototype => {
     __tbDefineProperty(prototype, name, descriptor);
   }
 };
-const __tbInstallStreamGlobal = (name, constructor) => {
+export const __tbInstallStreamGlobal = (name, constructor) => {
   // https://webidl.spec.whatwg.org/#es-interfaces
   __tbDefineEnumerableMembers(constructor.prototype);
   __tbDefineProperty(globalThis, name, {
@@ -833,7 +840,7 @@ class ReadableStreamBYOBReader {
   }
 }
 
-class ReadableStream {
+export class ReadableStream {
   constructor(source, strategy) {
     // https://streams.spec.whatwg.org/#readable-stream-initialize
     // https://streams.spec.whatwg.org/#readable-stream-constructor
@@ -1449,8 +1456,8 @@ const __tbReadableFillIntoRequest = (data, request) => {
   }
   request.resolve(__tbStreamResult(request.view.subarray(0, length), false));
 };
-const __tbStreamDisturbed = stream => __tbReadableBrand(stream).disturbed;
-const __tbDrainClosedStream = stream => {
+export const __tbStreamDisturbed = stream => __tbReadableBrand(stream).disturbed;
+export const __tbDrainClosedStream = stream => {
   const data = __tbReadableBrand(stream);
   if (data.state !== 'closed') return null;
   data.disturbed = true;
@@ -2087,7 +2094,7 @@ const __tbTransformPerformTransform = (data, chunk) => {
   });
 };
 
-const __tbTransformControllerEnqueue = (data, chunk) => {
+export const __tbTransformControllerEnqueue = (data, chunk) => {
   // https://streams.spec.whatwg.org/#transform-stream-default-controller-enqueue
   const readableController = data.readableState;
   if (!__tbReadableCanCloseOrEnqueue(readableController)) {
@@ -2125,7 +2132,7 @@ __tbInstallStreamGlobal('TransformStreamDefaultController', TransformStreamDefau
 Object.defineProperty(TransformStreamDefaultController.prototype, Symbol.toStringTag, { value: 'TransformStreamDefaultController', writable: false, enumerable: false, configurable: true });
 const __tbTransformControllerPrototype = TransformStreamDefaultController.prototype;
 
-class TransformStream {
+export class TransformStream {
   constructor(transformer, writableStrategy, readableStrategy) {
     // https://streams.spec.whatwg.org/#transform-stream-constructor
     const transformerObject = transformer === undefined ? {} : Object(transformer);

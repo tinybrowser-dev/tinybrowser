@@ -1,3 +1,13 @@
+import { __tbBrand } from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, Number, Object, String, Symbol, TypeError, __tbArray, __tbArrayFrom,
+  __tbBytesCopy, __tbConstruct, __tbDefineProperty, __tbEventEntry, __tbUint8Array,
+} from '../primordials.js';
+import { __tbUtf8Encode } from './encoding.js';
+import { __tbEventConstructor } from './event_constructors.js';
+import { __tbBlobData } from './file_data.js';
+import { __tbMakeBlob } from './file.js';
+
 // https://websockets.spec.whatwg.org/#the-websocket-interface
 const __tbWebSocketData = host.slots('tinybrowser.websocket.data');
 const __tbWebSocketSockets = Object.create(null);

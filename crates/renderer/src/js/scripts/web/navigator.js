@@ -1,3 +1,14 @@
+import {
+  __tbBrand, __tbIDLUSVString, __tbInstallGlobal, __tbInstallInterface,
+} from '../bindings.js';
+import {
+  ArrayBuffer, Map, Object, Promise, Set, String, Symbol, TypeError, __tbDefineProperty,
+  __tbUint8Array,
+} from '../primordials.js';
+import { __tbEventConstructor } from './event_constructors.js';
+import { __tbExtractBody, __tbQueuePageRequest } from './fetch.js';
+import { ReadableStream } from './streams.js';
+
 // https://html.spec.whatwg.org/multipage/system-state.html#the-navigator-object
 {
   const identity = host.__tbIdentity();

@@ -1,10 +1,13 @@
+event_constructors.js
 timers.js
-fetch.js
+file_data.js
 encoding.js
 webassembly.js
 streams.js
 compression.js
 file.js
+multipart.js
+fetch.js
 form_data.js
 offscreen_canvas.js
 xhr.js

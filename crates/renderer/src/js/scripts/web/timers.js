@@ -1,3 +1,7 @@
+import {
+  Date, Map, Number, Object, String, __tbApply, __tbArray, __tbPrivateArray, __tbSetPrototypeOf,
+} from '../primordials.js';
+
 host.array = __tbPrivateArray;
 host.push = __tbArray.push;
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout — slot 0 stays unused so the first setTimeout handle is 1, matching Chromium and WPT

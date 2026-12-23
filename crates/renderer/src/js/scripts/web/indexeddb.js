@@ -1,3 +1,18 @@
+import { __tbBrand } from '../bindings.js';
+import {
+  Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply, __tbArray,
+  __tbConstruct, __tbDefineProperty, __tbHasOwnProperty, __tbIsArray, __tbIteratorSymbol,
+  __tbJsonParse, __tbJsonStringify, __tbNumberIsFinite, __tbNumberIsNaN, __tbPrivateMap,
+  __tbPrivateSet, __tbRegExpTest, __tbStringSlice, __tbStringSplit, __tbStringStartsWith,
+  __tbUint8Array,
+} from '../primordials.js';
+import { __tbBase64Encode, __tbIsArrayBuffer } from './encoding.js';
+import { __tbEventConstructor, __tbEventTargetConstructor } from './event_constructors.js';
+import {
+  __tbBase64Bytes, __tbDecode, __tbEncode, __tbEventHandler, __tbIsDataView, __tbIsDate,
+  __tbIsTypedArray,
+} from './messaging.js';
+
 // https://w3c.github.io/IndexedDB/
 
 const __tbIdbRequestState = host.slots('tinybrowser.indexeddb.request');

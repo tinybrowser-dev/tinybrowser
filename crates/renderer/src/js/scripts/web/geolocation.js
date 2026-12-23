@@ -1,3 +1,8 @@
+import { __tbBrand } from '../bindings.js';
+import {
+  Boolean, Date, Map, Number, Object, Set, Symbol, TypeError, __tbApply, __tbDefineProperty,
+} from '../primordials.js';
+
 // https://w3c.github.io/geolocation/
 {
   const navigatorObject = globalThis.navigator;

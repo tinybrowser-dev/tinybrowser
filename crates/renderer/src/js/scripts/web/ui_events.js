@@ -1,3 +1,10 @@
+import { __tbBrand, __tbIDLRestrictedDouble, __tbIDLSequence, __tbIsWindow } from '../bindings.js';
+import {
+  Boolean, Number, Object, Symbol, TypeError, __tbArray, __tbConstruct, __tbDefineProperty,
+  __tbEventEntry, __tbNumberCtor, __tbStringCtor,
+} from '../primordials.js';
+import { __tbEventConstructor } from './event_constructors.js';
+
 const __tbUIEventData = host.slots('tinybrowser.uievent.data');
 const __tbFreshUIEvent = () => ({ view: null, detail: 0, which: 0 });
 // https://webidl.spec.whatwg.org/#es-unsigned-long

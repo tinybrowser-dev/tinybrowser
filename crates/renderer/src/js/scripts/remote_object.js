@@ -1,3 +1,13 @@
+import {
+  ArrayBuffer, Date, Error, Map, Number, Object, Promise, RegExp, Set, String, WeakMap, WeakSet,
+  __tbApply, __tbDefineProperty, __tbFreeze, __tbGetOwnPropertyDescriptor, __tbGetOwnPropertyNames,
+  __tbGetOwnPropertySymbols, __tbGetPrototypeOf, __tbIsArray, __tbIsArrayBufferView,
+  __tbJsonStringify, __tbMapConstructor, __tbMapEntries, __tbMapGet, __tbMapNext, __tbMapSet,
+  __tbNumberCtor, __tbNumberIsFinite, __tbNumberIsNaN, __tbObjectCreate, __tbObjectKeys,
+  __tbRegExpTest, __tbSetAdd, __tbSetConstructor, __tbSetHas, __tbSetPrototypeOf, __tbStringCtor,
+  __tbStringSlice, __tbStringToLowerCase, __tbSymbolToString,
+} from './primordials.js';
+
 host.__tb_getOwnPropertyNames = __tbGetOwnPropertyNames;
 host.__tb_getOwnPropertySymbols = __tbGetOwnPropertySymbols;
 host.__tb_getOwnPropertyDescriptor = __tbGetOwnPropertyDescriptor;

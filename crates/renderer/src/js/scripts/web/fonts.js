@@ -1,3 +1,10 @@
+import { __tbBrand, __tbIDLTypedArrayTag } from '../bindings.js';
+import {
+  ArrayBuffer, Map, Object, Promise, Symbol, TypeError, Uint8Array, WeakMap, __tbApply, __tbArray,
+  __tbArrayFrom, __tbConstruct, __tbDefineProperty, __tbIteratorSymbol, __tbNumberCtor,
+  __tbStringCtor, __tbStringSplit, __tbStringToLowerCase, __tbStringTrim,
+} from '../primordials.js';
+
 // https://drafts.csswg.org/css-font-loading/#fontfaceset
 const __tbFontFaceSlots = new WeakMap();
 const __tbFontSetSlots = new WeakMap();

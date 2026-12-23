@@ -1,3 +1,10 @@
+import {
+  __tbBrand, __tbIDLBoolean, __tbIDLDictionary, __tbIDLResultDictionary, __tbIDLUSVString,
+} from '../bindings.js';
+import {
+  RegExp, Symbol, TypeError, __tbApply, __tbArray, __tbDefineProperty,
+} from '../primordials.js';
+
 // https://urlpattern.spec.whatwg.org/#urlpattern-class
 {
   const componentNames = [

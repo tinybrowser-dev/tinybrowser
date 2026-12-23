@@ -1,3 +1,18 @@
+import { __tbBrand, __tbIDLString } from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply,
+  __tbArray, __tbAsciiLower, __tbBytesCopy, __tbDefineProperty, __tbFreeze, __tbObjectCreate,
+  __tbPrivateMap, __tbStringCtor, __tbToDOMString, __tbUint8Array,
+} from '../primordials.js';
+import {
+  __tbBase64Encode, __tbClampRound, __tbDecodeBytes, __tbEncoding, __tbNativeEndings, __tbToLatin1,
+  __tbUtf8Encode,
+} from './encoding.js';
+import {
+  __tbBlobData, __tbFileData, __tbFileListData, __tbProgressData, __tbReaderData,
+} from './file_data.js';
+import { ReadableStream } from './streams.js';
+
 // https://xhr.spec.whatwg.org/#interface-progressevent
 globalThis.ProgressEvent = class ProgressEvent extends Event {
   constructor(type, init) {
@@ -163,7 +178,7 @@ globalThis.Blob = class Blob {
 Object.defineProperty(globalThis.Blob.prototype, Symbol.toStringTag, { value: 'Blob', writable: false, enumerable: false, configurable: true });
 // https://fetch.spec.whatwg.org/#dom-body-blob
 const __tbBlobPrototype = globalThis.Blob.prototype;
-const __tbMakeBlob = (bytes, type) => {
+export const __tbMakeBlob = (bytes, type) => {
   const blob = Object.create(__tbBlobPrototype);
   __tbBlobData.set(blob, { bytes, type });
   return blob;

@@ -1,3 +1,18 @@
+import { __tbBrand, __tbIDLString } from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, Date, JSON, Number, Object, String, Symbol, __tbApply, __tbArray,
+  __tbBytesCopy, __tbStringEndsWith, __tbStringSplit, __tbStringToLowerCase, __tbStringTrim,
+  __tbUint8Array,
+} from '../primordials.js';
+import { __tbDecodeBytes, __tbUtf8Encode } from './encoding.js';
+import {
+  __tbByteString, __tbCancelPageRequest, __tbHeadersAppendRaw, __tbHeadersConstructor,
+  __tbHeadersGet, __tbHeadersList, __tbHeadersLookupRaw, __tbIsHeaderName, __tbIsHeaderValue,
+  __tbLookupObjectUrl, __tbQueuePageRequest,
+} from './fetch.js';
+import { __tbBlobData } from './file_data.js';
+import { __tbMakeBlob } from './file.js';
+
 // https://xhr.spec.whatwg.org/#the-xmlhttprequest-interface
 const __tbXhrData = host.slots('tinybrowser.xhr');
 const __tbXhrResetDocument = (data, value) => { data.responseDocument = value; };

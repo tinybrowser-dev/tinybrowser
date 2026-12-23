@@ -1,36 +1,56 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rquickjs::{CatchResultExt, Context, Runtime, context::EvalOptions};
 
-const SINGLES: &[(&str, &str)] = &[
-    ("intl", "src/js/scripts/intl.js"),
-    ("chrome_api", "src/js/scripts/chrome.js"),
-    ("brands", "src/js/scripts/brands.js"),
-    ("collections", "src/js/scripts/collections.js"),
-    (
-        "dom_parser_ctor",
-        "src/js/scripts/parsing/dom_parser_ctor.js",
-    ),
-    (
-        "event_target_ctor",
-        "src/js/scripts/events/event_target_ctor.js",
-    ),
-    ("abort", "src/js/scripts/events/abort.js"),
-    ("event_ctor", "src/js/scripts/events/event_ctor.js"),
-    ("custom_event", "src/js/scripts/events/custom_event.js"),
-    (
-        "security_policy_violation_event",
-        "src/js/scripts/events/security_policy_violation_event.js",
-    ),
+const CORE: &[&str] = &["primordials.js", "remote_object.js", "bindings.js"];
+
+const STANDALONE: &[&str] = &[
+    "brands.js",
+    "chrome.js",
+    "collections.js",
+    "events/abort.js",
+    "events/custom_event.js",
+    "events/event_ctor.js",
+    "events/event_target_ctor.js",
+    "events/security_policy_violation_event.js",
+    "intl.js",
+    "parsing/dom_parser_ctor.js",
+];
+
+struct Bundle {
+    name: &'static str,
+    order: &'static str,
+    extends: Option<&'static str>,
+}
+
+const BUNDLES: &[Bundle] = &[
+    Bundle {
+        name: "WINDOW",
+        order: "web/order.txt",
+        extends: None,
+    },
+    Bundle {
+        name: "WORKER",
+        order: "web/worker_order.txt",
+        extends: None,
+    },
+    Bundle {
+        name: "ISOLATED_CORE",
+        order: "web/isolated_core_order.txt",
+        extends: None,
+    },
+    Bundle {
+        name: "ISOLATED_EXTRA",
+        order: "web/isolated_extra_order.txt",
+        extends: Some("ISOLATED_CORE"),
+    },
 ];
 
 const ENGINE_FILENAME: &str = "tinybrowser-shim";
-
-const WEB_PREFIX: &str = "(function(){";
-const WEB_SUFFIX: &str = "})();";
 
 fn main() {
     let mut contracts = generate_bindings();
@@ -44,88 +64,149 @@ fn main() {
     let icu = fs::read(&postcard).expect("read ICU data");
     fs::write(out.join("intl_data.br"), compress(&icu)).expect("write ICU data");
 
-    let script = |name: &str| {
-        let path = root.join("src/js/scripts").join(name);
+    compile_modules(&root.join("src/js/scripts"), &out, &mut contracts);
+}
+
+fn compile_modules(scripts: &Path, out: &Path, contracts: &mut Contracts) {
+    let read = |name: &str| {
+        let path = scripts.join(name);
         println!("cargo:rerun-if-changed={}", path.display());
         fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
     };
-    let primordials = script("primordials.js");
-    let bindings = script("bindings.js");
-    let remote_object = script("remote_object.js");
+    let orders: Vec<Vec<String>> = BUNDLES
+        .iter()
+        .map(|bundle| module_order(&read(bundle.order), bundle.order))
+        .collect();
+    let names: BTreeSet<&str> = CORE
+        .iter()
+        .chain(STANDALONE)
+        .copied()
+        .chain(orders.iter().flatten().map(String::as_str))
+        .collect();
+    let sources: Vec<(&str, String)> = names.iter().map(|name| (*name, read(name))).collect();
+    let modules = contracts.javascript(&sources);
 
-    let mut sources: Vec<(&str, String)> = Vec::new();
-
-    for (name, order) in [
-        ("web_bundle", "order.txt"),
-        ("worker_bundle", "worker_order.txt"),
-        ("isolated_core_bundle", "isolated_core_order.txt"),
-        ("isolated_extra_bundle", "isolated_extra_order.txt"),
-    ] {
-        let order_path = root.join("src/js/scripts/web").join(order);
-        println!("cargo:rerun-if-changed={}", order_path.display());
-        let mut bundle = WEB_PREFIX.to_owned();
-        let mut seen = HashSet::new();
-        let order =
-            fs::read_to_string(&order_path).unwrap_or_else(|err| panic!("read {order}: {err}"));
-        for file in order.lines() {
-            let file = file.trim();
-            if file.is_empty() || file.starts_with('#') {
-                continue;
-            }
-            assert!(
-                file.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
-                "{order} entry {file:?} must be a plain file name"
-            );
-            assert!(
-                seen.insert(file.to_owned()),
-                "duplicate {order} entry {file}"
-            );
-            let rel = format!("src/js/scripts/web/{file}");
-            println!("cargo:rerun-if-changed={}", root.join(&rel).display());
-            bundle.push_str(
-                &fs::read_to_string(root.join(&rel))
-                    .unwrap_or_else(|err| panic!("read web shim {rel}: {err}")),
-            );
+    let core: Vec<&str> = CORE.to_vec();
+    check_imports(&modules, &core);
+    for name in STANDALONE {
+        check_imports(&modules, &[&core[..], &[name]].concat());
+    }
+    for (bundle, order) in BUNDLES.iter().zip(&orders) {
+        let mut loaded = core.clone();
+        if let Some(base) = bundle.extends {
+            let base = BUNDLES
+                .iter()
+                .position(|candidate| candidate.name == base)
+                .unwrap_or_else(|| panic!("{} extends unknown bundle {base}", bundle.name));
+            loaded.extend(orders[base].iter().map(String::as_str));
         }
-        assert!(
-            !seen.is_empty(),
-            "{order} lists no shims; refusing to ship an empty bundle"
-        );
-        bundle.push_str(WEB_SUFFIX);
-        let bundle = if name == "web_bundle" {
-            contracts.javascript(name, &bundle)
-        } else {
-            let mut worker = Contracts {
-                idl: contracts.idl.clone(),
-                providers: HashSet::new(),
-            };
-            worker.javascript(name, &bundle)
-        };
-        sources.push((name, bundle));
+        loaded.extend(order.iter().map(String::as_str));
+        check_imports(&modules, &loaded);
     }
 
-    for (name, input) in SINGLES {
-        println!("cargo:rerun-if-changed={}", root.join(input).display());
-        let text = fs::read_to_string(root.join(input))
-            .unwrap_or_else(|err| panic!("read shim {input}: {err}"));
-        sources.push((name, contracts.javascript(input, &text)));
+    write_bytecode(out, &modules);
+    let mut statics = String::from("shims! {\n");
+    for name in modules.keys() {
+        writeln!(
+            statics,
+            "    {} = \"{}\";",
+            static_name(name),
+            bytecode_name(name)
+        )
+        .expect("write shim static");
     }
-
-    let mut wrapped = vec![(
-        "bridge",
-        format!("(function(host) {{ 'use strict';\n{primordials}\n{remote_object}\n}})"),
-    )];
-    for (name, source) in sources {
-        wrapped.push((
-            name,
-            format!("(function(host) {{ 'use strict';\n{primordials}\n{bindings}\n{source}\n}})"),
-        ));
+    statics.push_str("}\n");
+    let lists = BUNDLES
+        .iter()
+        .zip(&orders)
+        .map(|(bundle, order)| (bundle.name, order.iter().map(String::as_str).collect()))
+        .chain([("CORE", core)]);
+    for (list, members) in lists {
+        let members: Vec<String> = members
+            .into_iter()
+            .map(|name: &str| format!("&{}", static_name(name)))
+            .collect();
+        writeln!(
+            statics,
+            "pub(super) static {list}: &[&CompiledScript] = &[{}];",
+            members.join(", ")
+        )
+        .expect("write shim list");
     }
-    write_bytecode(&out, &wrapped);
+    fs::write(out.join("shims.rs"), statics).expect("write shim statics");
 }
 
-fn write_bytecode(out: &Path, shims: &[(&str, String)]) {
+fn module_order(text: &str, order: &str) -> Vec<String> {
+    let mut modules = Vec::new();
+    for file in text.lines().map(str::trim) {
+        if file.is_empty() || file.starts_with('#') {
+            continue;
+        }
+        let module = format!("web/{file}");
+        assert!(!modules.contains(&module), "duplicate {order} entry {file}");
+        modules.push(module);
+    }
+    assert!(!modules.is_empty(), "{order} lists no modules");
+    modules
+}
+
+// https://tc39.es/ecma262/#sec-moduledeclarationlinking
+fn check_imports(modules: &BTreeMap<&str, webidl_bindgen::Javascript>, loaded: &[&str]) {
+    let mut available: HashMap<&str, &str> = HashMap::new();
+    for name in loaded {
+        let module = &modules[name];
+        let directory = name.rsplit_once('/').map_or("", |(directory, _)| directory);
+        for import in &module.imports {
+            let provider = resolve(directory, &import.module);
+            for imported in &import.names {
+                assert_eq!(
+                    available.get(imported.as_str()).copied(),
+                    Some(provider.as_str()),
+                    "{name} imports {imported} from {provider}, which no earlier module of its bundle exports"
+                );
+            }
+        }
+        for helper in &module.idl_helpers {
+            assert!(
+                available.contains_key(helper.as_str()),
+                "the IDL bindings of {name} call {helper}, which bindings.js does not export"
+            );
+        }
+        for export in &module.exports {
+            if let Some(other) = available.insert(export, name) {
+                panic!("{name} and {other} both export {export}");
+            }
+        }
+    }
+}
+
+fn resolve(directory: &str, specifier: &str) -> String {
+    if let Some(name) = specifier.strip_prefix("../") {
+        let parent = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+        return resolve(parent, &format!("./{name}"));
+    }
+    let name = specifier
+        .strip_prefix("./")
+        .unwrap_or_else(|| panic!("module specifier {specifier} must be relative"));
+    if directory.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
+fn static_name(module: &str) -> String {
+    module
+        .trim_end_matches(".js")
+        .replace('/', "_")
+        .to_ascii_uppercase()
+}
+
+fn bytecode_name(module: &str) -> String {
+    module.replace('/', "_").replace(".js", ".qbc")
+}
+
+fn write_bytecode(out: &Path, modules: &BTreeMap<&str, webidl_bindgen::Javascript>) {
     let host_endian = if 1_u16.to_ne_bytes()[0] == 1 {
         "little"
     } else {
@@ -140,14 +221,18 @@ fn write_bytecode(out: &Path, shims: &[(&str, String)]) {
     let runtime = Runtime::new().expect("create the QuickJS runtime");
     let context = Context::full(&runtime).expect("create the QuickJS context");
     context.with(|ctx| {
-        for (name, source) in shims {
+        for (name, module) in modules {
             let mut options = EvalOptions::default();
-            options.filename = Some(ENGINE_FILENAME.to_owned());
+            options.filename = Some(format!("{ENGINE_FILENAME}/{name}"));
+            let source = format!(
+                "(function(host, exports) {{ 'use strict'; {}\n}})",
+                module.source
+            );
             let script = ctx
-                .compile_script(source.as_str(), options)
+                .compile_script(source, options)
                 .catch(&ctx)
-                .unwrap_or_else(|err| panic!("compile shim {name}: {err}"));
-            fs::write(out.join(name).with_extension("qbc"), script.as_bytes())
+                .unwrap_or_else(|err| panic!("compile {name}: {err}"));
+            fs::write(out.join(bytecode_name(name)), script.as_bytes())
                 .expect("write shim bytecode");
         }
     });
@@ -175,22 +260,32 @@ struct Contracts {
 }
 
 impl Contracts {
-    fn javascript(&mut self, name: &str, text: &str) -> String {
+    fn javascript<'name>(
+        &mut self,
+        sources: &[(&'name str, String)],
+    ) -> BTreeMap<&'name str, webidl_bindgen::Javascript> {
         let idl: Vec<_> = self
             .idl
             .iter()
             .map(|(name, text)| webidl_bindgen::Source { name, text })
             .collect();
-        let binding =
-            webidl_bindgen::compile_javascript(&idl, &webidl_bindgen::Source { name, text })
-                .unwrap_or_else(|error| panic!("JS IDL contracts: {error}"));
-        for interface in binding.interfaces {
+        let modules: Vec<_> = sources
+            .iter()
+            .map(|(name, text)| webidl_bindgen::Source { name, text })
+            .collect();
+        let compiled = webidl_bindgen::compile_javascript(&idl, &modules)
+            .unwrap_or_else(|error| panic!("JS modules: {error}"));
+        for interface in compiled.iter().flat_map(|module| &module.interfaces) {
             assert!(
                 self.providers.insert(interface.clone()),
                 "conflicting binding implementations of {interface}"
             );
         }
-        binding.source
+        sources
+            .iter()
+            .map(|(name, _)| *name)
+            .zip(compiled)
+            .collect()
     }
 }
 

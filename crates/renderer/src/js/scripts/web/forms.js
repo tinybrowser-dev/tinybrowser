@@ -1,3 +1,10 @@
+import { __tbIDLUSVString } from '../bindings.js';
+import {
+  Array, Boolean, Date, Number, Object, Proxy, Reflect, RegExp, Set, String, Symbol, TypeError,
+  WeakMap, __tbArray, __tbAsciiLower, __tbPrivateArray, __tbToDOMString, __tbUint8Array,
+} from '../primordials.js';
+import { __tbMultipartFormData } from './multipart.js';
+
 (function() {
   // https://infra.spec.whatwg.org/#rules-for-parsing-non-negative-integers
   const parseNonNegative = value => host.__tbParseNonNegativeInteger(String(value));

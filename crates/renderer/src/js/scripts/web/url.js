@@ -1,3 +1,10 @@
+import { __tbBrand, __tbIDLUSVString } from '../bindings.js';
+import {
+  Object, RangeError, String, Symbol, TypeError, __tbApply, __tbArray, __tbArrayFrom,
+  __tbObjectKeys, __tbStringSlice,
+} from '../primordials.js';
+import { __tbBlobData } from './file_data.js';
+
 const __tbUrlSlots = host.slots('URL');
 const __tbParamsSlots = host.slots('URLSearchParams');
 const __tbUrlState = value => __tbBrand(value, __tbUrlSlots);

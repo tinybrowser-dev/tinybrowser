@@ -1,3 +1,7 @@
+import {
+  Number, Object, String, TypeError, __tbApply, __tbSetPrototypeOf,
+} from '../primordials.js';
+
 (function() {
   const SLOT = host.slots('tb-security-policy-violation-event');
 

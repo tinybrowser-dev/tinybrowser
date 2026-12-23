@@ -1,3 +1,5 @@
+import { Object, TypeError, __tbApply, __tbSetPrototypeOf } from '../primordials.js';
+
 (function() {
   const TB_DETAIL = host.slots('tb-custom-event-detail');
   function CustomEvent(_type) {

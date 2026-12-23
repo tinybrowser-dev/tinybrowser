@@ -1,3 +1,9 @@
+import { __tbBrand } from '../bindings.js';
+import {
+  Number, Promise, String, Symbol, TypeError, __tbArray, __tbDefineProperty, __tbFreeze,
+  __tbIteratorSymbol, __tbObjectCreate,
+} from '../primordials.js';
+
 // https://w3c.github.io/hr-time/#the-performance-interface
 // https://w3c.github.io/performance-timeline/
 // https://w3c.github.io/user-timing/

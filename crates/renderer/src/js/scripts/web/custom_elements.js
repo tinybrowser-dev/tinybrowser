@@ -1,3 +1,9 @@
+import {
+  Array, Boolean, Map, Object, Promise, Reflect, Set, String, Symbol, TypeError, __tbApply,
+  __tbDefineProperty, __tbGetOwnPropertyDescriptor, __tbObjectCreate, __tbPrivateMap,
+  __tbPrivateSet, __tbRegExpTest, __tbSetPrototypeOf, __tbStringIncludes, __tbStringToLowerCase,
+} from '../primordials.js';
+
 // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-elements-core-concepts
 {
   const definitions = new __tbPrivateMap();

@@ -1,3 +1,6 @@
+import { __tbBrand } from '../bindings.js';
+import { Number, Object, Set, Symbol, TypeError } from '../primordials.js';
+
 // https://dom.spec.whatwg.org/#traversal
 {
   const FILTER_ACCEPT = 1;

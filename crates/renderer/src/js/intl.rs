@@ -156,7 +156,7 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     install_list_function(&globals)?;
     install_segmenter_function(&globals)?;
     install_time_zone_functions(&globals, zone)?;
-    super::bridge::evaluate_shim(ctx, &super::shims::INTL_SHIM)
+    super::bridge::evaluate_shim(ctx, &super::shims::INTL)
 }
 
 fn install_locale_functions(globals: &Object<'_>) -> Result<()> {

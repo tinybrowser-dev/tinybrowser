@@ -1,3 +1,6 @@
+import { __tbBrand, __tbIDLString, __tbIDLUSVString } from '../bindings.js';
+import { Map, Object, Set, Symbol, TypeError, WeakMap } from '../primordials.js';
+
 {
   const SVG_NS = 'http://www.w3.org/2000/svg';
 

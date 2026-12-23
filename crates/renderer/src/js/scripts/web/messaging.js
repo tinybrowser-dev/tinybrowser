@@ -1,3 +1,17 @@
+import { __tbBrand, __tbCheckWindowReceiver, __tbWindowData } from '../bindings.js';
+import {
+  Array, ArrayBuffer, Boolean, Date, Error, JSON, Map, Number, Object, Promise, Proxy, Reflect,
+  RegExp, Set, String, Symbol, TypeError, Uint8Array, WeakMap, WeakSet, __tbApply, __tbArray,
+  __tbArrayFrom, __tbConstruct, __tbDefineProperty, __tbEventEntry, __tbFreeze, __tbGetPrototypeOf,
+  __tbHasOwnProperty, __tbIsArray, __tbIsArrayBufferView, __tbJsonParse, __tbJsonStringify,
+  __tbObjectCreate, __tbObjectPrototype, __tbOwnKeys, __tbPrivateArray, __tbPrivateMap,
+  __tbPrivateSet, __tbSetPrototypeOf, __tbStringCtor, __tbUint8Array,
+} from '../primordials.js';
+import { __tbBase64Encode, __tbIsArrayBuffer } from './encoding.js';
+import { __tbEventConstructor, __tbEventTargetConstructor } from './event_constructors.js';
+import { __tbBlobData, __tbFileData, __tbFileListData } from './file_data.js';
+import { __tbStreamFromPort } from './streams.js';
+
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messageevent
 const __tbMessageEventData = host.slots('tinybrowser.messageevent.data');
 const __tbFreshMessageEvent = () => ({
@@ -144,7 +158,7 @@ host.__tbFlushFrameSets = function(frame) {
 };
 
 const __tbCloneFailure = () => new globalThis.DOMException('The object could not be cloned.', 'DataCloneError');
-const __tbBase64Bytes = text => {
+export const __tbBase64Bytes = text => {
   const binary = globalThis.atob(text);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
@@ -153,13 +167,13 @@ const __tbBase64Bytes = text => {
 const __tbProbe = (read, value) => {
   try { read(value); return true; } catch (error) { return false; }
 };
-const __tbIsDate = value => __tbProbe(candidate => Date.prototype.getTime.call(candidate), value);
+export const __tbIsDate = value => __tbProbe(candidate => Date.prototype.getTime.call(candidate), value);
 const __tbIsRegExp = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(candidate), value);
 const __tbIsMap = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(candidate), value);
 const __tbIsSet = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(Set.prototype, 'size').get.call(candidate), value);
-const __tbIsDataView = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get.call(candidate), value);
+export const __tbIsDataView = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get.call(candidate), value);
 const __tbTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
-const __tbIsTypedArray = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'length').get.call(candidate), value);
+export const __tbIsTypedArray = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'length').get.call(candidate), value);
 const __tbIsBoxedBoolean = value => __tbProbe(candidate => Boolean.prototype.valueOf.call(candidate), value);
 const __tbIsBoxedNumber = value => __tbProbe(candidate => Number.prototype.valueOf.call(candidate), value);
 const __tbIsBoxedString = value => __tbProbe(candidate => String.prototype.valueOf.call(candidate), value);
@@ -259,7 +273,7 @@ const __tbTransferList = transfer => {
 };
 
 // https://webidl.spec.whatwg.org/#dfn-overload-resolution-algorithm
-const __tbPostMessageTransfer = transfer => {
+export const __tbPostMessageTransfer = transfer => {
   if (transfer !== null && typeof transfer === 'object'
       && typeof transfer[Symbol.iterator] === 'function') {
     return transfer;
@@ -313,7 +327,7 @@ const __tbStartStreamTransfer = (stream, port) => {
 };
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer
-const __tbEncode = (value, transfer, sourcePort) => {
+export const __tbEncode = (value, transfer, sourcePort) => {
   host.__tbBeginSharedSerialization();
   let encoded;
   try {
@@ -655,7 +669,7 @@ const __tbSerialize = (value, transfer, sourcePort) => {
   return { __proto__: null, payload: __tbPayloadVersion + __tbJsonStringify({ __proto__: null, root, nodes }), ports };
 };
 
-const __tbDecode = (payload, ports, local) => {
+export const __tbDecode = (payload, ports, local) => {
   const text = String(payload);
   if (text.indexOf(__tbPayloadVersion) !== 0) throw new Error('structured clone payload mismatch');
   const wire = __tbJsonParse(text.slice(__tbPayloadVersion.length));
@@ -873,7 +887,7 @@ globalThis.structuredClone = function(value, options) {
 const __tbPorts = Object.create(null);
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#disentangle
-const __tbMaterializePorts = ids => {
+export const __tbMaterializePorts = ids => {
   const ports = { __proto__: null };
   const closes = __tbPrivateArray();
   for (let index = 0; index < ids.length; index++) {
@@ -885,7 +899,7 @@ const __tbMaterializePorts = ids => {
   }
    return { __proto__: null, ports, closes };
 };
-const __tbFirePortCloses = ids => {
+export const __tbFirePortCloses = ids => {
   for (let index = 0; index < ids.length; index++) {
     const id = ids[index];
     const port = __tbPortLookup(id);
@@ -896,7 +910,7 @@ const __tbFirePortCloses = ids => {
     host.__tbDispatchTargetTrusted(port, new __tbEventConstructor('close'));
   }
 };
-const __tbDiscardPorts = ids => {
+export const __tbDiscardPorts = ids => {
   for (let index = 0; index < ids.length; index++) {
     const id = ids[index];
     const port = __tbPortLookup(id);
@@ -905,7 +919,7 @@ const __tbDiscardPorts = ids => {
     host.__tbPortClose(id);
   }
 };
-const __tbMaterializePort = id => {
+export const __tbMaterializePort = id => {
   if (__tbPorts[id] !== undefined) return __tbPorts[id];
   const port = __tbConstruct(__tbEventTargetConstructor, [], __tbMessagePortConstructor);
   __tbPortData.set(port, { id: id, closed: false, onmessage: null, onclose: null });
@@ -913,7 +927,7 @@ const __tbMaterializePort = id => {
   return port;
 };
 // https://webidl.spec.whatwg.org/#idl-event-handler
-const __tbEventHandler = value => {
+export const __tbEventHandler = value => {
   if (value === null || value === undefined) return null;
   if (typeof value === 'function') return value;
   if (typeof value === 'object' && typeof value.handleEvent === 'function') return value;

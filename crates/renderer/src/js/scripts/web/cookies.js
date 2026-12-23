@@ -1,3 +1,7 @@
+import {
+  Array, Boolean, JSON, Map, Number, Object, Promise, Symbol, TypeError,
+} from '../primordials.js';
+
 // https://cookiestore.spec.whatwg.org/#cookie-store-interface
 (function() {
   'use strict';

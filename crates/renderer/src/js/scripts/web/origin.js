@@ -1,3 +1,5 @@
+import { Object, Symbol, TypeError } from '../primordials.js';
+
 // https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
 {
   const slots = host.slots('Origin');

@@ -1,3 +1,7 @@
+import {
+  Array, Boolean, Date, Function, Number, Object, RangeError, RegExp, String, Symbol, TypeError,
+} from './primordials.js';
+
 (function() {
   const nativeCanonicalLocale = host.__tbIntlCanonicalLocale;
   const nativeResolveLocale = host.__tbIntlResolveLocale;

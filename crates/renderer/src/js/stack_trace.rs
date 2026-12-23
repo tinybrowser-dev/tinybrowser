@@ -51,7 +51,7 @@ pub(super) fn call_frames(
         let Some(frame) = parse_frame(line) else {
             continue;
         };
-        if frame.file == crate::js::bridge::ENGINE_FILENAME {
+        if crate::js::bridge::is_engine_script(frame.file) {
             continue;
         }
         let (url, base_line) = match frame.file.rfind("#inline-script-") {

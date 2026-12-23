@@ -1,3 +1,8 @@
+import {
+  Array, Number, Object, Set, Symbol, TypeError, __tbApply, __tbAsciiLower, __tbSetPrototypeOf,
+  __tbToDOMString,
+} from './primordials.js';
+
 (function() {
   function illegal() { throw new TypeError('Illegal constructor'); }
   function define(name, parent, constructible) {

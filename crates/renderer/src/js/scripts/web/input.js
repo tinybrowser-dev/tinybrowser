@@ -1,3 +1,7 @@
+import {
+  Array, Object, Set, String, TypeError, Uint8Array, __tbApply, __tbPrivateMap, __tbPrivateSet,
+} from '../primordials.js';
+
 // https://w3c.github.io/webdriver/#perform-actions
 (function() {
   const { Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, WheelEvent, DataTransfer, StaticRange } = globalThis;

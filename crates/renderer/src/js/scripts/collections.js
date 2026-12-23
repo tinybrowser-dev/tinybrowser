@@ -1,3 +1,5 @@
+import { Array, Object, Proxy, Reflect, Symbol, TypeError, __tbApply } from './primordials.js';
+
 (function() {
   const windowNamedValue = host.__tbWindowNamedValue;
   const windowNamedHas = host.__tbWindowNamedHas;

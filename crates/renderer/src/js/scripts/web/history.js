@@ -1,3 +1,6 @@
+import { Number, Object, String, Symbol } from '../primordials.js';
+import { __tbDecode, __tbEncode } from './messaging.js';
+
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-history-interface
 (function() {
   const initialState = host.__tbHistoryState;

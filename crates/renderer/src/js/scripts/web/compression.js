@@ -1,3 +1,10 @@
+import { __tbBrand, __tbIDLEnum } from '../bindings.js';
+import { Symbol, __tbDefineProperty } from '../primordials.js';
+import { __tbBufferSource, __tbBufferSourceBytes } from './encoding.js';
+import {
+  TransformStream, __tbInstallStreamGlobal, __tbTransformControllerEnqueue, __tbTransformData,
+} from './streams.js';
+
 // https://compression.spec.whatwg.org/
 {
   const formats = ['brotli', 'deflate', 'deflate-raw', 'gzip'];

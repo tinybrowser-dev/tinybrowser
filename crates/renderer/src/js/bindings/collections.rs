@@ -1482,7 +1482,7 @@ pub(crate) fn install_collection_brand(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbWindowNamedHas", 1, wrap_window_named_has),
         ],
     );
-    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::COLLECTIONS_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::COLLECTIONS)?;
     Ok(())
 }
 

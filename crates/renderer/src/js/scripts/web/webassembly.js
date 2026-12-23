@@ -1,3 +1,7 @@
+import {
+  ArrayBuffer, Boolean, Number, Object, RangeError, String, Symbol, TypeError, Uint8Array, WeakMap,
+} from '../primordials.js';
+
 // https://webassembly.github.io/spec/js-api/#memories
 // https://webassembly.github.io/spec/js-api/#ref-for-refresh-the-memory-buffer
 // https://github.com/WebAssembly/threads/blob/main/proposals/threads/Overview.md#shared-linear-memory — grows shared memory in place so all agents observe the new length, unlike Chrome 152's fixed-length replacement

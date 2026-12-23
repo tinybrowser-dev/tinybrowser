@@ -1,3 +1,11 @@
+import {
+  Boolean, Date, Map, Object, Promise, String, Symbol, TypeError, WeakMap, __tbArray,
+} from '../primordials.js';
+import {
+  __tbDecode, __tbDiscardPorts, __tbEncode, __tbFirePortCloses, __tbMaterializePort,
+  __tbMaterializePorts, __tbPostMessageTransfer,
+} from './messaging.js';
+
 // https://html.spec.whatwg.org/multipage/workers.html#dedicated-workers-and-the-dedicatedworkerglobalscope-interface
 (function() {
   const __tbWorkerIsGlobal = host.__tbIsWorker === true;

@@ -2367,7 +2367,7 @@ impl JsRealm {
                 encoding::install(&ctx)?;
                 Self::install_websocket_host_functions(&ctx, &extra_world)
                     .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
-                bridge::evaluate_shim(&ctx, &shims::ISOLATED_EXTRA_SHIM)?;
+                bridge::evaluate_shims(&ctx, shims::ISOLATED_EXTRA)?;
                 crate::js::canvas::install_serialization(&ctx)?;
                 reactions::capture(&ctx)?;
                 if let Ok(constructor) = ctx.globals().get::<_, Object>("PopStateEvent")
@@ -2445,7 +2445,7 @@ impl JsRealm {
             bindings::install_messaging(&ctx)?;
             reactions::install(&ctx)?;
             if isolated {
-                bridge::evaluate_shim(&ctx, &shims::ISOLATED_CORE_SHIM)?;
+                bridge::evaluate_shims(&ctx, shims::ISOLATED_CORE)?;
                 let constructor: Object = ctx.globals().get("HashChangeEvent")?;
                 let prototype: Object = constructor.get("prototype")?;
                 world
@@ -2459,7 +2459,7 @@ impl JsRealm {
                 crypto::install(&ctx)?;
                 compression::install(&ctx)?;
                 encoding::install(&ctx)?;
-                bridge::evaluate_shim(&ctx, &shims::WEB_APIS_SHIM)?;
+                bridge::evaluate_shims(&ctx, shims::WINDOW)?;
                 crate::js::canvas::install_serialization(&ctx)?;
                 reactions::capture(&ctx)?;
                 for name in ["PopStateEvent", "HashChangeEvent"] {
@@ -2491,7 +2491,7 @@ impl JsRealm {
         context: ExtensionContext,
     ) -> Result<(), JsError> {
         crate::js::extension::install(ctx, world, context)?;
-        bridge::evaluate_shim(ctx, &shims::EXTENSION_API_SHIM)?;
+        bridge::evaluate_shim(ctx, &shims::CHROME)?;
         Ok(())
     }
 
@@ -2515,7 +2515,7 @@ impl JsRealm {
             bindings::install_messaging(&ctx)?;
             // https://html.spec.whatwg.org/multipage/workers.html#apis-available-to-workers
             crate::js::canvas::install(&ctx)?;
-            bridge::evaluate_shim(&ctx, &shims::WORKER_APIS_SHIM)?;
+            bridge::evaluate_shims(&ctx, shims::WORKER)?;
             if let Some(context) = extension_context(&world) {
                 Self::install_extension_api_ctx(&ctx, &world, context)?;
             }
@@ -4660,7 +4660,7 @@ pub(crate) fn error_stack_top(ctx: &Ctx<'_>) -> Option<(String, u32, u32)> {
         let Some(url) = frame.filename.and_then(|atom| atom.to_string().ok()) else {
             continue;
         };
-        if url == crate::js::bridge::ENGINE_FILENAME {
+        if crate::js::bridge::is_engine_script(&url) {
             continue;
         }
         return Some((url, frame.line, frame.column));

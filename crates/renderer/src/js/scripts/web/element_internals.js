@@ -1,3 +1,11 @@
+import { __tbIDLDictionary, __tbIDLString, __tbIDLUSVString } from '../bindings.js';
+import {
+  Boolean, Symbol, TypeError, __tbApply, __tbArray, __tbAsciiLower, __tbDefineProperty,
+  __tbGetOwnPropertyNames, __tbGetPrototypeOf, __tbIsArray, __tbObjectCreate, __tbPrivateSet,
+  __tbSetConstructor,
+} from '../primordials.js';
+import { __tbInstallStreamGlobal } from './streams.js';
+
 // https://html.spec.whatwg.org/multipage/custom-elements.html#the-elementinternals-interface
 {
   const customControls = host.slots('tinybrowser.custom-control');

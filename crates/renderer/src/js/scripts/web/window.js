@@ -1,3 +1,7 @@
+import { __tbCheckWindowReceiver } from '../bindings.js';
+import { Boolean, Object, String, Symbol, TypeError, __tbDefineProperty } from '../primordials.js';
+import { __tbEventConstructor } from './event_constructors.js';
+
 {
   // https://webidl.spec.whatwg.org/#dfn-replaceable
   const replaceable = (name, get) => {

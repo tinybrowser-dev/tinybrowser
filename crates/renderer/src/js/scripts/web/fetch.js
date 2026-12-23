@@ -1,23 +1,37 @@
+import { __tbBrand, __tbIDLUSVString } from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, JSON, Number, Object, Promise, RangeError, Reflect, RegExp, String, Symbol,
+  TypeError, Uint8Array, __tbApply, __tbArray, __tbArrayFrom, __tbBytesCopy,
+  __tbGetOwnPropertyDescriptor, __tbObjectCreate, __tbToDOMString, __tbUint8Array,
+} from '../primordials.js';
+import { __tbDecodeBytes, __tbUtf8Encode } from './encoding.js';
+import { __tbBlobData } from './file_data.js';
+import { __tbMakeBlob } from './file.js';
+import { __tbMultipartFormData } from './multipart.js';
+import {
+  ReadableStream, __tbDrainClosedStream, __tbReadableBrand, __tbStreamDisturbed,
+} from './streams.js';
+
 // https://fetch.spec.whatwg.org/#headers-class
 const __tbHeadersData = host.slots('tinybrowser.headers.data');
 const __tbHeadersIteratorState = host.slots('tinybrowser.headers.iterator');
 const __tbResponseData = host.slots('tinybrowser.response.data');
 const __tbRequestData = host.slots('tinybrowser.request.data');
 // https://webidl.spec.whatwg.org/#es-ByteString
-const __tbByteString = value => {
+export const __tbByteString = value => {
   const text = __tbToDOMString(value);
   for (let index = 0; index < text.length; index++) {
     if (text.charCodeAt(index) > 0xFF) throw new TypeError('Value is not a byte string');
   }
   return text;
 };
-const __tbIsHeaderName = value => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value);
+export const __tbIsHeaderName = value => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value);
 const __tbHeaderName = value => {
   const name = __tbByteString(value);
   if (!__tbIsHeaderName(name)) throw new TypeError('Invalid header name');
   return name.toLowerCase();
 };
-const __tbIsHeaderValue = value => {
+export const __tbIsHeaderValue = value => {
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index);
     if (code === 0x00 || code === 0x0A || code === 0x0D || code > 0xFF) return false;
@@ -31,13 +45,13 @@ const __tbHeaderValue = value => {
 };
 const __tbHttpTrim = value => value.replace(/^[\t ]+|[\t ]+$/g, '');
 const __tbHeadersRecord = headers => __tbBrand(headers, __tbHeadersData);
-const __tbHeadersList = headers => __tbHeadersRecord(headers).list;
+export const __tbHeadersList = headers => __tbHeadersRecord(headers).list;
 const __tbHeadersGuardOf = headers => __tbHeadersRecord(headers).guard;
 const __tbHeadersTouch = record => {
   record.version += 1;
   record.sorted = null;
 };
-const __tbHeadersLookupRaw = (headers, name) => {
+export const __tbHeadersLookupRaw = (headers, name) => {
   const entries = __tbHeadersList(headers);
   const values = [];
   for (let index = 0; index < entries.length; index++) {
@@ -110,7 +124,7 @@ const __tbHeadersAllowed = (record, name, value, existing) => {
       throw new TypeError('Invalid headers guard');
   }
 };
-const __tbHeadersAppendRaw = (headers, name, value) => {
+export const __tbHeadersAppendRaw = (headers, name, value) => {
   const record = __tbHeadersRecord(headers);
   const header = [__tbHeaderName(name), __tbHeaderValue(value)];
   if (!__tbHeadersAllowed(record, header[0], header[1], __tbHeadersLookupRaw(headers, header[0]))) return;
@@ -231,8 +245,8 @@ globalThis.Headers = class Headers {
   [Symbol.iterator]() { return this.entries(); }
 };
 Object.defineProperty(globalThis.Headers.prototype, Symbol.toStringTag, { value: 'Headers', writable: false, enumerable: false, configurable: true });
-const __tbHeadersConstructor = globalThis.Headers;
-const __tbHeadersGet = __tbHeadersConstructor.prototype.get;
+export const __tbHeadersConstructor = globalThis.Headers;
+export const __tbHeadersGet = __tbHeadersConstructor.prototype.get;
 // https://fetch.spec.whatwg.org/#concept-headers-guard
 const __tbMakeHeaders = (entries, guard) => {
   const headers = Object.create(__tbHeadersConstructor.prototype);
@@ -246,61 +260,8 @@ const __tbNewHeaders = (init, guard) => {
   return headers;
 };
 // https://fetch.spec.whatwg.org/#bodyinit
-const __tbConcatBytes = chunks => {
-  let length = 0;
-  for (let index = 0; index < chunks.length; index++) length += chunks[index].length;
-  const bytes = new __tbUint8Array(length);
-  let offset = 0;
-  for (let index = 0; index < chunks.length; index++) {
-    const chunk = chunks[index];
-    for (let byte = 0; byte < chunk.length; byte++) bytes[offset + byte] = chunk[byte];
-    offset += chunk.length;
-  }
-  return bytes;
-};
-const __tbNormalizeLineEndings = value => String(value).replace(/\r\n|\r|\n/g, '\r\n');
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
-const __tbMultipartEscape = value =>
-  String(value).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
-const __tbMultipartBoundary = () => {
-  const bytes = new __tbUint8Array(16);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let index = 0; index < bytes.length; index++) bytes[index] = Math.floor(Math.random() * 256);
-  }
-  let boundary = '----tinybrowser';
-  for (let index = 0; index < bytes.length; index++) boundary += bytes[index].toString(16).padStart(2, '0');
-  return boundary;
-};
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
-const __tbMultipartFormData = (entries, encode) => {
-  const boundary = __tbMultipartBoundary();
-  const type = 'multipart/form-data; boundary=' + boundary;
-  const chunks = [];
-  const push = text => __tbArray.push(chunks, encode(text));
-  for (const entry of entries) {
-    const name = __tbMultipartEscape(__tbNormalizeLineEndings(entry[0]));
-    const value = entry[1];
-    const stored = value !== null && typeof value === 'object'
-      ? __tbBlobData.get(value)
-      : undefined;
-    push('--' + boundary + '\r\nContent-Disposition: form-data; name="' + name + '"');
-    if (stored !== undefined) {
-      const filename = __tbMultipartEscape(value.name === undefined ? 'blob' : value.name);
-      push('; filename="' + filename + '"\r\nContent-Type: '
-        + (value.type === '' ? 'application/octet-stream' : value.type) + '\r\n\r\n');
-      __tbArray.push(chunks, __tbBytesCopy(stored.bytes));
-    } else {
-      push('\r\n\r\n' + __tbNormalizeLineEndings(value));
-    }
-    push('\r\n');
-  }
-  push('--' + boundary + '--\r\n');
-  return { bytes: __tbConcatBytes(chunks), type };
-};
 const __tbFormDataBody = formData => __tbMultipartFormData(formData, __tbUtf8Encode);
-const __tbExtractBody = body => {
+export const __tbExtractBody = body => {
   if (body === null || body === undefined) return { bytes: null, type: null, stream: null };
   if (body instanceof ReadableStream) {
     if (body.locked || __tbStreamDisturbed(body)) throw new TypeError('Stream is locked or disturbed');
@@ -738,7 +699,7 @@ const __tbReadAllBytes = async stream => {
   return __tbReadResult(bytes);
 };
 Object.defineProperty(globalThis.Response.prototype, Symbol.toStringTag, { value: 'Response', writable: false, enumerable: false, configurable: true });
-const __tbLookupObjectUrl = url => {
+export const __tbLookupObjectUrl = url => {
   const key = url.split('#')[0];
   const contents = host.__tbObjectUrlBytes(key);
   if (contents === null) return null;
@@ -1029,7 +990,7 @@ const __tbPageRequestBody = async body => {
   const extracted = __tbExtractBody(body);
   return { bytes: extracted.bytes === null ? new __tbUint8Array(0) : extracted.bytes, type: extracted.type };
 };
-const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callback, initiator) => {
+export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callback, initiator) => {
   const id = ++host.__tb_fetchSeq;
   // https://w3c.github.io/resource-timing/#sec-resource-timing
   const started = performance.now();
@@ -1091,7 +1052,7 @@ const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callba
   return id;
 };
 // https://fetch.spec.whatwg.org/#fetch-controller
-const __tbCancelPageRequest = id => {
+export const __tbCancelPageRequest = id => {
   if (id === null) return;
   delete host.__tb_fetchCbs[id];
   host.__cancelFetch(id);

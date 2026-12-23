@@ -1,3 +1,7 @@
+import {
+  Object, String, Symbol, TypeError, WeakSet, __tbApply, __tbArray,
+} from '../primordials.js';
+
 // https://xhr.spec.whatwg.org/#interface-formdata
 (function() {
   const lists = host.slots();
