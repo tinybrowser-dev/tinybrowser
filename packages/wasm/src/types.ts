@@ -562,6 +562,7 @@ export interface RawBrowserOptions {
   logLevel: string;
   rendererRequestTimeoutMs?: bigint;
   serviceWorkerIdleTimeoutMs?: bigint;
+  jsHeapLimitMib?: number;
   extensionTestApi: boolean;
   allowUserScripts: boolean;
 }

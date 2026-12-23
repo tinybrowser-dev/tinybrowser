@@ -168,6 +168,7 @@ fn browser_config(options: WireBrowserOptions) -> Result<browser::BrowserConfig,
         log_level: level,
         renderer_request_timeout_ms,
         service_worker_idle_timeout_ms,
+        js_heap_limit_mib,
         extension_test_api,
         allow_user_scripts,
     } = options;
@@ -202,6 +203,11 @@ fn browser_config(options: WireBrowserOptions) -> Result<browser::BrowserConfig,
         .transpose()
         .map_err(|error| format!("serviceWorkerIdleTimeoutMs: {error}"))?
         .unwrap_or_default();
+    let js_heap_limit = js_heap_limit_mib
+        .map(renderer::JsHeapLimit::from_mebibytes)
+        .transpose()
+        .map_err(|error| format!("jsHeapLimitMib: {error}"))?
+        .unwrap_or_default();
     Ok(browser::BrowserConfig {
         profile,
         network: net::AgentOptions {
@@ -214,6 +220,7 @@ fn browser_config(options: WireBrowserOptions) -> Result<browser::BrowserConfig,
         log_level: level,
         renderer_call_policy,
         service_worker_idle_timeout,
+        js_heap_limit,
         allow_user_scripts,
     })
 }

@@ -3417,8 +3417,14 @@ fn subscribe_renderer_events(
     }))
 }
 
-pub(crate) struct RendererServices {
+#[derive(Clone)]
+pub(crate) struct RendererSetup {
     pub(crate) identity: net::ValidIdentity,
+    pub(crate) js_heap_limit: renderer::JsHeapLimit,
+}
+
+pub(crate) struct RendererServices {
+    pub(crate) setup: RendererSetup,
     pub(crate) clock: rt::Clock,
     pub(crate) sessions: Arc<SessionStorage>,
     pub(crate) browser: crate::browser::BrowserServices,
@@ -3436,7 +3442,7 @@ pub(crate) async fn spawn_process(
     slot: RendererSlot,
 ) -> io::Result<RendererHandle> {
     let RendererServices {
-        identity,
+        setup,
         clock,
         sessions,
         browser,
@@ -3502,7 +3508,7 @@ pub(crate) async fn spawn_process(
         tasks.push(detach);
     }
     tasks.extend(carrier_tasks);
-    if let Err(error) = complete_handshake(&client, identity, ready_rx).await {
+    if let Err(error) = complete_handshake(&client, setup, ready_rx).await {
         let _ = kill.send(true);
         for task in tasks {
             let _result = task.await;
@@ -3708,13 +3714,14 @@ async fn worker_request<R: RendererRequest>(
 
 async fn complete_handshake(
     client: &RendererClient,
-    identity: net::ValidIdentity,
+    setup: RendererSetup,
     ready_rx: oneshot::Receiver<Result<(), String>>,
 ) -> io::Result<()> {
     client
         .notify(
             HostNotice::Hello {
-                identity: Box::new(identity),
+                identity: Box::new(setup.identity),
+                js_heap_limit: setup.js_heap_limit,
             },
             Queue::Data,
         )

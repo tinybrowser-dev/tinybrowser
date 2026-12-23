@@ -173,12 +173,9 @@ fn read_messages(
         };
         if !greeted {
             match message {
-                Frame::Notify(HostNotice::Hello { identity }) => {
+                hello @ Frame::Notify(HostNotice::Hello { .. }) => {
                     greeted = true;
-                    if command_tx
-                        .try_send(Frame::Notify(HostNotice::Hello { identity }), Queue::Data)
-                        .is_err()
-                    {
+                    if command_tx.try_send(hello, Queue::Data).is_err() {
                         break;
                     }
                     continue;

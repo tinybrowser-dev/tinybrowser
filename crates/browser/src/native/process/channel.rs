@@ -582,14 +582,18 @@ mod tests {
         let message: crate::wire::ToRenderer =
             crate::exchange::Frame::Notify(crate::wire::HostNotice::Hello {
                 identity: Box::new(identity.clone()),
+                js_heap_limit: renderer::JsHeapLimit::from_mebibytes(512).expect("limit"),
             });
         let back: crate::wire::ToRenderer = round_trip(&message);
-        let crate::exchange::Frame::Notify(crate::wire::HostNotice::Hello { identity: back }) =
-            back
+        let crate::exchange::Frame::Notify(crate::wire::HostNotice::Hello {
+            identity: back,
+            js_heap_limit,
+        }) = back
         else {
             panic!("expected a handshake");
         };
         assert_eq!(*back, identity);
+        assert_eq!(js_heap_limit.bytes(), 512 * 1024 * 1024);
     }
 
     #[test]

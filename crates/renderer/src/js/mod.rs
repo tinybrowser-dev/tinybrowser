@@ -79,13 +79,13 @@ use url::Url;
 use ::extensions::ExtensionContext;
 
 use crate::protocol::{
-    ConsoleLevel, DialRequest, ExecutionTarget, FrameId, ReferrerRequest, RequestPolicy,
-    TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
+    ConsoleLevel, DialRequest, ExecutionTarget, FrameId, JsHeapLimit, ReferrerRequest,
+    RequestPolicy, TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload,
+    WebSocketTarget, WindowId,
 };
 
 pub(crate) use world::{CreatorInfo, NavigationReferrer, PolicyContainer, RealmRequest, World};
 
-const MAX_RUNTIME_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_WORKER_RUNTIME_MEMORY: usize = 64 * 1024 * 1024;
 
 // https://tc39.es/ecma262/#sec-agents
@@ -95,11 +95,18 @@ pub(crate) enum RuntimeKind {
     Worker,
 }
 
-impl RuntimeKind {
-    const fn memory_limit(self) -> usize {
-        match self {
-            Self::Window => MAX_RUNTIME_MEMORY,
-            Self::Worker => MAX_WORKER_RUNTIME_MEMORY,
+#[derive(Default)]
+struct RuntimeLimits {
+    window_heap: Cell<JsHeapLimit>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#the-javascript-agent
+    applied: Cell<Option<(usize, usize)>>,
+}
+
+impl RuntimeLimits {
+    fn heap_bytes(&self, kind: RuntimeKind) -> usize {
+        match kind {
+            RuntimeKind::Window => self.window_heap.get().bytes(),
+            RuntimeKind::Worker => MAX_WORKER_RUNTIME_MEMORY,
         }
     }
 }
@@ -423,8 +430,7 @@ pub const fn derive_random_seed(seed: u64, index: u64) -> u64 {
 #[derive(Clone)]
 pub(crate) struct SharedJsRuntime {
     slot: Rc<OnceCell<Result<Runtime, Box<str>>>>,
-    // https://html.spec.whatwg.org/multipage/webappapis.html#the-javascript-agent
-    limits: Rc<Cell<Option<(usize, usize)>>>,
+    limits: Rc<RuntimeLimits>,
     // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
     time_zone: TimeZoneCell,
 }
@@ -438,7 +444,7 @@ impl Default for SharedJsRuntime {
 #[derive(Clone)]
 pub(crate) struct JsRuntimeHandle {
     slot: Weak<OnceCell<Result<Runtime, Box<str>>>>,
-    limits: Weak<Cell<Option<(usize, usize)>>>,
+    limits: Weak<RuntimeLimits>,
     time_zone: TimeZoneCell,
 }
 
@@ -494,7 +500,7 @@ impl SharedJsRuntime {
     pub(crate) fn new(time_zone: TimeZoneCell) -> Self {
         Self {
             slot: Rc::new(OnceCell::new()),
-            limits: Rc::new(Cell::new(None)),
+            limits: Rc::new(RuntimeLimits::default()),
             time_zone,
         }
     }
@@ -524,16 +530,20 @@ impl SharedJsRuntime {
         }
     }
 
+    pub(crate) fn set_window_heap_limit(&self, limit: JsHeapLimit) {
+        self.limits.window_heap.set(limit);
+    }
+
     // https://tc39.es/ecma262/#sec-agents
     pub(crate) fn set_limits(&self, kind: RuntimeKind, clock: &rt::Clock) {
-        let limits = (kind.memory_limit(), stack::MAX_RUNTIME_STACK);
-        if self.limits.get() == Some(limits) {
+        let limits = (self.limits.heap_bytes(kind), stack::MAX_RUNTIME_STACK);
+        if self.limits.applied.get() == Some(limits) {
             return;
         }
         if let Ok(runtime) = self.get(clock) {
             runtime.set_memory_limit(limits.0);
             runtime.set_max_stack_size(limits.1);
-            self.limits.set(Some(limits));
+            self.limits.applied.set(Some(limits));
         }
     }
 

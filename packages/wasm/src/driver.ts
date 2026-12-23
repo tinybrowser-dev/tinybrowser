@@ -218,6 +218,7 @@ export interface TinyBrowserOptions {
   logLevel?: string;
   rendererRequestTimeoutMs?: number;
   serviceWorkerIdleTimeoutMs?: number;
+  jsHeapLimitMib?: number;
   extensionTestApi?: boolean;
   allowUserScripts?: boolean;
 }
@@ -259,6 +260,15 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
       "serviceWorkerIdleTimeoutMs must be a positive safe integer",
     );
   }
+  const jsHeapLimitMib = options.jsHeapLimitMib;
+  if (
+    jsHeapLimitMib !== undefined &&
+    (!Number.isInteger(jsHeapLimitMib) ||
+      jsHeapLimitMib < 32 ||
+      jsHeapLimitMib > 4095)
+  ) {
+    throw new RangeError("jsHeapLimitMib must be an integer from 32 to 4095");
+  }
   return {
     profile: options.profile ?? "default",
     ...(options.identity === undefined
@@ -277,6 +287,7 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
     ...(serviceWorkerIdleTimeoutMs === undefined
       ? {}
       : { serviceWorkerIdleTimeoutMs: BigInt(serviceWorkerIdleTimeoutMs) }),
+    ...(jsHeapLimitMib === undefined ? {} : { jsHeapLimitMib }),
     extensionTestApi: options.extensionTestApi ?? false,
     allowUserScripts: options.allowUserScripts ?? false,
   };

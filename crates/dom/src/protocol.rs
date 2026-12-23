@@ -1600,6 +1600,49 @@ pub enum DomReply {
     },
 }
 
+// https://tc39.es/ecma262/#sec-agents — UA-chosen ceiling for the JS heap all windows of one renderer share; V8 also uses half of the memory of the machine, from 256 MB up to 4 GB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsHeapLimit(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidJsHeapLimit;
+
+impl std::fmt::Display for InvalidJsHeapLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "expected {}..={} MiB",
+            JsHeapLimit::MIN_MEBIBYTES,
+            JsHeapLimit::MAX_MEBIBYTES
+        )
+    }
+}
+
+impl std::error::Error for InvalidJsHeapLimit {}
+
+impl JsHeapLimit {
+    pub const MIN_MEBIBYTES: u32 = 32;
+    pub const MAX_MEBIBYTES: u32 = 4095;
+
+    pub const fn from_mebibytes(mebibytes: u32) -> Result<Self, InvalidJsHeapLimit> {
+        if mebibytes < Self::MIN_MEBIBYTES || mebibytes > Self::MAX_MEBIBYTES {
+            return Err(InvalidJsHeapLimit);
+        }
+        Ok(Self(mebibytes))
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        self.0 as usize * 1024 * 1024
+    }
+}
+
+impl Default for JsHeapLimit {
+    fn default() -> Self {
+        Self(1024)
+    }
+}
+
 pub type DialCompletion = Box<dyn FnOnce(Result<DialOutcome, DialFailure>) + Send + 'static>;
 
 pub type DialCancellation = Box<dyn FnOnce() + Send + 'static>;

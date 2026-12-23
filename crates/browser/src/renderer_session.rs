@@ -939,8 +939,12 @@ impl Session {
 
     fn handle_notice(&mut self, notice: HostNotice) -> bool {
         match notice {
-            HostNotice::Hello { identity } => {
+            HostNotice::Hello {
+                identity,
+                js_heap_limit,
+            } => {
                 self.identity = *identity;
+                self.group.set_js_heap_limit(js_heap_limit);
                 true
             }
             HostNotice::Release { assignment } => {
