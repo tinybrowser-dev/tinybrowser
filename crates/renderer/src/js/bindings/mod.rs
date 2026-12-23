@@ -842,7 +842,7 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
         .borrow_mut()
         .set_window(Persistent::save(ctx, globals.clone()));
     Class::<JsEvent>::define(&globals)?;
-    crate::js::bridge::evaluate_shim(ctx, &events::EVENT_CTOR_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::EVENT_CTOR_SHIM)?;
     let bridge = crate::js::bridge::object(ctx)?;
     crate::js::host_fn::register_host_fns!(
         bridge,
@@ -852,7 +852,7 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
             ("__tb_init_custom_event", 0, wrap_init_custom_event),
         ],
     );
-    crate::js::bridge::evaluate_shim(ctx, &events::CUSTOM_EVENT_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::CUSTOM_EVENT_SHIM)?;
     crate::js::host_fn::register_host_fns!(
         bridge,
         ctx,
@@ -862,12 +862,12 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
             wrap_construct_security_policy_violation_event
         )]
     );
-    crate::js::bridge::evaluate_shim(ctx, &events::SECURITY_POLICY_VIOLATION_EVENT_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::SECURITY_POLICY_VIOLATION_EVENT_SHIM)?;
     Class::<JsEventTarget>::define(&globals)?;
     events::install_event_target_bridge(ctx)?;
-    crate::js::bridge::evaluate_shim(ctx, &events::EVENT_TARGET_CTOR_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::EVENT_TARGET_CTOR_SHIM)?;
     Class::<JsDomException>::define(&globals)?;
-    crate::js::bridge::evaluate_shim(ctx, &events::ABORT_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::ABORT_SHIM)?;
     install_host_functions(ctx)?;
     capture_host_primitives(ctx, &globals, world)?;
     crate::js::host_fn::register_host_fns!(
@@ -902,7 +902,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     forms::install(ctx, &crate::js::bridge::object(ctx)?)?;
     element_internals::install(&crate::js::bridge::object(ctx)?)?;
     Class::<JsDomParser>::define(&globals)?;
-    crate::js::bridge::evaluate_shim(ctx, &parsing::DOMPARSER_CTOR_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::DOMPARSER_CTOR_SHIM)?;
     Class::<JsXmlSerializer>::define(&globals)?;
     Class::<JsMutationObserver>::define(&globals)?;
     Class::<JsRange>::define(&globals)?;
@@ -1938,13 +1938,8 @@ pub(super) fn deref_weak<'js>(
     }
 }
 
-static BRANDS_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/brands.deflate"
-)));
-
 fn install_brands(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::evaluate_shim(ctx, &BRANDS_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::BRANDS_SHIM)?;
     let table: Object = crate::js::bridge::object(ctx)?.get("__tb_brandTable")?;
     let entries = table
         .props::<String, Object>()
@@ -1969,10 +1964,6 @@ fn install_brands(ctx: &Ctx<'_>) -> Result<()> {
     crate::js::bridge::object(ctx)?.remove("__tb_brandTable")?;
     Ok(())
 }
-
-pub(super) static COLLECTIONS_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(
-    include_bytes!(concat!(env!("OUT_DIR"), "/js_blobs/collections.deflate")),
-);
 
 pub(crate) fn try_world(ctx: &Ctx<'_>) -> Option<Rc<RefCell<World>>> {
     REALM_WORLDS.with(|worlds| {

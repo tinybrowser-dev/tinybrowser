@@ -367,13 +367,6 @@ fn xhr_parse_document<'js>(
     )
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring
-pub(crate) static DOMPARSER_CTOR_SHIM: crate::js::blob::ShimBlob =
-    crate::js::blob::ShimBlob::new(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/js_blobs/dom_parser_ctor.deflate"
-    )));
-
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#xmlserializer
 #[derive(Trace, rquickjs::JsLifetime)]
 pub struct JsXmlSerializer;

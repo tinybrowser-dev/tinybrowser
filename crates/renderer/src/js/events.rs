@@ -557,24 +557,6 @@ fn dispatch_trusted_bridge<'js>(
     dispatch_trusted_event(&ctx, EventTargetKey::Standalone(id), &event)
 }
 
-// https://webidl.spec.whatwg.org/#interface-object
-pub(crate) static EVENT_TARGET_CTOR_SHIM: super::blob::ShimBlob =
-    super::blob::ShimBlob::new(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/js_blobs/event_target_ctor.deflate"
-    )));
-
-// https://dom.spec.whatwg.org/#interface-abortcontroller
-// https://dom.spec.whatwg.org/#abortsignal
-pub(crate) static ABORT_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(include_bytes!(
-    concat!(env!("OUT_DIR"), "/js_blobs/abort.deflate")
-));
-
-// https://webidl.spec.whatwg.org/#interface-object
-pub(crate) static EVENT_CTOR_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(
-    include_bytes!(concat!(env!("OUT_DIR"), "/js_blobs/event_ctor.deflate")),
-);
-
 fn register_standalone<'js>(ctx: &Ctx<'js>, id: u64, target: &Object<'js>) -> Result<()> {
     bindings::world(ctx)?
         .borrow_mut()
@@ -725,16 +707,6 @@ pub(crate) fn init_custom_event<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> R
     class.borrow().initialize(typ, bubbles, cancelable);
     Ok(true)
 }
-
-pub(crate) static CUSTOM_EVENT_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(
-    include_bytes!(concat!(env!("OUT_DIR"), "/js_blobs/custom_event.deflate")),
-);
-
-pub(crate) static SECURITY_POLICY_VIOLATION_EVENT_SHIM: super::blob::ShimBlob =
-    super::blob::ShimBlob::new(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/js_blobs/security_policy_violation_event.deflate"
-    )));
 
 // https://w3c.github.io/webappsec-csp/#securitypolicyviolationevent
 pub(crate) fn construct_security_policy_violation_event<'js>(

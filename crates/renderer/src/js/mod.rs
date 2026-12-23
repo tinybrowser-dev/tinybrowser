@@ -5,7 +5,6 @@
 
 mod animation_frames;
 mod bindings;
-mod blob;
 mod bridge;
 mod canvas;
 mod compression;
@@ -20,6 +19,7 @@ mod host_fn;
 mod intl;
 pub(crate) mod modules;
 mod runtime;
+mod shims;
 mod stack;
 pub(crate) mod stack_trace;
 mod url_parts;
@@ -120,31 +120,6 @@ enum MicrotaskCheckpoint {
     Perform,
     Defer,
 }
-
-static WEB_APIS_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/web_bundle.deflate"
-)));
-
-static WORKER_APIS_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/worker_bundle.deflate"
-)));
-
-static ISOLATED_CORE_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/isolated_core_bundle.deflate"
-)));
-
-static ISOLATED_EXTRA_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/isolated_extra_bundle.deflate"
-)));
-
-static EXTENSION_API_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/chrome_api.deflate"
-)));
 
 const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "Intl",
@@ -2384,7 +2359,6 @@ impl JsRealm {
                 for name in ISOLATED_DEFERRED_GLOBALS {
                     let _ = globals.remove(*name);
                 }
-                let _shims = blob::DecompressionScope::enter();
                 fonts::install(&ctx)?;
                 intl::install(&ctx)?;
                 crypto::install(&ctx)
@@ -2393,7 +2367,7 @@ impl JsRealm {
                 encoding::install(&ctx)?;
                 Self::install_websocket_host_functions(&ctx, &extra_world)
                     .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
-                bridge::evaluate_shim(&ctx, &ISOLATED_EXTRA_SHIM)?;
+                bridge::evaluate_shim(&ctx, &shims::ISOLATED_EXTRA_SHIM)?;
                 crate::js::canvas::install_serialization(&ctx)?;
                 reactions::capture(&ctx)?;
                 if let Ok(constructor) = ctx.globals().get::<_, Object>("PopStateEvent")
@@ -2450,7 +2424,6 @@ impl JsRealm {
     }
 
     fn install(&self) -> Result<(), JsError> {
-        let _shims = blob::DecompressionScope::enter();
         let world = self.world.clone();
         let isolated = world.borrow().is_isolated();
         let observations_pending = Rc::clone(&world.borrow().observations_pending);
@@ -2472,7 +2445,7 @@ impl JsRealm {
             bindings::install_messaging(&ctx)?;
             reactions::install(&ctx)?;
             if isolated {
-                bridge::evaluate_shim(&ctx, &ISOLATED_CORE_SHIM)?;
+                bridge::evaluate_shim(&ctx, &shims::ISOLATED_CORE_SHIM)?;
                 let constructor: Object = ctx.globals().get("HashChangeEvent")?;
                 let prototype: Object = constructor.get("prototype")?;
                 world
@@ -2486,7 +2459,7 @@ impl JsRealm {
                 crypto::install(&ctx)?;
                 compression::install(&ctx)?;
                 encoding::install(&ctx)?;
-                bridge::evaluate_shim(&ctx, &WEB_APIS_SHIM)?;
+                bridge::evaluate_shim(&ctx, &shims::WEB_APIS_SHIM)?;
                 crate::js::canvas::install_serialization(&ctx)?;
                 reactions::capture(&ctx)?;
                 for name in ["PopStateEvent", "HashChangeEvent"] {
@@ -2518,13 +2491,12 @@ impl JsRealm {
         context: ExtensionContext,
     ) -> Result<(), JsError> {
         crate::js::extension::install(ctx, world, context)?;
-        bridge::evaluate_shim(ctx, &EXTENSION_API_SHIM)?;
+        bridge::evaluate_shim(ctx, &shims::EXTENSION_API_SHIM)?;
         Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
     fn install_worker(&self) -> Result<(), JsError> {
-        let _shims = blob::DecompressionScope::enter();
         let world = self.world.clone();
         bridge::prepare(&self.runtime, &world)?;
         self.context.with(|ctx| {
@@ -2543,7 +2515,7 @@ impl JsRealm {
             bindings::install_messaging(&ctx)?;
             // https://html.spec.whatwg.org/multipage/workers.html#apis-available-to-workers
             crate::js::canvas::install(&ctx)?;
-            bridge::evaluate_shim(&ctx, &WORKER_APIS_SHIM)?;
+            bridge::evaluate_shim(&ctx, &shims::WORKER_APIS_SHIM)?;
             if let Some(context) = extension_context(&world) {
                 Self::install_extension_api_ctx(&ctx, &world, context)?;
             }

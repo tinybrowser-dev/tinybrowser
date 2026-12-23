@@ -148,8 +148,7 @@ skrifa = "0.50"
 # payloads as BMP, and the choice belongs to the embedder, not the Blitz fork.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 blitz-traits = "=0.3.0-beta.8"
-# Inflates the build-compressed JS shims (`js::blob`) and the ICU blob
-# (`js::intl`). Already in the dependency graph through `net`'s
+# Inflates the build-compressed ICU blob (`js::intl`). Already in the dependency graph through `net`'s
 # `async-compression`, so this adds no new crate to the binary.
 brotli-decompressor = "6"
 
@@ -160,9 +159,12 @@ blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["
 fontconfig-parser = "0.5"
 
 [build-dependencies]
-# Compresses the embedded JS shims and ICU blob in `build.rs`. Host-side only:
-# nothing here ships in the binary.
+# Compresses the embedded ICU blob in `build.rs`. Host-side only: nothing here
+# ships in the binary.
 brotli = "9"
+# Compiles the JS shims to bytecode in `build.rs`. It must be the engine that
+# later runs them, so it resolves to the same patched fork as the dependency.
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "disable-assertions"] }
 webidl-bindgen = { path = "../webidl-bindgen" }
 
 [dev-dependencies]

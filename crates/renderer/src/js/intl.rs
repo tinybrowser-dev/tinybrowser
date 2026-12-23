@@ -94,7 +94,7 @@ struct DateTimeFormatInput {
     time_style: u8,
 }
 
-const ICU_DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/js_blobs/intl_data.br"));
+const ICU_DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/js_shims/intl_data.br"));
 
 fn icu_data() -> std::io::Result<&'static [u8]> {
     static DATA: OnceLock<Box<[u8]>> = OnceLock::new();
@@ -105,15 +105,6 @@ fn icu_data() -> std::io::Result<&'static [u8]> {
     brotli_decompressor::BrotliDecompress(&mut &ICU_DATA[..], &mut data)?;
     Ok(DATA.get_or_init(|| data.into_boxed_slice()))
 }
-
-// https://402.ecma-international.org/#sec-intl-object
-// https://searchfox.org/firefox-main/source/js/src/builtin/intl/NumberFormat.cpp#1128-1307
-// https://searchfox.org/firefox-main/source/js/src/builtin/intl/NumberFormat.cpp#1652-1689
-// https://searchfox.org/firefox-main/source/js/src/builtin/intl/DateTimeFormat.cpp#497-855
-static INTL_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/intl.deflate"
-)));
 
 struct IntlData {
     canonicalizer: LocaleCanonicalizer,
@@ -165,7 +156,7 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     install_list_function(&globals)?;
     install_segmenter_function(&globals)?;
     install_time_zone_functions(&globals, zone)?;
-    super::bridge::evaluate_shim(ctx, &INTL_SHIM)
+    super::bridge::evaluate_shim(ctx, &super::shims::INTL_SHIM)
 }
 
 fn install_locale_functions(globals: &Object<'_>) -> Result<()> {

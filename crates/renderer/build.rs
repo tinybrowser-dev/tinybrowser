@@ -1,33 +1,33 @@
 use std::collections::HashSet;
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rquickjs::{CatchResultExt, Context, Runtime, context::EvalOptions};
+
 const SINGLES: &[(&str, &str)] = &[
-    ("intl.deflate", "src/js/scripts/intl.js"),
-    ("chrome_api.deflate", "src/js/scripts/chrome.js"),
-    ("brands.deflate", "src/js/scripts/brands.js"),
-    ("collections.deflate", "src/js/scripts/collections.js"),
+    ("intl", "src/js/scripts/intl.js"),
+    ("chrome_api", "src/js/scripts/chrome.js"),
+    ("brands", "src/js/scripts/brands.js"),
+    ("collections", "src/js/scripts/collections.js"),
     (
-        "dom_parser_ctor.deflate",
+        "dom_parser_ctor",
         "src/js/scripts/parsing/dom_parser_ctor.js",
     ),
     (
-        "event_target_ctor.deflate",
+        "event_target_ctor",
         "src/js/scripts/events/event_target_ctor.js",
     ),
-    ("abort.deflate", "src/js/scripts/events/abort.js"),
-    ("event_ctor.deflate", "src/js/scripts/events/event_ctor.js"),
+    ("abort", "src/js/scripts/events/abort.js"),
+    ("event_ctor", "src/js/scripts/events/event_ctor.js"),
+    ("custom_event", "src/js/scripts/events/custom_event.js"),
     (
-        "custom_event.deflate",
-        "src/js/scripts/events/custom_event.js",
-    ),
-    (
-        "security_policy_violation_event.deflate",
+        "security_policy_violation_event",
         "src/js/scripts/events/security_policy_violation_event.js",
     ),
 ];
+
+const ENGINE_FILENAME: &str = "tinybrowser-shim";
 
 const WEB_PREFIX: &str = "(function(){";
 const WEB_SUFFIX: &str = "})();";
@@ -35,27 +35,35 @@ const WEB_SUFFIX: &str = "})();";
 fn main() {
     let mut contracts = generate_bindings();
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
-    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set")).join("js_blobs");
-    fs::create_dir_all(&out).expect("create js_blobs dir");
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set")).join("js_shims");
+    fs::create_dir_all(&out).expect("create js_shims dir");
+    println!("cargo:rustc-env=TINYBROWSER_ENGINE_FILENAME={ENGINE_FILENAME}");
 
     let postcard = root.join("src/js/intl_data.postcard");
     println!("cargo:rerun-if-changed={}", postcard.display());
     let icu = fs::read(&postcard).expect("read ICU data");
     fs::write(out.join("intl_data.br"), compress(&icu)).expect("write ICU data");
 
-    let mut manifest = String::new();
-    let mut blobs: Vec<(&str, Vec<u8>)> = Vec::new();
+    let script = |name: &str| {
+        let path = root.join("src/js/scripts").join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+    };
+    let primordials = script("primordials.js");
+    let bindings = script("bindings.js");
+    let remote_object = script("remote_object.js");
 
-    for (blob, order) in [
-        ("web_bundle.deflate", "order.txt"),
-        ("worker_bundle.deflate", "worker_order.txt"),
-        ("isolated_core_bundle.deflate", "isolated_core_order.txt"),
-        ("isolated_extra_bundle.deflate", "isolated_extra_order.txt"),
+    let mut sources: Vec<(&str, String)> = Vec::new();
+
+    for (name, order) in [
+        ("web_bundle", "order.txt"),
+        ("worker_bundle", "worker_order.txt"),
+        ("isolated_core_bundle", "isolated_core_order.txt"),
+        ("isolated_extra_bundle", "isolated_extra_order.txt"),
     ] {
         let order_path = root.join("src/js/scripts/web").join(order);
         println!("cargo:rerun-if-changed={}", order_path.display());
         let mut bundle = WEB_PREFIX.to_owned();
-        let mut bundle_inputs = Vec::new();
         let mut seen = HashSet::new();
         let order =
             fs::read_to_string(&order_path).unwrap_or_else(|err| panic!("read {order}: {err}"));
@@ -79,14 +87,12 @@ fn main() {
                 &fs::read_to_string(root.join(&rel))
                     .unwrap_or_else(|err| panic!("read web shim {rel}: {err}")),
             );
-            bundle_inputs.push(rel);
         }
         assert!(
-            !bundle_inputs.is_empty(),
+            !seen.is_empty(),
             "{order} lists no shims; refusing to ship an empty bundle"
         );
         bundle.push_str(WEB_SUFFIX);
-        let name = blob.trim_end_matches(".deflate");
         let bundle = if name == "web_bundle" {
             contracts.javascript(name, &bundle)
         } else {
@@ -96,43 +102,55 @@ fn main() {
             };
             worker.javascript(name, &bundle)
         };
-        blobs.push((blob, bundle.into_bytes()));
-        writeln!(
-            manifest,
-            "{blob}\tbundle\t{WEB_PREFIX}|{WEB_SUFFIX}\t{}",
-            bundle_inputs.join(",")
-        )
-        .expect("write manifest line");
+        sources.push((name, bundle));
     }
 
-    for (blob, input) in SINGLES {
+    for (name, input) in SINGLES {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
         let text = fs::read_to_string(root.join(input))
             .unwrap_or_else(|err| panic!("read shim {input}: {err}"));
-        let text = contracts.javascript(input, &text);
-        blobs.push((blob, text.into_bytes()));
-        writeln!(manifest, "{blob}\tsingle\t{input}").expect("write manifest line");
+        sources.push((name, contracts.javascript(input, &text)));
     }
 
-    let mut packed = Vec::new();
-    for (name, bytes) in &blobs {
-        let offset = packed.len();
-        packed.extend_from_slice(bytes);
-        let mut descriptor = [0_u8; 8];
-        descriptor[..4].copy_from_slice(
-            &u32::try_from(offset)
-                .expect("shim offset fits in u32")
-                .to_le_bytes(),
-        );
-        descriptor[4..].copy_from_slice(
-            &u32::try_from(bytes.len())
-                .expect("shim length fits in u32")
-                .to_le_bytes(),
-        );
-        fs::write(out.join(name), descriptor).expect("write blob descriptor");
+    let mut wrapped = vec![(
+        "bridge",
+        format!("(function(host) {{ 'use strict';\n{primordials}\n{remote_object}\n}})"),
+    )];
+    for (name, source) in sources {
+        wrapped.push((
+            name,
+            format!("(function(host) {{ 'use strict';\n{primordials}\n{bindings}\n{source}\n}})"),
+        ));
     }
-    fs::write(out.join("shims.br"), compress(&packed)).expect("write packed shims");
-    fs::write(out.join("manifest.txt"), manifest).expect("write manifest");
+    write_bytecode(&out, &wrapped);
+}
+
+fn write_bytecode(out: &Path, shims: &[(&str, String)]) {
+    let host_endian = if 1_u16.to_ne_bytes()[0] == 1 {
+        "little"
+    } else {
+        "big"
+    };
+    let target_endian =
+        env::var("CARGO_CFG_TARGET_ENDIAN").expect("CARGO_CFG_TARGET_ENDIAN is set");
+    assert_eq!(
+        host_endian, target_endian,
+        "QuickJS bytecode uses the byte order of the host that compiles it"
+    );
+    let runtime = Runtime::new().expect("create the QuickJS runtime");
+    let context = Context::full(&runtime).expect("create the QuickJS context");
+    context.with(|ctx| {
+        for (name, source) in shims {
+            let mut options = EvalOptions::default();
+            options.filename = Some(ENGINE_FILENAME.to_owned());
+            let script = ctx
+                .compile_script(source.as_str(), options)
+                .catch(&ctx)
+                .unwrap_or_else(|err| panic!("compile shim {name}: {err}"));
+            fs::write(out.join(name).with_extension("qbc"), script.as_bytes())
+                .expect("write shim bytecode");
+        }
+    });
 }
 
 fn compress(bytes: &[u8]) -> Vec<u8> {
