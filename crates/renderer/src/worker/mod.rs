@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
+use crate::body_streams::{BodyEvent, BodyStreams};
 use crate::js::world::World;
 use crate::js::{
     FrameRuntime, JsError, JsFetchId, JsFetchRequest, JsRealm, JsRuntimeHandle, PageTimerId,
@@ -408,6 +409,8 @@ pub(crate) enum WorkerCommand {
         js_id: JsFetchId,
         outcome: Option<Box<DialOutcome>>,
     },
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    Body(BodyEvent),
     NestedMessage {
         worker: u64,
         message: crate::messaging::SerializedMessage,
@@ -1241,6 +1244,8 @@ struct Worker {
     wake: Arc<tokio::sync::Notify>,
     pending_fetches: Arc<AtomicUsize>,
     fetches: HashMap<JsFetchId, (DialCancellation, PendingFetchGuard)>,
+    // https://fetch.spec.whatwg.org/#concept-body-stream
+    bodies: BodyStreams,
     // https://websockets.spec.whatwg.org/#concept-websocket-connection — terminating the worker closes the sockets it opened.
     websockets: Vec<crate::protocol::WebSocketId>,
     waiters: Vec<(u64, crate::protocol::ScriptSource)>,
@@ -1378,6 +1383,7 @@ impl Worker {
             wake: Arc::clone(&state.wake),
             pending_fetches: Arc::clone(&state.pending_fetches),
             fetches: HashMap::new(),
+            bodies: BodyStreams::default(),
             websockets: Vec::new(),
             waiters: Vec::new(),
             closed: false,
@@ -1521,6 +1527,7 @@ impl Worker {
             WorkerCommand::FetchDone { js_id, outcome } => {
                 self.finish_fetch(js_id, outcome.map(|outcome| *outcome));
             }
+            WorkerCommand::Body(event) => self.deliver_body_event(event),
             WorkerCommand::NestedMessage { worker, message } => {
                 let _ = self.deliver_message(WorkerId::new(worker), &message);
             }
@@ -1765,6 +1772,8 @@ impl Worker {
         for id in std::mem::take(&mut self.websockets) {
             self.world.borrow().runtime.services.websocket_cancel(id);
         }
+        let services = Arc::clone(&self.world.borrow().runtime.services);
+        self.bodies.cancel_all(&*services);
         self.timers.clear();
         self.js_timers.clear();
         // https://fetch.spec.whatwg.org/#keepalive-flag
@@ -1947,6 +1956,12 @@ impl Worker {
                     cancel();
                 }
             }
+            RealmRequest::ReadBody { stream, .. } => self.start_body_read(stream),
+            RealmRequest::CancelBody(stream) => {
+                let services = Arc::clone(&self.world.borrow().runtime.services);
+                self.bodies.cancel(&*services, stream);
+            }
+            RealmRequest::SendUpload { upload, part, .. } => self.send_upload(upload, part),
             // https://websockets.spec.whatwg.org/#the-websocket-interface
             RealmRequest::WebSocketOpen(request) => {
                 let id = request.id;
@@ -2065,6 +2080,7 @@ impl Worker {
         dial.initiator_type = fetch.options.initiator_type;
         dial.keepalive = fetch.options.keepalive;
         dial.body_len = fetch.options.has_body.then_some(fetch.options.body_len);
+        dial.upload = fetch.options.upload;
         dial.integrity = fetch.options.integrity;
         dial.cache = fetch.options.cache;
         dial.delivery = fetch.options.delivery;
@@ -2073,6 +2089,7 @@ impl Worker {
         let active = Arc::clone(&self.active);
         let wake = Arc::clone(&self.wake);
         let pending = PendingFetchGuard::acquire(&self.pending_fetches);
+        let upload = dial.upload;
         let cancel = self.world.borrow().runtime.services.start_dial(
             dial,
             Box::new(move |outcome| {
@@ -2088,6 +2105,66 @@ impl Worker {
             }),
         );
         self.fetches.insert(js_id, (cancel, pending));
+        // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+        if let Some(upload) = upload {
+            let _ = self.commands.send(QueuedCommand {
+                command: WorkerCommand::Body(BodyEvent::Upload {
+                    upload,
+                    wants_more: true,
+                }),
+                guard: BusyGuard::acquire(&self.active, &self.wake),
+            });
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    fn start_body_read(&mut self, stream: crate::protocol::StreamId) {
+        let commands = self.commands.clone();
+        let active = Arc::clone(&self.active);
+        let wake = Arc::clone(&self.wake);
+        let pending = PendingFetchGuard::acquire(&self.pending_fetches);
+        let services = Arc::clone(&self.world.borrow().runtime.services);
+        self.bodies.read(
+            &*services,
+            stream,
+            Box::new(move |read| {
+                let _ = commands.send(QueuedCommand {
+                    command: WorkerCommand::Body(BodyEvent::Read { stream, read }),
+                    guard: BusyGuard::acquire(&active, &wake),
+                });
+                drop(pending);
+            }),
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    fn send_upload(&self, upload: crate::protocol::UploadId, part: crate::protocol::UploadPart) {
+        let commands = self.commands.clone();
+        let active = Arc::clone(&self.active);
+        let wake = Arc::clone(&self.wake);
+        let services = Arc::clone(&self.world.borrow().runtime.services);
+        services.send_upload(
+            upload,
+            part,
+            Box::new(move |wants_more| {
+                let _ = commands.send(QueuedCommand {
+                    command: WorkerCommand::Body(BodyEvent::Upload { upload, wants_more }),
+                    guard: BusyGuard::acquire(&active, &wake),
+                });
+            }),
+        );
+    }
+
+    fn deliver_body_event(&mut self, event: BodyEvent) {
+        self.bodies.observe(&event);
+        if self.closed {
+            return;
+        }
+        let _turn = self.js.enter_turn();
+        if let Err(error) = self.js.deliver_body_event(event) {
+            self.report_error(&error);
+        }
+        self.adopt_js_work();
     }
 
     fn finish_fetch(&mut self, js_id: JsFetchId, outcome: Option<DialOutcome>) {

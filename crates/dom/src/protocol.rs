@@ -10,7 +10,7 @@ pub use net::fetch::{
     BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest,
     ExecutionTarget, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache,
     RequestInitiator, RequestPolicy, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
-    StreamId, WorkerId, cross_origin_credentials,
+    StreamId, UploadId, UploadPart, WorkerId, cross_origin_credentials,
 };
 pub use webstorage::{
     BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,
@@ -1645,6 +1645,14 @@ impl Default for JsHeapLimit {
 
 pub type DialCompletion = Box<dyn FnOnce(Result<DialOutcome, DialFailure>) + Send + 'static>;
 
+// https://fetch.spec.whatwg.org/#concept-body-stream — `None` is the end of the body.
+pub type BodyRead = Result<Option<Vec<u8>>, DialFailure>;
+
+pub type BodyReadCompletion = Box<dyn FnOnce(BodyRead) + Send + 'static>;
+
+// https://fetch.spec.whatwg.org/#concept-request-transmit-body — false once the network reads no more of the body.
+pub type UploadCompletion = Box<dyn FnOnce(bool) + Send + 'static>;
+
 pub type DialCancellation = Box<dyn FnOnce() + Send + 'static>;
 
 pub trait NetworkHost: Send + Sync + 'static {
@@ -1663,9 +1671,13 @@ pub trait NetworkHost: Send + Sync + 'static {
         timeout: std::time::Duration,
     ) -> Result<DialOutcome, DialFailure>;
 
-    fn dial_read(&self, stream: StreamId) -> Result<Option<Vec<u8>>, DialFailure>;
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a chunk may take arbitrarily long to arrive, so the wait never blocks the event loop.
+    fn read_body(&self, stream: StreamId, completion: BodyReadCompletion);
 
     fn cancel_stream(&self, stream: StreamId);
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    fn send_upload(&self, upload: UploadId, part: UploadPart, completion: UploadCompletion);
 
     // https://xhr.spec.whatwg.org/#the-send(
     fn dial_sync(&self, request: DialRequest) -> Result<DialOutcome, DialFailure>;
@@ -1713,11 +1725,15 @@ impl NetworkHost for NoNetwork {
         Err(DialFailure::Connect)
     }
 
-    fn dial_read(&self, _stream: StreamId) -> Result<Option<Vec<u8>>, DialFailure> {
-        Err(DialFailure::Connect)
+    fn read_body(&self, _stream: StreamId, completion: BodyReadCompletion) {
+        completion(Err(DialFailure::Connect));
     }
 
     fn cancel_stream(&self, _stream: StreamId) {}
+
+    fn send_upload(&self, _upload: UploadId, _part: UploadPart, completion: UploadCompletion) {
+        completion(false);
+    }
 
     // https://xhr.spec.whatwg.org/#the-send(
     fn dial_sync(&self, _request: DialRequest) -> Result<DialOutcome, DialFailure> {

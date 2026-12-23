@@ -24,7 +24,8 @@ use crate::js::node_wrappers::NodeWrappers;
 use crate::messaging::{MAX_FRAMES, SharedHandle};
 use crate::protocol::{
     ExecutionTarget, FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey,
-    StorageKind, TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
+    StorageKind, StreamId, TargetName, UploadId, UploadPart, WebSocketId, WebSocketOpenRequest,
+    WebSocketPayload, WebSocketTarget,
 };
 use crate::scheduler::{EffectivePriority, SchedulerTaskId, Urgency};
 
@@ -1355,6 +1356,19 @@ pub(crate) enum RealmRequest {
     ClearTimer(super::ClearTimeoutRequest),
     Fetch(Box<super::JsFetchRequest>),
     AbortFetch(super::AbortFetchRequest),
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    ReadBody {
+        realm: crate::task_queue::RealmId,
+        stream: StreamId,
+    },
+    // https://fetch.spec.whatwg.org/#fetch-controller-abort
+    CancelBody(StreamId),
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    SendUpload {
+        realm: crate::task_queue::RealmId,
+        upload: UploadId,
+        part: UploadPart,
+    },
     // https://websockets.spec.whatwg.org/#the-websocket-interface
     WebSocketOpen(WebSocketOpenRequest),
     // https://websockets.spec.whatwg.org/#concept-websocket-establish

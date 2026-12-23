@@ -617,7 +617,7 @@ mod tests {
         let bytes = (0..=255).collect::<Vec<u8>>();
         let chunk: crate::wire::ToRenderer = crate::exchange::Frame::Reply {
             id: crate::exchange::RequestId::new(3),
-            body: crate::wire::ServicePayload::reply::<crate::wire::service::network::DialRead>(
+            body: crate::wire::ServicePayload::reply::<crate::wire::service::network::ReadBody>(
                 &Ok(Some(crate::wire::BodyChunk::new(bytes.clone()))),
             ),
         };
@@ -647,7 +647,7 @@ mod tests {
                         panic!("{name} must round-trip as a stream chunk");
                     };
                     let Ok(Ok(Ok(Some(chunk)))) =
-                        payload.decode::<crate::wire::service::network::DialRead>()
+                        payload.decode::<crate::wire::service::network::ReadBody>()
                     else {
                         panic!("{name} must decode as a stream chunk");
                     };

@@ -455,7 +455,7 @@ impl Agent {
         let settings = dial.cors;
         let method = &hop.method;
         let unsafe_names = crate::cors::unsafe_request_header_names(headers);
-        if !crate::cors::needs_preflight(method, &unsafe_names) {
+        if !hop.use_cors_preflight && !crate::cors::needs_preflight(method, &unsafe_names) {
             return Ok(());
         }
         let origin = origin_header
@@ -535,7 +535,10 @@ impl Agent {
     #[must_use]
     pub fn preview_request_headers(&self, request: &Request) -> Option<Vec<(String, String)>> {
         let identity = request.overrides.selected_identity(&self.identity);
-        let empty_body = request.body.as_ref().is_none_or(Vec::is_empty);
+        let empty_body = request
+            .body
+            .as_ref()
+            .is_none_or(crate::RequestBody::is_empty);
         let mut hop = hop(
             request.method.clone(),
             request.headers.clone(),
@@ -651,11 +654,14 @@ impl Agent {
         &self,
         request: &mut Request,
     ) -> Result<(Hop, Option<FetchSite>, FetchMetadata, Option<Url>), NetError> {
-        let empty_body = request.body.as_ref().is_none_or(Vec::is_empty);
+        let empty_body = request
+            .body
+            .as_ref()
+            .is_none_or(crate::RequestBody::is_empty);
         let mut hop = hop(
             request.method.clone(),
             std::mem::take(&mut request.headers),
-            request.body.take().map(Bytes::from),
+            request.body.take(),
             request.referrer_policy,
             request.cookie_header.take(),
             std::mem::take(&mut request.header_modifications),
@@ -719,6 +725,14 @@ impl Agent {
             response.referrer.clone_from(&determined);
             stored_any |= response.cookies_stored();
             let hop_status = response.status();
+            // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+            if hop_status == 401
+                && hop.has_null_source()
+                && hop.response_type != crate::cors::ResponseType::Cors
+                && crate::cors::credentials_admitted(dial.cors.credentials, hop.crossed_origin)
+            {
+                return Err(NetError::RejectedRequest);
+            }
             if self.max_redirects == 0 {
                 cors_gate(&self.preflight_cache, &response, &dial, &hop)?;
                 response.cookies_stored = stored_any;
@@ -751,7 +765,7 @@ impl Agent {
                 next = apply_redirect_gate(gate, next, followed + 1, &mut upgraded_redirect)?;
             }
             cross_site_redirect |= !cookies::schemeful_same_site(&url, &next);
-            apply_redirect_policy(hop_status, &url, &next, &mut hop);
+            apply_redirect_policy(hop_status, &url, &next, &mut hop)?;
             fetch_site = FetchSite::widen(fetch_site, request.initiator.as_ref(), &next);
             fetch_metadata.append(&mut hop.headers, &next, fetch_site);
             // https://fetch.spec.whatwg.org/#main-fetch — CSP report-uri sends no-cors with redirect mode "error" and refuses 3xx on response, matching Chromium
@@ -1059,7 +1073,7 @@ fn layer_metadata_headers(
 fn hop(
     method: Method,
     headers: HeaderMap,
-    body: Option<Bytes>,
+    body: Option<crate::RequestBody>,
     referrer_policy: ReferrerPolicy,
     cookie_override: Option<String>,
     header_modifications: Vec<crate::HeaderModification>,
@@ -1067,6 +1081,10 @@ fn hop(
     Hop {
         method,
         headers,
+        // https://fetch.spec.whatwg.org/#dom-request — step 38 sets the flag for a body with a null source.
+        use_cors_preflight: body
+            .as_ref()
+            .is_some_and(crate::RequestBody::has_null_source),
         body,
         // https://fetch.spec.whatwg.org/#main-fetch — CSP report-uri sends no-cors with redirect mode "error" and refuses 3xx on response, matching Chromium
         response_type: crate::cors::ResponseType::Basic,
@@ -1131,7 +1149,7 @@ pub struct Request {
     // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
     pub initiator: Option<url::Origin>,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<crate::RequestBody>,
     pub deadline: Option<Instant>,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     pub cache: RequestCache,
@@ -1278,7 +1296,16 @@ fn apply_redirect_gate(
     }
 }
 
-fn apply_redirect_policy(status: u16, current: &Url, next: &Url, hop: &mut Hop) {
+fn apply_redirect_policy(
+    status: u16,
+    current: &Url,
+    next: &Url,
+    hop: &mut Hop,
+) -> Result<(), NetError> {
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    if status != 303 && hop.has_null_source() {
+        return Err(NetError::RejectedRequest);
+    }
     if redirect_to_bodyless_get(status, &hop.method) {
         hop.method = Method::GET;
         hop.body = None;
@@ -1299,6 +1326,7 @@ fn apply_redirect_policy(status: u16, current: &Url, next: &Url, hop: &mut Hop) 
     if !secure_context::is_potentially_trustworthy(next) {
         hop.headers.remove("sec-ch-prefers-color-scheme");
     }
+    Ok(())
 }
 
 enum HopOutcome {
@@ -1468,7 +1496,9 @@ fn retry_on_closed_connection(error: &NetError, hop: &Hop) -> bool {
 struct Hop {
     method: Method,
     headers: HeaderMap,
-    body: Option<Bytes>,
+    body: Option<crate::RequestBody>,
+    // https://fetch.spec.whatwg.org/#use-cors-preflight-flag
+    use_cors_preflight: bool,
     response_type: crate::cors::ResponseType,
     // https://fetch.spec.whatwg.org/#concept-request-tainted-origin
     previous_url: Option<Url>,
@@ -1486,6 +1516,13 @@ struct Hop {
 }
 
 impl Hop {
+    // https://fetch.spec.whatwg.org/#concept-body-source
+    fn has_null_source(&self) -> bool {
+        self.body
+            .as_ref()
+            .is_some_and(crate::RequestBody::has_null_source)
+    }
+
     // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#type-ModifyHeaderInfo
     fn apply_extension_changes(&self, headers: &mut HeaderMap) -> Result<(), NetError> {
         headers

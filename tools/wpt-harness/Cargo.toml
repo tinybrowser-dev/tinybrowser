@@ -24,6 +24,7 @@ renderer = { workspace = true }
 rt = { workspace = true }
 net = { workspace = true }
 bytes = "1"
+http-body = "1"
 http-body-util = "0.1"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }

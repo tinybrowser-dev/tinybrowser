@@ -332,7 +332,7 @@ pub fn outbound_request<S: BuildHasher>(
     );
     static_header(&mut outbound, "Sec-Fetch-Mode", cors.mode.as_str());
     if !request.body.is_empty() {
-        outbound.body = Some(request.body.clone());
+        outbound.body = Some(request.body.clone().into());
     }
     outbound.destination = destination;
     outbound.initiator_space = initiator.space;

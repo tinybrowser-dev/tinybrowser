@@ -13,7 +13,7 @@ use tokio::sync::{Notify, watch};
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier, RendererLink};
 use crate::exchange::{self, Frame, Queue, RequestId};
 use crate::prompt::PromptHandler;
-use crate::renderer_session::{HostClient, Session, SyncServiceHost};
+use crate::renderer_session::{HostClient, ServiceCompletion, Session, SyncServiceHost};
 use crate::wire::{
     BrowserCall, FromRenderer, NetworkCall, RendererAssignmentId, RendererNotice, ServiceCall,
     ServicePayload, ToRenderer,
@@ -247,6 +247,19 @@ impl HostClient for EmbeddedClient {
 
     fn expose_gc(&self) -> bool {
         self.expose_gc
+    }
+
+    fn call_with(
+        &self,
+        assignment: RendererAssignmentId,
+        call: ServiceCall,
+        completion: ServiceCompletion,
+    ) {
+        let _sent = self.inner.send_with(
+            assignment,
+            call,
+            Box::new(move |reply| completion(reply.ok())),
+        );
     }
 
     fn start_dial(

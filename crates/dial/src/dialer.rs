@@ -17,6 +17,8 @@ use crate::{DialHead, Initiator, dial_failure, outbound_request, watch_redirects
 pub struct DialOptions {
     pub overrides: net::RequestOverrides,
     pub credentials: Option<net::BasicCredentials>,
+    // https://fetch.spec.whatwg.org/#concept-body-source — the stream behind the request's upload.
+    pub upload: Option<net::RequestStream>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension whose manifest grants the host reaches it without a CORS check
     pub cors_exempt: bool,
 }
@@ -131,6 +133,9 @@ impl Dialer {
         outbound.overrides = options.overrides;
         outbound.owner = self.owner;
         outbound.cors_exempt = options.cors_exempt;
+        if let Some(upload) = options.upload {
+            outbound.body = Some(net::RequestBody::Stream(upload));
+        }
         watch_redirects(request, initiator.origin, &mut outbound);
         let permit = admission
             .acquire(Instant::now() + crate::budget(request))

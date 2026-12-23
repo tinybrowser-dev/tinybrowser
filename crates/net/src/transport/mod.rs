@@ -73,7 +73,7 @@ pub struct WireRequest {
     pub method: Method,
     pub url: Url,
     pub headers: HeaderMap,
-    pub body: Option<Bytes>,
+    pub body: Option<crate::RequestBody>,
     // https://wicg.github.io/private-network-access/#ip-address-space
     pub initiator_space: crate::AddressSpace,
     // https://fetch.spec.whatwg.org/#concept-request-destination

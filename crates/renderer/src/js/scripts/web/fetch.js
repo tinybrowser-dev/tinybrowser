@@ -1,8 +1,10 @@
-import { __tbBrand, __tbHasBrand, __tbIDLUSVString } from '../bindings.js';
+import {
+  __tbBrand, __tbHasBrand, __tbIDLTypedArrayTag, __tbIDLUSVString,
+} from '../bindings.js';
 import {
   ArrayBuffer, Boolean, JSON, Number, Object, Promise, RangeError, Reflect, RegExp, String, Symbol,
   TypeError, Uint8Array, __tbApply, __tbArray, __tbArrayFrom, __tbBytesCopy,
-  __tbGetOwnPropertyDescriptor, __tbObjectCreate, __tbToDOMString, __tbUint8Array,
+  __tbGetOwnPropertyDescriptor, __tbObjectCreate, __tbPrivateMap, __tbToDOMString, __tbUint8Array,
 } from '../primordials.js';
 import { __tbDecodeBytes, __tbIsArrayBuffer, __tbUtf8Encode } from './encoding.js';
 import { __tbBlobData, __tbFormDataLists, __tbParamsSlots } from './file_data.js';
@@ -666,6 +668,12 @@ const __tbChunkBytes = chunk => {
   if (__tbIsArrayBuffer(chunk)) return new Uint8Array(chunk);
   throw new TypeError('A body stream chunk must be a BufferSource');
 };
+// https://fetch.spec.whatwg.org/#body-incrementally-read
+const __tbUint8ArrayChunk = chunk => {
+  const typed = ArrayBuffer.isView(chunk) && __tbApply(__tbIDLTypedArrayTag, chunk, []);
+  if (typed === 'Uint8Array') return chunk;
+  throw new TypeError('A body stream chunk must be a Uint8Array');
+};
 const __tbReadAllBytes = async stream => {
   const drained = streams.__tbDrainClosedStream(stream);
   if (drained !== null) {
@@ -784,17 +792,11 @@ globalThis.Request = class Request {
     } else {
       referrer = source === null ? 'about:client' : source.referrer;
     }
-    let signal = options.signal !== undefined
-      ? options.signal === null ? new AbortController().signal : options.signal
-      : source === null ? new AbortController().signal : source.signal;
-    if (typeof AbortSignal.any === 'function') {
-      signal = AbortSignal.any([signal]);
-    } else {
-      const controller = new AbortController();
-      if (signal.aborted) controller.abort(signal.reason);
-      else signal.addEventListener('abort', () => controller.abort(signal.reason));
-      signal = controller.signal;
-    }
+    const { AbortSignal, createDependent, toSignal } = host.__tbAbort;
+    let followed = [];
+    if (options.signal === undefined) followed = source === null ? [] : [source.signal];
+    else if (options.signal !== null) followed = [toSignal(options.signal)];
+    const signal = createDependent(AbortSignal, followed);
     // https://fetch.spec.whatwg.org/#dom-request
     const inheritedBody = options.body === undefined && source !== null;
     if (inheritedBody && source.stream !== null && (__tbBodyUsed(source) || source.stream.locked)) {
@@ -899,7 +901,7 @@ globalThis.Request = class Request {
       __tbArray.map(__tbHeadersList(data.headers), entry => [entry[0], entry[1]]),
       __tbHeadersGuardOf(data.headers),
     );
-    const signal = AbortSignal.any([data.signal]);
+    const signal = host.__tbAbort.createDependent(host.__tbAbort.AbortSignal, [data.signal]);
     __tbRequestData.set(copy, { ...data, stream, signal, bodyUsed: false, headers });
     return copy;
   }
@@ -935,42 +937,125 @@ const __tbMakeResponse = (body, status, statusText, url, type, fields, responseT
   });
 };
 
+const __tbBodyReads = new __tbPrivateMap();
+host.__tbFinishBodyRead = (id, chunk, failed) => {
+  const finish = __tbBodyReads.get(id);
+  if (finish !== undefined) finish(chunk, failed);
+};
+
+// https://fetch.spec.whatwg.org/#concept-http-network-fetch — the network fills a buffer of one chunk ahead of the reads, so the end or the failure of the body reaches a reader that waits for neither.
+const __tbNetworkBody = (id, signal) => {
+  const { addAlgorithm, removeAlgorithm, stateOf } = host.__tbAbort;
+  let controller;
+  let buffer = null;
+  let pulled = null;
+  const settlePull = () => {
+    if (pulled !== null) pulled();
+    pulled = null;
+  };
+  const abort = () => {
+    host.__tbCancelBody(id);
+    settle();
+    controller.error(stateOf(signal).reason);
+    settlePull();
+  };
+  const settle = () => {
+    buffer = null;
+    __tbBodyReads.delete(id);
+    if (signal !== null) removeAlgorithm(signal, abort);
+  };
+  const deliver = () => {
+    const chunk = buffer;
+    buffer = null;
+    host.__tbReadBody(id);
+    controller.enqueue(chunk);
+    settlePull();
+  };
+  const finishRead = (chunk, failed) => {
+    if (chunk !== undefined && chunk !== null) {
+      buffer = chunk;
+      if (pulled !== null) deliver();
+      return;
+    }
+    settle();
+    if (failed) {
+      controller.error(new TypeError('Failed to fetch'));
+    } else {
+      controller.close();
+      // https://streams.spec.whatwg.org/#readablestream-close
+      if (controller.byobRequest !== null) controller.byobRequest.respond(0);
+    }
+    settlePull();
+  };
+  return new streams.ReadableStream({
+    type: 'bytes',
+    start(value) {
+      controller = value;
+      if (signal !== null && stateOf(signal).aborted) {
+        abort();
+        return;
+      }
+      if (signal !== null) addAlgorithm(signal, abort);
+      __tbBodyReads.set(id, finishRead);
+      host.__tbReadBody(id);
+    },
+    pull() {
+      return new Promise(resolve => {
+        pulled = resolve;
+        if (buffer !== null) deliver();
+      });
+    },
+    cancel() {
+      host.__tbCancelBody(id);
+      settle();
+    },
+  });
+};
+
+const __tbUploads = new __tbPrivateMap();
+host.__tbResumeUpload = (id, wantsMore) => {
+  const upload = __tbUploads.get(id);
+  if (upload !== undefined) upload.resume(wantsMore);
+};
+
+// https://fetch.spec.whatwg.org/#concept-request-transmit-body
+const __tbTransmitBody = (stream, terminate) => {
+  const id = host.__tbOpenUpload();
+  const reader = stream.getReader();
+  const cancel = reason => {
+    if (!__tbUploads.has(id)) return;
+    __tbUploads.delete(id);
+    host.__tbAbortUpload(id);
+    reader.cancel(reason).catch(() => {});
+  };
+  const sendChunk = async () => {
+    try {
+      const step = await reader.read();
+      if (!__tbUploads.has(id)) return;
+      if (step.done) {
+        __tbUploads.delete(id);
+        host.__tbSendUpload(id, null);
+        return;
+      }
+      host.__tbSendUpload(id, __tbUint8ArrayChunk(step.value));
+    } catch (error) {
+      cancel(error);
+      terminate();
+    }
+  };
+  __tbUploads.set(id, {
+    resume(wantsMore) {
+      if (wantsMore) sendChunk();
+      else cancel(new TypeError('The network stopped reading the request body'));
+    },
+  });
+  return { id, cancel };
+};
+
 const __tbMakeStreamingResponse = (outcome, signal) => {
   const headers = __tbMakeHeaders(outcome.headers, 'response');
   __tbHeadersRecord(headers).guard = 'immutable';
-  const id = outcome.body.id;
-  const stream = new streams.ReadableStream({
-    type: 'bytes',
-    start(controller) {
-      if (signal !== undefined && signal !== null) {
-        const abort = () => {
-          host.__tbFetchCancel(id);
-          controller.error(signal.reason);
-        };
-        if (signal.aborted) {
-          abort();
-          return;
-        }
-        signal.addEventListener('abort', abort, { once: true });
-      }
-    },
-    pull(controller) {
-      if (signal !== undefined && signal !== null && signal.aborted) {
-        controller.error(signal.reason);
-        return;
-      }
-      let chunk;
-      try {
-        chunk = host.__tbFetchRead(id);
-      } catch (error) {
-        controller.error(error);
-        return;
-      }
-      if (chunk === null || chunk === undefined) controller.close();
-      else controller.enqueue(new Uint8Array(chunk));
-    },
-    cancel() { host.__tbFetchCancel(id); },
-  });
+  const stream = __tbNetworkBody(outcome.body.id, signal);
   return __tbCreateResponse({
     stream,
     bodyUsed: false,
@@ -1043,12 +1128,17 @@ export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer,
       beacon: initiator === 'beacon',
       initiator: queuedInitiator,
       hasBody: body !== null && body !== undefined,
+      upload: cors.upload === undefined ? null : cors.upload,
     });
   };
   const fail = () => {
     const done = host.__tb_fetchCbs[id];
     if (done) done({ status: 0, statusText: '', body: __tbBodyBytes(new __tbUint8Array(0)), url: '', contentType: '', headers: [], responseType: 'error' });
   };
+  if (cors.upload !== undefined && cors.upload !== null) {
+    send({ bytes: new __tbUint8Array(0), type: null });
+    return id;
+  }
   if (__tbIsReadableStream(body)) {
     __tbReadAllBytes(body).then(result => send({ bytes: result.bytes, type: null })).catch(fail);
     return id;
@@ -1104,29 +1194,30 @@ globalThis.fetch = function(input, init) {
   // https://fetch.spec.whatwg.org/#concept-request-referrer
   const referrer = data.referrer;
   const signal = data.signal;
+  const signalState = host.__tbAbort.stateOf(signal);
   const keepalive = data.keepalive;
   return new Promise(function(resolve, reject) {
-    if (signal.aborted) {
-      if (body !== null) body.cancel(signal.reason);
-      reject(signal.reason);
+    if (signalState.aborted) {
+      if (body !== null) body.cancel(signalState.reason);
+      reject(signalState.reason);
       return;
     }
     let requestID = null;
-    let streamID = null;
+    let transmission = null;
     let settled = false;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      if (body !== null) body.cancel(signal.reason);
-      if (streamID !== null) host.__tbFetchCancel(streamID);
+      if (transmission !== null) transmission.cancel(signalState.reason);
+      else if (body !== null) body.cancel(signalState.reason);
       if (requestID !== null) __tbCancelPageRequest(requestID);
-      reject(signal.reason);
+      reject(signalState.reason);
     };
-    signal.addEventListener('abort', onAbort);
+    host.__tbAbort.addAlgorithm(signal, onAbort);
     const finish = (callback, value) => {
       if (settled) return;
       settled = true;
-      signal.removeEventListener('abort', onAbort);
+      host.__tbAbort.removeAlgorithm(signal, onAbort);
       callback(value);
     };
     if (url.indexOf('blob:') === 0) {
@@ -1201,12 +1292,19 @@ globalThis.fetch = function(input, init) {
     // https://fetch.spec.whatwg.org/#concept-request-url
     const hash = url.indexOf('#');
     const networkUrl = hash === -1 ? url : url.slice(0, hash);
+    if (data.bodySourceIsStream) {
+      transmission = __tbTransmitBody(body, () => {
+        __tbCancelPageRequest(requestID);
+        finish(reject, new TypeError('Failed to fetch'));
+      });
+    }
     requestID = __tbQueuePageRequest(networkUrl, method, body, headers, {
       mode,
       credentials,
       redirect,
       keepalive,
       bodySize: data.bodySize,
+      upload: transmission === null ? null : transmission.id,
       integrity: data.integrity,
       cache: data.cache,
       delivery: method !== 'HEAD' && data.integrity === '' ? 'stream' : 'buffer',
@@ -1228,13 +1326,11 @@ globalThis.fetch = function(input, init) {
           return;
         }
         if (status === 204 || status === 205 || status === 304) {
-          if (outcomeBody.kind === 'stream') host.__tbFetchCancel(outcomeBody.id);
+          if (outcomeBody.kind === 'stream') host.__tbCancelBody(outcomeBody.id);
           finish(resolve, __tbWithSignal(__tbMakeResponse(outcomeBody, status, statusText, finalUrl, type, fields, responseType, outcome.redirectCount > 0), signal));
           return;
         }
         if (outcomeBody.kind === 'stream') {
-          streamID = outcomeBody.id;
-          signal.addEventListener('abort', () => host.__tbFetchCancel(streamID), { once: true });
           finish(resolve, __tbMakeStreamingResponse(outcome, signal));
           return;
         }
@@ -1243,6 +1339,7 @@ globalThis.fetch = function(input, init) {
         if (method === 'HEAD') __tbBrand(response, __tbResponseData).stream = null;
         finish(resolve, response);
       } else {
+        if (transmission !== null) transmission.cancel(new TypeError('Failed to fetch'));
         finish(reject, new TypeError('Failed to fetch'));
       }
     });

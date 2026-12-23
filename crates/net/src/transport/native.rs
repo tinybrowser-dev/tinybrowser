@@ -1,6 +1,5 @@
 use rt::SyncMutex;
 use std::collections::{HashMap, VecDeque};
-use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -228,7 +227,7 @@ where
     }
 }
 
-type RequestBody = BoxBody<Bytes, Infallible>;
+type OutboundBody = BoxBody<Bytes, crate::RequestAborted>;
 
 #[derive(Clone)]
 struct DefaultPort<C>(C);
@@ -268,11 +267,11 @@ fn with_default_port(dst: hyper::Uri) -> hyper::Uri {
     hyper::Uri::from_parts(parts).unwrap_or(dst)
 }
 
-type TunnelClient = Client<HttpsConnector<Tunnel<HttpConnector<HostResolver>>>, RequestBody>;
+type TunnelClient = Client<HttpsConnector<Tunnel<HttpConnector<HostResolver>>>, OutboundBody>;
 type Socks4Client =
-    Client<HttpsConnector<DefaultPort<SocksV4<HttpConnector<HostResolver>>>>, RequestBody>;
+    Client<HttpsConnector<DefaultPort<SocksV4<HttpConnector<HostResolver>>>>, OutboundBody>;
 type Socks5Client =
-    Client<HttpsConnector<DefaultPort<SocksV5<HttpConnector<HostResolver>>>>, RequestBody>;
+    Client<HttpsConnector<DefaultPort<SocksV5<HttpConnector<HostResolver>>>>, OutboundBody>;
 
 #[derive(Clone)]
 enum ProxiedClient {
@@ -284,7 +283,7 @@ enum ProxiedClient {
 impl ProxiedClient {
     async fn request(
         &self,
-        request: hyper::Request<RequestBody>,
+        request: hyper::Request<OutboundBody>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
         match self {
             Self::Tunnel(client) => client.request(request).await,
@@ -333,16 +332,16 @@ pub(crate) struct HttpEngine {
 
 #[derive(Clone)]
 struct PnaClients {
-    public: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
-    private: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
-    local: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
+    public: Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody>,
+    private: Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody>,
+    local: Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody>,
 }
 
 impl PnaClients {
     fn for_space(
         &self,
         space: AddressSpace,
-    ) -> &Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody> {
+    ) -> &Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody> {
         match space {
             AddressSpace::Local => &self.local,
             AddressSpace::Private => &self.private,
@@ -500,7 +499,7 @@ fn origin_key(url: &Url) -> String {
     )
 }
 
-fn http_client<C>(connector: C) -> Client<C, RequestBody>
+fn http_client<C>(connector: C) -> Client<C, OutboundBody>
 where
     C: Connect + Clone + Send + Sync + 'static,
 {
@@ -518,7 +517,7 @@ fn pna_client(
     host_map: &HostMap,
     system: &GaiResolver,
     tls: &tokio_native_tls::TlsConnector,
-) -> Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody> {
+) -> Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody> {
     let resolver = HostResolver {
         host_map: host_map.clone(),
         system: system.clone(),
@@ -609,6 +608,51 @@ impl HttpEngine {
     }
 }
 
+// https://fetch.spec.whatwg.org/#concept-http-network-fetch
+fn hyper_request(
+    method: &crate::Method,
+    url: &Url,
+    headers: &HeaderMap,
+    body: Option<crate::RequestBody>,
+) -> Result<hyper::Request<OutboundBody>, NetError> {
+    let null_source = body
+        .as_ref()
+        .is_some_and(crate::RequestBody::has_null_source);
+    let request_body = match body {
+        Some(crate::RequestBody::Bytes(bytes)) => {
+            Full::new(bytes).map_err(|never| match never {}).boxed()
+        }
+        Some(crate::RequestBody::Stream(stream)) => stream.into_body().boxed(),
+        None => Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed(),
+    };
+    let mut request = hyper::Request::builder()
+        .method(method.as_http().clone())
+        .uri(
+            url.as_str()
+                .parse::<hyper::Uri>()
+                .map_err(|_| NetError::RejectedRequest)?,
+        )
+        .body(request_body)
+        .map_err(|_| NetError::RejectedRequest)?;
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a body with a null source is a network error on an HTTP/1.x connection, which is how the client treats a request that asks for HTTP/2.
+    if null_source {
+        *request.version_mut() = hyper::Version::HTTP_2;
+    }
+    // https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1
+    if !null_source && url.scheme() == "http" && headers.value("connection").is_none() {
+        request.headers_mut().append(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("keep-alive"),
+        );
+    }
+    for (name, value) in headers.typed_iter() {
+        request.headers_mut().append(name.clone(), value.clone());
+    }
+    Ok(request)
+}
+
 impl Transport for HttpEngine {
     fn exchange(
         &self,
@@ -642,30 +686,7 @@ impl Transport for HttpEngine {
             {
                 return Err(NetError::RejectedRequest);
             }
-            let request_body = match body {
-                Some(bytes) => Full::new(bytes).boxed(),
-                None => Empty::<Bytes>::new().boxed(),
-            };
-            let mut request = hyper::Request::builder()
-                .method(method.as_http().clone())
-                .uri(
-                    wire_url
-                        .as_str()
-                        .parse::<hyper::Uri>()
-                        .map_err(|_| NetError::RejectedRequest)?,
-                )
-                .body(request_body)
-                .map_err(|_| NetError::RejectedRequest)?;
-            // https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1
-            if wire_url.scheme() == "http" && headers.value("connection").is_none() {
-                request.headers_mut().append(
-                    hyper::header::CONNECTION,
-                    hyper::header::HeaderValue::from_static("keep-alive"),
-                );
-            }
-            for (name, value) in headers.typed_iter() {
-                request.headers_mut().append(name.clone(), value.clone());
-            }
+            let request = hyper_request(&method, &wire_url, &headers, body)?;
 
             let gate = self.dial_gate(&origin_key(&wire_url));
             // https://www.rfc-editor.org/rfc/rfc9113#section-3.3 — one h2 connection carries every concurrent request to an origin

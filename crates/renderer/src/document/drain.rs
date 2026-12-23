@@ -6,10 +6,14 @@ use super::modules::{ModuleContinuation, ModuleRoot};
 use super::{
     CompletedDial, DialContext, Document, FailedDial, MAX_PENDING_JS_FETCHES, QueuedDial, Task,
 };
+use crate::body_streams::BodyEvent;
 use crate::document::dials::AdoptedDials;
 use crate::dom::tree::NodeId;
 use crate::js::{JsFetchId, RealmRequest};
-use crate::protocol::{BrowserEvent, RendererEvent, TimerId, WebSocketEvent, WebSocketId};
+use crate::protocol::{
+    BrowserEvent, RendererEvent, StreamId, TimerId, UploadId, UploadPart, WebSocketEvent,
+    WebSocketId,
+};
 use crate::scheduler::{SchedulerTaskId, Urgency};
 use crate::task_queue::{RealmId, TaskSource};
 
@@ -24,6 +28,7 @@ impl Document {
         while let Some(id) = self.due_timer() {
             self.tasks.push(TaskSource::Timer, Task::Timer(id));
         }
+        self.adopt_body_events();
         self.adopt_js_work();
         self.note_modulepreloads();
         self.drain_blitz_fetches();
@@ -89,7 +94,7 @@ impl Document {
         if self.has_pending_frame_install() {
             return true;
         }
-        if !self.blitz_fetch_rx.is_empty() {
+        if !self.blitz_fetch_rx.is_empty() || self.bodies.has_event() {
             return true;
         }
         if self.blitz_response_pending {
@@ -148,7 +153,7 @@ impl Document {
     }
 
     pub(crate) fn has_pending_dials(&self) -> bool {
-        self.dials.has_pending()
+        self.dials.has_pending() || self.bodies.streams.is_reading()
     }
 
     fn adopt_dial_completions(&mut self) {
@@ -167,6 +172,59 @@ impl Document {
         for completed in abandoned {
             self.abandon_dial(completed);
         }
+    }
+
+    fn adopt_body_events(&mut self) {
+        while let Some((realm, event)) = self.bodies.next_event() {
+            self.tasks
+                .push(TaskSource::Networking, Task::Body(realm, event));
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    fn start_body_read(&mut self, realm: RealmId, stream: StreamId) {
+        let events = self.bodies.sender();
+        let wake = std::sync::Arc::clone(&self.wake);
+        self.bodies.streams.read(
+            &*self.services,
+            stream,
+            Box::new(move |read| {
+                if events
+                    .send((realm, BodyEvent::Read { stream, read }))
+                    .is_ok()
+                {
+                    wake.notify_one();
+                }
+            }),
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    fn send_upload(&self, realm: RealmId, upload: UploadId, part: UploadPart) {
+        let events = self.bodies.sender();
+        let wake = std::sync::Arc::clone(&self.wake);
+        self.services.send_upload(
+            upload,
+            part,
+            Box::new(move |wants_more| {
+                let event = BodyEvent::Upload { upload, wants_more };
+                if events.send((realm, event)).is_ok() {
+                    wake.notify_one();
+                }
+            }),
+        );
+    }
+
+    fn run_body_event(&mut self, realm: RealmId, event: BodyEvent) {
+        if self.realm_js(realm).is_none() {
+            if let BodyEvent::Read { stream, .. } = event {
+                self.bodies.streams.cancel(&*self.services, stream);
+            }
+            return;
+        }
+        self.bodies.streams.observe(&event);
+        self.fire_realm(realm, |js| js.deliver_body_event(event));
+        self.adopt_js_work();
     }
 
     // https://fetch.spec.whatwg.org/#concept-response-body
@@ -202,6 +260,7 @@ impl Document {
             ),
         );
         old.terminate();
+        self.bodies.streams.cancel_all(&*self.services);
         self.decoder = None;
         self.pending_frame_install = None;
         self.shared.lock().close_target_ports(self.frame.into());
@@ -267,6 +326,21 @@ impl Document {
                         });
                     }
                     continue;
+                }
+                // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+                if let (DialContext::JsFetch { realm, .. }, Some(upload)) =
+                    (&dial.context, dial.req.upload)
+                {
+                    self.tasks.push(
+                        TaskSource::Networking,
+                        Task::Body(
+                            *realm,
+                            BodyEvent::Upload {
+                                upload,
+                                wants_more: true,
+                            },
+                        ),
+                    );
                 }
                 let services = &*self.services;
                 self.dials.start(dial, delay, &|request, completion| {
@@ -382,6 +456,7 @@ impl Document {
                 });
                 self.adopt_js_work();
             }
+            Task::Body(realm, event) => self.run_body_event(realm, event),
             Task::SchedulerTurn => self.run_scheduler_task(Urgency::Normal),
             Task::DeferredSchedulerTurn => self.run_scheduler_task(Urgency::Deferred),
             Task::WebSocketEvent { realm, id, event } => {
@@ -475,6 +550,13 @@ impl Document {
             RealmRequest::AbortFetch(request) => {
                 self.dials.cancel_fetch(request.realm, request.js_id);
             }
+            RealmRequest::ReadBody { realm, stream } => self.start_body_read(realm, stream),
+            RealmRequest::CancelBody(stream) => self.bodies.streams.cancel(&*self.services, stream),
+            RealmRequest::SendUpload {
+                realm,
+                upload,
+                part,
+            } => self.send_upload(realm, upload, part),
             // https://websockets.spec.whatwg.org/#the-websocket-interface
             RealmRequest::WebSocketOpen(request) => self.open_websocket(request),
             RealmRequest::WebSocketFail { target, id } => self.fail_websocket(target, id),
@@ -998,6 +1080,7 @@ impl Document {
         dial.req.initiator_type = fetch.options.initiator_type;
         dial.req.keepalive = fetch.options.keepalive;
         dial.req.body_len = fetch.options.has_body.then_some(fetch.options.body_len);
+        dial.req.upload = fetch.options.upload;
         dial.req.integrity = fetch.options.integrity;
         dial.req.cache = fetch.options.cache;
         dial.req.delivery = fetch.options.delivery;

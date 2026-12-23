@@ -10,8 +10,8 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use net::{
-    HopBudget, NetError, TimeoutKind, Transport, TransportError, WireRequest, WireResponse,
-    buffered_body, isomorphic_decode, isomorphic_encode,
+    HopBudget, NetError, RequestBody, TimeoutKind, Transport, TransportError, WireRequest,
+    WireResponse, buffered_body, isomorphic_decode, isomorphic_encode,
 };
 
 use crate::bindings::tinybrowser::browser::host;
@@ -166,6 +166,16 @@ impl HostTransport {
         budget: HopBudget,
     ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
         Box::pin(async move {
+            // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a body with a null source needs an HTTP/2 connection, and the host does not tell which protocol it will use.
+            let body = match request.body {
+                Some(RequestBody::Bytes(bytes)) => Some(bytes.to_vec()),
+                Some(RequestBody::Stream(_)) => {
+                    return Err(refused(
+                        "the wasm host transport cannot stream a request body",
+                    ));
+                }
+                None => None,
+            };
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let host_request = FetchRequest {
                 id,
@@ -180,7 +190,7 @@ impl HostTransport {
                         value: isomorphic_decode(value),
                     })
                     .collect(),
-                body: request.body.as_ref().map(|body| body.to_vec()),
+                body,
                 timeout_ms: budget
                     .remaining()
                     .map(|left| u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),

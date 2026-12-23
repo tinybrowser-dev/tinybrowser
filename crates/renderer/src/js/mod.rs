@@ -60,6 +60,7 @@ pub use runtime::Stop;
 pub(crate) use runtime::{FrameRuntime, SharedRuntime};
 pub(crate) use world::{FrameNavigation, NavigationTarget, RealmRegistry};
 
+use crate::body_streams::BodyEvent;
 use crate::protocol::TimeZone;
 use crate::scheduler::SchedulerTaskId;
 use crate::time_zone::{self, TimeZoneCell};
@@ -379,6 +380,8 @@ pub(crate) struct DialOptions {
     pub(crate) body_len: u64,
     // https://fetch.spec.whatwg.org/#concept-request-body
     pub(crate) has_body: bool,
+    // https://fetch.spec.whatwg.org/#concept-body-source
+    pub(crate) upload: Option<crate::protocol::UploadId>,
     pub(crate) integrity: Option<String>,
     pub(crate) cache: crate::protocol::RequestCache,
     pub(crate) delivery: crate::protocol::BodyDelivery,
@@ -461,6 +464,9 @@ impl DialOptions {
                 .unwrap_or(false),
             body_len: options.get::<_, Option<u64>>("bodySize")?.unwrap_or(0),
             has_body: options.get::<_, Option<bool>>("hasBody")?.unwrap_or(false),
+            upload: options
+                .get::<_, Option<u64>>("upload")?
+                .map(crate::protocol::UploadId::new),
             integrity: options.get::<_, Option<String>>("integrity")?,
             cache,
             delivery,
@@ -1533,6 +1539,31 @@ impl JsRealm {
                     return Ok(());
                 };
                 func.call::<_, ()>(())?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    pub(crate) fn deliver_body_event(&self, event: BodyEvent) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let bridge = bridge::object(&ctx)?;
+                match event {
+                    BodyEvent::Read { stream, read } => {
+                        let finish: Function = bridge.get("__tbFinishBodyRead")?;
+                        let failed = read.is_err();
+                        let chunk = read
+                            .unwrap_or_default()
+                            .map(|bytes| TypedArray::new(ctx.clone(), bytes))
+                            .transpose()?;
+                        finish.call::<_, ()>((stream.get(), chunk, failed))?;
+                    }
+                    BodyEvent::Upload { upload, wants_more } => {
+                        let resume: Function = bridge.get("__tbResumeUpload")?;
+                        resume.call::<_, ()>((upload.get(), wants_more))?;
+                    }
+                }
                 Ok(())
             })
         })
@@ -4285,32 +4316,65 @@ fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
                 .is_ok_and(|parsed| !secure_context::is_potentially_trustworthy(&parsed))
         }),
     )?;
-    let read_world = Rc::downgrade(world);
+    let realm = world.borrow().realm_id();
+    let read_outbox = Rc::clone(&world.borrow().outbox);
     bridge::object(ctx)?.set(
-        "__tbFetchRead",
-        Func::from(move |stream: u64| -> rquickjs::Result<Option<Vec<u8>>> {
-            let Some(read_world) = read_world.upgrade() else {
-                return Ok(None);
-            };
-            read_world
-                .borrow()
-                .runtime
-                .services
-                .dial_read(crate::protocol::StreamId::from_page(stream))
-                .map_err(|_| rquickjs::Error::new_from_js("dial", "network error"))
+        "__tbReadBody",
+        Func::from(move |stream: u64| {
+            read_outbox.borrow_mut().push_back(RealmRequest::ReadBody {
+                realm,
+                stream: crate::protocol::StreamId::from_page(stream),
+            });
         }),
     )?;
-    let cancel_world = Rc::downgrade(world);
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    let upload_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
-        "__tbFetchCancel",
+        "__tbOpenUpload",
+        Func::from(move |ctx: Ctx<'_>| {
+            upload_world
+                .upgrade()
+                .map(|world| world.borrow().runtime.next_upload_id().get())
+                .ok_or_else(|| Exception::throw_internal(&ctx, "the realm is gone"))
+        }),
+    )?;
+    let upload_outbox = Rc::clone(&world.borrow().outbox);
+    bridge::object(ctx)?.set(
+        "__tbSendUpload",
+        Func::from(move |upload: u64, chunk: Option<TypedArray<'_, u8>>| {
+            upload_outbox
+                .borrow_mut()
+                .push_back(RealmRequest::SendUpload {
+                    realm,
+                    upload: crate::protocol::UploadId::new(upload),
+                    part: chunk.map_or(crate::protocol::UploadPart::End, |chunk| {
+                        crate::protocol::UploadPart::Chunk(bindings::buffer_source_copy(&chunk))
+                    }),
+                });
+        }),
+    )?;
+    let abort_outbox = Rc::clone(&world.borrow().outbox);
+    bridge::object(ctx)?.set(
+        "__tbAbortUpload",
+        Func::from(move |upload: u64| {
+            abort_outbox
+                .borrow_mut()
+                .push_back(RealmRequest::SendUpload {
+                    realm,
+                    upload: crate::protocol::UploadId::new(upload),
+                    part: crate::protocol::UploadPart::Abort,
+                });
+        }),
+    )?;
+    let cancel_outbox = Rc::clone(&world.borrow().outbox);
+    bridge::object(ctx)?.set(
+        "__tbCancelBody",
         Func::from(move |stream: u64| {
-            if let Some(cancel_world) = cancel_world.upgrade() {
-                cancel_world
-                    .borrow()
-                    .runtime
-                    .services
-                    .cancel_stream(crate::protocol::StreamId::from_page(stream));
-            }
+            cancel_outbox
+                .borrow_mut()
+                .push_back(RealmRequest::CancelBody(
+                    crate::protocol::StreamId::from_page(stream),
+                ));
         }),
     )?;
     Ok(())

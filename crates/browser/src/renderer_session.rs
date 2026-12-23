@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use renderer::{
-    BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
-    ExecutionTarget, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext,
-    ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost,
-    ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost, StorageKind,
-    TURN_SCRIPT_BUDGET, TabError,
+    BodyReadCompletion, BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine,
+    EngineGroup, ExecutionTarget, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+    ExtensionContext, ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost,
+    ServiceWorkerHost, ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost,
+    StorageKind, TURN_SCRIPT_BUDGET, TabError,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 use tokio::sync::Notify;
@@ -57,6 +57,8 @@ pub(crate) struct Pump {
     pub(crate) failed: bool,
 }
 
+pub(crate) type ServiceCompletion = Box<dyn FnOnce(Option<ServicePayload>) + Send + 'static>;
+
 pub(crate) trait HostClient: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload>;
 
@@ -75,6 +77,14 @@ pub(crate) trait HostClient: Send + Sync + 'static {
         request: DialRequest,
         completion: DialCompletion,
     ) -> DialCancellation;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a call whose answer waits on the network must not block the event loop; None means that the browser is gone.
+    fn call_with(
+        &self,
+        assignment: RendererAssignmentId,
+        call: ServiceCall,
+        completion: ServiceCompletion,
+    );
 
     fn dial_blocking(
         &self,
@@ -184,15 +194,34 @@ impl NetworkHost for HostServices {
         self.client.dial_blocking(self.assignment, request, timeout)
     }
 
-    fn dial_read(
+    fn read_body(&self, stream: renderer::StreamId, completion: BodyReadCompletion) {
+        self.client.call_with(
+            self.assignment,
+            network::ReadBody { id: stream }.into(),
+            Box::new(move |reply| {
+                let read =
+                    or_unavailable(service_reply::<network::ReadBody>(reply), dial_unavailable);
+                completion(read.map(|chunk| chunk.map(BodyChunk::into_bytes)));
+            }),
+        );
+    }
+
+    fn send_upload(
         &self,
-        stream: renderer::StreamId,
-    ) -> Result<Option<Vec<u8>>, renderer::DialFailure> {
-        or_unavailable(
-            self.request(network::DialRead { id: stream }),
-            dial_unavailable,
-        )
-        .map(|chunk| chunk.map(BodyChunk::into_bytes))
+        upload: renderer::UploadId,
+        part: renderer::UploadPart,
+        completion: renderer::UploadCompletion,
+    ) {
+        self.client.call_with(
+            self.assignment,
+            network::SendUpload { id: upload, part }.into(),
+            Box::new(move |reply| {
+                completion(or_unavailable(
+                    service_reply::<network::SendUpload>(reply),
+                    || false,
+                ));
+            }),
+        );
     }
 
     fn cancel_stream(&self, stream: renderer::StreamId) {

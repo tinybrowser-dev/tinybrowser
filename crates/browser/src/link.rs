@@ -834,13 +834,11 @@ async fn route_service_call(
         ServiceCall::Network(NetworkCall::Dial(network::Dial(request))) => {
             return route_dial_call(context, id, assignment_id, &assignment, request);
         }
-        ServiceCall::Network(NetworkCall::DialRead(network::DialRead { id: stream })) => {
-            let result = assignment
-                .network
-                .read_stream(assignment_id, stream)
-                .await
-                .map(|chunk| chunk.map(BodyChunk::new));
-            send_typed_reply::<network::DialRead>(&context.responder, id, &result).await?;
+        ServiceCall::Network(NetworkCall::ReadBody(network::ReadBody { id: stream })) => {
+            route_body_read(context, id, assignment_id, &assignment, stream);
+        }
+        ServiceCall::Network(NetworkCall::SendUpload(network::SendUpload { id: upload, part })) => {
+            route_upload(context, id, assignment_id, &assignment, upload, part);
         }
         ServiceCall::Network(NetworkCall::CancelStream(network::CancelStream { id: stream })) => {
             assignment.network.cancel_stream(assignment_id, stream);
@@ -1250,6 +1248,53 @@ fn initiator_url(origin: &url::Origin) -> Url {
     }
 }
 
+// https://fetch.spec.whatwg.org/#concept-http-network-fetch — the wait for a chunk runs in parallel, so it never delays the renderer's other calls, such as the one that cancels this body.
+fn route_body_read(
+    context: &ServiceContext,
+    id: RequestId,
+    assignment_id: RendererAssignmentId,
+    assignment: &Assignment,
+    stream: renderer::StreamId,
+) {
+    let network = assignment.network.clone();
+    reply_in_parallel::<network::ReadBody>(context, id, async move {
+        network
+            .read_stream(assignment_id, stream)
+            .await
+            .map(|chunk| chunk.map(BodyChunk::new))
+    });
+}
+
+// https://fetch.spec.whatwg.org/#concept-request-transmit-body
+fn route_upload(
+    context: &ServiceContext,
+    id: RequestId,
+    assignment_id: RendererAssignmentId,
+    assignment: &Assignment,
+    upload: renderer::UploadId,
+    part: renderer::UploadPart,
+) {
+    let network = assignment.network.clone();
+    reply_in_parallel::<network::SendUpload>(context, id, async move {
+        network.send_upload(assignment_id, upload, part).await
+    });
+}
+
+fn reply_in_parallel<C: crate::wire::ServiceRequest>(
+    context: &ServiceContext,
+    id: RequestId,
+    reply: impl Future<Output = C::Reply> + Send + 'static,
+) {
+    let responder = context.responder.clone();
+    let kill = context.kill.clone();
+    rt::spawn(async move {
+        let reply = ServicePayload::reply::<C>(&reply.await);
+        if send_reply(&responder, id, reply).await.is_err() {
+            let _result = kill.send(true);
+        }
+    });
+}
+
 fn route_dial_call(
     context: &ServiceContext,
     id: RequestId,
@@ -1296,6 +1341,11 @@ fn route_dial_call(
     };
     let browser = context.browser.clone();
     let site = assignment.site.clone();
+    let uploads = assignment.network.clone();
+    let upload = task.request.upload;
+    if let Some(upload) = upload {
+        uploads.open_upload(assignment_id, upload);
+    }
     rt::spawn(async move {
         let outcome = match (task.request.policy, task.request.frame, task.tab_id) {
             (renderer::RequestPolicy::FrameLoad, Some(frame), Some(tab)) => {
@@ -1306,6 +1356,9 @@ fn route_dial_call(
             _ => task.run().await,
         };
         dials.lock().remove(&id);
+        if let Some(upload) = upload {
+            uploads.settle_upload(assignment_id, upload, outcome.is_err());
+        }
         if responder
             .reply(
                 id,
@@ -1544,19 +1597,6 @@ fn sync_window_open(
             Some(ServicePayload::reply::<browsing::WindowOpen>(&window))
         }
     }
-}
-
-// https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body while the browser keeps the stream producer running, and a chunk may take arbitrarily long to arrive, so only the kill watch may end the wait.
-fn sync_dial_read(
-    kill: &watch::Sender<bool>,
-    authority: &Assignment,
-    assignment: RendererAssignmentId,
-    id: renderer::StreamId,
-) -> ServicePayload {
-    let result = wait_for_host(kill, None, authority.network.read_stream(assignment, id))
-        .unwrap_or(Err(renderer::DialFailure::Timeout))
-        .map(|chunk| chunk.map(BodyChunk::new));
-    ServicePayload::reply::<network::DialRead>(&result)
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a browser that is shutting down must end the wait instead of leaking the renderer thread.
@@ -2309,7 +2349,8 @@ impl ServiceContext {
             }
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
             // https://websockets.spec.whatwg.org/#concept-websocket-establish — establishment spawns on the browser runtime, so a synchronous host call leaves it to the asynchronous service path.
-            ServiceCall::WebSocket(_) => None,
+            ServiceCall::WebSocket(_)
+            | ServiceCall::Network(NetworkCall::ReadBody(_) | NetworkCall::SendUpload(_)) => None,
             ServiceCall::Extension(Extension {
                 context: extension_context,
                 caller,
@@ -2329,9 +2370,7 @@ impl ServiceContext {
                 authority.network.cancel_stream(assignment, id);
                 Some(ServicePayload::reply::<network::CancelStream>(&()))
             }
-            ServiceCall::Network(NetworkCall::DialRead(network::DialRead { id })) => {
-                Some(sync_dial_read(&self.kill, &authority, assignment, id))
-            }
+            // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a chunk may take arbitrarily long to move, so bodies only pass through the asynchronous service path.
             ServiceCall::Network(NetworkCall::Dial(network::Dial(request))) => {
                 if request.url.scheme() != crate::extension::EXTENSION_SCHEME
                     || !destination_matches_policy(&request)

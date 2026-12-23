@@ -61,4 +61,6 @@ secure-context = { workspace = true }
 url = { version = "2", features = ["serde"] }
 
 [dev-dependencies]
+hyper = { version = "1", features = ["server"] }
+native-tls = { version = "0.2", features = ["alpn-accept"] }
 tokio = { version = "1.53", default-features = false, features = ["rt", "macros"] }

@@ -5,6 +5,7 @@ pub use ::dom::{
     documents, dom_string, emulation, html_parse, integrity_verifies, names, parse_html, protocol,
     sniff, xml,
 };
+mod body_streams;
 mod document;
 mod engine;
 mod fonts;
@@ -61,27 +62,28 @@ pub use extensions::{
 pub use js::{Stop, TURN_SCRIPT_BUDGET, derive_random_seed};
 pub use protocol::{
     ActionElementRef, ActionOrigin, ActionOriginError, AxNode, AxProperty, AxPropertyValue,
-    AxTreeOptions, BlobRecord, BodyDelivery, BrowserEvent, BrowserServices, BrowsingContextHost,
-    ConsoleLevel, ContextName, CorsMode, CorsRequest, DeviceScaleFactor, DialCancellation,
-    DialCompletion, DialFailure, DialKind, DialOutcome, DialRequest, DomBoxModel, DomNode,
-    DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest, DomStyleSheet, DriverScript,
-    Emulation, EntryId, ExecutionTarget, ExtensionHost, FiniteF64, ForcedColorsTheme, FrameId,
-    GeolocationCoordinates, GeolocationEmulation, HistoryHandling, HistorySnapshot,
-    HistoryUpdateKind, HttpHead, HyperlinkDownload, InitScript, InitScriptId, InputEvent,
-    InvalidJsHeapLimit, JsHeapLimit, LocalWindowInit, LocalWindowScripts, MAX_HISTORY_STATE_BYTES,
-    MAX_HISTORY_URL_BYTES, MAX_RESPONSE_BODY_BYTES, MediaFeature, MediaFeatureValue, MediaKeyword,
-    MediaMatch, MessagingHost, Mount, NameChange, NavigationPayload, NavigationSource, NetworkHost,
-    NoExtensionHost, NodeFlag, NodeFlags, OpenedWindow, OpenerPolicy, OrientationType, PageState,
-    PointerActionProps, PolicyContainer, PostedMessage, PromptKind, PromptOutcome, ReferrerRequest,
-    RenderRequest, RendererEvent, RequestCache, RequestInitiator, RequestPolicy,
-    ResolvedActionOrigin, ResourceLimit, ResponseBody, ResponseHead, ResponseSource,
-    STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation, ScreencastFormat, ScreencastFrame,
-    ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
-    ScriptCookie, ScriptFailure, ScriptSource, SerializedOrigin, ServiceWorkerClient,
-    ServiceWorkerHost, ServiceWorkerOutcome, StackFrame, StorageChange, StorageError, StorageHost,
-    StorageKey, StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone,
-    TimerId, UnloadCheck, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest,
-    WebSocketPayload, WebSocketTarget, WindowId, WorkerId, WorkerOwner, WorkerStart,
+    AxTreeOptions, BlobRecord, BodyDelivery, BodyRead, BodyReadCompletion, BrowserEvent,
+    BrowserServices, BrowsingContextHost, ConsoleLevel, ContextName, CorsMode, CorsRequest,
+    DeviceScaleFactor, DialCancellation, DialCompletion, DialFailure, DialKind, DialOutcome,
+    DialRequest, DomBoxModel, DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest,
+    DomStyleSheet, DriverScript, Emulation, EntryId, ExecutionTarget, ExtensionHost, FiniteF64,
+    ForcedColorsTheme, FrameId, GeolocationCoordinates, GeolocationEmulation, HistoryHandling,
+    HistorySnapshot, HistoryUpdateKind, HttpHead, HyperlinkDownload, InitScript, InitScriptId,
+    InputEvent, InvalidJsHeapLimit, JsHeapLimit, LocalWindowInit, LocalWindowScripts,
+    MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES, MAX_RESPONSE_BODY_BYTES, MediaFeature,
+    MediaFeatureValue, MediaKeyword, MediaMatch, MessagingHost, Mount, NameChange,
+    NavigationPayload, NavigationSource, NetworkHost, NoExtensionHost, NodeFlag, NodeFlags,
+    OpenedWindow, OpenerPolicy, OrientationType, PageState, PointerActionProps, PolicyContainer,
+    PostedMessage, PromptKind, PromptOutcome, ReferrerRequest, RenderRequest, RendererEvent,
+    RequestCache, RequestInitiator, RequestPolicy, ResolvedActionOrigin, ResourceLimit,
+    ResponseBody, ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags,
+    ScreenOrientation, ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions,
+    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource,
+    SerializedOrigin, ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome, StackFrame,
+    StorageChange, StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError,
+    TabState, TargetName, TargetOrigin, TimeZone, TimerId, UnloadCheck, UploadCompletion, UploadId,
+    UploadPart, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest, WebSocketPayload,
+    WebSocketTarget, WindowId, WorkerId, WorkerOwner, WorkerStart,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

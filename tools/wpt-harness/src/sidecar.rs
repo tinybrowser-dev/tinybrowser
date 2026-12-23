@@ -1,11 +1,23 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use net::{NetError, TransportError, WireRequest};
+use http_body::Frame;
+use http_body_util::BodyExt as _;
+use net::{NetError, RequestBody, TransportError, WireBody, WireRequest};
+use tokio::sync::{mpsc, oneshot};
+use url::Url;
 
 const SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
+
+const BODY_CHUNK_BYTES: usize = 64 * 1024;
+
+const H2_PORT: u16 = 9000;
+
+const QUEUED_BODY_CHUNKS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sidecar {
@@ -15,7 +27,39 @@ pub struct Sidecar {
 pub struct SidecarResponse {
     pub status: u16,
     pub headers: net::HeaderMap,
-    pub body: Bytes,
+    pub body: WireBody,
+}
+
+// https://fetch.spec.whatwg.org/#concept-body-stream
+struct SidecarBody(mpsc::Receiver<Result<Bytes, NetError>>);
+
+impl http_body::Body for SidecarBody {
+    type Data = Bytes;
+    type Error = NetError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, NetError>>> {
+        self.0
+            .poll_recv(context)
+            .map(|chunk| chunk.map(|chunk| chunk.map(Frame::data)))
+    }
+}
+
+struct ResponseHead {
+    status: u16,
+    headers: net::HeaderMap,
+    framing: BodyFraming,
+}
+
+// https://httpwg.org/specs/rfc9112.html#message.body.length
+#[derive(Clone)]
+enum BodyFraming {
+    Empty,
+    Chunked,
+    Length(u64),
+    UntilClose,
 }
 
 impl Sidecar {
@@ -24,18 +68,22 @@ impl Sidecar {
         Self { address }
     }
 
-    fn exchange_blocking(&self, request: &WireRequest) -> Result<SidecarResponse, NetError> {
+    fn connect_and_send(
+        &self,
+        request: &WireRequest,
+        body: Option<&Bytes>,
+    ) -> Result<BufReader<DeadlineStream>, NetError> {
         let deadline = Instant::now() + SIDECAR_TIMEOUT;
         let mut stream = TcpStream::connect_timeout(&self.address, SIDECAR_TIMEOUT)
             .map_err(|error| transport(&format!("sidecar connect: {error}")))?;
         stream
             .set_write_timeout(Some(SIDECAR_TIMEOUT))
             .map_err(|error| transport(&format!("sidecar timeout: {error}")))?;
-        let head = request_head(request);
+        let head = request_head(request, body);
         stream
             .write_all(&head)
             .map_err(|error| transport(&format!("sidecar write: {error}")))?;
-        if let Some(body) = &request.body {
+        if let Some(body) = body {
             stream
                 .write_all(body)
                 .map_err(|error| transport(&format!("sidecar write: {error}")))?;
@@ -43,19 +91,81 @@ impl Sidecar {
         stream
             .flush()
             .map_err(|error| transport(&format!("sidecar flush: {error}")))?;
-        read_response(DeadlineStream { stream, deadline })
+        Ok(BufReader::new(DeadlineStream { stream, deadline }))
     }
 
-    // https://fetch.spec.whatwg.org/#concept-fetch — a wptserve handler may block for its whole client timeout, and the browser's runtime is single-threaded, so the socket is only read on a blocking thread.
-    pub async fn exchange(&self, request: WireRequest) -> Result<SidecarResponse, NetError> {
+    fn exchange_blocking(
+        &self,
+        request: &WireRequest,
+        request_body: Option<&Bytes>,
+        head: oneshot::Sender<Result<ResponseHead, NetError>>,
+        body: &mpsc::Sender<Result<Bytes, NetError>>,
+    ) {
+        let sent = self.connect_and_send(request, request_body);
+        let received = sent.and_then(|mut reader| {
+            let received = read_head(&mut reader, request)?;
+            Ok((reader, received))
+        });
+        let (mut reader, received) = match received {
+            Ok(received) => received,
+            Err(error) => {
+                let _ = head.send(Err(error));
+                return;
+            }
+        };
+        let framing = received.framing.clone();
+        if head.send(Ok(received)).is_err() {
+            return;
+        }
+        if let Err(error) = send_body(&mut reader, &framing, body) {
+            let _ = body.blocking_send(Err(error));
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-fetch — a wptserve handler may block for its whole client timeout, and the browser's runtime is single-threaded, so the socket is only read on a blocking thread, which stops when the browser drops the body.
+    pub async fn exchange(
+        &self,
+        request: WireRequest,
+        request_body: Option<Bytes>,
+    ) -> Result<SidecarResponse, NetError> {
         let sidecar = *self;
-        tokio::task::spawn_blocking(move || sidecar.exchange_blocking(&request))
+        let (head, received) = oneshot::channel();
+        let (sender, body) = mpsc::channel(QUEUED_BODY_CHUNKS);
+        let _thread = tokio::task::spawn_blocking(move || {
+            sidecar.exchange_blocking(&request, request_body.as_ref(), head, &sender);
+        });
+        let head = received
             .await
-            .map_err(|error| transport(&format!("sidecar thread: {error}")))?
+            .map_err(|error| transport(&format!("sidecar thread: {error}")))??;
+        Ok(SidecarResponse {
+            status: head.status,
+            headers: head.headers,
+            body: SidecarBody(body).boxed_unsync(),
+        })
     }
 }
 
-fn request_head(request: &WireRequest) -> Vec<u8> {
+// https://fetch.spec.whatwg.org/#concept-http-network-fetch — a body with a null source is a network error on an HTTP/1.x connection, and wptserve speaks HTTP/2 only on its own port.
+pub async fn read_request_body(
+    url: &Url,
+    body: Option<RequestBody>,
+) -> Result<Option<Bytes>, NetError> {
+    match body {
+        None => Ok(None),
+        Some(RequestBody::Bytes(bytes)) => Ok(Some(bytes)),
+        Some(RequestBody::Stream(stream)) if url.port() == Some(H2_PORT) => {
+            let body = stream
+                .into_body()
+                .collect()
+                .await
+                .map_err(|error| transport(&error.to_string()))?;
+            Ok(Some(body.to_bytes()))
+        }
+        Some(RequestBody::Stream(_)) => Err(transport("a streamed request body needs HTTP/2")),
+    }
+}
+
+fn request_head(request: &WireRequest, body: Option<&Bytes>) -> Vec<u8> {
     let mut target = request.url.path().to_owned();
     if let Some(query) = request.url.query() {
         target.push('?');
@@ -83,10 +193,9 @@ fn request_head(request: &WireRequest) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
     }
     let _ = write!(out, "Connection: close\r\n");
-    match &request.body {
+    match body {
         Some(body) => {
             let _ = write!(out, "Content-Length: {}\r\n\r\n", body.len());
-            out.extend_from_slice(body);
         }
         None => out.extend_from_slice(b"\r\n"),
     }
@@ -115,9 +224,8 @@ impl Read for DeadlineStream {
     }
 }
 
-fn read_response(stream: impl Read) -> Result<SidecarResponse, NetError> {
-    let mut reader = BufReader::new(stream);
-    let status_line = read_line(&mut reader)?;
+fn read_head(reader: &mut impl BufRead, request: &WireRequest) -> Result<ResponseHead, NetError> {
+    let status_line = read_line(reader)?;
     let status = status_line
         .as_bytes()
         .split(|byte| *byte == b' ')
@@ -129,7 +237,7 @@ fn read_response(stream: impl Read) -> Result<SidecarResponse, NetError> {
     let mut chunked = false;
     let mut content_length = None;
     loop {
-        let line = read_line(&mut reader)?;
+        let line = read_line(reader)?;
         if line.is_empty() {
             break;
         }
@@ -140,32 +248,73 @@ fn read_response(stream: impl Read) -> Result<SidecarResponse, NetError> {
         if lower == "transfer-encoding" && value.eq_ignore_ascii_case("chunked") {
             chunked = true;
         } else if lower == "content-length" {
-            content_length = value.trim().parse::<usize>().ok();
+            content_length = value.trim().parse::<u64>().ok();
         }
         headers
             .append(&name, value.as_bytes().to_vec())
             .map_err(|_| transport("sidecar sent an invalid header"))?;
     }
-    let body = if chunked {
-        read_chunked(&mut reader)?
-    } else if let Some(length) = content_length {
-        let mut body = vec![0; length];
-        reader
-            .read_exact(&mut body)
-            .map_err(|error| transport(&format!("sidecar body: {error}")))?;
-        body
+    let framing = if request.method.as_str() == "HEAD" || matches!(status, 100..=199 | 204 | 304) {
+        BodyFraming::Empty
+    } else if chunked {
+        BodyFraming::Chunked
     } else {
-        let mut body = Vec::new();
-        reader
-            .read_to_end(&mut body)
-            .map_err(|error| transport(&format!("sidecar body: {error}")))?;
-        body
+        content_length.map_or(BodyFraming::UntilClose, BodyFraming::Length)
     };
-    Ok(SidecarResponse {
+    Ok(ResponseHead {
         status,
         headers,
-        body: Bytes::from(body),
+        framing,
     })
+}
+
+fn send_body(
+    reader: &mut impl BufRead,
+    framing: &BodyFraming,
+    body: &mpsc::Sender<Result<Bytes, NetError>>,
+) -> Result<(), NetError> {
+    match framing {
+        BodyFraming::Empty => Ok(()),
+        BodyFraming::Chunked => send_chunked(reader, body),
+        BodyFraming::Length(length) => {
+            let _open = send_exactly(reader, *length, body)?;
+            Ok(())
+        }
+        BodyFraming::UntilClose => loop {
+            let chunk = read_chunk(reader, BODY_CHUNK_BYTES)?;
+            if chunk.is_empty() || body.blocking_send(Ok(chunk)).is_err() {
+                return Ok(());
+            }
+        },
+    }
+}
+
+fn read_chunk(reader: &mut impl BufRead, limit: usize) -> Result<Bytes, NetError> {
+    let mut chunk = vec![0; limit.min(BODY_CHUNK_BYTES)];
+    let read = reader
+        .read(&mut chunk)
+        .map_err(|error| transport(&format!("sidecar body: {error}")))?;
+    chunk.truncate(read);
+    Ok(Bytes::from(chunk))
+}
+
+fn send_exactly(
+    reader: &mut impl BufRead,
+    length: u64,
+    body: &mpsc::Sender<Result<Bytes, NetError>>,
+) -> Result<bool, NetError> {
+    let mut remaining = length;
+    while remaining > 0 {
+        let chunk = read_chunk(reader, usize::try_from(remaining).unwrap_or(usize::MAX))?;
+        if chunk.is_empty() {
+            return Err(transport("sidecar body: the connection closed early"));
+        }
+        remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
+        if body.blocking_send(Ok(chunk)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn read_line(reader: &mut impl BufRead) -> Result<String, NetError> {
@@ -192,22 +341,22 @@ fn split_header(line: &[u8]) -> Option<(String, String)> {
 }
 
 // https://httpwg.org/specs/rfc9112.html#chunked.encoding
-fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, NetError> {
-    let mut body = Vec::new();
+fn send_chunked(
+    reader: &mut impl BufRead,
+    body: &mpsc::Sender<Result<Bytes, NetError>>,
+) -> Result<(), NetError> {
     loop {
         let size = read_line(reader)?;
         let size = size.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size, 16)
+        let size = u64::from_str_radix(size, 16)
             .map_err(|_| transport("sidecar sent a bad chunk size"))?;
         if size == 0 {
             while !read_line(reader)?.is_empty() {}
-            return Ok(body);
+            return Ok(());
         }
-        let mut chunk = vec![0; size];
-        reader
-            .read_exact(&mut chunk)
-            .map_err(|error| transport(&format!("sidecar chunk: {error}")))?;
-        body.extend_from_slice(&chunk);
+        if !send_exactly(reader, size, body)? {
+            return Ok(());
+        }
         let _end = read_line(reader)?;
     }
 }

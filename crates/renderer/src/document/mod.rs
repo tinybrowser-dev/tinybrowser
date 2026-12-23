@@ -27,6 +27,8 @@ use self::dials::DialLedger;
 use self::load::{FrameLoads, LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
 use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
+use crate::body_streams::{BodyEvent, DocumentBodies};
+use crate::render::TinyNetProvider;
 
 mod csp;
 pub(crate) mod dial;
@@ -216,6 +218,7 @@ enum Task {
     DeferredSchedulerTurn,
     DialFinished(DialId, Box<CompletedDial>),
     DialFailed(DialId, Box<FailedDial>),
+    Body(crate::task_queue::RealmId, BodyEvent),
     WindowMessage(WindowMessage),
     StorageEvent(crate::storage::PendingStorageEvent),
     RemoteMessage(crate::protocol::WindowId, crate::protocol::PostedMessage),
@@ -632,7 +635,7 @@ pub(crate) struct Document {
     world: Rc<RefCell<World>>,
     js_runtime: JsRuntimeHandle,
     wake: Arc<Notify>,
-    net_provider: std::sync::Arc<crate::render::TinyNetProvider>,
+    net_provider: std::sync::Arc<TinyNetProvider>,
     blitz_shell: std::sync::Arc<crate::render::TinyShell>,
     #[cfg(test)]
     blitz_resolve_passes: u64,
@@ -676,6 +679,8 @@ pub(crate) struct Document {
     observations_pending: Rc<Cell<bool>>,
     timers: crate::timers::TimerQueue<Option<(crate::task_queue::RealmId, PageTimerId)>>,
     dials: DialLedger,
+    // https://fetch.spec.whatwg.org/#concept-body-stream
+    bodies: DocumentBodies,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
     deferred_image_events: VecDeque<(crate::task_queue::TaskSource, Task)>,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -1088,8 +1093,7 @@ impl Document {
         } = new_world(frame, runtime, init_scripts, bindings);
         let (blitz_tx, blitz_rx) = tokio::sync::mpsc::unbounded_channel();
         let (settle_tx, settle_rx) = std::sync::mpsc::channel();
-        let net_provider =
-            std::sync::Arc::new(crate::render::TinyNetProvider::new(blitz_tx, settle_tx));
+        let net_provider = Arc::new(TinyNetProvider::new(blitz_tx, settle_tx));
         let observations_pending = Rc::clone(&world.borrow().observations_pending);
         Self {
             world,
@@ -1123,6 +1127,7 @@ impl Document {
             observations_pending,
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
+            bodies: DocumentBodies::new(),
             deferred_image_events: VecDeque::new(),
             image_load_delays: HashMap::new(),
             connected_images: HashSet::new(),
@@ -3309,6 +3314,20 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document
+    fn end_network_activity(&mut self) {
+        let old = std::mem::replace(
+            &mut self.dials,
+            DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),
+        );
+        old.terminate();
+        self.bodies.streams.cancel_all(&*self.services);
+        // https://websockets.spec.whatwg.org/#close-the-websocket
+        for id in std::mem::take(&mut self.websockets) {
+            self.services.websocket_cancel(id);
+        }
+    }
+
     fn reset_js_realm(&mut self) {
         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
         for task in self.tasks.take_all() {
@@ -3330,15 +3349,7 @@ impl Document {
             .evaluation_replies
             .borrow_mut()
             .retain(|_, slot| matches!(slot, crate::js::world::EvaluationSlot::Complete(_)));
-        let old = std::mem::replace(
-            &mut self.dials,
-            DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),
-        );
-        old.terminate();
-        // https://websockets.spec.whatwg.org/#close-the-websocket
-        for id in std::mem::take(&mut self.websockets) {
-            self.services.websocket_cancel(id);
-        }
+        self.end_network_activity();
         self.load_delay = LoadDelay::default();
         self.events.retain(|(_, event)| {
             !matches!(

@@ -8,7 +8,9 @@ use std::time::Instant;
 use dial::body::{BodyEvent, BodyMode, BodyReader};
 use dial::{Admission, BodyStream, DialDelivery, DialHead, Dialer, StreamInput};
 use net::{Agent, AgentOptions, Method, Request, Transport};
-use renderer::{DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId};
+use renderer::{
+    DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId, UploadId, UploadPart,
+};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
@@ -334,6 +336,14 @@ struct StreamEntry {
 
 type StreamMap = Arc<SyncMutex<HashMap<StreamId, StreamEntry>>>;
 
+// https://fetch.spec.whatwg.org/#concept-request-transmit-body
+struct UploadEntry {
+    chunks: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Sender<net::RequestChunk>>>,
+    stream: net::RequestStream,
+}
+
+type UploadMap = Arc<SyncMutex<HashMap<(RendererAssignmentId, UploadId), UploadEntry>>>;
+
 fn abort_stream(entry: Option<StreamEntry>) {
     if let Some(entry) = entry {
         entry.task.abort();
@@ -431,6 +441,7 @@ pub(crate) struct NetworkContext {
     agent: Agent,
     permits: NetworkPermits,
     streams: StreamMap,
+    uploads: UploadMap,
     next_stream: Arc<AtomicU64>,
     broker: Arc<NetworkBroker>,
     user_context: crate::context::UserContextId,
@@ -457,6 +468,7 @@ impl NetworkContext {
             agent: Agent::with_transport(options, transport),
             permits: NetworkPermits::new(),
             streams: Arc::new(SyncMutex::new(HashMap::new())),
+            uploads: Arc::new(SyncMutex::new(HashMap::new())),
             next_stream: Arc::new(AtomicU64::new(1)),
             broker,
             user_context,
@@ -475,6 +487,7 @@ impl NetworkContext {
             tab: Arc::new(Semaphore::new(MAX_TAB_DIALS)),
             keepalive: Arc::new(AtomicUsize::new(0)),
             streams: Arc::clone(&self.streams),
+            uploads: Arc::clone(&self.uploads),
             next_stream: Arc::clone(&self.next_stream),
             broker: Arc::clone(&self.broker),
             user_context: self.user_context.clone(),
@@ -554,6 +567,7 @@ pub(crate) struct TabNetworkHandle {
     tab: Arc<Semaphore>,
     keepalive: Arc<AtomicUsize>,
     streams: StreamMap,
+    uploads: UploadMap,
     next_stream: Arc<AtomicU64>,
     broker: Arc<NetworkBroker>,
     user_context: crate::context::UserContextId,
@@ -1317,7 +1331,7 @@ impl TabNetworkHandle {
             }
         }
         if let Some(body) = prepared.body {
-            request.body = Some(body);
+            request.body = Some(body.into());
         }
         if let Some(content_type) = prepared.content_type {
             request.headers.remove("content-type");
@@ -1959,6 +1973,7 @@ impl TabNetworkHandle {
                 password: credentials.password.clone(),
             }),
             cors_exempt: self.extension_cors_exempt(&request.url, initiator.origin),
+            upload: None,
         }
     }
 
@@ -1990,7 +2005,10 @@ impl TabNetworkHandle {
         loop {
             bodies.begin_attempt();
             let current = retry.as_ref().unwrap_or(request);
-            let options = self.dial_options(current, initiator, credentials.as_ref());
+            let mut options = self.dial_options(current, initiator, credentials.as_ref());
+            options.upload = current
+                .upload
+                .and_then(|upload| self.upload_stream(owner, upload));
             let delivery = match (&held, current.delivery) {
                 (Some(held), _) => DialDelivery::Streamed(held),
                 (None, renderer::BodyDelivery::Stream) => DialDelivery::Streamed(&sink),
@@ -2537,7 +2555,10 @@ impl TabNetworkHandle {
         let Some(rx) = rx else {
             return Ok(None);
         };
-        let mut rx = rx.lock().await;
+        // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a body has one reader, so a second read while one waits is a misuse that fails instead of piling up.
+        let Ok(mut rx) = rx.try_lock() else {
+            return Err(DialFailure::Connect);
+        };
         match rx.recv().await {
             Some(StreamMessage::Chunk(bytes)) => Ok(Some(bytes)),
             Some(StreamMessage::End) | None => {
@@ -2566,7 +2587,75 @@ impl TabNetworkHandle {
         abort_stream(streams.remove(&id));
     }
 
+    pub(crate) fn open_upload(&self, owner: RendererAssignmentId, id: UploadId) {
+        let (chunks, stream) = net::request_stream();
+        self.uploads.lock().insert(
+            (owner, id),
+            UploadEntry {
+                chunks: Arc::new(tokio::sync::Mutex::new(chunks)),
+                stream,
+            },
+        );
+    }
+
+    fn upload_stream(
+        &self,
+        owner: RendererAssignmentId,
+        id: UploadId,
+    ) -> Option<net::RequestStream> {
+        self.uploads
+            .lock()
+            .get(&(owner, id))
+            .map(|entry| entry.stream.clone())
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body — a server may answer before it has read the whole body, so only a failed fetch, or an answer that came without the network, ends the upload.
+    pub(crate) fn settle_upload(&self, owner: RendererAssignmentId, id: UploadId, failed: bool) {
+        let mut uploads = self.uploads.lock();
+        if failed
+            || uploads
+                .get(&(owner, id))
+                .is_some_and(|entry| entry.stream.is_unread())
+        {
+            uploads.remove(&(owner, id));
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    pub(crate) async fn send_upload(
+        &self,
+        owner: RendererAssignmentId,
+        id: UploadId,
+        part: UploadPart,
+    ) -> bool {
+        let chunks = self
+            .uploads
+            .lock()
+            .get(&(owner, id))
+            .map(|entry| Arc::clone(&entry.chunks));
+        let Some(chunks) = chunks else {
+            return false;
+        };
+        // https://fetch.spec.whatwg.org/#concept-request-transmit-body — the page sends a chunk after the network took the last one, so a second one in flight is a misuse that fails instead of piling up.
+        let Ok(chunks) = chunks.try_lock() else {
+            return false;
+        };
+        let accepted = match part {
+            UploadPart::Chunk(bytes) => chunks.send(Ok(bytes.into())).await.is_ok(),
+            UploadPart::Abort => {
+                let _sent = chunks.send(Err(net::RequestAborted)).await;
+                false
+            }
+            UploadPart::End => false,
+        };
+        if !accepted {
+            self.uploads.lock().remove(&(owner, id));
+        }
+        accepted
+    }
+
     pub(crate) fn release_streams(&self, owner: RendererAssignmentId) {
+        self.uploads.lock().retain(|(entry, _), _| *entry != owner);
         let mut streams = self.streams.lock();
         let abandoned: Vec<StreamId> = streams
             .iter()
