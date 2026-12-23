@@ -60,7 +60,7 @@
             rustToolchain
             mbxPackage
             pkgs.pkg-config
-            pkgs.nodejs_24
+            pkgs.nodejs_26
             pkgs.valgrind
             (pkgs.python3.withPackages (ps: [ ps.mako ]))
           ];
