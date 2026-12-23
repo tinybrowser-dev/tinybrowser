@@ -3,73 +3,78 @@
  * Single owner: `tools/wpt-report/src/record.rs`.
  */
 
+import { Effect, Schema } from "effect"
+
 export const RECORD_SCHEMA = 2 as const
 
-export type Counters = {
-  tests: number
-  pass: number
-  expected_fail: number
-  unexpected: number
-  timeout: number
-  crash: number
-  error: number
-  skip: number
-  infra: number
-  flaky: number
-  subtests: number
-  subfail: number
-  subtest_unreported: number
-  time_ms: number
-  [key: `subtest_${string}`]: number
-}
+const count = Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0)))
 
-export type Failure = {
-  test: string
-  subtest: string
-  status: string
-  chunk: string
-  message: string
-}
+export const Counters = Schema.Struct({
+  tests: Schema.Number,
+  pass: Schema.Number,
+  expected_fail: Schema.Number,
+  unexpected: Schema.Number,
+  timeout: Schema.Number,
+  crash: Schema.Number,
+  error: Schema.Number,
+  skip: Schema.Number,
+  infra: Schema.Number,
+  flaky: Schema.Number,
+  subtests: Schema.Number,
+  subfail: Schema.Number,
+  time_ms: Schema.Number,
+  subtest_unreported: count,
+  subtest_pass: count,
+  subtest_fail: count,
+  subtest_timeout: count,
+  subtest_notrun: count,
+  subtest_error: count,
+  subtest_precondition_failed: count,
+  subtest_skip: count,
+})
+export type Counters = typeof Counters.Type
 
-export type RunRecord = {
-  schema: typeof RECORD_SCHEMA
-  product_revision: string | null
-  wpt_revision: string | null
-  suite?: string
-  time_start: number | null
-  time_end: number | null
-  totals: Counters
-  areas: Record<string, Counters>
-  failures?: Array<Failure>
-  infra?: Array<Failure>
-  flaky?: Array<Failure>
-  measured?: Array<string>
-}
+export const Failure = Schema.Struct({
+  test: Schema.String,
+  subtest: Schema.String,
+  status: Schema.String,
+  chunk: Schema.String,
+  message: Schema.String,
+})
+export type Failure = typeof Failure.Type
 
-export type IndexEntry = {
-  sha: string | null
-  date: string
-  wpt_revision: string | null
-  suite?: string
-  totals: Counters
-}
+export const RunRecord = Schema.Struct({
+  schema: Schema.Literal(RECORD_SCHEMA),
+  product_revision: Schema.NullOr(Schema.String),
+  wpt_revision: Schema.NullOr(Schema.String),
+  suite: Schema.optionalKey(Schema.String),
+  time_start: Schema.NullOr(Schema.Number),
+  time_end: Schema.NullOr(Schema.Number),
+  totals: Counters,
+  areas: Schema.Record(Schema.String, Counters),
+})
+export type RunRecord = typeof RunRecord.Type
 
-export type Regression = {
-  sha: string | null
-  previous_sha: string | null
-  wpt_revision: string | null
-  suite?: string
-  comparable: boolean
-  regressions: Array<Failure>
-  new_timeouts: Array<Failure>
-  newly_measured: Array<Failure>
-  fixes: Array<Failure>
-  infra: Array<Failure>
-  flaky: Array<Failure>
-}
+export const IndexEntry = Schema.Struct({
+  sha: Schema.NullOr(Schema.String),
+  date: Schema.String,
+  wpt_revision: Schema.NullOr(Schema.String),
+  suite: Schema.optionalKey(Schema.String),
+  totals: Counters,
+})
+export type IndexEntry = typeof IndexEntry.Type
 
-export type Snapshot = {
-  latest: RunRecord | null
-  index: Array<IndexEntry>
-  regressions: Regression | null
-}
+export const Regression = Schema.Struct({
+  sha: Schema.NullOr(Schema.String),
+  previous_sha: Schema.NullOr(Schema.String),
+  wpt_revision: Schema.NullOr(Schema.String),
+  suite: Schema.optionalKey(Schema.String),
+  comparable: Schema.Boolean,
+  regressions: Schema.Array(Failure),
+  new_timeouts: Schema.Array(Failure),
+  newly_measured: Schema.Array(Failure),
+  fixes: Schema.Array(Failure),
+  infra: Schema.Array(Failure),
+  flaky: Schema.Array(Failure),
+})
+export type Regression = typeof Regression.Type

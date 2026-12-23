@@ -17,7 +17,7 @@ function themeInk(canvas: HTMLCanvasElement): { ink: string; paper: string } {
 
 export function drawHighlightBox(
   canvas: HTMLCanvasElement,
-  options: { rect: DomRect; label?: string; dashed?: boolean },
+  options: { rect: DomRect; label: string | undefined; dashed?: boolean },
 ): void {
   const { rect, label, dashed = false } = options
   const ctx = canvas.getContext("2d")

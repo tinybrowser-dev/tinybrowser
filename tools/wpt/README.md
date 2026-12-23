@@ -218,21 +218,20 @@ segments, with each file's cumulative delay capped at the default file timeout
 (`tools/wpt/timeouts.py`) so a trickle cannot outrun the harness budget. A `.py` path is forwarded to a real wptserve
 process (`tools/wpt/sidecar.py`). `domains[...]` accepts the configured Unicode
 subdomain spellings and expands them to their IDNA form, as `wptserve` does.
-Popups and WebDriver are out of scope: `window.open` returns null and
-`testdriver.js` files belong to the WebDriver lane.
+Popups open as tabs of the hosted browser. `testdriver.js` files belong to the
+WebDriver lane.
 
 ## Fetch core
 
-**The lane runs the real fetch core.** `FsServices` is a `NetworkHost` over
-`net::Agent::with_transport`. Response tainting, CORS and preflight, the no-CORS
-request guards, redirect policy, `Sec-Fetch-*`, referrer selection, and cookies
-all run in this process. Only the one HTTP exchange is an in-memory transport
-that maps `web-platform.test`, `www1.web-platform.test`, `:8443`, and the other
-wptserve hosts to the checkout. A file that asserts a cross-origin `fetch`
-fails with `TypeError`, or that a `no-cors` response is `opaque`, therefore
-measures the same policy the native browser does. Those files belong in the
-parity numbers. Opaque Response Blocking and the browser-side HTTP cache still
-live in `crates/browser` and are not exercised here.
+**The lane runs the real browser.** The host starts a `Browser` in this process
+and gives it an in-memory `net::Transport` that maps `web-platform.test`,
+`www1.web-platform.test`, `:8443`, and the other wptserve hosts to the checkout.
+Everything above that transport is the shipped code: response tainting, CORS and
+preflight, the no-CORS request guards, redirect policy, `Sec-Fetch-*`, referrer
+selection, cookies, the HTTP cache, and Opaque Response Blocking. A file that
+asserts a cross-origin `fetch` fails with `TypeError`, or that a `no-cors`
+response is `opaque`, therefore measures the same policy the native browser
+does. Those files belong in the parity numbers.
 
 ## Results and scoring
 
@@ -247,8 +246,15 @@ approval. Timeout policy (DEFAULT, LONG, and EXTRA seconds) lives in
 per-area counters, per-subtest outcome tallies, and the failure list with the
 diagnostic message dropped. It comes from the same classifier as the printed
 table, so the two cannot disagree. The 335 MB merged wptreport is a debug
-artifact. The record is the hand-off, and `tools/wpt/verdict-cases.json` pins
-its verdict rule against `tools/wpt-report`.
+artifact. The record is the hand-off. `tools/wpt/verdict-cases.json` pins how
+`regression_issue.py` sorts a retried failure.
+
+**A subtest that did not run is a failure.** `NOTRUN` and `PRECONDITION_FAILED`
+count as not passing in the verdict, the failure list, and the "fail" colour of
+the published chart, the way wpt.fyi scores them. Chrome runs those subtests, so
+hiding them would raise the score without fixing anything. Only `SKIP` stays out
+of the count. The record keeps a counter per status, and a status or counter
+`tools/wpt-report` does not know is an error.
 
 `corpus --revision REV --out corpus.json.gz` writes Chrome's per-test subtest
 totals from wpt.fyi. `merge --corpus corpus.json.gz` fills the gap between those

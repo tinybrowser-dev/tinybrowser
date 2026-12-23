@@ -124,7 +124,7 @@ def needs_retry(result: dict, include_timeout: bool = True) -> bool:
         return True
     for subtest in result.get("subtests") or []:
         sub_status = subtest.get("status")
-        if sub_status in ("SKIP", "PASS"):
+        if sub_status in ("SKIP", "PRECONDITION_FAILED", "PASS"):
             continue
         sub_expected = subtest.get("expected")
         if sub_expected is not None and sub_status != sub_expected:

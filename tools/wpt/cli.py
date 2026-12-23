@@ -224,7 +224,7 @@ class Options:
     """
 
     binary: str | None = None
-    fast_binary: str | None = None
+    runner_binary: str | None = None
     wpt_root: str | None = None
     venv: str | None = None
     log_level: str | None = None
@@ -238,7 +238,7 @@ class Options:
         out: list[str] = []
         for name, value in (
             ("--binary", self.binary),
-            ("--fast-binary", self.fast_binary),
+            ("--runner-binary", self.runner_binary),
             ("--wpt-root", self.wpt_root),
             ("--venv", self.venv),
             ("--log-level", self.log_level),
@@ -257,7 +257,7 @@ class Options:
 
 HARNESS_FLAGS: dict[str, tuple[str, str]] = {
     "--binary": ("binary", "value"),
-    "--fast-binary": ("fast_binary", "value"),
+    "--runner-binary": ("runner_binary", "value"),
     "--wpt-root": ("wpt_root", "value"),
     "--venv": ("venv", "value"),
     "--log-level": ("log_level", "value"),
@@ -870,14 +870,14 @@ def build_binary(options: Options) -> Path:
     return build_profile_binary("tinybrowser")
 
 
-def fast_binary(options: Options, name: str) -> Path:
-    """The in-process runner, prebuilt when the caller passed `--fast-binary`."""
-    override = options.fast_binary
+def runner_binary(options: Options, name: str, label: str) -> Path:
+    """The in-process runner, prebuilt when the caller passed `--runner-binary`."""
+    override = options.runner_binary
     if override:
         binary = Path(override)
         if not (binary.is_file() and os.access(binary, os.X_OK)):
-            raise SystemExit(die("fast", f"{name} binary not found at {binary}"))
-        eprint(f"wpt: using the --fast-binary override: {binary}")
+            raise SystemExit(die(label, f"{name} binary not found at {binary}"))
+        eprint(f"wpt: using the --runner-binary override: {binary}")
         return Path(os.path.realpath(binary))
     return build_profile_binary(name)
 
@@ -1377,7 +1377,7 @@ def test262_main(options: Options, argv: list[str]) -> int:
     test262 = wpt / "third_party" / "test262"
     if not test262.is_dir():
         return die("run test262", f"no test262 suite at {test262}", 1)
-    binary = fast_binary(options, "wpt-fast")
+    binary = runner_binary(options, "wpt-fast", "run test262")
     command = [str(binary), "--test262-root", str(test262), *argv]
     eprint("wpt: " + " ".join(command))
     try:
@@ -1761,7 +1761,6 @@ def in_process_main(options: Options, argv: list[str]) -> int:
     argv, history, error = extract_retry_history(argv)
     if error:
         return die("run in-process", error, 2)
-    argv = [arg for arg in argv if arg != "--exclude-testdriver"]
     if "--score" in argv:
         return die(
             "run in-process",
@@ -1781,7 +1780,7 @@ def in_process_main(options: Options, argv: list[str]) -> int:
     wpt = Path(os.path.realpath(wpt))
     if check_pin(wpt, options) != 0:
         return 1
-    binary = fast_binary(options, "wpt-harness")
+    binary = runner_binary(options, "wpt-harness", "run in-process")
     if ensure_manifest(wpt, options) != 0:
         return 1
     venv = Path(options.venv) if options.venv else wpt / "_venv3"
@@ -1795,7 +1794,6 @@ def in_process_main(options: Options, argv: list[str]) -> int:
     try:
         policy = [
             *harness_budget_flags(),
-            "--exclude-testdriver",
             "--content-types",
             content_types,
             "--sidecar",
@@ -2027,7 +2025,7 @@ def harness_budget_flags() -> list[str]:
 def ensure_manifest(wpt: Path, options: Options) -> int:
     """Builds `MANIFEST.json` when the checkout has none.
 
-    The fast lanes select tests from the manifest. It is a generated file, not
+    The in-process lanes select tests from the manifest. It is a generated file, not
     a cache: once it exists it is used as-is, so the lanes never spend a tree
     walk per run. `cli.py manifest` is the explicit rebuild after editing the
     WPT checkout. Building it here keeps the walk in the venv python, where
@@ -2493,7 +2491,7 @@ def manifest_main(options: Options, argv: list[str]) -> int:
     chunk walks the whole test tree to rebuild the manifest. The plan job
     runs this and uploads the file; each chunk drops it into place and passes
     --no-manifest-update, so the walk happens once. Locally, run this after
-    editing the WPT checkout; the fast lanes use an existing manifest as-is.
+    editing the WPT checkout; the in-process lanes use an existing manifest as-is.
     """
     if argv:
         return die("manifest", "manifest takes no arguments", 2)
@@ -3730,12 +3728,27 @@ def _selftest_publish() -> None:
     The failure list lives in a gzipped sidecar, so the assertions read it
     back from that file.
     """
+    counters = {
+        "tests": 3,
+        "pass": 0,
+        "expected_fail": 0,
+        "unexpected": 4,
+        "timeout": 3,
+        "crash": 0,
+        "error": 0,
+        "skip": 0,
+        "infra": 0,
+        "flaky": 0,
+        "subtests": 10,
+        "subfail": 1,
+        "time_ms": 0,
+    }
     record = {
         "schema": 2,
         "product_revision": "aaa",
         "wpt_revision": "w1",
         "time_end": 1_800_000_000,
-        "totals": {"tests": 3, "subtests": 10},
+        "totals": counters,
         "areas": {},
         "measured": [
             "/dom/a.html",
@@ -3889,6 +3902,32 @@ def _selftest_publish() -> None:
             contextlib.redirect_stderr(io.StringIO()),
         ):
             assert publish_main(["--record", str(path), "--data", str(data)]) == 2
+
+        broken = []
+        for name, change in (
+            ("no-end", {"time_end": None}),
+            ("no-failures", {"failures": None}),
+            ("no-measured", {"measured": None}),
+            ("unknown-counter", {"totals": {**counters, "subtest_paused": 1}}),
+        ):
+            path = tmp / f"{name}.json"
+            kept = {k: v for k, v in (record | change).items() if v is not None}
+            path.write_text(json.dumps(kept))
+            broken.append((path, tmp / f"{name}-data"))
+        bad_index = tmp / "bad-index-data"
+        bad_index.mkdir()
+        (bad_index / "index.json").write_text("[{")
+        broken.append((first, bad_index))
+        for path, target in broken:
+            before = sorted(target.glob("*")) if target.exists() else []
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = publish_main(["--record", str(path), "--data", str(target)])
+            assert code == 2, path.name
+            after = sorted(target.glob("*")) if target.exists() else []
+            assert after == before, path.name
 
 
 def _selftest_retry() -> None:
@@ -4373,7 +4412,7 @@ Shard flags (`run in-process`, `run webdriver`):
 
 Harness flags (any subcommand, before `--`):
   --binary PATH          use a prebuilt browser binary as-is
-  --fast-binary PATH     use a prebuilt wpt-fast/wpt-harness runner
+  --runner-binary PATH   use a prebuilt wpt-fast/wpt-harness runner
   --wpt-root PATH        WPT checkout to use
   --venv PATH            WPT virtualenv to use
   --log-level LEVEL      browser log level (e.g. trace)

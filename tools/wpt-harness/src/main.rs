@@ -28,7 +28,6 @@ struct Options {
     limit: usize,
     offset: usize,
     shard: Option<(usize, usize)>,
-    exclude_testdriver: bool,
     exclude: Vec<String>,
     clock: Clock,
     budgets: engine::Budgets,
@@ -57,7 +56,6 @@ impl Options {
             limit: usize::MAX,
             offset: 0,
             shard: None,
-            exclude_testdriver: false,
             exclude: Vec::new(),
             clock: Clock::Paused,
             budgets: engine::Budgets {
@@ -123,7 +121,6 @@ fn main() {
             offset: options.offset,
             limit: options.limit,
             shard: options.shard,
-            exclude_testdriver: options.exclude_testdriver,
             exclude: options.exclude.clone(),
         },
     ) {
@@ -456,7 +453,6 @@ Runs WPT testharness and crashtest files in-process.
   --offset N        skip the first N selected files (shards)
   --total-chunks N  split the selection into N directory-hashed chunks
   --this-chunk K    run chunk K of N (1-based, with --total-chunks)
-  --exclude-testdriver  leave testdriver files to the WebDriver lane
   --exclude PATH    skip a file or directory prefix (repeatable)
   --normal-budget S wall-clock seconds before a normal file is TIMEOUT
   --long-budget S  wall-clock seconds before a long-timeout file is TIMEOUT
@@ -542,7 +538,6 @@ fn parse_flag(
                 options.shard.map_or(0, |(_, count)| count),
             ));
         }
-        "--exclude-testdriver" => options.exclude_testdriver = true,
         "--exclude" => {
             let value = args.next().ok_or("--exclude needs a path")?;
             options.exclude.push(value);

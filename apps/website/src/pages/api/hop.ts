@@ -98,7 +98,7 @@ async function handleHop({ request, url: requestUrl }: APIContext): Promise<Resp
   }
 
   const maxEncodedBodyChars = Math.ceil((MAX_WORKER_BODY_BYTES * 4) / 3) + 4
-  let body: Uint8Array<ArrayBuffer> | undefined
+  let body: Uint8Array<ArrayBuffer> | null = null
   if (hop.body !== null && method !== "GET" && method !== "HEAD") {
     if (typeof hop.body !== "string") {
       return new Response("bad hop request", { status: 400 })

@@ -47,7 +47,6 @@ pub struct Selection {
     pub offset: usize,
     pub limit: usize,
     pub shard: Option<(usize, usize)>,
-    pub exclude_testdriver: bool,
     pub exclude: Vec<String>,
 }
 
@@ -71,9 +70,7 @@ pub fn select(root: &Path, paths: &[String], selection: &Selection) -> io::Resul
     if let Some((index, count)) = selection.shard {
         selected.retain(|item| chunk_of_source(&item.source, count) == index);
     }
-    if selection.exclude_testdriver {
-        selected.retain(|item| item.kind != Kind::Testdriver);
-    }
+    selected.retain(|item| item.kind != Kind::Testdriver);
     if selected.is_empty() {
         return Err(io::Error::other(format!(
             "no manifest test matches {}",

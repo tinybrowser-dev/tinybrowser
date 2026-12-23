@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -11,7 +11,7 @@ use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::verdict;
+use crate::{SubtestStatus, verdict};
 
 pub const RECORD_SCHEMA: u32 = 2;
 pub const FAILURES_FILE: &str = "failures.jsonl.gz";
@@ -22,37 +22,37 @@ const SUMMARY_FILES: usize = 50;
 const SUMMARY_SUBTESTS: usize = 20;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Counters {
-    #[serde(default)]
     pub tests: u64,
-    #[serde(default)]
     pub pass: u64,
-    #[serde(default)]
     pub expected_fail: u64,
-    #[serde(default)]
     pub unexpected: u64,
-    #[serde(default)]
     pub timeout: u64,
-    #[serde(default)]
     pub crash: u64,
-    #[serde(default)]
     pub error: u64,
-    #[serde(default)]
     pub skip: u64,
-    #[serde(default)]
     pub infra: u64,
-    #[serde(default)]
     pub flaky: u64,
-    #[serde(default)]
     pub subtests: u64,
-    #[serde(default)]
     pub subfail: u64,
+    pub time_ms: f64,
     #[serde(default)]
     pub subtest_unreported: u64,
     #[serde(default)]
-    pub time_ms: f64,
-    #[serde(flatten)]
-    pub subtest_statuses: BTreeMap<String, u64>,
+    pub subtest_pass: u64,
+    #[serde(default)]
+    pub subtest_fail: u64,
+    #[serde(default)]
+    pub subtest_timeout: u64,
+    #[serde(default)]
+    pub subtest_notrun: u64,
+    #[serde(default)]
+    pub subtest_error: u64,
+    #[serde(default)]
+    pub subtest_precondition_failed: u64,
+    #[serde(default)]
+    pub subtest_skip: u64,
 }
 
 impl Counters {
@@ -69,19 +69,26 @@ impl Counters {
         self.flaky += other.flaky;
         self.subtests += other.subtests;
         self.subfail += other.subfail;
-        self.subtest_unreported += other.subtest_unreported;
         self.time_ms += other.time_ms;
-        for (key, value) in &other.subtest_statuses {
-            *self.subtest_statuses.entry(key.clone()).or_insert(0) += value;
-        }
+        self.subtest_unreported += other.subtest_unreported;
+        self.subtest_pass += other.subtest_pass;
+        self.subtest_fail += other.subtest_fail;
+        self.subtest_timeout += other.subtest_timeout;
+        self.subtest_notrun += other.subtest_notrun;
+        self.subtest_error += other.subtest_error;
+        self.subtest_precondition_failed += other.subtest_precondition_failed;
+        self.subtest_skip += other.subtest_skip;
     }
 
-    #[must_use]
-    pub fn subtest_count(&self, key: &str) -> u64 {
-        if key == "subtest_unreported" {
-            self.subtest_unreported
-        } else {
-            self.subtest_statuses.get(key).copied().unwrap_or(0)
+    fn subtest_counter(&mut self, status: SubtestStatus) -> &mut u64 {
+        match status {
+            SubtestStatus::Pass => &mut self.subtest_pass,
+            SubtestStatus::Fail => &mut self.subtest_fail,
+            SubtestStatus::Timeout => &mut self.subtest_timeout,
+            SubtestStatus::NotRun => &mut self.subtest_notrun,
+            SubtestStatus::Error => &mut self.subtest_error,
+            SubtestStatus::PreconditionFailed => &mut self.subtest_precondition_failed,
+            SubtestStatus::Skip => &mut self.subtest_skip,
         }
     }
 }
@@ -91,16 +98,11 @@ pub struct Failure {
     pub test: String,
     #[serde(default)]
     pub subtest: String,
-    #[serde(default = "default_fail_status")]
     pub status: String,
     #[serde(default)]
     pub chunk: String,
     #[serde(default)]
     pub message: String,
-}
-
-fn default_fail_status() -> String {
-    String::from("FAIL")
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -185,9 +187,7 @@ pub struct HistoryRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suite: Option<String>,
     pub date: String,
-    #[serde(default)]
     pub measured: Vec<String>,
-    #[serde(default)]
     pub failures: Vec<Failure>,
 }
 
@@ -348,7 +348,10 @@ pub fn unexpected_subs(subtests: &[Value]) -> Vec<&Value> {
     subtests
         .iter()
         .filter(|sub| {
-            sub.get("status").and_then(Value::as_str) != Some("SKIP") && !is_expected(sub)
+            !matches!(
+                SubtestStatus::of(sub),
+                Ok(SubtestStatus::Skip | SubtestStatus::PreconditionFailed)
+            ) && !is_expected(sub)
         })
         .collect()
 }
@@ -366,46 +369,28 @@ fn format_status_detail(status: &str, result: &Value) -> String {
     }
 }
 
-fn tally_subtests(row: &mut Counters, subtests: &[Value]) -> usize {
-    let sub_failed = subtests
-        .iter()
-        .filter(|sub| {
-            !matches!(
-                sub.get("status").and_then(Value::as_str),
-                Some("PASS" | "SKIP")
-            )
-        })
-        .count();
-    row.subtests += u64::try_from(subtests.len()).unwrap_or(u64::MAX);
-    row.subfail += u64::try_from(sub_failed).unwrap_or(u64::MAX);
-    for sub in subtests {
-        let status_name = sub
-            .get("status")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map_or_else(
-                || String::from("unknown"),
-                |value| value.to_ascii_lowercase().replace('-', "_"),
-            );
-        let key = format!("subtest_{status_name}");
-        if key == "subtest_unreported" {
-            row.subtest_unreported += 1;
-        } else {
-            *row.subtest_statuses.entry(key).or_insert(0) += 1;
-        }
+fn tally_subtests(row: &mut Counters, test: &str, subtests: &[Value]) -> Result<usize, String> {
+    let mut failed = 0;
+    for subtest in subtests {
+        let status = SubtestStatus::of(subtest).map_err(|error| format!("{test}: {error}"))?;
+        *row.subtest_counter(status) += 1;
+        failed += usize::from(status.is_failure());
     }
-    sub_failed
+    row.subtests += u64::try_from(subtests.len()).unwrap_or(u64::MAX);
+    row.subfail += u64::try_from(failed).unwrap_or(u64::MAX);
+    Ok(failed)
 }
 
-#[must_use]
-pub fn classify_results(results: &[Value]) -> (BTreeMap<String, Counters>, Vec<Attention>) {
+type Classified = (BTreeMap<String, Counters>, Vec<Attention>);
+
+pub fn classify_results(results: &[Value]) -> Result<Classified, String> {
     classify_results_with(results, &unhealthy_chunks(results))
 }
 
 fn classify_results_with(
     results: &[Value],
     unhealthy: &BTreeSet<String>,
-) -> (BTreeMap<String, Counters>, Vec<Attention>) {
+) -> Result<Classified, String> {
     let mut rows: BTreeMap<String, Counters> = BTreeMap::new();
     let mut attention: Vec<Attention> = Vec::new();
     for result in results {
@@ -421,7 +406,7 @@ fn classify_results_with(
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice);
         let mismatched = unexpected_subs(subtests);
-        let sub_failed = tally_subtests(row, subtests);
+        let sub_failed = tally_subtests(row, test, subtests)?;
         let status = effective_status(result, unhealthy);
         let chunk = result
             .get("chunk")
@@ -505,7 +490,7 @@ fn classify_results_with(
             row.pass += 1;
         }
     }
-    (rows, attention)
+    Ok((rows, attention))
 }
 
 fn entry(
@@ -526,12 +511,11 @@ fn entry(
     }
 }
 
-#[must_use]
-pub fn format_results_table(results: &[Value]) -> Option<String> {
+pub fn format_results_table(results: &[Value]) -> Result<Option<String>, String> {
     if results.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (rows, attention) = classify_results(results);
+    let (rows, attention) = classify_results(results)?;
     let width = rows.keys().map(String::len).max().unwrap_or(0);
     let mut out = String::new();
     let header = format!(
@@ -586,7 +570,7 @@ pub fn format_results_table(results: &[Value]) -> Option<String> {
     if attention.len() > MAX_LISTED {
         let _ = writeln!(out, "  ... and {} more", attention.len() - MAX_LISTED);
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 pub fn load_report(path: &Path) -> Result<Value, String> {
@@ -813,18 +797,17 @@ pub fn enroll_subtests(
     missing
 }
 
-#[must_use]
 pub fn build_record(
     merged: &Value,
     product_revision: Option<String>,
     corpus: Option<&BTreeMap<String, u64>>,
-) -> RunRecord {
+) -> Result<RunRecord, String> {
     let results = merged
         .get("results")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let unhealthy = unhealthy_chunks(results);
-    let (mut rows, attention) = classify_results_with(results, &unhealthy);
+    let (mut rows, attention) = classify_results_with(results, &unhealthy)?;
     if let Some(corpus) = corpus {
         let mut reported = BTreeMap::new();
         for result in results {
@@ -894,7 +877,7 @@ pub fn build_record(
         .collect();
     measured.sort();
     measured.dedup();
-    RunRecord {
+    Ok(RunRecord {
         schema: RECORD_SCHEMA,
         product_revision,
         wpt_revision,
@@ -907,7 +890,7 @@ pub fn build_record(
         infra: Some(infra),
         flaky: Some(flaky),
         measured: Some(measured),
-    }
+    })
 }
 
 fn expected_timelines(history: &[HistoryRun]) -> BTreeMap<(String, String), Vec<String>> {
@@ -1130,7 +1113,7 @@ pub fn retry_selection(
     wpt_revision: Option<&str>,
 ) -> Result<RetrySelection, String> {
     let report = load_report(report_path)?;
-    let mut record = build_record(&report, sha.map(str::to_owned), None);
+    let mut record = build_record(&report, sha.map(str::to_owned), None)?;
     if let Some(revision) = wpt_revision {
         record.wpt_revision = Some(revision.to_owned());
     }
@@ -1184,21 +1167,6 @@ pub fn retry_selection(
     })
 }
 
-#[must_use]
-pub fn history_run(record: &RunRecord, date: String) -> HistoryRun {
-    let mut failures = record.failures.clone().unwrap_or_default();
-    failures.extend(record.flaky.clone().unwrap_or_default());
-    sort_dedup_failures(&mut failures);
-    HistoryRun {
-        sha: record.product_revision.clone(),
-        wpt_revision: record.wpt_revision.clone(),
-        suite: record.suite.clone(),
-        date,
-        measured: record.measured.clone().unwrap_or_default(),
-        failures,
-    }
-}
-
 pub fn read_history(path: &Path) -> Result<Vec<HistoryRun>, String> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -1219,28 +1187,32 @@ pub fn read_history(path: &Path) -> Result<Vec<HistoryRun>, String> {
     Ok(out)
 }
 
-pub fn write_history(path: &Path, history: &[HistoryRun]) -> io::Result<()> {
-    let temporary = path.with_extension("jsonl.gz.tmp");
-    {
-        let file = File::create(&temporary)?;
-        let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::default());
-        for entry in history {
-            serde_json::to_writer(&mut encoder, entry)?;
-            encoder.write_all(b"\n")?;
-        }
-        encoder.finish()?.flush()?;
+fn json_lines<T: Serialize>(entries: &[T]) -> Result<Vec<u8>, String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    for entry in entries {
+        serde_json::to_writer(&mut encoder, entry).map_err(|error| error.to_string())?;
+        encoder
+            .write_all(b"\n")
+            .map_err(|error| error.to_string())?;
     }
-    std::fs::rename(&temporary, path)
+    encoder.finish().map_err(|error| error.to_string())
 }
 
-pub fn write_failures(path: &Path, failures: &[Failure]) -> io::Result<()> {
-    let file = File::create(path)?;
-    let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::default());
-    for entry in failures {
-        serde_json::to_writer(&mut encoder, entry)?;
-        encoder.write_all(b"\n")?;
+fn replace_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    let staged = |path: &Path| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".tmp");
+        PathBuf::from(name)
+    };
+    let failed =
+        |path: &Path, error: io::Error| format!("cannot write {}: {error}", path.display());
+    for (path, body) in files {
+        std::fs::write(staged(path), body).map_err(|error| failed(path, error))?;
     }
-    encoder.finish()?.flush()
+    for (path, _) in files {
+        std::fs::rename(staged(path), path).map_err(|error| failed(path, error))?;
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -1264,56 +1236,52 @@ pub fn format_utc_timestamp(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-#[must_use]
-pub fn record_date(record: &RunRecord) -> String {
-    let seconds = record
+pub fn record_date(record: &RunRecord) -> Result<String, String> {
+    record
         .time_end
         .filter(|value| *value > 0.0)
         .and_then(|value| Duration::try_from_secs_f64(value).ok())
-        .map_or_else(
-            || {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |duration| duration.as_secs())
-            },
-            |elapsed| elapsed.as_secs(),
-        );
-    format_utc_timestamp(seconds)
+        .map(|elapsed| format_utc_timestamp(elapsed.as_secs()))
+        .ok_or_else(|| String::from("the record has no end time"))
 }
 
-#[must_use]
-pub fn index_entry(record: &RunRecord) -> IndexEntry {
-    IndexEntry {
-        sha: record.product_revision.clone(),
-        date: record_date(record),
-        wpt_revision: record.wpt_revision.clone(),
-        suite: record.suite.clone(),
-        totals: record.totals.clone(),
+fn read_index(path: &Path) -> Result<Vec<IndexEntry>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    serde_json::from_str(&raw)
+        .map_err(|error| format!("{} is not a run index ({error})", path.display()))
+}
+
+fn read_record(path: &Path) -> Result<RunRecord, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|error| format!("{} is not valid JSON ({error})", path.display()))
+}
+
+fn suite_data_dir(data_dir: &Path, suite: &str) -> PathBuf {
+    let already_suite = data_dir.file_name().is_some_and(|name| name == suite);
+    let already_under_suites = data_dir
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "suites");
+    if already_suite || already_under_suites {
+        data_dir.to_path_buf()
+    } else {
+        data_dir.join("suites").join(suite)
     }
 }
 
-fn write_index(path: &Path, record: &RunRecord) -> Result<String, String> {
-    let mut index: Vec<IndexEntry> = if path.is_file() {
-        if let Some(items) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-        {
-            items
-        } else {
-            eprintln!("publish: ignoring unreadable {}", path.display());
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-    let entry = index_entry(record);
-    let date = entry.date.clone();
-    index.retain(|item| item.sha != entry.sha);
-    index.insert(0, entry);
-    let json = serde_json::to_string(&index).map_err(|error| error.to_string())?;
-    std::fs::write(path, json)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    Ok(date)
+fn record_history_run(history: &mut Vec<HistoryRun>, run: HistoryRun) {
+    history.retain(|earlier| earlier.sha != run.sha);
+    history.push(run);
+    sort_history(history);
+    if history.len() > HISTORY_RUNS {
+        history.drain(0..history.len() - HISTORY_RUNS);
+    }
 }
 
 pub fn publish(
@@ -1322,10 +1290,7 @@ pub fn publish(
     sha: Option<&str>,
     suite: Option<&str>,
 ) -> Result<PublishSummary, String> {
-    let text = std::fs::read_to_string(record_path)
-        .map_err(|error| format!("cannot read {}: {error}", record_path.display()))?;
-    let mut record: RunRecord = serde_json::from_str(&text)
-        .map_err(|error| format!("{} is not valid JSON ({error})", record_path.display()))?;
+    let mut record = read_record(record_path)?;
     if let Some(sha) = sha
         && !sha.is_empty()
     {
@@ -1345,43 +1310,35 @@ pub fn publish(
         ));
     };
 
-    let routed_dir;
-    let data_dir: &Path = match suite_arg {
-        Some(name) => {
-            let already_suite = data_dir
-                .file_name()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value == name);
-            let already_under_suites = data_dir
-                .parent()
-                .and_then(|parent| parent.file_name())
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value == "suites");
-            if already_suite || already_under_suites {
-                data_dir
-            } else {
-                routed_dir = data_dir.join("suites").join(name);
-                &routed_dir
-            }
-        }
-        None => data_dir,
-    };
-
-    std::fs::create_dir_all(data_dir)
+    let data_dir = suite_arg.map_or_else(
+        || data_dir.to_path_buf(),
+        |name| suite_data_dir(data_dir, name),
+    );
+    std::fs::create_dir_all(&data_dir)
         .map_err(|error| format!("cannot create {}: {error}", data_dir.display()))?;
     let latest_path = data_dir.join("latest.json");
     let failures_path = data_dir.join(FAILURES_FILE);
     let history_path = data_dir.join(HISTORY_FILE);
 
-    let current_failures = record.failures.clone().unwrap_or_default();
-    let measured = record.measured.clone().unwrap_or_default();
+    let index_path = data_dir.join("index.json");
+    let diff_path = data_dir.join("regressions.json");
+
+    let date = record_date(&record)?;
+    let Some(current_failures) = record.failures.take() else {
+        return Err(String::from("the record has no failure list"));
+    };
+    let Some(measured) = record.measured.take() else {
+        return Err(String::from("the record has no measured file list"));
+    };
+    let record_flaky = record.flaky.take().unwrap_or_default();
+    let mut index = read_index(&index_path)?;
     let mut history = read_history(&history_path)?;
     let relevant = relevant_history(&mut history, &record);
     let diff_parts = comparable_diff(&relevant, &current_failures, &measured);
     let comparable = diff_parts.is_some();
     let previous_sha = relevant.last().and_then(|run| run.sha.clone());
     let diff_parts = diff_parts.unwrap_or_default();
-    let mut flaky = record.flaky.clone().unwrap_or_default();
+    let mut flaky = record_flaky.clone();
     flaky.extend(diff_parts.flaky);
     sort_dedup_failures(&mut flaky);
     let diff = Regression {
@@ -1398,31 +1355,39 @@ pub fn publish(
         flaky,
     };
 
-    let date = record_date(&record);
-    history.retain(|run| run.sha != record.product_revision);
-    history.push(history_run(&record, date));
-    sort_history(&mut history);
-    if history.len() > HISTORY_RUNS {
-        history.drain(0..history.len() - HISTORY_RUNS);
-    }
-    write_history(&history_path, &history)
-        .map_err(|error| format!("cannot write {}: {error}", history_path.display()))?;
-
-    record.measured = None;
-    record.failures = None;
-    record.flaky = None;
-    let latest_json = serde_json::to_string(&record).map_err(|error| error.to_string())?;
-    std::fs::write(&latest_path, latest_json)
-        .map_err(|error| format!("cannot write {}: {error}", latest_path.display()))?;
-    write_failures(&failures_path, &current_failures)
-        .map_err(|error| format!("cannot write {}: {error}", failures_path.display()))?;
-    let diff_path = data_dir.join("regressions.json");
-    let diff_json = serde_json::to_string(&diff).map_err(|error| error.to_string())?;
-    std::fs::write(&diff_path, diff_json)
-        .map_err(|error| format!("cannot write {}: {error}", diff_path.display()))?;
-
-    let index_path = data_dir.join("index.json");
-    let date = write_index(&index_path, &record)?;
+    let mut run_failures = current_failures.clone();
+    run_failures.extend(record_flaky);
+    sort_dedup_failures(&mut run_failures);
+    record_history_run(
+        &mut history,
+        HistoryRun {
+            sha: record.product_revision.clone(),
+            wpt_revision: record.wpt_revision.clone(),
+            suite: record.suite.clone(),
+            date: date.clone(),
+            measured,
+            failures: run_failures,
+        },
+    );
+    index.retain(|item| item.sha != record.product_revision);
+    index.insert(
+        0,
+        IndexEntry {
+            sha: record.product_revision.clone(),
+            date: date.clone(),
+            wpt_revision: record.wpt_revision.clone(),
+            suite: record.suite.clone(),
+            totals: record.totals.clone(),
+        },
+    );
+    let json = |result: serde_json::Result<Vec<u8>>| result.map_err(|error| error.to_string());
+    replace_files(&[
+        (history_path, json_lines(&history)?),
+        (failures_path, json_lines(&current_failures)?),
+        (latest_path, json(serde_json::to_vec(&record))?),
+        (diff_path, json(serde_json::to_vec(&diff))?),
+        (index_path, json(serde_json::to_vec(&index))?),
+    ])?;
 
     Ok(PublishSummary {
         sha: product_revision,
@@ -1766,81 +1731,86 @@ pub fn format_gate_report(
 #[must_use]
 pub fn emit_typescript() -> String {
     format!(
-        r"/**
+        r#"/**
  * Generated by `cargo run -p wpt-report -- emit-ts`. Do not edit by hand.
  * Single owner: `tools/wpt-report/src/record.rs`.
  */
 
+import {{ Effect, Schema }} from "effect"
+
 export const RECORD_SCHEMA = {RECORD_SCHEMA} as const
 
-export type Counters = {{
-  tests: number
-  pass: number
-  expected_fail: number
-  unexpected: number
-  timeout: number
-  crash: number
-  error: number
-  skip: number
-  infra: number
-  flaky: number
-  subtests: number
-  subfail: number
-  subtest_unreported: number
-  time_ms: number
-  [key: `subtest_${{string}}`]: number
-}}
+const count = Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0)))
 
-export type Failure = {{
-  test: string
-  subtest: string
-  status: string
-  chunk: string
-  message: string
-}}
+export const Counters = Schema.Struct({{
+  tests: Schema.Number,
+  pass: Schema.Number,
+  expected_fail: Schema.Number,
+  unexpected: Schema.Number,
+  timeout: Schema.Number,
+  crash: Schema.Number,
+  error: Schema.Number,
+  skip: Schema.Number,
+  infra: Schema.Number,
+  flaky: Schema.Number,
+  subtests: Schema.Number,
+  subfail: Schema.Number,
+  time_ms: Schema.Number,
+  subtest_unreported: count,
+  subtest_pass: count,
+  subtest_fail: count,
+  subtest_timeout: count,
+  subtest_notrun: count,
+  subtest_error: count,
+  subtest_precondition_failed: count,
+  subtest_skip: count,
+}})
+export type Counters = typeof Counters.Type
 
-export type RunRecord = {{
-  schema: typeof RECORD_SCHEMA
-  product_revision: string | null
-  wpt_revision: string | null
-  suite?: string
-  time_start: number | null
-  time_end: number | null
-  totals: Counters
-  areas: Record<string, Counters>
-  failures?: Array<Failure>
-  infra?: Array<Failure>
-  flaky?: Array<Failure>
-  measured?: Array<string>
-}}
+export const Failure = Schema.Struct({{
+  test: Schema.String,
+  subtest: Schema.String,
+  status: Schema.String,
+  chunk: Schema.String,
+  message: Schema.String,
+}})
+export type Failure = typeof Failure.Type
 
-export type IndexEntry = {{
-  sha: string | null
-  date: string
-  wpt_revision: string | null
-  suite?: string
-  totals: Counters
-}}
+export const RunRecord = Schema.Struct({{
+  schema: Schema.Literal(RECORD_SCHEMA),
+  product_revision: Schema.NullOr(Schema.String),
+  wpt_revision: Schema.NullOr(Schema.String),
+  suite: Schema.optionalKey(Schema.String),
+  time_start: Schema.NullOr(Schema.Number),
+  time_end: Schema.NullOr(Schema.Number),
+  totals: Counters,
+  areas: Schema.Record(Schema.String, Counters),
+}})
+export type RunRecord = typeof RunRecord.Type
 
-export type Regression = {{
-  sha: string | null
-  previous_sha: string | null
-  wpt_revision: string | null
-  suite?: string
-  comparable: boolean
-  regressions: Array<Failure>
-  new_timeouts: Array<Failure>
-  newly_measured: Array<Failure>
-  fixes: Array<Failure>
-  infra: Array<Failure>
-  flaky: Array<Failure>
-}}
+export const IndexEntry = Schema.Struct({{
+  sha: Schema.NullOr(Schema.String),
+  date: Schema.String,
+  wpt_revision: Schema.NullOr(Schema.String),
+  suite: Schema.optionalKey(Schema.String),
+  totals: Counters,
+}})
+export type IndexEntry = typeof IndexEntry.Type
 
-export type Snapshot = {{
-  latest: RunRecord | null
-  index: Array<IndexEntry>
-  regressions: Regression | null
-}}
-"
+export const Regression = Schema.Struct({{
+  sha: Schema.NullOr(Schema.String),
+  previous_sha: Schema.NullOr(Schema.String),
+  wpt_revision: Schema.NullOr(Schema.String),
+  suite: Schema.optionalKey(Schema.String),
+  comparable: Schema.Boolean,
+  regressions: Schema.Array(Failure),
+  new_timeouts: Schema.Array(Failure),
+  newly_measured: Schema.Array(Failure),
+  fixes: Schema.Array(Failure),
+  infra: Schema.Array(Failure),
+  flaky: Schema.Array(Failure),
+}})
+export type Regression = typeof Regression.Type
+"#
     )
 }

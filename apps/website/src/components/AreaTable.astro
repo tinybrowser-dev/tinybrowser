@@ -1,6 +1,6 @@
 ---
 import OutcomeBar from "@/components/OutcomeBar.astro"
-import { counter, formatCount, formatPercent, subtestPercent, type Counters } from "@/lib/record"
+import { formatCount, formatPercent, subtestPercent, type Counters } from "@/lib/record"
 
 interface Props {
   areas: Record<string, Counters>
@@ -13,7 +13,7 @@ const rows = Object.entries(areas)
     name,
     counters,
     percent: subtestPercent(counters),
-    subtests: counter(counters, "subtests"),
+    subtests: counters.subtests,
   }))
   .sort((a, b) => b.subtests - a.subtests)
 ---
@@ -53,10 +53,10 @@ const rows = Object.entries(areas)
               <OutcomeBar counters={row.counters} compact />
             </div>
           </td>
-          <td class="num muted">{formatCount(counter(row.counters, "pass"))}</td>
+          <td class="num muted">{formatCount(row.counters.pass)}</td>
           <td class="num">
-            {counter(row.counters, "unexpected") > 0 ? (
-              <span class="strong">{formatCount(counter(row.counters, "unexpected"))}</span>
+            {row.counters.unexpected > 0 ? (
+              <span class="strong">{formatCount(row.counters.unexpected)}</span>
             ) : (
               <span class="muted">0</span>
             )}
