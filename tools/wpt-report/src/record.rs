@@ -124,6 +124,8 @@ pub struct RunRecord {
     pub flaky: Option<Vec<Failure>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passes: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -188,6 +190,8 @@ pub struct HistoryRun {
     pub suite: Option<String>,
     pub date: String,
     pub measured: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passes: BTreeMap<String, u64>,
     pub failures: Vec<Failure>,
 }
 
@@ -877,6 +881,7 @@ pub fn build_record(
         .collect();
     measured.sort();
     measured.dedup();
+    let passes = results.iter().filter_map(passed_subtests).collect();
     Ok(RunRecord {
         schema: RECORD_SCHEMA,
         product_revision,
@@ -890,7 +895,18 @@ pub fn build_record(
         infra: Some(infra),
         flaky: Some(flaky),
         measured: Some(measured),
+        passes,
     })
+}
+
+fn passed_subtests(result: &Value) -> Option<(String, u64)> {
+    let test = result.get("test").and_then(Value::as_str)?;
+    let subtests = result.get("subtests").and_then(Value::as_array)?;
+    let passed = subtests
+        .iter()
+        .filter(|subtest| subtest.get("status").and_then(Value::as_str) == Some("PASS"))
+        .count();
+    (passed > 0).then(|| (test.to_owned(), u64::try_from(passed).unwrap_or(u64::MAX)))
 }
 
 fn expected_timelines(history: &[HistoryRun]) -> BTreeMap<(String, String), Vec<String>> {
@@ -958,6 +974,14 @@ fn clean_pass_tests(history: &[HistoryRun]) -> BTreeSet<&str> {
     clean
 }
 
+fn passes_before<'a>(history: &'a [HistoryRun], test: &str) -> Option<&'a u64> {
+    history
+        .iter()
+        .rev()
+        .find(|run| run.measured.iter().any(|measured| measured == test))
+        .and_then(|run| run.passes.get(test))
+}
+
 fn collect_fixes(
     history: &[HistoryRun],
     after: &BTreeMap<(&str, &str), &Failure>,
@@ -996,11 +1020,12 @@ fn comparable_diff(
     relevant: &[HistoryRun],
     current: &[Failure],
     measured: &[String],
+    passes: &BTreeMap<String, u64>,
 ) -> Option<DiffResult> {
     if relevant.is_empty() {
         None
     } else {
-        Some(diff_history(relevant, current, measured))
+        Some(diff_history(relevant, current, measured, passes))
     }
 }
 
@@ -1009,6 +1034,7 @@ pub fn diff_history(
     history: &[HistoryRun],
     current: &[Failure],
     measured: &[String],
+    passes: &BTreeMap<String, u64>,
 ) -> DiffResult {
     let after: BTreeMap<(&str, &str), &Failure> = current
         .iter()
@@ -1035,7 +1061,11 @@ pub fn diff_history(
         }
         let expected_key = (key.0.to_owned(), key.1.to_owned());
         match timelines.get(&expected_key) {
-            None => newly_measured.push((*entry).clone()),
+            None if passes_before(history, key.0) <= passes.get(key.0) => {
+                newly_measured.push((*entry).clone());
+            }
+            None if is_timeout_status(&entry.status) => new_timeouts.push((*entry).clone()),
+            None => regressions.push((*entry).clone()),
             Some(seq) if seq.last().is_some_and(|last| last == &entry.status) => {}
             Some(seq)
                 if seq.last().is_some_and(|last| is_timeout_status(last))
@@ -1140,7 +1170,7 @@ pub fn retry_selection(
     }
     let failures = record.failures.take().unwrap_or_default();
     let measured = record.measured.take().unwrap_or_default();
-    let diff = diff_history(&relevant, &failures, &measured);
+    let diff = diff_history(&relevant, &failures, &measured, &record.passes);
     let mut priority_files = BTreeSet::new();
     for entry in diff.regressions.iter().chain(diff.new_timeouts.iter()) {
         priority_files.insert(entry.test.clone());
@@ -1330,11 +1360,12 @@ pub fn publish(
     let Some(measured) = record.measured.take() else {
         return Err(String::from("the record has no measured file list"));
     };
+    let passes = std::mem::take(&mut record.passes);
     let record_flaky = record.flaky.take().unwrap_or_default();
     let mut index = read_index(&index_path)?;
     let mut history = read_history(&history_path)?;
     let relevant = relevant_history(&mut history, &record);
-    let diff_parts = comparable_diff(&relevant, &current_failures, &measured);
+    let diff_parts = comparable_diff(&relevant, &current_failures, &measured, &passes);
     let comparable = diff_parts.is_some();
     let previous_sha = relevant.last().and_then(|run| run.sha.clone());
     let diff_parts = diff_parts.unwrap_or_default();
@@ -1366,6 +1397,7 @@ pub fn publish(
             suite: record.suite.clone(),
             date: date.clone(),
             measured,
+            passes,
             failures: run_failures,
         },
     );
@@ -1585,7 +1617,7 @@ pub fn check_gate(data_dir: &Path, suite: &str) -> Result<GateReport, String> {
             None if history_runs > 1 => {
                 let prior = &history[..history_runs - 1];
                 let last = &history[history_runs - 1];
-                let diff = diff_history(prior, &last.failures, &last.measured);
+                let diff = diff_history(prior, &last.failures, &last.measured, &last.passes);
                 regression_offenders.extend(diff.regressions);
                 regression_offenders.extend(diff.new_timeouts);
                 flakes.extend(
