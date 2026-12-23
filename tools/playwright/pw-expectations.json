@@ -63,10 +63,6 @@
     "expected": "FAIL",
     "reason": "TimeoutError: locator.click: Timeout 1500ms exceeded."
   },
-  "page-click.spec.ts::should click into shadow root with slotted div": {
-    "expected": "FAIL",
-    "reason": "TimeoutError: locator.click: Timeout 1500ms exceeded."
-  },
   "page-click.spec.ts::should click on checkbox input and toggle": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
