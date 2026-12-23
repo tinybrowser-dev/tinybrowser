@@ -1,6 +1,7 @@
 use std::fmt;
 use std::sync::{
-    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    TryLockError,
 };
 
 pub struct SyncMutex<T: ?Sized>(Mutex<T>);
@@ -50,6 +51,28 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for SyncMutex<T> {
 impl<T> From<T> for SyncMutex<T> {
     fn from(value: T) -> Self {
         Self::new(value)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SyncCondvar(Condvar);
+
+impl SyncCondvar {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Condvar::new())
+    }
+
+    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+        self.0.wait(guard).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn notify_one(&self) {
+        self.0.notify_one();
+    }
+
+    pub fn notify_all(&self) {
+        self.0.notify_all();
     }
 }
 

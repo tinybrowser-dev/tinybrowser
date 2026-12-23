@@ -1,99 +1,155 @@
-use rt::SyncMutex;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc as std_mpsc;
+use rt::{SyncCondvar, SyncMutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc as std_mpsc};
 
 use crate::exchange::{Direction, Error, Frame, Queue, RequestId};
 
+const RETAINED_CAPACITY: usize = 32;
+
+struct BoundedQueue<T> {
+    values: VecDeque<T>,
+    limit: usize,
+}
+
+impl<T> BoundedQueue<T> {
+    const fn new(limit: usize) -> Self {
+        Self {
+            values: VecDeque::new(),
+            limit,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.values.len() >= self.limit
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        let value = self.values.pop_front()?;
+        if self.values.is_empty() {
+            self.values.shrink_to(RETAINED_CAPACITY);
+        }
+        Some(value)
+    }
+}
+
+struct Queues<T> {
+    control: BoundedQueue<T>,
+    data: BoundedQueue<T>,
+    senders: usize,
+    closed: bool,
+}
+
+impl<T> Queues<T> {
+    fn queue(&mut self, queue: Queue) -> &mut BoundedQueue<T> {
+        match queue {
+            Queue::Control => &mut self.control,
+            Queue::Data => &mut self.data,
+        }
+    }
+}
+
+struct Shared<T> {
+    queues: SyncMutex<Queues<T>>,
+    readable: SyncCondvar,
+    writable: SyncCondvar,
+}
+
+impl<T> Shared<T> {
+    fn close(&self) {
+        self.queues.lock().closed = true;
+        self.readable.notify_all();
+        self.writable.notify_all();
+    }
+}
+
 pub(crate) struct BlockingSender<T> {
-    control: std_mpsc::SyncSender<T>,
-    data: std_mpsc::SyncSender<T>,
-    wake: std_mpsc::Sender<()>,
-    closed: Arc<AtomicBool>,
+    shared: Arc<Shared<T>>,
 }
 
 impl<T> Clone for BlockingSender<T> {
     fn clone(&self) -> Self {
+        self.shared.queues.lock().senders += 1;
         Self {
-            control: self.control.clone(),
-            data: self.data.clone(),
-            wake: self.wake.clone(),
-            closed: Arc::clone(&self.closed),
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<T> Drop for BlockingSender<T> {
+    fn drop(&mut self) {
+        let mut queues = self.shared.queues.lock();
+        queues.senders -= 1;
+        let last = queues.senders == 0;
+        drop(queues);
+        if last {
+            self.shared.readable.notify_all();
         }
     }
 }
 
 impl<T> BlockingSender<T> {
-    fn channel(&self, queue: Queue) -> &std_mpsc::SyncSender<T> {
-        match queue {
-            Queue::Control => &self.control,
-            Queue::Data => &self.data,
-        }
-    }
-
     fn disconnect(&self) {
-        self.closed.store(true, Ordering::Release);
-        let _result = self.wake.send(());
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.shared.close();
     }
 
     fn send(&self, value: T, queue: Queue) -> Result<(), Error> {
-        if self.is_closed() {
+        let mut queues = self.shared.queues.lock();
+        while !queues.closed && queues.queue(queue).is_full() {
+            queues = self.shared.writable.wait(queues);
+        }
+        if queues.closed {
             return Err(Error::Closed);
         }
-        self.channel(queue).send(value).map_err(|_| Error::Closed)?;
-        let _result = self.wake.send(());
+        queues.queue(queue).values.push_back(value);
+        drop(queues);
+        self.shared.readable.notify_one();
         Ok(())
     }
 
     pub(crate) fn try_send(&self, value: T, queue: Queue) -> Result<(), Error> {
-        if self.is_closed() {
+        let mut queues = self.shared.queues.lock();
+        if queues.closed {
             return Err(Error::Closed);
         }
-        match self.channel(queue).try_send(value) {
-            Ok(()) => {
-                let _result = self.wake.send(());
-                Ok(())
-            }
-            Err(std_mpsc::TrySendError::Disconnected(_)) => Err(Error::Closed),
-            Err(std_mpsc::TrySendError::Full(_)) => {
-                self.disconnect();
-                Err(Error::Closed)
-            }
+        if queues.queue(queue).is_full() {
+            drop(queues);
+            self.disconnect();
+            return Err(Error::Closed);
         }
+        queues.queue(queue).values.push_back(value);
+        drop(queues);
+        self.shared.readable.notify_one();
+        Ok(())
     }
 }
 
 pub(crate) struct BlockingReceiver<T> {
-    control: std_mpsc::Receiver<T>,
-    data: std_mpsc::Receiver<T>,
-    wake: std_mpsc::Receiver<()>,
-    closed: Arc<AtomicBool>,
+    shared: Arc<Shared<T>>,
+}
+
+impl<T> Drop for BlockingReceiver<T> {
+    fn drop(&mut self) {
+        self.shared.close();
+    }
 }
 
 impl<T> BlockingReceiver<T> {
     pub(crate) fn recv(&self) -> Option<T> {
+        let mut queues = self.shared.queues.lock();
         loop {
-            if self.closed.load(Ordering::Acquire) {
+            if queues.closed {
                 return None;
             }
-            if let Ok(value) = self.control.try_recv() {
+            if let Some(value) = queues.control.pop().or_else(|| queues.data.pop()) {
+                drop(queues);
+                self.shared.writable.notify_all();
                 return Some(value);
             }
-            if let Ok(value) = self.data.try_recv() {
-                return Some(value);
+            if queues.senders == 0 {
+                return None;
             }
-            if self.wake.recv().is_err() {
-                return self
-                    .control
-                    .try_recv()
-                    .ok()
-                    .or_else(|| self.data.try_recv().ok());
-            }
+            queues = self.shared.readable.wait(queues);
         }
     }
 }
@@ -102,23 +158,21 @@ pub(crate) fn blocking_pair<T>(
     control: usize,
     data: usize,
 ) -> (BlockingSender<T>, BlockingReceiver<T>) {
-    let (control_tx, control_rx) = std_mpsc::sync_channel(control);
-    let (data_tx, data_rx) = std_mpsc::sync_channel(data);
-    let (wake_tx, wake_rx) = std_mpsc::channel();
-    let closed = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(Shared {
+        queues: SyncMutex::new(Queues {
+            control: BoundedQueue::new(control),
+            data: BoundedQueue::new(data),
+            senders: 1,
+            closed: false,
+        }),
+        readable: SyncCondvar::new(),
+        writable: SyncCondvar::new(),
+    });
     (
         BlockingSender {
-            control: control_tx,
-            data: data_tx,
-            wake: wake_tx,
-            closed: Arc::clone(&closed),
+            shared: Arc::clone(&shared),
         },
-        BlockingReceiver {
-            control: control_rx,
-            data: data_rx,
-            wake: wake_rx,
-            closed,
-        },
+        BlockingReceiver { shared },
     )
 }
 
