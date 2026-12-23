@@ -1,6 +1,7 @@
 import {
-  Array, Boolean, JSON, Map, Number, Object, Promise, Symbol, TypeError,
+  Array, Boolean, JSON, Map, Number, Promise, Symbol, TypeError, __tbDefineProperty, __tbFreeze,
 } from '../primordials.js';
+import { __tbEventConstructor, __tbEventTargetConstructor } from './constructors.js';
 
 // https://cookiestore.spec.whatwg.org/#cookie-store-interface
 (function() {
@@ -249,19 +250,19 @@ import {
   }
 
   // https://cookiestore.spec.whatwg.org/#observable-changes
-  class CookieChangeEvent extends Event {
+  class CookieChangeEvent extends __tbEventConstructor {
     constructor(type, init = {}) {
       super(usv(type), init);
-      this.__changed = Object.freeze([]);
-      this.__deleted = Object.freeze([]);
+      this.__changed = __tbFreeze([]);
+      this.__deleted = __tbFreeze([]);
       if (init.changed !== undefined) {
         // https://cookiestore.spec.whatwg.org/#cookiechangeevent
-        this.__changed = Object.freeze(Array.from(
+        this.__changed = __tbFreeze(Array.from(
             init.changed,
             item => ({name: usv(item.name), value: usv(item.value)})));
       }
       if (init.deleted !== undefined) {
-        this.__deleted = Object.freeze(Array.from(
+        this.__deleted = __tbFreeze(Array.from(
             init.deleted,
             item => ({
               name: usv(item.name),
@@ -331,7 +332,7 @@ import {
     }
   }
 
-  class CookieStore extends EventTarget {
+  class CookieStore extends __tbEventTargetConstructor {
     // https://cookiestore.spec.whatwg.org/#window-cookiestore
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes
     get onchange() {
@@ -428,11 +429,13 @@ import {
     }
   }
 
-  Object.defineProperty(CookieStore.prototype, Symbol.toStringTag, {
+  __tbDefineProperty(CookieStore.prototype, Symbol.toStringTag, {
+    __proto__: null,
     value: 'CookieStore',
     configurable: true,
   });
-  Object.defineProperty(CookieChangeEvent.prototype, Symbol.toStringTag, {
+  __tbDefineProperty(CookieChangeEvent.prototype, Symbol.toStringTag, {
+    __proto__: null,
     value: 'CookieChangeEvent',
     configurable: true,
   });
@@ -442,7 +445,8 @@ import {
 
   // https://cookiestore.spec.whatwg.org/#window-cookiestore
   const store = new CookieStore();
-  Object.defineProperty(globalThis, 'cookieStore', {
+  __tbDefineProperty(globalThis, 'cookieStore', {
+    __proto__: null,
     value: store,
     enumerable: true,
     configurable: true,

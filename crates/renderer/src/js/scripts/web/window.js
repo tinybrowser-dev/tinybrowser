@@ -1,6 +1,8 @@
 import { __tbCheckWindowReceiver } from '../bindings.js';
-import { Boolean, Object, String, Symbol, TypeError, __tbDefineProperty } from '../primordials.js';
-import { __tbEventConstructor } from './event_constructors.js';
+import {
+  Boolean, Object, String, Symbol, TypeError, __tbDefineProperty, __tbObjectCreate,
+} from '../primordials.js';
+import { __tbEventConstructor } from './constructors.js';
 
 {
   // https://webidl.spec.whatwg.org/#dfn-replaceable
@@ -43,7 +45,7 @@ import { __tbEventConstructor } from './event_constructors.js';
     value: BarProp, writable: true, configurable: true,
   });
   const bar = () => {
-    const instance = Object.create(BarProp.prototype);
+    const instance = __tbObjectCreate(BarProp.prototype);
     barSlots.set(instance, true);
     return instance;
   };

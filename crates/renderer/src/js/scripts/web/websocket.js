@@ -1,23 +1,24 @@
-import { __tbBrand, __tbHasBrand } from '../bindings.js';
+import { __tbBrand, __tbDefineInterface, __tbHasBrand } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Number, Object, String, Symbol, TypeError, __tbArray, __tbArrayFrom,
-  __tbBytesCopy, __tbConstruct, __tbDefineProperty, __tbEventEntry,  __tbUint8Array,
+  __tbBytesCopy, __tbConstruct, __tbDefineProperty, __tbEventEntry, __tbObjectCreate,
+  __tbUint8Array,
 } from '../primordials.js';
 import { __tbIsArrayBuffer, __tbUtf8Encode } from './encoding.js';
-import { __tbEventConstructor } from './event_constructors.js';
+import { __tbEventConstructor, __tbEventTargetConstructor } from './constructors.js';
 import { __tbBlobData } from './file_data.js';
 import { __tbMakeBlob } from './file.js';
+import { __tbMessageEventConstructor } from './messaging.js';
 
 // https://websockets.spec.whatwg.org/#the-websocket-interface
 const __tbWebSocketData = host.slots('tinybrowser.websocket.data');
-const __tbWebSocketSockets = Object.create(null);
+const __tbWebSocketSockets = __tbObjectCreate(null);
 const __tbWebSocketBrand = value => __tbBrand(value, __tbWebSocketData, 'Illegal invocation');
 // https://websockets.spec.whatwg.org/#dom-websocket-websocket
 const __tbWebSocketToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const __tbWebSocketCloseEventData = host.slots('tinybrowser.closeevent.data');
-const __tbWebSocketMessageEvent = globalThis.MessageEvent;
 const __tbCloseEventFresh = () => ({ __proto__: null, wasClean: false, code: 0, reason: '' });
-globalThis.CloseEvent = class CloseEvent extends Event {
+const CloseEvent = class CloseEvent extends __tbEventConstructor {
   constructor(type, init) {
     const eventInit = init === undefined ? {} : Object(init);
     const event = __tbConstruct(__tbEventConstructor, [String(type), eventInit], new.target);
@@ -33,7 +34,8 @@ globalThis.CloseEvent = class CloseEvent extends Event {
   get code() { return __tbEventEntry(this, __tbWebSocketCloseEventData, __tbCloseEventFresh).code; }
   get reason() { return __tbEventEntry(this, __tbWebSocketCloseEventData, __tbCloseEventFresh).reason; }
 };
-Object.defineProperty(globalThis.CloseEvent.prototype, Symbol.toStringTag, {
+__tbDefineProperty(CloseEvent.prototype, Symbol.toStringTag, {
+  __proto__: null,
   value: 'CloseEvent', writable: false, enumerable: false, configurable: true,
 });
 // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
@@ -68,7 +70,7 @@ host.__tbFireWebSocketEvent = function(id, kind, text, bytes, code, reason, clea
     if (text !== null && text !== undefined) value = String(text);
     else if (data.binaryType === 'arraybuffer') value = __tbBytesCopy(bytes).buffer;
     else value = __tbMakeBlob(__tbBytesCopy(bytes), '');
-    host.__tbDispatchTargetTrusted(socket, new __tbWebSocketMessageEvent('message', { data: value }));
+    host.__tbDispatchTargetTrusted(socket, new __tbMessageEventConstructor('message', { data: value }));
   } else if (kind === 'fail') {
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
     host.__tbDispatchTargetTrusted(socket, new Event('error'));
@@ -81,7 +83,7 @@ host.__tbFireWebSocketEvent = function(id, kind, text, bytes, code, reason, clea
   }
 };
 // https://websockets.spec.whatwg.org/#the-websocket-interface
-globalThis.WebSocket = class WebSocket extends EventTarget {
+const WebSocket = class WebSocket extends __tbEventTargetConstructor {
   constructor(url, protocols) {
     super();
     // https://webidl.spec.whatwg.org/#dfn-required-argument
@@ -220,17 +222,22 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     host.__tbWebSocketClose(entry.id, closeCode, closeReason);
   }
 };
-Object.defineProperty(globalThis.WebSocket.prototype, Symbol.toStringTag, {
+__tbDefineProperty(WebSocket.prototype, Symbol.toStringTag, {
+  __proto__: null,
   value: 'WebSocket', writable: false, enumerable: false, configurable: true,
 });
 const __tbWebSocketStates = [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]];
 for (let index = 0; index < __tbWebSocketStates.length; index++) {
   const name = __tbWebSocketStates[index][0];
   const value = __tbWebSocketStates[index][1];
-  __tbDefineProperty(globalThis.WebSocket, name, {
+  __tbDefineProperty(WebSocket, name, {
     __proto__: null, value: value, writable: false, enumerable: true, configurable: false,
   });
-  __tbDefineProperty(globalThis.WebSocket.prototype, name, {
+  __tbDefineProperty(WebSocket.prototype, name, {
     __proto__: null, value: value, writable: false, enumerable: true, configurable: false,
   });
 }
+
+// https://webidl.spec.whatwg.org/#es-interfaces
+__tbDefineInterface('CloseEvent', CloseEvent);
+__tbDefineInterface('WebSocket', WebSocket);

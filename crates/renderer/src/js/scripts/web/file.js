@@ -1,7 +1,7 @@
 import { __tbBrand, __tbIDLString } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply,
-  __tbArray, __tbAsciiLower, __tbBytesCopy, __tbDefineProperty, __tbFreeze,  __tbObjectCreate,
+  __tbArray, __tbAsciiLower, __tbBytesCopy, __tbDefineProperty, __tbFreeze, __tbObjectCreate,
   __tbPrivateMap, __tbStringCtor, __tbToDOMString, __tbUint8Array,
 } from '../primordials.js';
 import {
@@ -11,7 +11,7 @@ import {
 import {
   __tbBlobData, __tbFileData, __tbFileListData, __tbProgressData, __tbReaderData,
 } from './file_data.js';
-import { ReadableStream } from './streams.js';
+import defer * as streams from './streams.js';
 
 // https://xhr.spec.whatwg.org/#interface-progressevent
 globalThis.ProgressEvent = class ProgressEvent extends Event {
@@ -157,7 +157,7 @@ globalThis.Blob = class Blob {
   // https://w3c.github.io/FileAPI/#dom-blob-stream
   stream() {
     const bytes = __tbBytesCopy(__tbBrand(this, __tbBlobData).bytes);
-    return new ReadableStream({
+    return new streams.ReadableStream({
       start(controller) {
         if (bytes.length > 0) controller.enqueue(bytes);
         controller.close();
@@ -167,7 +167,7 @@ globalThis.Blob = class Blob {
   // https://w3c.github.io/FileAPI/#dom-blob-textstream
   textStream() {
     const text = __tbDecodeBytes(__tbBrand(this, __tbBlobData).bytes, 'utf-8', false, false);
-    return new ReadableStream({
+    return new streams.ReadableStream({
       start(controller) {
         if (text.length > 0) controller.enqueue(text);
         controller.close();

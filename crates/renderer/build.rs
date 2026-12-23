@@ -50,6 +50,13 @@ const BUNDLES: &[Bundle] = &[
     },
 ];
 
+#[derive(Default)]
+struct Order {
+    modules: Vec<String>,
+    // https://tc39.es/proposal-defer-import-eval/
+    deferred: Vec<String>,
+}
+
 const ENGINE_FILENAME: &str = "tinybrowser-shim";
 
 fn main() {
@@ -73,23 +80,34 @@ fn compile_modules(scripts: &Path, out: &Path, contracts: &mut Contracts) {
         println!("cargo:rerun-if-changed={}", path.display());
         fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
     };
-    let orders: Vec<Vec<String>> = BUNDLES
+    let orders: Vec<Order> = BUNDLES
         .iter()
         .map(|bundle| module_order(&read(bundle.order), bundle.order))
+        .collect();
+    let deferred: BTreeSet<&str> = orders
+        .iter()
+        .flat_map(|order| &order.deferred)
+        .map(String::as_str)
         .collect();
     let names: BTreeSet<&str> = CORE
         .iter()
         .chain(STANDALONE)
         .copied()
-        .chain(orders.iter().flatten().map(String::as_str))
+        .chain(
+            orders
+                .iter()
+                .flat_map(|order| &order.modules)
+                .map(String::as_str),
+        )
+        .chain(deferred.iter().copied())
         .collect();
     let sources: Vec<(&str, String)> = names.iter().map(|name| (*name, read(name))).collect();
-    let modules = contracts.javascript(&sources);
+    let modules = contracts.javascript(&sources, &deferred);
 
     let core: Vec<&str> = CORE.to_vec();
-    check_imports(&modules, &core);
+    check_imports(&modules, &core, &[]);
     for name in STANDALONE {
-        check_imports(&modules, &[&core[..], &[name]].concat());
+        check_imports(&modules, &[&core[..], &[name]].concat(), &[]);
     }
     for (bundle, order) in BUNDLES.iter().zip(&orders) {
         let mut loaded = core.clone();
@@ -98,10 +116,11 @@ fn compile_modules(scripts: &Path, out: &Path, contracts: &mut Contracts) {
                 .iter()
                 .position(|candidate| candidate.name == base)
                 .unwrap_or_else(|| panic!("{} extends unknown bundle {base}", bundle.name));
-            loaded.extend(orders[base].iter().map(String::as_str));
+            loaded.extend(orders[base].modules.iter().map(String::as_str));
         }
-        loaded.extend(order.iter().map(String::as_str));
-        check_imports(&modules, &loaded);
+        loaded.extend(order.modules.iter().map(String::as_str));
+        let deferred: Vec<&str> = order.deferred.iter().map(String::as_str).collect();
+        check_imports(&modules, &loaded, &deferred);
     }
 
     write_bytecode(out, &modules);
@@ -116,67 +135,164 @@ fn compile_modules(scripts: &Path, out: &Path, contracts: &mut Contracts) {
         .expect("write shim static");
     }
     statics.push_str("}\n");
-    let lists = BUNDLES
-        .iter()
-        .zip(&orders)
-        .map(|(bundle, order)| (bundle.name, order.iter().map(String::as_str).collect()))
-        .chain([("CORE", core)]);
-    for (list, members) in lists {
-        let members: Vec<String> = members
-            .into_iter()
-            .map(|name: &str| format!("&{}", static_name(name)))
+    for name in &deferred {
+        writeln!(statics, "{}", deferred_static(name, &modules[name])).expect("write shim static");
+    }
+    let references = |names: &[&str], suffix: &str| -> String {
+        let names: Vec<String> = names
+            .iter()
+            .map(|name| format!("&{}{suffix}", static_name(name)))
             .collect();
+        names.join(", ")
+    };
+    writeln!(
+        statics,
+        "pub(super) static CORE: &[&CompiledScript] = &[{}];",
+        references(&core, "")
+    )
+    .expect("write shim list");
+    for (bundle, order) in BUNDLES.iter().zip(&orders) {
+        let scripts: Vec<&str> = order.modules.iter().map(String::as_str).collect();
+        let deferred: Vec<&str> = order.deferred.iter().map(String::as_str).collect();
         writeln!(
             statics,
-            "pub(super) static {list}: &[&CompiledScript] = &[{}];",
-            members.join(", ")
+            "pub(super) static {}: Bundle = Bundle {{ scripts: &[{}], deferred: &[{}] }};",
+            bundle.name,
+            references(&scripts, ""),
+            references(&deferred, DEFERRED_SUFFIX)
         )
         .expect("write shim list");
     }
     fs::write(out.join("shims.rs"), statics).expect("write shim statics");
 }
 
-fn module_order(text: &str, order: &str) -> Vec<String> {
-    let mut modules = Vec::new();
-    for file in text.lines().map(str::trim) {
-        if file.is_empty() || file.starts_with('#') {
+const DEFERRED_SUFFIX: &str = "_DEFERRED";
+
+fn deferred_static(name: &str, module: &webidl_bindgen::Javascript) -> String {
+    let globals: Vec<String> = module
+        .globals
+        .iter()
+        .map(|global| {
+            format!(
+                "DeferredGlobal {{ name: {:?}, enumerable: {}, secure_context: {} }}",
+                global.name, global.enumerable, global.secure_context
+            )
+        })
+        .collect();
+    let members: Vec<String> = module
+        .members
+        .iter()
+        .map(|member| {
+            format!(
+                "DeferredMember {{ interface: {:?}, name: {:?} }}",
+                member.interface, member.name
+            )
+        })
+        .collect();
+    format!(
+        "static {0}{DEFERRED_SUFFIX}: DeferredModule = DeferredModule {{ script: &{0}, globals: &[{1}], members: &[{2}], host: &{3:?}, exports: &{4:?} }};",
+        static_name(name),
+        globals.join(", "),
+        members.join(", "),
+        module.host,
+        module.exports
+    )
+}
+
+fn module_order(text: &str, order: &str) -> Order {
+    let mut result = Order::default();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let (file, deferred) = match line.strip_prefix("defer ") {
+            Some(file) => (file, true),
+            None => (line, false),
+        };
         let module = format!("web/{file}");
-        assert!(!modules.contains(&module), "duplicate {order} entry {file}");
-        modules.push(module);
+        assert!(
+            !result.modules.contains(&module) && !result.deferred.contains(&module),
+            "duplicate {order} entry {file}"
+        );
+        if deferred {
+            result.deferred.push(module);
+        } else {
+            result.modules.push(module);
+        }
     }
-    assert!(!modules.is_empty(), "{order} lists no modules");
-    modules
+    assert!(!result.modules.is_empty(), "{order} lists no modules");
+    result
 }
 
 // https://tc39.es/ecma262/#sec-moduledeclarationlinking
-fn check_imports(modules: &BTreeMap<&str, webidl_bindgen::Javascript>, loaded: &[&str]) {
+fn check_imports(
+    modules: &BTreeMap<&str, webidl_bindgen::Javascript>,
+    loaded: &[&str],
+    deferred: &[&str],
+) {
     let mut available: HashMap<&str, &str> = HashMap::new();
     for name in loaded {
-        let module = &modules[name];
-        let directory = name.rsplit_once('/').map_or("", |(directory, _)| directory);
-        for import in &module.imports {
-            let provider = resolve(directory, &import.module);
+        check_module(modules, name, &available, deferred);
+        provide(modules, name, &mut available);
+    }
+    let mut eventually = available.clone();
+    for name in deferred {
+        provide(modules, name, &mut eventually);
+    }
+    for name in deferred {
+        check_module(modules, name, &eventually, deferred);
+    }
+}
+
+fn provide<'a>(
+    modules: &'a BTreeMap<&str, webidl_bindgen::Javascript>,
+    name: &'a str,
+    available: &mut HashMap<&'a str, &'a str>,
+) {
+    for export in &modules[name].exports {
+        if let Some(other) = available.insert(export, name) {
+            panic!("{name} and {other} both export {export}");
+        }
+    }
+}
+
+fn check_module(
+    modules: &BTreeMap<&str, webidl_bindgen::Javascript>,
+    name: &str,
+    available: &HashMap<&str, &str>,
+    deferred: &[&str],
+) {
+    let module = &modules[name];
+    let directory = name.rsplit_once('/').map_or("", |(directory, _)| directory);
+    for import in &module.imports {
+        let provider = resolve(directory, &import.module);
+        if import.deferred {
+            // https://tc39.es/proposal-defer-import-eval/
+            assert!(
+                deferred.contains(&provider.as_str()),
+                "{name} defers {provider}, which its bundle does not defer"
+            );
             for imported in &import.names {
-                assert_eq!(
-                    available.get(imported.as_str()).copied(),
-                    Some(provider.as_str()),
-                    "{name} imports {imported} from {provider}, which no earlier module of its bundle exports"
+                assert!(
+                    modules[provider.as_str()].exports.contains(imported),
+                    "{name} reads {imported} from {provider}, which does not export it"
                 );
             }
+            continue;
         }
-        for helper in &module.idl_helpers {
-            assert!(
-                available.contains_key(helper.as_str()),
-                "the IDL bindings of {name} call {helper}, which bindings.js does not export"
+        for imported in &import.names {
+            assert_eq!(
+                available.get(imported.as_str()).copied(),
+                Some(provider.as_str()),
+                "{name} imports {imported} from {provider}, which no earlier module of its bundle exports; use `import defer` if the bundle defers it"
             );
         }
-        for export in &module.exports {
-            if let Some(other) = available.insert(export, name) {
-                panic!("{name} and {other} both export {export}");
-            }
-        }
+    }
+    for helper in &module.idl_helpers {
+        assert!(
+            available.contains_key(helper.as_str()),
+            "the IDL bindings of {name} call {helper}, which bindings.js does not export"
+        );
     }
 }
 
@@ -263,6 +379,7 @@ impl Contracts {
     fn javascript<'name>(
         &mut self,
         sources: &[(&'name str, String)],
+        deferred: &BTreeSet<&str>,
     ) -> BTreeMap<&'name str, webidl_bindgen::Javascript> {
         let idl: Vec<_> = self
             .idl
@@ -271,7 +388,11 @@ impl Contracts {
             .collect();
         let modules: Vec<_> = sources
             .iter()
-            .map(|(name, text)| webidl_bindgen::Source { name, text })
+            .map(|(name, text)| webidl_bindgen::Module {
+                name,
+                text,
+                deferred: deferred.contains(name),
+            })
             .collect();
         let compiled = webidl_bindgen::compile_javascript(&idl, &modules)
             .unwrap_or_else(|error| panic!("JS modules: {error}"));

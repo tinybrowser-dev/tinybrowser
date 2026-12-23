@@ -1,7 +1,7 @@
 import { __tbBrand, __tbIDLTypedArrayTag } from '../bindings.js';
 import {
   ArrayBuffer, Map, Object, Promise, Symbol, TypeError, Uint8Array, WeakMap, __tbApply, __tbArray,
-  __tbArrayFrom, __tbConstruct, __tbDefineProperty,  __tbIteratorSymbol, __tbObjectCreate,
+  __tbArrayFrom, __tbConstruct, __tbDefineProperty, __tbIteratorSymbol, __tbObjectCreate,
   __tbStringCtor, __tbStringToLowerCase,
 } from '../primordials.js';
 import { __tbIsArrayBuffer } from './encoding.js';
@@ -765,9 +765,10 @@ __tbFontSetOnEvent('onloadingdone');
 __tbFontSetOnEvent('onloadingerror');
 
 if (globalThis.Document !== undefined) {
+  // https://drafts.csswg.org/css-font-loading/#font-source
   Object.defineProperty(globalThis.Document.prototype, 'fonts', {
     configurable: true,
-    enumerable: false,
+    enumerable: true,
     get() {
       return __tbFontFaceSet;
     },

@@ -7,6 +7,7 @@ mod crossorigin;
 mod csp;
 mod cssom_style;
 mod daemon;
+mod deferred_globals;
 mod dnr;
 mod downloads;
 mod extension_api;

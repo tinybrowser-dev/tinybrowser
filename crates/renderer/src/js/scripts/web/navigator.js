@@ -1,13 +1,13 @@
 import {
-  __tbBrand, __tbHasBrand, __tbIDLUSVString, __tbInstallGlobal, __tbInstallInterface,
+  __tbBrand, __tbIDLUSVString, __tbInstallGlobal, __tbInstallInterface,
 } from '../bindings.js';
 import {
   Map, Object, Promise, Set, String, Symbol, TypeError, __tbDefineProperty,
   __tbUint8Array,
 } from '../primordials.js';
-import { __tbEventConstructor } from './event_constructors.js';
+import { __tbEventConstructor } from './constructors.js';
 import { __tbExtractBody, __tbIsBodyObject, __tbQueuePageRequest } from './fetch.js';
-import { __tbReadableData } from './streams.js';
+import { __tbIsReadableStream } from './stream_data.js';
 
 // https://html.spec.whatwg.org/multipage/system-state.html#the-navigator-object
 {
@@ -322,7 +322,7 @@ import { __tbReadableData } from './streams.js';
         throw new TypeError('The URL scheme is not http or https.');
       }
       // https://fetch.spec.whatwg.org/#concept-bodyinit-extract
-      if (__tbHasBrand(data, __tbReadableData)) {
+      if (__tbIsReadableStream(data)) {
         throw new TypeError('The provided body is a ReadableStream, which keepalive cannot send.');
       }
       const extracted = __tbExtractBody(data === undefined ? null : data);

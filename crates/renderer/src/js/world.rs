@@ -1215,6 +1215,7 @@ pub(crate) struct RealmHandles {
     pub(crate) caches: RealmCaches,
     pub(crate) brands: HashMap<String, Persistent<Object<'static>>>,
     pub(crate) bridge: Option<Persistent<Object<'static>>>,
+    pub(crate) deferred: crate::js::deferred::Definitions,
     pub(crate) location_object: Option<Persistent<Object<'static>>>,
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
     pub(crate) current_event: Option<Persistent<Value<'static>>>,

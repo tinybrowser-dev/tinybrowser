@@ -75,6 +75,7 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
     let opaque_origin = matches!(world.borrow().doc().origin, url::Origin::Opaque(_));
     bridge.set("__tbOpaqueOrigin", opaque_origin)?;
+    super::deferred::install(ctx, &bridge)?;
     let exports = Object::new(ctx.clone())?;
     exports.set_prototype(None)?;
     bridge.set("__tb_exports", exports)?;
@@ -203,10 +204,13 @@ pub(crate) fn evaluate_shim(ctx: &Ctx<'_>, shim: &CompiledScript) -> Result<()> 
     evaluate_with_host(ctx, &object(ctx)?, shim)
 }
 
-pub(crate) fn evaluate_shims(ctx: &Ctx<'_>, shims: &[&CompiledScript]) -> Result<()> {
+pub(super) fn evaluate_bundle(ctx: &Ctx<'_>, bundle: &super::shims::Bundle) -> Result<()> {
     let host = object(ctx)?;
-    for shim in shims {
-        evaluate_with_host(ctx, &host, shim)?;
+    for script in bundle.scripts {
+        evaluate_with_host(ctx, &host, script)?;
+    }
+    for module in bundle.deferred {
+        super::deferred::install_module(ctx, module)?;
     }
     Ok(())
 }

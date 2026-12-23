@@ -5,6 +5,13 @@
 
 use rquickjs::CompiledScript;
 
+use super::deferred::{DeferredGlobal, DeferredModule};
+
+pub(super) struct Bundle {
+    pub(super) scripts: &'static [&'static CompiledScript],
+    pub(super) deferred: &'static [&'static DeferredModule],
+}
+
 macro_rules! shims {
     ($($name:ident = $file:literal;)*) => {
         $(

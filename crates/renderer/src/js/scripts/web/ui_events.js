@@ -3,7 +3,7 @@ import {
   Boolean, Number, Object, Symbol, TypeError, __tbArray, __tbConstruct, __tbDefineProperty,
   __tbEventEntry, __tbNumberCtor, __tbStringCtor,
 } from '../primordials.js';
-import { __tbEventConstructor } from './event_constructors.js';
+import { __tbEventConstructor } from './constructors.js';
 
 const __tbUIEventData = host.slots('tinybrowser.uievent.data');
 const __tbFreshUIEvent = () => ({ view: null, detail: 0, which: 0 });
@@ -571,14 +571,3 @@ __tbExposeEvent('TransitionEvent', __tbEventConstructor, host.slots('tinybrowser
     pseudoElement: __tbEventString(init.pseudoElement),
   }),
   ['propertyName', 'elapsedTime', 'pseudoElement']);
-
-// https://w3c.github.io/touch-events/#extensions-to-the-globaleventhandlers-mixin
-if (typeof Document !== 'undefined') {
-  for (const name of ['ontouchstart', 'ontouchend', 'ontouchmove', 'ontouchcancel']) {
-    Object.defineProperty(Document.prototype, name, {
-      get() { return host.__tbGetNodeHandler(this, name); },
-      set(value) { host.__tbSetNodeHandler(this, name, value); },
-      enumerable: true, configurable: true,
-    });
-  }
-}

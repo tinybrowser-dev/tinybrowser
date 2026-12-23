@@ -1,13 +1,13 @@
-import { __tbBrand } from '../bindings.js';
+import { __tbBrand, __tbDefineGlobalAttribute, __tbDefineInterface } from '../bindings.js';
 import {
   Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply, __tbArray,
   __tbConstruct, __tbDefineProperty, __tbHasOwnProperty, __tbIsArray, __tbIteratorSymbol,
-  __tbJsonParse, __tbJsonStringify, __tbNumberIsFinite, __tbNumberIsNaN, __tbPrivateMap,
-  __tbPrivateSet, __tbRegExpTest, __tbStringSlice, __tbStringSplit, __tbStringStartsWith,
-  __tbUint8Array,
+  __tbJsonParse, __tbJsonStringify, __tbMathFloor, __tbMathTrunc, __tbMaxSafeInteger,
+  __tbNumberIsFinite, __tbNumberIsNaN, __tbPrivateMap, __tbPrivateSet, __tbRegExpTest,
+  __tbStringSlice, __tbStringSplit, __tbStringStartsWith, __tbUint8Array,
 } from '../primordials.js';
 import { __tbBase64Encode, __tbIsArrayBuffer } from './encoding.js';
-import { __tbEventConstructor, __tbEventTargetConstructor } from './event_constructors.js';
+import { __tbEventConstructor, __tbEventTargetConstructor } from './constructors.js';
 import {
   __tbBase64Bytes, __tbDecode, __tbEncode, __tbEventHandler, __tbIsDataView, __tbIsDate,
   __tbIsTypedArray,
@@ -25,10 +25,7 @@ const __tbIdbCursorState = host.slots('tinybrowser.indexeddb.cursor');
 const __tbIdbRecordState = host.slots('tinybrowser.indexeddb.record');
 const __tbIdbKeyRangeState = host.slots('tinybrowser.indexeddb.keyrange');
 
-const __tbIdbSetTimeout = globalThis.setTimeout;
-const __tbIdbTrunc = Math.trunc;
-const __tbIdbFloor = Math.floor;
-const __tbIdbMaxSafeInteger = Number.MAX_SAFE_INTEGER;
+const __tbIdbSetTimeout = host.setTimeout;
 const __tbIdbMetaPrefix = 'm\u0000';
 const __tbIdbRecordPrefix = 'r\u0000';
 const __tbIdbArea = 'indexeddb';
@@ -68,9 +65,9 @@ const __tbIdbDefineEventHandlers = (prototype, state, names) => {
       const data = state.get(this);
       if (data !== undefined) data[name] = __tbEventHandler(value);
     };
-    __tbDefineProperty(get, 'name', { value: `get ${name}`, configurable: true });
-    __tbDefineProperty(set, 'name', { value: `set ${name}`, configurable: true });
-    __tbDefineProperty(prototype, name, { configurable: true, get, set });
+    __tbDefineProperty(get, 'name', { __proto__: null, value: `get ${name}`, configurable: true });
+    __tbDefineProperty(set, 'name', { __proto__: null, value: `set ${name}`, configurable: true });
+    __tbDefineProperty(prototype, name, { __proto__: null, configurable: true, get, set });
   }
 };
 
@@ -465,7 +462,7 @@ const __tbIdbNewStoreState = (transaction, meta, initial) => {
 
 // https://w3c.github.io/IndexedDB/#transaction-construct
 const __tbIdbNewTransaction = (db, names, mode) => {
-  const transaction = __tbIdbConstruct(__tbIdbTransactionConstructor);
+  const transaction = __tbIdbConstruct(IDBTransaction);
   const data = {
     __proto__: null,
     transaction,
@@ -757,7 +754,7 @@ const __tbIdbCommit = data => {
 };
 
 const __tbIdbRequest = (data, source, operation) => {
-  const request = __tbIdbConstruct(__tbIdbRequestConstructor);
+  const request = __tbIdbConstruct(IDBRequest);
   __tbIdbRequestState.set(request, {
     __proto__: null,
     done: false,
@@ -816,7 +813,7 @@ const __tbIdbPossiblyUpdateKey = (state, key) => {
   if (!state.meta.autoIncrement || key.t !== 'number') return;
   let value = key.v;
   if (value > __tbIdbGeneratorLimit) value = __tbIdbGeneratorLimit;
-  value = __tbIdbFloor(value);
+  value = __tbMathFloor(value);
   if (value >= state.meta.nextKey) state.meta.nextKey = value + 1;
 };
 
@@ -951,7 +948,7 @@ const __tbIdbCountValue = value => {
   if (!__tbNumberIsFinite(number) || number < 0 || number > 4294967295) {
     throw new TypeError('The count provided is outside the range of a valid count.');
   }
-  return __tbIdbTrunc(number);
+  return __tbMathTrunc(number);
 };
 
 // https://w3c.github.io/IndexedDB/#potentially-valid-key-range
@@ -1105,7 +1102,7 @@ const __tbIdbClear = store => {
 const __tbIdbIndexHandle = (storeState, storeHandle, meta) => {
   const cached = storeState.indexHandles.get(meta.name);
   if (cached !== undefined && !__tbIdbIndexState.get(cached).deleted) return cached;
-  const handle = __tbIdbConstruct(__tbIdbIndexConstructor);
+  const handle = __tbIdbConstruct(IDBIndex);
   __tbIdbIndexState.set(handle, {
     __proto__: null,
     transaction: storeState.transaction,
@@ -1386,7 +1383,7 @@ const __tbIdbDirection = value => {
 const __tbIdbOpenCursor = (handle, storeState, indexMeta, query, direction, keyOnly) => {
   const range = __tbIdbQuery(query, false);
   const cursor = __tbIdbConstruct(
-    keyOnly ? __tbIdbCursorConstructor : __tbIdbCursorWithValueConstructor);
+    keyOnly ? IDBCursor : IDBCursorWithValue);
   const state = {
     __proto__: null,
     handle: cursor,
@@ -1452,14 +1449,14 @@ const __tbIdbCursorAdvance = (cursor, count) => {
   if (!__tbNumberIsFinite(number) || number < 0 || number > 4294967295) {
     throw new TypeError('The count provided is outside the range of a valid count.');
   }
-  if (__tbIdbTrunc(number) === 0) {
+  if (__tbMathTrunc(number) === 0) {
     throw new TypeError("Failed to execute 'advance' on 'IDBCursor': count must be greater than 0.");
   }
   __tbIdbCursorCheck(state, 'advance');
   if (!state.gotValue) {
     throw __tbIdbError('The cursor is not positioned on a record.', 'InvalidStateError');
   }
-  const steps = __tbIdbTrunc(number);
+  const steps = __tbMathTrunc(number);
   __tbIdbCursorQueue(state, () => __tbIdbIterateCursor(state, undefined, undefined, steps));
 };
 
@@ -1559,7 +1556,7 @@ const __tbIdbCursorDelete = cursor => {
 
 // https://webidl.spec.whatwg.org/#idl-DOMStringList
 const __tbIdbStringListState = host.slots('tinybrowser.indexeddb.stringlist');
-const __tbDOMStringListConstructor = globalThis.DOMStringList = class DOMStringList {
+const DOMStringList = class DOMStringList {
   constructor() { throw new TypeError('Illegal constructor'); }
   get length() {
     const state = __tbBrand(this, __tbIdbStringListState);
@@ -1567,7 +1564,7 @@ const __tbDOMStringListConstructor = globalThis.DOMStringList = class DOMStringL
   }
   item(index) {
     const state = __tbBrand(this, __tbIdbStringListState);
-    const at = __tbIdbTrunc(Number(index));
+    const at = __tbMathTrunc(Number(index));
     return at >= 0 && at < state.length ? state[at] : null;
   }
   contains(value) {
@@ -1579,23 +1576,23 @@ const __tbDOMStringListConstructor = globalThis.DOMStringList = class DOMStringL
     return __tbArray.iterator(state);
   }
 };
-Object.defineProperty(
-  globalThis.DOMStringList.prototype,
+__tbDefineProperty(
+  DOMStringList.prototype,
   Symbol.toStringTag,
-  { value: 'DOMStringList', configurable: true },
+  { __proto__: null, value: 'DOMStringList', configurable: true },
 );
 
 const __tbIdbNames = names => {
   const sorted = __tbArray.sort(__tbArray.slice(names), (first, second) =>
     first < second ? -1 : first > second ? 1 : 0);
-  const list = __tbIdbConstruct(__tbDOMStringListConstructor);
+  const list = __tbIdbConstruct(DOMStringList);
   __tbIdbStringListState.set(list, sorted);
   for (let index = 0; index < sorted.length; index++) list[index] = sorted[index];
   return list;
 };
 
 const __tbIdbDatabase = (name, version, meta) => {
-  const db = __tbIdbConstruct(__tbIdbDatabaseConstructor);
+  const db = __tbIdbConstruct(IDBDatabase);
   __tbIdbDatabaseState.set(db, {
     __proto__: null,
     name,
@@ -1678,7 +1675,7 @@ const __tbIdbUpgrade = (request, name, oldMeta, version) => {
   };
   __tbIdbTask(() => {
     // https://w3c.github.io/IndexedDB/#upgrade-a-database
-    __tbDispatch(request, new __tbIdbVersionChangeEventConstructor('upgradeneeded', {
+    __tbDispatch(request, new IDBVersionChangeEvent('upgradeneeded', {
       oldVersion: oldMeta === null ? 0 : oldMeta.version,
       newVersion: version,
     }));
@@ -1700,7 +1697,7 @@ const __tbIdbDeleteDatabase = (request, name) => {
     state.done = true;
     state.result = undefined;
     __tbIdbTask(() => {
-      __tbDispatch(request, new __tbIdbVersionChangeEventConstructor('success', {
+      __tbDispatch(request, new IDBVersionChangeEvent('success', {
         oldVersion,
         newVersion: null,
       }));
@@ -1711,7 +1708,7 @@ const __tbIdbDeleteDatabase = (request, name) => {
 };
 
 // https://w3c.github.io/IndexedDB/#idbrequest
-const __tbIdbRequestConstructor = globalThis.IDBRequest = class IDBRequest extends EventTarget {
+const IDBRequest = class IDBRequest extends __tbEventTargetConstructor {
   constructor() { throw new TypeError('Illegal constructor'); }
   get result() {
     const data = __tbBrand(this, __tbIdbRequestState);
@@ -1736,18 +1733,18 @@ const __tbIdbRequestConstructor = globalThis.IDBRequest = class IDBRequest exten
     return data.done ? 'done' : 'pending';
   }
 };
-__tbIdbDefineEventHandlers(globalThis.IDBRequest.prototype, __tbIdbRequestState, ['onsuccess', 'onerror']);
-Object.defineProperty(globalThis.IDBRequest.prototype, Symbol.toStringTag, { value: 'IDBRequest', configurable: true });
+__tbIdbDefineEventHandlers(IDBRequest.prototype, __tbIdbRequestState, ['onsuccess', 'onerror']);
+__tbDefineProperty(IDBRequest.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBRequest', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbopendbrequest
-globalThis.IDBOpenDBRequest = class IDBOpenDBRequest extends globalThis.IDBRequest {
+const IDBOpenDBRequest = class IDBOpenDBRequest extends IDBRequest {
   constructor() { throw new TypeError('Illegal constructor'); }
 };
-__tbIdbDefineEventHandlers(globalThis.IDBOpenDBRequest.prototype, __tbIdbRequestState, ['onblocked', 'onupgradeneeded']);
-Object.defineProperty(globalThis.IDBOpenDBRequest.prototype, Symbol.toStringTag, { value: 'IDBOpenDBRequest', configurable: true });
+__tbIdbDefineEventHandlers(IDBOpenDBRequest.prototype, __tbIdbRequestState, ['onblocked', 'onupgradeneeded']);
+__tbDefineProperty(IDBOpenDBRequest.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBOpenDBRequest', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbversionchangeevent
-const __tbIdbVersionChangeEventConstructor = globalThis.IDBVersionChangeEvent = class IDBVersionChangeEvent extends Event {
+const IDBVersionChangeEvent = class IDBVersionChangeEvent extends __tbEventConstructor {
   constructor(type, init) {
     super(type, init);
     this._oldVersion = init !== undefined && init.oldVersion !== undefined ? init.oldVersion : 0;
@@ -1756,10 +1753,10 @@ const __tbIdbVersionChangeEventConstructor = globalThis.IDBVersionChangeEvent = 
   get oldVersion() { return this._oldVersion; }
   get newVersion() { return this._newVersion; }
 };
-Object.defineProperty(globalThis.IDBVersionChangeEvent.prototype, Symbol.toStringTag, { value: 'IDBVersionChangeEvent', configurable: true });
+__tbDefineProperty(IDBVersionChangeEvent.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBVersionChangeEvent', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbkeyrange
-const __tbIdbKeyRangeConstructor = globalThis.IDBKeyRange = class IDBKeyRange {
+const IDBKeyRange = class IDBKeyRange {
   constructor() { throw new TypeError('Illegal constructor'); }
   static only(value) {
     if (arguments.length < 1) {
@@ -1769,7 +1766,7 @@ const __tbIdbKeyRangeConstructor = globalThis.IDBKeyRange = class IDBKeyRange {
     }
     const key = __tbIdbToKey(value, __tbPrivateSet());
     if (key === undefined) throw __tbIdbDataError();
-    const range = __tbIdbConstruct(__tbIdbKeyRangeConstructor);
+    const range = __tbIdbConstruct(IDBKeyRange);
     __tbIdbKeyRangeState.set(range, { __proto__: null, lower: key, upper: key, lowerOpen: false, upperOpen: false });
     return range;
   }
@@ -1781,7 +1778,7 @@ const __tbIdbKeyRangeConstructor = globalThis.IDBKeyRange = class IDBKeyRange {
     }
     const key = __tbIdbToKey(value, __tbPrivateSet());
     if (key === undefined) throw __tbIdbDataError();
-    const range = __tbIdbConstruct(__tbIdbKeyRangeConstructor);
+    const range = __tbIdbConstruct(IDBKeyRange);
     __tbIdbKeyRangeState.set(range, { __proto__: null, lower: key, upper: null, lowerOpen: Boolean(open), upperOpen: true });
     return range;
   }
@@ -1793,7 +1790,7 @@ const __tbIdbKeyRangeConstructor = globalThis.IDBKeyRange = class IDBKeyRange {
     }
     const key = __tbIdbToKey(value, __tbPrivateSet());
     if (key === undefined) throw __tbIdbDataError();
-    const range = __tbIdbConstruct(__tbIdbKeyRangeConstructor);
+    const range = __tbIdbConstruct(IDBKeyRange);
     __tbIdbKeyRangeState.set(range, { __proto__: null, lower: null, upper: key, lowerOpen: true, upperOpen: Boolean(open) });
     return range;
   }
@@ -1808,7 +1805,7 @@ const __tbIdbKeyRangeConstructor = globalThis.IDBKeyRange = class IDBKeyRange {
     const second = __tbIdbToKey(upper, __tbPrivateSet());
     if (second === undefined) throw __tbIdbDataError();
     if (__tbIdbCompare(first, second) > 0) throw __tbIdbDataError();
-    const range = __tbIdbConstruct(__tbIdbKeyRangeConstructor);
+    const range = __tbIdbConstruct(IDBKeyRange);
     __tbIdbKeyRangeState.set(range, {
       __proto__: null,
       lower: first,
@@ -1846,10 +1843,10 @@ const __tbIdbKeyRangeConstructor = globalThis.IDBKeyRange = class IDBKeyRange {
     return __tbIdbRangeIncludes(range, candidate);
   }
 };
-Object.defineProperty(globalThis.IDBKeyRange.prototype, Symbol.toStringTag, { value: 'IDBKeyRange', configurable: true });
+__tbDefineProperty(IDBKeyRange.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBKeyRange', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbrecord
-const __tbIdbRecordConstructor = globalThis.IDBRecord = class IDBRecord {
+const IDBRecord = class IDBRecord {
   constructor() { throw new TypeError('Illegal constructor'); }
   get key() {
     const state = __tbBrand(this, __tbIdbRecordState);
@@ -1864,10 +1861,10 @@ const __tbIdbRecordConstructor = globalThis.IDBRecord = class IDBRecord {
     return state.value;
   }
 };
-Object.defineProperty(globalThis.IDBRecord.prototype, Symbol.toStringTag, { value: 'IDBRecord', configurable: true });
+__tbDefineProperty(IDBRecord.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBRecord', configurable: true });
 
 const __tbIdbRecordSnapshot = record => {
-  const snapshot = __tbIdbConstruct(__tbIdbRecordConstructor);
+  const snapshot = __tbIdbConstruct(IDBRecord);
   __tbIdbRecordState.set(snapshot, {
     __proto__: null,
     keyValue: __tbIdbKeyValue(record.key),
@@ -1878,7 +1875,7 @@ const __tbIdbRecordSnapshot = record => {
 };
 
 // https://w3c.github.io/IndexedDB/#idbindex
-const __tbIdbIndexConstructor = globalThis.IDBIndex = class IDBIndex {
+const IDBIndex = class IDBIndex {
   constructor() { throw new TypeError('Illegal constructor'); }
   get name() {
     const state = __tbBrand(this, __tbIdbIndexState);
@@ -1959,10 +1956,10 @@ const __tbIdbIndexConstructor = globalThis.IDBIndex = class IDBIndex {
     return __tbIdbOpenCursor(this, state.store, state.meta, query, dir, true);
   }
 };
-Object.defineProperty(globalThis.IDBIndex.prototype, Symbol.toStringTag, { value: 'IDBIndex', configurable: true });
+__tbDefineProperty(IDBIndex.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBIndex', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbcursor
-const __tbIdbCursorConstructor = globalThis.IDBCursor = class IDBCursor {
+const IDBCursor = class IDBCursor {
   constructor() { throw new TypeError('Illegal constructor'); }
   get source() {
     return __tbIdbCursorStateOf(this).source;
@@ -1998,19 +1995,19 @@ const __tbIdbCursorConstructor = globalThis.IDBCursor = class IDBCursor {
     return __tbIdbCursorDelete(this);
   }
 };
-Object.defineProperty(globalThis.IDBCursor.prototype, Symbol.toStringTag, { value: 'IDBCursor', configurable: true });
+__tbDefineProperty(IDBCursor.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBCursor', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbcursorwithvalue
-const __tbIdbCursorWithValueConstructor = globalThis.IDBCursorWithValue = class IDBCursorWithValue extends globalThis.IDBCursor {
+const IDBCursorWithValue = class IDBCursorWithValue extends IDBCursor {
   constructor() { throw new TypeError('Illegal constructor'); }
   get value() {
     return __tbIdbCursorStateOf(this).value;
   }
 };
-Object.defineProperty(globalThis.IDBCursorWithValue.prototype, Symbol.toStringTag, { value: 'IDBCursorWithValue', configurable: true });
+__tbDefineProperty(IDBCursorWithValue.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBCursorWithValue', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbobjectstore
-const __tbIdbObjectStoreConstructor = globalThis.IDBObjectStore = class IDBObjectStore {
+const IDBObjectStore = class IDBObjectStore {
   constructor() { throw new TypeError('Illegal constructor'); }
   get name() {
     const state = __tbBrand(this, __tbIdbObjectStoreState);
@@ -2123,10 +2120,10 @@ const __tbIdbObjectStoreConstructor = globalThis.IDBObjectStore = class IDBObjec
   }
   clear() { return __tbIdbClear(this); }
 };
-Object.defineProperty(globalThis.IDBObjectStore.prototype, Symbol.toStringTag, { value: 'IDBObjectStore', configurable: true });
+__tbDefineProperty(IDBObjectStore.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBObjectStore', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbtransaction
-const __tbIdbTransactionConstructor = globalThis.IDBTransaction = class IDBTransaction extends EventTarget {
+const IDBTransaction = class IDBTransaction extends __tbEventTargetConstructor {
   constructor() { throw new TypeError('Illegal constructor'); }
   get db() {
     const data = __tbBrand(this, __tbIdbTransactionState);
@@ -2157,7 +2154,7 @@ const __tbIdbTransactionConstructor = globalThis.IDBTransaction = class IDBTrans
     }
     let store = data.handles.get(storeName);
     if (store === undefined || store === null) {
-      store = __tbIdbConstruct(__tbIdbObjectStoreConstructor);
+      store = __tbIdbConstruct(IDBObjectStore);
       __tbIdbObjectStoreState.set(store, state);
       data.handles.set(storeName, store);
     }
@@ -2181,11 +2178,11 @@ const __tbIdbTransactionConstructor = globalThis.IDBTransaction = class IDBTrans
     else __tbIdbSchedule(data);
   }
 };
-__tbIdbDefineEventHandlers(globalThis.IDBTransaction.prototype, __tbIdbTransactionState, ['oncomplete', 'onabort', 'onerror']);
-Object.defineProperty(globalThis.IDBTransaction.prototype, Symbol.toStringTag, { value: 'IDBTransaction', configurable: true });
+__tbIdbDefineEventHandlers(IDBTransaction.prototype, __tbIdbTransactionState, ['oncomplete', 'onabort', 'onerror']);
+__tbDefineProperty(IDBTransaction.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBTransaction', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbdatabase
-const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase extends EventTarget {
+const IDBDatabase = class IDBDatabase extends __tbEventTargetConstructor {
   constructor() { throw new TypeError('Illegal constructor'); }
   get name() {
     const data = __tbBrand(this, __tbIdbDatabaseState);
@@ -2233,7 +2230,7 @@ const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase ex
     state.created = true;
     transaction.stores.set(storeName, state);
     __tbArray.push(transaction.scope, storeName);
-    const store = __tbIdbConstruct(__tbIdbObjectStoreConstructor);
+    const store = __tbIdbConstruct(IDBObjectStore);
     __tbIdbObjectStoreState.set(store, state);
     transaction.handles.set(storeName, store);
     return store;
@@ -2275,17 +2272,17 @@ const __tbIdbDatabaseConstructor = globalThis.IDBDatabase = class IDBDatabase ex
     data.closed = true;
   }
 };
-__tbIdbDefineEventHandlers(globalThis.IDBDatabase.prototype, __tbIdbDatabaseState, ['onabort', 'onclose', 'onerror', 'onversionchange']);
-Object.defineProperty(globalThis.IDBDatabase.prototype, Symbol.toStringTag, { value: 'IDBDatabase', configurable: true });
+__tbIdbDefineEventHandlers(IDBDatabase.prototype, __tbIdbDatabaseState, ['onabort', 'onclose', 'onerror', 'onversionchange']);
+__tbDefineProperty(IDBDatabase.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBDatabase', configurable: true });
 
 // https://w3c.github.io/IndexedDB/#idbfactory
-const __tbIdbFactoryConstructor = globalThis.IDBFactory = class IDBFactory {
+const IDBFactory = class IDBFactory {
   constructor() { throw new TypeError('Illegal constructor'); }
   open(name, version) {
     if (__tbIdbFactoryState.get(this) === undefined) throw new TypeError('Illegal invocation');
     if (__tbIdbOpaque()) throw __tbIdbSecurityError();
     const requested = version === undefined ? undefined : __tbIdbVersion(version);
-    const request = __tbIdbConstruct(globalThis.IDBOpenDBRequest);
+    const request = __tbIdbConstruct(IDBOpenDBRequest);
     __tbIdbRequestState.set(request, {
       __proto__: null,
       done: false,
@@ -2300,7 +2297,7 @@ const __tbIdbFactoryConstructor = globalThis.IDBFactory = class IDBFactory {
   deleteDatabase(name) {
     if (__tbIdbFactoryState.get(this) === undefined) throw new TypeError('Illegal invocation');
     if (__tbIdbOpaque()) throw __tbIdbSecurityError();
-    const request = __tbIdbConstruct(globalThis.IDBOpenDBRequest);
+    const request = __tbIdbConstruct(IDBOpenDBRequest);
     __tbIdbRequestState.set(request, {
       __proto__: null,
       done: false,
@@ -2353,24 +2350,35 @@ const __tbIdbFactoryConstructor = globalThis.IDBFactory = class IDBFactory {
     return __tbIdbCompare(left, right);
   }
 };
-Object.defineProperty(globalThis.IDBFactory.prototype, Symbol.toStringTag, { value: 'IDBFactory', configurable: true });
+__tbDefineProperty(IDBFactory.prototype, Symbol.toStringTag, { __proto__: null, value: 'IDBFactory', configurable: true });
 
 // https://webidl.spec.whatwg.org/#es-unsigned-long-long
 const __tbIdbVersion = value => {
   const number = Number(value);
-  if (!__tbNumberIsFinite(number) || number < 0 || number > __tbIdbMaxSafeInteger) {
+  if (!__tbNumberIsFinite(number) || number < 0 || number > __tbMaxSafeInteger) {
     throw new TypeError('The version provided is outside the range of a valid version.');
   }
-  const version = __tbIdbTrunc(number);
+  const version = __tbMathTrunc(number);
   if (version === 0) throw new TypeError('The version provided must not be 0.');
   return version;
 };
 
-const __tbIdbFactory = __tbIdbConstruct(__tbIdbFactoryConstructor);
+const __tbIdbFactory = __tbIdbConstruct(IDBFactory);
 __tbIdbFactoryState.set(__tbIdbFactory, true);
 
-Object.defineProperty(globalThis, 'indexedDB', {
-  get() { return __tbIdbFactory; },
-  enumerable: true,
-  configurable: true,
-});
+__tbDefineGlobalAttribute('indexedDB', () => __tbIdbFactory);
+
+// https://webidl.spec.whatwg.org/#es-interfaces
+__tbDefineInterface('DOMStringList', DOMStringList);
+__tbDefineInterface('IDBRequest', IDBRequest);
+__tbDefineInterface('IDBOpenDBRequest', IDBOpenDBRequest);
+__tbDefineInterface('IDBVersionChangeEvent', IDBVersionChangeEvent);
+__tbDefineInterface('IDBKeyRange', IDBKeyRange);
+__tbDefineInterface('IDBRecord', IDBRecord);
+__tbDefineInterface('IDBIndex', IDBIndex);
+__tbDefineInterface('IDBCursor', IDBCursor);
+__tbDefineInterface('IDBCursorWithValue', IDBCursorWithValue);
+__tbDefineInterface('IDBObjectStore', IDBObjectStore);
+__tbDefineInterface('IDBTransaction', IDBTransaction);
+__tbDefineInterface('IDBDatabase', IDBDatabase);
+__tbDefineInterface('IDBFactory', IDBFactory);
