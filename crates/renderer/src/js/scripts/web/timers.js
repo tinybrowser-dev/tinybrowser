@@ -182,3 +182,4 @@ if (globalThis.document && globalThis.Document) {
     configurable: true,
   });
 }
+export const __tbSetTimeout = globalThis.setTimeout;

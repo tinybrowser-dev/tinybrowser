@@ -230,3 +230,4 @@ globalThis.URLSearchParams = class URLSearchParams {
   [Symbol.iterator]() { return this.entries(); }
 };
 Object.defineProperty(globalThis.URLSearchParams.prototype, Symbol.toStringTag, { value: 'URLSearchParams', writable: false, enumerable: false, configurable: true });
+export const __tbURLConstructor = globalThis.URL;

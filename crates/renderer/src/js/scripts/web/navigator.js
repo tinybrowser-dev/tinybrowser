@@ -474,3 +474,4 @@ import { __tbIsReadableStream } from './stream_data.js';
     value: navigator, writable: false, configurable: true,
   });
 }
+export const { Navigator, navigator } = globalThis;

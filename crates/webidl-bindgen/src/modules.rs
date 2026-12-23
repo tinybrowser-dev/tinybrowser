@@ -160,6 +160,7 @@ impl Inspection<'_> {
             "__tbDefineInterface" => (false, false),
             "__tbDefineSecureInterface" => (false, true),
             "__tbDefineGlobalAttribute" => (true, false),
+            "__tbDefineSecureGlobalAttribute" => (true, true),
             "__tbDefineMember" => {
                 let interface = match arguments.first() {
                     Some(Argument::Identifier(interface)) => Some(interface.name.to_string()),

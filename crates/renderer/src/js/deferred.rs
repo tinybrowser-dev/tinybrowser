@@ -84,6 +84,32 @@ pub(crate) fn define<'js>(
     }
 }
 
+fn awaits_evaluation(ctx: &Ctx<'_>, host_name: &str) -> Result<bool> {
+    let world = world(ctx)?;
+    let world = world.borrow();
+    Ok(world
+        .handles
+        .deferred
+        .0
+        .iter()
+        .any(|definition| match definition {
+            Definition::Module { module, evaluated } => {
+                !evaluated.get() && module.host.contains(&host_name)
+            }
+            Definition::Function(_) => false,
+        }))
+}
+
+pub(crate) fn evaluated_host_function<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+) -> Result<Option<Function<'js>>> {
+    if awaits_evaluation(ctx, name)? {
+        return Ok(None);
+    }
+    bridge::object(ctx)?.get(name)
+}
+
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, bridge: &Object<'js>) -> Result<()> {
     crate::js::host_fn::register_host_fns!(bridge, ctx, [("defer", 4, wrap_defer)]);
     Ok(())

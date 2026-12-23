@@ -7,7 +7,7 @@ fetch.js
 offscreen_canvas.js
 defer xhr.js
 navigator.js
-geolocation.js
+defer geolocation.js
 origin.js
 custom_elements.js
 messaging.js
@@ -20,9 +20,9 @@ defer crypto.js
 history.js
 form_data.js
 element_internals.js
-input.js
+defer input.js
 fonts.js
 canvas_filter.js
 css_color_api.js
 workers.js
-cookies.js
+defer cookies.js

@@ -105,7 +105,7 @@ const __tbPaddingEdge = event => {
   };
   return [rect.left + pixels(style.borderLeftWidth), rect.top + pixels(style.borderTopWidth)];
 };
-const __tbMouseEventConstructor = globalThis.MouseEvent = class MouseEvent extends UIEvent {
+export const __tbMouseEventConstructor = globalThis.MouseEvent = class MouseEvent extends UIEvent {
   constructor(type, init) {
     if (arguments.length < 1) {
       throw new TypeError("Failed to construct 'MouseEvent': 1 argument required, but only 0 present.");
@@ -184,7 +184,7 @@ const __tbMouseEventConstructor = globalThis.MouseEvent = class MouseEvent exten
 Object.defineProperty(globalThis.MouseEvent.prototype, Symbol.toStringTag, { value: 'MouseEvent', writable: false, enumerable: false, configurable: true });
 
 const __tbPointerEventData = host.slots('tinybrowser.pointerevent.data');
-globalThis.PointerEvent = class PointerEvent extends MouseEvent {
+export const __tbPointerEventConstructor = globalThis.PointerEvent = class PointerEvent extends MouseEvent {
   constructor(type, init) {
     if (arguments.length < 1) {
       throw new TypeError("Failed to construct 'PointerEvent': 1 argument required, but only 0 present.");
@@ -233,7 +233,7 @@ host.__tbInitClickPointer = event => {
 };
 
 const __tbWheelEventData = host.slots('tinybrowser.wheelevent.data');
-globalThis.WheelEvent = class WheelEvent extends MouseEvent {
+export const __tbWheelEventConstructor = globalThis.WheelEvent = class WheelEvent extends MouseEvent {
   constructor(type, init) {
     if (arguments.length < 1) {
       throw new TypeError("Failed to construct 'WheelEvent': 1 argument required, but only 0 present.");
@@ -259,7 +259,7 @@ const __tbFreshKeyboardEvent = () => ({
   ...__tbModifierDefaults(),
   repeat: false, isComposing: false, keyCode: 0, charCode: 0,
 });
-globalThis.KeyboardEvent = class KeyboardEvent extends UIEvent {
+export const __tbKeyboardEventConstructor = globalThis.KeyboardEvent = class KeyboardEvent extends UIEvent {
   constructor(type, init) {
     if (arguments.length < 1) {
       throw new TypeError("Failed to construct 'KeyboardEvent': 1 argument required, but only 0 present.");
@@ -313,12 +313,12 @@ globalThis.KeyboardEvent = class KeyboardEvent extends UIEvent {
 Object.defineProperty(globalThis.KeyboardEvent.prototype, Symbol.toStringTag, { value: 'KeyboardEvent', writable: false, enumerable: false, configurable: true });
 
 const __tbInputEventData = host.slots('tinybrowser.inputevent.data');
-const __tbStaticRange = globalThis.StaticRange;
+export const __tbStaticRange = globalThis.StaticRange;
 const __tbStaticRangeArgument = value => {
   if (!(value instanceof __tbStaticRange)) throw new TypeError("value is not of type 'StaticRange'");
   return value;
 };
-globalThis.InputEvent = class InputEvent extends UIEvent {
+export const __tbInputEventConstructor = globalThis.InputEvent = class InputEvent extends UIEvent {
   constructor(type, init) {
     if (arguments.length < 1) {
       throw new TypeError("Failed to construct 'InputEvent': 1 argument required, but only 0 present.");
@@ -571,3 +571,4 @@ __tbExposeEvent('TransitionEvent', __tbEventConstructor, host.slots('tinybrowser
     pseudoElement: __tbEventString(init.pseudoElement),
   }),
   ['propertyName', 'elapsedTime', 'pseudoElement']);
+export const __tbNodeAddEventListener = Node.prototype.addEventListener;

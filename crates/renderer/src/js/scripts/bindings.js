@@ -221,6 +221,10 @@ export const __tbDefineGlobalAttribute = (name, get) => {
     __proto__: null, get, set: undefined, enumerable: true, configurable: true,
   });
 };
+// https://webidl.spec.whatwg.org/#SecureContext
+export const __tbDefineSecureGlobalAttribute = (name, get) => {
+  if (host.__tbSecureContext === true) __tbDefineGlobalAttribute(name, get);
+};
 // https://webidl.spec.whatwg.org/#define-the-attributes
 export const __tbDefineMember = (value, name, get) => {
   __tbDefineProperty(value.prototype, name, {

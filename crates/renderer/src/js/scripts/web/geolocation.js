@@ -1,14 +1,15 @@
-import { __tbBrand } from '../bindings.js';
 import {
-  Boolean, Date, Map, Number, Object, Set, Symbol, TypeError, __tbApply, __tbDefineProperty,
+  __tbBrand, __tbDefineInterface, __tbDefineMember, __tbDefineSecureInterface,
+} from '../bindings.js';
+import {
+  Boolean, Map, Number, Object, Set, Symbol, TypeError, __tbApply, __tbDateNow, __tbDefineProperty,
+  __tbObjectCreate,
 } from '../primordials.js';
+import { Navigator, navigator } from './navigator.js';
+import { __tbSetTimeout } from './timers.js';
 
 // https://w3c.github.io/geolocation/
 {
-  const navigatorObject = globalThis.navigator;
-  const NavigatorCtor = globalThis.Navigator;
-  const setTimeoutTask = globalThis.setTimeout;
-  const dateNow = Date.now;
   const secureContext = host.__tbSecureContext === true;
   const geolocationBrand = host.slots('tinybrowser.Geolocation');
   const positionBrand = host.slots('tinybrowser.GeolocationPosition');
@@ -27,7 +28,7 @@ import {
     throw new TypeError('Illegal constructor');
   };
   const defineInterface = (name, ctor, members) => {
-    ctor.prototype = Object.create(Object.prototype, {
+    ctor.prototype = __tbObjectCreate(Object.prototype, {
       constructor: { value: ctor, writable: true, configurable: true },
     });
     for (const [member, descriptor] of members) {
@@ -89,7 +90,7 @@ import {
 
   // https://w3c.github.io/geolocation/#dfn-a-new-geolocationposition
   const newPosition = (data) => {
-    const coords = Object.create(GeolocationCoordinates.prototype);
+    const coords = __tbObjectCreate(GeolocationCoordinates.prototype);
     coordinatesBrand.set(coords, {
       accuracy: data.accuracy,
       latitude: data.latitude,
@@ -99,16 +100,16 @@ import {
       heading: data.heading,
       speed: data.speed,
     });
-    const position = Object.create(GeolocationPosition.prototype);
-    positionBrand.set(position, { coords, timestamp: dateNow() });
+    const position = __tbObjectCreate(GeolocationPosition.prototype);
+    positionBrand.set(position, { coords, timestamp: __tbDateNow() });
     return position;
   };
 
   // https://w3c.github.io/geolocation/#dfn-call-back-with-error
   const callBackWithError = (callback, code) => {
     if (callback === null) return;
-    setTimeoutTask(() => {
-      const error = Object.create(GeolocationPositionError.prototype);
+    __tbSetTimeout(() => {
+      const error = __tbObjectCreate(GeolocationPositionError.prototype);
       errorBrand.set(error, { code, message: '' });
       __tbApply(callback, undefined, [error]);
     }, 0);
@@ -142,7 +143,7 @@ import {
   // https://w3c.github.io/webdriver-bidi/#set-emulated-position-data
   const acquirePosition = (state, successCallback, errorCallback, options, watchId) => {
     const emulated = host.__tbEmulation().geolocation;
-    setTimeoutTask(() => {
+    __tbSetTimeout(() => {
       if (watchId !== undefined && !state.watchIDs.has(watchId)) return;
       if (emulated === null) {
         // https://w3c.github.io/geolocation/#dfn-acquire-a-position
@@ -216,7 +217,7 @@ import {
     })],
   ]);
 
-  const geolocation = Object.create(Geolocation.prototype);
+  const geolocation = __tbObjectCreate(Geolocation.prototype);
   const geolocationState = { watchIDs: new Set(), watchers: new Map(), nextWatchId: 0 };
   geolocationBrand.set(geolocation, geolocationState);
 
@@ -232,9 +233,7 @@ import {
   };
 
   // https://w3c.github.io/geolocation/#dfn-request-a-position
-  const previousEmulationChanged = host.__tbEmulationChanged;
-  host.__tbEmulationChanged = () => {
-    if (previousEmulationChanged !== undefined) previousEmulationChanged();
+  host.__tbGeolocationEmulationChanged = () => {
     const current = host.__tbEmulation().geolocation;
     for (const [watchId, watcher] of geolocationState.watchers) {
       if (sameEmulation(watcher.last, current)) continue;
@@ -244,28 +243,16 @@ import {
   };
 
   const geolocationGetter = function() {
-    if (this !== navigatorObject) throw new TypeError('Illegal invocation');
+    if (this !== navigator) throw new TypeError('Illegal invocation');
     return geolocation;
   };
   __tbDefineProperty(geolocationGetter, 'name', {
     __proto__: null, value: 'get geolocation', configurable: true,
   });
-  __tbDefineProperty(NavigatorCtor.prototype, 'geolocation', {
-    __proto__: null, get: geolocationGetter, enumerable: true, configurable: true,
-  });
+  __tbDefineMember(Navigator, 'geolocation', geolocationGetter);
 
-  __tbDefineProperty(globalThis, 'Geolocation', {
-    value: Geolocation, writable: true, configurable: true,
-  });
-  __tbDefineProperty(globalThis, 'GeolocationPositionError', {
-    value: GeolocationPositionError, writable: true, configurable: true,
-  });
-  if (secureContext) {
-    __tbDefineProperty(globalThis, 'GeolocationPosition', {
-      value: GeolocationPosition, writable: true, configurable: true,
-    });
-    __tbDefineProperty(globalThis, 'GeolocationCoordinates', {
-      value: GeolocationCoordinates, writable: true, configurable: true,
-    });
-  }
+  __tbDefineInterface('Geolocation', Geolocation);
+  __tbDefineInterface('GeolocationPositionError', GeolocationPositionError);
+  __tbDefineSecureInterface('GeolocationPosition', GeolocationPosition);
+  __tbDefineSecureInterface('GeolocationCoordinates', GeolocationCoordinates);
 }

@@ -5,7 +5,7 @@
 
 use rquickjs::CompiledScript;
 
-use super::deferred::{DeferredGlobal, DeferredModule};
+use super::deferred::{DeferredGlobal, DeferredMember, DeferredModule};
 
 pub(super) struct Bundle {
     pub(super) scripts: &'static [&'static CompiledScript],

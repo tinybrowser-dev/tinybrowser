@@ -914,7 +914,7 @@ const __tbMessagePortConstructor = globalThis.MessagePort = class MessagePort ex
 };
 Object.defineProperty(globalThis.MessagePort.prototype, Symbol.toStringTag, { value: 'MessagePort', writable: false, enumerable: false, configurable: true });
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messagechannel
-globalThis.MessageChannel = class MessageChannel {
+export const __tbMessageChannelConstructor = globalThis.MessageChannel = class MessageChannel {
   constructor() {
     const pair = host.__tbPortNew();
     const port1 = __tbMaterializePort(pair[0]);

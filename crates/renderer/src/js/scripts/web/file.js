@@ -387,7 +387,7 @@ const __tbFirstUri = value => {
   }
   return '';
 };
-globalThis.DataTransfer = class DataTransfer {
+export const __tbDataTransferConstructor = globalThis.DataTransfer = class DataTransfer {
   constructor() {
     __tbDataTransferFiles.set(this, []);
     __tbDataTransferData.set(this, new __tbPrivateMap());

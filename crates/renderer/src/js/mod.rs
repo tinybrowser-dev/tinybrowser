@@ -1416,11 +1416,11 @@ impl JsRealm {
     pub(crate) fn report_emulation_changes(&self) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
-                let host = bridge::object(&ctx)?;
-                let Some(func) = host.get::<_, Option<Function>>("__tbEmulationChanged")? else {
-                    return Ok(());
-                };
-                func.call::<_, ()>(())?;
+                for name in ["__tbEmulationChanged", "__tbGeolocationEmulationChanged"] {
+                    if let Some(func) = deferred::evaluated_host_function(&ctx, name)? {
+                        func.call::<_, ()>(())?;
+                    }
+                }
                 Ok(())
             })
         })
@@ -3335,9 +3335,8 @@ impl JsRealm {
 
 // https://cookiestore.spec.whatwg.org/#process-cookie-changes
 fn process_cookie_changes_now(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-    let process: Option<rquickjs::Function> =
-        bridge::object(ctx)?.get("__tbCookieStoreProcessChanges")?;
-    let Some(process) = process else {
+    let Some(process) = deferred::evaluated_host_function(ctx, "__tbCookieStoreProcessChanges")?
+    else {
         return Ok(());
     };
     let _: Value = process.call(())?;

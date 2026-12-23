@@ -16,6 +16,11 @@ export const __tbNumberIsFinite = Number.isFinite;
 export const __tbNumberIsNaN = Number.isNaN;
 export const __tbMathFloor = Math.floor;
 export const __tbMathTrunc = Math.trunc;
+export const __tbMath = Object.assign(Object.create(null), {
+  atan: Math.atan, cos: Math.cos, sin: Math.sin, tan: Math.tan, round: Math.round, abs: Math.abs,
+  PI: Math.PI,
+});
+export const __tbDateNow = Date.now;
 export const __tbMaxSafeInteger = Number.MAX_SAFE_INTEGER;
 export const __tbSetConstructor = Set;
 export const __tbSetHas = Set.prototype.has;

@@ -2313,9 +2313,8 @@ pub(crate) fn refresh_document_global(ctx: &Ctx<'_>) -> Result<()> {
         attributes::install_parsed_handlers(ctx, id, HandlerUpdate::IfAbsent)?;
     }
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
-    let adopt_client: Option<Function> =
-        crate::js::bridge::object(ctx)?.get("__tbServiceWorkerAdoptClient")?;
-    adopt_client.map_or(Ok(()), |adopt_client| adopt_client.call(()))
+    crate::js::deferred::evaluated_host_function(ctx, "__tbServiceWorkerAdoptClient")?
+        .map_or(Ok(()), |adopt_client| adopt_client.call(()))
 }
 
 pub(crate) fn dom_string<'js>(
