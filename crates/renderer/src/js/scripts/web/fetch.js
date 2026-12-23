@@ -995,7 +995,6 @@ export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer,
   const started = host.__tbPerformanceNow();
   const queuedInitiator = initiator === undefined ? 'fetch' : initiator;
   const reportResource = outcome => {
-    const name = outcome && outcome.url ? String(outcome.url) : String(url);
     const status = outcome && outcome.status ? outcome.status : 0;
     const bytes = outcome && outcome.body && outcome.body.bytes ? outcome.body.bytes.length : 0;
     let tao = outcome && outcome.responseType === 'basic';
@@ -1017,7 +1016,7 @@ export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer,
       }
     }
     host.__tbAddResourceTiming({
-      name, initiatorType: queuedInitiator, startTime: started, endTime: host.__tbPerformanceNow(),
+      name: String(url), initiatorType: queuedInitiator, startTime: started, endTime: host.__tbPerformanceNow(),
       responseStatus: status, bodySize: bytes, taoPassed: tao !== false,
     });
   };

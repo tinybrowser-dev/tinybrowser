@@ -208,7 +208,7 @@ fn the_timeline_holds_what_ended_before_script_first_reads_it() {
       const read = ({ performance, document }) => {
         const [navigation] = performance.getEntriesByType('navigation');
         return [
-          performance.getEntriesByType('resource').filter(entry => entry.initiatorType !== 'other').map(entry =>
+          performance.getEntriesByType('resource').map(entry =>
             [new URL(entry.name).pathname, entry.initiatorType, entry.duration > 0]),
           new URL(navigation.name).pathname,
           navigation.loadEventEnd > 0 && navigation.loadEventEnd <= performance.now(),
@@ -222,7 +222,12 @@ fn the_timeline_holds_what_ended_before_script_first_reads_it() {
     assert_eq!(
         evaluate(&mut client, &session, script),
         json!([
-            [[["/first.js", "script", true]], "/", true, true],
+            [
+                [["/first.js", "script", true], ["/frame", "iframe", true]],
+                "/",
+                true,
+                true
+            ],
             [[["/frame.css", "link", true]], "/frame", true, true],
         ])
     );

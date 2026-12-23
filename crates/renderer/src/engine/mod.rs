@@ -2668,6 +2668,7 @@ impl Engine {
             self.publish_streams(streams);
             self.apply_deliveries(deliveries);
             self.flush_embedder_csp();
+            self.report_frame_timings();
             let fired_load = self.fire_ready_frame_loads();
             if !had_work && !fired_load {
                 break;
@@ -3143,6 +3144,26 @@ impl Engine {
         }
     }
 
+    // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface
+    fn report_frame_timings(&mut self) {
+        let timings: Vec<_> = self
+            .frames
+            .iter_mut()
+            .filter_map(|(frame, document)| Some((*frame, document.take_container_timing()?)))
+            .collect();
+        for (frame, timing) in timings {
+            let (parent, container) = {
+                let shared = self.runtime.shared.lock();
+                (shared.tree.parent(frame), shared.tree.container(frame))
+            };
+            if let (Some(parent), Some(container)) = (parent, container)
+                && let Some(document) = self.frames.get_mut(&parent)
+            {
+                document.queue_frame_timing(container, &timing);
+            }
+        }
+    }
+
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
     fn navigation_partition_key(
         &self,
@@ -3300,7 +3321,7 @@ impl Engine {
         if let Some(document) = self.frames.get_mut(&child) {
             document.set_creator_secure_context(creator_secure);
             document.set_creator_cross_origin_isolated(creator_isolated);
-            document.navigate(embedder, request, ancestors, navigation.sandbox);
+            document.navigate(embedder, request, ancestors, navigation);
         }
         true
     }

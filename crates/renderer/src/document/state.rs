@@ -83,6 +83,7 @@ impl CspState {
 }
 
 pub(super) struct ResponseStage {
+    pub(super) container_timing: Option<Box<super::ContainerTiming>>,
     pub(super) character_set: &'static encoding_rs::Encoding,
     pub(super) content_type: Option<String>,
     pub(super) policy: Option<PolicyContainer>,
@@ -97,6 +98,7 @@ pub(super) struct ResponseStage {
 impl Default for ResponseStage {
     fn default() -> Self {
         Self {
+            container_timing: None,
             character_set: encoding_rs::UTF_8,
             content_type: None,
             policy: None,

@@ -186,6 +186,14 @@ impl DialId {
     }
 }
 
+// https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface — the document of a frame's container reports the frame's load.
+pub(crate) struct ContainerTiming {
+    request_url: Url,
+    outcome: DialOutcome,
+    started: std::time::Instant,
+    ended: std::time::Instant,
+}
+
 #[derive(Clone, Copy)]
 struct DialTiming {
     start: f64,
@@ -302,6 +310,8 @@ pub(crate) enum DialContext {
         embedder: Option<FrameId>,
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#determine-navigation-params
         sandbox: crate::protocol::SandboxFlags,
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
+        from_container: bool,
     },
     BlitzResource {
         id: u64,
@@ -1587,7 +1597,7 @@ impl Document {
         embedder: Option<FrameId>,
         mut req: crate::protocol::DialRequest,
         ancestors: Vec<Url>,
-        sandbox: crate::protocol::SandboxFlags,
+        navigation: &FrameNavigation,
     ) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
@@ -1595,7 +1605,14 @@ impl Document {
         self.dials.cancel_frame_loads();
         self.initial_blank.active = false;
         self.queue_dial(QueuedDial {
-            context: DialContext::FrameLoad { embedder, sandbox },
+            context: DialContext::FrameLoad {
+                embedder,
+                sandbox: navigation.sandbox,
+                from_container: matches!(
+                    navigation.target,
+                    crate::js::world::NavigationTarget::Container(_)
+                ),
+            },
             req,
             started: std::time::Instant::now(),
             ancestors,
@@ -3486,6 +3503,8 @@ impl Document {
             font_ctx: Some(self.shared_font_ctx()),
             image_settle: Some(std::sync::Arc::clone(&self.net_provider)
                 as std::sync::Arc<dyn blitz_dom::ImageSettleObserver>),
+            // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes — the engine navigates every frame; at this depth Blitz loads none itself.
+            subdocument_depth: usize::MAX,
             ..blitz_dom::DocumentConfig::default()
         }
     }
@@ -4366,13 +4385,14 @@ impl Document {
     // https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
     fn queue_resource_timing(
         &mut self,
+        request_url: &Url,
         outcome: &crate::protocol::DialOutcome,
         initiator_type: &str,
         timing: DialTiming,
         encoded_body_size: u64,
     ) {
         let entry = crate::js::ResourceTiming {
-            name: outcome.final_url.to_string(),
+            name: request_url.to_string(),
             initiator_type: initiator_type.to_owned(),
             start_time: timing.start,
             end_time: timing.end,
@@ -4388,9 +4408,54 @@ impl Document {
         }
     }
 
+    pub(crate) fn take_container_timing(&mut self) -> Option<Box<ContainerTiming>> {
+        self.response.container_timing.take()
+    }
+
+    // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
+    pub(crate) fn queue_frame_timing(
+        &mut self,
+        container: crate::dom::tree::NodeId,
+        timing: &ContainerTiming,
+    ) {
+        let initiator_type = self
+            .world
+            .borrow()
+            .with_document(container, |parsed| {
+                parsed
+                    .document
+                    .base
+                    .get_node(container.node)
+                    .and_then(|node| node.element_data())
+                    .map(|element| element.name.local.to_string())
+            })
+            .flatten();
+        let Some(initiator_type) = initiator_type else {
+            return;
+        };
+        let encoded = match &timing.outcome.body {
+            crate::protocol::ResponseBody::Bytes(body) => body.len() as u64,
+            crate::protocol::ResponseBody::Undecodable
+            | crate::protocol::ResponseBody::Streamed(_) => 0,
+        };
+        let end = self.performance_now() - timing.ended.elapsed().as_secs_f64() * 1000.0;
+        let dial = DialTiming {
+            start: end - (timing.ended - timing.started).as_secs_f64() * 1000.0,
+            end,
+        };
+        self.queue_resource_timing(
+            &timing.request_url,
+            &timing.outcome,
+            &initiator_type,
+            dial,
+            encoded,
+        );
+    }
+
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
     fn queue_classic_script_timing(
         &mut self,
+        request_url: &Url,
         outcome: &crate::protocol::DialOutcome,
         timing: DialTiming,
     ) {
@@ -4399,7 +4464,7 @@ impl Document {
             crate::protocol::ResponseBody::Undecodable
             | crate::protocol::ResponseBody::Streamed(_) => 0,
         };
-        self.queue_resource_timing(outcome, "script", timing, encoded);
+        self.queue_resource_timing(request_url, outcome, "script", timing, encoded);
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
@@ -4507,7 +4572,11 @@ impl Document {
             DialContext::ClassicScript { element, run } => {
                 self.finish_classic_script_dial(element, run, &req.url, &outcome, timing);
             }
-            DialContext::FrameLoad { embedder, sandbox } => {
+            DialContext::FrameLoad {
+                embedder,
+                sandbox,
+                from_container,
+            } => {
                 // https://w3c.github.io/webappsec-csp/#should-block-response
                 if redirected
                     && let Some(embedder) = embedder
@@ -4525,6 +4594,20 @@ impl Document {
                         req.required_csp.as_deref(),
                         &request_origin,
                     );
+                }
+                if from_container && matches!(req.url.scheme(), "http" | "https") {
+                    // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestatus — a navigation to another origin hides its status, whatever `Timing-Allow-Origin` says.
+                    let status = if outcome.crossed_origin {
+                        0
+                    } else {
+                        outcome.status
+                    };
+                    self.response.container_timing = Some(Box::new(ContainerTiming {
+                        request_url: req.url,
+                        outcome: DialOutcome { status, ..outcome },
+                        started,
+                        ended: std::time::Instant::now(),
+                    }));
                 }
             }
             DialContext::BlitzResource { id, .. } => {
@@ -4580,7 +4663,7 @@ impl Document {
         let mime_ok = crate::js::classic_script_mime(outcome.content_type.as_deref());
         // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface
         if !blocked {
-            self.queue_classic_script_timing(outcome, timing);
+            self.queue_classic_script_timing(request_url, outcome, timing);
         }
         let ready = if !blocked
             && mime_ok
@@ -4838,6 +4921,7 @@ impl Document {
         // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface
         if !blocked {
             self.queue_resource_timing(
+                &request.key.url,
                 outcome,
                 Self::subresource_initiator(destination),
                 timing,
@@ -5961,7 +6045,7 @@ impl Document {
         if self.world.borrow().main_ready_state() == ReadyState::Loading {
             return false;
         }
-        if self.load_delay.is_pending() {
+        if self.load_delay.is_pending() || self.frame_load_unstarted() {
             return false;
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA task-queue choice: timers already due run before the queued load event.

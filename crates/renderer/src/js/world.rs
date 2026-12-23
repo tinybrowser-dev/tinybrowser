@@ -3425,6 +3425,19 @@ impl World {
         !self.doc.borrow().state.frame_navigations.is_empty()
     }
 
+    pub(crate) fn has_container_navigations(&self) -> bool {
+        self.doc
+            .borrow()
+            .state
+            .frame_navigations
+            .iter()
+            .any(|navigation| {
+                matches!(navigation.target, NavigationTarget::Container(_))
+                    && navigation.srcdoc.is_none()
+                    && !navigation.spec.is_empty()
+            })
+    }
+
     // https://cookiestore.spec.whatwg.org/#process-cookie-changes
     pub(crate) fn queue_cookie_changes(&self) {
         let mut outbox = self.outbox.borrow_mut();

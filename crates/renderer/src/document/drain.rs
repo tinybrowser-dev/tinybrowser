@@ -72,12 +72,21 @@ impl Document {
         self.timers.has_due(self.world.borrow().runtime.now())
     }
 
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a frame with a `src` delays the load event from its insertion, before the engine starts its navigation.
+    pub(in crate::document) fn frame_load_unstarted(&self) -> bool {
+        self.new_frames.borrow().iter().any(|created| {
+            self.frame_srcdoc(created.container).is_none()
+                && self.frame_src(created.container).is_some()
+        }) || self.world.borrow().has_container_navigations()
+    }
+
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pub(crate) fn load_ready(&self) -> bool {
         if self.load_fired
             || self.loading_stopped
             || self.parser_end_waiting
             || self.load_delay.is_pending()
+            || self.frame_load_unstarted()
         {
             return false;
         }
