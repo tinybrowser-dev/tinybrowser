@@ -569,8 +569,8 @@ import { __tbMultipartFormData } from './multipart.js';
     });
   }
 
-  const SUBMITTER = host.slots('tb-submit-submitter');
-  const FORMDATA = host.slots('tb-formdata-event-data');
+  const SUBMITTER = host.slots.event('tinybrowser.submitevent.data');
+  const FORMDATA = host.slots.event('tinybrowser.formdataevent.data');
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submitevent
   function SubmitEvent(_type) {
@@ -585,7 +585,7 @@ import { __tbMultipartFormData } from './multipart.js';
     if (submitter !== null && !(submitter instanceof globalThis.HTMLElement)) {
       throw new TypeError('The submitter member must be an HTMLElement or null');
     }
-    SUBMITTER.set(event, submitter);
+    SUBMITTER.set(event, { submitter });
     return event;
   }
   const submitProto = Object.create(globalThis.Event.prototype);
@@ -593,7 +593,7 @@ import { __tbMultipartFormData } from './multipart.js';
     value: SubmitEvent, writable: true, configurable: true,
   });
   Object.defineProperty(submitProto, 'submitter', {
-    get() { return SUBMITTER.get(this); }, enumerable: true, configurable: true,
+    get() { return SUBMITTER.get(this)?.submitter; }, enumerable: true, configurable: true,
   });
   Object.defineProperty(submitProto, Symbol.toStringTag, {
     value: 'SubmitEvent', writable: false, enumerable: false, configurable: true,
@@ -618,7 +618,7 @@ import { __tbMultipartFormData } from './multipart.js';
       throw new TypeError('The formData member must be a FormData');
     }
     const event = Reflect.construct(globalThis.Event, arguments, new.target);
-    FORMDATA.set(event, init.formData);
+    FORMDATA.set(event, { formData: init.formData });
     return event;
   }
   const formDataProto = Object.create(globalThis.Event.prototype);
@@ -626,7 +626,7 @@ import { __tbMultipartFormData } from './multipart.js';
     value: FormDataEvent, writable: true, configurable: true,
   });
   Object.defineProperty(formDataProto, 'formData', {
-    get() { return FORMDATA.get(this); }, enumerable: true, configurable: true,
+    get() { return FORMDATA.get(this)?.formData; }, enumerable: true, configurable: true,
   });
   Object.defineProperty(formDataProto, Symbol.toStringTag, {
     value: 'FormDataEvent', writable: false, enumerable: false, configurable: true,

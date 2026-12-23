@@ -952,7 +952,7 @@ pub(crate) fn set_window_reflecting_handler<'js>(
     if let Some(world) = super::owning_world(&ctx, id)
         && world.borrow().main_document_id() == Some(id.document_id())
     {
-        set_handler_in(&world, None, &name, value, &ctx);
+        set_handler_in(&world, None, &name, value, &ctx)?;
     }
     Ok(())
 }
@@ -968,8 +968,7 @@ pub(crate) fn set_window_handler<'js>(
     value: Value<'js>,
 ) -> Result<()> {
     let world = world(&ctx)?;
-    set_handler_in(&world, None, &name, value, &ctx);
-    Ok(())
+    set_handler_in(&world, None, &name, value, &ctx)
 }
 
 fn get_handler<'js>(ctx: &Ctx<'js>, target: Option<NodeId>, name: &str) -> Result<Value<'js>> {
@@ -986,7 +985,8 @@ fn get_handler_in<'js>(
     name: &str,
     ctx: &Ctx<'js>,
 ) -> Result<Value<'js>> {
-    crate::js::events::current_handler_value(ctx, world, target, name)
+    let script_world = self::world(ctx)?.borrow().script_world();
+    crate::js::events::current_handler_value(ctx, world, script_world, target, name)
 }
 
 // https://webidl.spec.whatwg.org/#LegacyTreatNonObjectAsNull
@@ -1000,8 +1000,7 @@ fn set_handler<'js>(
         Some(id) => world_for_node(ctx, id)?,
         None => world(ctx)?,
     };
-    set_handler_in(&world, target, name, value, ctx);
-    Ok(())
+    set_handler_in(&world, target, name, value, ctx)
 }
 
 fn set_handler_in<'js>(
@@ -1010,19 +1009,22 @@ fn set_handler_in<'js>(
     name: &str,
     value: Value<'js>,
     ctx: &Ctx<'js>,
-) {
+) -> Result<()> {
     // https://webidl.spec.whatwg.org/#LegacyTreatNonObjectAsNull
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
+    let script_world = self::world(ctx)?.borrow().script_world();
     if value.is_object() {
         world.borrow_mut().set_handler_value(
+            script_world,
             target,
             name,
             crate::js::world::HandlerValue::Value(Persistent::save(ctx, value)),
         );
-        crate::js::events::activate_handler(&mut world.borrow_mut(), target, name);
+        crate::js::events::activate_handler(&mut world.borrow_mut(), script_world, target, name);
     } else {
-        crate::js::events::deactivate_handler(world, target, name);
+        crate::js::events::deactivate_handler(world, script_world, target, name);
     }
+    Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps

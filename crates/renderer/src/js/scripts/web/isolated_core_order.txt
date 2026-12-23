@@ -14,6 +14,7 @@ tree_walker.js
 observers.js
 ui_events.js
 errors.js
+event_views.js
 multipart.js
 forms.js
 geometry.js

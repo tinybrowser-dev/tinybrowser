@@ -5,7 +5,7 @@ import {
 } from '../primordials.js';
 import { __tbEventConstructor } from './constructors.js';
 
-const __tbUIEventData = host.slots('tinybrowser.uievent.data');
+const __tbUIEventData = host.slots.event('tinybrowser.uievent.data');
 const __tbFreshUIEvent = () => ({ view: null, detail: 0, which: 0 });
 // https://webidl.spec.whatwg.org/#es-unsigned-long
 const __tbToUnsignedLong = value =>
@@ -55,7 +55,7 @@ const __tbUIEventConstructor = globalThis.UIEvent = class UIEvent extends Event 
 };
 Object.defineProperty(globalThis.UIEvent.prototype, Symbol.toStringTag, { value: 'UIEvent', writable: false, enumerable: false, configurable: true });
 
-const __tbMouseEventData = host.slots('tinybrowser.mouseevent.data');
+const __tbMouseEventData = host.slots.event('tinybrowser.mouseevent.data');
 // https://w3c.github.io/uievents/#dictdef-eventmodifierinit
 const __tbModifierKeys = [
   ['Alt', 'altKey'],
@@ -183,7 +183,7 @@ export const __tbMouseEventConstructor = globalThis.MouseEvent = class MouseEven
 };
 Object.defineProperty(globalThis.MouseEvent.prototype, Symbol.toStringTag, { value: 'MouseEvent', writable: false, enumerable: false, configurable: true });
 
-const __tbPointerEventData = host.slots('tinybrowser.pointerevent.data');
+const __tbPointerEventData = host.slots.event('tinybrowser.pointerevent.data');
 export const __tbPointerEventConstructor = globalThis.PointerEvent = class PointerEvent extends MouseEvent {
   constructor(type, init) {
     if (arguments.length < 1) {
@@ -232,7 +232,7 @@ host.__tbInitClickPointer = event => {
   });
 };
 
-const __tbWheelEventData = host.slots('tinybrowser.wheelevent.data');
+const __tbWheelEventData = host.slots.event('tinybrowser.wheelevent.data');
 export const __tbWheelEventConstructor = globalThis.WheelEvent = class WheelEvent extends MouseEvent {
   constructor(type, init) {
     if (arguments.length < 1) {
@@ -253,7 +253,7 @@ export const __tbWheelEventConstructor = globalThis.WheelEvent = class WheelEven
 };
 Object.defineProperty(globalThis.WheelEvent.prototype, Symbol.toStringTag, { value: 'WheelEvent', writable: false, enumerable: false, configurable: true });
 
-const __tbKeyboardEventData = host.slots('tinybrowser.keyboardevent.data');
+const __tbKeyboardEventData = host.slots.event('tinybrowser.keyboardevent.data');
 const __tbFreshKeyboardEvent = () => ({
   key: '', code: '', location: 0,
   ...__tbModifierDefaults(),
@@ -312,7 +312,7 @@ export const __tbKeyboardEventConstructor = globalThis.KeyboardEvent = class Key
 };
 Object.defineProperty(globalThis.KeyboardEvent.prototype, Symbol.toStringTag, { value: 'KeyboardEvent', writable: false, enumerable: false, configurable: true });
 
-const __tbInputEventData = host.slots('tinybrowser.inputevent.data');
+const __tbInputEventData = host.slots.event('tinybrowser.inputevent.data');
 export const __tbStaticRange = globalThis.StaticRange;
 const __tbStaticRangeArgument = value => {
   if (!(value instanceof __tbStaticRange)) throw new TypeError("value is not of type 'StaticRange'");
@@ -397,7 +397,7 @@ function __tbExposeEvent(name, parent, data, fresh, read, members) {
 }
 // https://w3c.github.io/uievents/
 // https://w3c.github.io/touch-events/
-const __tbBeforeUnloadEventData = host.slots('tinybrowser.beforeunloadevent.data');
+const __tbBeforeUnloadEventData = host.slots.event('tinybrowser.beforeunloadevent.data');
 __tbExposeEvent('BeforeUnloadEvent', __tbEventConstructor, __tbBeforeUnloadEventData,
   () => ({ returnValue: '' }),
   init => ({ returnValue: __tbEventString(init.returnValue) }),
@@ -409,18 +409,18 @@ __tbDefineProperty(globalThis.BeforeUnloadEvent.prototype, 'returnValue', {
   set(value) { __tbEventEntry(this, __tbBeforeUnloadEventData, () => ({ returnValue: '' })).returnValue = __tbEventString(value); },
   enumerable: true, configurable: true,
 });
-const __tbPageTransitionEventData = host.slots('tinybrowser.pagetransitionevent.data');
+const __tbPageTransitionEventData = host.slots.event('tinybrowser.pagetransitionevent.data');
 __tbExposeEvent('PageTransitionEvent', __tbEventConstructor, __tbPageTransitionEventData,
   () => ({ persisted: false }),
   init => ({ persisted: Boolean(init.persisted) }),
   ['persisted']);
-const __tbHashChangeEventData = host.slots('tinybrowser.hashchangeevent.data');
+const __tbHashChangeEventData = host.slots.event('tinybrowser.hashchangeevent.data');
 __tbExposeEvent('HashChangeEvent', __tbEventConstructor, __tbHashChangeEventData,
   () => ({ oldURL: '', newURL: '' }),
   init => ({ oldURL: __tbEventString(init.oldURL), newURL: __tbEventString(init.newURL) }),
   ['oldURL', 'newURL']);
 // https://html.spec.whatwg.org/multipage/popover.html#the-toggleevent-interface
-const __tbToggleEventData = host.slots('tinybrowser.toggleevent.data');
+const __tbToggleEventData = host.slots.event('tinybrowser.toggleevent.data');
 __tbExposeEvent('ToggleEvent', __tbEventConstructor, __tbToggleEventData,
   () => ({ oldState: '', newState: '', source: null }),
   init => ({
@@ -467,7 +467,7 @@ host.__tbSetHashChange = (event, oldURL, newURL) => {
     newURL: __tbEventString(newURL),
   });
 };
-__tbExposeEvent('DeviceMotionEvent', __tbEventConstructor, host.slots('tinybrowser.devicemotionevent.data'),
+__tbExposeEvent('DeviceMotionEvent', __tbEventConstructor, host.slots.event('tinybrowser.devicemotionevent.data'),
   () => ({ acceleration: null, accelerationIncludingGravity: null, rotationRate: null, interval: 0 }),
   init => ({
     acceleration: init.acceleration || null,
@@ -476,7 +476,7 @@ __tbExposeEvent('DeviceMotionEvent', __tbEventConstructor, host.slots('tinybrows
     interval: init.interval === undefined ? 0 : __tbNumberCtor(init.interval),
   }),
   ['acceleration', 'accelerationIncludingGravity', 'rotationRate', 'interval']);
-__tbExposeEvent('DeviceOrientationEvent', __tbEventConstructor, host.slots('tinybrowser.deviceorientationevent.data'),
+__tbExposeEvent('DeviceOrientationEvent', __tbEventConstructor, host.slots.event('tinybrowser.deviceorientationevent.data'),
   () => ({ alpha: null, beta: null, gamma: null, absolute: false }),
   init => ({
     alpha: init.alpha === undefined ? null : __tbNumberCtor(init.alpha),
@@ -485,22 +485,22 @@ __tbExposeEvent('DeviceOrientationEvent', __tbEventConstructor, host.slots('tiny
     absolute: !!init.absolute,
   }),
   ['alpha', 'beta', 'gamma', 'absolute']);
-__tbExposeEvent('CompositionEvent', __tbUIEventConstructor, host.slots('tinybrowser.compositionevent.data'),
+__tbExposeEvent('CompositionEvent', __tbUIEventConstructor, host.slots.event('tinybrowser.compositionevent.data'),
   () => ({ data: '' }),
   init => ({ data: __tbEventString(init.data) }),
   ['data']);
-const __tbFocusEventData = host.slots('tinybrowser.focusevent.data');
+const __tbFocusEventData = host.slots.event('tinybrowser.focusevent.data');
 const __tbFreshFocusEvent = () => ({ relatedTarget: null });
 __tbExposeEvent('FocusEvent', __tbUIEventConstructor, __tbFocusEventData,
   __tbFreshFocusEvent,
   init => ({ relatedTarget: init.relatedTarget || null }),
   ['relatedTarget']);
 const __tbFocusEventPrototype = globalThis.FocusEvent.prototype;
-__tbExposeEvent('TextEvent', __tbUIEventConstructor, host.slots('tinybrowser.textevent.data'),
+__tbExposeEvent('TextEvent', __tbUIEventConstructor, host.slots.event('tinybrowser.textevent.data'),
   () => ({ data: '' }),
   init => ({ data: __tbEventString(init.data) }),
   ['data']);
-const __tbTouchEventData = host.slots('tinybrowser.touchevent.data');
+const __tbTouchEventData = host.slots.event('tinybrowser.touchevent.data');
 const __tbFreshTouchEvent = () => ({
   touches: [], targetTouches: [], changedTouches: [], ...__tbModifierDefaults(),
 });
@@ -517,7 +517,7 @@ __tbExposeEvent('TouchEvent', __tbUIEventConstructor, __tbTouchEventData,
 globalThis.TouchEvent.prototype.getModifierState = function (key) {
   return __tbModifierState(__tbEventEntry(this, __tbTouchEventData, __tbFreshTouchEvent), key);
 };
-__tbExposeEvent('DragEvent', __tbMouseEventConstructor, host.slots('tinybrowser.dragevent.data'),
+__tbExposeEvent('DragEvent', __tbMouseEventConstructor, host.slots.event('tinybrowser.dragevent.data'),
   () => ({ dataTransfer: null }),
   init => ({ dataTransfer: init.dataTransfer || null }),
   ['dataTransfer']);
@@ -553,7 +553,7 @@ host.__tbInitRelatedTarget = (event, value) => {
 };
 // https://drafts.csswg.org/css-animations-1/#interface-animationevent
 // https://drafts.csswg.org/css-transitions-1/#interface-transitionevent
-__tbExposeEvent('AnimationEvent', __tbEventConstructor, host.slots('tinybrowser.animationevent.data'),
+__tbExposeEvent('AnimationEvent', __tbEventConstructor, host.slots.event('tinybrowser.animationevent.data'),
   () => ({ animationName: '', elapsedTime: 0, pseudoElement: '' }),
   init => ({
     animationName: __tbEventString(init.animationName),
@@ -562,7 +562,7 @@ __tbExposeEvent('AnimationEvent', __tbEventConstructor, host.slots('tinybrowser.
     pseudoElement: __tbEventString(init.pseudoElement),
   }),
   ['animationName', 'elapsedTime', 'pseudoElement']);
-__tbExposeEvent('TransitionEvent', __tbEventConstructor, host.slots('tinybrowser.transitionevent.data'),
+__tbExposeEvent('TransitionEvent', __tbEventConstructor, host.slots.event('tinybrowser.transitionevent.data'),
   () => ({ propertyName: '', elapsedTime: 0, pseudoElement: '' }),
   init => ({
     propertyName: __tbEventString(init.propertyName),

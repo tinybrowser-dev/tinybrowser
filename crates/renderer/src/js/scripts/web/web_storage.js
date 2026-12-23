@@ -135,7 +135,7 @@ import { __tbPlatform } from './messaging.js';
   }
 
   // https://html.spec.whatwg.org/multipage/webstorage.html#the-storageevent-interface
-  const eventData = host.slots('tinybrowser.storageevent.data');
+  const eventData = host.slots.event('tinybrowser.storageevent.data');
   const freshStorageEvent = () => ({ key: null, oldValue: null, newValue: null, url: '', storageArea: null });
   function dataOf(event) {
     return __tbEventEntry(event, eventData, freshStorageEvent);

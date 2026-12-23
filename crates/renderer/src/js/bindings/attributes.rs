@@ -21,6 +21,7 @@ use crate::js::world::{
     AttrAttachError, AttrState, EventTargetKey, FrameNavigation, Handle, NavigationTarget, World,
 };
 use crate::names::qualified_name_eq;
+use crate::task_queue::RealmId;
 
 use rquickjs::{Class, Ctx, Exception, Object, Persistent, Result, Value, class::Trace};
 
@@ -1512,7 +1513,12 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
     } else {
         Some(element)
     };
-    if mode == HandlerUpdate::IfAbsent && world.borrow().handler_slot(target, name).is_some() {
+    if mode == HandlerUpdate::IfAbsent
+        && world
+            .borrow()
+            .handler_slot(RealmId::NONE, target, name)
+            .is_some()
+    {
         return;
     }
     let body = world.borrow().document(element).and_then(|parsed| {
@@ -1520,7 +1526,7 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
     });
     let Some(body) = body else {
         if mode == HandlerUpdate::Set {
-            crate::js::events::deactivate_handler(&world, target, name);
+            crate::js::events::deactivate_handler(&world, RealmId::NONE, target, name);
         }
         return;
     };
@@ -1532,10 +1538,13 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
     if !crate::js::events::handler_attribute_allowed(ctx, element, &body, position) {
         return;
     }
-    world
-        .borrow_mut()
-        .set_handler_value(target, name, crate::js::world::HandlerValue::Raw(body));
-    crate::js::events::activate_handler(&mut world.borrow_mut(), target, name);
+    world.borrow_mut().set_handler_value(
+        RealmId::NONE,
+        target,
+        name,
+        crate::js::world::HandlerValue::Raw(body),
+    );
+    crate::js::events::activate_handler(&mut world.borrow_mut(), RealmId::NONE, target, name);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-clone

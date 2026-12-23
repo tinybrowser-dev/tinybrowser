@@ -16,7 +16,7 @@ const __tbWebSocketSockets = __tbObjectCreate(null);
 const __tbWebSocketBrand = value => __tbBrand(value, __tbWebSocketData, 'Illegal invocation');
 // https://websockets.spec.whatwg.org/#dom-websocket-websocket
 const __tbWebSocketToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const __tbWebSocketCloseEventData = host.slots('tinybrowser.closeevent.data');
+const __tbWebSocketCloseEventData = host.slots.event('tinybrowser.closeevent.data');
 const __tbCloseEventFresh = () => ({ __proto__: null, wasClean: false, code: 0, reason: '' });
 const CloseEvent = class CloseEvent extends __tbEventConstructor {
   constructor(type, init) {

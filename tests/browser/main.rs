@@ -27,6 +27,7 @@ mod private_network;
 mod pseudo_attributes;
 mod renderer_process;
 mod scheduler;
+mod script_worlds;
 mod secure_context;
 mod webdriver;
 mod websocket;

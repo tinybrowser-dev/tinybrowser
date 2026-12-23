@@ -13,7 +13,7 @@ import { __tbIsReadableStream } from './stream_data.js';
 import defer * as streams from './streams.js';
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messageevent
-const __tbMessageEventData = host.slots('tinybrowser.messageevent.data');
+const __tbMessageEventData = host.slots.event('tinybrowser.messageevent.data', 'data');
 const __tbFreshMessageEvent = () => ({
   data: null, origin: '', lastEventId: '', source: null, ports: __tbFreeze([]),
 });
@@ -42,9 +42,10 @@ export const __tbPayloadVersion = 'tb1:';
 export const __tbPlatform = host.slots('tinybrowser.platform');
 const __tbCryptoKeyData = host.slots('tinybrowser.cryptokey.data');
 const __tbPortData = host.slots('tinybrowser.messageport.data');
-const __tbFrameId = host.__tb_frameId;
-__tbWindowData.set(globalThis, { frame: __tbFrameId });
 // https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
+host.__tbSetEventMessage = (event, payload, ports) => {
+  __tbMessageEventData.get(event).message = { payload, ports };
+};
 host.__tbOriginOfMessageEvent = event => {
   const entry = __tbMessageEventData.get(event);
   if (entry === undefined) return undefined;
@@ -1018,6 +1019,10 @@ host.__tbDeliverPortMessageError = function(endpoint) {
   if (port === null) return;
   host.__tbDispatchTargetTrusted(port, new __tbMessageEventConstructor('messageerror'));
 };
+// https://html.spec.whatwg.org/multipage/structured-data.html#structuredserialize
+host.__tbCloneValue = value =>
+  __tbDecode(__tbEncode(value, [], null).payload, Object.create(null), false);
+host.__tbDecodeMessage = (payload, ports) => __tbDecode(payload, ports, false);
 host.__tbEncodeMessage = (value) => __tbEncode(value, [], null);
 host.__tbDeliverPortClose = function(endpoint) {
   const port = __tbPortLookup(endpoint);

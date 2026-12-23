@@ -1,4 +1,6 @@
-import { Number, Object, String, Symbol } from '../primordials.js';
+import {
+  Boolean, Number, Object, String, Symbol, __tbDefineProperty, __tbEventEntry,
+} from '../primordials.js';
 import { __tbDecode, __tbEncode } from './messaging.js';
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-history-interface
@@ -6,12 +8,28 @@ import { __tbDecode, __tbEncode } from './messaging.js';
   const initialState = host.__tbHistoryState;
   let currentState = initialState == null ? null : __tbDecode(initialState, Object.create(null));
   let length = host.__tbHistoryLength;
+  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-popstateevent-interface
+  const popStateData = host.slots.event('tinybrowser.popstateevent.data', 'state');
+  const freshPopState = () => ({ state: null, hasUAVisualTransition: false });
   globalThis.PopStateEvent = class PopStateEvent extends Event {
     constructor(type, init) {
       super(type, init);
-      this.state = init == null || init.state === undefined ? null : init.state;
+      popStateData.set(this, {
+        state: init == null || init.state === undefined ? null : init.state,
+        hasUAVisualTransition: init == null ? false : Boolean(init.hasUAVisualTransition),
+      });
+    }
+    get state() { return __tbEventEntry(this, popStateData, freshPopState).state; }
+    get hasUAVisualTransition() {
+      return __tbEventEntry(this, popStateData, freshPopState).hasUAVisualTransition;
     }
   };
+  for (const name of ['state', 'hasUAVisualTransition']) {
+    __tbDefineProperty(globalThis.PopStateEvent.prototype, name, { __proto__: null, enumerable: true });
+  }
+  __tbDefineProperty(globalThis.PopStateEvent.prototype, Symbol.toStringTag, {
+    __proto__: null, value: 'PopStateEvent', writable: false, enumerable: false, configurable: true,
+  });
   host.__tbHistoryRestore = function(payload, count) {
     currentState = payload == null ? null : __tbDecode(payload, Object.create(null));
     length = count;

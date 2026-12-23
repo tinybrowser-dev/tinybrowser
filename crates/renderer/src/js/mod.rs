@@ -2486,6 +2486,7 @@ impl JsRealm {
             Self::capture_event_ctors(&ctx, &extra_world);
             Ok(())
         })?;
+        bridge::object(ctx)?.set("__tbLoadWebApis", load.clone())?;
         let document: Object = ctx.globals().get("Document")?;
         let prototype: Object = document.get("prototype")?;
         let globals = ctx.globals();

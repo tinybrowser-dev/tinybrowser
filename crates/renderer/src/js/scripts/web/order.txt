@@ -46,6 +46,7 @@ defer crypto.js
 history.js
 ui_events.js
 errors.js
+event_views.js
 forms.js
 form_data.js
 # `element_internals.js` reads the form control steps of `forms.js`, the entry

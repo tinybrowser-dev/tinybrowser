@@ -13,6 +13,7 @@ use super::bindings;
 use super::bindings::JsNode;
 use super::world::{EventTargetKey, GlobalKind, HandlerValue, Listener, World};
 use crate::dom::tree::NodeId;
+use crate::task_queue::RealmId;
 
 include!(concat!(env!("OUT_DIR"), "/Event.rs"));
 include!(concat!(env!("OUT_DIR"), "/EventTarget.rs"));
@@ -33,6 +34,7 @@ fn stamp_event(ctx: &Ctx<'_>, event: &JsEvent) {
     };
     let now = world.borrow().hr_now();
     event.state_mut().time_stamp = now;
+    event.script_world.set(world.borrow().script_world());
 }
 
 // https://dom.spec.whatwg.org/#concept-event-target
@@ -80,18 +82,43 @@ pub(crate) struct EventState {
     pub(crate) path: Vec<ComposedPathItem>,
 }
 
-pub(crate) struct EventStateCell(RefCell<EventState>);
+#[derive(Clone, Default)]
+pub(crate) struct EventStateCell(Rc<RefCell<EventState>>);
 
 impl<'js> Trace<'js> for EventStateCell {
     fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
 }
 
+impl EventStateCell {
+    fn new(state: EventState) -> Self {
+        Self(Rc::new(RefCell::new(state)))
+    }
+}
+
 #[derive(Trace, rquickjs::JsLifetime)]
 pub struct JsEvent {
     pub(crate) state: EventStateCell,
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds
+    #[qjs(skip_trace)]
+    script_world: Cell<RealmId>,
 }
 
 impl JsEvent {
+    fn new(state: EventState) -> Self {
+        Self {
+            state: EventStateCell::new(state),
+            script_world: Cell::new(RealmId::NONE),
+        }
+    }
+
+    // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — every script world sees one event through an object of its own.
+    fn view(&self, script_world: RealmId) -> Self {
+        Self {
+            state: self.state.clone(),
+            script_world: Cell::new(script_world),
+        }
+    }
+
     // https://dom.spec.whatwg.org/#concept-event-create
     pub(crate) fn trusted(typ: &str, bubbles: bool, cancelable: bool) -> Self {
         Self::trusted_with(typ, bubbles, cancelable, false)
@@ -102,24 +129,20 @@ impl JsEvent {
     }
 
     pub(crate) fn trusted_with(typ: &str, bubbles: bool, cancelable: bool, composed: bool) -> Self {
-        Self {
-            state: EventStateCell(RefCell::new(EventState {
-                typ: typ.to_owned(),
-                bubbles,
-                cancelable,
-                composed,
-                is_trusted: true,
-                initialized: true,
-                ..EventState::default()
-            })),
-        }
+        Self::new(EventState {
+            typ: typ.to_owned(),
+            bubbles,
+            cancelable,
+            composed,
+            is_trusted: true,
+            initialized: true,
+            ..EventState::default()
+        })
     }
 
     // https://dom.spec.whatwg.org/#dom-document-createevent
     pub(crate) fn uninitialized() -> Self {
-        Self {
-            state: EventStateCell(RefCell::new(EventState::default())),
-        }
+        Self::new(EventState::default())
     }
 
     pub(crate) fn state(&self) -> Ref<'_, EventState> {
@@ -146,16 +169,14 @@ impl JsEvent {
 
     // https://dom.spec.whatwg.org/#dom-event-event
     fn from_init(typ: String, init: &event_generated::EventInit) -> Self {
-        Self {
-            state: EventStateCell(RefCell::new(EventState {
-                typ,
-                bubbles: init.bubbles,
-                cancelable: init.cancelable,
-                composed: init.composed,
-                initialized: true,
-                ..EventState::default()
-            })),
-        }
+        Self::new(EventState {
+            typ,
+            bubbles: init.bubbles,
+            cancelable: init.cancelable,
+            composed: init.composed,
+            initialized: true,
+            ..EventState::default()
+        })
     }
 
     // https://dom.spec.whatwg.org/#set-the-canceled-flag
@@ -530,6 +551,8 @@ pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbCurrentEvent", 0, wrap_current_event),
             ("__tbEventDispatching", 1, wrap_event_dispatching_bridge),
             ("__tbIsEvent", 1, wrap_is_event_bridge),
+            ("__tbViewEvent", 1, wrap_view_event_bridge),
+            ("__tbNodeInRealm", 1, wrap_node_in_realm_bridge),
         ],
     );
     Ok(())
@@ -548,6 +571,22 @@ fn current_event(ctx: Ctx<'_>) -> Result<Value<'_>> {
 // https://w3c.github.io/uievents/#dom-uievent-inituievent
 fn event_dispatching_bridge<'js>(_ctx: Ctx<'js>, event: Class<'js, JsEvent>) -> bool {
     event.borrow().state().dispatching
+}
+
+fn view_event_bridge<'js>(
+    ctx: Ctx<'js>,
+    event: Class<'js, JsEvent>,
+) -> Result<Class<'js, JsEvent>> {
+    let script_world = bindings::world(&ctx)?.borrow().script_world();
+    bindings::host::instance(&ctx, event.borrow().view(script_world))
+}
+
+// https://dom.spec.whatwg.org/#concept-event-target
+fn node_in_realm_bridge<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
+    match bindings::host_node_id(&ctx, &value) {
+        Some(node) => bindings::wrap_node(&ctx, node),
+        None => Ok(Value::new_undefined(ctx)),
+    }
 }
 
 fn is_event_bridge<'js>(ctx: Ctx<'js>, value: Value<'js>) -> bool {
@@ -617,6 +656,19 @@ fn register_standalone<'js>(ctx: &Ctx<'js>, id: u64, target: &Object<'js>) -> Re
         .borrow_mut()
         .intern_standalone_target(id, Persistent::save(ctx, target.clone()));
     Ok(())
+}
+
+// https://webidl.spec.whatwg.org/#dfn-internal-slot
+fn set_event_data<'js>(
+    ctx: &Ctx<'js>,
+    event: &Class<'js, JsEvent>,
+    table: &str,
+    data: Object<'js>,
+) -> Result<()> {
+    let slots: Object = super::bridge::object(ctx)?.get("slots")?;
+    let table: Object = slots.get::<_, Function>("event")?.call((table,))?;
+    let set: Function = table.get("set")?;
+    set.call((event.clone(), data))
 }
 
 pub(crate) fn realm_event<'js>(ctx: &Ctx<'js>, event: JsEvent) -> Result<Class<'js, JsEvent>> {
@@ -801,21 +853,22 @@ pub(crate) fn fire_security_policy_violation(
     }
     // https://webidl.spec.whatwg.org/#idl-read-only-attributes
     // https://w3c.github.io/webappsec-csp/#strip-url-for-use-in-reports
-    event.prop("documentURI", violation.document_uri.clone())?;
-    event.prop("referrer", String::new())?;
-    event.prop("blockedURI", violation.blocked_uri.clone())?;
-    event.prop("violatedDirective", violation.effective_directive.clone())?;
-    event.prop("effectiveDirective", violation.effective_directive.clone())?;
-    event.prop("originalPolicy", violation.original_policy.clone())?;
-    event.prop(
+    let data = Object::new(ctx.clone())?;
+    data.prop("documentURI", violation.document_uri.clone())?;
+    data.prop("referrer", String::new())?;
+    data.prop("blockedURI", violation.blocked_uri.clone())?;
+    data.prop("violatedDirective", violation.effective_directive.clone())?;
+    data.prop("effectiveDirective", violation.effective_directive.clone())?;
+    data.prop("originalPolicy", violation.original_policy.clone())?;
+    data.prop(
         "sourceFile",
         violation
             .source_file
             .as_deref()
             .map_or_else(String::new, net::csp::strip_url_for_reports),
     )?;
-    event.prop("sample", violation.sample.clone().unwrap_or_default())?;
-    event.prop(
+    data.prop("sample", violation.sample.clone().unwrap_or_default())?;
+    data.prop(
         "disposition",
         if violation.blocks() {
             "enforce"
@@ -823,9 +876,15 @@ pub(crate) fn fire_security_policy_violation(
             "report"
         },
     )?;
-    event.prop("statusCode", violation.status_code)?;
-    event.prop("lineNumber", violation.line_number)?;
-    event.prop("columnNumber", violation.column_number)?;
+    data.prop("statusCode", violation.status_code)?;
+    data.prop("lineNumber", violation.line_number)?;
+    data.prop("columnNumber", violation.column_number)?;
+    set_event_data(
+        ctx,
+        &event,
+        "tinybrowser.securitypolicyviolationevent.data",
+        data,
+    )?;
     dispatch(ctx, target, &event, None)?;
     Ok(())
 }
@@ -1066,14 +1125,16 @@ pub(crate) fn fire_animation_event(
     {
         set_exposed_event_prototype(ctx, &class, interface)?;
     }
-    let name_member = if event.kind.is_transition() {
-        "propertyName"
+    let (table, name_member) = if event.kind.is_transition() {
+        ("tinybrowser.transitionevent.data", "propertyName")
     } else {
-        "animationName"
+        ("tinybrowser.animationevent.data", "animationName")
     };
-    class.prop(name_member, event.name.clone())?;
-    class.prop("elapsedTime", event.elapsed_time)?;
-    class.prop("pseudoElement", event.pseudo_element.clone())?;
+    let data = Object::new(ctx.clone())?;
+    data.prop(name_member, event.name.clone())?;
+    data.prop("elapsedTime", event.elapsed_time)?;
+    data.prop("pseudoElement", event.pseudo_element.clone())?;
+    set_event_data(ctx, &class, table, data)?;
     dispatch(ctx, target, &class, None)?;
     Ok(())
 }
@@ -1125,9 +1186,11 @@ fn dispatch_toggle(
     {
         set_exposed_event_prototype(ctx, &class, "ToggleEvent")?;
     }
-    class.prop("oldState", old_state.as_str())?;
-    class.prop("newState", new_state.as_str())?;
-    class.prop("source", Value::new_null(ctx.clone()))?;
+    let data = Object::new(ctx.clone())?;
+    data.prop("oldState", old_state.as_str())?;
+    data.prop("newState", new_state.as_str())?;
+    data.prop("source", Value::new_null(ctx.clone()))?;
+    set_event_data(ctx, &class, "tinybrowser.toggleevent.data", data)?;
     dispatch(ctx, target, &class, None)
 }
 
@@ -1161,7 +1224,10 @@ pub(crate) fn fire_trusted_popstate<'js>(ctx: &Ctx<'js>, state: Value<'js>) -> R
     if let Some(prototype) = bindings::world(ctx)?.borrow().brand("PopStateEvent") {
         event.set_prototype(Some(&prototype.restore(ctx)?))?;
     }
-    event.set("state", state)?;
+    let data = Object::new(ctx.clone())?;
+    data.prop("state", state)?;
+    data.prop("hasUAVisualTransition", false)?;
+    set_event_data(ctx, &event, "tinybrowser.popstateevent.data", data)?;
     dispatch(ctx, EventTargetKey::Window, &event, None)?;
     Ok(())
 }
@@ -1954,15 +2020,20 @@ fn invoke<'js>(
         if let Some(handler_name) = &listener.handler_name {
             stale = true;
             // https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm
-            run_handler_listener(ctx, event, item, handler_name);
+            run_handler_listener(ctx, event, item, listener.realm, handler_name);
         } else if let Some(callback) = &listener.callback {
             stale = true;
             let value: Value<'js> = callback.clone().restore(ctx)?;
             call_with_current_event(
                 &value,
-                &event_value,
+                event,
+                &SeenEvent {
+                    this: item.target.clone(),
+                    event: event_value.clone(),
+                },
+                &item.reference,
                 item.invocation_target_in_shadow_tree,
-                |realm| call_listener(realm, &value, &item.target, &event_value),
+                |realm, seen| call_listener(realm, &value, &seen.this, &seen.event),
             );
         }
         event.borrow().state_mut().in_passive = false;
@@ -1974,24 +2045,65 @@ fn invoke<'js>(
 }
 
 // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
+#[derive(Clone)]
+struct SeenEvent<'js> {
+    this: Value<'js>,
+    event: Value<'js>,
+}
+
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a listener of another script world gets that world's own event, target and window objects.
+fn seen_in_world<'js>(
+    realm: &Ctx<'js>,
+    world: &Rc<RefCell<World>>,
+    event: &Class<'js, JsEvent>,
+    seen: &SeenEvent<'js>,
+    reference: &EventTargetRef,
+) -> Result<Option<SeenEvent<'js>>> {
+    let script_world = world.borrow().script_world();
+    if event.borrow().script_world.get() == script_world {
+        return Ok(Some(seen.clone()));
+    }
+    let view: Function = super::bridge::object(realm)?.get("__tbEventInWorld")?;
+    let view: Value = view.call((event.clone(), script_world.0))?;
+    if view.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(SeenEvent {
+        this: resolve_target(realm, reference)?,
+        event: view,
+    }))
+}
+
+// https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
 fn call_with_current_event<'js>(
     callback: &Value<'js>,
-    event: &Value<'js>,
+    event: &Class<'js, JsEvent>,
+    seen: &SeenEvent<'js>,
+    reference: &EventTargetRef,
     invocation_target_in_shadow_tree: bool,
-    call: impl FnOnce(&Ctx<'js>) -> Result<()>,
+    call: impl FnOnce(&Ctx<'js>, &SeenEvent<'js>) -> Result<()>,
 ) {
     let realm = listener_realm(callback);
     let Some(world) = bindings::try_world(&realm) else {
-        if let Err(error) = call(&realm) {
+        if let Err(error) = call(&realm, seen) {
             report_exception(&realm, &error);
         }
         return;
     };
+    let seen = match seen_in_world(&realm, &world, event, seen, reference) {
+        Ok(Some(seen)) => seen,
+        Ok(None) => return,
+        Err(error) => {
+            report_exception(&realm, &error);
+            return;
+        }
+    };
     let previous = world.borrow().handles.current_event.clone();
     if !invocation_target_in_shadow_tree {
-        world.borrow_mut().handles.current_event = Some(Persistent::save(&realm, event.clone()));
+        world.borrow_mut().handles.current_event =
+            Some(Persistent::save(&realm, seen.event.clone()));
     }
-    let outcome = call(&realm);
+    let outcome = call(&realm, &seen);
     if let Err(error) = outcome {
         report_exception(&realm, &error);
     }
@@ -2210,10 +2322,19 @@ fn stored_target<'js>(ctx: &Ctx<'js>, reference: Option<&EventTargetRef>) -> Res
     }
 }
 
+// https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — the script worlds of a frame share its window, and each has its own global object for it.
+fn target_window<'js>(ctx: &Ctx<'js>, target: &Rc<RefCell<World>>) -> Result<Option<Object<'js>>> {
+    let own = bindings::world(ctx)?;
+    if own.borrow().shares_window_with(&target.borrow()) {
+        return bindings::realm_window(ctx, &own);
+    }
+    bindings::realm_window(ctx, target)
+}
+
 // https://dom.spec.whatwg.org/#concept-event-target
 fn resolve_target<'js>(ctx: &Ctx<'js>, reference: &EventTargetRef) -> Result<Value<'js>> {
     match reference.key {
-        EventTargetKey::Window => Ok(bindings::realm_window(ctx, &reference.world)?
+        EventTargetKey::Window => Ok(target_window(ctx, &reference.world)?
             .map_or_else(|| Value::new_null(ctx.clone()), Object::into_value)),
         EventTargetKey::Node(id) => bindings::wrap_node(ctx, id),
         EventTargetKey::Attribute { id, .. } => bindings::attr_wrapper(ctx, id),
@@ -2350,14 +2471,7 @@ fn run_plain_property_handlers<'js>(
         if let Some(related) = &item.related_target {
             store_related_target(ctx, &event_value, Some(related))?;
         }
-        call_handler_attribute(
-            ctx,
-            Some(&item.target),
-            typ,
-            &handler_name,
-            &event_value,
-            item.invocation_target_in_shadow_tree,
-        )?;
+        call_handler_attribute(ctx, item, typ, &handler_name, event)?;
     }
     Ok(())
 }
@@ -2365,13 +2479,12 @@ fn run_plain_property_handlers<'js>(
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
 fn call_handler_attribute<'js>(
     ctx: &Ctx<'js>,
-    target: Option<&Value<'js>>,
+    item: &PathItem<'js>,
     typ: &str,
     handler_name: &str,
-    event: &Value<'js>,
-    invocation_target_in_shadow_tree: bool,
+    event: &Class<'js, JsEvent>,
 ) -> Result<()> {
-    let Some(object) = target.and_then(|target| target.as_object()) else {
+    let Some(object) = item.target.as_object() else {
         return Ok(());
     };
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-scripts-browsing-context-flag
@@ -2390,16 +2503,23 @@ fn call_handler_attribute<'js>(
                     .and_then(|window| window.restore(ctx).ok())
                     .is_some_and(|window| window.as_value() == object.as_value())
         };
-        let special_error = typ == "error" && is_global && is_event_of(ctx, event, "ErrorEvent");
+        let event_value = Class::into_value(event.clone());
+        let special_error =
+            typ == "error" && is_global && is_event_of(ctx, &event_value, "ErrorEvent");
         call_with_current_event(
             function.as_value(),
             event,
-            invocation_target_in_shadow_tree,
-            |_| {
+            &SeenEvent {
+                this: item.target.clone(),
+                event: event_value,
+            },
+            &item.reference,
+            item.invocation_target_in_shadow_tree,
+            |_, seen| {
                 if special_error {
-                    call_error_handler(ctx, function, object, event).map(|_| ())
+                    call_error_handler(ctx, function, &seen.this, &seen.event).map(|_| ())
                 } else {
-                    function.call::<_, ()>((This(object.clone()), event.clone()))
+                    function.call::<_, ()>((This(seen.this.clone()), seen.event.clone()))
                 }
             },
         );
@@ -2440,10 +2560,11 @@ impl HandlerStorage {
 pub(crate) fn current_handler_value<'js>(
     ctx: &Ctx<'js>,
     world: &Rc<RefCell<World>>,
+    script_world: RealmId,
     target: Option<NodeId>,
     name: &str,
 ) -> Result<Value<'js>> {
-    let Some(slot) = world.borrow().handler_slot(target, name) else {
+    let Some(slot) = world.borrow().handler_slot(script_world, target, name) else {
         return Ok(Value::new_null(ctx.clone()));
     };
     match slot.value {
@@ -2474,6 +2595,7 @@ pub(crate) fn current_handler_value<'js>(
             match compiled {
                 Ok(saved) => {
                     world.borrow_mut().set_handler_value(
+                        script_world,
                         target,
                         name,
                         HandlerValue::Value(saved.clone()),
@@ -2482,9 +2604,12 @@ pub(crate) fn current_handler_value<'js>(
                 }
                 Err(error) => {
                     // https://html.spec.whatwg.org/multipage/webappapis.html#getting-the-current-value-of-the-event-handler
-                    world
-                        .borrow_mut()
-                        .set_handler_value(target, name, HandlerValue::Null);
+                    world.borrow_mut().set_handler_value(
+                        script_world,
+                        target,
+                        name,
+                        HandlerValue::Null,
+                    );
                     realm.with(|realm_ctx| report_exception(&realm_ctx, &error));
                     Ok(Value::new_null(ctx.clone()))
                 }
@@ -2552,7 +2677,7 @@ fn handler_event_type(name: &str) -> String {
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm
-fn handler_listener(name: &str) -> Rc<Listener> {
+fn handler_listener(script_world: RealmId, name: &str) -> Rc<Listener> {
     Rc::new(Listener {
         typ: handler_event_type(name),
         callback: None,
@@ -2562,28 +2687,38 @@ fn handler_listener(name: &str) -> Rc<Listener> {
         signal: None,
         removed: Cell::new(false),
         handler_name: Some(name.to_owned()),
-        realm: crate::task_queue::RealmId::NONE,
+        realm: script_world,
     })
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
-pub(crate) fn activate_handler(world: &mut World, target: Option<NodeId>, name: &str) {
-    let Some(slot) = world.handler_slot(target, name) else {
+pub(crate) fn activate_handler(
+    world: &mut World,
+    script_world: RealmId,
+    target: Option<NodeId>,
+    name: &str,
+) {
+    let Some(slot) = world.handler_slot(script_world, target, name) else {
         return;
     };
     if slot.listener.is_some() {
         return;
     }
-    let listener = handler_listener(name);
+    let listener = handler_listener(script_world, name);
     world.add_listener(EventTargetKey::from(target), Rc::clone(&listener));
-    world.set_handler_listener(target, name, Some(listener));
+    world.set_handler_listener(script_world, target, name, Some(listener));
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#deactivate-an-event-handler
-pub(crate) fn deactivate_handler(world: &Rc<RefCell<World>>, target: Option<NodeId>, name: &str) {
+pub(crate) fn deactivate_handler(
+    world: &Rc<RefCell<World>>,
+    script_world: RealmId,
+    target: Option<NodeId>,
+    name: &str,
+) {
     let listener = world
         .borrow()
-        .handler_slot(target, name)
+        .handler_slot(script_world, target, name)
         .and_then(|slot| slot.listener);
     if let Some(listener) = listener {
         listener.removed.set(true);
@@ -2591,7 +2726,9 @@ pub(crate) fn deactivate_handler(world: &Rc<RefCell<World>>, target: Option<Node
             .borrow_mut()
             .remove_listener(EventTargetKey::from(target), &listener);
     }
-    world.borrow_mut().deactivate_handler_slot(target, name);
+    world
+        .borrow_mut()
+        .deactivate_handler_slot(script_world, target, name);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -2602,8 +2739,11 @@ pub(crate) fn transfer_node_handlers(
     to: NodeId,
 ) {
     let names = from_world.borrow().handler_names(Some(from));
-    for name in names {
-        let Some(slot) = from_world.borrow_mut().take_handler(Some(from), &name) else {
+    for (script_world, name) in names {
+        let Some(slot) = from_world
+            .borrow_mut()
+            .take_handler(script_world, Some(from), &name)
+        else {
             continue;
         };
         if let Some(listener) = &slot.listener {
@@ -2614,27 +2754,30 @@ pub(crate) fn transfer_node_handlers(
         }
         to_world
             .borrow_mut()
-            .set_handler_value(Some(to), &name, slot.value);
+            .set_handler_value(script_world, Some(to), &name, slot.value);
         if slot.listener.is_some() {
-            let listener = handler_listener(&name);
+            let listener = handler_listener(script_world, &name);
             to_world
                 .borrow_mut()
                 .add_listener(EventTargetKey::Node(to), Rc::clone(&listener));
-            to_world
-                .borrow_mut()
-                .set_handler_listener(Some(to), &name, Some(listener));
+            to_world.borrow_mut().set_handler_listener(
+                script_world,
+                Some(to),
+                &name,
+                Some(listener),
+            );
         }
     }
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
 pub(crate) fn reactivate_window_handlers(world: &mut World) {
-    for name in world.handler_names(None) {
+    for (script_world, name) in world.handler_names(None) {
         let active = world
-            .handler_slot(None, &name)
+            .handler_slot(script_world, None, &name)
             .is_some_and(|slot| !matches!(slot.value, HandlerValue::Null));
         if active {
-            activate_handler(world, None, &name);
+            activate_handler(world, script_world, None, &name);
         }
     }
 }
@@ -2644,6 +2787,7 @@ fn run_handler_listener<'js>(
     ctx: &Ctx<'js>,
     event: &Class<'js, JsEvent>,
     item: &PathItem<'js>,
+    script_world: RealmId,
     name: &str,
 ) {
     let storage = handler_storage(item.reference.key, &item.reference.world);
@@ -2651,13 +2795,14 @@ fn run_handler_listener<'js>(
         return;
     }
     let world = Rc::clone(&item.reference.world);
-    let callback = match current_handler_value(ctx, &world, storage.map_target(), name) {
-        Ok(callback) => callback,
-        Err(error) => {
-            report_exception(ctx, &error);
-            return;
-        }
-    };
+    let callback =
+        match current_handler_value(ctx, &world, script_world, storage.map_target(), name) {
+            Ok(callback) => callback,
+            Err(error) => {
+                report_exception(ctx, &error);
+                return;
+            }
+        };
     // https://webidl.spec.whatwg.org/#LegacyTreatNonObjectAsNull
     // https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm
     let Some(function) = callback.as_function() else {
@@ -2669,21 +2814,25 @@ fn run_handler_listener<'js>(
     let special_error = typ == "error"
         && matches!(storage, HandlerStorage::Window)
         && is_event_of(ctx, &event_value, "ErrorEvent");
-    let this = item.target.clone();
     call_with_current_event(
         &callback,
-        &event_value,
+        event,
+        &SeenEvent {
+            this: item.target.clone(),
+            event: event_value,
+        },
+        &item.reference,
         item.invocation_target_in_shadow_tree,
-        |realm| {
+        |realm, seen| {
             let return_value: Value = if special_error {
-                call_error_handler(realm, function, &this, &event_value)?
+                call_error_handler(realm, function, &seen.this, &seen.event)?
             } else {
-                function.call((This(this.clone()), event_value.clone()))?
+                function.call((This(seen.this.clone()), seen.event.clone()))?
             };
             process_handler_return(
                 realm,
                 event,
-                &event_value,
+                &seen.event,
                 name,
                 &typ,
                 special_error,
@@ -2838,4 +2987,6 @@ crate::js::host_fn::host_fn!(wrap_dispatch_trusted_bridge = dispatch_trusted_bri
 crate::js::host_fn::host_fn!(wrap_mark_managed_handler = mark_managed_handler(ctx, target: Object<'js>, typ: String) -> try ());
 crate::js::host_fn::host_fn!(wrap_current_event = current_event(ctx) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_event_dispatching_bridge = event_dispatching_bridge(ctx, event: Class<'js, JsEvent>) -> bool);
+crate::js::host_fn::host_fn!(wrap_view_event_bridge = view_event_bridge(ctx, event: Class<'js, JsEvent>) -> try Class<'js, JsEvent>);
+crate::js::host_fn::host_fn!(wrap_node_in_realm_bridge = node_in_realm_bridge(ctx, value: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_is_event_bridge = is_event_bridge(ctx, value: Value<'js>) -> bool);

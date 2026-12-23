@@ -1259,13 +1259,31 @@ pub(crate) struct EventHandlerSlot {
     pub(crate) listener: Option<Rc<Listener>>,
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-map — every script world of a frame has its own map, so a content script cannot read or replace a handler of the page.
+#[derive(PartialEq, Eq, Hash)]
+struct HandlerKey {
+    script_world: crate::task_queue::RealmId,
+    node: Option<NodeId>,
+    name: String,
+}
+
+impl HandlerKey {
+    fn new(script_world: crate::task_queue::RealmId, node: Option<NodeId>, name: &str) -> Self {
+        Self {
+            script_world,
+            node,
+            name: name.to_owned(),
+        }
+    }
+}
+
 // https://dom.spec.whatwg.org/#interface-eventtarget
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
 #[derive(Default)]
 pub(crate) struct EventTargetState {
     listeners: HashMap<EventTargetKey, Vec<Rc<Listener>>>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
-    handlers: HashMap<(Option<NodeId>, String), EventHandlerSlot>,
+    handlers: HashMap<HandlerKey, EventHandlerSlot>,
 }
 
 impl EventTargetState {
@@ -1282,8 +1300,8 @@ impl EventTargetState {
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
     fn reset_for_navigation(&mut self) {
         self.listeners.clear();
-        self.handlers.retain(|(node, _), slot| {
-            if node.is_none() {
+        self.handlers.retain(|key, slot| {
+            if key.node.is_none() {
                 slot.listener = None;
                 true
             } else {
@@ -1294,7 +1312,7 @@ impl EventTargetState {
 
     fn forget_document(&mut self, document: u32) {
         self.handlers
-            .retain(|(node, _), _| node.is_none_or(|node| node.document_id() != document));
+            .retain(|key, _| key.node.is_none_or(|node| node.document_id() != document));
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
@@ -1314,7 +1332,7 @@ impl EventTargetState {
             }
             !erase
         });
-        self.handlers.retain(|(node, _), _| match node {
+        self.handlers.retain(|key, _| match key.node {
             None => !erase_window,
             Some(node) => node.document_id() != document,
         });
@@ -1325,6 +1343,7 @@ impl EventTargetState {
             list.retain(|listener| listener.realm != realm);
         }
         self.listeners.retain(|_, list| !list.is_empty());
+        self.handlers.retain(|key, _| key.script_world != realm);
     }
 
     fn clear_realm(&mut self) {
@@ -1946,6 +1965,19 @@ impl World {
 
     pub(crate) fn win_mut(&self) -> RefMut<'_, WindowData> {
         self.win.borrow_mut()
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld — the main world of every frame is one script world, and each isolated world is its own.
+    pub(crate) fn script_world(&self) -> crate::task_queue::RealmId {
+        if self.is_isolated() {
+            self.realm_id()
+        } else {
+            crate::task_queue::RealmId::NONE
+        }
+    }
+
+    pub(crate) fn shares_window_with(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.win, &other.win)
     }
 
     pub(crate) fn is_isolated(&self) -> bool {
@@ -4265,6 +4297,7 @@ impl World {
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-map
     pub(crate) fn handler_slot(
         &self,
+        script_world: crate::task_queue::RealmId,
         node: Option<NodeId>,
         name: &str,
     ) -> Option<EventHandlerSlot> {
@@ -4272,12 +4305,13 @@ impl World {
             .borrow()
             .events
             .handlers
-            .get(&(node, name.to_owned()))
+            .get(&HandlerKey::new(script_world, node, name))
             .cloned()
     }
 
     pub(crate) fn set_handler_value(
         &mut self,
+        script_world: crate::task_queue::RealmId,
         node: Option<NodeId>,
         name: &str,
         value: HandlerValue,
@@ -4286,7 +4320,7 @@ impl World {
         let entry = win
             .events
             .handlers
-            .entry((node, name.to_owned()))
+            .entry(HandlerKey::new(script_world, node, name))
             .or_insert_with(|| EventHandlerSlot {
                 value: HandlerValue::Null,
                 listener: None,
@@ -4297,6 +4331,7 @@ impl World {
     // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
     pub(crate) fn set_handler_listener(
         &mut self,
+        script_world: crate::task_queue::RealmId,
         node: Option<NodeId>,
         name: &str,
         listener: Option<Rc<Listener>>,
@@ -4305,7 +4340,7 @@ impl World {
         let entry = win
             .events
             .handlers
-            .entry((node, name.to_owned()))
+            .entry(HandlerKey::new(script_world, node, name))
             .or_insert_with(|| EventHandlerSlot {
                 value: HandlerValue::Null,
                 listener: None,
@@ -4313,26 +4348,38 @@ impl World {
         entry.listener = listener;
     }
 
-    pub(crate) fn handler_names(&self, node: Option<NodeId>) -> Vec<String> {
+    pub(crate) fn handler_names(
+        &self,
+        node: Option<NodeId>,
+    ) -> Vec<(crate::task_queue::RealmId, String)> {
         self.win
             .borrow()
             .events
             .handlers
             .keys()
-            .filter(|(key, _)| *key == node)
-            .map(|(_, name)| name.clone())
+            .filter(|key| key.node == node)
+            .map(|key| (key.script_world, key.name.clone()))
             .collect()
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#deactivate-an-event-handler
-    pub(crate) fn deactivate_handler_slot(&mut self, node: Option<NodeId>, name: &str) {
+    pub(crate) fn deactivate_handler_slot(
+        &mut self,
+        script_world: crate::task_queue::RealmId,
+        node: Option<NodeId>,
+        name: &str,
+    ) {
         let mut win = self.win.borrow_mut();
-        if let Some(entry) = win.events.handlers.get_mut(&(node, name.to_owned())) {
+        if let Some(entry) = win
+            .events
+            .handlers
+            .get_mut(&HandlerKey::new(script_world, node, name))
+        {
             entry.value = HandlerValue::Null;
             entry.listener = None;
         } else {
             win.events.handlers.insert(
-                (node, name.to_owned()),
+                HandlerKey::new(script_world, node, name),
                 EventHandlerSlot {
                     value: HandlerValue::Null,
                     listener: None,
@@ -4343,6 +4390,7 @@ impl World {
 
     pub(crate) fn take_handler(
         &mut self,
+        script_world: crate::task_queue::RealmId,
         node: Option<NodeId>,
         name: &str,
     ) -> Option<EventHandlerSlot> {
@@ -4350,7 +4398,7 @@ impl World {
             .borrow_mut()
             .events
             .handlers
-            .remove(&(node, name.to_owned()))
+            .remove(&HandlerKey::new(script_world, node, name))
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document

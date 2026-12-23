@@ -280,9 +280,11 @@ host.__tbDeliverMessage = function(payload, sourceFrame, origin, portIds) {
     return false;
   }
   const portArray = __tbArray.map(portIds, id => materialized.ports[id]);
-  host.__tbDispatchTrusted(new __tbMessageEventConstructor('message', {
+  const event = new __tbMessageEventConstructor('message', {
     data: data, origin: origin, source: __tbFrameProxy(sourceFrame), ports: Object.freeze(portArray),
-  }));
+  });
+  host.__tbSetEventMessage(event, payload, materialized.ports);
+  host.__tbDispatchTrusted(event);
   __tbFirePortCloses(materialized.closes);
   return true;
 };
