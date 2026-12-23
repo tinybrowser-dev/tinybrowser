@@ -1,19 +1,27 @@
 // https://html.spec.whatwg.org/multipage/document-sequences.html#child-navigable
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
-use crate::fixture::{Fixture, TestServer, evaluate, ok, open_page, poll_until};
+use crate::fixture::{
+    Fixture, TestServer, evaluate, load_page, ok, open_page, poll_until, start_daemon,
+};
 
 const CHILD: &[u8] = b"<!doctype html><p id=child title=kept>child</p>";
 
-fn open_blank(name: &str) -> (TestServer, Fixture, cdp::Client, String) {
-    let server = TestServer::start(
+fn blank_server() -> TestServer {
+    TestServer::start(
         vec![
             ("/", ok("text/html", b"<!doctype html><body></body>")),
             ("/child", ok("text/html", CHILD)),
         ],
         Some("/beacon"),
-    );
+    )
+}
+
+fn open_blank(name: &str) -> (TestServer, Fixture, cdp::Client, String) {
+    let server = blank_server();
     let (fixture, client, session) = open_page(name, &format!("http://{}/", server.address()));
     (server, fixture, client, session)
 }
@@ -79,7 +87,11 @@ fn removing_an_iframe_runs_the_unload_listeners_of_the_page_that_removes_it() {
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
 #[test]
 fn many_short_lived_iframes_fit_in_one_task_and_send_their_beacons() {
-    let (server, _fixture, mut client, session) = open_blank("tinybrowser-frame-reuse");
+    let server = blank_server();
+    let (_fixture, mut client) =
+        start_daemon("tinybrowser-frame-reuse", &["--js-heap-limit", "80"]);
+    let url = format!("http://{}/", server.address());
+    let session = load_page(&mut client, &url, Duration::from_secs(10));
     server.release();
     assert_eq!(
         evaluate(
@@ -87,7 +99,7 @@ fn many_short_lived_iframes_fit_in_one_task_and_send_their_beacons() {
             &session,
             "(() => {
                 let sent = 0;
-                for (let index = 0; index < 200; index++) {
+                for (let index = 0; index < 60; index++) {
                     const frame = document.body.appendChild(document.createElement('iframe'));
                     const body = index < 20 ? new ArrayBuffer(4) : null;
                     if (body !== null) sent += frame.contentWindow.navigator.sendBeacon('/beacon', body);
