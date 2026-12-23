@@ -1,6 +1,7 @@
 import {
   ArrayBuffer, Boolean, Function, Number, Object, Promise, Reflect, String, Symbol, TypeError,
-  Uint8Array, __tbApply, __tbArray, __tbConstruct, __tbDefineProperty, __tbUint8Array,
+  Uint8Array, __tbApply, __tbArray, __tbConstruct, __tbDefineProperty,
+  __tbGetOwnPropertyDescriptor, __tbGetOwnPropertyNames, __tbUint8Array,
 } from './primordials.js';
 
 export const __tbIDLString = value => {
@@ -200,6 +201,42 @@ export const __tbIDLDictionary = (value, fields) => {
     result[name] = fields[index][1](member);
   }
   return result;
+};
+const __tbPlatformPrototypes = host.slots('tinybrowser.platform');
+// https://webidl.spec.whatwg.org/#define-the-global-property-references
+export const __tbDefineInterface = (name, value) => {
+  // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
+  if (typeof value === 'function') __tbPlatformPrototypes.set(value.prototype, true);
+  __tbDefineProperty(globalThis, name, {
+    __proto__: null, value, writable: true, enumerable: false, configurable: true,
+  });
+};
+// https://webidl.spec.whatwg.org/#SecureContext
+export const __tbDefineSecureInterface = (name, value) => {
+  if (host.__tbSecureContext === true) __tbDefineInterface(name, value);
+};
+// https://webidl.spec.whatwg.org/#define-the-attributes
+export const __tbDefineGlobalAttribute = (name, get) => {
+  __tbDefineProperty(globalThis, name, {
+    __proto__: null, get, set: undefined, enumerable: true, configurable: true,
+  });
+};
+// https://webidl.spec.whatwg.org/#define-the-attributes
+export const __tbDefineMember = (value, name, get) => {
+  __tbDefineProperty(value.prototype, name, {
+    __proto__: null, get, set: undefined, enumerable: true, configurable: true,
+  });
+};
+// https://webidl.spec.whatwg.org/#interface-prototype-object
+export const __tbDefineEnumerableMembers = prototype => {
+  const names = __tbGetOwnPropertyNames(prototype);
+  for (let index = 0; index < names.length; index++) {
+    const name = names[index];
+    if (name === 'constructor') continue;
+    const descriptor = __tbGetOwnPropertyDescriptor(prototype, name);
+    descriptor.enumerable = true;
+    __tbDefineProperty(prototype, name, descriptor);
+  }
 };
 export const __tbInstallInterface = (implementation, name, construction, members) => {
   // https://webidl.spec.whatwg.org/#es-interface

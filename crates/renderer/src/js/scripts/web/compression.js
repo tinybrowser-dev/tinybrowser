@@ -1,9 +1,9 @@
-import { __tbBrand, __tbIDLEnum } from '../bindings.js';
+import {
+  __tbBrand, __tbDefineEnumerableMembers, __tbDefineInterface, __tbIDLEnum,
+} from '../bindings.js';
 import { Symbol, __tbDefineProperty } from '../primordials.js';
 import { __tbBufferSource, __tbBufferSourceBytes } from './encoding.js';
-import {
-  TransformStream, __tbInstallStreamGlobal, __tbTransformControllerEnqueue, __tbTransformData,
-} from './streams.js';
+import { TransformStream, __tbTransformControllerEnqueue, __tbTransformData } from './streams.js';
 
 // https://compression.spec.whatwg.org/
 {
@@ -50,12 +50,12 @@ import {
     get readable() { return __tbBrand(this, transforms).readable; }
     get writable() { return __tbBrand(this, transforms).writable; }
   }
-  for (const [name, constructor] of [
-    ['CompressionStream', CompressionStream], ['DecompressionStream', DecompressionStream],
-  ]) {
-    __tbInstallStreamGlobal(name, constructor);
+  for (const constructor of [CompressionStream, DecompressionStream]) {
+    __tbDefineEnumerableMembers(constructor.prototype);
     __tbDefineProperty(constructor.prototype, Symbol.toStringTag, {
-      __proto__: null, value: name, writable: false, enumerable: false, configurable: true,
+      __proto__: null, value: constructor.name, writable: false, enumerable: false, configurable: true,
     });
   }
+  __tbDefineInterface('CompressionStream', CompressionStream);
+  __tbDefineInterface('DecompressionStream', DecompressionStream);
 }

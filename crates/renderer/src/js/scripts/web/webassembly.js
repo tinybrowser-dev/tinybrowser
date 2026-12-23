@@ -1,11 +1,13 @@
 import {
-  ArrayBuffer, Boolean, Number, Object, RangeError, String, Symbol, TypeError, Uint8Array, WeakMap,
+  ArrayBuffer, Boolean, Number, RangeError, String, Symbol, TypeError, Uint8Array, WeakMap,
+  __tbDefineProperty,
 } from '../primordials.js';
+import { __tbDefineInterface } from '../bindings.js';
 
 // https://webassembly.github.io/spec/js-api/#memories
 // https://webassembly.github.io/spec/js-api/#ref-for-refresh-the-memory-buffer
 // https://github.com/WebAssembly/threads/blob/main/proposals/threads/Overview.md#shared-linear-memory — grows shared memory in place so all agents observe the new length, unlike Chrome 152's fixed-length replacement
-(function() {
+{
   // https://webassembly.github.io/spec/core/exec/runtime.html#memory-instances
   const PAGE_SIZE = 65536;
   // https://webassembly.github.io/spec/core/valid/types.html#valid-memtype
@@ -147,22 +149,15 @@ import {
     }
   }
 
-  Object.defineProperty(Memory.prototype, Symbol.toStringTag, {
+  __tbDefineProperty(Memory.prototype, Symbol.toStringTag, {
+    __proto__: null,
     value: 'WebAssembly.Memory',
     configurable: true,
   });
 
-  const namespace = globalThis.WebAssembly === undefined ? {} : globalThis.WebAssembly;
-  Object.defineProperty(namespace, 'Memory', {
-    value: Memory,
-    writable: true,
-    configurable: true,
+  const namespace = {};
+  __tbDefineProperty(namespace, 'Memory', {
+    __proto__: null, value: Memory, writable: true, enumerable: false, configurable: true,
   });
-  if (globalThis.WebAssembly === undefined) {
-    Object.defineProperty(globalThis, 'WebAssembly', {
-      value: namespace,
-      writable: true,
-      configurable: true,
-    });
-  }
-})();
+  __tbDefineInterface('WebAssembly', namespace);
+}

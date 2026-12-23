@@ -8,9 +8,8 @@ import { __tbDecodeBytes, __tbUtf8Encode } from './encoding.js';
 import { __tbBlobData } from './file_data.js';
 import { __tbMakeBlob } from './file.js';
 import { __tbMultipartFormData } from './multipart.js';
-import {
-  ReadableStream, __tbDrainClosedStream, __tbReadableBrand, __tbStreamDisturbed,
-} from './streams.js';
+import { __tbIsReadableStream } from './stream_data.js';
+import defer * as streams from './streams.js';
 
 // https://fetch.spec.whatwg.org/#headers-class
 const __tbHeadersData = host.slots('tinybrowser.headers.data');
@@ -263,8 +262,8 @@ const __tbNewHeaders = (init, guard) => {
 const __tbFormDataBody = formData => __tbMultipartFormData(formData, __tbUtf8Encode);
 export const __tbExtractBody = body => {
   if (body === null || body === undefined) return { bytes: null, type: null, stream: null };
-  if (body instanceof ReadableStream) {
-    if (body.locked || __tbStreamDisturbed(body)) throw new TypeError('Stream is locked or disturbed');
+  if (__tbIsReadableStream(body)) {
+    if (body.locked || streams.__tbStreamDisturbed(body)) throw new TypeError('Stream is locked or disturbed');
     return { bytes: null, type: null, stream: body };
   }
   if (body instanceof Blob) {
@@ -291,7 +290,7 @@ const __tbBodyMimeType = headers => {
 const __tbBodyStream = extracted => {
   if (extracted.stream !== null) return extracted.stream;
   if (extracted.bytes === null) return null;
-  return new ReadableStream({
+  return new streams.ReadableStream({
     type: 'bytes',
     start(controller) {
       // https://streams.spec.whatwg.org/#readable-byte-stream-controller-enqueue — an empty body has no chunks to enqueue.
@@ -301,7 +300,7 @@ const __tbBodyStream = extracted => {
   });
 };
 const __tbBodyUsed = data =>
-  data.bodyUsed || (data.stream !== null && __tbStreamDisturbed(data.stream));
+  data.bodyUsed || (data.stream !== null && streams.__tbStreamDisturbed(data.stream));
 const __tbReadResult = bytes => {
   const result = __tbObjectCreate(null);
   result.bytes = bytes;
@@ -318,7 +317,7 @@ const __tbConsumeBody = data => __tbBodyCheckAbort(data, () => {
   if (data.stream.locked || __tbBodyUsed(data)) return Promise.reject(new TypeError('Body already used'));
   data.bodyUsed = true;
   const stream = data.stream;
-  const markDisturbed = () => { __tbReadableBrand(stream).disturbed = true; };
+  const markDisturbed = () => { streams.__tbReadableBrand(stream).disturbed = true; };
   // https://streams.spec.whatwg.org/#is-readable-stream-disturbed
   return __tbReadAllBytes(stream).then(
     result => { markDisturbed(); return result; },
@@ -342,12 +341,12 @@ const __tbInstallBody = (proto, slots) => {
         if (__tbBodyUsed(data)) throw new TypeError('Body already used');
         const source = data.stream;
         if (source === null) {
-          return new ReadableStream({ start(controller) { controller.close(); } });
+          return new streams.ReadableStream({ start(controller) { controller.close(); } });
         }
         data.bodyUsed = true;
         const reader = source.getReader();
         const decoder = new TextDecoder();
-        return new ReadableStream({
+        return new streams.ReadableStream({
           async pull(controller) {
             const step = await reader.read();
             if (step.done) {
@@ -531,7 +530,7 @@ const __tbStatusText = value => {
   }
   return text;
 };
-const __tbErroredStream = () => new ReadableStream({
+const __tbErroredStream = () => new streams.ReadableStream({
   type: 'bytes',
   start(controller) { controller.error(new TypeError('Body decoding failed')); },
 });
@@ -663,7 +662,7 @@ const __tbChunkBytes = chunk => {
   throw new TypeError('A body stream chunk must be a BufferSource');
 };
 const __tbReadAllBytes = async stream => {
-  const drained = __tbDrainClosedStream(stream);
+  const drained = streams.__tbDrainClosedStream(stream);
   if (drained !== null) {
     const chunks = [];
     let length = 0;
@@ -796,7 +795,7 @@ globalThis.Request = class Request {
     if (inheritedBody && source.stream !== null && (__tbBodyUsed(source) || source.stream.locked)) {
       throw new TypeError('Body already used');
     }
-    if (options.body !== undefined && options.body !== null && options.body instanceof ReadableStream && options.duplex === undefined) {
+    if (options.body !== undefined && options.body !== null && __tbIsReadableStream(options.body) && options.duplex === undefined) {
       throw new TypeError('A stream body requires duplex');
     }
     if ((method === 'GET' || method === 'HEAD') && (inheritedBody ? source.stream !== null : options.body !== undefined && options.body !== null)) {
@@ -816,7 +815,7 @@ globalThis.Request = class Request {
       } else {
         const reader = source.stream.getReader();
         source.bodyUsed = true;
-        stream = new ReadableStream({
+        stream = new streams.ReadableStream({
           pull(controller) {
             return reader.read().then(step => {
               if (step.done) controller.close();
@@ -827,7 +826,7 @@ globalThis.Request = class Request {
         bodySize = source.bodySize === undefined ? 0 : source.bodySize;
       }
     } else {
-      bodySourceIsStream = options.body instanceof ReadableStream;
+      bodySourceIsStream = __tbIsReadableStream(options.body);
       if (source !== null && source.stream !== null && !__tbBodyUsed(source) && !source.stream.locked) {
         source.stream.getReader();
         source.bodyUsed = true;
@@ -935,7 +934,7 @@ const __tbMakeStreamingResponse = (outcome, signal) => {
   const headers = __tbMakeHeaders(outcome.headers, 'response');
   __tbHeadersRecord(headers).guard = 'immutable';
   const id = outcome.body.id;
-  const stream = new ReadableStream({
+  const stream = new streams.ReadableStream({
     type: 'bytes',
     start(controller) {
       if (signal !== undefined && signal !== null) {
@@ -983,7 +982,7 @@ const __tbMakeStreamingResponse = (outcome, signal) => {
 // https://fetch.spec.whatwg.org/#bodyinit-safely-extract
 const __tbPageRequestBody = async body => {
   if (body === null || body === undefined) return { bytes: new __tbUint8Array(0), type: null };
-  if (body instanceof ReadableStream) {
+  if (__tbIsReadableStream(body)) {
     const result = await __tbReadAllBytes(body);
     return { bytes: result.bytes, type: null };
   }

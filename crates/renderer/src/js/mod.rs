@@ -9,6 +9,7 @@ mod bridge;
 mod canvas;
 mod compression;
 mod crypto;
+pub(crate) mod deferred;
 mod encoding;
 mod events;
 mod extension;
@@ -121,6 +122,8 @@ enum MicrotaskCheckpoint {
     Defer,
 }
 
+const BUILT_REALM_GC_THRESHOLD: usize = 4 * 1024 * 1024;
+
 const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "Intl",
     "fetch",
@@ -160,7 +163,6 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "MessageEvent",
     "BroadcastChannel",
     "structuredClone",
-    "QuotaExceededError",
     "performance",
     "Performance",
     "PerformanceEntry",
@@ -540,6 +542,7 @@ impl SharedJsRuntime {
     pub(crate) fn get(&self, clock: &rt::Clock) -> Result<&Runtime, JsError> {
         let slot = self.slot.get_or_init(|| {
             let runtime = Runtime::new().map_err(|err| err.to_string().into_boxed_str())?;
+            runtime.set_gc_threshold(BUILT_REALM_GC_THRESHOLD);
             // https://tc39.es/ecma262/#sec-date.now
             // https://w3c.github.io/hr-time/#dfn-time-origin
             let date_clock = clock.clone();
@@ -556,6 +559,10 @@ impl SharedJsRuntime {
             runtime.set_loader(modules::WebModuleResolver, modules::WebModuleLoader);
             // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
             runtime.set_dynamic_import_handler(Some(Box::new(dynamic_import)));
+            // https://tc39.es/proposal-defer-import-eval/
+            runtime.set_deferred_property_handler(Box::new(|ctx, object, name, key| {
+                deferred::define(&ctx, &object, &name, key)
+            }));
             // https://html.spec.whatwg.org/multipage/webappapis.html#unhandled-promise-rejections
             runtime.set_host_promise_rejection_tracker(Some(Box::new(
                 |ctx, promise, reason, handled| {
@@ -851,11 +858,8 @@ impl JsRealm {
                 .and_then(|text| text.to_string().ok())
                 .or_else(|| {
                     value.as_object().and_then(|object| {
-                        object
-                            .get::<_, Option<String>>("stack")
-                            .ok()
-                            .flatten()
-                            .or_else(|| object.get::<_, Option<String>>("message").ok().flatten())
+                        let read = |name| object.get::<_, Option<String>>(name).ok().flatten();
+                        Some(format!("{}\n{}", read("message")?, read("stack")?))
                     })
                 })
                 .unwrap_or_else(|| format!("{value:?}"))
@@ -2330,84 +2334,47 @@ impl JsRealm {
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
     ) -> rquickjs::Result<()> {
-        let loaded = Rc::new(Cell::new(false));
+        let loaded = Cell::new(false);
         let extra_world = Rc::downgrade(world);
-        let ensure_loaded = Rc::clone(&loaded);
-        bridge::object(ctx)?.set(
-            "__tbEnsureIsolatedExtras",
-            Func::from(move |ctx: Ctx<'_>| -> rquickjs::Result<()> {
-                if ensure_loaded.replace(true) {
-                    return Ok(());
-                }
-                let Some(extra_world) = extra_world.upgrade() else {
-                    return Ok(());
-                };
-                let globals = ctx.globals();
-                for name in ISOLATED_DEFERRED_GLOBALS {
-                    let _ = globals.remove(*name);
-                }
-                fonts::install(&ctx)?;
-                intl::install(&ctx)?;
-                crypto::install(&ctx)
-                    .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
-                compression::install(&ctx)?;
-                encoding::install(&ctx)?;
-                Self::install_websocket_host_functions(&ctx, &extra_world)
-                    .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
-                bridge::evaluate_shims(&ctx, shims::ISOLATED_EXTRA)?;
-                crate::js::canvas::install_serialization(&ctx)?;
-                reactions::capture(&ctx)?;
-                if let Ok(constructor) = ctx.globals().get::<_, Object>("PopStateEvent")
-                    && let Ok(prototype) = constructor.get::<_, Object>("prototype")
-                {
-                    extra_world
-                        .borrow_mut()
-                        .intern_brand("PopStateEvent", Persistent::save(&ctx, prototype));
-                }
-                Self::capture_event_ctors(&ctx, &extra_world);
-                Ok(())
-            }),
-        )?;
-        let names = Array::new(ctx.clone())?;
-        for (index, name) in ISOLATED_DEFERRED_GLOBALS.iter().enumerate() {
-            names.set(index, *name)?;
-        }
-        let installer: Function = ctx.eval(
-            "(function(host, names) {
-                'use strict';
-                if (globalThis.Document && globalThis.Document.prototype) {
-                    Object.defineProperty(globalThis.Document.prototype, 'fonts', {
-                        configurable: true,
-                        enumerable: true,
-                        get() {
-                            delete globalThis.Document.prototype.fonts;
-                            host.__tbEnsureIsolatedExtras();
-                            return this.fonts;
-                        },
-                    });
-                }
-                for (let i = 0; i < names.length; i++) {
-                    const name = names[i];
-                    Object.defineProperty(globalThis, name, {
-                        configurable: true,
-                        enumerable: false,
-                        get() {
-                            host.__tbEnsureIsolatedExtras();
-                            return globalThis[name];
-                        },
-                        set(value) {
-                            Object.defineProperty(globalThis, name, {
-                                value,
-                                writable: true,
-                                enumerable: true,
-                                configurable: true,
-                            });
-                        },
-                    });
-                }
-            })",
-        )?;
-        installer.call::<_, ()>((bridge::object(ctx)?, names))
+        let load = Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+            if loaded.replace(true) {
+                return Ok(());
+            }
+            let Some(extra_world) = extra_world.upgrade() else {
+                return Ok(());
+            };
+            let globals = ctx.globals();
+            for name in ISOLATED_DEFERRED_GLOBALS {
+                let _ = globals.remove(*name);
+            }
+            fonts::install(&ctx)?;
+            intl::install(&ctx)?;
+            crypto::install(&ctx)
+                .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
+            compression::install(&ctx)?;
+            encoding::install(&ctx)?;
+            Self::install_websocket_host_functions(&ctx, &extra_world)
+                .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
+            bridge::evaluate_bundle(&ctx, &shims::ISOLATED_EXTRA)?;
+            crate::js::canvas::install_serialization(&ctx)?;
+            reactions::capture(&ctx)?;
+            if let Ok(constructor) = ctx.globals().get::<_, Object>("PopStateEvent")
+                && let Ok(prototype) = constructor.get::<_, Object>("prototype")
+            {
+                extra_world
+                    .borrow_mut()
+                    .intern_brand("PopStateEvent", Persistent::save(&ctx, prototype));
+            }
+            Self::capture_event_ctors(&ctx, &extra_world);
+            Ok(())
+        })?;
+        // https://w3c.github.io/hr-time/#the-performance-attribute — QuickJS defines its own `performance`.
+        ctx.globals().remove("performance")?;
+        let document: Object = ctx.globals().get("Document")?;
+        let prototype: Object = document.get("prototype")?;
+        let names = ISOLATED_DEFERRED_GLOBALS.iter().copied();
+        deferred::install_names(&ctx.globals(), names, false, load.clone())?;
+        deferred::install_names(&prototype, ["fonts"], true, load)
     }
 
     fn install(&self) -> Result<(), JsError> {
@@ -2432,7 +2399,7 @@ impl JsRealm {
             bindings::install_messaging(&ctx)?;
             reactions::install(&ctx)?;
             if isolated {
-                bridge::evaluate_shims(&ctx, shims::ISOLATED_CORE)?;
+                bridge::evaluate_bundle(&ctx, &shims::ISOLATED_CORE)?;
                 let constructor: Object = ctx.globals().get("HashChangeEvent")?;
                 let prototype: Object = constructor.get("prototype")?;
                 world
@@ -2446,7 +2413,7 @@ impl JsRealm {
                 crypto::install(&ctx)?;
                 compression::install(&ctx)?;
                 encoding::install(&ctx)?;
-                bridge::evaluate_shims(&ctx, shims::WINDOW)?;
+                bridge::evaluate_bundle(&ctx, &shims::WINDOW)?;
                 crate::js::canvas::install_serialization(&ctx)?;
                 reactions::capture(&ctx)?;
                 for name in ["PopStateEvent", "HashChangeEvent"] {
@@ -2502,7 +2469,7 @@ impl JsRealm {
             bindings::install_messaging(&ctx)?;
             // https://html.spec.whatwg.org/multipage/workers.html#apis-available-to-workers
             crate::js::canvas::install(&ctx)?;
-            bridge::evaluate_shims(&ctx, shims::WORKER)?;
+            bridge::evaluate_bundle(&ctx, &shims::WORKER)?;
             if let Some(context) = extension_context(&world) {
                 Self::install_extension_api_ctx(&ctx, &world, context)?;
             }

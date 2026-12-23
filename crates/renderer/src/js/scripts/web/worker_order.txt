@@ -1,29 +1,30 @@
-event_constructors.js
+constructors.js
 timers.js
 file_data.js
+stream_data.js
 encoding.js
-webassembly.js
-streams.js
-compression.js
+defer webassembly.js
+defer streams.js
+defer compression.js
 file.js
 multipart.js
 fetch.js
 form_data.js
 offscreen_canvas.js
-xhr.js
+defer xhr.js
 url.js
-url_pattern.js
+defer url_pattern.js
 navigator.js
 messaging.js
 # `websocket.js` reads `URL`, `Blob`, `MessageEvent`, and `EventTarget`, which
 # the earlier shims install.
-websocket.js
+defer websocket.js
 # `performance.js` reads `structuredClone`, `EventTarget`, and `setTimeout`, which
 # the earlier shims install.
 performance.js
 origin.js
-indexeddb.js
-crypto.js
+defer indexeddb.js
+defer crypto.js
 errors.js
 workers.js
 # `service_workers.js` extends `WorkerGlobalScope`, which `workers.js` installs.

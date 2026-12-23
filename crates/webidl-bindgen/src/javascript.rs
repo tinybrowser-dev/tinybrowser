@@ -11,7 +11,8 @@ use weedle::interface::InterfaceMember;
 use crate::contracts::native_type;
 use crate::database::Database;
 use crate::model::{ReturnType, integer_literal};
-use crate::{Error, Import, Javascript, Source};
+use crate::modules::{self, Binding};
+use crate::{Error, Global, Javascript, Module, Source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -25,45 +26,110 @@ const IDL_HELPER_PREFIX: &str = "__tbIDL";
 
 pub(crate) fn compile(
     idl: &[Source<'_>],
-    modules: &[Source<'_>],
+    modules: &[Module<'_>],
 ) -> Result<Vec<Javascript>, Error> {
     let database = Database::parse(idl)?;
-    modules
-        .iter()
-        .map(|module| {
-            compile_module(&database, module)
-                .map_err(|error| Error(format!("{}: {error}", module.name)))
-        })
-        .collect()
+    let mut compiled = Vec::with_capacity(modules.len());
+    let mut errors = Vec::new();
+    for module in modules {
+        match compile_module(&database, module) {
+            Ok(javascript) => compiled.push(javascript),
+            Err(error) => errors.push(format!("{}: {error}", module.name)),
+        }
+    }
+    if errors.is_empty() {
+        Ok(compiled)
+    } else {
+        Err(Error(errors.join("\n")))
+    }
 }
 
-fn compile_module(database: &Database<'_>, module: &Source<'_>) -> Result<Javascript, Error> {
+fn compile_module(database: &Database<'_>, module: &Module<'_>) -> Result<Javascript, Error> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, module.text, SourceType::mjs()).parse();
     if let Some(error) = parsed.diagnostics.first() {
         return Err(Error(format!("invalid JavaScript: {error}")));
     }
-    let mut imports = Vec::new();
+    let scoping = modules::scoping(&parsed.program);
+    let Declarations {
+        mut bindings,
+        exports,
+        replacements,
+    } = declarations(&parsed.program, module.text)?;
+    let mut definitions = modules::definitions(
+        &parsed.program,
+        module.text,
+        &scoping,
+        &mut bindings,
+        module.deferred,
+    )?;
+    let imported: BTreeSet<&str> = bindings
+        .iter()
+        .filter(|binding| !binding.import.deferred)
+        .flat_map(|binding| &binding.import.names)
+        .map(String::as_str)
+        .collect();
+    let mut discovery = Discovery {
+        database,
+        source: module.text,
+        imported: &imported,
+        replacements,
+        interfaces: BTreeSet::new(),
+        idl_helpers: BTreeSet::new(),
+        globals: Vec::new(),
+        error: None,
+    };
+    discovery.visit_program(&parsed.program);
+    if let Some(error) = discovery.error {
+        return Err(error);
+    }
+    let idl_helpers: Vec<String> = discovery
+        .idl_helpers
+        .into_iter()
+        .filter(|name| !imported.contains(name.as_str()))
+        .collect();
+    let mut output = String::new();
+    if !idl_helpers.is_empty() {
+        output.extend(["const { ", &idl_helpers.join(", "), " } = exports;"]);
+    }
+    replace(module.text, discovery.replacements, &mut output)?;
+    for name in &exports {
+        output.extend(["\nexports.", name, " = ", name, ";"]);
+    }
+    definitions.globals.append(&mut discovery.globals);
+    Ok(Javascript {
+        source: output,
+        interfaces: discovery.interfaces.into_iter().collect(),
+        imports: bindings.into_iter().map(|binding| binding.import).collect(),
+        exports,
+        idl_helpers,
+        globals: definitions.globals,
+        members: definitions.members,
+        host: definitions.host,
+    })
+}
+
+struct Declarations {
+    bindings: Vec<Binding>,
+    exports: Vec<String>,
+    replacements: Vec<(Span, String)>,
+}
+
+// https://tc39.es/ecma262/#prod-ModuleItem
+fn declarations(program: &ast::Program<'_>, source: &str) -> Result<Declarations, Error> {
+    let mut bindings: Vec<Binding> = Vec::new();
     let mut exports = Vec::new();
     let mut replacements = Vec::new();
-    for statement in &parsed.program.body {
+    for statement in &program.body {
         match statement {
             ast::Statement::ImportDeclaration(declaration) => {
-                let import = named_import(declaration)?;
-                let lines = declaration
-                    .span
-                    .source_text(module.text)
-                    .matches('\n')
-                    .count();
+                let binding = modules::binding(declaration)?;
+                let lines = declaration.span.source_text(source).matches('\n').count();
                 replacements.push((
                     declaration.span,
-                    format!(
-                        "const {{ {} }} = exports;{}",
-                        import.names.join(", "),
-                        "\n".repeat(lines)
-                    ),
+                    format!("const {} = exports;{}", binding.pattern, "\n".repeat(lines)),
                 ));
-                imports.push(import);
+                bindings.push(binding);
             }
             ast::Statement::ExportDeclaration(declaration) => {
                 exports.extend(exported_names(&declaration.declaration)?);
@@ -82,76 +148,33 @@ fn compile_module(database: &Database<'_>, module: &Source<'_>) -> Result<Javasc
             _ => {}
         }
     }
-    let imported: BTreeSet<&str> = imports
-        .iter()
-        .flat_map(|import: &Import| &import.names)
-        .map(String::as_str)
-        .collect();
-    let mut discovery = Discovery {
-        database,
-        source: module.text,
-        imported: &imported,
+    Ok(Declarations {
+        bindings,
+        exports,
         replacements,
-        interfaces: BTreeSet::new(),
-        idl_helpers: BTreeSet::new(),
-        error: None,
-    };
-    discovery.visit_program(&parsed.program);
-    if let Some(error) = discovery.error {
-        return Err(error);
-    }
-    let idl_helpers: Vec<String> = discovery
-        .idl_helpers
-        .into_iter()
-        .filter(|name| !imported.contains(name.as_str()))
-        .collect();
-    discovery.replacements.sort_by_key(|(span, _)| span.start);
-    let mut output = String::new();
-    if !idl_helpers.is_empty() {
-        output.extend(["const { ", &idl_helpers.join(", "), " } = exports;"]);
-    }
+    })
+}
+
+fn replace(
+    source: &str,
+    mut replacements: Vec<(Span, String)>,
+    output: &mut String,
+) -> Result<(), Error> {
+    replacements.sort_by_key(|(span, _)| span.start);
     let mut offset = 0;
-    for (span, replacement) in discovery.replacements {
+    for (span, replacement) in replacements {
         let start = span.start as usize;
         if start < offset {
             return Err(Error(
                 "nested interface installations are not supported".into(),
             ));
         }
-        output.push_str(&module.text[offset..start]);
+        output.push_str(&source[offset..start]);
         output.push_str(&replacement);
         offset = span.end as usize;
     }
-    output.push_str(&module.text[offset..]);
-    for name in &exports {
-        output.extend(["\nexports.", name, " = ", name, ";"]);
-    }
-    Ok(Javascript {
-        source: output,
-        interfaces: discovery.interfaces.into_iter().collect(),
-        imports,
-        exports,
-        idl_helpers,
-    })
-}
-
-// https://tc39.es/ecma262/#prod-ImportDeclaration
-fn named_import(declaration: &ast::ImportDeclaration<'_>) -> Result<Import, Error> {
-    let unsupported = || Error("import names with `import { a, b } from './module.js'`".into());
-    let mut names = Vec::new();
-    for specifier in declaration.specifiers.as_ref().ok_or_else(unsupported)? {
-        let ast::ImportDeclarationSpecifier::ImportSpecifier(specifier) = specifier else {
-            return Err(unsupported());
-        };
-        if specifier.imported.name() != specifier.local.name {
-            return Err(unsupported());
-        }
-        names.push(specifier.local.name.to_string());
-    }
-    Ok(Import {
-        module: declaration.source.value.to_string(),
-        names,
-    })
+    output.push_str(&source[offset..]);
+    Ok(())
 }
 
 // https://tc39.es/ecma262/#prod-ExportDeclaration
@@ -197,6 +220,7 @@ struct Discovery<'db, 'idl, 'source> {
     replacements: Vec<(Span, String)>,
     interfaces: BTreeSet<String>,
     idl_helpers: BTreeSet<String>,
+    globals: Vec<Global>,
     error: Option<Error>,
 }
 
@@ -322,6 +346,13 @@ impl Discovery<'_, '_, '_> {
         self.idl_helpers.extend(idl_helpers(&constructor));
         for member in &members {
             self.idl_helpers.extend(idl_helpers(member));
+        }
+        if form == InstallForm::Global {
+            self.globals.push(Global {
+                name: name.into(),
+                enumerable: false,
+                secure_context: secure_only,
+            });
         }
         let implementation = class.span.source_text(self.source);
         Ok(match form {

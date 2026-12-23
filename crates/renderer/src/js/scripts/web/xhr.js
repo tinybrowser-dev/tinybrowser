@@ -1,7 +1,7 @@
-import { __tbBrand, __tbIDLString } from '../bindings.js';
+import { __tbBrand, __tbDefineInterface, __tbIDLString } from '../bindings.js';
 import {
-  ArrayBuffer, Boolean, Date, JSON, Number, Object, String, Symbol, __tbApply, __tbArray,
-  __tbBytesCopy, __tbStringEndsWith, __tbStringSplit, __tbStringToLowerCase, __tbStringTrim,
+  ArrayBuffer, Boolean, Date, JSON, Number, String, Symbol, __tbApply, __tbArray, __tbBytesCopy,
+  __tbDefineProperty, __tbStringEndsWith, __tbStringSplit, __tbStringToLowerCase, __tbStringTrim,
   __tbUint8Array,
 } from '../primordials.js';
 import { __tbDecodeBytes, __tbUtf8Encode } from './encoding.js';
@@ -12,6 +12,7 @@ import {
 } from './fetch.js';
 import { __tbBlobData } from './file_data.js';
 import { __tbMakeBlob } from './file.js';
+import { __tbEventTargetConstructor } from './constructors.js';
 
 // https://xhr.spec.whatwg.org/#the-xmlhttprequest-interface
 const __tbXhrData = host.slots('tinybrowser.xhr');
@@ -129,8 +130,8 @@ const __tbXhrFinish = (xhr, data, generation, status, bytes, url, fields, sync) 
   xhr.dispatchEvent(new ProgressEvent('load', { loaded: bytes.length }));
   xhr.dispatchEvent(new ProgressEvent('loadend', { loaded: bytes.length }));
 };
-globalThis.XMLHttpRequestUpload = class XMLHttpRequestUpload extends EventTarget {};
-globalThis.XMLHttpRequest = class XMLHttpRequest extends EventTarget {
+const XMLHttpRequestUpload = class XMLHttpRequestUpload extends __tbEventTargetConstructor {};
+const XMLHttpRequest = class XMLHttpRequest extends __tbEventTargetConstructor {
   constructor() {
     super();
     __tbXhrData.set(this, {
@@ -389,13 +390,17 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends EventTarget {
   }
 };
 for (const [name, value] of [['UNSENT', 0], ['OPENED', 1], ['HEADERS_RECEIVED', 2], ['LOADING', 3], ['DONE', 4]]) {
-  for (const target of [globalThis.XMLHttpRequest, globalThis.XMLHttpRequest.prototype]) {
-    Object.defineProperty(target, name, { value, writable: false, enumerable: true, configurable: false });
+  for (const target of [XMLHttpRequest, XMLHttpRequest.prototype]) {
+    __tbDefineProperty(target, name, { __proto__: null, value, writable: false, enumerable: true, configurable: false });
   }
 }
 for (const name of ['onreadystatechange', 'onloadstart', 'onprogress', 'onabort', 'onerror', 'onload', 'ontimeout', 'onloadend']) {
-  Object.defineProperty(globalThis.XMLHttpRequest.prototype, name, { value: null, writable: true, enumerable: true, configurable: true });
-  Object.defineProperty(globalThis.XMLHttpRequestUpload.prototype, name, { value: null, writable: true, enumerable: true, configurable: true });
+  __tbDefineProperty(XMLHttpRequest.prototype, name, { __proto__: null, value: null, writable: true, enumerable: true, configurable: true });
+  __tbDefineProperty(XMLHttpRequestUpload.prototype, name, { __proto__: null, value: null, writable: true, enumerable: true, configurable: true });
 }
-Object.defineProperty(globalThis.XMLHttpRequest.prototype, Symbol.toStringTag, { value: 'XMLHttpRequest', configurable: true });
-Object.defineProperty(globalThis.XMLHttpRequestUpload.prototype, Symbol.toStringTag, { value: 'XMLHttpRequestUpload', configurable: true });
+__tbDefineProperty(XMLHttpRequest.prototype, Symbol.toStringTag, { __proto__: null, value: 'XMLHttpRequest', configurable: true });
+__tbDefineProperty(XMLHttpRequestUpload.prototype, Symbol.toStringTag, { __proto__: null, value: 'XMLHttpRequestUpload', configurable: true });
+
+// https://webidl.spec.whatwg.org/#es-interfaces
+__tbDefineInterface('XMLHttpRequestUpload', XMLHttpRequestUpload);
+__tbDefineInterface('XMLHttpRequest', XMLHttpRequest);

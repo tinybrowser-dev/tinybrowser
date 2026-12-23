@@ -5,9 +5,9 @@ import {
   ArrayBuffer, Map, Object, Promise, Set, String, Symbol, TypeError, __tbDefineProperty,
   __tbUint8Array,
 } from '../primordials.js';
-import { __tbEventConstructor } from './event_constructors.js';
+import { __tbEventConstructor } from './constructors.js';
 import { __tbExtractBody, __tbQueuePageRequest } from './fetch.js';
-import { ReadableStream } from './streams.js';
+import { __tbIsReadableStream } from './stream_data.js';
 
 // https://html.spec.whatwg.org/multipage/system-state.html#the-navigator-object
 {
@@ -312,7 +312,7 @@ import { ReadableStream } from './streams.js';
       // https://webidl.spec.whatwg.org/#es-union
       // https://fetch.spec.whatwg.org/#concept-bodyinit-extract
       const isObject = data !== null && (typeof data === 'object' || typeof data === 'function');
-      if (isObject && !(data instanceof ReadableStream) && !(data instanceof Blob)
+      if (isObject && !__tbIsReadableStream(data) && !(data instanceof Blob)
           && !(data instanceof FormData) && !(data instanceof URLSearchParams)
           && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) {
         throw new TypeError('The provided value is not a valid BodyInit.');
@@ -324,7 +324,7 @@ import { ReadableStream } from './streams.js';
         throw new TypeError('The URL scheme is not http or https.');
       }
       // https://fetch.spec.whatwg.org/#concept-bodyinit-extract
-      if (data instanceof ReadableStream) {
+      if (__tbIsReadableStream(data)) {
         throw new TypeError('The provided body is a ReadableStream, which keepalive cannot send.');
       }
       const extracted = __tbExtractBody(data === undefined ? null : data);

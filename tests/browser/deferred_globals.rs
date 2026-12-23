@@ -1,0 +1,164 @@
+// https://webidl.spec.whatwg.org/#define-the-global-property-references
+
+use serde_json::{Value, json};
+
+use crate::fixture::{Fixture, TestServer, evaluate, ok, open_page, server};
+
+const INSPECT: &str = r"
+function inspect() {
+  const { getOwnPropertyDescriptor, getOwnPropertyNames, keys } = Object;
+  const shape = () => [getOwnPropertyNames(globalThis).sort(), keys(globalThis).sort()];
+  const before = shape();
+  const replaced = [];
+  const poison = () => { throw new Error('deferred code called a replaced built-in'); };
+  const replace = (object, names) => {
+    for (const name of names) {
+      replaced.push([object, name, getOwnPropertyDescriptor(object, name)]);
+      object[name] = poison;
+    }
+  };
+  replace(Object, ['create', 'defineProperty', 'defineProperties', 'freeze', 'assign', 'entries',
+    'fromEntries', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'setPrototypeOf']);
+  replace(Reflect, ['apply', 'construct', 'defineProperty', 'ownKeys']);
+  replace(globalThis, ['DOMException', 'Error', 'Event', 'EventTarget', 'Map', 'Promise', 'Set',
+    'TypeError', 'WeakMap', 'WeakSet', 'queueMicrotask', 'setTimeout']);
+  const failures = [];
+  for (const name of before[0]) {
+    try {
+      const descriptor = getOwnPropertyDescriptor(globalThis, name);
+      const enumerable = before[1].includes(name);
+      if (descriptor === undefined || descriptor.enumerable !== enumerable) failures.push(name);
+      else if (descriptor.get !== undefined) descriptor.get.call(globalThis);
+      else if (descriptor.value === undefined && name !== 'undefined') failures.push(name);
+    } catch (error) {
+      failures.push(`${name}: ${error}`);
+    }
+  }
+  const define = replaced[1][2].value;
+  for (const [object, name, descriptor] of replaced) define(object, name, descriptor);
+  const after = shape();
+  const changes = [0, 1].flatMap(index => [
+    ...before[index].filter(name => !after[index].includes(name)).map(name => `-${name}`),
+    ...after[index].filter(name => !before[index].includes(name)).map(name => `+${name}`),
+  ]);
+  return { failures, changes };
+}
+";
+
+const USE: &str = r"
+async function use() {
+  const text = stream => new Response(stream).text();
+  const packed = new Blob(['packed']).stream().pipeThrough(new CompressionStream('gzip'));
+  const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(3));
+  const opened = indexedDB.open('deferred');
+  const database = await new Promise((resolve, reject) => {
+    opened.onsuccess = () => resolve(opened.result);
+    opened.onerror = () => reject(opened.error);
+  });
+  const url = new URLPattern({ pathname: '/:name' }).exec('https://example.test/value');
+  const request = new XMLHttpRequest();
+  return [
+    await text(packed.pipeThrough(new DecompressionStream('gzip'))),
+    digest.byteLength,
+    database.name,
+    url.pathname.groups.name,
+    request instanceof EventTarget && request.readyState,
+    WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+    WebSocket.CONNECTING,
+  ];
+}
+";
+
+fn blank_page() -> (Fixture, cdp::Client, String) {
+    let (listener, address) = server();
+    TestServer::serve_on(
+        listener,
+        vec![("/", ok("text/html", b"<!doctype html><body>page"))],
+    );
+    open_page(
+        "tinybrowser-deferred-globals",
+        &format!("http://localhost:{}/", address.port()),
+    )
+}
+
+fn used() -> Value {
+    json!(["packed", 32, "deferred", "value", 0, true, 0])
+}
+
+#[test]
+fn a_window_defines_the_same_globals_after_their_first_use() {
+    let (_fixture, mut client, session) = blank_page();
+    let script = format!("{INSPECT}{USE}(async () => [inspect(), await use()])()");
+    assert_eq!(
+        evaluate(&mut client, &session, &script),
+        json!([{"failures": [], "changes": []}, used()])
+    );
+}
+
+#[test]
+fn a_worker_defines_the_same_globals_after_their_first_use() {
+    let (_fixture, mut client, session) = blank_page();
+    let worker = format!(
+        "{INSPECT}{USE}(async () => postMessage([inspect(), await use()]))().catch(error => postMessage(String(error)));"
+    );
+    let script = format!(
+        "new Promise(resolve => {{
+          const worker = new Worker(URL.createObjectURL(new Blob([{worker:?}])));
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = event => resolve(event.message);
+        }})"
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, &script),
+        json!([{"failures": [], "changes": []}, used()])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
+#[test]
+fn event_handler_attributes_work_before_anything_else_touches_them() {
+    let (_fixture, mut client, session) = blank_page();
+    let script = r"(() => {
+      const listed = Object.keys(HTMLElement.prototype).includes('onclick') && 'onclick' in window;
+      const calls = [];
+      document.body.onclick = () => calls.push('body');
+      window.onclick = () => calls.push('window');
+      document.onclick = () => calls.push('document');
+      document.body.click();
+      const { get, set, enumerable } =
+        Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onclick');
+      return [listed, calls, typeof get, typeof set, enumerable, document.body.onfocus];
+    })()";
+    let expected = json!([
+        true,
+        ["body", "document", "window"],
+        "function",
+        "function",
+        true,
+        null
+    ]);
+    assert_eq!(evaluate(&mut client, &session, script), expected);
+
+    let tree = client
+        .call("Page.getFrameTree", &json!({}), Some(&session))
+        .expect("frame tree");
+    let world = client
+        .call(
+            "Page.createIsolatedWorld",
+            &json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": "utility"}),
+            Some(&session),
+        )
+        .expect("isolated world");
+    let isolated = client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "contextId": world["executionContextId"],
+                "expression": script,
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("evaluate in the isolated world");
+    assert_eq!(isolated["result"]["value"], expected, "{isolated}");
+}

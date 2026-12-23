@@ -1,10 +1,12 @@
-import { __tbIDLDictionary, __tbIDLString, __tbIDLUSVString } from '../bindings.js';
+import {
+  __tbDefineEnumerableMembers, __tbDefineInterface, __tbIDLDictionary, __tbIDLString,
+  __tbIDLUSVString,
+} from '../bindings.js';
 import {
   Boolean, Symbol, TypeError, __tbApply, __tbArray, __tbAsciiLower, __tbDefineProperty,
   __tbGetOwnPropertyNames, __tbGetPrototypeOf, __tbIsArray, __tbObjectCreate, __tbPrivateSet,
   __tbSetConstructor,
 } from '../primordials.js';
-import { __tbInstallStreamGlobal } from './streams.js';
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#the-elementinternals-interface
 {
@@ -220,14 +222,14 @@ import { __tbInstallStreamGlobal } from './streams.js';
     });
   }
 
-  for (const [name, constructor] of [
-    ['CustomStateSet', CustomStateSet], ['ElementInternals', ElementInternals],
-  ]) {
-    __tbInstallStreamGlobal(name, constructor);
+  for (const constructor of [CustomStateSet, ElementInternals]) {
+    __tbDefineEnumerableMembers(constructor.prototype);
     __tbDefineProperty(constructor.prototype, Symbol.toStringTag, {
-      value: name, configurable: true,
+      value: constructor.name, configurable: true,
     });
   }
+  __tbDefineInterface('CustomStateSet', CustomStateSet);
+  __tbDefineInterface('ElementInternals', ElementInternals);
   // https://webidl.spec.whatwg.org/#js-setlike
   for (const name of ['keys', Symbol.iterator]) {
     __tbDefineProperty(CustomStateSet.prototype, name, {

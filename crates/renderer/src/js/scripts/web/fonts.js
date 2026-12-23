@@ -759,9 +759,10 @@ __tbFontSetOnEvent('onloadingdone');
 __tbFontSetOnEvent('onloadingerror');
 
 if (globalThis.Document !== undefined) {
+  // https://drafts.csswg.org/css-font-loading/#font-source
   Object.defineProperty(globalThis.Document.prototype, 'fonts', {
     configurable: true,
-    enumerable: false,
+    enumerable: true,
     get() {
       return __tbFontFaceSet;
     },

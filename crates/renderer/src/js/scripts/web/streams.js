@@ -1,9 +1,13 @@
-import { __tbBrand, __tbIDLString, __tbIDLUnsignedLongLong } from '../bindings.js';
+import {
+  __tbBrand, __tbDefineEnumerableMembers, __tbDefineInterface, __tbIDLString,
+  __tbIDLUnsignedLongLong,
+} from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Number, Object, Promise, RangeError, Symbol, TypeError, Uint8Array,
-  __tbApply, __tbArray, __tbDefineProperty, __tbGetOwnPropertyDescriptor, __tbGetOwnPropertyNames,
+  __tbApply, __tbArray, __tbDefineProperty, __tbGetOwnPropertyDescriptor, __tbGetPrototypeOf,
   __tbIsArray, __tbIsArrayBufferView, __tbObjectCreate, __tbUint8Array,
 } from '../primordials.js';
+import { __tbReadableData } from './stream_data.js';
 
 // https://streams.spec.whatwg.org/#queue-with-sizes
 const __tbEnqueueWithSize = (queue, sizes, chunk, size) => {
@@ -154,7 +158,6 @@ export const __tbStreamFromPort = port => {
   return stream;
 };
 
-const __tbReadableData = host.slots('tinybrowser.readablestream.data');
 const __tbReadableReaderData = host.slots('tinybrowser.readablestream.reader.data');
 const __tbReadableControllerData = host.slots('tinybrowser.readablestream.controller.data');
 const __tbByteControllerData = host.slots('tinybrowser.bytestream.controller.data');
@@ -182,23 +185,6 @@ const __tbByteControllerStream = value => {
 const __tbWritableControllerStream = value => {
   const info = __tbBrand(value, __tbWritableControllerData);
   return info.stream;
-};
-const __tbDefineEnumerableMembers = prototype => {
-  const names = __tbGetOwnPropertyNames(prototype);
-  for (let index = 0; index < names.length; index++) {
-    const name = names[index];
-    if (name === 'constructor') continue;
-    const descriptor = __tbGetOwnPropertyDescriptor(prototype, name);
-    descriptor.enumerable = true;
-    __tbDefineProperty(prototype, name, descriptor);
-  }
-};
-export const __tbInstallStreamGlobal = (name, constructor) => {
-  // https://webidl.spec.whatwg.org/#es-interfaces
-  __tbDefineEnumerableMembers(constructor.prototype);
-  __tbDefineProperty(globalThis, name, {
-    __proto__: null, value: constructor, writable: true, enumerable: false, configurable: true,
-  });
 };
 const __tbSetFunctionLength = (functionObject, length) => {
   __tbDefineProperty(functionObject, 'length', { __proto__: null, value: length, configurable: true });
@@ -1143,16 +1129,22 @@ export class ReadableStream {
     return this.values(options);
   }
 }
-__tbInstallStreamGlobal('ReadableStream', ReadableStream);
-__tbInstallStreamGlobal('ReadableStreamDefaultReader', ReadableStreamDefaultReader);
-__tbInstallStreamGlobal('ReadableStreamBYOBReader', ReadableStreamBYOBReader);
-__tbInstallStreamGlobal('ReadableStreamDefaultController', ReadableStreamDefaultController);
-__tbInstallStreamGlobal('ReadableByteStreamController', ReadableByteStreamController);
-__tbInstallStreamGlobal('ReadableStreamBYOBRequest', ReadableStreamBYOBRequest);
+__tbDefineEnumerableMembers(ReadableStream.prototype);
+__tbDefineInterface('ReadableStream', ReadableStream);
+__tbDefineEnumerableMembers(ReadableStreamDefaultReader.prototype);
+__tbDefineInterface('ReadableStreamDefaultReader', ReadableStreamDefaultReader);
+__tbDefineEnumerableMembers(ReadableStreamBYOBReader.prototype);
+__tbDefineInterface('ReadableStreamBYOBReader', ReadableStreamBYOBReader);
+__tbDefineEnumerableMembers(ReadableStreamDefaultController.prototype);
+__tbDefineInterface('ReadableStreamDefaultController', ReadableStreamDefaultController);
+__tbDefineEnumerableMembers(ReadableByteStreamController.prototype);
+__tbDefineInterface('ReadableByteStreamController', ReadableByteStreamController);
+__tbDefineEnumerableMembers(ReadableStreamBYOBRequest.prototype);
+__tbDefineInterface('ReadableStreamBYOBRequest', ReadableStreamBYOBRequest);
 
 const __tbReadableAsyncIteratorPrototype = __tbObjectCreate(
   // https://tc39.es/ecma262/#sec-asynciteratorprototype
-  Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype)),
+  __tbGetPrototypeOf(__tbGetPrototypeOf((async function* () {}).prototype)),
 );
 const __tbAsyncIteratorInfo = value => {
   const info = __tbBrand(value, __tbReadableAsyncIteratorData);
@@ -1232,12 +1224,12 @@ __tbDefineProperty(__tbReadableAsyncIteratorPrototype, 'next', {
 __tbDefineProperty(__tbReadableAsyncIteratorPrototype, 'return', {
   __proto__: null, value: __tbAsyncIteratorReturnMethod, writable: true, enumerable: true, configurable: true,
 });
-Object.defineProperty(ReadableStream.prototype, Symbol.toStringTag, { value: 'ReadableStream', writable: false, enumerable: false, configurable: true });
-Object.defineProperty(ReadableStreamDefaultReader.prototype, Symbol.toStringTag, { value: 'ReadableStreamDefaultReader', writable: false, enumerable: false, configurable: true });
-Object.defineProperty(ReadableStreamBYOBReader.prototype, Symbol.toStringTag, { value: 'ReadableStreamBYOBReader', writable: false, enumerable: false, configurable: true });
-Object.defineProperty(ReadableStreamDefaultController.prototype, Symbol.toStringTag, { value: 'ReadableStreamDefaultController', writable: false, enumerable: false, configurable: true });
-Object.defineProperty(ReadableByteStreamController.prototype, Symbol.toStringTag, { value: 'ReadableByteStreamController', writable: false, enumerable: false, configurable: true });
-Object.defineProperty(ReadableStreamBYOBRequest.prototype, Symbol.toStringTag, { value: 'ReadableStreamBYOBRequest', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(ReadableStream.prototype, Symbol.toStringTag, { __proto__: null, value: 'ReadableStream', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(ReadableStreamDefaultReader.prototype, Symbol.toStringTag, { __proto__: null, value: 'ReadableStreamDefaultReader', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(ReadableStreamBYOBReader.prototype, Symbol.toStringTag, { __proto__: null, value: 'ReadableStreamBYOBReader', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(ReadableStreamDefaultController.prototype, Symbol.toStringTag, { __proto__: null, value: 'ReadableStreamDefaultController', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(ReadableByteStreamController.prototype, Symbol.toStringTag, { __proto__: null, value: 'ReadableByteStreamController', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(ReadableStreamBYOBRequest.prototype, Symbol.toStringTag, { __proto__: null, value: 'ReadableStreamBYOBRequest', writable: false, enumerable: false, configurable: true });
 __tbSetFunctionLength(ReadableStream, 0);
 {
   const descriptor = __tbGetOwnPropertyDescriptor(ReadableStream, 'from');
@@ -1975,12 +1967,15 @@ class WritableStream {
     return __tbWritableClose(data);
   }
 }
-__tbInstallStreamGlobal('WritableStream', WritableStream);
-__tbInstallStreamGlobal('WritableStreamDefaultWriter', WritableStreamDefaultWriter);
-__tbInstallStreamGlobal('WritableStreamDefaultController', WritableStreamDefaultController);
-Object.defineProperty(WritableStream.prototype, Symbol.toStringTag, { value: 'WritableStream', writable: false, enumerable: false, configurable: true });
-Object.defineProperty(WritableStreamDefaultWriter.prototype, Symbol.toStringTag, { value: 'WritableStreamDefaultWriter', writable: false, enumerable: false, configurable: true });
-Object.defineProperty(WritableStreamDefaultController.prototype, Symbol.toStringTag, { value: 'WritableStreamDefaultController', writable: false, enumerable: false, configurable: true });
+__tbDefineEnumerableMembers(WritableStream.prototype);
+__tbDefineInterface('WritableStream', WritableStream);
+__tbDefineEnumerableMembers(WritableStreamDefaultWriter.prototype);
+__tbDefineInterface('WritableStreamDefaultWriter', WritableStreamDefaultWriter);
+__tbDefineEnumerableMembers(WritableStreamDefaultController.prototype);
+__tbDefineInterface('WritableStreamDefaultController', WritableStreamDefaultController);
+__tbDefineProperty(WritableStream.prototype, Symbol.toStringTag, { __proto__: null, value: 'WritableStream', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(WritableStreamDefaultWriter.prototype, Symbol.toStringTag, { __proto__: null, value: 'WritableStreamDefaultWriter', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(WritableStreamDefaultController.prototype, Symbol.toStringTag, { __proto__: null, value: 'WritableStreamDefaultController', writable: false, enumerable: false, configurable: true });
 __tbSetFunctionLength(WritableStream, 0);
 __tbSetFunctionLength(WritableStream.prototype.abort, 0);
 __tbSetFunctionLength(WritableStreamDefaultWriter.prototype.abort, 0);
@@ -2029,10 +2024,12 @@ class CountQueuingStrategy {
     return __tbCountQueuingStrategySizeFunction;
   }
 }
-__tbInstallStreamGlobal('ByteLengthQueuingStrategy', ByteLengthQueuingStrategy);
-__tbInstallStreamGlobal('CountQueuingStrategy', CountQueuingStrategy);
-Object.defineProperty(ByteLengthQueuingStrategy.prototype, Symbol.toStringTag, { value: 'ByteLengthQueuingStrategy', writable: false, enumerable: false, configurable: true });
-Object.defineProperty(CountQueuingStrategy.prototype, Symbol.toStringTag, { value: 'CountQueuingStrategy', writable: false, enumerable: false, configurable: true });
+__tbDefineEnumerableMembers(ByteLengthQueuingStrategy.prototype);
+__tbDefineInterface('ByteLengthQueuingStrategy', ByteLengthQueuingStrategy);
+__tbDefineEnumerableMembers(CountQueuingStrategy.prototype);
+__tbDefineInterface('CountQueuingStrategy', CountQueuingStrategy);
+__tbDefineProperty(ByteLengthQueuingStrategy.prototype, Symbol.toStringTag, { __proto__: null, value: 'ByteLengthQueuingStrategy', writable: false, enumerable: false, configurable: true });
+__tbDefineProperty(CountQueuingStrategy.prototype, Symbol.toStringTag, { __proto__: null, value: 'CountQueuingStrategy', writable: false, enumerable: false, configurable: true });
 
 const __tbTransformFinish = (data, run) => {
   if (data.finishPromise !== undefined) return null;
@@ -2128,8 +2125,9 @@ class TransformStreamDefaultController {
     __tbTransformErrorWritableAndUnblockWrite(data, new TypeError('The stream has been terminated'));
   }
 };
-__tbInstallStreamGlobal('TransformStreamDefaultController', TransformStreamDefaultController);
-Object.defineProperty(TransformStreamDefaultController.prototype, Symbol.toStringTag, { value: 'TransformStreamDefaultController', writable: false, enumerable: false, configurable: true });
+__tbDefineEnumerableMembers(TransformStreamDefaultController.prototype);
+__tbDefineInterface('TransformStreamDefaultController', TransformStreamDefaultController);
+__tbDefineProperty(TransformStreamDefaultController.prototype, Symbol.toStringTag, { __proto__: null, value: 'TransformStreamDefaultController', writable: false, enumerable: false, configurable: true });
 const __tbTransformControllerPrototype = TransformStreamDefaultController.prototype;
 
 export class TransformStream {
@@ -2267,8 +2265,9 @@ export class TransformStream {
   get readable() { return __tbTransformBrand(this).readable; }
   get writable() { return __tbTransformBrand(this).writable; }
 }
-__tbInstallStreamGlobal('TransformStream', TransformStream);
-Object.defineProperty(TransformStream.prototype, Symbol.toStringTag, { value: 'TransformStream', writable: false, enumerable: false, configurable: true });
+__tbDefineEnumerableMembers(TransformStream.prototype);
+__tbDefineInterface('TransformStream', TransformStream);
+__tbDefineProperty(TransformStream.prototype, Symbol.toStringTag, { __proto__: null, value: 'TransformStream', writable: false, enumerable: false, configurable: true });
 __tbSetFunctionLength(TransformStream, 0);
 __tbSetFunctionLength(TransformStreamDefaultController.prototype.enqueue, 0);
 __tbSetFunctionLength(TransformStreamDefaultController.prototype.error, 0);
