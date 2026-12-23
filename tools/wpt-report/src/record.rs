@@ -1121,6 +1121,13 @@ fn sort_dedup_failures(failures: &mut Vec<Failure>) {
     failures.dedup_by(|left, right| left.test == right.test && left.subtest == right.subtest);
 }
 
+fn with_flaky(failures: &[Failure], flaky: Vec<Failure>) -> Vec<Failure> {
+    let mut all = failures.to_vec();
+    all.extend(flaky);
+    sort_dedup_failures(&mut all);
+    all
+}
+
 fn sort_history(history: &mut [HistoryRun]) {
     history.sort_by(|left, right| left.date.cmp(&right.date));
 }
@@ -1386,9 +1393,6 @@ pub fn publish(
         flaky,
     };
 
-    let mut run_failures = current_failures.clone();
-    run_failures.extend(record_flaky);
-    sort_dedup_failures(&mut run_failures);
     record_history_run(
         &mut history,
         HistoryRun {
@@ -1398,7 +1402,7 @@ pub fn publish(
             date: date.clone(),
             measured,
             passes,
-            failures: run_failures,
+            failures: with_flaky(&current_failures, record_flaky),
         },
     );
     index.retain(|item| item.sha != record.product_revision);
