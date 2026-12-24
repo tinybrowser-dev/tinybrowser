@@ -816,6 +816,10 @@ impl http_body::Body for BodyDeadline {
         }
         Poll::Ready(frame)
     }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
 }
 
 pub(crate) async fn within<T>(

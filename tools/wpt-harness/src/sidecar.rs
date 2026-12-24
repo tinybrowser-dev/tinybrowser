@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body::Frame;
 use http_body_util::BodyExt as _;
-use net::{NetError, RequestBody, TransportError, WireBody, WireRequest};
+use net::{NetError, RequestBody, SocketSlot, TransportError, WireBody, WireRequest};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
@@ -15,7 +15,7 @@ const SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
 
 const BODY_CHUNK_BYTES: usize = 64 * 1024;
 
-const H2_PORT: u16 = 9000;
+pub const H2_PORT: u16 = 9000;
 
 const QUEUED_BODY_CHUNKS: usize = 4;
 
@@ -31,7 +31,10 @@ pub struct SidecarResponse {
 }
 
 // https://fetch.spec.whatwg.org/#concept-body-stream
-struct SidecarBody(mpsc::Receiver<Result<Bytes, NetError>>);
+struct SidecarBody {
+    chunks: mpsc::Receiver<Result<Bytes, NetError>>,
+    slot: Option<SocketSlot>,
+}
 
 impl http_body::Body for SidecarBody {
     type Data = Bytes;
@@ -41,9 +44,11 @@ impl http_body::Body for SidecarBody {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, NetError>>> {
-        self.0
-            .poll_recv(context)
-            .map(|chunk| chunk.map(|chunk| chunk.map(Frame::data)))
+        let chunk = std::task::ready!(self.chunks.poll_recv(context));
+        if !matches!(chunk, Some(Ok(_))) {
+            self.slot = None;
+        }
+        Poll::Ready(chunk.map(|chunk| chunk.map(Frame::data)))
     }
 }
 
@@ -127,20 +132,29 @@ impl Sidecar {
         &self,
         request: WireRequest,
         request_body: Option<Bytes>,
+        slot: Option<SocketSlot>,
     ) -> Result<SidecarResponse, NetError> {
         let sidecar = *self;
         let (head, received) = oneshot::channel();
-        let (sender, body) = mpsc::channel(QUEUED_BODY_CHUNKS);
+        let (sender, chunks) = mpsc::channel(QUEUED_BODY_CHUNKS);
         let _thread = tokio::task::spawn_blocking(move || {
             sidecar.exchange_blocking(&request, request_body.as_ref(), head, &sender);
         });
         let head = received
             .await
             .map_err(|error| transport(&format!("sidecar thread: {error}")))??;
+        let body = match head.framing {
+            BodyFraming::Empty | BodyFraming::Length(0) => http_body_util::Empty::new()
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+            BodyFraming::Chunked | BodyFraming::Length(_) | BodyFraming::UntilClose => {
+                SidecarBody { chunks, slot }.boxed_unsync()
+            }
+        };
         Ok(SidecarResponse {
             status: head.status,
             headers: head.headers,
-            body: SidecarBody(body).boxed_unsync(),
+            body,
         })
     }
 }

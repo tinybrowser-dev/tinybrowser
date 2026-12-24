@@ -13,18 +13,24 @@ const WEB_SOCKETS: usize = 256;
 
 const IDLE_HOSTS: usize = 1024;
 
-pub(crate) struct SocketLimit {
+pub struct SocketLimit {
     per_host: usize,
     total: Arc<Semaphore>,
     hosts: SyncMutex<HashMap<String, Arc<Semaphore>>>,
 }
 
-pub(crate) struct SocketSlot {
+pub struct SocketSlot {
     _host: OwnedSemaphorePermit,
     _total: OwnedSemaphorePermit,
 }
 
 impl SocketLimit {
+    // https://www.rfc-editor.org/rfc/rfc9112#section-9.4 — for a transport that opens its own HTTP/1.1 connections.
+    #[must_use]
+    pub fn http1() -> Self {
+        Self::new(HTTP_SOCKETS_PER_HOST, HTTP_SOCKETS)
+    }
+
     fn new(per_host: usize, total: usize) -> Self {
         Self {
             per_host,
@@ -47,7 +53,7 @@ impl SocketLimit {
     }
 
     // https://www.rfc-editor.org/rfc/rfc9112#section-9.4 — the host slot comes first, so a request that waits for its host never keeps another host from the total.
-    pub(crate) async fn acquire(&self, key: &str) -> SocketSlot {
+    pub async fn acquire(&self, key: &str) -> SocketSlot {
         let host = self.host(key).acquire_owned().await;
         let total = Arc::clone(&self.total).acquire_owned().await;
         SocketSlot {
@@ -66,7 +72,7 @@ pub(crate) struct SocketLimits {
 impl SocketLimits {
     pub(crate) fn new() -> Self {
         Self {
-            direct: SocketLimit::new(HTTP_SOCKETS_PER_HOST, HTTP_SOCKETS),
+            direct: SocketLimit::http1(),
             proxied: SocketLimit::new(HTTP_SOCKETS_PER_HOST, HTTP_SOCKETS_PER_PROXY),
             websocket: SocketLimit::new(WEB_SOCKETS_PER_HOST, WEB_SOCKETS),
         }

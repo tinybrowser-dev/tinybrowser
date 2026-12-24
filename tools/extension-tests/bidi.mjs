@@ -1,3 +1,5 @@
+import { inOwnTask } from "../lib/test-runner.mjs";
+
 export class BidiConnection {
   #socket;
   #nextId = 1;
@@ -10,16 +12,16 @@ export class BidiConnection {
     this.#socket = socket;
     this.#timeoutMs = timeoutMs;
     this.closed = new Promise((resolve) => {
-      socket.addEventListener("close", () => {
+      socket.addEventListener("close", inOwnTask(() => {
         for (const { reject, timer } of this.#pending.values()) {
           clearTimeout(timer);
           reject(new Error("the BiDi connection closed"));
         }
         this.#pending.clear();
         resolve();
-      });
+      }));
     });
-    socket.addEventListener("message", (message) => {
+    socket.addEventListener("message", inOwnTask((message) => {
       let parsed;
       try {
         parsed = JSON.parse(message.data);
@@ -39,7 +41,7 @@ export class BidiConnection {
         return;
       }
       for (const listener of this.#listeners) listener(parsed);
-    });
+    }));
   }
 
   static async connect(origin, timeoutMs) {

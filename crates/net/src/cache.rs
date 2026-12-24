@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime};
 use bytes::Bytes;
 use cookies::Site;
 use http::header::{self, HeaderName, HeaderValue};
-use http_body::Frame;
+use http_body::{Body as _, Frame};
 use http_body_util::BodyExt as _;
 use rt::{Clock, SyncMutex};
 use url::Url;
@@ -683,6 +683,13 @@ impl HttpCache {
         if matches!(response.status, 301 | 302 | 303 | 307 | 308)
             && response.headers.get("location").is_some()
         {
+            if let Some((key, head)) = storable {
+                self.insert(key, head, Bytes::new());
+            }
+            return Received::passed(response);
+        }
+        // https://www.rfc-editor.org/rfc/rfc9111#section-3.3 — a response without content is complete with its header section.
+        if prefix.is_none() && response.body.is_end_stream() {
             if let Some((key, head)) = storable {
                 self.insert(key, head, Bytes::new());
             }

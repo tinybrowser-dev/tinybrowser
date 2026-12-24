@@ -1718,7 +1718,7 @@ impl Engine {
     #[must_use]
     pub fn schedule_state(&self) -> crate::ScheduleState {
         let now = self.runtime.now();
-        let pending_dials = self.has_pending_dials();
+        let pending_dials = self.pending_dials();
         let active_workers = self.has_active_workers();
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a page turn reports only the task and worker work it can run now, so a continuously animating page does not look like a busy task queue.
         let next_task_nanos = if self.has_ready_task_work() {
@@ -2169,13 +2169,18 @@ impl Engine {
     }
 
     #[must_use]
-    pub fn has_pending_dials(&self) -> bool {
-        self.frames.values().any(Document::has_pending_dials)
-            || self.runtime.shared.has_keepalive_fetches()
-            || self
-                .runtime
-                .worker_dir
-                .with_workers(|workers| workers.values().any(WorkerHandle::has_pending_dials))
+    pub fn pending_dials(&self) -> usize {
+        self.frames
+            .values()
+            .map(Document::pending_dials)
+            .sum::<usize>()
+            + self.runtime.shared.keepalive_fetches()
+            + self.runtime.worker_dir.with_workers(|workers| {
+                workers
+                    .values()
+                    .map(WorkerHandle::pending_dials)
+                    .sum::<usize>()
+            })
     }
 
     #[must_use]

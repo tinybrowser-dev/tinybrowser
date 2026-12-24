@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use browser::{
     Browser, BrowserConfig, BrowserError, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile,
@@ -13,6 +14,7 @@ use renderer::{FrameId, RemoteValue};
 use serde_json::Value;
 use url::Url;
 
+use crate::manual_clock::ManualClock;
 use crate::services::{self, FrameTransport, Origin};
 use crate::sidecar::Sidecar;
 pub use wpt_report::Subtest;
@@ -35,6 +37,9 @@ impl Budgets {
         }
     }
 }
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — the most renderers the command-line browser allows, so a test that opens many `noopener` windows runs as it does there.
+const RENDERER_LIMIT: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
 const POLL: &str =
     "String(globalThis.__tinybrowser_result === undefined ? '' : globalThis.__tinybrowser_result)";
@@ -75,55 +80,6 @@ struct Engine {
     local: tokio::task::LocalSet,
     browser: Browser,
     manual: Option<Arc<ManualClock>>,
-}
-
-// https://w3c.github.io/hr-time/#dfn-monotonic-clock
-struct ManualClock {
-    wall_base: SystemTime,
-    monotonic_base: Instant,
-    offset_nanos: std::sync::atomic::AtomicU64,
-}
-
-impl Default for ManualClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ManualClock {
-    fn new() -> Self {
-        Self {
-            wall_base: SystemTime::now(),
-            monotonic_base: Instant::now(),
-            offset_nanos: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    fn advance(&self, duration: Duration) {
-        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        self.offset_nanos
-            .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn elapsed(&self) -> Duration {
-        // https://w3c.github.io/hr-time/#dfn-monotonic-clock — between virtual jumps the clock advances with real time, so performance.now and Date keep moving during a turn.
-        self.monotonic_base.elapsed()
-            + Duration::from_nanos(self.offset_nanos.load(std::sync::atomic::Ordering::Relaxed))
-    }
-}
-
-impl rt::ClockSource for ManualClock {
-    fn wall(&self) -> SystemTime {
-        self.wall_base + self.elapsed()
-    }
-
-    fn monotonic(&self) -> Instant {
-        self.monotonic_base + self.elapsed()
-    }
-
-    fn is_manual(&self) -> bool {
-        true
-    }
 }
 
 impl Session {
@@ -195,7 +151,7 @@ impl Session {
         });
         let origin = Arc::new(Origin::new(self.root.clone(), self.content_types.clone()));
         let transport: Arc<dyn net::Transport> =
-            Arc::new(FrameTransport::new(origin, self.sidecar));
+            Arc::new(FrameTransport::new(origin, self.sidecar, manual.clone()));
         let factory: TransportFactory = Arc::new(move || Arc::clone(&transport));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -221,7 +177,8 @@ impl Session {
                     carrier: Arc::new(
                         EmbeddedCarrier::new()
                             .with_turn_budget(turn_budget)
-                            .with_expose_gc(true),
+                            .with_expose_gc(true)
+                            .with_renderer_limit(RENDERER_LIMIT),
                     ),
                     permission_request: None,
                     extension_test: false,
@@ -275,6 +232,9 @@ impl Engine {
             browser,
             manual,
         } = self;
+        if let Some(clock) = manual {
+            clock.start_test();
+        }
         let _entered = local.enter();
         runtime.block_on(local.run_until(async move {
             let handle = browser.handle().clone();
@@ -456,12 +416,12 @@ async fn context_schedule(tab: &TabHandle, run: &Run) -> Result<renderer::Schedu
             continue;
         };
         if other.has_pending_navigation() {
-            schedule.pending_dials = true;
+            schedule.pending_dials += 1;
             continue;
         }
         match tokio::time::timeout(IDLE_POLL, other.schedule_state()).await {
             Ok(Ok(other_schedule)) => {
-                schedule.pending_dials |= other_schedule.pending_dials;
+                schedule.pending_dials += other_schedule.pending_dials;
                 schedule.pending_images |= other_schedule.pending_images;
                 schedule.active_workers |= other_schedule.active_workers;
                 schedule.next_task_nanos =
@@ -471,7 +431,7 @@ async fn context_schedule(tab: &TabHandle, run: &Run) -> Result<renderer::Schedu
             }
             Ok(Err(_)) => {}
             Err(_) => {
-                schedule.pending_dials = true;
+                schedule.active_workers = true;
             }
         }
     }
@@ -479,7 +439,7 @@ async fn context_schedule(tab: &TabHandle, run: &Run) -> Result<renderer::Schedu
         .browser
         .service_worker_schedule_state(&run.context)
         .await;
-    schedule.pending_dials |= sw.pending_dials;
+    schedule.pending_dials += sw.pending_dials;
     schedule.pending_images |= sw.pending_images;
     schedule.active_workers |= sw.active_workers;
     schedule.next_task_nanos = min_deadline(schedule.next_task_nanos, sw.next_task_nanos);
@@ -487,12 +447,30 @@ async fn context_schedule(tab: &TabHandle, run: &Run) -> Result<renderer::Schedu
     Ok(schedule)
 }
 
+const fn is_busy(schedule: renderer::ScheduleState) -> bool {
+    schedule.pending_dials > 0 || schedule.active_workers
+}
+
+// https://web-platform-tests.org/writing-tests/server-pipes.html#trickle — the paused clock moves only when every open request waits for a `trickle` delay; a request with bytes still to arrive runs in real time.
+async fn wait_while_busy(run: &Run, schedule: renderer::ScheduleState) -> Result<(), Failure> {
+    run.room()?;
+    let delay = run
+        .clock
+        .as_ref()
+        .filter(|_| !schedule.active_workers)
+        .and_then(|clock| clock.next_delay_nanos(schedule.pending_dials));
+    if let Some(delay) = delay {
+        let nanos = next_deadline_nanos(schedule).map_or(delay, |deadline| deadline.min(delay));
+        return advance_nanos(run, nanos).await;
+    }
+    tokio::time::sleep(IDLE_POLL).await;
+    Ok(())
+}
+
 async fn idle(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
     let schedule = context_schedule(tab, run).await?;
-    if schedule.pending_dials || schedule.active_workers {
-        run.room()?;
-        tokio::time::sleep(IDLE_POLL).await;
-        return Ok(());
+    if is_busy(schedule) {
+        return wait_while_busy(run, schedule).await;
     }
     if let Some(nanos) = next_deadline_nanos(schedule) {
         return advance_nanos(run, nanos).await;
@@ -573,9 +551,8 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
     let mut settled = false;
     loop {
         let schedule = context_schedule(tab, run).await?;
-        if schedule.pending_dials || schedule.active_workers {
-            run.room()?;
-            tokio::time::sleep(IDLE_POLL).await;
+        if is_busy(schedule) {
+            wait_while_busy(run, schedule).await?;
             continue;
         }
         if schedule.next_task_nanos == Some(0) {
@@ -722,9 +699,8 @@ async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<
     let mut frames_left = SCREENSHOT_FRAMES;
     loop {
         let schedule = context_schedule(tab, run).await?;
-        if schedule.pending_dials || schedule.active_workers {
-            run.room()?;
-            tokio::time::sleep(IDLE_POLL).await;
+        if is_busy(schedule) {
+            wait_while_busy(run, schedule).await?;
             continue;
         }
         if fire_test_rendered && !rendered {
