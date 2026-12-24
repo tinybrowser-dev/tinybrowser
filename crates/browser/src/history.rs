@@ -1,12 +1,15 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 pub use renderer::EntryId;
 use renderer::HistorySnapshot as RendererHistorySnapshot;
-use renderer::{FrameId, HistoryHandling, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES};
+use renderer::{
+    FrameId, HistoryHandling, JointHistory, JointHistorySnapshot, MAX_HISTORY_STATE_BYTES,
+    MAX_HISTORY_URL_BYTES,
+};
 use url::Url;
 
 use crate::navigable::NavigableUrl;
@@ -213,6 +216,8 @@ pub(crate) struct SessionHistory {
     names: HashMap<u64, renderer::ContextName>,
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     initial_document: Option<u64>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
+    renderer_revision: u64,
 }
 
 impl SessionHistory {
@@ -227,6 +232,7 @@ impl SessionHistory {
             next_entry: 1,
             names: name.map_or_default(|name| HashMap::from([(0, name)])),
             initial_document: Some(0),
+            renderer_revision: 0,
         };
         history.entries.push(Entry {
             id: EntryId::new(0),
@@ -245,46 +251,75 @@ impl SessionHistory {
         std::mem::take(&mut self.evicted)
     }
 
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index
-    pub(crate) fn renderer_snapshot_for(&self, frame: FrameId) -> Option<RendererHistorySnapshot> {
-        self.frames.get(&frame)?;
-        Some(self.build_snapshot(self.active_entry(frame), None))
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
+    pub(crate) fn acknowledge(&mut self, renderer_revision: u64) {
+        self.renderer_revision = renderer_revision;
     }
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    pub(crate) fn joint_snapshot(&self) -> JointHistorySnapshot {
+        self.joint_snapshot_at(self.current_step, self.frames.keys().copied())
+    }
+
+    fn joint_snapshot_at(
+        &self,
+        current_step: u64,
+        frames: impl Iterator<Item = FrameId>,
+    ) -> JointHistorySnapshot {
+        let frames: BTreeMap<FrameId, Vec<u64>> = frames
+            .map(|frame| {
+                let steps = self
+                    .frames
+                    .get(&frame)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| self.locate(*id).map(|entry| entry.step))
+                    .collect();
+                (frame, steps)
+            })
+            .collect();
+        JointHistorySnapshot {
+            revision: self.renderer_revision,
+            history: JointHistory {
+                current_step,
+                frames,
+            },
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    pub(crate) fn frame_states(&self) -> Vec<(FrameId, Option<String>)> {
+        self.frames
+            .keys()
+            .map(|frame| (*frame, self.state_of(self.active_entry(*frame))))
+            .collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-traverse-history-step
     pub(crate) fn renderer_snapshot_for_entry(
         &self,
         entry: EntryId,
+        target_step: u64,
     ) -> Option<RendererHistorySnapshot> {
-        let found = self.locate(entry)?;
-        let steps = self.used_steps();
-        let index = steps.iter().position(|step| *step == found.step)?;
-        Some(self.build_snapshot(Some(entry), Some((steps.len(), index))))
+        self.locate(entry)?;
+        Some(RendererHistorySnapshot {
+            joint: self.joint_snapshot_at(target_step, self.frames.keys().copied()),
+            state: self.state_of(Some(entry)),
+        })
     }
 
-    pub(crate) fn renderer_snapshot(&self) -> RendererHistorySnapshot {
-        self.build_snapshot(self.active_entry(FrameId::MAIN), None)
-    }
-
-    fn build_snapshot(
-        &self,
-        entry: Option<EntryId>,
-        joint: Option<(usize, usize)>,
-    ) -> RendererHistorySnapshot {
-        let (length, index) = joint.unwrap_or_else(|| {
-            let steps = self.used_steps();
-            (
-                steps.len(),
-                Self::used_step_index(&steps, self.current_step),
-            )
-        });
-        let located = entry.and_then(|id| self.locate(id));
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — a new top-level document has no child navigables yet.
+    pub(crate) fn mount_snapshot(&self) -> RendererHistorySnapshot {
         RendererHistorySnapshot {
-            length,
-            index,
-            state: located.and_then(|found| found.state.clone()),
+            joint: self.joint_snapshot_at(self.current_step, std::iter::once(FrameId::MAIN)),
+            state: self.state_of(self.active_entry(FrameId::MAIN)),
         }
+    }
+
+    fn state_of(&self, entry: Option<EntryId>) -> Option<String> {
+        entry
+            .and_then(|id| self.locate(id))
+            .and_then(|found| found.state.clone())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps

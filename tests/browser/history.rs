@@ -291,3 +291,79 @@ fn a_frame_that_lost_its_browsing_context_cannot_push_a_state() {
         "the shared history push/replace state steps refuse a document that is not fully active"
     );
 }
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+#[test]
+fn a_browser_snapshot_never_takes_back_a_newer_history_update() {
+    let (_server, mut client, session, _fixture) = joint_history_page();
+    wait_for_value(
+        &mut client,
+        &session,
+        "document.getElementById('f').contentWindow.__marker",
+        &serde_json::json!("one"),
+    );
+    evaluate(
+        &mut client,
+        &session,
+        "window.__stale = []; window.__done = false;\
+         for (let i = 1; i <= 100; i++) history.pushState(i, '');\
+         let samples = 0;\
+         const sample = () => {\
+             if (history.state !== 100 || history.length !== 101)\
+                 window.__stale.push([history.state, history.length].join(':'));\
+             if (++samples < 500) setTimeout(sample, 0); else window.__done = true;\
+         };\
+         sample();",
+    );
+    wait_for_value(&mut client, &session, "__done", &serde_json::json!(true));
+    assert_eq!(
+        evaluate(&mut client, &session, "__stale.slice(0, 5).join()"),
+        ""
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+// https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
+#[test]
+fn history_length_is_right_in_every_document_when_a_frame_load_fires() {
+    let (_server, mut client, session, _fixture) = joint_history_page();
+    wait_for_value(
+        &mut client,
+        &session,
+        "document.getElementById('f').contentWindow.__marker",
+        &serde_json::json!("one"),
+    );
+    evaluate(
+        &mut client,
+        &session,
+        "window.__seen = [];\
+         (async () => {\
+             for (let round = 0; round < 10; round++) {\
+                 const frame = document.createElement('iframe');\
+                 document.body.append(frame);\
+                 const load = url => new Promise(done => {\
+                     frame.onload = () => done([history.length, frame.contentWindow.history.length]);\
+                     frame.src = url;\
+                 });\
+                 const first = await load('/child1?' + round);\
+                 const second = await load('/child2?' + round);\
+                 frame.remove();\
+                 await new Promise(done => setTimeout(done, 0));\
+                 window.__seen.push([...first, ...second, history.length].join('/'));\
+             }\
+             window.__done = true;\
+         })();",
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "__done === true",
+        &serde_json::json!(true),
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "[...new Set(__seen)].join()"),
+        "1/1/2/2/1"
+    );
+}

@@ -288,6 +288,7 @@ impl Engine {
             task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
+            history: Rc::default(),
             worker_dir,
             font_ctx: group.fonts.font_context(),
             tab: Rc::new(Cell::new(None)),
@@ -372,6 +373,7 @@ impl Engine {
             task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
+            history: Rc::default(),
             worker_dir,
             font_ctx,
             tab: Rc::new(Cell::new(None)),
@@ -1239,6 +1241,20 @@ impl Engine {
         let pending = url
             .as_ref()
             .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+        {
+            let handling = if replace {
+                crate::protocol::HistoryHandling::Replace
+            } else {
+                crate::protocol::HistoryHandling::Push
+            };
+            let mut history = self.runtime.history.borrow_mut();
+            match &url {
+                Some(_) if pending => history.expect_commit(frame, handling),
+                Some(_) => history.navigate(frame, handling),
+                None => history.add_frame(frame),
+            }
+        }
         let entry_id = self.next_history_entry_id();
         if pending {
             self.pending_entries.insert(frame, (entry_id, entry));
@@ -1264,10 +1280,14 @@ impl Engine {
         self.pending_events.push((frame, event));
     }
 
-    fn set_frame_history(&mut self, frame: FrameId, history: &crate::protocol::HistorySnapshot) {
-        if let Some(document) = self.frames.get_mut(&frame) {
-            document.update_history_mirror(history);
-        }
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — a snapshot that misses a change this renderer made is stale, and the browser sends another after it sees the change.
+    fn adopt_joint_history(&mut self, snapshot: &crate::protocol::JointHistorySnapshot) -> bool {
+        let unpublished = self
+            .pending_events
+            .iter()
+            .any(|(_, event)| event.changes_history())
+            || self.frames.values().any(Document::has_unpublished_history);
+        !unpublished && self.runtime.history.borrow_mut().adopt(snapshot)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
@@ -1284,6 +1304,7 @@ impl Engine {
             return;
         }
         self.pending_entries.remove(&frame);
+        self.runtime.history.borrow_mut().cancel_commit(frame);
         if let Some(document) = self.frames.get_mut(&frame) {
             document.cancel_frame_navigation();
         }
@@ -1291,7 +1312,7 @@ impl Engine {
             let Some(document) = self.frames.get_mut(&frame) else {
                 return;
             };
-            let _ = document.traverse_history(url, history);
+            let _ = document.traverse_history(url, history.state.as_deref());
             return;
         }
         // https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag
@@ -1317,7 +1338,7 @@ impl Engine {
                 return;
             }
             if let Some(document) = self.frames.get_mut(&frame) {
-                let _ = document.traverse_history(url, history);
+                let _ = document.traverse_history(url, history.state.as_deref());
             }
             return;
         };
@@ -1329,7 +1350,7 @@ impl Engine {
                 .as_ref()
                 .and_then(|navigation| navigation.srcdoc.as_deref());
             document.restore_local_document(&state, srcdoc);
-            document.set_history(history);
+            document.set_history_state(history.state.clone());
             if let (Some(embedder), Some(container)) = (embedder, container) {
                 self.mark_frame_load_pending(container, embedder);
             }
@@ -1344,7 +1365,7 @@ impl Engine {
             navigation.cache = cache;
             self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
         } else if let Some(document) = self.frames.get_mut(&frame) {
-            document.set_history(history);
+            document.set_history_state(history.state.clone());
         }
     }
 
@@ -1372,6 +1393,12 @@ impl Engine {
         }
         self.remove_descendants(frame);
         self.release_frame_workers(frame);
+        if frame == FrameId::MAIN {
+            self.runtime
+                .history
+                .borrow_mut()
+                .mount(&mount.head.history.joint);
+        }
         self.frame_mut(frame)?.mount(mount);
         self.reconcile_frames();
         Ok(())
@@ -1401,12 +1428,15 @@ impl Engine {
         }
         self.remove_descendants(frame);
         self.release_frame_workers(frame);
+        if frame == FrameId::MAIN {
+            self.runtime.history.borrow_mut().mount(&head.history.joint);
+        }
         let document = self.frame_mut(frame)?;
         // https://w3c.github.io/hr-time/#dfn-time-origin
         if frame == FrameId::MAIN {
             document.begin_navigation();
         }
-        document.set_history(&head.history);
+        document.set_history_state(head.history.state.clone());
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
         document.set_document_referrer(head.referrer.clone());
         document.install_tab_state(tab);
@@ -1942,6 +1972,14 @@ impl Engine {
             }
             out.push((frame, event));
         }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the revision goes before the traversals, so the browser builds their snapshots knowing these changes.
+        if out.iter().any(|(_, event)| event.changes_history()) {
+            let revision = self.runtime.history.borrow_mut().publish();
+            out.push((
+                FrameId::MAIN,
+                RendererEvent::Browser(BrowserEvent::HistoryRevision { revision }),
+            ));
+        }
         out.extend(
             std::mem::take(&mut self.deferred_events)
                 .into_iter()
@@ -2203,13 +2241,9 @@ impl Engine {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
     ) -> Result<(), TabError> {
-        let document = self
-            .frames
-            .get_mut(&FrameId::MAIN)
-            .ok_or(TabError::UnknownFrame {
-                frame: FrameId::MAIN.get(),
-            })?;
-        document.traverse_history(url, history)
+        self.adopt_joint_history(&history.joint);
+        self.frame_mut(FrameId::MAIN)?
+            .traverse_history(url, history.state.as_deref())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
@@ -2225,8 +2259,19 @@ impl Engine {
         Ok(())
     }
 
-    pub fn set_history(&mut self, frame: FrameId, history: &crate::protocol::HistorySnapshot) {
-        self.set_frame_history(frame, history);
+    pub fn set_history(
+        &mut self,
+        snapshot: &crate::protocol::JointHistorySnapshot,
+        states: &[(FrameId, Option<String>)],
+    ) {
+        if !self.adopt_joint_history(snapshot) {
+            return;
+        }
+        for (frame, state) in states {
+            if let Some(document) = self.frames.get_mut(frame) {
+                document.update_history_state(state.clone());
+            }
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -2258,6 +2303,7 @@ impl Engine {
         if !self.frames.contains_key(&frame) {
             return Err(TabError::UnknownFrame { frame: frame.get() });
         }
+        self.adopt_joint_history(&history.joint);
         self.install_frame_history(frame, entry, url, history, same_document, reload);
         Ok(())
     }
@@ -2641,6 +2687,7 @@ impl Engine {
                     .forget_frame_world(self.runtime.engine_id, *frame);
                 self.drop_frame_document(*frame);
                 self.pending_entries.remove(frame);
+                self.runtime.history.borrow_mut().remove_frame(*frame);
                 self.pending_events
                     .push((*frame, BrowserEvent::FrameRemoved));
                 self.runtime.services.frame_destroyed(*frame);
@@ -2752,6 +2799,7 @@ impl Engine {
         }
         self.drop_frame_document(child);
         self.pending_entries.remove(&child);
+        self.runtime.history.borrow_mut().remove_frame(child);
         self.pending_events
             .push((child, BrowserEvent::FrameRemoved));
         self.runtime.services.frame_destroyed(child);
@@ -2786,6 +2834,7 @@ impl Engine {
         let required_csp = self.determine_required_csp(child);
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
         if let Some(markup) = &navigation.srcdoc {
+            self.runtime.history.borrow_mut().cancel_commit(child);
             self.install_sandbox(child, navigation);
             self.load_frame_srcdoc(child, initiator, markup, required_csp.as_deref());
             if let (Some(embedder), Some(container)) = (embedder, container) {
@@ -2823,6 +2872,7 @@ impl Engine {
             document.navigate_fragment(&url);
             return NavOutcome::Fragment;
         }
+        self.runtime.history.borrow_mut().cancel_commit(child);
         if !self.load_frame_url(child, &url, initiator, navigation, required_csp) {
             return NavOutcome::KeptDocument;
         }
@@ -4958,12 +5008,17 @@ mod messaging_tests {
             "initial about:blank, first srcdoc, blank navigation, and second srcdoc each allocate a distinct EntryId"
         );
         assert_eq!(engine.entry_cache.len(), 4);
-        let active = crate::protocol::HistorySnapshot {
-            length: 4,
-            index: 2,
-            state: None,
+        let joint = |current_step| crate::protocol::JointHistorySnapshot {
+            revision: u64::MAX,
+            history: crate::protocol::JointHistory {
+                current_step,
+                frames: std::collections::BTreeMap::from([
+                    (FrameId::MAIN, vec![0]),
+                    (child, vec![0, 1, 2, 3]),
+                ]),
+            },
         };
-        engine.set_history(child, &active);
+        engine.set_history(&joint(2), &[(child, None)]);
         let iframe = "document.querySelector('iframe').contentWindow";
         assert_eq!(
             engine
@@ -4973,8 +5028,7 @@ mod messaging_tests {
             "the mirror reports the joint length the browser sent"
         );
         let blank = crate::protocol::HistorySnapshot {
-            length: 4,
-            index: 1,
+            joint: joint(1),
             state: None,
         };
         engine

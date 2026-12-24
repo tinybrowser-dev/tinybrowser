@@ -1137,7 +1137,7 @@ pub(crate) struct DocumentData {
     pub(crate) import_map: crate::js::modules::ImportMap,
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing-flag-set
     pub(crate) sandbox: SandboxFlags,
-    pub(crate) history: crate::protocol::HistorySnapshot,
+    pub(crate) history: crate::tab_history::DocumentHistory,
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
     pub(crate) input_files: HashMap<NodeId, Vec<Persistent<Value<'static>>>>,
     pub(crate) input_file_list: HashMap<NodeId, Persistent<Value<'static>>>,
@@ -1906,7 +1906,7 @@ impl World {
             },
             import_map: crate::js::modules::ImportMap::default(),
             sandbox: SandboxFlags::default(),
-            history: crate::protocol::HistorySnapshot::default(),
+            history: crate::tab_history::DocumentHistory::new(Rc::clone(&runtime.history), target),
             input_files: HashMap::new(),
             input_file_list: HashMap::new(),
             font_registrations: HashMap::new(),
@@ -3758,6 +3758,16 @@ impl World {
         }
         *outbox = kept;
         taken
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    pub(crate) fn has_unrecorded_history_update(&self) -> bool {
+        self.outbox.borrow().iter().any(|request| {
+            matches!(
+                request,
+                RealmRequest::HistoryPush { .. } | RealmRequest::FragmentNavigation { .. }
+            )
+        })
     }
 
     pub(crate) fn has_outbox_work(&self) -> bool {

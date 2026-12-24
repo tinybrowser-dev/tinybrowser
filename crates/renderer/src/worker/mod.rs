@@ -577,6 +577,7 @@ impl WorkerDirectory {
             task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
+            history: Rc::default(),
             worker_dir: Arc::clone(self),
             font_ctx: self.runtime.font_ctx.clone(),
             tab: Rc::new(std::cell::Cell::new(None)),

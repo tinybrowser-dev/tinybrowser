@@ -3473,9 +3473,17 @@ fn install_history_host_functions(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
 ) -> Result<(), JsError> {
-    let snapshot = world.borrow().doc().history.clone();
-    bridge::object(ctx)?.set("__tbHistoryLength", snapshot.length.max(1))?;
-    bridge::object(ctx)?.set("__tbHistoryState", snapshot.state)?;
+    let state = world.borrow().doc().history.state.clone();
+    let length_world = Rc::downgrade(world);
+    bridge::object(ctx)?.set(
+        "__tbHistoryLength",
+        Func::from(move || {
+            length_world
+                .upgrade()
+                .map_or(1, |world| world.borrow().doc().history.current_length())
+        }),
+    )?;
+    bridge::object(ctx)?.set("__tbHistoryState", state)?;
     let update = |handling: crate::protocol::HistoryHandling| {
         let update_world = Rc::downgrade(world);
         move |ctx: Ctx<'_>, url: String, state: String| {
@@ -3494,7 +3502,7 @@ fn install_history_host_functions(
             let next = Url::parse(&url)
                 .map_err(|_| bindings::throw_dom(&ctx, "SecurityError", "Invalid history URL"))?;
             let Some(update_world) = update_world.upgrade() else {
-                return Ok::<usize, rquickjs::Error>(0);
+                return Ok::<(), rquickjs::Error>(());
             };
             let world = update_world.borrow();
             if !world.history_url_allowed(&next) {
@@ -3504,13 +3512,12 @@ fn install_history_host_functions(
                     "Document URL cannot be rewritten to the history URL",
                 ));
             }
-            let length = {
+            {
                 let mut doc = world.doc_mut();
                 doc.document_url = next;
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
                 doc.history.apply(Some(state.clone()), handling);
-                doc.history.length
-            };
+            }
             world
                 .outbox
                 .borrow_mut()
@@ -3519,7 +3526,7 @@ fn install_history_host_functions(
                     state: Some(state),
                     handling,
                 });
-            Ok::<usize, rquickjs::Error>(length)
+            Ok::<(), rquickjs::Error>(())
         }
     };
     bridge::object(ctx)?.set(

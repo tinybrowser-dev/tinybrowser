@@ -7,7 +7,6 @@ import { __tbDecode, __tbEncode } from './messaging.js';
 (function() {
   const initialState = host.__tbHistoryState;
   let currentState = initialState == null ? null : __tbDecode(initialState, Object.create(null));
-  let length = host.__tbHistoryLength;
   // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-popstateevent-interface
   const popStateData = host.slots.event('tinybrowser.popstateevent.data', 'state');
   const freshPopState = () => ({ state: null, hasUAVisualTransition: false });
@@ -30,13 +29,12 @@ import { __tbDecode, __tbEncode } from './messaging.js';
   __tbDefineProperty(globalThis.PopStateEvent.prototype, Symbol.toStringTag, {
     __proto__: null, value: 'PopStateEvent', writable: false, enumerable: false, configurable: true,
   });
-  host.__tbHistoryRestore = function(payload, count) {
+  host.__tbHistoryRestore = function(payload) {
     currentState = payload == null ? null : __tbDecode(payload, Object.create(null));
-    length = count;
     return currentState;
   };
   globalThis.history = {
-    get length() { return length; },
+    get length() { return host.__tbHistoryLength(); },
     get state() { return currentState; },
     scrollRestoration: 'auto',
     pushState(data, unused, url) { update(data, url, false); },
@@ -59,9 +57,8 @@ import { __tbDecode, __tbEncode } from './messaging.js';
         throw new DOMException('Invalid history URL', 'SecurityError');
       }
     }
-    length = replace
-      ? host.__tbHistoryReplace(next, serialized)
-      : host.__tbHistoryPush(next, serialized);
+    if (replace) host.__tbHistoryReplace(next, serialized);
+    else host.__tbHistoryPush(next, serialized);
     currentState = __tbDecode(serialized, Object.create(null));
   }
   Object.defineProperty(globalThis.history, Symbol.toStringTag, { value: 'History' });

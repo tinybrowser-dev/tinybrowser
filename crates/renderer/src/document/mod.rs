@@ -364,12 +364,15 @@ fn default_partition_key(request: &mut DialRequest, current: Option<String>) {
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+struct SyncedState(Option<String>);
+
 struct PendingFrameInstall {
     head: ResponseHead,
     body: Vec<u8>,
     referrer: Option<Url>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
-    history: Option<crate::protocol::HistorySnapshot>,
+    history: Option<SyncedState>,
 }
 
 pub(crate) struct FailedDial {
@@ -1916,27 +1919,34 @@ impl Document {
         }
     }
 
-    pub(crate) fn set_history(&mut self, history: &crate::protocol::HistorySnapshot) {
-        self.world.borrow().doc_mut().history = history.clone();
+    pub(crate) fn set_history_state(&mut self, state: Option<String>) {
+        self.world.borrow().doc_mut().history.state = state;
     }
 
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
-    pub(crate) fn update_history_mirror(&mut self, history: &crate::protocol::HistorySnapshot) {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    pub(crate) fn update_history_state(&mut self, state: Option<String>) {
         if let Some(pending) = self.pending_frame_install.as_mut() {
-            pending.history = Some(history.clone());
+            pending.history = Some(SyncedState(state));
             return;
         }
-        self.set_history(history);
+        let length = self.world.borrow().doc().history.current_length();
         if let Some(js) = self.js.get() {
-            let _ = js.restore_history(history.state.as_deref(), history.length);
+            let _ = js.restore_history(state.as_deref(), length);
         }
+        self.set_history_state(state);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    pub(crate) fn has_unpublished_history(&self) -> bool {
+        self.world.borrow().has_unrecorded_history_update()
+            || self.events.iter().any(|(_, event)| event.changes_history())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
     pub(crate) fn traverse_history(
         &mut self,
         url: &str,
-        history: &crate::protocol::HistorySnapshot,
+        state: Option<&str>,
     ) -> Result<(), TabError> {
         let url = Url::parse(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
@@ -1945,20 +1955,21 @@ impl Document {
             return Err(TabError::InvalidUrl { spec: url.into() });
         }
         let previous_url = self.url.clone();
-        let previous_history = self.world.borrow().doc().history.clone();
+        let previous_state = self.world.borrow().doc().history.state.clone();
+        let length = self.world.borrow().doc().history.current_length();
         self.apply_document_url_same_origin(url.as_str());
-        self.world.borrow().doc_mut().history = history.clone();
+        self.set_history_state(state.map(str::to_owned));
         let restored_state = self
             .js
             .get()
-            .map(|js| js.restore_history(history.state.as_deref(), history.length))
+            .map(|js| js.restore_history(state, length))
             .transpose();
         match restored_state {
             Ok(Some(state)) => self.fire_js(|js| js.fire_popstate(&state)),
             Ok(None) => {}
             Err(error) => {
                 self.apply_document_url_same_origin(previous_url.as_str());
-                self.world.borrow().doc_mut().history = previous_history;
+                self.set_history_state(previous_state);
                 return Err(TabError::from(error));
             }
         }
@@ -2659,7 +2670,7 @@ impl Document {
     pub(crate) fn mount(&mut self, mount: &Mount) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
-        self.set_history(&mount.head.history);
+        self.set_history_state(mount.head.history.state.clone());
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
         self.set_document_referrer(mount.head.referrer.clone());
         self.install_tab_state(&mount.tab);
@@ -2916,6 +2927,13 @@ impl Document {
             url: url.to_string(),
             outgoing_name,
         }));
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+        self.world
+            .borrow()
+            .runtime
+            .history
+            .borrow_mut()
+            .commit(self.frame);
     }
 
     pub(crate) fn install_frame_response(
@@ -4859,8 +4877,8 @@ impl Document {
         } = *pending;
         self.set_document_referrer(referrer);
         self.install_frame_response(&head, &body, None);
-        if let Some(history) = history {
-            self.update_history_mirror(&history);
+        if let Some(SyncedState(state)) = history {
+            self.update_history_state(state);
         }
         true
     }
