@@ -390,6 +390,25 @@ fn mousedown_focuses_the_nearest_focusable_area() {
     page.mouse_on("mousePressed", "root.querySelector('p')");
     page.mouse_on("mouseReleased", "root.querySelector('p')");
     assert_eq!(page.evaluate("root.activeElement.id"), json!("preferred"));
+    page.evaluate(
+        "root.getElementById('first').focus(); globalThis.moves = []; \
+         for (const type of ['focus', 'blur', 'focusin', 'focusout']) \
+           root.addEventListener(type, () => moves.push(type), true); 0",
+    );
+    page.mouse_on("mousePressed", "root.querySelector('p')");
+    page.mouse_on("mouseReleased", "root.querySelector('p')");
+    page.evaluate("host.focus()");
+    assert_eq!(
+        page.evaluate("[root.activeElement.id, name(), moves.join(' ')]"),
+        json!(["first", "host", ""])
+    );
+    page.evaluate("host.blur()");
+    assert_eq!(
+        page.evaluate("[root.activeElement, name(), moves.join(' ')]"),
+        json!([null, "body", "blur focusout"])
+    );
+    page.evaluate("host.focus()");
+    assert_eq!(page.evaluate("root.activeElement.id"), json!("preferred"));
     page.click("#frame");
     assert_eq!(page.evaluate("name()"), json!("frame"));
 }

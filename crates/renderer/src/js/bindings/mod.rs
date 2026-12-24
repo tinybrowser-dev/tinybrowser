@@ -66,8 +66,8 @@ pub(super) use element_reference::{
 };
 pub(super) use exceptions::JsDomException;
 pub(super) use focus::{
-    blur_node, element_click, fixup_focus_after_removal, focus_node, install_webdriver_bridge,
-    is_focusable,
+    blur_node, element_click, fixup_focus_after_removal, focus_node, focusable_area_of,
+    install_webdriver_bridge, is_focusable,
 };
 pub(super) use messaging::{
     BODY_WINDOW_HANDLERS, DOCUMENT_HANDLER_NAMES, HANDLER_ATTRIBUTES, WINDOW_HANDLER_NAMES,

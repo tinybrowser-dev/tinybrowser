@@ -4,7 +4,7 @@ use super::super::{
     after_attribute_change, attached_attr_id, attr_owner, attr_state, attr_wrapper,
     attribute_local_name, attribute_value, blur_node, deref_weak, destroy_child_navigables,
     document_name_case, dom_string, element_click, fixup_focus_after_removal, focus_node,
-    get_element_reference, get_element_reference_list, host, host_node_id, is_focusable,
+    focusable_area_of, get_element_reference, get_element_reference_list, host, host_node_id,
     js_string_to_utf8, live_collection, make_weak, node_is_shadow_root, rect_object,
     remove_attribute_sync, schedule_mutation_delivery, set_attribute_node, set_attribute_sync,
     set_element_reference, set_element_reference_list, string_value, throw_dom, throw_dom_error,
@@ -3033,7 +3033,7 @@ pub(super) fn sibling_not_in(
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
 // https://html.spec.whatwg.org/multipage/forms.html#the-label-element
 pub(super) fn focus_element(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
-    if is_focusable(ctx, id)? {
+    if focusable_area_of(ctx, id)?.is_some() {
         return focus_node(ctx, id);
     }
     let control = {
@@ -3049,7 +3049,7 @@ pub(super) fn focus_element(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
         crate::dom::forms::labeled_control(base, id.document, id.node)
     };
     if let Some(control) = control
-        && is_focusable(ctx, control)?
+        && focusable_area_of(ctx, control)?.is_some()
     {
         focus_node(ctx, control)?;
     }
