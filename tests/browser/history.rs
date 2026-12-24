@@ -368,3 +368,38 @@ fn history_length_is_right_in_every_document_when_a_frame_load_fires() {
         "1/1/2/2/1/1"
     );
 }
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+#[test]
+fn a_new_frame_starts_its_history_at_the_current_step() {
+    let (_server, mut client, session, _fixture) = joint_history_page();
+    wait_for_value(
+        &mut client,
+        &session,
+        "document.getElementById('f').contentWindow.__marker",
+        &serde_json::json!("one"),
+    );
+    let load = |client: &mut cdp::Client, prepare: &str, url: &str| {
+        evaluate(
+            client,
+            &session,
+            &format!(
+                "{prepare} window.__loaded = false;\
+                 frame.onload = () => {{ window.__loaded = true; }};\
+                 frame.src = '{url}';"
+            ),
+        );
+        wait_for_value(client, &session, "__loaded", &serde_json::json!(true));
+        evaluate(client, &session, "history.length")
+    };
+    let insert = "window.frame = document.body.appendChild(document.createElement('iframe'));";
+    let replace = format!("frame.remove(); {insert}");
+
+    assert_eq!(load(&mut client, insert, "/child1"), 1);
+    assert_eq!(load(&mut client, "", "/child2"), 2);
+    assert_eq!(load(&mut client, &replace, "/child1"), 1);
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
+    assert_eq!(load(&mut client, &replace, "about:blank"), 1);
+    assert_eq!(load(&mut client, "", "/child2"), 2);
+}

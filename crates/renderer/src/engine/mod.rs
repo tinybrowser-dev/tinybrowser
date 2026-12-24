@@ -2678,8 +2678,7 @@ impl Engine {
         loop {
             let workers = self.adopt_worker_requests();
             let inline = self.adopt_inline_workers();
-            let adopted = self.adopt_pending_frames();
-            self.sync_child_frame_viewports();
+            // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable — removals are reported before the frames created after them, which start at the step the removals leave.
             let removed = self.runtime.shared.lock().take_removed_frames();
             for (frame, container) in &removed {
                 if let Some(container) = container {
@@ -2695,6 +2694,8 @@ impl Engine {
                     .push((*frame, BrowserEvent::FrameRemoved));
                 self.runtime.services.frame_destroyed(*frame);
             }
+            let adopted = self.adopt_pending_frames();
+            self.sync_child_frame_viewports();
             let PendingWork {
                 removed_containers,
                 navigations,
@@ -3670,9 +3671,27 @@ impl Engine {
         } = chosen;
         if self.navigate_frame(*frame, *initiator, navigation) == NavOutcome::Loaded {
             self.record_navigation(*frame, *initiator, navigation, *replace);
+            self.leave_initial_blank(*frame, *initiator, navigation);
         }
         if let Some(container) = container {
             self.publish_frame_document(*container, *frame);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a navigation to about:blank creates a new document, which is not the initial one, although this engine keeps the initial document's tree for it.
+    fn leave_initial_blank(
+        &mut self,
+        frame: FrameId,
+        initiator: FrameId,
+        navigation: &FrameNavigation,
+    ) {
+        let to_blank = self
+            .frames
+            .get(&initiator)
+            .and_then(|document| document.resolve_frame_url(&navigation.spec))
+            .is_some_and(|url| url.scheme() == "about");
+        if to_blank && let Some(document) = self.frames.get_mut(&frame) {
+            document.leave_initial_blank();
         }
     }
 

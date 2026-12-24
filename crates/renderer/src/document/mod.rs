@@ -1786,6 +1786,10 @@ impl Document {
         self.initial_blank.document_shown
     }
 
+    pub(crate) fn leave_initial_blank(&mut self) {
+        self.initial_blank.document_shown = false;
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
     pub(crate) fn load_javascript_frame(&mut self, script: &str, blocked: bool) {
         if self.js.get().is_none() {
