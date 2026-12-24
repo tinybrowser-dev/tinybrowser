@@ -466,3 +466,28 @@ fn a_nested_history_outlives_its_document_but_not_its_iframe_element() {
         &serde_json::json!(1),
     );
 }
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+#[test]
+fn a_history_update_on_the_initial_about_blank_replaces_its_entry() {
+    let (_server, mut client, session, _fixture) = open_history_pages();
+    let lengths = evaluate(
+        &mut client,
+        &session,
+        "(() => {\
+             const frame = document.body.appendChild(document.createElement('iframe'));\
+             const inner = frame.contentWindow;\
+             const seen = [history.length];\
+             inner.history.pushState(1, '', 'about:blank#pushed');\
+             seen.push(history.length);\
+             inner.location.hash = 'fragment';\
+             seen.push(history.length);\
+             inner.history.pushState(2, '', 'about:blank#again');\
+             seen.push(history.length);\
+             return seen.join();\
+         })()",
+    );
+    assert_eq!(lengths, "1,1,1,1");
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
+}

@@ -203,8 +203,6 @@ impl ResponseStage {
 pub(super) struct InitialBlank {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — false once a navigation starts, even while the initial about:blank is still the active document.
     pub(super) active: bool,
-    // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
-    pub(super) document_shown: bool,
     pub(super) origin: Option<super::InheritedOrigin>,
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
     pub(super) window: crate::js::world::WindowObject,
@@ -214,7 +212,6 @@ impl InitialBlank {
     pub(super) const fn new() -> Self {
         Self {
             active: true,
-            document_shown: true,
             origin: None,
             window: crate::js::world::WindowObject::New,
         }

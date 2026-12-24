@@ -1122,6 +1122,13 @@ impl RealmCaches {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentLifecycle {
+    InitialAboutBlank,
+    Later,
+}
+
 // https://html.spec.whatwg.org/multipage/dom.html#document
 pub(crate) struct DocumentData {
     pub(crate) document: Option<u32>,
@@ -1155,6 +1162,8 @@ pub(crate) struct DocumentData {
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing-flag-set
     pub(crate) sandbox: SandboxFlags,
     pub(crate) history: crate::tab_history::DocumentHistory,
+    // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+    pub(crate) lifecycle: DocumentLifecycle,
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
     pub(crate) input_files: HashMap<NodeId, Vec<Persistent<Value<'static>>>>,
     pub(crate) input_file_list: HashMap<NodeId, Persistent<Value<'static>>>,
@@ -1171,6 +1180,18 @@ pub(crate) struct DocumentData {
 }
 
 impl DocumentData {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    pub(crate) fn history_handling(
+        &self,
+        requested: crate::protocol::HistoryHandling,
+    ) -> crate::protocol::HistoryHandling {
+        if self.lifecycle == DocumentLifecycle::InitialAboutBlank {
+            crate::protocol::HistoryHandling::Replace
+        } else {
+            requested
+        }
+    }
+
     // https://privacycg.github.io/storage-access/#first-party-site-context
     fn refresh_first_party(&mut self) {
         self.first_party = self.parent_context.as_ref().is_none_or(|parent| {
@@ -1924,6 +1945,7 @@ impl World {
             import_map: crate::js::modules::ImportMap::default(),
             sandbox: SandboxFlags::default(),
             history: crate::tab_history::DocumentHistory::new(runtime.shared.clone(), target),
+            lifecycle: DocumentLifecycle::InitialAboutBlank,
             input_files: HashMap::new(),
             input_file_list: HashMap::new(),
             font_registrations: HashMap::new(),
@@ -2226,6 +2248,7 @@ impl World {
         {
             let mut doc = self.doc.borrow_mut();
             doc.document = Some(id);
+            doc.lifecycle = DocumentLifecycle::Later;
             doc.owned.insert(id);
             doc.state.reset();
         }
@@ -3122,11 +3145,12 @@ impl World {
         };
         self.set_url_with_origin(url.clone(), origin);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-        let handling = if replace {
+        let requested = if replace {
             crate::protocol::HistoryHandling::Replace
         } else {
             crate::protocol::HistoryHandling::Push
         };
+        let handling = self.doc.borrow().history_handling(requested);
         {
             let mut doc = self.doc.borrow_mut();
             // https://html.spec.whatwg.org/multipage/browsers.html#relaxing-the-same-origin-restriction
