@@ -952,6 +952,11 @@ fn expected_timelines(history: &[HistoryRun]) -> BTreeMap<(String, String), Vec<
     timelines
 }
 
+fn was_fixed(timeline: &[String]) -> bool {
+    let is_pass = |status: &String| status == "PASS";
+    timeline.last().is_some_and(is_pass) && timeline.is_sorted_by_key(is_pass)
+}
+
 fn clean_pass_tests(history: &[HistoryRun]) -> BTreeSet<&str> {
     let mut clean = BTreeSet::new();
     for run in history {
@@ -1074,9 +1079,8 @@ pub fn diff_history(
                 }
             }
             Some(seq)
-                if seq
-                    .iter()
-                    .any(|status| is_flaky_status(status) || status == &entry.status) =>
+                if seq.iter().any(|status| is_flaky_status(status))
+                    || (seq.contains(&entry.status) && !was_fixed(seq)) =>
             {
                 flaky.push((*entry).clone());
             }

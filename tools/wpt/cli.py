@@ -3228,6 +3228,7 @@ def _selftest() -> None:
     _selftest_verdicts()
     _selftest_merge()
     _selftest_publish()
+    _selftest_rebroken()
     _selftest_retry()
     _selftest_summary()
     _selftest_shards()
@@ -3763,26 +3764,95 @@ def _read_failures_gz(path: Path) -> list[dict]:
         return []
 
 
+RECORD_COUNTERS = (
+    "tests",
+    "pass",
+    "expected_fail",
+    "unexpected",
+    "timeout",
+    "crash",
+    "error",
+    "skip",
+    "infra",
+    "flaky",
+    "subtests",
+    "subfail",
+    "time_ms",
+)
+
+
+def _selftest_rebroken() -> None:
+    """A test that was fixed and fails again is a regression; one that flips is flaky."""
+    timelines = {
+        "/dom/rebroken.html": ("FAIL", "FAIL", "PASS", "FAIL"),
+        "/dom/rebroken-timeout.html": ("TIMEOUT", "PASS", "PASS", "TIMEOUT"),
+        "/dom/flips.html": ("FAIL", "PASS", "FAIL", "PASS", "FAIL"),
+        "/dom/retry-disagreed.html": ("FLAKY", "PASS", "PASS", "TIMEOUT"),
+        "/dom/still-broken.html": ("PASS", "FAIL", "FAIL", "FAIL"),
+    }
+    runs = max(len(statuses) for statuses in timelines.values())
+    with tempfile.TemporaryDirectory() as tmp:
+        data, path = Path(tmp) / "data", Path(tmp) / "record.json"
+        for run in range(runs):
+            now = {
+                test: statuses[run - runs]
+                for test, statuses in timelines.items()
+                if runs - run <= len(statuses)
+            }
+            failures = [
+                {"test": test, "subtest": subtest, "status": status}
+                for test, status in now.items()
+                if status != "PASS"
+                for subtest in (("",) if status == "FLAKY" else ("", "s"))
+            ]
+            record = {
+                "schema": 2,
+                "product_revision": f"run-{run}",
+                "wpt_revision": "w1",
+                "time_end": 1_800_000_000 + run,
+                "totals": dict.fromkeys(RECORD_COUNTERS, 0),
+                "areas": {},
+                "measured": sorted(now),
+                "failures": failures,
+            }
+            path.write_text(json.dumps(record))
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                assert publish_main(["--record", str(path), "--data", str(data)]) == 0
+        diff = json.loads((data / "regressions.json").read_text())
+    verdicts = {
+        kind: [(entry["test"], entry["subtest"]) for entry in diff[kind]]
+        for kind in ("regressions", "new_timeouts", "flaky", "newly_measured")
+    }
+    assert verdicts == {
+        "regressions": [("/dom/rebroken.html", ""), ("/dom/rebroken.html", "s")],
+        "new_timeouts": [
+            ("/dom/rebroken-timeout.html", ""),
+            ("/dom/rebroken-timeout.html", "s"),
+        ],
+        "flaky": [
+            ("/dom/flips.html", ""),
+            ("/dom/flips.html", "s"),
+            ("/dom/retry-disagreed.html", ""),
+        ],
+        "newly_measured": [("/dom/retry-disagreed.html", "s")],
+    }, verdicts
+
+
 def _selftest_publish() -> None:
     """Two records: one point, then a diff, then a pin change kills the diff.
 
     The failure list lives in a gzipped sidecar, so the assertions read it
     back from that file.
     """
-    counters = {
+    counters = dict.fromkeys(RECORD_COUNTERS, 0) | {
         "tests": 3,
-        "pass": 0,
-        "expected_fail": 0,
         "unexpected": 4,
         "timeout": 3,
-        "crash": 0,
-        "error": 0,
-        "skip": 0,
-        "infra": 0,
-        "flaky": 0,
         "subtests": 10,
         "subfail": 1,
-        "time_ms": 0,
     }
     record = {
         "schema": 2,

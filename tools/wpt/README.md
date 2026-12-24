@@ -266,9 +266,11 @@ job fetches the map and warns instead of failing when wpt.fyi is unavailable.
 
 `publish --record run.json --data DIR` adds the run to `history.jsonl.gz`, which
 keeps the last ten scored runs: commit, date, the files the run measured, and
-its failures. `regressions.json` is the difference against that window, so a
-file that failed in any of the ten is flaky rather than a new regression, and a
-commit did not fall only because the previous run was unlucky. A failure in a
+its failures. `regressions.json` is the difference against that window. A failure
+is flaky, not a regression, when the window shows the test flipping: a retry
+disagreed, or the test failed the same way, and passed, more than once in turn. A
+test that failed, was fixed, and has passed in every run since is a regression
+when it fails again, however recent the fix is. A failure in a
 file no run of the window measured is newly measured, not a regression. A
 different WPT revision starts a fresh window, and publish says the diff is
 incomparable instead of reporting phantom fixes. The history lists failures, so
