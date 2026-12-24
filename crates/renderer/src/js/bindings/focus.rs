@@ -313,6 +313,31 @@ pub(crate) fn blur_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     Ok(())
 }
 
+// https://drafts.csswg.org/css-scoping-1/#flat-tree
+fn flat_parent<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let world = world_for_node(&ctx, node)?;
+    let parent = world.borrow().document(node).and_then(|parsed| {
+        parsed
+            .document
+            .base
+            .get_node(node.node)
+            .and_then(blitz_dom::Node::flat_parent)
+    });
+    match parent {
+        Some(parent) => wrap_node(
+            &ctx,
+            NodeId {
+                document: node.document,
+                node: parent,
+            },
+        ),
+        None => Ok(Value::new_null(ctx)),
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-click
 pub(crate) fn element_click(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let world = world_for_node(ctx, node)?;
@@ -1000,6 +1025,7 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbSetActive", 1, wrap_set_active),
             ("__tbClearActive", 1, wrap_clear_active),
             ("__tbSetHover", 3, wrap_set_hover),
+            ("__tbFlatParent", 1, wrap_flat_parent),
             (
                 "__tbWebDriverSetActiveElement",
                 1,
@@ -1341,6 +1367,7 @@ crate::js::host_fn::host_fn!(wrap_file_picker_element = file_picker_element(ctx,
 crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_clear_active = clear_active(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_set_hover = set_hover(ctx, document: Value<'js>, x: f64, y: f64) -> try ());
+crate::js::host_fn::host_fn!(wrap_flat_parent = flat_parent(ctx, element: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);

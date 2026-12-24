@@ -131,19 +131,21 @@ import {
   // https://drafts.csswg.org/css-scoping-1/#flat-tree
   const flatPath = node => {
     const path = [];
-    for (let current = node; current;
-      current = current.nodeType === 11 ? current.host : current.assignedSlot || current.parentNode) {
+    for (let current = node; current; current = host.__tbFlatParent(current)) {
       if (current.nodeType === 1) path.push(current);
     }
     return path;
   };
   // https://w3c.github.io/uievents/#events-mouseevent-event-order
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
-  const pointAt = (state, next, props) => {
+  const pointAt = (state, next, props, compatMouse = hovers(state)) => {
     const over = state.target !== null && state.target.isConnected ? state.target : null;
-    if (next !== null && over === next) return;
-    const entered = state.path.filter(node => node.isConnected);
     const path = flatPath(next);
+    if (next !== null && over === next && path.length === state.path.length
+        && path.every((node, index) => node === state.path[index])) return;
+    const entered = state.path.filter(node => node.isConnected);
+    const moved = over !== null && over === next;
+    const previous = moved ? path.find(node => node !== next && entered.includes(node)) ?? null : over;
     const left = entered.filter(node => !path.includes(node));
     const reached = path.filter(node => !entered.includes(node)).toReversed();
     state.target = next;
@@ -157,14 +159,14 @@ import {
       const inside = relatedTarget => Object.assign(across(relatedTarget), {
         bubbles: false, cancelable: false, composed: false,
       });
-      if (over !== null) fire(over, new Constructor(prefix + 'out', across(next)));
+      if (over !== null && !moved) fire(over, new Constructor(prefix + 'out', across(next)));
       for (const node of left) fire(node, new Constructor(prefix + 'leave', inside(next)));
-      if (next !== null) fire(next, new Constructor(prefix + 'over', across(over)));
-      for (const node of reached) fire(node, new Constructor(prefix + 'enter', inside(over)));
+      if (next !== null) fire(next, new Constructor(prefix + 'over', across(previous)));
+      for (const node of reached) fire(node, new Constructor(prefix + 'enter', inside(previous)));
     };
     boundary('pointer', __tbPointerEventConstructor, () => pointerInit(state, x, y, props));
     // https://w3c.github.io/pointerevents/#mapping-for-devices-that-do-not-support-hover
-    if (hovers(state)) {
+    if (compatMouse) {
       boundary('mouse', __tbMouseEventConstructor, () => mouseInit(x, y, state.buttons, props));
     }
   };

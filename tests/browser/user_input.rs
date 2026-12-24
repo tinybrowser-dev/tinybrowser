@@ -54,13 +54,25 @@ impl Page {
     }
 
     fn mouse(&mut self, kind: &str, selector: &str) {
-        let point = self.evaluate(&format!(
-            "(() => {{ const r = document.querySelector('{selector}').getBoundingClientRect(); \
+        self.mouse_on(kind, &format!("document.querySelector('{selector}')"));
+    }
+
+    fn mouse_on(&mut self, kind: &str, element: &str) {
+        let point = self.center(element);
+        self.mouse_at(kind, &point, 1);
+    }
+
+    fn center(&mut self, element: &str) -> Value {
+        self.evaluate(&format!(
+            "(() => {{ const r = ({element}).getBoundingClientRect(); \
              return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
-        ));
+        ))
+    }
+
+    fn mouse_at(&mut self, kind: &str, point: &Value, click_count: u32) {
         self.input(
             "Input.dispatchMouseEvent",
-            &json!({"type": kind, "x": point[0], "y": point[1], "button": "left", "clickCount": 1}),
+            &json!({"type": kind, "x": point[0], "y": point[1], "button": "left", "clickCount": click_count}),
         );
     }
 }
@@ -255,3 +267,41 @@ fn a_fragment_link_fires_popstate_before_hashchange() {
     );
     assert_eq!(page.evaluate("history.length"), json!(3));
 }
+
+const MOVES: &[u8] = b"<!doctype html><style>\
+    div, p, b { display: block; margin: 0; height: 30px; width: 100px }\
+    #moved { position: absolute; left: 0; top: 200px }\
+    </style>\
+    <div id=closed><b id=slotted>slotted</b></div>\
+    <div id=from><p id=moved>moved</p></div><div id=to></div>\
+    <script>\
+    globalThis.log = [];\
+    const listen = (element, name) => {\
+      for (const type of ['pointerover', 'pointerout', 'pointerenter', 'pointerleave'])\
+        element.addEventListener(type, event => { if (event.target === element) log.push(`${type}:${name}`); });\
+    };\
+    const root = document.getElementById('closed').attachShadow({mode: 'closed'});\
+    root.innerHTML = '<section><slot></slot></section>';\
+    listen(root.querySelector('section'), 'section');\
+    for (const id of ['closed', 'slotted', 'from', 'to', 'moved']) listen(document.getElementById(id), id);\
+    </script>";
+
+// https://drafts.csswg.org/css-scoping-1/#flat-tree
+// https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
+#[test]
+fn boundary_events_follow_closed_slots_and_a_moved_target() {
+    let mut page = Page::open("tinybrowser-boundaries", MOVES);
+    page.move_to("#slotted");
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!("pointerover:slotted pointerenter:closed pointerenter:section pointerenter:slotted")
+    );
+    page.move_to("#moved");
+    page.evaluate("log.length = 0; to.append(moved); 0");
+    page.move_to("#moved");
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!("pointerleave:from pointerover:moved pointerenter:to")
+    );
+}
+
