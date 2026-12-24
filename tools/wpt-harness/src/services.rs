@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use net::{NetError, TransportError, WireRequest, WireResponse};
+use net::{NetError, SocketLimit, TransportError, WireRequest, WireResponse};
 use url::Url;
 
 use crate::manual_clock::ManualClock;
@@ -417,6 +417,7 @@ fn connect(reason: &str) -> NetError {
 pub(crate) struct FrameTransport {
     origin: Arc<Origin>,
     sidecar: Option<Sidecar>,
+    sockets: SocketLimit,
     clock: Option<Arc<ManualClock>>,
 }
 
@@ -429,6 +430,7 @@ impl FrameTransport {
         Self {
             origin,
             sidecar,
+            sockets: SocketLimit::http1(),
             clock,
         }
     }
@@ -453,7 +455,14 @@ impl net::Transport for FrameTransport {
                     let Some(sidecar) = self.sidecar else {
                         return Err(connect("wptserve is not running"));
                     };
-                    let served = sidecar.exchange(request, body).await?;
+                    // https://www.rfc-editor.org/rfc/rfc9113#section-5.1.2 — HTTP/2 carries every request on one connection.
+                    let slot = if request.url.port() == Some(sidecar::H2_PORT) {
+                        None
+                    } else {
+                        let key = request.url.origin().ascii_serialization();
+                        Some(self.sockets.acquire(&key).await)
+                    };
+                    let served = sidecar.exchange(request, body, slot).await?;
                     return Ok(WireResponse {
                         status: served.status,
                         headers: served.headers,

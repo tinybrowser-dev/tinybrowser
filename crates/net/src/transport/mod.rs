@@ -28,7 +28,7 @@ pub(crate) mod native;
 #[cfg(feature = "native")]
 mod resolve;
 #[cfg(feature = "native")]
-mod sockets;
+pub(crate) mod sockets;
 #[cfg(feature = "native")]
 pub(crate) mod websocket;
 
