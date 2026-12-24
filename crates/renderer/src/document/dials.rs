@@ -164,6 +164,15 @@ impl DialLedger {
         self.contexts()
             .filter(|context| matches!(context, DialContext::JsFetch { .. }))
             .count()
+    pub(crate) fn pending_classic_scripts(
+        &self,
+    ) -> impl Iterator<Item = crate::dom::tree::NodeId> + '_ {
+        self.contexts().filter_map(|context| match context {
+            DialContext::ClassicScript { element, .. } => Some(*element),
+            _ => None,
+        })
+    }
+
     }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#the-document-object
