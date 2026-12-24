@@ -1,220 +1,158 @@
 import {
-  Array, Boolean, Map, Object, Promise, Reflect, Set, String, Symbol, TypeError, __tbApply,
+  __tbDefineEnumerableMembers, __tbDefineGlobalAttribute, __tbDefineInterface, __tbIDLSequence,
+  __tbIDLString,
+} from '../bindings.js';
+import {
+  Array, Boolean, Promise, Proxy, Symbol, TypeError, __tbApply, __tbArray, __tbConstruct,
   __tbDefineProperty, __tbGetOwnPropertyDescriptor, __tbObjectCreate, __tbPrivateMap,
-  __tbPrivateSet, __tbRegExpTest, __tbSetPrototypeOf, __tbStringIncludes, __tbStringToLowerCase,
+  __tbPrivateSet, __tbSetPrototypeOf,
 } from '../primordials.js';
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-elements-core-concepts
 {
-  const definitions = new __tbPrivateMap();
-  const constructors = new __tbPrivateMap();
+  const agent = host.__tbCustomElementAgent();
+  const registries = host.slots('tinybrowser.custom-registry');
   // https://dom.spec.whatwg.org/#concept-element-custom-element-state
-  const elementStates = host.slots();
+  const elements = host.slots('tinybrowser.custom-element');
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#active-custom-element-constructor-map
+  const activeConstructors = host.slots('tinybrowser.custom-constructor');
   // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
   const customControls = host.slots('tinybrowser.custom-control');
-  const controlsWithFormAttribute = new __tbPrivateSet();
-  let definesFormAssociated = false;
-  const attachedInternals = host.slots();
-  const shadowsHiddenFromInternals = host.slots();
-  const connected = host.slots();
-  // https://dom.spec.whatwg.org/#move
-  const atomicMoves = host.slots();
-  const pending = new __tbPrivateMap();
-  const pendingParsed = new Set();
-  let definitionRunning = false;
+  const attachedInternals = host.slots('tinybrowser.custom-internals');
+  const shadowsHiddenFromInternals = host.slots('tinybrowser.custom-shadow');
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-already-constructed-marker
+  const alreadyConstructed = agent.alreadyConstructed ??= __tbObjectCreate(null);
   const enqueueReaction = host.__tbEnqueueCustomReaction;
   const pushReactions = host.__tbPushCustomReactions;
   const popReactions = host.__tbPopCustomReactions;
-  const noteDefined = host.__tbNoteCustomDefined;
-  const nativeApply = Reflect.apply;
-  const nativeConstruct = Reflect.construct;
-  const MapConstructor = Map;
-  const mapGet = Map.prototype.get;
-  const mapSet = Map.prototype.set;
-  const mapHas = Map.prototype.has;
+  const dropReactions = host.__tbDropCustomReactions;
+  const registryOf = host.__tbCustomElementRegistryOf;
+  const isValidName = host.__tbValidCustomElementName;
+  const shadowRootOf = host.__tbShadowRootOf;
   const arrayIncludes = Array.prototype.includes;
-  const createObject = Object.create;
-  const observe = MutationObserver.prototype.observe;
   const callbackNames = ['connectedCallback', 'disconnectedCallback', 'connectedMoveCallback', 'adoptedCallback', 'attributeChangedCallback'];
   const formCallbackNames = ['formAssociatedCallback', 'formResetCallback', 'formDisabledCallback', 'formStateRestoreCallback'];
-  // https://html.spec.whatwg.org/multipage/custom-elements.html#valid-custom-element-name
-  const reservedNames = ['annotation-xml', 'color-profile', 'font-face', 'font-face-src',
-    'font-face-uri', 'font-face-format', 'font-face-name', 'missing-glyph'];
-  const getAttribute = Element.prototype.getAttribute;
-  const getAttributeNS = Element.prototype.getAttributeNS;
   const hasAttribute = Element.prototype.hasAttribute;
   const localNameGetter = __tbGetOwnPropertyDescriptor(Element.prototype, 'localName').get;
   const connectedGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'isConnected').get;
-  const nodeTypeGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
-  const firstChildGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'firstChild').get;
-  const nextSiblingGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'nextSibling').get;
-  const getRootNode = Node.prototype.getRootNode;
-  const ownerDocumentGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get;
-  const internalShadowRootOf = host.__tbShadowRootOf;
-  const listLengthGetter = __tbGetOwnPropertyDescriptor(NodeList.prototype, 'length').get;
-  const listItem = NodeList.prototype.item;
-  const recordGetters = __tbObjectCreate(null);
-  for (const name of ['type', 'target', 'removedNodes', 'addedNodes', 'attributeName', 'attributeNamespace', 'oldValue']) {
-    recordGetters[name] = __tbGetOwnPropertyDescriptor(MutationRecord.prototype, name).get;
-  }
 
-  function localNameOf(element) {
-    return nativeApply(localNameGetter, element, []);
-  }
-
-  function isConnected(element) {
-    return nativeApply(connectedGetter, element, []);
-  }
-
-  function isCustom(element) {
-    return elementStates.get(element) === 'custom';
-  }
+  const isObject = value => value !== null && (typeof value === 'object' || typeof value === 'function');
+  const localNameOf = element => __tbApply(localNameGetter, element, []);
+  const isConnected = element => __tbApply(connectedGetter, element, []);
+  const includes = (array, value) => __tbApply(arrayIncludes, array, [value]);
+  const isCustom = element => elements.get(element)?.state === 'custom';
 
   // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-definition
   function definitionFor(element) {
-    const definition = definitions.get(localNameOf(element));
-    if (!definition || nativeApply(ownerDocumentGetter, element, []) !== document) return undefined;
-    return definition;
+    const registry = registryOf(element);
+    return registry === null ? undefined : registries.get(registry).definitions.get(localNameOf(element));
   }
 
-  // https://dom.spec.whatwg.org/#concept-shadow-including-descendant
-  function anyShadowRootOf(element) {
-    return internalShadowRootOf(element) || null;
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-callback-reaction
+  function enqueueCallback(element, definition, name, args) {
+    const callback = definition.callbacks[name];
+    if (callback === undefined) return;
+    if (name === 'attributeChangedCallback' && !includes(definition.observed, args[0])) return;
+    enqueueReaction(element, callback, args);
   }
 
-  // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
-  function visitElements(root, callback) {
-    if (!root) return;
-    const type = nativeApply(nodeTypeGetter, root, []);
-    if (type === 1) {
-      callback(root);
-      const shadow = anyShadowRootOf(root);
-      if (shadow) visitElements(shadow, callback);
-    } else if (type !== 9 && type !== 11) {
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-callback-reaction
+  function enqueueConnectedMove(element, definition) {
+    if (definition.callbacks.connectedMoveCallback !== undefined) {
+      enqueueCallback(element, definition, 'connectedMoveCallback', []);
       return;
     }
-    for (let child = nativeApply(firstChildGetter, root, []); child; child = nativeApply(nextSiblingGetter, child, [])) {
-      visitElements(child, callback);
+    enqueueCallback(element, definition, 'disconnectedCallback', []);
+    enqueueCallback(element, definition, 'connectedCallback', []);
+  }
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-try-upgrade
+  function tryUpgrade(element) {
+    if (elements.has(element)) return;
+    const definition = definitionFor(element);
+    if (definition !== undefined) enqueueReaction(element, upgradeReaction, [definition]);
+  }
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#invoke-custom-element-reactions
+  function upgradeReaction(definition) {
+    try {
+      upgradeElement(this, definition);
+    } catch (error) {
+      host.__tbReportConstructorError(definition.constructor, error);
     }
   }
 
-  function notifyConnected(root) {
-    visitElements(root, function(element) {
-      if (!isCustom(element) || connected.has(element) || !isConnected(element)) return;
-      connected.add(element);
-      invoke(element, 'connectedCallback', []);
-    });
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#active-custom-element-constructor-map
+  function constructActively(definition, registry) {
+    const { constructor } = definition;
+    const previous = activeConstructors.get(constructor);
+    if (registry === undefined) activeConstructors.delete(constructor);
+    else activeConstructors.set(constructor, registry);
+    try {
+      return __tbConstruct(constructor, []);
+    } finally {
+      if (previous === undefined) activeConstructors.delete(constructor);
+      else activeConstructors.set(constructor, previous);
+    }
   }
 
-  // https://dom.spec.whatwg.org/#move
-  // https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-callback-reaction
-  function noteConnectedMove(node) {
-    if (definitions.size === 0) return;
-    atomicMoves.add(node);
-    visitElements(node, function(element) {
-      if (!isCustom(element) || !isConnected(element)) return;
-      const callbacks = definitions.get(localNameOf(element))?.callbacks;
-      if (!callbacks) return;
-      if (typeof callbacks.connectedMoveCallback === 'function') {
-        enqueueReaction(element, callbacks.connectedMoveCallback, []);
-        return;
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-construction-stack
+  function constructInPlace(element, definition, registry) {
+    const { constructionStack } = definition;
+    __tbArray.push(constructionStack, element);
+    try {
+      if (constructActively(definition, registry) !== element) {
+        throw new TypeError('the custom element constructor returned another object');
       }
-      if (typeof callbacks.disconnectedCallback === 'function') {
-        enqueueReaction(element, callbacks.disconnectedCallback, []);
-      }
-      if (typeof callbacks.connectedCallback === 'function') {
-        enqueueReaction(element, callbacks.connectedCallback, []);
-      }
-    });
-  }
-  host.__tbNoteConnectedMove = noteConnectedMove;
-
-  function notifyDisconnected(root) {
-    visitElements(root, function(element) {
-      if (!isCustom(element) || !connected.has(element)) return;
-      connected.delete(element);
-      invoke(element, 'disconnectedCallback', []);
-    });
-  }
-
-  function validName(name) {
-    if (typeof name !== 'string' || !__tbApply(__tbStringIncludes, name, ['-'])
-        || name !== __tbApply(__tbStringToLowerCase, name, [])
-        || !__tbApply(__tbRegExpTest, /^[a-z][.0-9_a-z-]*$/, [name])) {
-      return false;
-    }
-    for (let index = 0; index < reservedNames.length; index++) {
-      if (reservedNames[index] === name) return false;
-    }
-    return true;
-  }
-
-  // https://webidl.spec.whatwg.org/#es-sequence
-  function toSequence(value) {
-    if (value === undefined) return [];
-    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
-      throw new TypeError('value is not iterable');
-    }
-    const iterator = value[Symbol.iterator];
-    if (typeof iterator !== 'function') throw new TypeError('value is not iterable');
-    const iteratorObject = nativeApply(iterator, value, []);
-    const result = [];
-    for (;;) {
-      const step = iteratorObject.next();
-      if (step.done) break;
-      result.push(String(step.value));
-    }
-    return result;
-  }
-
-  function invoke(element, name, args) {
-    const callback = definitions.get(localNameOf(element))?.callbacks[name];
-    if (typeof callback === 'function') {
-      enqueueReaction(element, callback, args);
+    } finally {
+      constructionStack.length--;
     }
   }
 
-  function deliverUpgrade(definition) {
-    upgradeElement(this, definition);
-  }
-
-  function enqueueUpgrade(element, definition) {
-    if (elementStates.has(element)) return;
-    enqueueReaction(element, deliverUpgrade, [definition]);
+  // https://dom.spec.whatwg.org/#concept-element-custom
+  function becomeCustom(element, definition) {
+    elements.set(element, { state: 'custom', definition, connected: elements.get(element)?.connected === true });
+    host.__tbSetDefined(element);
+    if (definition.formAssociated) host.__tbSetFormAssociated(element);
   }
 
   // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
   function associateWithForms(element, definition) {
-    if (!definition.formAssociated) return;
-    customControls.set(element, { owner: null, disabled: false, flags: null, value: null });
+    if (definition.formAssociated) {
+      customControls.set(element, { owner: null, disabled: false, flags: null, value: null });
+    }
   }
 
-  // https://html.spec.whatwg.org/multipage/custom-elements.html#upgrades
-  function constructElement(element, definition) {
-    elementStates.set(element, 'failed');
-    nativeApply(observe, observer, [element, observerOptions]);
-    if (definition.disableShadow && anyShadowRootOf(element)) {
-      throw new DOMException('the definition disables shadow roots', 'NotSupportedError');
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element
+  function upgradeElement(element, definition) {
+    if (elements.has(element)) return;
+    const record = { state: 'failed', definition, connected: false };
+    elements.set(element, record);
+    const attributes = host.__tbCustomElementAttributes(element);
+    for (let index = 0; index < attributes.length; index++) {
+      const attribute = attributes[index];
+      enqueueCallback(element, definition, 'attributeChangedCallback', [attribute[0], null, attribute[1], attribute[2]]);
     }
-    elementStates.set(element, 'precustomized');
-    associateWithForms(element, definition);
+    if (isConnected(element)) {
+      record.connected = true;
+      enqueueCallback(element, definition, 'connectedCallback', []);
+    }
     try {
-      host.__tbPushCustomConstruction(element);
-      let constructed;
-      try {
-        constructed = nativeConstruct(definition.constructor, [], definition.constructor);
-      } finally {
-        host.__tbDiscardCustomConstruction(element);
+      if (definition.disableShadow && shadowRootOf(element)) {
+        throw new DOMException('the definition disables shadow roots', 'NotSupportedError');
       }
-      if (constructed !== element) throw new TypeError('custom element constructor returned another object');
-      __tbSetPrototypeOf(element, definition.constructor.prototype);
+      record.state = 'precustomized';
+      associateWithForms(element, definition);
+      const registry = registryOf(element);
+      constructInPlace(element, definition, registry === null ? undefined : registries.get(registry));
     } catch (error) {
-      elementStates.set(element, 'failed');
+      record.definition = null;
       customControls.delete(element);
+      dropReactions(element);
       throw error;
     }
-    elementStates.set(element, 'custom');
-    if (definition.formAssociated) host.__tbSetFormAssociated(element);
+    becomeCustom(element, definition);
+    refreshControl(element);
   }
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
@@ -222,452 +160,364 @@ import {
   function refreshControl(element) {
     const control = customControls.get(element);
     if (control === undefined || !isCustom(element)) return;
-    const inTree = isConnected(element);
-    if (inTree && nativeApply(hasAttribute, element, ['form'])) {
-      controlsWithFormAttribute.add(element);
+    const { definition } = elements.get(element);
+    if (isConnected(element) && __tbApply(hasAttribute, element, ['form'])) {
+      agent.controlsWithFormAttribute.add(element);
     } else {
-      controlsWithFormAttribute.delete(element);
-    }
-    if (!inTree) {
-      nativeApply(observe, observer, [nativeApply(getRootNode, element, []), observerOptions]);
+      agent.controlsWithFormAttribute.delete(element);
     }
     const owner = host.__tbFormOwner(element);
     if (owner !== (control.owner?.deref() ?? null)) {
       control.owner = owner === null ? null : new WeakRef(owner);
-      invoke(element, 'formAssociatedCallback', [owner]);
+      enqueueCallback(element, definition, 'formAssociatedCallback', [owner]);
     }
     const disabled = host.__tbIsActuallyDisabled(element);
     if (disabled !== control.disabled) {
       control.disabled = disabled;
-      invoke(element, 'formDisabledCallback', [disabled]);
+      enqueueCallback(element, definition, 'formDisabledCallback', [disabled]);
     }
   }
 
-  function refreshControls(root) {
-    if (definesFormAssociated) visitElements(root, refreshControl);
+  function refreshControls(candidates) {
+    for (let index = 0; index < candidates.length; index++) refreshControl(candidates[index]);
   }
 
   function refreshControlsWithFormAttribute() {
-    for (const element of controlsWithFormAttribute.values()) refreshControl(element);
+    if (agent.controlsWithFormAttribute === undefined) return;
+    for (const element of agent.controlsWithFormAttribute.values()) refreshControl(element);
   }
 
-  // https://html.spec.whatwg.org/multipage/form-elements.html#concept-fieldset-disabled
-  function containsLegend(nodes) {
-    for (let index = 0, length = nativeApply(listLengthGetter, nodes, []); index < length; ++index) {
-      if (nativeApply(listItem, nodes, [index]) instanceof HTMLLegendElement) return true;
-    }
-    return false;
+  const toStrings = value => value === undefined ? [] : __tbIDLSequence(value, __tbIDLString);
+
+  // https://tc39.es/ecma262/#sec-isconstructor — a proxy can be constructed only when its target can
+  function requireConstructor(value) {
+    __tbConstruct(new Proxy(value, { __proto__: null, construct: () => ({}) }), []);
   }
 
-  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
-  function refreshAfterChildListChange(record) {
-    if (!definesFormAssociated) return;
-    refreshControlsWithFormAttribute();
-    if (record.target instanceof HTMLFieldSetElement
-        && (containsLegend(record.removedNodes) || containsLegend(record.addedNodes))) {
-      refreshControls(record.target);
-    }
-  }
-
-  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
-  function refreshAfterAttributeChange(record) {
-    if (!definesFormAssociated || record.attributeNamespace !== null) return;
-    if (record.attributeName === 'id') {
-      refreshControlsWithFormAttribute();
-    } else if (record.attributeName === 'form') {
-      refreshControl(record.target);
-    } else if (record.attributeName === 'disabled') {
-      if (record.target instanceof HTMLFieldSetElement) refreshControls(record.target);
-      else refreshControl(record.target);
+  function readCallbacks(prototype, names, callbacks) {
+    for (let index = 0; index < names.length; index++) {
+      const callback = prototype[names[index]];
+      if (callback === undefined) continue;
+      if (typeof callback !== 'function') throw new TypeError(names[index] + ' is not a function');
+      callbacks[names[index]] = callback;
     }
   }
 
-  function upgradeElement(element, definition) {
-    if (elementStates.has(element) || localNameOf(element) !== definition.name) return;
-    try {
-      constructElement(element, definition);
-      for (const name of definition.observed) {
-        if (nativeApply(hasAttribute, element, [name])) {
-          invoke(element, 'attributeChangedCallback', [name, null, nativeApply(getAttribute, element, [name]), null]);
-        }
-      }
-      if (isConnected(element)) {
-        connected.add(element);
-        invoke(element, 'connectedCallback', []);
-      }
-      refreshControl(element);
-    } catch (error) {
-      console.error(error);
-    }
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-define
+  function readDefinition(name, constructor) {
+    const { prototype } = constructor;
+    if (!isObject(prototype)) throw new TypeError('custom element prototype must be an object');
+    const callbacks = __tbObjectCreate(null);
+    readCallbacks(prototype, callbackNames, callbacks);
+    const observed = callbacks.attributeChangedCallback === undefined
+      ? [] : toStrings(constructor.observedAttributes);
+    const disabledFeatures = toStrings(constructor.disabledFeatures);
+    const formAssociated = Boolean(constructor.formAssociated);
+    if (formAssociated) readCallbacks(prototype, formCallbackNames, callbacks);
+    return {
+      __proto__: null,
+      name,
+      constructor,
+      observed,
+      callbacks,
+      formAssociated,
+      disableInternals: includes(disabledFeatures, 'internals'),
+      disableShadow: includes(disabledFeatures, 'shadow'),
+      constructionStack: [],
+    };
   }
 
-  function upgradeTree(root) {
-    visitElements(root, function(element) {
-      const definition = definitionFor(element);
-      if (definition) enqueueUpgrade(element, definition);
-    });
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#elementdefinitionoptions
+  function extendsOption(options) {
+    if (options === undefined || options === null) return undefined;
+    if (!isObject(options)) throw new TypeError('options is not an object');
+    const value = options.extends;
+    return value === undefined ? undefined : __tbIDLString(value);
   }
 
+  function registryRecord(value) {
+    const record = isObject(value) ? registries.get(value) : undefined;
+    if (record === undefined) throw new TypeError('Illegal invocation');
+    return record;
+  }
+
+  function requireArguments(args, count) {
+    if (args.length < count) throw new TypeError('insufficient arguments');
+  }
+
+  function requireNode(value) {
+    if (!isObject(value)) throw new TypeError('root is not a Node');
+  }
+
+  function notSupported(message) {
+    return new DOMException(message, 'NotSupportedError');
+  }
+
+  function withReactions(steps) {
+    pushReactions();
+    try { steps(); } finally { popReactions(); }
+  }
+
+  function addRegistry(object, scoped) {
+    const record = {
+      __proto__: null,
+      id: host.__tbRegisterCustomElementRegistry(object, scoped),
+      scoped,
+      definitions: new __tbPrivateMap(),
+      constructors: new __tbPrivateMap(),
+      waiting: new __tbPrivateMap(),
+      definitionIsRunning: false,
+    };
+    registries.set(object, record);
+    return record;
+  }
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#customelementregistry
   class CustomElementRegistry {
-    define(name, constructor, options) {
-      name = String(name);
-      if (typeof constructor !== 'function') throw new TypeError('constructor must be callable');
-      const extendsValue = options == null ? undefined : options.extends;
-      const extendsName = extendsValue === undefined ? undefined : String(extendsValue);
-      pushReactions();
+    constructor() { addRegistry(this, true); }
+
+    define(name, constructor) {
+      const registry = registryRecord(this);
+      requireArguments(arguments, 2);
+      name = __tbIDLString(name);
+      if (typeof constructor !== 'function') throw new TypeError('constructor is not a function');
+      const extendsName = extendsOption(arguments[2]);
+      requireConstructor(constructor);
+      if (!isValidName(name)) throw new DOMException('invalid custom element name', 'SyntaxError');
+      if (registry.definitions.has(name)) throw notSupported('the name is already defined');
+      if (registry.constructors.has(constructor)) throw notSupported('the constructor is already defined');
+      if (extendsName !== undefined) throw notSupported('customized built-in elements are not supported');
+      if (registry.definitionIsRunning) throw notSupported('another definition is running');
+      let definition;
+      registry.definitionIsRunning = true;
       try {
-        if (!validName(name)) throw new DOMException('invalid custom element name', 'SyntaxError');
-        if (extendsName !== undefined) {
-          throw new DOMException('customized built-in elements are not supported', 'NotSupportedError');
+        definition = readDefinition(name, constructor);
+      } finally {
+        registry.definitionIsRunning = false;
+      }
+      withReactions(() => {
+        if (definition.formAssociated) agent.controlsWithFormAttribute ??= new __tbPrivateSet();
+        registry.definitions.set(name, definition);
+        registry.constructors.set(constructor, definition);
+        host.__tbNoteCustomDefined(definition.formAssociated);
+        const candidates = host.__tbUpgradeCandidates(registry.id, null, name);
+        for (let index = 0; index < candidates.length; index++) {
+          enqueueReaction(candidates[index], upgradeReaction, [definition]);
         }
-        if (definitions.has(name) || constructors.has(constructor)) {
-          throw new DOMException('custom element is already defined', 'NotSupportedError');
-        }
-        // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-define
-        if (definitionRunning) throw new DOMException('custom element definition is running', 'NotSupportedError');
-        let callbacks;
-        let observed;
-        let disabledFeatures;
-        let formAssociated;
-        definitionRunning = true;
-        try {
-          callbacks = createObject(null);
-          observed = [];
-          const prototype = constructor.prototype;
-          if (prototype === null || (typeof prototype !== 'object' && typeof prototype !== 'function')) {
-            throw new TypeError('custom element prototype must be an object');
-          }
-          for (let index = 0; index < callbackNames.length; ++index) {
-            const key = callbackNames[index];
-            const callback = prototype[key];
-            if (callback !== undefined && typeof callback !== 'function') throw new TypeError('custom element callback must be callable');
-            callbacks[key] = callback;
-          }
-          if (callbacks.attributeChangedCallback !== undefined) {
-            observed = toSequence(constructor.observedAttributes);
-          }
-          disabledFeatures = toSequence(constructor.disabledFeatures);
-          formAssociated = Boolean(constructor.formAssociated);
-          if (formAssociated) {
-            for (let index = 0; index < formCallbackNames.length; ++index) {
-              const key = formCallbackNames[index];
-              const callback = prototype[key];
-              if (callback !== undefined && typeof callback !== 'function') {
-                throw new TypeError('custom element callback must be callable');
-              }
-              callbacks[key] = callback;
-            }
-          }
-        } finally {
-          definitionRunning = false;
-        }
-        const definition = {
-          name,
-          constructor,
-          observed,
-          callbacks,
-          formAssociated,
-          disableInternals: nativeApply(arrayIncludes, disabledFeatures, ['internals']),
-          disableShadow: nativeApply(arrayIncludes, disabledFeatures, ['shadow']),
-        };
-        definesFormAssociated ||= formAssociated;
-        definitions.set(name, definition);
-        constructors.set(constructor, name);
-        noteDefined();
-        ensureObserving();
-        upgradeTree(document);
-        const waiter = pending.get(name);
-        if (waiter) {
+        const waiter = registry.waiting.get(name);
+        if (waiter !== undefined) {
+          registry.waiting.delete(name);
           waiter.resolve(constructor);
-          pending.delete(name);
         }
-      } finally { popReactions(); }
+      });
     }
-    get(name) { return definitions.get(String(name))?.constructor; }
-    getName(constructor) { return constructors.get(constructor) ?? null; }
+
+    get(name) {
+      const registry = registryRecord(this);
+      requireArguments(arguments, 1);
+      return registry.definitions.get(__tbIDLString(name))?.constructor;
+    }
+
+    getName(constructor) {
+      const registry = registryRecord(this);
+      if (typeof constructor !== 'function') throw new TypeError('constructor is not a function');
+      return registry.constructors.get(constructor)?.name ?? null;
+    }
+
     whenDefined(name) {
-      name = String(name);
-      if (!validName(name)) return Promise.reject(new DOMException('invalid custom element name', 'SyntaxError'));
-      const definition = definitions.get(name);
-      if (definition) return Promise.resolve(definition.constructor);
-      let waiter = pending.get(name);
-      if (!waiter) {
-        let resolve;
-        const promise = new Promise(done => { resolve = done; });
-        waiter = { promise, resolve };
-        pending.set(name, waiter);
-      }
-      return waiter.promise;
-    }
-    upgrade(root) {
-      pushReactions();
-      try { upgradeTree(root); } finally { popReactions(); }
-    }
-  }
-
-  const registry = new CustomElementRegistry();
-  const __tbCustomElementsRegistry = registry;
-  __tbDefineProperty(globalThis, 'CustomElementRegistry', {
-    value: CustomElementRegistry, writable: true, configurable: true,
-  });
-  __tbDefineProperty(globalThis, 'customElements', {
-    value: registry, writable: false, configurable: true,
-  });
-
-  const nativeCreateElement = Document.prototype.createElement;
-  // https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor
-  host.__tbConstructCustomElement = function(newTarget) {
-    if (host.__tbHasCustomConstruction()) {
-      const value = host.__tb_construct('HTMLElement');
-      if (newTarget && newTarget.prototype) {
-        __tbSetPrototypeOf(value, newTarget.prototype);
-      }
-      return value;
-    }
-    const name = constructors.get(newTarget);
-    if (name === undefined) {
-      throw new TypeError('Illegal constructor');
-    }
-    ensureObserving();
-    const element = nativeApply(nativeCreateElement, document, [name]);
-    elementStates.set(element, 'custom');
-    const definition = definitions.get(name);
-    associateWithForms(element, definition);
-    if (definition.formAssociated) host.__tbSetFormAssociated(element);
-    nativeApply(observe, observer, [element, observerOptions]);
-    const proto = newTarget.prototype;
-    if (proto !== null && (typeof proto === 'object' || typeof proto === 'function')) {
-      __tbSetPrototypeOf(element, proto);
-    }
-    return element;
-  };
-  Document.prototype.createElement = function(name, options) {
-    const element = nativeCreateElement.call(this, name, options);
-    const definition = definitionFor(element);
-    if (definition) {
-      pushReactions();
-      try { enqueueUpgrade(element, definition); } finally { popReactions(); }
-    }
-    return element;
-  };
-
-  // https://dom.spec.whatwg.org/#concept-create-element
-  // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
-  const defaultViewGetter = __tbGetOwnPropertyDescriptor(Document.prototype, 'defaultView').get;
-  const innerHTML = __tbGetOwnPropertyDescriptor(Element.prototype, 'innerHTML');
-  function upgradeFromNodeDocument(root) {
-    const document = nativeApply(ownerDocumentGetter, root, []);
-    if (!document) return;
-    const view = nativeApply(defaultViewGetter, document, []);
-    const foreign = view && view.customElements;
-    if (!foreign || foreign === __tbCustomElementsRegistry) return;
-    if (typeof foreign.upgrade === 'function') {
-      foreign.upgrade(root);
-    }
-  }
-  if (innerHTML && innerHTML.set) {
-    __tbDefineProperty(Element.prototype, 'innerHTML', {
-      configurable: true,
-      enumerable: innerHTML.enumerable,
-      get: innerHTML.get,
-      set: function(value) {
-        nativeApply(innerHTML.set, this, [value]);
-        if (isConnected(this)) upgradeFromNodeDocument(this);
-      },
-    });
-  }
-  // https://dom.spec.whatwg.org/#concept-node-insert
-  host.__tbHasCustomElement = function(name) {
-    return definitions.has(name);
-  };
-  // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-  host.__tbConstructParsedElement = function(element) {
-    const definition = definitionFor(element);
-    if (!definition || elementStates.has(element)) return false;
-    try {
-      constructElement(element, definition);
-      pendingParsed.add(element);
-      return true;
-    } catch (error) {
-      console.error(error);
-      return false;
-    }
-  };
-  host.__tbFinishParsedElement = function(element) {
-    const definition = definitions.get(localNameOf(element));
-    if (!definition) return;
-    pushReactions();
-    try {
-      for (const name of definition.observed) {
-        if (nativeApply(hasAttribute, element, [name])) {
-          invoke(element, 'attributeChangedCallback', [name, null, nativeApply(getAttribute, element, [name]), null]);
-        }
-      }
-    } finally { popReactions(); }
-  };
-  host.__tbNotifyParsedConnected = function(root) {
-    pendingParsed.delete(root);
-    if (!isConnected(root) || definitions.size === 0) return;
-    pushReactions();
-    try {
-      refreshControls(root);
-      notifyConnected(root);
-    } finally { popReactions(); }
-  };
-  host.__tbUpgradeParsedTree = function(root) {
-    if (isConnected(root)) upgradeFromNodeDocument(root);
-    if (definitions.size === 0) return;
-    pushReactions();
-    try { upgradeTree(root); } finally { popReactions(); }
-  };
-
-  // https://dom.spec.whatwg.org/#concept-node-adopt
-  function insertedNodes(node) {
-    if (nativeApply(nodeTypeGetter, node, []) !== 11) return [node];
-    const children = [];
-    for (let child = nativeApply(firstChildGetter, node, []); child; child = nativeApply(nextSiblingGetter, child, [])) {
-      children.push(child);
-    }
-    return children;
-  }
-  for (const name of ['appendChild', 'insertBefore', 'replaceChild']) {
-    const native = Node.prototype[name];
-    const insertion = function() {
-      const inserted = insertedNodes(arguments[0]);
-      const result = nativeApply(native, this, arguments);
-      pushReactions();
       try {
-        for (const node of inserted) {
-          if (isConnected(node)) upgradeTree(node);
+        const registry = registryRecord(this);
+        requireArguments(arguments, 1);
+        name = __tbIDLString(name);
+        if (!isValidName(name)) throw new DOMException('invalid custom element name', 'SyntaxError');
+        const definition = registry.definitions.get(name);
+        if (definition !== undefined) return new Promise(resolve => resolve(definition.constructor));
+        let waiter = registry.waiting.get(name);
+        if (waiter === undefined) {
+          waiter = { __proto__: null };
+          waiter.promise = new Promise(resolve => { waiter.resolve = resolve; });
+          registry.waiting.set(name, waiter);
         }
-      } finally { popReactions(); }
-      return result;
-    };
-    __tbDefineProperty(insertion, 'length', { value: native.length });
-    __tbDefineProperty(insertion, 'name', { value: native.name });
-    Node.prototype[name] = insertion;
+        return waiter.promise;
+      } catch (error) {
+        return new Promise((resolve, reject) => reject(error));
+      }
+    }
+
+    upgrade(root) {
+      const registry = registryRecord(this);
+      requireNode(root);
+      withReactions(() => upgradeAll(host.__tbUpgradeCandidates(registry.id, root, null)));
+    }
+
+    initialize(root) {
+      const registry = registryRecord(this);
+      requireNode(root);
+      withReactions(() => upgradeAll(host.__tbInitializeCustomElementRegistry(registry.id, root)));
+    }
   }
 
-  // https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-callback-reaction
-  function collectRecords(records) {
-    const snapshots = createObject(null);
-    snapshots.length = records.length;
-    for (let index = 0; index < records.length; ++index) {
-      const record = records[index];
-      snapshots[index] = {
-        type: nativeApply(recordGetters.type, record, []),
-        target: nativeApply(recordGetters.target, record, []),
-        removedNodes: nativeApply(recordGetters.removedNodes, record, []),
-        addedNodes: nativeApply(recordGetters.addedNodes, record, []),
-        attributeName: nativeApply(recordGetters.attributeName, record, []),
-        attributeNamespace: nativeApply(recordGetters.attributeNamespace, record, []),
-        oldValue: nativeApply(recordGetters.oldValue, record, []),
-      };
-    }
-    records = snapshots;
-    const values = new MapConstructor();
-    const newValues = new MapConstructor();
-    for (let index = records.length - 1; index >= 0; --index) {
-      const record = records[index];
-      if (record.type !== 'attributes') continue;
-      let namespaces = nativeApply(mapGet, values, [record.target]);
-      if (!namespaces) nativeApply(mapSet, values, [record.target, namespaces = new MapConstructor()]);
-      let attributes = nativeApply(mapGet, namespaces, [record.attributeNamespace]);
-      if (!attributes) nativeApply(mapSet, namespaces, [record.attributeNamespace, attributes = new MapConstructor()]);
-      const key = record.attributeName;
-      const value = nativeApply(mapHas, attributes, [key]) ? nativeApply(mapGet, attributes, [key]) : nativeApply(getAttributeNS, record.target, [record.attributeNamespace, key]);
-      nativeApply(mapSet, newValues, [record, value]);
-      nativeApply(mapSet, attributes, [key, record.oldValue]);
-    }
-    for (let index = 0; index < records.length; ++index) {
-      const record = records[index];
-      if (record.type === 'childList') {
-        const removed = record.removedNodes;
-        for (let childIndex = 0, length = nativeApply(listLengthGetter, removed, []); childIndex < length; ++childIndex) {
-          const node = nativeApply(listItem, removed, [childIndex]);
-          refreshControls(node);
-          if (atomicMoves.has(node)) continue;
-          notifyDisconnected(node);
-        }
-        const added = record.addedNodes;
-        for (let childIndex = 0, length = nativeApply(listLengthGetter, added, []); childIndex < length; ++childIndex) {
-          const node = nativeApply(listItem, added, [childIndex]);
-          refreshControls(node);
-          if (atomicMoves.has(node)) {
-            atomicMoves.delete(node);
-            continue;
-          }
-          if (isConnected(node)) upgradeTree(node);
-          notifyConnected(node);
-        }
-        refreshAfterChildListChange(record);
-      } else if (record.type === 'attributes') {
-        const definition = isCustom(record.target) ? definitions.get(localNameOf(record.target)) : undefined;
-        if (definition && nativeApply(arrayIncludes, definition.observed, [record.attributeName])) {
-          invoke(record.target, 'attributeChangedCallback', [
-            record.attributeName, record.oldValue, nativeApply(mapGet, newValues, [record]), record.attributeNamespace,
-          ]);
-        }
-        refreshAfterAttributeChange(record);
-      }
-    }
+  function upgradeAll(candidates) {
+    for (let index = 0; index < candidates.length; index++) tryUpgrade(candidates[index]);
   }
-  const observer = new MutationObserver(collectRecords);
-  const takeRecords = MutationObserver.prototype.takeRecords;
-  host.__tbCollectCustomReactions = function() {
-    collectRecords(nativeApply(takeRecords, observer, []));
+
+  __tbDefineEnumerableMembers(CustomElementRegistry.prototype);
+  __tbDefineProperty(CustomElementRegistry.prototype, Symbol.toStringTag, {
+    __proto__: null, value: 'CustomElementRegistry', writable: false, enumerable: false, configurable: true,
+  });
+  __tbDefineInterface('CustomElementRegistry', CustomElementRegistry);
+  const customElements = __tbObjectCreate(CustomElementRegistry.prototype);
+  const ownRegistry = addRegistry(customElements, false);
+  __tbDefineGlobalAttribute('customElements', () => customElements);
+
+  // https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor
+  host.__tbConstructCustomElement = newTarget => {
+    const registry = activeConstructors.get(newTarget) ?? ownRegistry;
+    const definition = registry.constructors.get(newTarget);
+    if (definition === undefined) throw new TypeError('Illegal constructor');
+    let { prototype } = newTarget;
+    if (!isObject(prototype)) prototype = host.__tbFallbackPrototype(newTarget);
+    const { constructionStack } = definition;
+    if (constructionStack.length === 0) {
+      const element = host.__tbCreateCustomElement(definition.name, registry.id);
+      __tbSetPrototypeOf(element, prototype);
+      associateWithForms(element, definition);
+      becomeCustom(element, definition);
+      return element;
+    }
+    const element = constructionStack[constructionStack.length - 1];
+    if (element === alreadyConstructed) throw new TypeError('the element is already constructed');
+    __tbSetPrototypeOf(element, prototype);
+    constructionStack[constructionStack.length - 1] = alreadyConstructed;
+    return element;
   };
-  const observerOptions = {
-    subtree: true, childList: true, attributes: true, attributeOldValue: true,
-  };
-  let observing = false;
-  function ensureObserving() {
-    if (observing) return;
-    observing = true;
-    nativeApply(observe, observer, [document, observerOptions]);
-  }
-  const nativeAttachShadow = Element.prototype.attachShadow;
-  if (typeof nativeAttachShadow === 'function') {
-    Element.prototype.attachShadow = function attachShadow(init) {
-      // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
-      if (definitionFor(this)?.disableShadow) {
-        throw new DOMException('the definition disables shadow roots', 'NotSupportedError');
+
+  host.__tbCustomElementEngine = {
+    __proto__: null,
+
+    identify(object) { return registries.get(object)?.id; },
+
+    // https://dom.spec.whatwg.org/#concept-node-remove
+    // https://dom.spec.whatwg.org/#concept-node-insert
+    children(removed, added, fieldsetControls) {
+      for (let index = 0; index < removed.length; index++) {
+        const element = removed[index];
+        refreshControl(element);
+        const record = elements.get(element);
+        if (record === undefined || !record.connected) continue;
+        record.connected = false;
+        if (record.state === 'custom') enqueueCallback(element, record.definition, 'disconnectedCallback', []);
       }
-      const hadShadow = anyShadowRootOf(this) !== null;
-      const shadow = nativeApply(nativeAttachShadow, this, [init]);
-      if (shadow) {
-        nativeApply(observe, observer, [shadow, observerOptions]);
-        const state = elementStates.get(this);
-        if (!hadShadow && state !== 'precustomized' && state !== 'custom') {
-          shadowsHiddenFromInternals.add(shadow);
+      for (let index = 0; index < added.length; index++) {
+        const element = added[index];
+        refreshControl(element);
+        if (!isConnected(element)) continue;
+        const record = elements.get(element);
+        if (record === undefined) {
+          tryUpgrade(element);
+        } else if (record.state === 'custom' && !record.connected) {
+          record.connected = true;
+          enqueueCallback(element, record.definition, 'connectedCallback', []);
         }
       }
-      return shadow;
-    };
-  }
+      refreshControlsWithFormAttribute();
+      refreshControls(fieldsetControls);
+    },
+
+    // https://dom.spec.whatwg.org/#handle-attribute-changes
+    attribute(target, name, oldValue, newValue, namespace, fieldsetControls) {
+      const record = elements.get(target);
+      if (record?.state === 'custom') {
+        enqueueCallback(target, record.definition, 'attributeChangedCallback', [name, oldValue, newValue, namespace]);
+      }
+      if (namespace !== null) return;
+      if (name === 'id') refreshControlsWithFormAttribute();
+      else if (name === 'form' || name === 'disabled') refreshControl(target);
+      refreshControls(fieldsetControls);
+    },
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    adopted(candidates, oldDocument, newDocument) {
+      for (let index = 0; index < candidates.length; index++) {
+        const record = elements.get(candidates[index]);
+        if (record?.state === 'custom') {
+          enqueueCallback(candidates[index], record.definition, 'adoptedCallback', [oldDocument, newDocument]);
+        }
+      }
+    },
+
+    // https://dom.spec.whatwg.org/#move
+    moved(candidates, fieldsetControls) {
+      for (let index = 0; index < candidates.length; index++) {
+        const element = candidates[index];
+        refreshControl(element);
+        const record = elements.get(element);
+        if (record?.state === 'custom' && record.connected) enqueueConnectedMove(element, record.definition);
+      }
+      refreshControlsWithFormAttribute();
+      refreshControls(fieldsetControls);
+    },
+
+    upgrade: upgradeAll,
+
+    defines(registry, name) { return registries.get(registry).definitions.has(name); },
+
+    // https://dom.spec.whatwg.org/#concept-create-element
+    create(document, name, prefix, registryObject, stackIsEmpty) {
+      const registry = registries.get(registryObject);
+      const definition = registry.definitions.get(name);
+      if (definition === undefined) return undefined;
+      try {
+        let element;
+        try {
+          element = constructActively(definition, registry);
+        } finally {
+          if (stackIsEmpty) host.__tbPerformMicrotaskCheckpoint();
+        }
+        host.__tbAcceptConstructed(element, document, name, prefix, registry.id);
+        return element;
+      } catch (error) {
+        host.__tbReportConstructorError(definition.constructor, error);
+        const element = host.__tbCreateFailedElement(document, name, prefix, registry.id);
+        elements.set(element, { state: 'failed', definition: null, connected: false });
+        return element;
+      }
+    },
+
+    // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
+    disablesShadow(element) { return definitionFor(element)?.disableShadow === true; },
+
+    // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
+    shadowAttached(element, shadow) {
+      const state = elements.get(element)?.state;
+      if (state !== 'precustomized' && state !== 'custom') shadowsHiddenFromInternals.add(shadow);
+    },
+  };
 
   // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-attachinternals
-  host.__tbClaimInternals = function(element) {
+  host.__tbClaimInternals = element => {
     const definition = definitionFor(element);
-    const state = elementStates.get(element);
-    if (!definition || definition.disableInternals || attachedInternals.has(element)
+    const state = elements.get(element)?.state;
+    if (definition === undefined || definition.disableInternals || attachedInternals.has(element)
         || (state !== 'precustomized' && state !== 'custom')) {
-      throw new DOMException('the element cannot have internals attached', 'NotSupportedError');
+      throw notSupported('the element cannot have internals attached');
     }
     attachedInternals.add(element);
   };
 
   // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-shadowroot
-  host.__tbInternalsShadowRoot = function(element) {
-    const shadow = anyShadowRootOf(element);
+  host.__tbInternalsShadowRoot = element => {
+    const shadow = shadowRootOf(element) || null;
     return shadow !== null && !shadowsHiddenFromInternals.has(shadow) ? shadow : null;
   };
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
-  host.__tbResetCustomControls = function(form) {
-    if (!definesFormAssociated) return;
+  host.__tbResetCustomControls = form => {
+    if (agent.controlsWithFormAttribute === undefined) return;
     for (const element of host.__tbFormElements(form)) {
-      if (customControls.has(element)) invoke(element, 'formResetCallback', []);
+      if (customControls.has(element) && isCustom(element)) {
+        enqueueCallback(element, elements.get(element).definition, 'formResetCallback', []);
+      }
     }
   };
 }

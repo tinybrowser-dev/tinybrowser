@@ -43,6 +43,7 @@ pub(crate) struct RealmRegistry {
     pub(crate) attributes: AttributeRegistry,
     pub(crate) observers: super::observers::MutationObservers,
     pub(crate) reactions: super::reactions::CustomElementReactions,
+    pub(crate) custom_elements: super::bindings::custom_elements::CustomElements,
     pub(crate) private_slots: Option<PrivateSlots>,
     documents: FxHashMap<u32, Weak<RefCell<World>>>,
     released_realms: bool,
@@ -583,6 +584,7 @@ impl RealmRegistry {
 
     pub(crate) fn forget_document(&mut self, id: u32) {
         self.attributes.forget_document(id);
+        self.custom_elements.forget_document(id);
         self.documents.remove(&id);
         self.same_object
             .retain(|(node, _)| node.document_id() != id);
@@ -652,6 +654,7 @@ impl RealmRegistry {
         if from != to {
             self.adopted_ids.insert(from, to);
         }
+        self.reactions.rekey(from, to);
         for member in SameObject::ALL {
             self.same_object.rekey(&(from, member), (to, member));
         }
@@ -712,6 +715,7 @@ impl RealmRegistry {
     pub(crate) fn clear(&mut self) {
         self.attributes.clear();
         self.reactions.clear();
+        self.custom_elements = super::bindings::custom_elements::CustomElements::default();
         self.private_slots = None;
         self.documents.clear();
         self.frames.clear();
@@ -1560,7 +1564,6 @@ pub(crate) struct DocumentState {
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
     pub(crate) bypass_csp: bool,
 
-    pub(crate) custom_construction: Vec<NodeId>,
     remote_ids: HashMap<NodeId, u64>,
     remote_nodes: HashMap<u64, NodeId>,
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes
@@ -1582,6 +1585,8 @@ pub(crate) struct DocumentState {
     pub(crate) pending_parser_script: Option<(u32, BlitzNodeId, bool)>,
     // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
     pub(crate) script_nesting_level: usize,
+    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+    pub(crate) parser_calling_script: crate::document::parser::CallingScript,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
     pub(crate) throw_on_dynamic_markup_insertion: usize,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-opens-during-unload-counter
@@ -1674,7 +1679,6 @@ impl DocumentState {
         self.worker_referrer_policy = None;
         self.worker_module_csp = None;
         self.worker_owner_csp = None;
-        self.custom_construction.clear();
         self.remote_ids.clear();
         self.remote_nodes.clear();
         self.dialog_return_values.clear();
@@ -4204,6 +4208,15 @@ impl World {
             .scheduler_tasks
             .borrow_mut()
             .forget_realm(self.realm);
+        {
+            let mut registry = self.runtime.registry.borrow_mut();
+            let registry = &mut *registry;
+            registry.custom_elements.forget_realm(self.realm);
+            registry.observers.record_custom_element_changes(
+                registry.custom_elements.is_active(),
+                &mut self.runtime.documents.borrow_mut(),
+            );
+        }
         if self.isolated.is_some() {
             self.win.borrow_mut().events.forget_realm(self.realm);
             return;
@@ -4498,6 +4511,7 @@ pub(super) fn match_observation(
         JournalEntry::ChildList { target, .. } => (*target, 0_u8),
         JournalEntry::Attributes { target, .. } => (*target, 1_u8),
         JournalEntry::CharacterData { target, .. } => (*target, 2_u8),
+        JournalEntry::Adopted { .. } => return None,
     };
     if target.document != document {
         return None;
@@ -4545,25 +4559,21 @@ pub(super) fn match_observation(
         want_attribute_old_value |= observation.options.attribute_old_value;
         want_character_data_old_value |= observation.options.character_data_old_value;
     }
-    first_registration.map(|(depth, order)| {
-        (
-            depth,
-            order,
-            record(
-                want_attribute_old_value,
-                want_character_data_old_value,
-                entry,
-            ),
-        )
-    })
+    let (depth, order) = first_registration?;
+    let record = record(
+        want_attribute_old_value,
+        want_character_data_old_value,
+        entry,
+    )?;
+    Some((depth, order, record))
 }
 
 fn record(
     want_attribute_old_value: bool,
     want_character_data_old_value: bool,
     entry: &JournalEntry,
-) -> RecordData {
-    match entry {
+) -> Option<RecordData> {
+    Some(match entry {
         JournalEntry::ChildList {
             target,
             added,
@@ -4595,7 +4605,8 @@ fn record(
             old_value: want_character_data_old_value.then(|| old_value.clone()),
             ..RecordData::new("characterData", Handle(*target))
         },
-    }
+        JournalEntry::Adopted { .. } => return None,
+    })
 }
 
 pub(super) fn observes_region(
@@ -4608,6 +4619,7 @@ pub(super) fn observes_region(
         JournalEntry::ChildList { target, .. }
         | JournalEntry::Attributes { target, .. }
         | JournalEntry::CharacterData { target, .. } => *target,
+        JournalEntry::Adopted { .. } => return false,
     };
     if target.document != document {
         return false;

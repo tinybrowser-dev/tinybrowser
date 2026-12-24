@@ -2990,9 +2990,16 @@ impl Document {
             document_element: !self.content_scripts_started,
             script: self.js.get().is_none(),
         };
+        let calling_script = if crate::js::is_execution_context_stack_empty() {
+            self::parser::CallingScript::None
+        } else {
+            self::parser::CallingScript::Running
+        };
         let run = || match drive {
-            ParserDrive::Continue => self::parser::drive(world, document, stops),
-            ParserDrive::FinishInput => self::parser::close_input(world, document, stops),
+            ParserDrive::Continue => self::parser::drive(world, document, stops, calling_script),
+            ParserDrive::FinishInput => {
+                self::parser::close_input(world, document, stops, calling_script)
+            }
         };
         match self.js.get() {
             Some(js) => js.with_parser_turn(run),

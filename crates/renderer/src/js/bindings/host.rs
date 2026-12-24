@@ -1383,26 +1383,51 @@ pub(crate) fn resolved_promise<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     Ok(promise.into_value())
 }
 
+// https://webidl.spec.whatwg.org/#js-nullable-type
+pub(crate) enum NullableObject {
+    Missing,
+    Null,
+    Object(Persistent<Object<'static>>),
+}
+
 // https://webidl.spec.whatwg.org/#es-dictionary
-// https://webidl.spec.whatwg.org/#es-interface
+pub(crate) fn dict_nullable_object<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    key: &str,
+) -> Result<NullableObject> {
+    let value: Value = object.get(key)?;
+    if value.is_undefined() {
+        Ok(NullableObject::Missing)
+    } else if value.is_null() {
+        Ok(NullableObject::Null)
+    } else {
+        interface_object(ctx, &value).map(NullableObject::Object)
+    }
+}
+
+// https://webidl.spec.whatwg.org/#es-dictionary
 pub(crate) fn dict_object<'js>(
     ctx: &Ctx<'js>,
     object: &Object<'js>,
     key: &str,
-    nullable: bool,
 ) -> Result<Option<Persistent<Object<'static>>>> {
     let value: Value = object.get(key)?;
-    // https://webidl.spec.whatwg.org/#es-interface
-    if value.is_undefined() || (nullable && value.is_null()) {
+    if value.is_undefined() {
         return Ok(None);
     }
-    let Some(object) = value.as_object() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "interface dictionary member must be an object",
-        ));
-    };
-    Ok(Some(Persistent::save(ctx, object.clone())))
+    interface_object(ctx, &value).map(Some)
+}
+
+// https://webidl.spec.whatwg.org/#es-interface
+fn interface_object<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+) -> Result<Persistent<Object<'static>>> {
+    let object = value.as_object().ok_or_else(|| {
+        Exception::throw_type(ctx, "interface dictionary member must be an object")
+    })?;
+    Ok(Persistent::save(ctx, object.clone()))
 }
 
 // https://webidl.spec.whatwg.org/#js-sequence

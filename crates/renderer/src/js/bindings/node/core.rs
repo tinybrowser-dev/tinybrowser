@@ -9,12 +9,13 @@ use super::super::{
     valid_attribute_local_name, with_node_data, world, world_for_node, wrap_node,
 };
 use crate::dom::adoption::{ShadowRoots, clone_within_document, materialize_import};
+use crate::dom::custom_element_registry::Registries;
 
 use blitz_dom::NodeData;
 
 use crate::dom_string::DomString;
 
-use rquickjs::{Ctx, Exception, Function, Persistent, Result, Value};
+use rquickjs::{Ctx, Exception, Persistent, Result, Value};
 
 use crate::js::world::World;
 
@@ -1662,6 +1663,7 @@ impl JsNode {
                 &mut parsed.document,
                 self.handle.get().0.document,
                 &snapshot,
+                Registries::Copy,
             )
             .map_err(|err| throw_dom_error(&ctx, err))?;
             // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:cloning-steps
@@ -1691,6 +1693,8 @@ impl JsNode {
         };
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         super::super::install_parsed_handlers(&ctx, clone, super::super::HandlerUpdate::IfAbsent)?;
+        // https://dom.spec.whatwg.org/#clone-a-single-node
+        super::super::custom_elements::upgrade(&ctx, &[clone])?;
         wrap_node(&ctx, clone)
     }
 
@@ -2174,7 +2178,7 @@ pub(super) fn move_before_node(
     if connected {
         // https://dom.spec.whatwg.org/#move
         // https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-callback-reaction
-        note_connected_move(ctx, node)?;
+        super::super::custom_elements::note_connected_move(ctx, node)?;
     }
     schedule_mutation_delivery(ctx)
 }
@@ -2238,67 +2242,6 @@ pub(super) fn reposition_moved_frame(ctx: &Ctx<'_>, moved: NodeId) -> Result<()>
         .tree
         .reposition(frame, before);
     Ok(())
-}
-
-pub(super) fn note_connected_move(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbNoteConnectedMove")
-    else {
-        return Ok(());
-    };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
-}
-
-// https://dom.spec.whatwg.org/#concept-create-element
-pub(super) fn upgrade_parsed_trees(ctx: &Ctx<'_>, roots: &[NodeId]) -> Result<()> {
-    if !crate::js::reactions::any_defined(ctx)? {
-        return Ok(());
-    }
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbUpgradeParsedTree")
-    else {
-        return Ok(());
-    };
-    for root in roots {
-        hook.call::<_, ()>((wrap_node(ctx, *root)?,))?;
-    }
-    Ok(())
-}
-
-// https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-pub(crate) fn has_custom_element(ctx: &Ctx<'_>, name: &str) -> bool {
-    let Ok(hook) = crate::js::bridge::object(ctx)
-        .and_then(|obj| obj.get::<_, Function>("__tbHasCustomElement"))
-    else {
-        return false;
-    };
-    hook.call::<_, bool>((name,)).unwrap_or(false)
-}
-
-pub(crate) fn construct_parsed_element(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbConstructParsedElement")
-    else {
-        return Ok(false);
-    };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
-}
-
-pub(crate) fn finish_parsed_element(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbFinishParsedElement")
-    else {
-        return Ok(());
-    };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
-}
-
-pub(crate) fn notify_parsed_connected(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbNotifyParsedConnected")
-    else {
-        return Ok(());
-    };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
 }
 
 pub(in crate::js::bindings) fn insert_converted_node(

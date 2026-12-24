@@ -13,6 +13,7 @@ pub(crate) use attributes::{HandlerUpdate, install_parsed_handlers};
 mod clone;
 mod collections;
 mod cssom_host;
+pub(crate) mod custom_elements;
 mod document;
 mod element_internals;
 mod element_reference;
@@ -29,9 +30,6 @@ mod node;
 mod origin;
 mod performance;
 pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_script};
-pub(crate) use node::{
-    construct_parsed_element, finish_parsed_element, has_custom_element, notify_parsed_connected,
-};
 mod parsing;
 mod range;
 mod scheduler;
@@ -919,7 +917,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     Class::<JsXPathResult>::define(&globals)?;
     Class::<JsXPathExpression>::define(&globals)?;
     Class::<JsXPathEvaluator>::define(&globals)?;
-    node::install_custom_construction(ctx)?;
+    custom_elements::install(ctx)?;
     crate::js::bridge::object(ctx)?.set("__tb_handlerNames", HANDLER_ATTRIBUTES.to_vec())?;
     crate::js::bridge::object(ctx)?
         .set("__tb_windowHandlerNames", WINDOW_HANDLER_NAMES.to_vec())?;

@@ -10,7 +10,6 @@ use super::super::{
 };
 use super::JsNode;
 use super::core::{adopt_node, insert_tree_node, insertion_tree_nodes, remove_tree_node};
-use super::document::create_node_id;
 use super::element::{content_attr, reflect_clamped_ulong};
 
 include!(concat!(env!("OUT_DIR"), "/HTMLTableCaptionElement.rs"));
@@ -401,13 +400,7 @@ fn delete_at(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind, index: i32) ->
 // https://html.spec.whatwg.org/multipage/tables.html#create-a-table-element
 fn create_table_element(ctx: &Ctx<'_>, owner: NodeId, local: &str) -> Result<NodeId> {
     let name = QualName::new(None, html_namespace(), LocalName::from(local));
-    create_node_id(ctx, owner, |parsed| {
-        parsed
-            .document
-            .base
-            .mutate()
-            .create_element(name, Vec::new())
-    })
+    super::super::custom_elements::new_element(ctx, owner, name, None)
 }
 
 // https://dom.spec.whatwg.org/#concept-node-pre-insert

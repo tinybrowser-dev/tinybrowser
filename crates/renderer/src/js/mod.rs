@@ -35,9 +35,7 @@ pub(crate) use bindings::ResourceTiming;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{HandlerUpdate, install_parsed_handlers};
 pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};
-pub(crate) use bindings::{
-    construct_parsed_element, finish_parsed_element, has_custom_element, notify_parsed_connected,
-};
+pub(crate) use bindings::{custom_elements, host};
 
 // https://w3c.github.io/IntersectionObserver/#compute-the-intersection
 #[derive(Clone, Copy)]
@@ -801,6 +799,11 @@ thread_local! {
     static JS_TURN_DEPTH: Cell<usize> = const { Cell::new(0) };
     // https://html.spec.whatwg.org/multipage/webappapis.html#entry
     static ENTRY_WORLDS: RefCell<Vec<Weak<RefCell<World>>>> = const { RefCell::new(Vec::new()) };
+}
+
+// https://tc39.es/ecma262/#execution-context-stack
+pub(crate) fn is_execution_context_stack_empty() -> bool {
+    JS_TURN_DEPTH.with(|depth| depth.get() == 0)
 }
 
 pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {
@@ -2475,7 +2478,7 @@ impl JsRealm {
                 .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
             bridge::evaluate_bundle(&ctx, &shims::ISOLATED_EXTRA)?;
             crate::js::canvas::install_serialization(&ctx)?;
-            reactions::capture(&ctx)?;
+            bindings::custom_elements::capture(&ctx)?;
             if let Ok(constructor) = ctx.globals().get::<_, Object>("PopStateEvent")
                 && let Ok(prototype) = constructor.get::<_, Object>("prototype")
             {
@@ -2536,7 +2539,7 @@ impl JsRealm {
                 encoding::install(&ctx)?;
                 bridge::evaluate_bundle(&ctx, &shims::WINDOW)?;
                 crate::js::canvas::install_serialization(&ctx)?;
-                reactions::capture(&ctx)?;
+                bindings::custom_elements::capture(&ctx)?;
                 for name in ["PopStateEvent", "HashChangeEvent"] {
                     let constructor: Object = ctx.globals().get(name)?;
                     let prototype: Object = constructor.get("prototype")?;

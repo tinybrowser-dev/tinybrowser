@@ -279,7 +279,9 @@ impl BlitzDocument {
             } if namespace.is_empty() => {
                 self.slot_attribute_steps(target.node, name, old_value.as_deref());
             }
-            JournalEntry::Attributes { .. } | JournalEntry::CharacterData { .. } => {}
+            JournalEntry::Attributes { .. }
+            | JournalEntry::CharacterData { .. }
+            | JournalEntry::Adopted { .. } => {}
         }
     }
 

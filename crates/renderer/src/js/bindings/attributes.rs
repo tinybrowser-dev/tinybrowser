@@ -2211,7 +2211,7 @@ fn element_attribute(
     ))
 }
 
-fn attribute_ns_value(
+pub(super) fn attribute_ns_value(
     base: &blitz_dom::BaseDocument,
     id: crate::dom::tree::BlitzId,
     namespace: &str,

@@ -1,12 +1,15 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Parsed;
 use crate::dom::tree::NodeId;
 use crate::dom_string::DomString;
 
 use blitz_dom::NodeData;
+
+static NEXT_JOURNAL_POSITION: AtomicU64 = AtomicU64::new(0);
 
 pub struct BlitzDocument {
     pub base: blitz_dom::BaseDocument,
@@ -22,7 +25,6 @@ pub struct BlitzDocument {
 #[derive(Default)]
 pub struct SideTables {
     pub journal: Vec<(u64, JournalEntry)>,
-    next_journal_position: u64,
     recording: bool,
     // https://dom.spec.whatwg.org/#dom-xpathresult-invaliditeratorstate
     pub mutation_generation: u64,
@@ -239,10 +241,15 @@ impl BlitzDocument {
 
     fn journal(&mut self, entry: JournalEntry) {
         if self.side.recording {
-            let position = self.side.next_journal_position;
-            self.side.next_journal_position = self.side.next_journal_position.wrapping_add(1);
+            // https://dom.spec.whatwg.org/#concept-node-adopt — an adoption changes two documents, so their journals share one order.
+            let position = NEXT_JOURNAL_POSITION.fetch_add(1, Ordering::Relaxed);
             self.side.journal.push((position, entry));
         }
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn journal_adoption(&mut self, node: NodeId, old_document: NodeId) {
+        self.journal(JournalEntry::Adopted { node, old_document });
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
@@ -779,6 +786,8 @@ pub struct DocumentStore {
     // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
     selectedcontent_queued: Rc<Cell<bool>>,
     selectedcontent_microtask: bool,
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions — the mutations of every document can queue a reaction once an element is defined.
+    recording_all: bool,
     // https://dom.spec.whatwg.org/#signal-slot-list
     pub(crate) slots_signaled: Rc<Cell<bool>>,
     // https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
@@ -802,6 +811,11 @@ impl DocumentStore {
                 crate::dom::forms::perform_selectedcontent_update(parsed, select);
             }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions
+    pub fn set_recording_all(&mut self, recording: bool) {
+        self.recording_all = recording;
     }
 
     fn index(id: u32) -> Option<usize> {
@@ -878,6 +892,7 @@ impl DocumentStore {
             self.slots_signaled.set(true);
         }
         parsed.document.slots_signaled = Rc::clone(&self.slots_signaled);
+        parsed.document.side.recording |= self.recording_all;
         if let Some(slot) = self.slot_mut(id) {
             *slot = Some(parsed);
         }
@@ -929,5 +944,10 @@ pub enum JournalEntry {
     CharacterData {
         target: NodeId,
         old_value: DomString,
+    },
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    Adopted {
+        node: NodeId,
+        old_document: NodeId,
     },
 }

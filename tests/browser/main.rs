@@ -7,6 +7,7 @@ mod cookies;
 mod crossorigin;
 mod csp;
 mod cssom_style;
+mod custom_elements;
 mod daemon;
 mod deferred_globals;
 mod dnr;

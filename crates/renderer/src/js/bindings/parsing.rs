@@ -5,6 +5,7 @@ use super::{
 
 use super::node::document::DeclarativeShadowRoots;
 use crate::dom::adoption::{ShadowRoots, detach_for_adopt, import_snapshot, materialize_import};
+use crate::dom::custom_element_registry::Registries;
 
 use crate::dom::tree::NodeId;
 use crate::js::world::Handle;
@@ -205,8 +206,13 @@ fn append_adopted_doctype(ctx: &Ctx<'_>, document: NodeId, doctype: NodeId) -> R
         let Some(mut parsed) = target.document_mut(document) else {
             return Err(rquickjs::Exception::throw_type(ctx, "no document"));
         };
-        let fresh = materialize_import(&mut parsed.document, document.document, &snapshot)
-            .map_err(|err| throw_dom_error(ctx, err))?;
+        let fresh = materialize_import(
+            &mut parsed.document,
+            document.document,
+            &snapshot,
+            Registries::Copy,
+        )
+        .map_err(|err| throw_dom_error(ctx, err))?;
         parsed
             .document
             .base

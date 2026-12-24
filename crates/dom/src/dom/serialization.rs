@@ -1,11 +1,12 @@
 // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
 // https://w3c.github.io/DOM-Parsing/#xml-serialization
 
-use blitz_dom::NodeData;
+use blitz_dom::{CustomElementRegistry, NodeData};
 use blitz_traits::node_id::NodeId as BlitzId;
 use markup5ever::QualName;
 
 use crate::documents::BlitzDocument;
+use crate::dom::custom_element_registry::{is_global, is_null};
 use crate::dom::tree::{html_namespace, qualified_name, svg_namespace};
 use crate::dom_string::DomString;
 
@@ -126,6 +127,41 @@ fn push_escaped_html_attribute(output: &mut HtmlOutput, value: &str) {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/parsing.html#get-the-inherited-custom-element-registry
+fn inherited_registry(doc: &BlitzDocument, id: BlitzId) -> CustomElementRegistry {
+    let parent = doc
+        .base
+        .get_node(id)
+        .and_then(|node| node.parent)
+        .and_then(|parent| doc.base.get_node(parent));
+    match parent.map(|parent| (parent.id, &parent.data)) {
+        // https://html.spec.whatwg.org/multipage/scripting.html#template-contents — the contents belong to an inert document, whose registry is null.
+        Some((_, NodeData::Fragment { host: Some(_) })) => CustomElementRegistry::Null,
+        None | Some((_, NodeData::Fragment { host: None })) => doc.base.custom_element_registry(),
+        Some((parent, _)) => doc.base.look_up_custom_element_registry(parent),
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
+fn serializes_registry(
+    doc: &BlitzDocument,
+    id: BlitzId,
+    name: &QualName,
+    attributes: &[blitz_dom::Attribute],
+) -> bool {
+    let registry = doc.base.look_up_custom_element_registry(id);
+    if name.ns != html_namespace() || is_global(doc, registry) {
+        return false;
+    }
+    let inherited = inherited_registry(doc, id);
+    let is_inherited = registry == inherited || (is_null(doc, registry) && is_null(doc, inherited));
+    !is_inherited
+        && !attributes.iter().any(|attribute| {
+            attribute.name.ns.as_str().is_empty()
+                && attribute.name.local.as_str() == "customelementregistry"
+        })
+}
+
 // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
 fn serialize_html_element(
     doc: &BlitzDocument,
@@ -137,6 +173,9 @@ fn serialize_html_element(
 ) {
     output.push_str("<");
     push_html_element_name(output, name);
+    if serializes_registry(doc, id, name, attributes) {
+        output.push_str(" customelementregistry=\"\"");
+    }
     for attribute in attributes {
         output.push_str(" ");
         push_html_attribute_name(output, &attribute.name);
@@ -205,6 +244,14 @@ fn serialize_shadow_root(
     }
     if init.clonable {
         output.push_str(" shadowrootclonable=\"\"");
+    }
+    // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
+    let document_registry = doc.base.custom_element_registry();
+    let same_registry = (is_null(doc, document_registry)
+        && is_null(doc, init.custom_element_registry))
+        || (is_global(doc, document_registry) && is_global(doc, init.custom_element_registry));
+    if !same_registry {
+        output.push_str(" shadowrootcustomelementregistry=\"\"");
     }
     output.push_str(">");
     serialize_html_contents(doc, shadow, shadow_roots, output);

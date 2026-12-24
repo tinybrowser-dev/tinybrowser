@@ -230,6 +230,10 @@ pub(crate) fn deliver_mutations(ctx: Ctx<'_>) -> Result<()> {
             Rc::clone(&world.runtime.documents),
         )
     };
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#backup-element-queue
+    if registry.borrow().observers.has_custom_element_changes() {
+        crate::js::reactions::flush(&ctx)?;
+    }
     let pending = registry
         .borrow_mut()
         .observers
@@ -350,8 +354,12 @@ pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
     {
         let mut registry = registry.borrow_mut();
         let (_, observed) = registry.observers.drain(&mut documents.borrow_mut());
+        // https://html.spec.whatwg.org/multipage/custom-elements.html#backup-element-queue
+        let reacts =
+            registry.observers.has_custom_element_changes() && !registry.reactions.is_queueing();
         if !registry.observers.needs_notification()
             && !observed
+            && !reacts
             && !documents.borrow().has_slot_signals()
         {
             return Ok(());
