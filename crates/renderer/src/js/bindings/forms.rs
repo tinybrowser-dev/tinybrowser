@@ -2,7 +2,7 @@
 // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness
 
-use super::{focus, host_node_id, owning_world, world, world_for_node, wrap_node};
+use super::{events, focus, host_node_id, owning_world, world, world_for_node, wrap_node};
 use crate::dom::forms::{self, PendingEntry, encode_form_bytes, urlencode_form};
 use crate::dom::input::{
     InputType, NumberBufferState, format_value_as_date, format_value_as_number,
@@ -11,6 +11,7 @@ use crate::dom::input::{
 };
 use crate::dom::tree::{NodeId, is_html_element};
 use crate::js::World;
+use crate::js::world::EventTargetKey;
 use rquickjs::prelude::Opt;
 use rquickjs::{
     Array, Ctx, Exception, Function, IntoJs, Object, Persistent, Result, TypedArray, Value,
@@ -82,6 +83,7 @@ fn install_control_state(globals: &Object<'_>) -> Result<()> {
             ("__tbUserEdited", 1, wrap_user_edited),
             ("__tbIsActuallyDisabled", 1, wrap_is_actually_disabled),
             ("__tbMarkUserEdited", 1, wrap_mark_user_edited),
+            ("__tbCommitChange", 1, wrap_commit_change),
             ("__tbBadInput", 1, wrap_bad_input),
             ("__tbSetBadInput", 2, wrap_set_bad_input),
             ("__tbCustomValidity", 1, wrap_custom_validity),
@@ -127,11 +129,52 @@ fn user_edited<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
     })
 }
 
+fn text_value(world: &World, node: NodeId) -> Option<String> {
+    let parsed = world.document(node)?;
+    let base = &parsed.document.base;
+    let element = base.get_node(node.node)?.data.downcast_element()?;
+    Some(
+        if element.name.local == markup5ever::local_name!("textarea") {
+            crate::dom::forms::textarea_api_value(base, node.node)
+        } else {
+            crate::dom::input::current_value(&parsed, node.node)
+        },
+    )
+}
+
 fn mark_user_edited<'js>(ctx: Ctx<'js>, element: Value<'js>) {
     if let Some((node, world)) = control_of(&ctx, &element) {
-        world.borrow().with_control_mut(node, |control| {
+        let world = world.borrow();
+        let Some(value) = text_value(&world, node) else {
+            return;
+        };
+        world.with_control_mut(node, |control| {
             control.user_edited = true;
+            control.value_before_user_edit.get_or_insert(value);
         });
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#common-input-element-events — like Chromium and Firefox, a commit compares against the value before the first uncommitted user edit
+pub(crate) fn commit_user_change(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+    let Some(world) = owning_world(ctx, node) else {
+        return Ok(());
+    };
+    let changed = {
+        let world = world.borrow();
+        let before = world.with_control_mut(node, |control| control.value_before_user_edit.take());
+        before.is_some_and(|before| text_value(&world, node).is_some_and(|value| value != before))
+    };
+    if changed {
+        events::fire_trusted(ctx, EventTargetKey::Node(node), "change", true, false)?;
+    }
+    Ok(())
+}
+
+fn commit_change<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
+    match host_node_id(&ctx, &element) {
+        Some(node) => commit_user_change(&ctx, node),
+        None => Ok(()),
     }
 }
 
@@ -732,6 +775,7 @@ crate::js::host_fn::host_fn!(wrap_number_buffer_state_js = number_buffer_state_j
 crate::js::host_fn::host_fn!(wrap_user_edited = user_edited(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_actually_disabled = is_actually_disabled(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_mark_user_edited = mark_user_edited(ctx, element: Value<'js>) -> ());
+crate::js::host_fn::host_fn!(wrap_commit_change = commit_change(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_bad_input = bad_input(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_set_bad_input = set_bad_input(ctx, element: Value<'js>, value: bool) -> ());
 crate::js::host_fn::host_fn!(wrap_custom_validity = custom_validity(ctx, element: Value<'js>) -> try Value<'js>);
