@@ -875,6 +875,7 @@ pub(crate) struct Session {
     engines: BTreeMap<RendererAssignmentId, Engine>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a slice that ran out of time continues with the page it did not reach, so a busy page cannot starve the pages after it.
     resume_at: Option<RendererAssignmentId>,
+    quiet_since: Option<Instant>,
     responses: ResponseStreams,
     identity: net::ValidIdentity,
     generations: HashMap<RendererAssignmentId, u64>,
@@ -898,6 +899,7 @@ impl Session {
             fonts,
             engines: BTreeMap::new(),
             resume_at: None,
+            quiet_since: None,
             responses: ResponseStreams::default(),
             identity: net::ValidIdentity::default(),
             generations: HashMap::new(),
@@ -920,6 +922,7 @@ impl Session {
     ) -> bool {
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context — a local popup's engine is queued from the opener's script, and the browser may address its first response before the next page turn.
         self.drain_pending_windows();
+        self.quiet_since = None;
         match input {
             Some(Frame::Notify(notice)) => self.handle_notice(notice),
             Some(Frame::Call {
@@ -1122,16 +1125,35 @@ impl Session {
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a window this page just opened starts its navigation in the same pump.
             self.drain_pending_windows();
         }
+        let collection = self.collect_when_quiet(now, ran);
         let next_deadline = self
             .engines
             .values()
             .filter_map(Engine::next_deadline)
+            .chain(collection)
             .min();
         Pump {
             ran,
             next_deadline,
             failed,
         }
+    }
+
+    fn collect_when_quiet(&mut self, now: Instant, ran: bool) -> Option<Instant> {
+        if ran
+            || !self.group.has_released_realms()
+            || self.engines.values().any(Engine::has_pending_dials)
+        {
+            self.quiet_since = None;
+            return None;
+        }
+        let due = *self.quiet_since.get_or_insert(now) + QUIET_BEFORE_COLLECTION;
+        if now < due {
+            return Some(due);
+        }
+        self.quiet_since = None;
+        self.group.collect_released_realms();
+        None
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -1309,6 +1331,8 @@ fn reply_result(
 }
 
 const DRAIN_SLICE: Duration = Duration::from_millis(50);
+
+const QUIET_BEFORE_COLLECTION: Duration = Duration::from_millis(100);
 
 struct ActiveResponse {
     assignment: RendererAssignmentId,

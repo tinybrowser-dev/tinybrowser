@@ -220,6 +220,24 @@ fn the_load_of_an_iframe_comes_before_a_message_its_document_posted() {
     );
 }
 
+// https://tc39.es/ecma262/#sec-weak-ref.prototype.deref
+#[test]
+fn a_quiet_page_releases_the_objects_of_an_iframe_it_removed() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-collection");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const kept = new WeakRef(frame.contentWindow.Array);
+             const alive = kept.deref() !== undefined;
+             frame.remove();
+             await new Promise(resolve => setTimeout(resolve, 1000));
+             return [alive, kept.deref() === undefined];"
+        ),
+        json!([true, true])
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
 #[test]
 fn a_page_cannot_run_scripts_in_an_iframe_sandboxed_without_allow_scripts() {

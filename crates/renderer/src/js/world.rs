@@ -45,6 +45,7 @@ pub(crate) struct RealmRegistry {
     pub(crate) reactions: super::reactions::CustomElementReactions,
     pub(crate) private_slots: Option<PrivateSlots>,
     documents: FxHashMap<u32, Weak<RefCell<World>>>,
+    released_realms: bool,
     frames: HashMap<(u64, FrameId), Weak<RefCell<World>>>,
     windows: HashMap<crate::protocol::WindowId, Weak<RefCell<World>>>,
     next_engine: u64,
@@ -564,6 +565,14 @@ impl RealmRegistry {
     // https://cookiestore.spec.whatwg.org/#process-cookie-changes
     pub(crate) fn live_worlds(&self) -> Vec<Rc<RefCell<World>>> {
         self.frames.values().filter_map(Weak::upgrade).collect()
+    }
+
+    pub(crate) fn has_released_realms(&self) -> bool {
+        self.released_realms
+    }
+
+    pub(crate) fn forget_released_realms(&mut self) {
+        self.released_realms = false;
     }
 
     pub(crate) fn owner_world(&self, id: NodeId) -> Option<Rc<RefCell<World>>> {
@@ -4190,6 +4199,7 @@ impl World {
     }
 
     pub(crate) fn forget_realm_registrations(&mut self) {
+        self.runtime.registry.borrow_mut().released_realms = true;
         self.runtime
             .scheduler_tasks
             .borrow_mut()

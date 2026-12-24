@@ -104,6 +104,16 @@ impl EngineGroup {
     }
 
     #[must_use]
+    pub fn has_released_realms(&self) -> bool {
+        self.registry.borrow().has_released_realms()
+    }
+
+    pub fn collect_released_realms(&self) {
+        self.registry.borrow_mut().forget_released_realms();
+        self.js_runtime.collect();
+    }
+
+    #[must_use]
     pub fn take_pending_windows(&self) -> Vec<(u64, Engine)> {
         std::mem::take(&mut *self.pending_windows.borrow_mut())
     }
