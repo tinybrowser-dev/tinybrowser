@@ -134,3 +134,53 @@ fn control_state_follows_markup_insertion_and_activation() {
     let state = evaluate(&mut client, &session, TWO_CHECKED_RADIOS);
     assert_eq!(state, json!([false, true]));
 }
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#plan-to-navigate
+#[test]
+fn a_task_queued_before_a_submit_runs_before_the_navigation() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", PAGE)),
+            (
+                "/posting",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>onload = () => parent.postMessage('', '*');</script><body>",
+                ),
+            ),
+            ("/submitted", ok("text/html", PAGE)),
+            ("/after", ok("text/plain", b"after")),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-form-task-order",
+        &format!("http://{}/", server.address()),
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "(async () => {
+              for (let round = 0; round < 20; round++) {
+                await new Promise(resolve => {
+                  const frame = document.createElement('iframe');
+                  frame.src = '/posting';
+                  frame.onload = () => {
+                    const page = frame.contentDocument;
+                    const form = page.body.appendChild(page.createElement('form'));
+                    form.action = '/submitted';
+                    form.method = 'post';
+                    form.submit();
+                  };
+                  onmessage = () => { frame.remove(); resolve(); };
+                  document.body.append(frame);
+                });
+              }
+              return (await fetch('/after')).text();
+            })()",
+        ),
+        json!("after")
+    );
+    assert_eq!(server.history("/submitted"), Vec::<String>::new());
+}

@@ -574,6 +574,7 @@ impl WorkerDirectory {
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             scheduler_tasks: Rc::default(),
+            task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir: Arc::clone(self),
@@ -1351,7 +1352,7 @@ impl Worker {
         };
         let world = Rc::new(RefCell::new(world));
         initialize_worker_world(&world, created, own_embedder_policy, response_csp);
-        let tasks = crate::task_queue::TaskQueue::default();
+        let tasks = crate::task_queue::TaskQueue::new(world.borrow().runtime.task_order.clone());
         world
             .borrow_mut()
             .set_task_sink(worker_task_sink(tasks.clone()));

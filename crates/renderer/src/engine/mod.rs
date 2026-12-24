@@ -285,6 +285,7 @@ impl Engine {
             pending_windows: Rc::downgrade(&group.pending_windows),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             scheduler_tasks: Rc::default(),
+            task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
@@ -368,6 +369,7 @@ impl Engine {
             pending_windows,
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             scheduler_tasks: Rc::default(),
+            task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
@@ -2677,12 +2679,13 @@ impl Engine {
 
     fn take_pending_work(&mut self) -> PendingWork {
         let mut work = PendingWork::default();
+        let oldest_task = self.frames.values().filter_map(Document::oldest_task).min();
         for (&frame, document) in &mut self.frames {
             work.removed_containers
                 .extend(document.take_removed_containers());
             work.navigations.extend(
                 document
-                    .take_frame_navigations()
+                    .take_frame_navigations(oldest_task)
                     .into_iter()
                     .map(|navigation| (frame, navigation)),
             );

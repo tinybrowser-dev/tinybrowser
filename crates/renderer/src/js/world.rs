@@ -752,6 +752,13 @@ impl Default for NavigationReferrer {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#plan-to-navigate — the navigation is a task on the DOM manipulation task source, so every task queued before it runs first.
+#[derive(Clone, Copy)]
+pub(crate) struct PlannedNavigation {
+    form: NodeId,
+    order: u64,
+}
+
 #[derive(Clone)]
 pub(crate) struct FrameNavigation {
     pub(crate) target: NavigationTarget,
@@ -769,7 +776,7 @@ pub(crate) struct FrameNavigation {
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
     pub(crate) user_activated: bool,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
-    pub(crate) planned_by: Option<NodeId>,
+    pub(crate) planned: Option<PlannedNavigation>,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     pub(crate) cache: net::RequestCache,
 }
@@ -787,7 +794,7 @@ impl FrameNavigation {
             sandbox: SandboxFlags::default(),
             source: None,
             user_activated: false,
-            planned_by: None,
+            planned: None,
             cache: net::RequestCache::Default,
         }
     }
@@ -2982,7 +2989,10 @@ impl World {
         navigation.method.clone_from(&payload.method);
         navigation.body.clone_from(&payload.body);
         navigation.content_type.clone_from(&payload.content_type);
-        navigation.planned_by = form;
+        navigation.planned = form.map(|form| PlannedNavigation {
+            form,
+            order: world_rc.borrow().runtime.task_order.next(),
+        });
         if opener == crate::protocol::OpenerPolicy::NoReferrer {
             navigation = navigation.without_referrer();
         }
@@ -3475,11 +3485,27 @@ impl World {
             .borrow_mut()
             .state
             .frame_navigations
-            .retain(|navigation| navigation.planned_by != Some(form));
+            .retain(|navigation| {
+                navigation
+                    .planned
+                    .is_none_or(|planned| planned.form != form)
+            });
     }
 
-    pub(crate) fn take_frame_navigations(&mut self) -> Vec<FrameNavigation> {
-        std::mem::take(&mut self.doc.borrow_mut().state.frame_navigations)
+    pub(crate) fn take_frame_navigations(
+        &mut self,
+        oldest_task: Option<u64>,
+    ) -> Vec<FrameNavigation> {
+        self.doc
+            .borrow_mut()
+            .state
+            .frame_navigations
+            .extract_if(.., |navigation| {
+                navigation
+                    .planned
+                    .is_none_or(|planned| oldest_task.is_none_or(|oldest| planned.order < oldest))
+            })
+            .collect()
     }
 
     pub(crate) fn has_frame_navigations(&self) -> bool {

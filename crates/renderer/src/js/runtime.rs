@@ -170,6 +170,7 @@ pub(crate) struct FrameRuntime {
     pub(crate) pending_storage: Rc<RefCell<Vec<crate::storage::PendingStorageEvent>>>,
     // https://wicg.github.io/scheduling-apis/#sec-scheduler
     pub(crate) scheduler_tasks: Rc<RefCell<crate::scheduler::SchedulerTasks>>,
+    pub(crate) task_order: crate::task_queue::TaskOrder,
     pub(crate) turn_deadline: Rc<Cell<Option<Instant>>>,
     pub(crate) event_seq: Rc<Cell<u64>>,
     pub(crate) worker_dir: Arc<WorkerDirectory>,

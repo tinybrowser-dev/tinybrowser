@@ -1060,7 +1060,7 @@ fn new_world(
         .registry
         .borrow_mut()
         .insert_frame(runtime.engine_id, frame, &world);
-    let tasks = crate::task_queue::TaskQueue::default();
+    let tasks = crate::task_queue::TaskQueue::new(runtime.task_order.clone());
     let toggles = crate::task_queue::ToggleCoalescer::default();
     world
         .borrow_mut()
@@ -1519,8 +1519,15 @@ impl Document {
             .collect()
     }
 
-    pub(crate) fn take_frame_navigations(&mut self) -> Vec<FrameNavigation> {
-        self.world.borrow_mut().take_frame_navigations()
+    pub(crate) fn oldest_task(&self) -> Option<u64> {
+        self.tasks.oldest()
+    }
+
+    pub(crate) fn take_frame_navigations(
+        &mut self,
+        oldest_task: Option<u64>,
+    ) -> Vec<FrameNavigation> {
+        self.world.borrow_mut().take_frame_navigations(oldest_task)
     }
 
     pub(crate) fn take_frame_traversals(&mut self) -> Vec<i32> {
