@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, server};
+use crate::fixture::{Page, Screenshot, TestServer, evaluate, ok, open_page, server};
 
 const PAGE: &[u8] = b"<!doctype html><meta charset=utf-8><body></body>";
 
@@ -183,4 +183,72 @@ fn a_task_queued_before_a_submit_runs_before_the_navigation() {
         json!("after")
     );
     assert_eq!(server.history("/submitted"), Vec::<String>::new());
+}
+
+const PLACEHOLDERS: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 }\
+    input, textarea { position: absolute; left: 0; width: 200px; border: 0; padding: 0;\
+        font: 30px/40px sans-serif; background: #fff; caret-color: transparent; outline: 0 }\
+    input { height: 40px }\
+    textarea { height: 80px; resize: none }\
+    #plain { top: 0 }\
+    #faded { top: 100px }\
+    #area { top: 200px }\
+    #joined { top: 300px }\
+    #split { top: 400px }\
+    #grey { top: 500px }\
+    ::placeholder { color: rgb(255, 0, 0) }\
+    #faded::placeholder { opacity: 0.5; font-style: italic }\
+    #grey::placeholder { color: revert }\
+    </style>\
+    <input id=plain placeholder=HHHH>\
+    <input id=faded placeholder=HHHH>\
+    <textarea id=area placeholder='HHHH&#13;&#10;HHHH'></textarea>\
+    <input id=joined placeholder='HH&#13;&#10;HH'>\
+    <input id=split placeholder=HHHH>\
+    <input id=grey placeholder=HHHH>";
+
+// https://html.spec.whatwg.org/multipage/input.html#the-placeholder-attribute
+// https://drafts.csswg.org/css-pseudo-4/#placeholder-pseudo
+#[test]
+fn a_placeholder_paints_while_the_value_is_empty() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    let has = |shot: &Screenshot, top: u32, height: u32, color: [u8; 4]| {
+        shot.region(0, top, 200, height).contains(&color)
+    };
+    let mut page = Page::open("tinybrowser-placeholder", PLACEHOLDERS);
+    let shot = page.screenshot();
+    assert!(has(&shot, 0, 40, RED), "a shown placeholder");
+    assert!(has(&shot, 100, 40, [255, 127, 127, 255]), "half opacity");
+    assert!(!has(&shot, 100, 40, RED), "half opacity is not solid");
+    assert!(has(&shot, 200, 40, RED), "the first line of a textarea");
+    assert!(has(&shot, 240, 40, RED), "the second line of a textarea");
+    assert_eq!(
+        shot.region(0, 300, 200, 40),
+        shot.region(0, 400, 200, 40),
+        "an input drops newlines"
+    );
+    assert!(has(&shot, 500, 40, [117, 117, 117, 255]), "the UA grey");
+
+    let color = |id: &str| {
+        format!("getComputedStyle(document.getElementById('{id}'), '::placeholder').color")
+    };
+    assert_eq!(page.evaluate(&color("plain")), json!("rgb(255, 0, 0)"));
+    assert_eq!(page.evaluate(&color("grey")), json!("rgb(117, 117, 117)"));
+
+    let shown = "document.getElementById('plain').matches(':placeholder-shown')";
+    page.evaluate("document.getElementById('plain').focus()");
+    assert!(has(&page.screenshot(), 0, 40, RED), "shown while focused");
+    assert_eq!(page.evaluate(shown), json!(true));
+
+    page.input("Input.insertText", &json!({"text": "x"}));
+    assert!(!has(&page.screenshot(), 0, 40, RED), "gone after typing");
+    assert_eq!(page.evaluate(shown), json!(false));
+
+    page.evaluate("document.getElementById('plain').value = ''");
+    assert!(has(&page.screenshot(), 0, 40, RED), "back when cleared");
+    assert_eq!(page.evaluate(shown), json!(true));
+
+    page.evaluate("document.getElementById('plain').placeholder = ''");
+    assert!(!has(&page.screenshot(), 0, 40, RED), "an empty attribute");
 }
