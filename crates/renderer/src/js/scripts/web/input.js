@@ -141,7 +141,7 @@ import {
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
   const pointAt = (state, next, props) => {
     const over = state.target !== null && state.target.isConnected ? state.target : null;
-    if (over === next) return;
+    if (next !== null && over === next) return;
     const entered = state.path.filter(node => node.isConnected);
     const path = flatPath(next);
     const left = entered.filter(node => !path.includes(node));
@@ -149,8 +149,10 @@ import {
     state.target = next;
     state.path = path;
     const { x, y } = state;
+    // https://w3c.github.io/pointerevents/#the-button-property — a touch enters and leaves through its button change
+    const pointerButton = hovers(state) || props.button === undefined ? -1 : props.button;
     const boundary = (prefix, Constructor, init) => {
-      const crossing = { button: prefix === 'pointer' ? -1 : 0, detail: 0 };
+      const crossing = { button: prefix === 'pointer' ? pointerButton : 0, detail: 0 };
       const across = relatedTarget => Object.assign(init(), crossing, { relatedTarget });
       const inside = relatedTarget => Object.assign(across(relatedTarget), {
         bubbles: false, cancelable: false, composed: false,
