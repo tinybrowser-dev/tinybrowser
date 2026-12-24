@@ -30,7 +30,7 @@ pub(super) enum PageInput {
 
 pub(super) struct PageCommand {
     pub(super) request: Request,
-    pub(super) command: protocol::Command,
+    pub(super) command: Box<protocol::Command>,
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/devtools_session.cc — one client session on one page target. It owns every domain's state and runs its commands in order, so a busy page holds up no other target.
@@ -98,7 +98,7 @@ impl PageSession {
                 Wake::Input(Some(PageInput::Command(PageCommand { request, command })))
                     if answers_blocked_page(&command) =>
                 {
-                    let outcome = self.execute(command).await;
+                    let outcome = self.execute(*command).await;
                     self.state().answer_now(request, outcome);
                 }
                 Wake::Input(Some(PageInput::Command(command))) => queued.push_back(command),
@@ -137,7 +137,7 @@ impl PageSession {
             let _ = command.outcome.await;
         }
         for PageCommand { command, .. } in queued {
-            let _ = self.execute(command).await;
+            let _ = self.execute(*command).await;
         }
     }
 
@@ -148,7 +148,7 @@ impl PageSession {
         let PageCommand { request, command } = queued.pop_front()?;
         Some(RunningCommand {
             request,
-            outcome: Box::pin(self.execute(command)),
+            outcome: Box::pin(self.execute(*command)),
         })
     }
 

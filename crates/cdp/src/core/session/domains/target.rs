@@ -105,7 +105,7 @@ impl BrowserTarget {
             }
             cdp::Command::DetachFromTarget(params) => {
                 if let Some(session) = params.session_id {
-                    self.end_session(&Some(session.0)).await;
+                    self.end_session(Some(&session.0)).await;
                 }
                 reply::<cdp::DetachFromTargetParams>(cdp::DetachFromTargetResult {})
             }

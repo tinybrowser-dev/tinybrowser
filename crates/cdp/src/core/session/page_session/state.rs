@@ -89,9 +89,8 @@ pub(in crate::core::session) struct PageState {
     pub(super) current_loader: Option<NavigationId>,
     pub(in crate::core::session) contexts: ExecutionContexts,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled
-    lifecycle_events: bool,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent — networkAlmostIdle and networkIdle follow the in-flight request count
-    idleness: IdlenessDetector,
+    lifecycle_idleness: Option<IdlenessDetector>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated — a content-script world reports its frame's document origin, so the session remembers the last committed URL of every frame.
     pub(super) frame_urls: HashMap<FrameId, String>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame — a frame inherits its secure context from every ancestor
@@ -122,8 +121,7 @@ impl PageState {
             compiled_scripts: CompiledScripts::default(),
             current_loader: None,
             contexts: ExecutionContexts::default(),
-            lifecycle_events: false,
-            idleness: IdlenessDetector::default(),
+            lifecycle_idleness: None,
             frame_urls: HashMap::new(),
             frame_parents: HashMap::new(),
             omit_background: false,
@@ -181,7 +179,9 @@ impl PageState {
     }
 
     pub(in crate::core::session) fn needs_network(&self) -> bool {
-        self.network_enabled || self.lifecycle_events || !self.fetch_intercepts.is_empty()
+        self.network_enabled
+            || self.lifecycle_idleness.is_some()
+            || !self.fetch_intercepts.is_empty()
     }
 
     pub(in crate::core::session) fn set_network_events(
@@ -193,9 +193,10 @@ impl PageState {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled
     pub(in crate::core::session) fn set_lifecycle_events(&mut self, enabled: bool) {
-        self.lifecycle_events = enabled;
-        if !enabled {
-            self.idleness.reset();
+        if enabled {
+            self.lifecycle_idleness.get_or_insert_default();
+        } else {
+            self.lifecycle_idleness = None;
         }
     }
 
@@ -224,7 +225,7 @@ impl PageState {
         self.evaluating = None;
         match outcome {
             Ok(DispatchResult::Immediate(result)) => {
-                self.queue_reply(None, request.reply(Ok(result)))
+                self.queue_reply(None, request.reply(Ok(result)));
             }
             Ok(DispatchResult::Evaluation { frame, result }) => {
                 self.queue_reply(Some(frame), request.reply(Ok(result)));
@@ -279,8 +280,7 @@ impl PageState {
         let evaluations = self
             .navigation
             .take()
-            .map(|navigation| navigation.evaluations)
-            .unwrap_or_default();
+            .map_or_default(|navigation| navigation.evaluations);
         for deferred in evaluations
             .into_iter()
             .chain(std::mem::take(&mut self.deferred))
@@ -398,8 +398,8 @@ impl PageState {
     }
 
     fn observe_network_event(&mut self, event: NetworkEvent) {
-        if self.lifecycle_events {
-            self.idleness.observe(&event, Instant::now());
+        if let Some(idleness) = &mut self.lifecycle_idleness {
+            idleness.observe(&event, Instant::now());
         }
         let timestamp = self.timestamp();
         self.handle_network_event(event, timestamp);
@@ -451,8 +451,8 @@ impl PageState {
                 self.push_event(&protocol::page::DomContentEventFiredEvent {
                     timestamp: protocol::network::MonotonicTime(timestamp),
                 });
-                if self.lifecycle_events {
-                    self.idleness.start(Instant::now());
+                if let Some(idleness) = &mut self.lifecycle_idleness {
+                    idleness.start(Instant::now());
                 }
             }
             TabEvent::NavigationBegan { navigation, .. }
@@ -552,7 +552,9 @@ impl PageState {
     }
 
     fn push_navigated(&mut self, timestamp: f64) {
-        self.idleness.reset();
+        if let Some(idleness) = &mut self.lifecycle_idleness {
+            idleness.reset();
+        }
         let url = self.main_url();
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame
         let loader_id = self
@@ -592,7 +594,9 @@ impl PageState {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened
     fn push_document_opened(&mut self, timestamp: f64) {
-        self.idleness.reset();
+        if let Some(idleness) = &mut self.lifecycle_idleness {
+            idleness.reset();
+        }
         let url = self.main_url();
         self.push_event(&protocol::page::DocumentOpenedEvent {
             frame: frame_object(
@@ -626,7 +630,7 @@ impl PageState {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent
     fn push_lifecycle_event(&mut self, name: &str, timestamp: f64) {
-        if !self.lifecycle_events {
+        if self.lifecycle_idleness.is_none() {
             return;
         }
         self.push_event(&protocol::page::LifecycleEventEvent {
@@ -638,7 +642,10 @@ impl PageState {
     }
 
     fn push_elapsed_idle_periods(&mut self) {
-        for period in self.idleness.take_elapsed(Instant::now()) {
+        let Some(idleness) = &mut self.lifecycle_idleness else {
+            return;
+        };
+        for period in idleness.take_elapsed(Instant::now()) {
             let timestamp = period
                 .since
                 .saturating_duration_since(self.clock_origin)
@@ -648,7 +655,7 @@ impl PageState {
     }
 
     pub(super) fn idle_deadline(&self) -> Option<Instant> {
-        self.idleness.deadline()
+        self.lifecycle_idleness.as_ref()?.deadline()
     }
 
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/protocol/page_handler.cc — DidRunJavaScriptDialog runs in the browser process, so a dialog is reported while the page that opened it is blocked.

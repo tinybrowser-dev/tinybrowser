@@ -140,7 +140,7 @@ impl Session {
             Route::Browser => Target::Browser,
             Route::Page { tab, inputs } => {
                 if !matches!(
-                    command,
+                    *command,
                     protocol::Command::Browser(_) | protocol::Command::Target(_)
                 ) {
                     let _ = inputs.send(PageInput::Command(PageCommand { request, command }));
@@ -161,7 +161,7 @@ impl Session {
         &self,
         request: &Request,
         params: Option<&Value>,
-    ) -> Result<(protocol::Command, Route), DispatchError> {
+    ) -> Result<(Box<protocol::Command>, Route), DispatchError> {
         if self.browser.is_closed() {
             return Err(DispatchError::Failed("browser closed".into()));
         }
@@ -176,6 +176,6 @@ impl Session {
             (None, None) => return Err(DispatchError::TargetClosed),
         };
         let command = protocol::Command::parse(request.method(), params)?;
-        Ok((command, route))
+        Ok((Box::new(command), route))
     }
 }

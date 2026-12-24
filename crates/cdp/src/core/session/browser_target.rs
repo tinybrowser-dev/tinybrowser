@@ -14,7 +14,7 @@ use crate::core::dispatch::{
 
 pub(super) struct BrowserCommand {
     pub(super) request: Request,
-    pub(super) command: protocol::Command,
+    pub(super) command: Box<protocol::Command>,
     pub(super) target: Target,
 }
 
@@ -112,7 +112,7 @@ impl BrowserTarget {
             }
         }
         for session in self.page_sessions() {
-            self.end_session(&session).await;
+            self.end_session(session.as_deref()).await;
         }
         self.send_messages().await;
     }
@@ -132,7 +132,7 @@ impl BrowserTarget {
             command,
             target,
         } = command;
-        let outcome = match self.execute(command, &target, &request).await {
+        let outcome = match self.execute(*command, &target, &request).await {
             Ok(BrowserReply::Immediate(result)) => Ok(result),
             Ok(BrowserReply::BrowserClosed(result)) => {
                 self.messages.push(request.reply(Ok(result)));
@@ -344,16 +344,19 @@ impl BrowserTarget {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-detachFromTarget — the page session sends nothing after this returns.
-    pub(super) async fn end_session(&mut self, session: &Option<String>) {
-        self.routes.lock().remove(session);
-        if let Some(page) = self.pages.remove(session) {
+    pub(super) async fn end_session(&mut self, session: Option<&str>) {
+        let key = session.map(str::to_owned);
+        self.routes.lock().remove(&key);
+        if let Some(page) = self.pages.remove(&key) {
             let _ = page.ended.await;
         }
-        self.set_download_events(session.as_deref(), false);
+        self.set_download_events(session, false);
     }
 
-    async fn close_session(&mut self, session: &Option<String>) {
-        if let Some(Route::Page { inputs, .. }) = self.routes.lock().get(session) {
+    async fn close_session(&mut self, session: Option<&str>) {
+        if let Some(Route::Page { inputs, .. }) =
+            self.routes.lock().get(&session.map(str::to_owned))
+        {
             let _ = inputs.send(PageInput::TargetClosed);
         }
         self.end_session(session).await;
@@ -367,7 +370,7 @@ impl BrowserTarget {
     async fn close_sessions_of(&mut self, tab: TabId) {
         self.auto_attached_tabs.remove(&tab);
         for session in self.sessions_of(tab) {
-            self.close_session(&session).await;
+            self.close_session(session.as_deref()).await;
             if let Some(listener) = self.auto_attach.clone()
                 && let Some(session_id) = session
             {
@@ -395,7 +398,7 @@ impl BrowserTarget {
     // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-close
     pub(super) async fn close_browser(&mut self) -> Result<(), DispatchError> {
         for session in self.page_sessions() {
-            self.close_session(&session).await;
+            self.close_session(session.as_deref()).await;
         }
         self.connection
             .browser
