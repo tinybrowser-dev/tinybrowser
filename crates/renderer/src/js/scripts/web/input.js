@@ -32,7 +32,8 @@ import {
       restingPointers.delete(type);
       pointerStates.set(id, {
         x: 0, y: 0, buttons: 0, pressed: [], target, path, pointerType: type, pointerId,
-        isPrimary, clicks: 0, lastDown: null, clickOrigin: null,
+        isPrimary, clicks: 0, lastDown: null, pressOrigins: [], selecting: null,
+        captured: null,
       });
     }
     return pointerStates.get(id);
@@ -281,6 +282,127 @@ import {
   };
   const isRange = node => !!node && node.tagName === 'INPUT' && node.type === 'range'
     && !node.matches(':disabled');
+  const isTextField = node => !!node && node.nodeType === 1
+    && (node.localName === 'textarea' || (node.localName === 'input' && EDITABLE_TYPES.has(node.type)));
+  const editingRoot = node => {
+    let element = node.nodeType === 1 ? node : node.parentElement;
+    if (!element || !element.isContentEditable) return null;
+    while (element.parentElement && element.parentElement.isContentEditable) element = element.parentElement;
+    return element;
+  };
+  // https://html.spec.whatwg.org/multipage/dnd.html#draggable-attribute — a drag of these moves them, so it selects nothing
+  const isDraggable = node => {
+    const element = node.nodeType === 1 ? node : node.parentElement;
+    return !!element && !!element.closest('[draggable=true], a[href]:not([draggable=false]), img:not([draggable=false])')
+      && !element.isContentEditable;
+  };
+  const selectionUnit = clicks => clicks === 1 ? 'caret' : clicks === 2 ? 'word' : 'block';
+  const selectField = (element, anchor, focus) => {
+    const backward = focus[0] < anchor[0];
+    const start = backward ? focus[0] : anchor[0];
+    const end = backward ? anchor[1] : focus[1];
+    if (supportsSelection(element)) element.setSelectionRange(start, end, backward ? 'backward' : 'forward');
+    else host.__tbSetCaret(element, backward ? start : end);
+  };
+  const selectstart = node => fire(node, new __tbEventConstructor('selectstart', {
+    bubbles: true, cancelable: true, composed: true,
+  }));
+  // https://w3c.github.io/selection-api/#user-interactions — Chromium: a click places the caret, a double click takes the word, a triple click the block, and shift extends
+  const startSelection = (state, node, clicks, shift) => {
+    state.selecting = null;
+    const doc = node.ownerDocument || document;
+    const selection = doc.getSelection();
+    const { x, y } = state;
+    if (isTextField(node)) {
+      if (node.disabled) return;
+      const count = clicks > 3 ? 3 : clicks;
+      const found = host.__tbFieldSelectionAt(node, x, y, count);
+      if (found === null || !selectstart(node)) return;
+      if (selection) selection.removeAllRanges();
+      let anchor = found;
+      if (shift && supportsSelection(node)) {
+        const kept = node.selectionDirection === 'backward' ? node.selectionEnd : node.selectionStart;
+        anchor = [kept, kept];
+      }
+      selectField(node, anchor, found);
+      state.selecting = { field: node, anchor, count };
+      return;
+    }
+    const unit = selectionUnit(clicks);
+    const found = host.__tbSelectionUnitAt(node, x, y, unit, null);
+    if (found === null || !selection || !selectstart(found[0])) return;
+    let anchor = found;
+    if (shift && selection.rangeCount > 0 && selection.anchorNode !== null) {
+      const { anchorNode, anchorOffset } = selection;
+      anchor = [anchorNode, anchorOffset, anchorNode, anchorOffset];
+      selection.setBaseAndExtent(anchorNode, anchorOffset, found[0], found[1]);
+    } else {
+      selection.setBaseAndExtent(found[0], found[1], found[2], found[3]);
+      // https://w3c.github.io/selection-api/#dfn-directionless — Chromium gives a clicked selection no direction
+      if (selection.anchorNode === found[0]) host.__tbSelectionSetRange(doc, ...found, 'none');
+    }
+    if (!isDraggable(node)) state.selecting = { doc, anchor, unit, within: editingRoot(anchor[0]) };
+  };
+  const dragSelection = state => {
+    const dragged = state.selecting;
+    if (!dragged) return;
+    const { x, y } = state;
+    if (dragged.field) {
+      if (!isConnected(dragged.field)) return;
+      const found = host.__tbFieldSelectionAt(dragged.field, x, y, dragged.count);
+      if (found !== null) selectField(dragged.field, dragged.anchor, found);
+      return;
+    }
+    const [startNode, startOffset, endNode, endOffset] = dragged.anchor;
+    if (!isConnected(startNode) || !isConnected(endNode)) return;
+    const hit = at(x, y);
+    // https://drafts.csswg.org/css-ui-4/#content-selection — Chromium holds a drag over unselectable content, but takes an editable one to the edge of its editing host
+    const target = dragged.within !== null && !host.__tbSelectable(hit) ? dragged.within : hit;
+    const found = host.__tbSelectionUnitAt(target, x, y, dragged.unit, dragged.within);
+    const selection = dragged.doc.getSelection();
+    if (found === null || !selection) return;
+    const [focusStart, focusStartOffset, focusEnd, focusEndOffset] = found;
+    let backward;
+    if (focusStart === startNode) {
+      backward = focusStartOffset < startOffset;
+    } else {
+      backward = !!(startNode.compareDocumentPosition(focusStart) & Node.DOCUMENT_POSITION_PRECEDING);
+    }
+    if (backward) selection.setBaseAndExtent(endNode, endOffset, focusStart, focusStartOffset);
+    else selection.setBaseAndExtent(startNode, startOffset, focusEnd, focusEndOffset);
+  };
+  const activate = state => host.__tbPointerRegister(document, state.pointerId, state.buttons !== 0);
+  const overrideCapture = (state, target) => {
+    state.captured = target;
+    if (hovers(state)) host.__tbSetHoverOverride(document, target);
+  };
+  const captureEvent = (state, node, type, props) => fire(node, new __tbPointerEventConstructor(type,
+    Object.assign(pointerInit(state, state.x, state.y, props), { cancelable: false })));
+  // https://w3c.github.io/pointerevents/#process-pending-pointer-capture — Chromium fires the boundary events between the two
+  const processPendingCapture = (state, props) => {
+    let pending = host.__tbPendingCapture(document, state.pointerId);
+    const active = state.captured;
+    if (active === pending) return;
+    if (active !== null) {
+      overrideCapture(state, null);
+      captureEvent(state, isConnected(active) ? active : document, 'lostpointercapture', props);
+      pending = host.__tbPendingCapture(document, state.pointerId);
+    }
+    if (pending !== null) {
+      overrideCapture(state, pending);
+      pointAt(state, pending, props);
+      captureEvent(state, pending, 'gotpointercapture', props);
+      if (!isConnected(pending)) processPendingCapture(state, props);
+    }
+  };
+  // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture
+  const releaseCapture = (state, props) => {
+    host.__tbSetPendingCapture(document, state.pointerId, null);
+    processPendingCapture(state, props);
+  };
+  const deactivate = state => {
+    if (!hovers(state) && !state.buttons) host.__tbPointerRemove(document, state.pointerId);
+  };
   const pointerItem = (state, item) => {
     if (item.type === 'pointerPosition') {
       state.x = item.x;
@@ -289,6 +411,7 @@ import {
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover — the pointer is in this frame's child, so this document only sees it enter the container
       state.x = item.x;
       state.y = item.y;
+      activate(state);
       if (hovers(state)) pointAt(state, targetAt(state, item.x, item.y), screenPoint(item));
     } else if (item.type === 'pointerLeave') {
       host.__tbSetHover(document, -1, -1);
@@ -301,11 +424,15 @@ import {
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-do-not-support-hover
       if (!hovers(state) && !state.buttons) return;
       const moveExtra = Object.assign(pointerProps(state, item), { modifiers: item.modifiers || 0 });
-      const next = targetAt(state, x, y);
+      activate(state);
+      processPendingCapture(state, moveExtra);
+      const hit = targetAt(state, x, y);
+      const next = state.captured ?? hit;
       pointAt(state, next, moveExtra);
       fire(next, new __tbPointerEventConstructor('pointermove', pointerInit(state, x, y, moveExtra)));
       if (!preventMouseEvents.has(state.pointerType)) {
-        fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
+        const accepted = fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
+        if (accepted && state.buttons & 1) dragSelection(state);
       }
       if (state.rangeDrag && isConnected(state.rangeDrag)) dragRange(state.rangeDrag, x, y);
     } else if (item.type === 'pointerDown') {
@@ -319,29 +446,34 @@ import {
       const extra = Object.assign(pointerProps(state, item), {
         button: button, detail: detail, modifiers: item.modifiers || 0,
       });
-      const node = targetAt(state, state.x, state.y);
+      activate(state);
+      processPendingCapture(state, extra);
+      const hit = targetAt(state, state.x, state.y);
+      const node = state.captured ?? hit;
       pointAt(state, node, extra);
-      if (button === 0) state.clickOrigin = node;
+      // https://w3c.github.io/pointerevents/#implicit-pointer-capture
+      // https://w3c.github.io/pointerevents/#chorded-button-interactions
+      const chorded = state.buttons !== buttonBit(button);
+      if (!hovers(state) && !chorded && node) host.__tbSetPendingCapture(document, state.pointerId, node);
+      state.pressOrigins[button] = node;
+      if (button === 0) state.selecting = null;
       setActive(node);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
-      if (!fire(node, new __tbPointerEventConstructor('pointerdown', pointerInit(state, state.x, state.y, extra)))) {
-        preventMouseEvents.add(state.pointerType);
-      }
+      const delivered = fire(node, new __tbPointerEventConstructor(chorded ? 'pointermove' : 'pointerdown',
+        pointerInit(state, state.x, state.y, extra)));
+      if (!delivered && !chorded) preventMouseEvents.add(state.pointerType);
       if (!preventMouseEvents.has(state.pointerType)) {
         const accepted = fire(node, new __tbMouseEventConstructor('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
         // https://w3c.github.io/uievents/#event-type-mousedown
         if (accepted) {
           host.__tbMouseFocus(state.path.find(isConnected) ?? document.documentElement);
+          if (button === 0 && node && isConnected(node) && !isRange(node)) {
+            startSelection(state, node, detail, modifierInit(item.modifiers || 0).shiftKey);
+          }
         }
         if (accepted && button === 0 && isRange(node)) {
           state.rangeDrag = node;
           dragRange(node, state.x, state.y);
-        }
-        // https://w3c.github.io/selection-api/#selectstart-event — UA-defined: a triple click selects the target's contents
-        if (accepted && button === 0 && detail === 3 && node && node.nodeType === 1
-            && !textControl(node.ownerDocument || document)) {
-          const selection = (node.ownerDocument || document).getSelection();
-          if (selection) selection.selectAllChildren(node);
         }
       }
       if (button === 2) {
@@ -358,42 +490,63 @@ import {
         button: button, detail: detail, modifiers: item.modifiers || 0,
       });
       state.buttons &= ~buttonBit(button);
+      if (button === 0) state.selecting = null;
       const pressed = state.pressed.indexOf(button);
       if (pressed !== -1) state.pressed.splice(pressed, 1);
       extra.pressure = item.pressure === undefined ? 0 : item.pressure;
       clearActive();
-      const node = targetAt(state, state.x, state.y);
+      activate(state);
+      processPendingCapture(state, extra);
+      const hit = targetAt(state, state.x, state.y);
+      const captured = state.captured;
+      const node = captured ?? hit;
       pointAt(state, node, extra);
-      fire(node, new __tbPointerEventConstructor('pointerup', pointerInit(state, state.x, state.y, extra)));
-      if (!hovers(state) && !state.buttons) pointAt(state, null, extra);
+      // https://w3c.github.io/pointerevents/#chorded-button-interactions
+      fire(node, new __tbPointerEventConstructor(state.buttons ? 'pointermove' : 'pointerup',
+        pointerInit(state, state.x, state.y, extra)));
+      if (!hovers(state) && !state.buttons) {
+        releaseCapture(state, extra);
+        pointAt(state, null, extra);
+      }
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
       if (!preventMouseEvents.has(state.pointerType)) {
-        fire(node, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
+        fire(hovers(state) ? node : hit, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
       }
       if (button === 0) endRangeDrag(state);
-      preventMouseEvents.delete(state.pointerType);
-      if (button === 0) {
-        const clicked = clickTarget(state.clickOrigin, node);
-        state.clickOrigin = null;
-        // https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
-        fire(clicked, new __tbPointerEventConstructor('click', pointerInit(state, state.x, state.y, extra)));
-        if (detail === 2) {
-          fire(clicked, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
-        }
+      if (!state.buttons) preventMouseEvents.delete(state.pointerType);
+      // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture — Chromium releases a mouse after its mouseup
+      if (!state.buttons) releaseCapture(state, extra);
+      // https://w3c.github.io/pointerevents/#the-click-auxclick-and-contextmenu-events
+      const origin = state.pressOrigins[button] ?? null;
+      state.pressOrigins[button] = null;
+      const clicked = captured !== null && origin !== null ? captured : clickTarget(origin, node);
+      // https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
+      fire(clicked, new __tbPointerEventConstructor(button === 0 ? 'click' : 'auxclick',
+        pointerInit(state, state.x, state.y, extra)));
+      if (button === 0 && detail === 2) {
+        fire(clicked, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
       }
+      if (captured !== null && !state.buttons && hovers(state) && isConnected(hit)) pointAt(state, hit, extra);
+      deactivate(state);
     } else if (item.type === 'pointerCancel') {
-      fire(at(state.x, state.y), new __tbPointerEventConstructor('pointercancel', pointerInit(state, state.x, state.y)));
+      activate(state);
+      processPendingCapture(state, {});
+      fire(state.captured ?? at(state.x, state.y), new __tbPointerEventConstructor('pointercancel', pointerInit(state, state.x, state.y)));
       if (!preventMouseEvents.has(state.pointerType)) {
         host.__tbDispatchTrusted(new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons)));
       }
       preventMouseEvents.delete(state.pointerType);
       state.buttons = 0;
       state.pressed.length = 0;
-      state.clickOrigin = null;
+      state.pressOrigins.length = 0;
+      state.selecting = null;
       endRangeDrag(state);
       clearActive();
+      activate(state);
+      releaseCapture(state, {});
       // https://w3c.github.io/pointerevents/#the-pointercancel-event — Chromium sends a mouse no boundary events
       if (state.pointerType !== 'mouse') pointAt(state, null, {}, false);
+      deactivate(state);
     } else throw new TypeError('unknown pointer action type: ' + item.type);
   };
   // https://w3c.github.io/webdriver/#keyboard-actions
@@ -1395,6 +1548,8 @@ import {
     for (const id of pointerIds) {
       const state = pointerStates.get(id);
       if (hovers(state)) restingPointers.set(state.pointerType, { target: state.target, path: state.path });
+      if (state.captured !== null) overrideCapture(state, null);
+      host.__tbPointerRemove(document, state.pointerId);
     }
     pointerStates.clear();
     pointerIds.length = 0;

@@ -540,6 +540,238 @@ fn input_reaches_a_document_that_was_reopened_under_the_pointer() {
     );
 }
 
+const SELECTION: &[u8] = b"<!doctype html><style>\
+    body { margin: 0; font: 20px/30px monospace }\
+    p, div, input, textarea { margin: 0; border: 0; padding: 0; width: 400px; height: 30px }\
+    textarea { display: block; height: 90px; font: inherit } input { display: block; font: inherit }\
+    .none { user-select: none }\
+    </style>\
+    <p id=first><span id=hello>hello</span> <b><span id=big>big</span></b> <span id=world>world</span></p>\
+    <p id=second><span id=next>next</span> <span class=none>skip</span> <span id=line>line</span></p>\
+    <p id=kept class=none>unselectable</p>\
+    <p><span id=refused>refused</span></p>\
+    <div contenteditable><span id=edit>editable</span> <span id=text>text</span></div>\
+    <input id=field value='alpha beta gamma'>\
+    <textarea id=area>one two\nthree four</textarea>\
+    <div id=blank></div>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['selectstart', 'selectionchange']) document.addEventListener(type, () => log.push(type));\
+    refused.addEventListener('selectstart', event => event.preventDefault());\
+    globalThis.selected = () => String(getSelection());\
+    globalThis.picked = element => element.value.slice(element.selectionStart, element.selectionEnd);\
+    </script>";
+
+fn point(page: &mut Page, id: &str, fraction: f64) -> Value {
+    page.evaluate(&format!(
+        "(() => {{ const r = document.getElementById('{id}').getBoundingClientRect(); \
+         return [r.x + r.width * {fraction}, r.y + Math.min(r.height, 30) / 2]; }})()"
+    ))
+}
+
+fn drag(page: &mut Page, from: &Value, to: &Value) {
+    page.mouse_at("mousePressed", from, 1);
+    page.mouse_at("mouseMoved", to, 1);
+    page.mouse_at("mouseReleased", to, 1);
+}
+
+fn multi_click(page: &mut Page, at: &Value, count: u32) {
+    for click in 1..=count {
+        page.mouse_at("mousePressed", at, click);
+        page.mouse_at("mouseReleased", at, click);
+    }
+}
+
+// https://w3c.github.io/selection-api/#user-interactions
+#[test]
+fn the_mouse_selects_page_text() {
+    let mut page = Page::open("tinybrowser-mouse-selection", SELECTION);
+    let start = point(&mut page, "hello", 0.02);
+    let end = point(&mut page, "world", 0.98);
+    let next = point(&mut page, "next", 0.98);
+    drag(&mut page, &start, &end);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    assert_eq!(
+        page.evaluate("[log.includes('selectstart'), log.includes('selectionchange')]"),
+        json!([true, true])
+    );
+    drag(&mut page, &end, &start);
+    assert_eq!(
+        page.evaluate("[selected(), getSelection().direction]"),
+        json!(["hello big world", "backward"])
+    );
+    drag(&mut page, &start, &next);
+    assert_eq!(page.evaluate("selected()"), json!("hello big worldnext"));
+    let line = point(&mut page, "line", 0.98);
+    let second = point(&mut page, "next", 0.02);
+    drag(&mut page, &second, &line);
+    assert_eq!(page.evaluate("selected()"), json!("next  line"));
+
+    let big = point(&mut page, "big", 0.7);
+    multi_click(&mut page, &big, 2);
+    assert_eq!(page.evaluate("selected()"), json!("big"));
+    multi_click(&mut page, &big, 3);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    page.mouse_at("mousePressed", &big, 2);
+    page.mouse_at("mouseMoved", &end, 2);
+    page.mouse_at("mouseReleased", &end, 2);
+    assert_eq!(page.evaluate("selected()"), json!("big world"));
+
+    multi_click(&mut page, &start, 1);
+    assert_eq!(
+        page.evaluate("[selected(), getSelection().type]"),
+        json!(["", "Caret"])
+    );
+    page.input(
+        "Input.dispatchMouseEvent",
+        &json!({"type": "mousePressed", "x": end[0], "y": end[1], "button": "left", "clickCount": 1, "modifiers": 8}),
+    );
+    page.mouse_at("mouseReleased", &end, 1);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+
+    page.click("#kept");
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    page.click("#blank");
+    assert_eq!(page.evaluate("selected()"), json!(""));
+    let refused = point(&mut page, "refused", 0.5);
+    multi_click(&mut page, &refused, 2);
+    assert_eq!(page.evaluate("selected()"), json!(""));
+
+    let edit = point(&mut page, "edit", 0.5);
+    multi_click(&mut page, &edit, 2);
+    assert_eq!(page.evaluate("selected()"), json!("editable"));
+    let text = point(&mut page, "text", 0.98);
+    drag(&mut page, &edit, &text);
+    assert_eq!(
+        page.evaluate("selected().endsWith('able text')"),
+        json!(true)
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
+#[test]
+fn the_mouse_selects_text_in_fields() {
+    let mut page = Page::open("tinybrowser-field-selection", SELECTION);
+    let left = json!([1, page.center("field")[1]]);
+    let right = json!([399, left[1]]);
+    drag(&mut page, &left, &right);
+    assert_eq!(page.evaluate("picked(field)"), json!("alpha beta gamma"));
+    let beta = json!([page.evaluate("(() => { const c = document.createElement('canvas').getContext('2d'); c.font = '20px monospace'; return c.measureText('alpha be').width; })()"), left[1]]);
+    multi_click(&mut page, &beta, 1);
+    assert_eq!(
+        page.evaluate("[field.selectionStart, field.selectionEnd]"),
+        json!([8, 8])
+    );
+    multi_click(&mut page, &beta, 2);
+    assert_eq!(page.evaluate("picked(field)"), json!("beta"));
+    multi_click(&mut page, &beta, 3);
+    assert_eq!(page.evaluate("picked(field)"), json!("alpha beta gamma"));
+    let area = page.evaluate("[2, area.getBoundingClientRect().y + 45]");
+    multi_click(&mut page, &area, 3);
+    assert_eq!(page.evaluate("picked(area)"), json!("three four"));
+    multi_click(&mut page, &area, 2);
+    assert_eq!(page.evaluate("picked(area)"), json!("three"));
+}
+
+const CAPTURE: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 } div { width: 100px; height: 100px } #box:hover { color: rgb(1, 2, 3) }\
+    </style><div id=box>box</div><div id=other>other</div>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['gotpointercapture', 'lostpointercapture', 'pointermove', 'pointerup', 'mousemove', 'mouseup', 'click'])\
+      document.addEventListener(type, event => log.push(type + ':' + (event.target.id || event.target.nodeName)));\
+    box.addEventListener('pointerdown', event => box.setPointerCapture(event.pointerId));\
+    globalThis.thrown = run => { try { run(); return 'none'; } catch (error) { return error.name; } };\
+    </script>";
+
+// https://w3c.github.io/pointerevents/#setting-pointer-capture
+#[test]
+fn a_captured_pointer_sends_its_events_to_the_capture_target() {
+    let mut page = Page::open("tinybrowser-pointer-capture", CAPTURE);
+    assert_eq!(
+        page.evaluate(
+            "[thrown(() => box.setPointerCapture(99)), \
+             thrown(() => box.releasePointerCapture(99)), box.hasPointerCapture(99)]"
+        ),
+        json!(["NotFoundError", "NotFoundError", false])
+    );
+
+    let inside = json!([50, 50]);
+    let outside = json!([50, 150]);
+    page.mouse_at("mousePressed", &inside, 1);
+    page.mouse_at("mouseMoved", &outside, 1);
+    assert_eq!(
+        page.evaluate("[box.hasPointerCapture(1), getComputedStyle(box).color]"),
+        json!([true, "rgb(1, 2, 3)"])
+    );
+    page.mouse_at("mouseReleased", &outside, 1);
+    assert_eq!(
+        page.evaluate("log.splice(log.indexOf('gotpointercapture:box')).join(' ')"),
+        json!(
+            "gotpointercapture:box pointermove:box mousemove:box pointerup:box \
+             mouseup:box lostpointercapture:box click:box"
+        )
+    );
+    assert_eq!(
+        page.evaluate("[box.hasPointerCapture(1), getComputedStyle(box).color]"),
+        json!([false, "rgb(0, 0, 0)"])
+    );
+
+    page.mouse_at("mousePressed", &inside, 1);
+    page.mouse_at("mouseMoved", &inside, 1);
+    page.evaluate("log.length = 0; box.remove()");
+    page.mouse_at("mouseMoved", &inside, 1);
+    assert_eq!(
+        page.evaluate("log[0]"),
+        json!("lostpointercapture:#document")
+    );
+    page.mouse_at("mouseReleased", &inside, 1);
+
+    page.evaluate(
+        "const host = document.body.appendChild(document.createElement('p')); \
+         host.attachShadow({mode: 'open'}).innerHTML = '<div id=inner>x</div>'; \
+         globalThis.inner = host.shadowRoot.getElementById('inner'); \
+         inner.addEventListener('pointerdown', event => inner.setPointerCapture(event.pointerId)); \
+         inner.addEventListener('lostpointercapture', () => log.push('lost:inner')); \
+         log.length = 0; 0",
+    );
+    let shadowed = page.evaluate(
+        "(() => { const r = inner.getBoundingClientRect(); return [r.x + 10, r.y + 10]; })()",
+    );
+    page.mouse_at("mousePressed", &shadowed, 1);
+    page.mouse_at("mouseReleased", &shadowed, 1);
+    assert_eq!(page.evaluate("log.includes('lost:inner')"), json!(true));
+}
+
+// https://w3c.github.io/pointerevents/#chorded-button-interactions
+#[test]
+fn a_second_button_moves_the_pointer_and_its_release_is_an_auxclick() {
+    let mut page = Page::open(
+        "tinybrowser-chorded-buttons",
+        b"<!doctype html><div id=box style='width:100px;height:100px'></div>\
+          <script>\
+          globalThis.log = [];\
+          for (const type of ['pointerdown', 'pointermove', 'pointerup', 'click', 'auxclick'])\
+            box.addEventListener(type, event => log.push(type + ':' + event.button));\
+          </script>",
+    );
+    for (kind, button) in [
+        ("mousePressed", "left"),
+        ("mousePressed", "right"),
+        ("mouseReleased", "right"),
+        ("mouseReleased", "left"),
+    ] {
+        page.input(
+            "Input.dispatchMouseEvent",
+            &json!({"type": kind, "x": 50, "y": 50, "button": button, "clickCount": 1}),
+        );
+    }
+    assert_eq!(
+        page.evaluate("log.filter(entry => entry !== 'pointermove:-1').join(' ')"),
+        json!("pointerdown:0 pointermove:2 pointermove:2 auxclick:2 pointerup:0 click:0")
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
 const COMMIT: &[u8] = b"<!doctype html>\
     <form id=form><input id=a><input id=b value=old><textarea id=c></textarea>\
@@ -565,7 +797,7 @@ fn a_text_field_fires_change_when_the_user_commits_an_edit() {
     page.input("Input.insertText", &json!({"text": "x"}));
     page.click("#b");
     assert_eq!(page.evaluate(take), json!("input:a change:a blur:a"));
-    assert_eq!(page.press("b", "Delete"), json!("input:b"));
+    assert_eq!(page.press("b", "Backspace"), json!("input:b"));
     for kind in ["keyDown", "keyUp"] {
         page.input(
             "Input.dispatchKeyEvent",
@@ -979,4 +1211,26 @@ fn focusing_an_editing_host_without_the_pointer_puts_the_caret_at_its_start() {
     page.evaluate("getSelection().collapse(plain.lastChild, 2); first.focus(); plain.focus(); 0");
     press(&mut page, "v");
     assert_eq!(page.evaluate("plain.textContent"), json!("wxabvc"));
+}
+
+// https://w3c.github.io/selection-api/#user-interactions
+#[test]
+fn a_frame_takes_the_selection_and_capture_of_its_own_pointer_input() {
+    let mut page = Page::open(
+        "tinybrowser-frame-selection",
+        b"<!doctype html><style>body { margin: 0 } iframe { border: 0; width: 300px; height: 100px }</style>\
+          <iframe srcdoc=\"<style>body { margin: 0; font: 20px/30px monospace }</style><p style='margin:0'>framed</p>\
+          <script>document.addEventListener('pointerdown', e => e.target.setPointerCapture(e.pointerId));\
+          globalThis.log = []; document.addEventListener('pointermove', e => log.push(e.target.localName));</script>\"></iframe>",
+    );
+    let word = json!([20, 15]);
+    multi_click(&mut page, &word, 2);
+    assert_eq!(
+        page.evaluate("String(frames[0].getSelection())"),
+        json!("framed")
+    );
+    page.mouse_at("mousePressed", &word, 1);
+    page.mouse_at("mouseMoved", &json!([20, 300]), 1);
+    page.mouse_at("mouseReleased", &json!([20, 300]), 1);
+    assert_eq!(page.evaluate("frames[0].log.at(-1)"), json!("p"));
 }
