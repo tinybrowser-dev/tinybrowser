@@ -210,7 +210,6 @@ import {
       });
       const node = targetAt(state, state.x, state.y);
       pointAt(state, node, extra);
-      if (node && typeof node.focus === 'function') node.focus();
       setActive(node);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
       if (!fire(node, new __tbPointerEventConstructor('pointerdown', pointerInit(state, state.x, state.y, extra)))) {
@@ -218,6 +217,10 @@ import {
       }
       if (!preventMouseEvents.has(state.pointerType)) {
         const accepted = fire(node, new __tbMouseEventConstructor('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
+        // https://w3c.github.io/uievents/#event-type-mousedown
+        if (accepted) {
+          host.__tbMouseFocus(state.path.find(entry => entry.isConnected) ?? document.documentElement);
+        }
         // https://w3c.github.io/selection-api/#selectstart-event — UA-defined: a triple click selects the target's contents
         if (accepted && button === 0 && detail === 3 && node && node.nodeType === 1
             && !textControl(node.ownerDocument || document)) {

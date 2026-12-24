@@ -305,3 +305,48 @@ fn boundary_events_follow_closed_slots_and_a_moved_target() {
     );
 }
 
+const FOCUS: &[u8] = b"<!doctype html><style>\
+    div, p, span, input, button, label, iframe { display: block; margin: 0; border: 0; padding: 0; height: 30px; width: 100px }\
+    </style>\
+    <div id=area tabindex=0><span id=inner>x</span></div>\
+    <p id=away>away</p>\
+    <input id=field><button id=kept>x</button><button id=unpressed>x</button>\
+    <label id=label for=field>label</label>\
+    <div id=host></div><iframe id=frame></iframe>\
+    <script>\
+    globalThis.log = [];\
+    const name = () => document.activeElement.id || document.activeElement.localName;\
+    const root = host.attachShadow({mode: 'open', delegatesFocus: true});\
+    root.innerHTML = '<p style=\"height: 30px; margin: 0\">pad</p><input id=first><input id=preferred autofocus>';\
+    kept.addEventListener('mousedown', event => event.preventDefault());\
+    unpressed.addEventListener('pointerdown', event => event.preventDefault());\
+    for (const type of ['pointerdown', 'mousedown'])\
+      inner.addEventListener(type, () => log.push(`${type}:${name()}`));\
+    </script>";
+
+// https://w3c.github.io/uievents/#event-type-mousedown
+// https://html.spec.whatwg.org/multipage/interaction.html#focus-delegate
+#[test]
+fn mousedown_focuses_the_nearest_focusable_area() {
+    let mut page = Page::open("tinybrowser-mouse-focus", FOCUS);
+    page.click("#inner");
+    assert_eq!(
+        page.evaluate("[log.join(' '), name()]"),
+        json!(["pointerdown:body mousedown:body", "area"])
+    );
+    page.click("#away");
+    assert_eq!(page.evaluate("name()"), json!("body"));
+    page.click("#field");
+    page.click("#kept");
+    assert_eq!(page.evaluate("name()"), json!("field"));
+    page.click("#unpressed");
+    assert_eq!(page.evaluate("name()"), json!("field"));
+    page.click("#label");
+    assert_eq!(page.evaluate("name()"), json!("field"));
+    page.mouse_on("mousePressed", "root.querySelector('p')");
+    page.mouse_on("mouseReleased", "root.querySelector('p')");
+    assert_eq!(page.evaluate("root.activeElement.id"), json!("preferred"));
+    page.click("#frame");
+    assert_eq!(page.evaluate("name()"), json!("frame"));
+}
+
