@@ -15,6 +15,8 @@ pub(crate) struct TabHistory {
     published_revision: u64,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     pending_commits: HashMap<FrameId, HistoryHandling>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the navigable a "replace" navigation is loading into now.
+    replacing: Option<FrameId>,
 }
 
 impl TabHistory {
@@ -38,9 +40,14 @@ impl TabHistory {
         self.joint.retained.insert(frame, owner);
     }
 
+    pub(crate) fn set_replacing(&mut self, frame: Option<FrameId>) {
+        self.replacing = frame;
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — replacing an entry drops its document state with the nested histories; a new top-level document keeps none here.
     pub(crate) fn nested_history_on_unload(&self, owner: FrameId) -> NestedHistory {
         if owner == FrameId::MAIN
+            || self.replacing == Some(owner)
             || self.pending_commits.get(&owner) == Some(&HistoryHandling::Replace)
         {
             NestedHistory::Destroyed

@@ -695,3 +695,34 @@ fn entries_of_one_document_stay_one_document_after_it_is_loaded_again() {
     );
     assert_eq!(evaluate(&mut client, &session, "location.hash"), "");
 }
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+#[test]
+fn a_replaced_parent_document_takes_its_nested_history_with_it() {
+    let (_server, mut client, session, _fixture) = open_history_pages();
+    evaluate(
+        &mut client,
+        &session,
+        "window.frame = document.body.appendChild(document.createElement('iframe'));\
+         frame.src = '/outer';",
+    );
+    let nested = "frame.contentWindow.frames[0]?.__marker === 'done'";
+    wait_for_value(&mut client, &session, nested, &serde_json::json!(true));
+    evaluate(
+        &mut client,
+        &session,
+        "frame.contentWindow.frames[0].history.pushState(1, '', '#one')",
+    );
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+    evaluate(
+        &mut client,
+        &session,
+        "frame.contentWindow.location.replace('data:text/html,replaced')",
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "history.length",
+        &serde_json::json!(1),
+    );
+}

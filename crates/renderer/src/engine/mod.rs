@@ -3732,7 +3732,15 @@ impl Engine {
             .frames
             .get(frame)
             .and_then(|document| document.world().borrow().leaving_scroll_position());
-        if self.navigate_frame(*frame, *initiator, navigation) == NavOutcome::Loaded {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a data:, blob: or srcdoc document unloads the old one here, before its history is recorded.
+        self.runtime
+            .shared
+            .lock()
+            .history
+            .set_replacing(replace.then_some(*frame));
+        let outcome = self.navigate_frame(*frame, *initiator, navigation);
+        self.runtime.shared.lock().history.set_replacing(None);
+        if outcome == NavOutcome::Loaded {
             if let Some(scroll) = leaving {
                 self.pending_events
                     .push((*frame, BrowserEvent::ScrollPositionChanged { scroll }));
