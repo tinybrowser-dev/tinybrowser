@@ -60,8 +60,7 @@ popups, storage events, and BroadcastChannel are the shipped implementations.
 checkout.
 
 Requests are served from the checkout. The only replaced resource is
-`/resources/testharnessreport.js`, a small reporter that sends the result to the
-harness once, so a test that then navigates away does not lose it. It also
+`/resources/testharnessreport.js`, a small reporter the harness polls. It also
 drops a repeated remote result. A child frame's messages can reach the parent
 both live and through testharness's `getmessages` replay, and a second result
 would break its pending count. An injected manual clock
